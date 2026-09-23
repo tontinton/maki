@@ -123,6 +123,7 @@ pub struct MessagesPanel {
     /// The reader's click on the live thinking, handed to its message by
     /// [`Self::flush_thinking`].
     live_thinking_expanded: bool,
+    show_tools: bool,
     clock_format: ClockFormat,
     /// One re-bake per tool per generation; `snapshot_theme_gen`
     /// only bumps when colors actually land.
@@ -135,6 +136,10 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
+    /// The message under the viewport before a tool-row rebuild cleared it.
+    /// Applied once the cache has rebuilt, since the target segment does not
+    /// exist while the cache is empty.
+    scroll_anchor: Option<(usize, u16)>,
 }
 
 impl MessagesPanel {
@@ -180,12 +185,14 @@ impl MessagesPanel {
             pending_restores: HashSet::new(),
             thinking_lines: ui_config.thinking_lines,
             live_thinking_expanded: false,
+            show_tools: ui_config.show_tools,
             clock_format: ui_config.clock_format,
             rebake_requested: HashMap::new(),
             prompt_progress: None,
             session_id: None,
             task_id: None,
             live_start: 0,
+            scroll_anchor: None,
         }
     }
 
@@ -268,6 +275,41 @@ impl MessagesPanel {
         self.cache.clear();
     }
 
+    pub fn toggle_show_tools(&mut self) -> bool {
+        self.set_show_tools(!self.show_tools);
+        self.show_tools
+    }
+
+    pub fn set_show_tools(&mut self, show: bool) {
+        if self.show_tools == show {
+            return;
+        }
+        self.scroll_anchor = self.scroll_anchor_position();
+        self.show_tools = show;
+        self.cache.clear();
+    }
+
+    fn scroll_anchor_position(&self) -> Option<(usize, u16)> {
+        let layout = self.layout();
+        let pos = layout.clamp(self.scroll);
+        let seg = self.cache.get(pos.seg)?;
+        Some((seg.msg_index?, pos.row))
+    }
+
+    fn restore_scroll_anchor(&mut self, anchor: Option<(usize, u16)>) {
+        let Some((msg_index, row)) = anchor else {
+            return;
+        };
+        if let Some(seg) = self.cache.find_by_msg_index(msg_index) {
+            self.scroll = ScrollPos { seg, row };
+        }
+    }
+
+    #[cfg(test)]
+    pub fn show_tools(&self) -> bool {
+        self.show_tools
+    }
+
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages = msgs;
         self.cache.clear();
@@ -279,6 +321,7 @@ impl MessagesPanel {
         self.pending_restores.clear();
         self.highlight_segment = None;
         self.live_thinking_expanded = false;
+        self.scroll_anchor = None;
     }
 
     pub fn thinking_delta(&mut self, text: &str) {
@@ -1650,6 +1693,9 @@ impl MessagesPanel {
             let msg = &self.messages[i];
 
             if let DisplayRole::Tool(t) = &msg.role {
+                if !self.show_tools {
+                    continue;
+                }
                 let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
                 let status = t.status;
                 let tl = Self::build_tool_segment_lines(msg, status, &self.rctx(), exp);
@@ -1680,6 +1726,9 @@ impl MessagesPanel {
             }
         }
         self.cache.mark_built(self.messages.len());
+        if let Some(anchor) = self.scroll_anchor.take() {
+            self.restore_scroll_anchor(Some(anchor));
+        }
     }
 
     /// Clamps the scroll position against the document end and applies the

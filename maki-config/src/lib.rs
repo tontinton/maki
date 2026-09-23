@@ -825,6 +825,7 @@ pub struct UiFileConfig {
     pub typewriter_ms_per_char: Option<u64>,
     pub mouse_scroll_lines: Option<u32>,
     pub thinking_lines: Option<ThinkingLines>,
+    pub show_tools: Option<bool>,
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
     #[merge(nested_option)]
@@ -1421,6 +1422,12 @@ pub struct UiConfig {
     )]
     pub thinking_lines: ThinkingLines,
 
+    #[config(
+        default = true,
+        desc = "When true (default), show tool calls in the transcript. When false, hide every tool call (header, body, and diffs)"
+    )]
+    pub show_tools: bool,
+
     #[config(default = ClockFormat::System, ty = "String", default_doc = "system", desc = "Clock format for timestamps: \"12h\", \"24h\", or \"system\" (follow the OS preference, 24h when unknown)")]
     pub clock_format: ClockFormat,
 
@@ -1452,6 +1459,7 @@ impl UiConfig {
             thinking_lines: f
                 .thinking_lines
                 .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
+            show_tools: f.show_tools.unwrap_or(true),
             clock_format: f.clock_format.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
@@ -4949,6 +4957,19 @@ mod tests {
     fn thinking_lines_rejects_below_minus_one() {
         let err = toml::from_str::<RawConfig>("[ui]\nthinking_lines = -2\n").unwrap_err();
         assert!(err.to_string().contains(THINKING_LINES_RANGE), "got: {err}");
+    }
+
+    #[test]
+    fn show_tools_deserializes_false() {
+        let raw: RawConfig = toml::from_str("[ui]\nshow_tools = false\n").unwrap();
+        assert!(!raw.ui.show_tools.unwrap());
+    }
+
+    #[test]
+    fn show_tools_missing_defaults_true() {
+        let raw: RawConfig = toml::from_str("").unwrap();
+        let config = raw.into_config(&[]).unwrap();
+        assert!(config.ui.show_tools);
     }
 
     #[test]

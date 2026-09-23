@@ -170,6 +170,49 @@ fn finish_with_live_buf(
     buf
 }
 
+#[test]
+fn hidden_tools_do_not_paint_in_the_transcript() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "please edit".into()));
+    panel.tool_start(start("t1", "edit"));
+    panel.tool_done(ToolDoneEvent {
+        id: "t1".into(),
+        tool: "edit".into(),
+        output: Arc::new(ToolOutput::Diff {
+            path: "src/main.rs".into(),
+            before: "old".into(),
+            after: "new".into(),
+            summary: "edited src/main.rs".into(),
+        }),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        ..done("")
+    });
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, "done".into()));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("please edit"));
+    assert!(text.contains("done"));
+    // No tool row at all, not merely no path: the segment is never built.
+    assert_eq!(panel.cache.find_by_tool_id("t1"), None);
+    assert!(!text.contains("edit>"), "tool header painted: {text}");
+
+    panel.toggle_show_tools();
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(panel.show_tools());
+    // The toggle rebuilds the cache, so the row comes back in the same frame.
+    assert!(panel.cache.find_by_tool_id("t1").is_some());
+    assert!(text.contains("edit>"), "tool header missing: {text}");
+}
+
 #[test_case(false, ToolStatus::Success ; "success_updates_start_to_success")]
 #[test_case(true,  ToolStatus::Error   ; "error_updates_start_to_error")]
 fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
@@ -3647,4 +3690,80 @@ fn reveal_types_while_running_and_stops_once_done() {
 
     panel.tool_done(done(REVEAL_TOOL));
     assert_eq!(panel.cadence(), Cadence::IDLE);
+}
+
+#[test]
+fn toggling_tools_keeps_the_message_under_the_viewport() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for i in 0..30 {
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            format!("message {i:02}"),
+        ));
+        panel.tool_start(start(&format!("t{i}"), BASH_TOOL_NAME));
+        panel.tool_done(done(&format!("t{i}")));
+    }
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let anchor_seg = panel
+        .cache
+        .segments()
+        .iter()
+        .position(|seg| seg.msg_index.is_some() && seg.msg_index.unwrap() > 20)
+        .expect("a text segment to anchor on");
+    panel.scroll_to_segment(anchor_seg);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let anchor_msg = panel
+        .cache
+        .get(panel.scroll_pos().seg)
+        .and_then(|seg| seg.msg_index)
+        .expect("the anchor must be on a message");
+    assert!(!panel.auto_scroll());
+
+    panel.set_show_tools(false);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let moved = panel.doc_pos_at(0, 0);
+    assert_eq!(
+        panel.cache.get(moved.seg).and_then(|seg| seg.msg_index),
+        Some(anchor_msg),
+        "hiding tool rows moved the reader to another message"
+    );
+
+    panel.set_show_tools(true);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let back = panel.doc_pos_at(0, 0);
+    assert_eq!(
+        panel.cache.get(back.seg).and_then(|seg| seg.msg_index),
+        Some(anchor_msg),
+        "showing tool rows moved the reader to another message"
+    );
+}
+
+#[test]
+fn hidden_tools_restore_when_their_rows_come_back() {
+    let (eh, probe) = maki_lua::test_support::probed_event_handle();
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        eh,
+    );
+    panel.set_restore_channel(Some(test_event_sender()));
+    let mut ev = start("t1", BASH_TOOL_NAME);
+    ev.raw_input = Some(serde_json::json!({ "command": "true" }));
+    panel.tool_start(ev);
+    panel.tool_done(done("t1"));
+    panel.load_messages(panel.messages.clone());
+
+    panel.request_restores();
+    assert_eq!(
+        drain_restore_ids(&probe),
+        vec!["t1".to_owned()],
+        "a hidden tool's body must still be prepared while it is off screen"
+    );
+    assert_eq!(panel.cache.find_by_tool_id("t1"), None);
+
+    panel.set_show_tools(true);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(panel.cache.find_by_tool_id("t1").is_some());
 }

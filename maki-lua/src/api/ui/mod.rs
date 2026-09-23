@@ -768,6 +768,7 @@ fn status_segment(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> Lu
 /// | `"history_prev"`, `"history_next"` | Recalls the previous or next prompt | at either end of the history |
 /// | `"newline"` | Inserts a new line | |
 /// | `"background"` | Moves running calls to the background, like `Ctrl+B` | no call is running |
+/// | `"toggle_tools"` | Shows or hides tool calls in the transcript | |
 ///
 /// `"undo"`, `"redo"`, `"history_prev"`, `"history_next"` and `"newline"`
 /// edit the chat input, also in normal mode. They need the `input`, `agent`

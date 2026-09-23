@@ -925,7 +925,8 @@ mod tests {
         STARTED_AT_KEY, agent_msg, app_with_moved_call, app_with_plugin_task,
         app_with_subagent_call, app_with_subagent_id, cancel_app, close_subagent_transcript, done,
         end_turn, error_app, finish_subagent, hold_mailbox, moved_done, moved_subagent_event,
-        plugin_event, reload, start_subagent, streaming_app, subagent_info, test_app, tool_start,
+        plugin_event, reload, rendered, start_subagent, streaming_app, subagent_info, test_app,
+        tool_start,
     };
     use crate::chat::{DONE_TEXT, ERROR_TEXT};
     use crate::components::input::Placeholder;
@@ -1310,6 +1311,25 @@ mod tests {
         assert_eq!(
             listed.and_then(|task| task.parent).as_deref(),
             Some(MOVED_ID)
+        );
+    }
+
+    #[test]
+    fn a_part_tab_follows_the_global_tool_visibility() {
+        let (mut app, _body, part) = app_with_working_part();
+        app.update(Msg::Key(key::TOGGLE_TOOLS.to_key_event()));
+        app.focus_task(&part).unwrap();
+        let text = rendered(&mut app);
+        assert!(
+            !text.contains(&format!("{SUB_TOOL}>")),
+            "a hidden-tools part tab still painted its call: {text}"
+        );
+
+        app.update(Msg::Key(key::TOGGLE_TOOLS.to_key_event()));
+        let text = rendered(&mut app);
+        assert!(
+            text.contains(&format!("{SUB_TOOL}>")),
+            "after showing tools the part tab did not paint its call: {text}"
         );
     }
 

@@ -129,6 +129,8 @@ const NEW_MANY_RUNNING_SUFFIX: &str = " background tasks would stop. /new! start
 const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `maki auth login` in another terminal, then press Enter to retry.";
 const FLASH_NO_PLAN: &str = "No plan file";
+const FLASH_TOOLS_SHOWN: &str = "Tool calls shown";
+const FLASH_TOOLS_HIDDEN: &str = "Tool calls hidden";
 const FLASH_PLAN_ACTION_LOST: &str = "The plugin host never took that plan action";
 const FLASH_PLAN_ACTION_FAILED: &str = "That plan action did not run";
 const FLASH_PLAN_FORM_SLOW: &str = "The plugin host was slow, opened the built-in plan form";
@@ -1501,6 +1503,11 @@ impl App {
             self.active_chat().scroll_to_top();
             return Some(vec![]);
         }
+        if key::TOGGLE_TOOLS.matches(key)
+            || (key.code == KeyCode::Char('O') && key.modifiers == KeyModifiers::CONTROL)
+        {
+            return Some(self.run_builtin(BuiltinAction::ToggleTools));
+        }
         None
     }
 
@@ -1903,8 +1910,26 @@ impl App {
                 true
             }),
             BuiltinAction::Background => self.move_to_background(None),
+            BuiltinAction::ToggleTools => {
+                let shown = self.toggle_show_tools();
+                self.flash(if shown {
+                    FLASH_TOOLS_SHOWN.into()
+                } else {
+                    FLASH_TOOLS_HIDDEN.into()
+                });
+                true
+            }
         };
         (handled, vec![])
+    }
+
+    fn toggle_show_tools(&mut self) -> bool {
+        let show = !self.ui_config.show_tools;
+        self.ui_config.show_tools = show;
+        for chat in &mut self.chats {
+            chat.set_show_tools(show);
+        }
+        show
     }
 
     /// The input actions skip the mode check the keys make. The mode decides

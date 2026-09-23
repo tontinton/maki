@@ -18,6 +18,7 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Ctrl+F` | Search messages |
 | `Ctrl+S` | File picker |
 | `Ctrl+O` | Open plan in editor |
+| `Ctrl+Shift+O` | Toggle tool calls |
 | `Ctrl+T` | Toggle plan panel |
 | `Ctrl+L` | Model picker |
 
