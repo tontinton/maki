@@ -32,6 +32,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 | `--system-prompt`, `--append-system-prompt` | yes | yes | yes |
 | `--session-id`, `--fork-session` | yes | yes | yes |
 | `--max-turns`, `--max-budget-usd` | error | yes | yes |
+| `--sandbox` | yes | error | error |
 | `--permission-mode` | error | error | yes |
 | `--include-partial-messages` | no | no | yes |
 
@@ -61,8 +62,9 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 | `--session-id <ID>` | Store the session under an id you choose. Fails if the id is taken |
 | `--fork-session` | With `-c` or `-r <id>`, work on a copy and leave the original untouched. See [Sessions](/docs/headless/#sessions) |
 | `--max-turns <N>` | Cap agent turns (`--print` and SDK) |
-| `--max-budget-usd <USD>` | Stop once this run has spent this much, subagents included (`--print` and SDK). The request that crosses the cap still finishes. Spend from before a resume does not count, and neither do models Maki has no price for |
-| `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, project instructions included. Subagents keep their own |
+| `--max-budget-usd <USD>` | Stop the session once its spend, subagents included, reaches this many dollars (`--print` and SDK). The request that crosses the cap finishes; the next one does not start, and the SDK result is `error_max_budget_usd`. A model Maki has no price for never counts toward the cap, and Maki warns once when that happens |
+| `--sandbox` | Run tool handlers and code execution in a namespace-isolated sandbox (TUI only) |
+| `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, so project instructions are dropped too. Subagents keep their own |
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |

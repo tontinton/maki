@@ -55,6 +55,7 @@ const TOOL_NAME_MAX: usize = 64;
 const TOOL_HANDLER_RETURN_ERR: &str =
     "tool handler must return string or {output=string, is_error?=bool}";
 const TIMEOUT_PARSE_ERR: &str = "register_tool: 'timeout' must be a positive number, 0, or false";
+const HOST_ACCESS_TYPE_ERR: &str = "register_tool: 'host_access' must be a boolean";
 const NARGS_ERR: &str = r#"register_command: 'nargs' must be 0, 1, "?", "*", or "+""#;
 const PERMISSION_RULE_KEYS: &[&str] = &["tool", "scope", "effect"];
 const MAX_HINT_CONTENT_SIZE: usize = 1024 * 1024;
@@ -220,6 +221,7 @@ pub(crate) struct ToolMeta {
     pub(crate) description: String,
     pub(crate) schema: &'static ParamSchema,
     pub(crate) audience: ToolAudience,
+    pub(crate) host_access: bool,
     pub(crate) kind: Option<Arc<str>>,
     pub(crate) mutable_path_field: Option<Arc<str>>,
     pub(crate) timeout: Option<Duration>,
@@ -819,6 +821,7 @@ fn register_prompt(
 ///                                state       (any)     Serializable state forwarded to restore.
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
+///   host_access     (boolean)  Optional. Run the handler on the host instead of inside the sandbox. Default false: the tool is routed into the sandbox, and the host handler is only the fallback when the sandbox cannot run it.
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
 ///   header          (function) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
 ///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
@@ -914,6 +917,11 @@ fn register_tool(
         .map(|s| Arc::from(s.as_str()));
     let audience = parse_audience(audiences, ToolAudience::default())?;
     let background_only = BackgroundOnly::from_spec(&spec, &schema_val)?;
+    let host_access = match spec.get::<LuaValue>("host_access")? {
+        LuaValue::Nil => false,
+        LuaValue::Boolean(b) => b,
+        _ => return Err(mlua::Error::runtime(HOST_ACCESS_TYPE_ERR)),
+    };
     let timeout = parse_timeout(&spec)?;
     let start_annotation = parse_start_annotation(&spec, &schema_val)?;
     let handler_key: RegistryKey = lua.create_registry_value(handler)?;
@@ -947,6 +955,7 @@ fn register_tool(
                 description,
                 schema: param_schema,
                 audience,
+                host_access,
                 kind,
                 mutable_path_field,
                 timeout,
@@ -2347,6 +2356,7 @@ mod tests {
                 start_annotation: None,
                 examples: None,
                 background_only: BackgroundOnly::default(),
+                host_access: false,
             },
             tx,
             plugin: Arc::from("test"),
