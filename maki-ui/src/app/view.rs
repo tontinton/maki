@@ -74,6 +74,8 @@ impl App {
             | KeyboardOwner::Usage
             | KeyboardOwner::Btw
             | KeyboardOwner::Queue => None,
+            #[cfg(all(feature = "sandbox", target_os = "linux"))]
+            KeyboardOwner::Sandbox => None,
         }
     }
 
@@ -402,6 +404,8 @@ impl App {
             ),
             self.float_mgr.view(frame, full, caret),
             self.alert_modal.view(frame, full),
+            #[cfg(all(feature = "sandbox", target_os = "linux"))]
+            self.sandbox_modal.view(frame, full),
         ]
         .into_iter()
         .rfind(|rect| rect.width > 0)

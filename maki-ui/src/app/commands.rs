@@ -107,6 +107,13 @@ impl App {
                 vec![]
             }
             "/permissions" => self.open_permissions(),
+            #[cfg(all(feature = "sandbox", target_os = "linux"))]
+            "/sandbox" => {
+                self.sandbox_modal.toggle();
+                vec![]
+            }
+            #[cfg(all(feature = "sandbox", target_os = "linux"))]
+            "/add-dir" => self.cmd_add_dir(&cmd.args),
             "/fast" => {
                 match self.set_fast(!self.state.fast_intent()) {
                     Ok(()) => self.flash(

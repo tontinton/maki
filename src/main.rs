@@ -52,7 +52,14 @@ fn main() {
 async fn run() {
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
-    let result = cmd::dispatch(Cli::parse()).await;
+    let cli = Cli::parse();
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    if cli.sandbox_inner {
+        maki_sandbox::child::child_inner_main();
+    }
+    // Detached export tasks die with the process; drain them here, before
+    // the `exit` below skips every destructor.
+    let result = cmd::dispatch(cli).await;
     let code = match result {
         Ok(()) => 0,
         Err(e) => {
