@@ -1,0 +1,12 @@
+[tools]
+"github:JohnnyMorganz/StyLua" = "latest"
+"github:astral-sh/ruff" = "latest"
+"github:astral-sh/ty" = "0.0.91"
+
+# isahc's `native-tls-static` force-enables `openssl-sys/vendored`, so a cold
+# build compiles OpenSSL from source. This machine has libssl-dev, so skip it.
+# flake.nix sets the same var for `nix develop`; release builds vendor on
+# purpose (Alpine and Windows MSVC have no system OpenSSL) and are unaffected.
+[env]
+OPENSSL_NO_VENDOR = "1"
+RUST_MIN_STACK="33554432"
