@@ -1,3 +1,5 @@
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+use std::path::Path;
 use std::sync::Arc;
 
 use maki_agent::agent::{self, AgentHooks};
@@ -213,7 +215,7 @@ impl AgentLoop {
         );
         let has_mcp = self.seed.mcp.is_some();
         let spec = Arc::new((
-            self.vars.clone(),
+            self.prompt_vars(),
             self.instructions.text.clone(),
             Arc::clone(&prompt_slots),
             self.seed.config.clone(),
@@ -357,6 +359,33 @@ impl AgentLoop {
         self.seed
             .instruction_files
             .store(Arc::clone(&self.instructions.files));
+    }
+
+    /// Vars for prompt assembly: when the sandbox is active, `{cwd}` points at
+    /// the workspace path the filesystem tools actually operate on.
+    fn prompt_vars(&self) -> template::Vars {
+        match self.sandbox_cwd() {
+            Some(cwd) => self.vars.clone().set("{cwd}", cwd),
+            None => self.vars.clone(),
+        }
+    }
+
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    fn sandbox_cwd(&self) -> Option<String> {
+        if !self.seed.config.sandbox_enabled {
+            return None;
+        }
+        let host_cwd = self.vars.apply("{cwd}").into_owned();
+        let workspace_name = Path::new(&host_cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(format!("/home/maki/workspace/{workspace_name}"))
+    }
+
+    #[cfg(not(all(feature = "sandbox", target_os = "linux")))]
+    fn sandbox_cwd(&self) -> Option<String> {
+        None
     }
 
     fn emit_error(&self, run_id: u64, error: AgentError, totals: RunTotals) {
