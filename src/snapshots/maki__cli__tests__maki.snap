@@ -75,6 +75,9 @@ Options:
       --exit-on-done
           Exit after the agent completes (for automation workflows)
 
+      --sandbox
+          Enable sandbox mode for code execution (isolated child process)
+
       --allowed-tools <ALLOWED_TOOLS>
           Pre-approve tools (comma-separated). Accepts PascalCase (Claude Code) or snake_case
           

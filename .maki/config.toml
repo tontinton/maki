@@ -1,0 +1,4 @@
+[agent]
+sandbox_profiles = ["rust", "c/c++"]
+sandbox_enabled = true
+sandbox_extra_dirs = ["/mnt/nearly2t/projects/rust/toltsedle"]
