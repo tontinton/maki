@@ -536,8 +536,6 @@ named_styles!(t => {
     "cursor" => t.cursor,
     "input_border" => t.input_border,
     "separator" => t.separator,
-    "background" => Style::new().bg(t.background),
-    "foreground" => Style::new().fg(t.foreground),
     "accent" => t.accent,
     "shell_prefix" => t.shell_prefix,
     "active" => t.active,
@@ -609,6 +607,9 @@ pub struct Theme {
     pub panel_border: Style,
     pub panel_title: Style,
     pub cursor: Style,
+    /// Every `[palette]` entry as the theme file spells it, so a plugin can
+    /// offer the theme's own colours. Untouched by a plugin style override.
+    pub palette: HashMap<String, String>,
     pub input_border: Style,
     /// The rule under the transcript and around the input box. Unset keeps
     /// the mode colour at rest and `input_border` while the agent works. Set,
@@ -1167,6 +1168,7 @@ impl Theme {
                 s.fg(s.fg.unwrap_or(color("foreground")))
                     .bg(s.bg.unwrap_or(color("background")))
             },
+            palette: raw_palette.clone(),
             syntax,
         })
     }
