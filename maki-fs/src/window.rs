@@ -299,9 +299,7 @@ pub fn read_line_page(
 mod tests {
     use std::io::{BufReader, Error as IoError, ErrorKind, Read, repeat};
 
-    use super::{
-        PageQuery, next_line, read_line_page, LINE_CUT_MARKER, NON_UTF8_CONTENT_ERR,
-    };
+    use super::{LINE_CUT_MARKER, NON_UTF8_CONTENT_ERR, PageQuery, next_line, read_line_page};
     use test_case::test_case;
 
     const CUT: u64 = 5;
@@ -445,8 +443,7 @@ mod tests {
     #[test_case(b"ok\xff\n"; "inside_the_kept_bytes")]
     #[test_case(b"ab\xffcdefgh\n"; "inside_a_cut_line")]
     fn read_line_page_rejects_non_utf8(content: &[u8]) {
-        let err =
-            read_line_page(small_reader(content), &cut_query(), TEST_MAX_BYTES).unwrap_err();
+        let err = read_line_page(small_reader(content), &cut_query(), TEST_MAX_BYTES).unwrap_err();
         assert_eq!(err.to_string(), NON_UTF8_CONTENT_ERR);
     }
 
@@ -466,8 +463,7 @@ mod tests {
         assert_eq!(lines[0].text, "x".repeat(CUT as usize) + LINE_CUT_MARKER);
         assert_eq!(total, Some(1));
 
-        let err =
-            read_line_page(huge_line(), &PageQuery::default(), TEST_MAX_BYTES).unwrap_err();
+        let err = read_line_page(huge_line(), &PageQuery::default(), TEST_MAX_BYTES).unwrap_err();
         assert_eq!(err.to_string(), READ_LIMIT_ERROR);
     }
 }
