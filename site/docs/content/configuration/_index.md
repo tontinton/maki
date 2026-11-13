@@ -154,6 +154,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
 | `thinking_display` | string | `summarized` | - | `summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send you short notes between tool calls instead of reasoning summaries, like a reply to a message you queued. Other models stay on `summarized`. If the API refuses `updates`, maki uses `summarized` until restart |
 | `sandbox_enabled` | bool | `false` | - | Run code execution in a sandboxed child process with namespace isolation |
+| `sandbox_backend` | string | `auto` | - | Sandbox isolation backend: `auto` (native, then bubblewrap), `native`, or `bwrap` |
 | `sandbox_profiles` | string[] | `none` | - | Enabled sandbox profiles; only listed profiles contribute mounts and PATH entries |
 
 ### `provider`
