@@ -48,6 +48,8 @@ pub fn context_ceiling() -> Option<u32> {
     }
 }
 
+pub mod codex;
+
 pub mod project;
 pub use project::{GatedFile, ProjectConfig, policy_grant};
 
