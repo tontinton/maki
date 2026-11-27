@@ -119,6 +119,20 @@ impl ClipboardState {
     }
 }
 
+/// arboard compresses pixels to PNG inside `set_image` on X11 and Wayland.
+/// Runs on a blocking thread with its own handle; the app's handle keeps the
+/// selection alive, so neither blocks the other.
+pub(crate) fn copy_image_blocking(width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
+    let mut clipboard = Clipboard::new().map_err(|e| e.to_string())?;
+    clipboard
+        .set_image(arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: rgba.into(),
+        })
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

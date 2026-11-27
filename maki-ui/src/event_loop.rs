@@ -75,6 +75,7 @@ use crate::app::{
     turn_response,
 };
 use crate::appearance::{self, Background};
+use crate::clipboard;
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
@@ -1369,6 +1370,17 @@ impl<'t> EventLoop<'t> {
             UiAction::OpenEditor { path, reply_tx } => {
                 let code = self.open_editor(self.focused, &path);
                 let _ = reply_tx.send(code);
+            }
+            UiAction::CopyImage {
+                width,
+                height,
+                rgba,
+                reply_tx,
+            } => {
+                drop(spawn_blocking(move || {
+                    let result = clipboard::copy_image_blocking(width, height, rgba);
+                    let _ = reply_tx.send(result);
+                }));
             }
             UiAction::OpenWin {
                 session,

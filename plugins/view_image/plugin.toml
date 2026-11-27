@@ -1,2 +1,4 @@
 [permissions]
 fs_read = true
+clipboard = true
+session_read = true

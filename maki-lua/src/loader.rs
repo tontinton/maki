@@ -3486,7 +3486,12 @@ mod bundled_manifests {
                 // check does.
                 if calls(source, AGENT_SESSION) {
                     for &permission in Permission::ALL {
-                        if !matches!(permission, Permission::Agent | Permission::Input) {
+                        // The clipboard is OS state, not chat content, so a
+                        // handed-over session does not charge it either.
+                        if !matches!(
+                            permission,
+                            Permission::Agent | Permission::Input | Permission::Clipboard
+                        ) {
                             needed
                                 .entry(permission)
                                 .or_insert_with(|| AGENT_SESSION.to_owned());

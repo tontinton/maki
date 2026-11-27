@@ -33,6 +33,7 @@ Type `/` in the input box to open the command palette.
 | `/trust` | Trust this folder: load its project config and save project answers |
 | `/packupdate` | Update packages (++lockfile, ! skips review) |
 | `/packdel` | Remove undeclared packages (++all, or a name) |
+| `/copy_image` | Copy the most recent image in this session to the clipboard |
 | `/memory` | View, edit, and delete memory files |
 | `/rename` | Rename the current session |
 | `/sessions` | Browse and switch sessions |
@@ -121,6 +122,7 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 
 - Needs `fs_read`, `fs_write`: `/memory`.
 - Needs `fs_read`, `fs_write`, `net`, `run`, `env`, `agent`, `session_read`, `session_write`, `session_settings`: `/tasks`.
+- Needs `fs_read`, `session_read`, `clipboard`: `/copy_image`.
 - Needs `agent`: `/btw`.
 - Needs `agent`, `session_write`: `/compact`, custom commands, MCP prompts.
 - Needs `session_write`: `/new`, `/fork`.

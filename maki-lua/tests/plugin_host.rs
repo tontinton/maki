@@ -9837,3 +9837,50 @@ fn bash_note_names_only_tools_the_model_can_call(
     });
     assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
 }
+
+/// Answer the copy roundtrip the way the UI does. The host has no event loop,
+/// so `maki.image.copy` would otherwise wait for a reply nobody sends.
+fn answer_copy_image(host: &mut PluginHost) {
+    let mut ui = host.take_ui_action_rx().unwrap();
+    std::thread::spawn(move || {
+        let Some(UiAction::CopyImage {
+            width,
+            height,
+            rgba,
+            reply_tx,
+        }) = ui.blocking_recv()
+        else {
+            return;
+        };
+        assert_eq!((width, height), (1, 1));
+        assert_eq!(rgba.len(), 4);
+        let _ = reply_tx.send(Ok(()));
+    });
+}
+
+#[test]
+fn a_plugin_can_copy_an_image_to_the_clipboard() {
+    let reg = fresh_registry();
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source_with_permissions(
+        "copy_plugin",
+        r#"
+maki.api.register_tool({
+  name = "copy_png",
+  description = "copies a decoded image",
+  schema = { type = "object", properties = {}, additionalProperties = false },
+  handler = function()
+    local bytes = maki.base64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+    local img, err = maki.image.decode(bytes)
+    if not img then return { llm_output = tostring(err), is_error = true } end
+    local ok, copy_err = maki.image.copy(img)
+    return ok and "copied" or ("error: " .. tostring(copy_err))
+  end,
+})
+"#,
+        PluginPermissions::trusted(),
+    )
+    .unwrap();
+    answer_copy_image(&mut host);
+    assert_eq!(exec_tool(&reg, "copy_png", json!({})).unwrap(), "copied");
+}

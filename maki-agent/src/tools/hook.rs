@@ -78,8 +78,12 @@ impl Authority {
             Self::Inert => false,
             Self::Capability(required) => perm == required,
             // `agent` is about starting turns, and every call already runs
-            // inside one. No built-in tool changes the chat input.
-            Self::Unbounded => !matches!(perm, Permission::Agent | Permission::Input),
+            // inside one. No built-in tool changes the chat input or writes
+            // the OS clipboard.
+            Self::Unbounded => !matches!(
+                perm,
+                Permission::Agent | Permission::Input | Permission::Clipboard
+            ),
             Self::Total => true,
         }
     }
@@ -239,6 +243,7 @@ mod tests {
     #[test_case(Permission::Env, true ; "costs_every_capability")]
     #[test_case(Permission::Agent, false ; "leaves_agent_out")]
     #[test_case(Permission::Input, false ; "leaves_input_out")]
+    #[test_case(Permission::Clipboard, false ; "leaves_clipboard_out")]
     fn undeclared_reach_requires(perm: Permission, expected: bool) {
         assert_eq!(Authority::Unbounded.requires(perm), expected);
     }

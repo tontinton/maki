@@ -15,10 +15,13 @@ use maki_providers::{ImageMediaType, ImageSource};
 use mlua::{
     AnyUserData, Lua, LuaString, Result as LuaResult, Table, UserDataRef, Value as LuaValue,
 };
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::spawn_blocking;
 
+use super::util::command::{UiAction, ui_roundtrip};
 use super::util::convert::bytes_arg;
-use super::util::pair::{Pair, try_pair};
+use super::util::pair::{Pair, err_pair, try_pair};
+use crate::plugin_permissions::PluginPermissions;
 
 /// Decode-bomb guard: a tiny file can declare huge dimensions and balloon
 /// into gigabytes of RGBA. Host-fixed so no plugin can disable it; 50MP
@@ -284,6 +287,53 @@ async fn encode(lua: Lua, this: UserDataRef<LuaImage>, format: String) -> LuaRes
     lua.create_string(encoded)
 }
 
+/// Put an image on the system clipboard through the UI's clipboard handle.
+/// This is not an OSC 52 write, which carries text only.
+///
+/// @param img maki.image.Image Image to copy, including one from a message in the transcript.
+/// @return (boolean?, string?) true, or `(nil, err)` on failure.
+/// @example
+/// local img = maki.image.decode(raw_bytes)
+/// local ok, err = maki.image.copy(img)
+/// if err then error(err) end
+#[lua_fn(guard = Clipboard)]
+async fn copy(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    img: AnyUserData,
+) -> LuaResult<Pair<bool>> {
+    let image = img.borrow::<LuaImage>()?;
+    let state = Arc::clone(&image.0);
+    drop(image);
+    drop(img);
+    let _ = lua;
+    let (rgba, width, height) = try_pair!(
+        spawn_blocking(move || {
+            let pixels = state.pixels()?;
+            Ok::<_, String>((
+                pixels.to_rgba8().into_raw(),
+                pixels.width(),
+                pixels.height(),
+            ))
+        })
+        .await
+        .map_err(mlua::Error::external)?
+    );
+    let reply = try_pair!(
+        ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::CopyImage {
+            width,
+            height,
+            rgba,
+            reply_tx,
+        })
+        .await
+    );
+    match reply {
+        Ok(()) => Ok((Some(true), None)),
+        Err(e) => Ok(err_pair(e)),
+    }
+}
+
 lua_class! {
     /// An image you can inspect, resize, and re-encode.
     ///
@@ -353,18 +403,41 @@ lua_table! {
     /// local small = img:resize(1024, 768)
     /// local png = small:encode("png")
     /// ```
-    "maki.image" => pub(crate) fn create_image_table(), DOCS [
-        probe, decode,
-    ]
+    "maki.image" => pub(crate) fn create_image_table(
+        perms: &PluginPermissions,
+        tx: Option<UnboundedSender<UiAction>>
+    ), DOCS [probe, decode, copy(perms, tx)]
 }
 
 #[cfg(test)]
 mod tests {
     use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+
     use image::{Rgb, RgbImage};
     use test_case::test_case;
 
     use super::*;
+
+    #[test]
+    fn copy_requires_the_clipboard_permission() {
+        let lua = Lua::new();
+        let table = create_image_table(&lua, &PluginPermissions::denied(), None).unwrap();
+        let decode: mlua::Function = table.get("decode").unwrap();
+        let copy: mlua::Function = table.get("copy").unwrap();
+        let bytes = lua.create_string(png_bytes(4, 4)).unwrap();
+        let image: AnyUserData = smol_block_on(decode.call_async::<AnyUserData>(bytes)).unwrap();
+        let error = smol_block_on(copy.call_async::<LuaValue>(image))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("clipboard"), "got: {error}");
+    }
+
+    fn smol_block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
 
     const GRADIENT_EDGE: u32 = 64;
 

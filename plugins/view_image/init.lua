@@ -4,7 +4,8 @@ local DESCRIPTION =
   [[View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
 
 - Paths: absolute, relative, or ~/.
-- Oversized images are downscaled automatically (animated gif/webp keep only the first frame).]]
+- Oversized images are downscaled automatically (animated gif/webp keep only the first frame).
+]]
 
 -- Anthropic rejects images over 5MB base64; 3MB raw is ~4MB encoded,
 -- which leaves headroom.
@@ -154,5 +155,40 @@ maki.api.register_tool({
       return fail("error: " .. path .. " is a directory")
     end
     return load_image(path)
+  end,
+})
+
+-- The model never writes the clipboard. The user does, from an image already
+-- in the transcript, where the message holds a shared image handle.
+local function newest_image()
+  local messages, err = maki.session.messages({ last = 20 })
+  if not messages then
+    return nil, err
+  end
+  for i = #messages, 1, -1 do
+    local content = messages[i].content or {}
+    for j = #content, 1, -1 do
+      local block = content[j]
+      if block.type == "image" and type(block.source) == "userdata" then
+        return block.source
+      end
+    end
+  end
+  return nil, "no image in the recent transcript"
+end
+
+maki.api.register_command({
+  name = "/copy_image",
+  description = "Copy the most recent image in this session to the clipboard",
+  handler = function()
+    maki.async.run(function()
+      local img, err = newest_image()
+      if not img then
+        maki.ui.flash(tostring(err))
+        return
+      end
+      local ok, copy_err = maki.image.copy(img)
+      maki.ui.flash(ok and "image copied" or ("copy failed: " .. tostring(copy_err)))
+    end)
   end,
 })
