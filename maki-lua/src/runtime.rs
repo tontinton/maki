@@ -228,7 +228,7 @@ const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or slee
 /// Only the session's own agent has `task_stop`: a subagent's calls move only
 /// when the user moves them, which is too rare to pay for the tool in every
 /// subagent request.
-const SUBAGENT_RECEIPT_TAIL: &str = "Its result arrives as a message before you finish. Do not \
+const SUBAGENT_RECEIPT_TAIL: &str = "Its result arrives as a message that wakes you. Do not \
      poll or sleep for it: continue other work or end your turn.";
 
 pub type LoadResult = Result<(), PluginError>;
