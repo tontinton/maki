@@ -338,7 +338,7 @@ When you turn a plugin off, one of your own plugins can take its tool name. Perm
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `max_memory_mb` | integer | `128` | 10 | Memory limit for the Python sandbox (MB). Globals kept from earlier runs count toward it. |
+| `max_memory_mb` | integer | `50` | 10 | Memory limit for the Python sandbox (MB). Globals kept from earlier runs count toward it. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 | `timeout_secs` | integer | `30` | 5 | Time budget of a script in seconds. Waiting on tool calls does not count. A call's `timeout` param overrides it. |
