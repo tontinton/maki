@@ -66,6 +66,23 @@ expression: body
       },
       "strict": false,
       "type": "function"
+    },
+    {
+      "description": "Fetch a URL",
+      "name": "srv__fetch",
+      "parameters": {
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
     }
   ]
 }

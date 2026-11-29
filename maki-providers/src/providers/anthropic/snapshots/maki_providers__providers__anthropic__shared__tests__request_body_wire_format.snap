@@ -86,6 +86,18 @@ expression: body
     },
     {
       "defer_loading": true,
+      "description": "Fetch a URL",
+      "input_schema": {
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
       "name": "srv__fetch"
     }
   ]

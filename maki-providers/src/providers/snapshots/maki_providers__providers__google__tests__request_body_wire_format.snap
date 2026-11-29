@@ -69,6 +69,21 @@ expression: body
             ],
             "type": "object"
           }
+        },
+        {
+          "description": "Fetch a URL",
+          "name": "srv__fetch",
+          "parametersJsonSchema": {
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          }
         }
       ]
     }

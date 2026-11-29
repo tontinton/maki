@@ -11,7 +11,16 @@ pub(crate) const TOOL_SEARCH: &str = "tool_search";
 pub(crate) const LOADED_TOOL: &str = "srv__fetch";
 
 pub(crate) fn deferred(name: &str) -> Value {
-    json!({"name": name, "defer_loading": true})
+    json!({
+        "name": name,
+        "description": "Fetch a URL",
+        "input_schema": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "required": ["url"]
+        },
+        "defer_loading": true
+    })
 }
 
 /// One tool round: signed thinking, a tool search, and its result loading a
