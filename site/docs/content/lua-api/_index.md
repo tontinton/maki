@@ -4009,8 +4009,8 @@ Requires the `run` [plugin permission](#plugin-permissions).
   - `session` (`maki.interpreter.Session?`) run in this sandbox instead of
     a fresh one, so {code} sees the globals earlier runs left and leaves
     its own. A run that raises keeps what it had assigned by then. A
-    session takes one run at a time, and a second one gets the error
-    `"session is busy with another run"`.
+    session takes one run at a time, and a second one waits for its turn.
+    So a tool the script calls must not run code in the same session.
   - `preamble` (`string?`) Python source (imports, helpers) compiled ahead of
     {code}. Tracebacks are rebased so line 1 is {code} line 1. Not read
     with a `session`, which has its own.
@@ -4110,6 +4110,26 @@ How many bytes the globals hold, which is what every later run starts with on it
 ```lua
 local kept = session:kept_bytes()
 if kept and kept > 32 * 1024 * 1024 then print("getting full") end
+```
+
+---
+
+### `Session:stopping()` {#Session-stopping}
+
+```lua
+Session:stopping()
+```
+
+Whether a cancelled run still has the session. A script that calls no tool only stops at its time limit, and the next run would wait for it. Create a new session to go on without its globals.
+
+**Returns:** (`boolean`)
+
+**Example:**
+
+```lua
+if session:stopping() then
+  session = maki.interpreter.session({ max_memory_mb = 64 })
+end
 ```
 
 

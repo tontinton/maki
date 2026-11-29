@@ -16,6 +16,7 @@ local INSPECT_HOOKED_ERR = "os and pathlib cannot look at files while a plugin h
 local MKDIR_BASH_HINT = ", create the directory with the bash tool instead"
 local OPEN_APPEND_UNSUPPORTED_ERR = "open() cannot append because the write tool has no append option"
 local NO_OUTPUT = "(no output)"
+local WAITING_FOR_SCRIPT = "Waiting for another script to finish..."
 local CANCELLED_ERR = "cancelled"
 local TIME_LIMIT_SUBSTR = "time limit exceeded"
 -- Same marker the batch tool uses for a failed child, so a failure reads the
@@ -39,9 +40,7 @@ local SHARED_MEMORY_NOTE = "another run was using the memory limit"
 local MEMORY_HINT =
   "\n\nHint: the sandbox was emptied, globals from earlier runs are gone. They count toward the memory limit, free one with `name = None`."
 local LOST_GLOBALS_HINT =
-  "\n\nHint: this run started with an empty sandbox. Globals do not survive a restart or a resumed session."
-local SEPARATE_SANDBOX_NOTE =
-  "\n\nNote: another run of yours had the sandbox, so this one ran in a separate one: it saw no globals and kept none."
+  "\n\nHint: this run started with an empty sandbox. Globals do not survive a restart, a resumed session or a cancelled run that would not stop."
 local MISSING_MODULE_HINT =
   "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
 -- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
@@ -142,7 +141,7 @@ local opts = maki.api.register_options(output_limits.extend({
     desc = "Script execution time budget in seconds; waiting on tool calls does not count. A call's `timeout` param overrides it.",
   },
   max_memory_mb = {
-    default = 128,
+    default = 50,
     min = 10,
     desc = "Memory limit for the Python sandbox (MB). Globals kept from earlier runs count toward it.",
   },
@@ -155,7 +154,6 @@ local opts = maki.api.register_options(output_limits.extend({
 -- TUI nothing says when one has ended, so theirs would pile up.
 local sandboxes = {}
 local MAIN_TASK = "main"
-local SESSION_BUSY_ERR = "session is busy with another run"
 local BYTES_PER_MB = 1024 * 1024
 -- Copying a list of dicts through `json.dumps` and `json.loads` peaks at about
 -- 2.5 times its size, so past this share of the limit a run can no longer
@@ -172,6 +170,11 @@ local function sandbox_of(ctx)
     return nil, false
   end
   local existing = sandboxes[sid]
+  -- A cancelled busy loop has its sandbox until the script's time limit, and
+  -- the user who cancelled it should not wait that long for the next run.
+  if existing and existing:stopping() then
+    existing = nil
+  end
   sandboxes[sid] = existing or maki.interpreter.session({ max_memory_mb = opts.max_memory_mb, preamble = PREAMBLE })
   return sandboxes[sid], existing == nil
 end
@@ -237,11 +240,11 @@ local description = [[Execute Python in a sandbox where every tool is an async f
 
 Use for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!
 
+%s
 - All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.
 - Tool results are complete. Only what you print/return is capped.
 - Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
 - Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
-%s
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
 - Skip it when a single tool call needs no transformation.
 - NOT a thinking scratchpad. Reason in your response text.
@@ -514,6 +517,11 @@ local function handler(input, ctx)
   end
 
   local sandbox, empty_sandbox = sandbox_of(ctx)
+  -- The other script may sit in a permission prompt or a subagent for long.
+  if sandbox and not sandbox:kept_bytes() then
+    view:clear()
+    view:append({ { WAITING_FOR_SCRIPT, "dim" } })
+  end
   local run_opts = {
     session = sandbox,
     timeout = timeout,
@@ -524,14 +532,6 @@ local function handler(input, ctx)
     files = file_access(tools, schemas, ctx),
   }
   local result, err = maki.interpreter.run(input.code, run_opts)
-  -- Parallel calls of one agent cannot share its sandbox, so every call but
-  -- the first runs in one of its own and keeps nothing. The reply says so,
-  -- or the model would look for those globals in a later run.
-  local note = ""
-  if err == SESSION_BUSY_ERR then
-    run_opts.session, empty_sandbox, note = nil, false, SEPARATE_SANDBOX_NOTE
-    result, err = maki.interpreter.run(input.code, run_opts)
-  end
 
   if err then
     if err == CANCELLED_ERR then
@@ -559,10 +559,10 @@ local function handler(input, ctx)
       end
     end
     local emptied = err:find(MEMORY_ERROR, 1, true) and not err:find(SHARED_MEMORY_NOTE, 1, true)
-    if run_opts.session and emptied then
+    if sandbox and emptied then
       hint = hint .. MEMORY_HINT
     end
-    hint = hint .. note .. kept_note(run_opts.session)
+    hint = hint .. kept_note(sandbox)
     return { llm_output = output_limits.cut_middle(err .. hint, max_lines, max_bytes), is_error = true, body = buf }
   end
 
@@ -584,7 +584,7 @@ local function handler(input, ctx)
   end
   view:finish()
 
-  return { llm_output = llm_output .. note .. kept_note(run_opts.session), is_error = over_full_limit, body = buf }
+  return { llm_output = llm_output .. kept_note(sandbox), is_error = over_full_limit, body = buf }
 end
 
 local function header(input)

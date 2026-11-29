@@ -3,11 +3,14 @@
 //! channel so ordering is preserved and cancellation (dropped channel) makes
 //! the blocked thread unwind instead of leaking.
 //!
-//! A [`LuaSession`] is locked for the whole run, tool calls included. Lua
-//! only ever tries the lock, so a collector dropping the handle cannot block.
+//! A [`LuaSession`] is locked for the whole run, tool calls included, and a
+//! second run waits for it. Dropping the handle never takes the lock, so the
+//! collector cannot block on it. A cancel reaches the blocked thread only at
+//! its next tool or file call, so a busy loop holds the session until its time
+//! limit, and [`LuaSession::stopping`] says so.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use futures::future::join_all;
@@ -23,7 +26,7 @@ use mlua::{
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio::task::{spawn_blocking, yield_now};
 
 use crate::api::util::convert::{TableExt, json_to_lua, lua_tool_result, required};
@@ -34,7 +37,6 @@ use crate::runtime::{TaskHandle, lock_cell};
 const INTERPRETER_RUN: &str = "interpreter.run";
 const INTERPRETER_SESSION: &str = "interpreter.session";
 const BYTES_PER_MB: usize = 1024 * 1024;
-const SESSION_BUSY: &str = "session is busy with another run";
 const BRIDGE_CLOSED: &str = "tool bridge closed (cancelled)";
 const FILE_OP_DENIED: &str = "not permitted in this sandbox";
 /// A backlog of lines is ready on every recv, so the loop must yield on its
@@ -51,27 +53,77 @@ pub(crate) const SESSION_DOCS: crate::docs::ModuleDoc = crate::docs::ModuleDoc {
 with `maki.interpreter.session()` and pass it to `maki.interpreter.run()` as \
 `opts.session`. It lives in memory only, and is gone once nothing in Lua \
 holds it.",
-    fns: &[crate::docs::FnDoc {
-        name: "kept_bytes",
-        args: "",
-        desc: "How many bytes the globals hold, which is what every later \
+    fns: &[
+        crate::docs::FnDoc {
+            name: "kept_bytes",
+            args: "",
+            desc: "How many bytes the globals hold, which is what every later \
 run starts with on its memory bill. The count is approximate.",
-        params: &[],
-        returns: "(integer?) Bytes kept, or nil while a run has the session.",
-        guard: None,
-        value: false,
-        example: "local kept = session:kept_bytes()\n\
+            params: &[],
+            returns: "(integer?) Bytes kept, or nil while a run has the session.",
+            guard: None,
+            value: false,
+            example: "local kept = session:kept_bytes()\n\
 if kept and kept > 32 * 1024 * 1024 then print(\"getting full\") end",
-    }],
+        },
+        crate::docs::FnDoc {
+            name: "stopping",
+            args: "",
+            desc: "Whether a cancelled run still has the session. A script that \
+calls no tool only stops at its time limit, and the next run would wait for \
+it. Create a new session to go on without its globals.",
+            params: &[],
+            returns: "(boolean)",
+            guard: None,
+            value: false,
+            example: "if session:stopping() then\n\
+\x20 session = maki.interpreter.session({ max_memory_mb = 64 })\n\
+end",
+        },
+    ],
 };
 
-struct LuaSession(Arc<Mutex<Session>>);
+#[derive(Clone)]
+struct LuaSession {
+    session: Arc<Mutex<Session>>,
+    /// The cancel token of the last run that got the session.
+    holder: Arc<StdMutex<CancelToken>>,
+}
+
+impl LuaSession {
+    fn new(session: Session) -> Self {
+        Self {
+            session: Arc::new(Mutex::new(session)),
+            holder: Arc::new(StdMutex::new(CancelToken::none())),
+        }
+    }
+
+    async fn acquire(self, cancel: &CancelToken) -> Result<OwnedMutexGuard<Session>, String> {
+        let session = cancel.race(self.session.lock_owned()).await?;
+        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
+        Ok(session)
+    }
+
+    fn stopping(&self) -> bool {
+        self.session.try_lock().is_err()
+            && self
+                .holder
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_cancelled()
+    }
+}
 
 impl UserData for LuaSession {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("kept_bytes", |_, this, ()| {
-            Ok(this.0.try_lock().ok().map(|session| session.kept_bytes()))
+            Ok(this
+                .session
+                .try_lock()
+                .ok()
+                .map(|session| session.kept_bytes()))
         });
+        methods.add_method("stopping", |_, this, ()| Ok(this.stopping()));
     }
 }
 
@@ -147,8 +199,8 @@ async fn call_lua_tool(lua: Lua, f: Option<Function>, pc: &PendingCall) -> Resul
 ///   `session` (maki.interpreter.Session?) - run in this sandbox instead of
 ///     a fresh one, so {code} sees the globals earlier runs left and leaves
 ///     its own. A run that raises keeps what it had assigned by then. A
-///     session takes one run at a time, and a second one gets the error
-///     `"session is busy with another run"`.
+///     session takes one run at a time, and a second one waits for its turn.
+///     So a tool the script calls must not run code in the same session.
 ///   `preamble` (string?) - Python source (imports, helpers) compiled ahead of
 ///     {code}. Tracebacks are rebased so line 1 is {code} line 1. Not read
 ///     with a `session`, which has its own.
@@ -193,13 +245,9 @@ async fn interpreter_run(
     let timeout = Duration::from_secs(required(&opts, INTERPRETER_RUN, "timeout")?);
     let on_output: Function = required(&opts, INTERPRETER_RUN, "on_output")?;
     let shared = match opts.opt::<AnyUserData>("session")? {
-        Some(handle) => Arc::clone(&handle.borrow::<LuaSession>()?.0),
-        None => Arc::new(Mutex::new(new_session(&opts, INTERPRETER_RUN)?)),
+        Some(handle) => handle.borrow::<LuaSession>()?.clone(),
+        None => LuaSession::new(new_session(&opts, INTERPRETER_RUN)?),
     };
-    let Ok(mut session) = shared.try_lock_owned() else {
-        return Ok((None, Some(SESSION_BUSY.to_owned())));
-    };
-    session.set_timeout(timeout);
     let tools_tbl: Option<Table> = opts.opt("tools")?;
     let files_tbl: Option<Table> = opts.opt("files")?;
     let file_fn = |name: &str| -> LuaResult<Option<Function>> {
@@ -226,6 +274,12 @@ async fn interpreter_run(
         .app_data_ref::<TaskHandle>()
         .map(|h| lock_cell(&h).cancel.clone())
         .unwrap_or_else(CancelToken::none);
+
+    let mut session = match shared.acquire(&cancel).await {
+        Ok(session) => session,
+        Err(e) => return Ok((None, Some(e))),
+    };
+    session.set_timeout(timeout);
 
     let (tx, mut rx) = unbounded_channel::<BridgeMsg>();
     let run = spawn_blocking(move || {
@@ -389,7 +443,7 @@ fn new_session(opts: &Table, caller: &str) -> LuaResult<Session> {
 #[lua_fn(guard = Run, name = "session")]
 fn interpreter_session(lua: &Lua, opts: Table) -> LuaResult<AnyUserData> {
     let session = new_session(&opts, INTERPRETER_SESSION)?;
-    lua.create_userdata(LuaSession(Arc::new(Mutex::new(session))))
+    lua.create_userdata(LuaSession::new(session))
 }
 
 lua_table! {

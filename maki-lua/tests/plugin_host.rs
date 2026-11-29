@@ -6942,12 +6942,10 @@ fn interpreter_on_output_streams_lines() {
     assert_eq!(out, "a|b;stdout=a\nb");
 }
 
-const INTERP_SESSION_BUSY_ERR: &str = "session is busy with another run";
-
-/// The second run starts from a tool call of the first, which is the only
-/// way two runs of one plugin overlap without a second thread.
+/// The first run stays in its tool call until the second has asked for the
+/// session.
 #[test]
-fn interpreter_session_keeps_globals_and_takes_one_run_at_a_time() {
+fn interpreter_session_keeps_globals_and_queues_a_second_run() {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = format!(
@@ -6957,27 +6955,35 @@ fn interpreter_session_keeps_globals_and_takes_one_run_at_a_time() {
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
-                local lines = {{}}
+                local lines, second_asked = {{}}, false
                 local opts = {{
                     session = maki.interpreter.session({{ max_memory_mb = 50 }}),
                     timeout = 10,
                     on_output = function(line) table.insert(lines, line) end,
+                    tools = {{
+                        hold = function()
+                            while not second_asked do maki.async.sleep(0) end
+                            return ""
+                        end,
+                    }},
                 }}
-                opts.tools = {{
-                    nested = function()
-                        local _, err = maki.interpreter.run("kept = 0", opts)
-                        return err
+                maki.async.gather({{
+                    function()
+                        maki.interpreter.run("kept = 41\nawait hold()\nkept += 1\nprint('first')", opts)
                     end,
-                }}
-                maki.interpreter.run("kept = 41\nprint(await nested())", opts)
-                maki.interpreter.run("print(kept + 1)", opts)
+                    function()
+                        second_asked = true
+                        local _, err = maki.interpreter.run("print(kept)", opts)
+                        table.insert(lines, err)
+                    end,
+                }})
                 return table.concat(lines, "|")
             end
         }})"#,
     );
     host.load_source("interp_session_plugin", &src).unwrap();
     let out = exec_tool(&reg, "interp_session", serde_json::json!({})).unwrap();
-    assert_eq!(out, format!("{INTERP_SESSION_BUSY_ERR}|42"));
+    assert_eq!(out, "first|42");
 }
 
 const SESSION_CLOSED_ERR: &str = "session closed";
