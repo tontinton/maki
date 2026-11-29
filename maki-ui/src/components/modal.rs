@@ -1,7 +1,7 @@
 use crate::theme;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Clear};
@@ -55,12 +55,10 @@ impl Modal<'_> {
             .min(percent_of(area.height, self.max_height_percent))
             .max(BORDER + 1);
 
-        let [popup] = Layout::vertical([Constraint::Length(total_h)])
-            .flex(Flex::Center)
-            .areas(area);
-        let [popup] = Layout::horizontal([Constraint::Length(self.width(area.width))])
-            .flex(Flex::Center)
-            .areas(popup);
+        let popup = area.centered(
+            Constraint::Length(self.width(area.width)),
+            Constraint::Length(total_h),
+        );
 
         frame.render_widget(Clear, popup);
 
