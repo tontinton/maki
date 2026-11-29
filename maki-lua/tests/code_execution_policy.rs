@@ -53,6 +53,8 @@ const OVER_LIMIT_ALLOC: &str = "big = [0] * 10_000_000";
 const OVER_WARN_SHARE_ALLOC: &str = "big = [0] * 4_000_000";
 const KEPT_NOTE_SUBSTR: &str = "MB of the 128 MB memory limit";
 const NESTED_RUN: &str = "nested_run";
+const KEEPS_GLOBALS_LINE: &str = "- Globals persist between runs";
+const FRESH_SANDBOX_LINE: &str = "- Fresh sandbox each run";
 const SEPARATE_SANDBOX_NOTE_SUBSTR: &str = "ran in a separate one";
 const AGENT_SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
 const SUBAGENT_TASK: &str = "sub-1";
@@ -554,12 +556,37 @@ fn globals_persist_between_runs_of_one_agent() {
     assert_eq!(out, "42");
 }
 
-#[test_case::test_case(as_subagent, true ; "a_subagent")]
-#[test_case::test_case(|_| {}, false ; "a_run_outside_a_session")]
-fn globals_stay_with_the_agent_that_made_them(shape: fn(&mut ToolContext), hint: bool) {
+#[test_case::test_case(as_subagent ; "a_subagent")]
+#[test_case::test_case(|_| {} ; "a_run_outside_a_session")]
+fn only_the_main_agent_of_a_session_sees_its_globals(shape: fn(&mut ToolContext)) {
     let err = run_after("kept = 41", "print(kept)", shape).expect_err("kept must be unknown");
     assert!(err.contains(NAME_ERROR), "got: {err}");
-    assert_eq!(err.contains(LOST_GLOBALS_HINT_SUBSTR), hint, "got: {err}");
+}
+
+#[test]
+fn a_subagent_keeps_no_globals() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, as_subagent);
+    exec_code(&reg, &ctx, "kept = 41").expect("the first run succeeds");
+    let err = exec_code(&reg, &ctx, "print(kept)").expect_err("kept must be gone");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+}
+
+#[test]
+fn a_new_sandbox_explains_a_missing_name() {
+    let (reg, _host) = setup();
+    let err = exec_code(&reg, &shaped_ctx(&reg, in_session), "print(kept)")
+        .expect_err("kept was never set");
+    assert!(err.contains(LOST_GLOBALS_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case(ToolAudience::MAIN, KEEPS_GLOBALS_LINE ; "main_agent")]
+#[test_case::test_case(ToolAudience::GENERAL_SUB, FRESH_SANDBOX_LINE ; "subagent")]
+fn describe_says_whether_globals_persist(audience: ToolAudience, line: &str) {
+    let (reg, _host) = setup();
+    let desc = describe(&reg, &ToolFilter::All, audience, false);
+    assert!(desc.contains(line), "got: {desc}");
+    assert!(!desc.contains("%s"), "got: {desc}");
 }
 
 #[test]

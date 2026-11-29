@@ -35,6 +35,7 @@ local EXCEPTION_LINE = "\n(%S[^\n]*)"
 local TOOLS_MODULE_HINT = "\n\nHint: tools are globals, call them directly. There is no `tools` module."
 local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep`."
 local MEMORY_ERROR = "MemoryError: memory limit exceeded"
+local SHARED_MEMORY_NOTE = "another run was using the memory limit"
 local MEMORY_HINT =
   "\n\nHint: the sandbox was emptied, globals from earlier runs are gone. They count toward the memory limit, free one with `name = None`."
 local LOST_GLOBALS_HINT =
@@ -147,11 +148,13 @@ local opts = maki.api.register_options(output_limits.extend({
   },
 }))
 
--- `sandboxes[session_id][task_id]`: the Python sandbox that holds an agent's
--- globals between runs. A subagent shares its session id with the parent, only
--- the task id tells them apart. They live in memory, so a restart, a resumed
--- session and `/reload` all start empty.
+-- `sandboxes[session_id]`: the Python sandbox that holds the main agent's
+-- globals between runs. It lives in memory, so a restart, a resumed session
+-- and `/reload` all start empty. Subagents get a fresh sandbox per run: they
+-- share one memory bill with the script that waits for them, and outside the
+-- TUI nothing says when one has ended, so theirs would pile up.
 local sandboxes = {}
+local MAIN_TASK = "main"
 local SESSION_BUSY_ERR = "session is busy with another run"
 local BYTES_PER_MB = 1024 * 1024
 -- Copying a list of dicts through `json.dumps` and `json.loads` peaks at about
@@ -160,21 +163,17 @@ local BYTES_PER_MB = 1024 * 1024
 local KEPT_WARN_SHARE = 0.4
 local KEPT_NOTE =
   "\n\nNote: globals hold %d MB of the %d MB memory limit, and a run that goes over it empties the sandbox. Free what you no longer need with `name = None`."
-local ENDED_TASK = { done = true, error = true, cancelled = true }
 
 -- The second value says whether the sandbox is new, so a name the script
 -- misses may be one an earlier sandbox of this agent had.
 local function sandbox_of(ctx)
   local sid = ctx:session_id()
-  if not sid then
+  if not sid or ctx:task_id() ~= MAIN_TASK then
     return nil, false
   end
-  local tasks = sandboxes[sid] or {}
-  sandboxes[sid] = tasks
-  local task = ctx:task_id()
-  local existing = tasks[task]
-  tasks[task] = existing or maki.interpreter.session({ max_memory_mb = opts.max_memory_mb, preamble = PREAMBLE })
-  return tasks[task], existing == nil
+  local existing = sandboxes[sid]
+  sandboxes[sid] = existing or maki.interpreter.session({ max_memory_mb = opts.max_memory_mb, preamble = PREAMBLE })
+  return sandboxes[sid], existing == nil
 end
 
 local function kept_note(sandbox)
@@ -242,11 +241,15 @@ Use for chained/dependent tool calls and filtering/processing results, e.g. filt
 - Tool results are complete. Only what you print/return is capped.
 - Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
 - Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
-- Globals persist between runs: keep fetched data in a variable instead of fetching it again.
+%s
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
 - Skip it when a single tool call needs no transformation.
 - NOT a thinking scratchpad. Reason in your response text.
 ]]
+
+local KEEPS_GLOBALS = "- Globals persist between runs: keep fetched data in a variable instead of fetching it again."
+local FRESH_SANDBOX = "- Fresh sandbox each run: no state persists between executions."
+local MAIN_AUDIENCE = "main"
 
 local schema = {
   type = "object",
@@ -347,7 +350,8 @@ end
 -- Keep cheap: runs on every request build. get_tools skips descriptions
 -- to avoid recursion from describe callbacks.
 local function describe(dctx)
-  local parts = { description, TOOLS_HEADER }
+  local state_line = dctx.audience == MAIN_AUDIENCE and KEEPS_GLOBALS or FRESH_SANDBOX
+  local parts = { description:format(state_line), TOOLS_HEADER }
   local has_workflow_only, gated = false, {}
   -- Ask as if workflow were on, then hold back what it would unlock: those
   -- names are listed as not callable, so the model stops trying them.
@@ -554,7 +558,8 @@ local function handler(input, ctx)
         break
       end
     end
-    if run_opts.session and err:find(MEMORY_ERROR, 1, true) then
+    local emptied = err:find(MEMORY_ERROR, 1, true) and not err:find(SHARED_MEMORY_NOTE, 1, true)
+    if run_opts.session and emptied then
       hint = hint .. MEMORY_HINT
     end
     hint = hint .. note .. kept_note(run_opts.session)
@@ -603,7 +608,7 @@ end
 
 maki.api.register_tool({
   name = "code_execution",
-  description = description,
+  description = description:format(KEEPS_GLOBALS),
   describe = describe,
   schema = schema,
   examples = examples,
@@ -619,23 +624,6 @@ maki.api.register_tool({
 maki.api.create_autocmd("SessionEnd", {
   callback = function(ev)
     sandboxes[ev.data.session_id] = nil
-  end,
-})
-
-local function drop_task_sandbox(ev)
-  local tasks = sandboxes[ev.data.session_id]
-  if tasks then
-    tasks[ev.data.id] = nil
-  end
-end
-
-maki.api.create_autocmd("TaskStopped", { callback = drop_task_sandbox })
-
-maki.api.create_autocmd("TaskStatusChanged", {
-  callback = function(ev)
-    if ENDED_TASK[ev.data.status] then
-      drop_task_sandbox(ev)
-    end
   end,
 })
 

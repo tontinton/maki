@@ -39,6 +39,8 @@ const REMOVAL_UNSUPPORTED: &str =
     "removing or renaming files is not supported in the sandbox, use the bash tool";
 const HOST_TIME_EXCEEDED: &str =
     "time limit exceeded: sleeps and filesystem queries may add up to the script timeout at most";
+const SHARED_MEMORY_NOTE: &str =
+    "another run was using the memory limit at the same time, so the globals were kept";
 const MAX_URANDOM_BYTES: usize = 1024 * 1024;
 const VERBATIM_PREFIX: &str = r"\\?\";
 /// Environment variables often hold secrets, and nobody approves what a script
@@ -254,6 +256,14 @@ impl Session {
         let (repl, result) = driver.run(repl, script);
         // Monty never frees what a statement was building when the limit
         // hit, and nothing in the sandbox can reach it to free it later.
+        // Overlapping runs share one bill, so this one may have paid for
+        // another's memory. Its globals are not to blame then, and stay.
+        let result = match result {
+            Err(InterpreterError::OutOfMemory(msg)) if alloc::budget_is_shared() => Err(
+                InterpreterError::Runtime(format!("{msg}\n{SHARED_MEMORY_NOTE}")),
+            ),
+            other => other,
+        };
         self.kept_bytes = match result {
             Err(InterpreterError::OutOfMemory(_)) => 0,
             _ => {
@@ -1277,6 +1287,33 @@ mod tests {
         let tools = HashMap::from([("task".to_owned(), task)]);
         let code = format!("task()\n{SECOND_ALLOC}");
         run_code(&code, &tools, None, small_memory_limits()).unwrap();
+    }
+
+    #[test]
+    fn running_out_of_memory_next_to_another_run_keeps_the_globals() {
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let park: ToolFn = Box::new(move |_, _, _| {
+                entered.send(()).unwrap();
+                parked.recv().unwrap();
+                Ok(json!(null))
+            });
+            let tools = HashMap::from([("park".to_owned(), park)]);
+            run_code("park()", &tools, None, small_memory_limits()).unwrap();
+        });
+        ready.recv().unwrap();
+
+        let mut session = Session::new(NO_PREAMBLE, small_memory_limits());
+        feed(&mut session, "x = 1").unwrap();
+        let msg = feed(&mut session, OVER_LIMIT_ALLOC)
+            .unwrap_err()
+            .to_string();
+        release.send(()).unwrap();
+        other.join().unwrap();
+
+        assert!(msg.contains(SHARED_MEMORY_NOTE), "got: {msg}");
+        assert_eq!(feed(&mut session, "x").unwrap().output, Some(json!(1)));
     }
 
     #[test]
