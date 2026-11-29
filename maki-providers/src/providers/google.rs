@@ -668,6 +668,7 @@ mod tests {
     use super::*;
     use crate::error::ErrorProjection;
     use crate::model::{FactSources, ModelPricing, ModelTier};
+    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
     use crate::test_support::sse_body;
     use std::sync::Arc;
     use test_case::test_case;
@@ -776,6 +777,22 @@ mod tests {
                 "parametersJsonSchema": input_schema,
             })
         );
+    }
+
+    /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.
+    #[test]
+    fn request_body_wire_format() {
+        let body = Google::with_auth(test_auth(), test_timeouts()).build_body(
+            &test_model(),
+            &tool_load_turn(),
+            SYSTEM,
+            &tools(),
+            ThinkingConfig::Off,
+            None,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(body);
+        });
     }
 
     #[test]

@@ -604,12 +604,9 @@ mod tests {
         long_context_window, strip_long_context,
     };
     use crate::model::{FactSources, Model, ModelFamily, ModelPricing, ModelTier};
-    use crate::{ContentBlock, Message, Role, ThinkingConfig};
+    use crate::providers::wire_fixture::{LOADED_TOOL, SYSTEM, deferred, tool_load_turn, tools};
+    use crate::{Message, ThinkingConfig};
 
-    const SYSTEM: &str = "sys";
-    const TOOL_USE_ID: &str = "toolu_1";
-    const TOOL_SEARCH: &str = "tool_search";
-    const LOADED_TOOL: &str = "srv__fetch";
     const OBSERVATION_BODY: &str = "Background task find auth finished:\n\nok";
     const OBSERVATION_LINE: &str = "Background agent finished: find auth";
 
@@ -721,33 +718,8 @@ mod tests {
     /// thinking and replayed tool loads included, even after a late tool joined.
     #[test]
     fn encoded_request_is_a_prefix_of_the_next() {
-        let deferred = |name: &str| json!({"name": name, "defer_loading": true});
         let tools = json!([{"name": "read"}, deferred(LOADED_TOOL)]);
-        let mut messages = vec![
-            Message::user("go".into()),
-            Message {
-                role: Role::Assistant,
-                content: vec![
-                    ContentBlock::Thinking {
-                        thinking: "plan".into(),
-                        signature: Some("sig".into()),
-                        reasoning_id: None,
-                    },
-                    ContentBlock::tool_use(TOOL_USE_ID, TOOL_SEARCH, json!({})),
-                ],
-                ..Default::default()
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: TOOL_USE_ID.into(),
-                    content: String::new(),
-                    is_error: false,
-                    loaded_tools: vec![LOADED_TOOL.into()],
-                }],
-                ..Default::default()
-            },
-        ];
+        let mut messages = tool_load_turn();
         let before = encode(&messages, &tools);
 
         let mut grown_tools = tools.clone();
@@ -764,5 +736,27 @@ mod tests {
             );
             assert_eq!(&after[..before.len()], before.as_slice(), "{key}");
         }
+    }
+
+    /// Keys are sorted: `serde_json` keeps insertion order only when another
+    /// crate in the build turns on `preserve_order`, so the order on the wire
+    /// is not something one snapshot can hold for every test invocation.
+    #[test]
+    fn request_body_wire_format() {
+        let body = build_request_body_with_system(
+            &test_model(),
+            &tool_load_turn(),
+            &[SystemBlock {
+                r#type: "text",
+                text: SYSTEM,
+                cache_control: None,
+            }],
+            &tools(),
+            ThinkingConfig::Adaptive,
+            None,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(body);
+        });
     }
 }
