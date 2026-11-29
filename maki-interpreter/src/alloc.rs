@@ -169,6 +169,12 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 static ACTIVE_SCOPES: AtomicUsize = AtomicUsize::new(0);
 
+/// Whether another run is on the bill right now, so a breach of the limit
+/// may be its doing.
+pub(crate) fn budget_is_shared() -> bool {
+    ACTIVE_SCOPES.load(Relaxed) > 1
+}
+
 fn shift_baseline(shift: impl Fn(usize) -> usize) {
     let _ = BASELINE_MEMORY.try_update(Relaxed, Relaxed, |baseline| Some(shift(baseline)));
 }
