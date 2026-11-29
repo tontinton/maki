@@ -236,11 +236,12 @@ impl StatusBar {
         let mut right_spans = Vec::new();
 
         // A flash answers what the user just did, while the path and the
-        // model sit there all day. So they shrink to make room for it.
+        // model sit there all day. So they shrink to make room for it, one
+        // space away, or a cut path reads like the end of the message.
         let flash_span = self
             .flash
             .as_ref()
-            .map(|(msg, _)| Span::styled(format!(" {msg}"), theme::current().status_notice));
+            .map(|(msg, _)| Span::styled(format!(" {msg} "), theme::current().status_notice));
 
         // An error takes the whole bar over. The label saying the agent
         // approves everything has to survive that, so it is built out here
@@ -607,7 +608,7 @@ mod tests {
 
         let text = draw_bar(&bar, &context(&Status::Idle, None, false, false));
 
-        assert!(text.contains(LONG_FLASH), "{text}");
+        assert!(text.contains(&format!("{LONG_FLASH} ")), "{text}");
     }
 
     #[test]
