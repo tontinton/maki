@@ -38,7 +38,9 @@ local MEMORY_ERROR = "MemoryError: memory limit exceeded"
 local MEMORY_HINT =
   "\n\nHint: the sandbox was emptied, globals from earlier runs are gone. They count toward the memory limit, free one with `name = None`."
 local LOST_GLOBALS_HINT =
-  "\n\nHint: this run started with an empty sandbox. Globals do not survive a restart or a resumed session, and parallel runs do not share them."
+  "\n\nHint: this run started with an empty sandbox. Globals do not survive a restart or a resumed session."
+local SEPARATE_SANDBOX_NOTE =
+  "\n\nNote: another run of yours had the sandbox, so this one ran in a separate one: it saw no globals and kept none."
 local MISSING_MODULE_HINT =
   "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
 -- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
@@ -519,9 +521,11 @@ local function handler(input, ctx)
   }
   local result, err = maki.interpreter.run(input.code, run_opts)
   -- Parallel calls of one agent cannot share its sandbox, so every call but
-  -- the first runs in one of its own and keeps nothing.
+  -- the first runs in one of its own and keeps nothing. The reply says so,
+  -- or the model would look for those globals in a later run.
+  local note = ""
   if err == SESSION_BUSY_ERR then
-    run_opts.session, empty_sandbox = nil, true
+    run_opts.session, empty_sandbox, note = nil, false, SEPARATE_SANDBOX_NOTE
     result, err = maki.interpreter.run(input.code, run_opts)
   end
 
@@ -550,10 +554,10 @@ local function handler(input, ctx)
         break
       end
     end
-    if sandbox and err:find(MEMORY_ERROR, 1, true) then
+    if run_opts.session and err:find(MEMORY_ERROR, 1, true) then
       hint = hint .. MEMORY_HINT
     end
-    hint = hint .. kept_note(sandbox)
+    hint = hint .. note .. kept_note(run_opts.session)
     return { llm_output = output_limits.cut_middle(err .. hint, max_lines, max_bytes), is_error = true, body = buf }
   end
 
@@ -575,7 +579,7 @@ local function handler(input, ctx)
   end
   view:finish()
 
-  return { llm_output = llm_output .. kept_note(sandbox), is_error = over_full_limit, body = buf }
+  return { llm_output = llm_output .. note .. kept_note(run_opts.session), is_error = over_full_limit, body = buf }
 end
 
 local function header(input)
