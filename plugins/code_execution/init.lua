@@ -34,6 +34,11 @@ local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning 
 local EXCEPTION_LINE = "\n(%S[^\n]*)"
 local TOOLS_MODULE_HINT = "\n\nHint: tools are globals, call them directly. There is no `tools` module."
 local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep`."
+local MEMORY_ERROR = "MemoryError: memory limit exceeded"
+local MEMORY_HINT =
+  "\n\nHint: the sandbox was emptied, globals from earlier runs are gone. They count toward the memory limit, free one with `name = None`."
+local LOST_GLOBALS_HINT =
+  "\n\nHint: this run started with an empty sandbox. Globals do not survive a restart or a resumed session, and parallel runs do not share them."
 local MISSING_MODULE_HINT =
   "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
 -- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
@@ -80,6 +85,7 @@ local ERROR_HINTS = {
   { "^ModuleNotFoundError: No module named 'tools'", TOOLS_MODULE_HINT },
   { "^ModuleNotFoundError: No module named", MISSING_MODULE_HINT },
   { "^NameError: name 'tools' is not defined", TOOLS_MODULE_HINT },
+  { "^NameError: name", LOST_GLOBALS_HINT, empty_sandbox_only = true },
   { "^AttributeError: module 'asyncio' has no attribute", ASYNCIO_HINT },
   { "^ImportError: cannot import name '[^']*' from 'asyncio'", ASYNCIO_HINT },
   { "^AttributeError: '%l+' object has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
@@ -132,8 +138,50 @@ local opts = maki.api.register_options(output_limits.extend({
     min = 5,
     desc = "Script execution time budget in seconds; waiting on tool calls does not count. A call's `timeout` param overrides it.",
   },
-  max_memory_mb = { default = 50, min = 10, desc = "Memory limit for the Python sandbox (MB)." },
+  max_memory_mb = {
+    default = 128,
+    min = 10,
+    desc = "Memory limit for the Python sandbox (MB). Globals kept from earlier runs count toward it.",
+  },
 }))
+
+-- `sandboxes[session_id][task_id]`: the Python sandbox that holds an agent's
+-- globals between runs. A subagent shares its session id with the parent, only
+-- the task id tells them apart. They live in memory, so a restart, a resumed
+-- session and `/reload` all start empty.
+local sandboxes = {}
+local SESSION_BUSY_ERR = "session is busy with another run"
+local BYTES_PER_MB = 1024 * 1024
+-- Copying a list of dicts through `json.dumps` and `json.loads` peaks at about
+-- 2.5 times its size, so past this share of the limit a run can no longer
+-- copy what the sandbox holds, and going over the limit empties it.
+local KEPT_WARN_SHARE = 0.4
+local KEPT_NOTE =
+  "\n\nNote: globals hold %d MB of the %d MB memory limit, and a run that goes over it empties the sandbox. Free what you no longer need with `name = None`."
+local ENDED_TASK = { done = true, error = true, cancelled = true }
+
+-- The second value says whether the sandbox is new, so a name the script
+-- misses may be one an earlier sandbox of this agent had.
+local function sandbox_of(ctx)
+  local sid = ctx:session_id()
+  if not sid then
+    return nil, false
+  end
+  local tasks = sandboxes[sid] or {}
+  sandboxes[sid] = tasks
+  local task = ctx:task_id()
+  local existing = tasks[task]
+  tasks[task] = existing or maki.interpreter.session({ max_memory_mb = opts.max_memory_mb, preamble = PREAMBLE })
+  return tasks[task], existing == nil
+end
+
+local function kept_note(sandbox)
+  local kept_mb = ((sandbox and sandbox:kept_bytes()) or 0) / BYTES_PER_MB
+  if kept_mb <= opts.max_memory_mb * KEPT_WARN_SHARE then
+    return ""
+  end
+  return KEPT_NOTE:format(kept_mb, opts.max_memory_mb)
+end
 
 local function new_view(ctx, buf)
   return ToolView.new(buf, { max_lines = ctx:tool_output_lines().code_execution or 3 })
@@ -192,7 +240,7 @@ Use for chained/dependent tool calls and filtering/processing results, e.g. filt
 - Tool results are complete. Only what you print/return is capped.
 - Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
 - Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
-- Fresh sandbox each run: no state persists between executions.
+- Globals persist between runs: keep fetched data in a variable instead of fetching it again.
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
 - Skip it when a single tool call needs no transformation.
 - NOT a thinking scratchpad. Reason in your response text.
@@ -459,14 +507,23 @@ local function handler(input, ctx)
     end
   end
 
-  local result, err = maki.interpreter.run(input.code, {
+  local sandbox, empty_sandbox = sandbox_of(ctx)
+  local run_opts = {
+    session = sandbox,
     timeout = timeout,
     max_memory_mb = opts.max_memory_mb,
     preamble = PREAMBLE,
     on_output = show,
     tools = tools,
     files = file_access(tools, schemas, ctx),
-  })
+  }
+  local result, err = maki.interpreter.run(input.code, run_opts)
+  -- Parallel calls of one agent cannot share its sandbox, so every call but
+  -- the first runs in one of its own and keeps nothing.
+  if err == SESSION_BUSY_ERR then
+    run_opts.session, empty_sandbox = nil, true
+    result, err = maki.interpreter.run(input.code, run_opts)
+  end
 
   if err then
     if err == CANCELLED_ERR then
@@ -485,11 +542,18 @@ local function handler(input, ctx)
     local hint = input.code:find(ASYNCIO_GATHER, 1, true) and GATHER_HINT or ""
     local exception = err:match(EXCEPTION_LINE) or ""
     for _, entry in ipairs(ERROR_HINTS) do
-      if exception:find(entry[1]) and (not entry.when or entry.when(exception, input.code)) then
+      local applies = exception:find(entry[1])
+        and (not entry.when or entry.when(exception, input.code))
+        and (empty_sandbox or not entry.empty_sandbox_only)
+      if applies then
         hint = hint .. entry[2]
         break
       end
     end
+    if sandbox and err:find(MEMORY_ERROR, 1, true) then
+      hint = hint .. MEMORY_HINT
+    end
+    hint = hint .. kept_note(sandbox)
     return { llm_output = output_limits.cut_middle(err .. hint, max_lines, max_bytes), is_error = true, body = buf }
   end
 
@@ -511,7 +575,7 @@ local function handler(input, ctx)
   end
   view:finish()
 
-  return { llm_output = llm_output, is_error = over_full_limit, body = buf }
+  return { llm_output = llm_output .. kept_note(sandbox), is_error = over_full_limit, body = buf }
 end
 
 local function header(input)
@@ -546,6 +610,29 @@ maki.api.register_tool({
   handler = handler,
   header = header,
   restore = restore,
+})
+
+maki.api.create_autocmd("SessionEnd", {
+  callback = function(ev)
+    sandboxes[ev.data.session_id] = nil
+  end,
+})
+
+local function drop_task_sandbox(ev)
+  local tasks = sandboxes[ev.data.session_id]
+  if tasks then
+    tasks[ev.data.id] = nil
+  end
+end
+
+maki.api.create_autocmd("TaskStopped", { callback = drop_task_sandbox })
+
+maki.api.create_autocmd("TaskStatusChanged", {
+  callback = function(ev)
+    if ENDED_TASK[ev.data.status] then
+      drop_task_sandbox(ev)
+    end
+  end,
 })
 
 maki.api.register_prompt_hint({

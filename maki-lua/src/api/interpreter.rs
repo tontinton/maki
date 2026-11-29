@@ -2,23 +2,28 @@
 //! a `spawn_blocking` thread. Stdout and tool-call batches share one FIFO
 //! channel so ordering is preserved and cancellation (dropped channel) makes
 //! the blocked thread unwind instead of leaking.
+//!
+//! A [`LuaSession`] is locked for the whole run, tool calls included. Lua
+//! only ever tries the lock, so a collector dropping the handle cannot block.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
 use maki_agent::cancel::CancelToken;
 use maki_agent::tools::interpreter_bridge::build_tool_input;
 use maki_interpreter::error::InterpreterError;
-use maki_interpreter::runner::{self, FileFn, FileOp, ToolFn};
+use maki_interpreter::runner::{self, FileFn, FileOp, Session, ToolFn};
 use maki_interpreter::{AsyncResolver, PendingCall};
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{
-    Function, IntoLuaMulti, Lua, MultiValue, Result as LuaResult, Table, Value as LuaValue,
+    AnyUserData, Function, IntoLuaMulti, Lua, MultiValue, Result as LuaResult, Table, UserData,
+    UserDataMethods, Value as LuaValue,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::{spawn_blocking, yield_now};
 
 use crate::api::util::convert::{TableExt, json_to_lua, lua_tool_result, required};
@@ -27,6 +32,9 @@ use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
 use crate::runtime::{TaskHandle, lock_cell};
 
 const INTERPRETER_RUN: &str = "interpreter.run";
+const INTERPRETER_SESSION: &str = "interpreter.session";
+const BYTES_PER_MB: usize = 1024 * 1024;
+const SESSION_BUSY: &str = "session is busy with another run";
 const BRIDGE_CLOSED: &str = "tool bridge closed (cancelled)";
 const FILE_OP_DENIED: &str = "not permitted in this sandbox";
 /// A backlog of lines is ready on every recv, so the loop must yield on its
@@ -35,6 +43,38 @@ const LINES_PER_YIELD: usize = 256;
 
 type CallResults = Vec<(u32, Result<Value, String>)>;
 type FileResult = Result<String, String>;
+
+pub(crate) const SESSION_DOCS: crate::docs::ModuleDoc = crate::docs::ModuleDoc {
+    name: "maki.interpreter.Session",
+    kind: crate::docs::DocKind::Class,
+    desc: "A Python sandbox that keeps its globals between runs. Create one \
+with `maki.interpreter.session()` and pass it to `maki.interpreter.run()` as \
+`opts.session`. It lives in memory only, and is gone once nothing in Lua \
+holds it.",
+    fns: &[crate::docs::FnDoc {
+        name: "kept_bytes",
+        args: "",
+        desc: "How many bytes the globals hold, which is what every later \
+run starts with on its memory bill. The count is rough: memory a tool result \
+brought in is partly missed.",
+        params: &[],
+        returns: "(integer?) Bytes kept, or nil while a run has the session.",
+        guard: None,
+        value: false,
+        example: "local kept = session:kept_bytes()\n\
+if kept and kept > 32 * 1024 * 1024 then print(\"getting full\") end",
+    }],
+};
+
+struct LuaSession(Arc<Mutex<Session>>);
+
+impl UserData for LuaSession {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("kept_bytes", |_, this, ()| {
+            Ok(this.0.try_lock().ok().map(|session| session.kept_bytes()))
+        });
+    }
+}
 
 enum BridgeMsg {
     Line(String),
@@ -100,12 +140,19 @@ async fn call_lua_tool(lua: Lua, f: Option<Function>, pc: &PendingCall) -> Resul
 /// @param code string Python source code to execute.
 /// @param opts table Required fields:
 ///   `timeout` (integer) - execution time limit in seconds.
-///   `max_memory_mb` (integer) - memory limit in megabytes.
+///   `max_memory_mb` (integer) - memory limit in megabytes. Not read with
+///     a `session`, which has its own.
 ///   `on_output` (function) - called with each stdout line (string) as it is
 ///     produced. Must not yield.
 /// Optional fields:
+///   `session` (maki.interpreter.Session?) - run in this sandbox instead of
+///     a fresh one, so {code} sees the globals earlier runs left and leaves
+///     its own. A run that raises keeps what it had assigned by then. A
+///     session takes one run at a time, and a second one gets the error
+///     `"session is busy with another run"`.
 ///   `preamble` (string?) - Python source (imports, helpers) compiled ahead of
-///     {code}. Tracebacks are rebased so line 1 is {code} line 1.
+///     {code}. Tracebacks are rebased so line 1 is {code} line 1. Not read
+///     with a `session`, which has its own.
 ///   `tools` (table?) - map of `name -> function` for tools the sandbox may call.
 ///     Each function receives the tool input table and must return `(string)` or
 ///     `(nil, err)`. Tool calls are batched and dispatched concurrently.
@@ -144,10 +191,16 @@ async fn interpreter_run(
     code: String,
     opts: Table,
 ) -> LuaResult<Pair<Table>> {
-    let timeout_secs: u64 = required(&opts, INTERPRETER_RUN, "timeout")?;
-    let max_memory_mb: usize = required(&opts, INTERPRETER_RUN, "max_memory_mb")?;
+    let timeout = Duration::from_secs(required(&opts, INTERPRETER_RUN, "timeout")?);
     let on_output: Function = required(&opts, INTERPRETER_RUN, "on_output")?;
-    let preamble: String = opts.opt::<String>("preamble")?.unwrap_or_default();
+    let shared = match opts.opt::<AnyUserData>("session")? {
+        Some(handle) => Arc::clone(&handle.borrow::<LuaSession>()?.0),
+        None => Arc::new(Mutex::new(new_session(&opts, INTERPRETER_RUN)?)),
+    };
+    let Ok(mut session) = shared.try_lock_owned() else {
+        return Ok((None, Some(SESSION_BUSY.to_owned())));
+    };
+    session.set_timeout(timeout);
     let tools_tbl: Option<Table> = opts.opt("tools")?;
     let files_tbl: Option<Table> = opts.opt("files")?;
     let file_fn = |name: &str| -> LuaResult<Option<Function>> {
@@ -174,9 +227,6 @@ async fn interpreter_run(
         .app_data_ref::<TaskHandle>()
         .map(|h| lock_cell(&h).cancel.clone())
         .unwrap_or_else(CancelToken::none);
-
-    let timeout = Duration::from_secs(timeout_secs);
-    let limits = runner::limits(timeout, max_memory_mb * 1024 * 1024);
 
     let (tx, mut rx) = unbounded_channel::<BridgeMsg>();
     let run = spawn_blocking(move || {
@@ -219,21 +269,14 @@ async fn interpreter_run(
         };
 
         let mut flushed = 0usize;
-        let result = runner::run(
-            &code,
-            &preamble,
-            &tools,
-            Some(&resolver),
-            Some(&files),
-            limits,
-            &mut |chunk| {
+        let result = session
+            .run(&code, &tools, Some(&resolver), Some(&files), &mut |chunk| {
                 flushed += chunk.len();
                 for line in chunk.lines() {
                     let _ = tx.send(BridgeMsg::Line(line.to_owned()));
                 }
-            },
-        )
-        .map_err(|e| e.to_string());
+            })
+            .map_err(|e| e.to_string());
         if let Ok(ir) = &result {
             for line in ir.stdout[flushed..].lines() {
                 let _ = tx.send(BridgeMsg::Line(line.to_owned()));
@@ -316,6 +359,40 @@ async fn interpreter_run(
     }
 }
 
+fn new_session(opts: &Table, caller: &str) -> LuaResult<Session> {
+    let max_memory_mb: usize = required(opts, caller, "max_memory_mb")?;
+    let preamble: String = opts.opt::<String>("preamble")?.unwrap_or_default();
+    Ok(Session::new(
+        &preamble,
+        runner::untimed_limits(max_memory_mb * BYTES_PER_MB),
+    ))
+}
+
+/// Create a Python sandbox that keeps its globals between runs: the
+/// variables, functions and imports of one `maki.interpreter.run()` are there
+/// for the next one that gets the same session.
+///
+/// What the globals hold counts toward {opts}.max_memory_mb in every later
+/// run. Python frees a value once no name refers to it (monty has no `del`,
+/// so assign `None`). A run that goes over the limit raises `MemoryError`
+/// and empties the session, since monty cannot free what the run was
+/// building.
+///
+/// @param opts table `max_memory_mb` (integer) - memory limit in megabytes,
+///   shared by every run and what they keep. `preamble` (string?) - Python
+///   source compiled ahead of the code of each run.
+/// @return maki.interpreter.Session
+/// @example
+/// local session = maki.interpreter.session({ max_memory_mb = 64 })
+/// local opts = { session = session, timeout = 10, on_output = print }
+/// maki.interpreter.run("rows = [1, 2, 3]", opts)
+/// maki.interpreter.run("print(sum(rows))", opts) -- 6
+#[lua_fn(guard = Run, name = "session")]
+fn interpreter_session(lua: &Lua, opts: Table) -> LuaResult<AnyUserData> {
+    let session = new_session(&opts, INTERPRETER_SESSION)?;
+    lua.create_userdata(LuaSession(Arc::new(Mutex::new(session))))
+}
+
 lua_table! {
     /// Run Python code in a memory-safe, time-limited sandbox.
     ///
@@ -334,5 +411,6 @@ lua_table! {
         fs_read: bool,
     ), DOCS [
         interpreter_run(perms, fs_read),
+        interpreter_session(perms),
     ]
 }

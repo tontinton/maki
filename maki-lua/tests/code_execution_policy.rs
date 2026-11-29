@@ -46,6 +46,14 @@ const HYPHEN_ALIAS: &str = "srv__get_docs";
 /// call reached MCP instead of dying at name lookup.
 const MCP_REACHED_ERR: &str = "unknown MCP tool";
 const NAME_ERROR: &str = "NameError";
+const LOST_GLOBALS_HINT_SUBSTR: &str = "started with an empty sandbox";
+const MEMORY_HINT_SUBSTR: &str = "the sandbox was emptied";
+const OVER_LIMIT_ALLOC: &str = "big = [0] * 10_000_000";
+/// About 61 MB, past the share of the default 128 MB limit that warns.
+const OVER_WARN_SHARE_ALLOC: &str = "big = [0] * 4_000_000";
+const KEPT_NOTE_SUBSTR: &str = "MB of the 128 MB memory limit";
+const AGENT_SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
+const SUBAGENT_TASK: &str = "sub-1";
 const CODE_EXECUTION: &str = "code_execution";
 const TOOLS_MCP_PROBE: &str = "tools_mcp_probe";
 /// Stands in for an ACP client tool: dispatched from the context, not the
@@ -502,6 +510,61 @@ fn an_error_quoted_in_a_longer_message_gets_no_hint(code: &str) {
 fn a_missing_attribute_that_is_no_method_value_gets_no_method_hint(code: &str) {
     let err = run_code(code).expect_err("the script raises");
     assert!(!err.contains(METHOD_VALUE_HINT_SUBSTR), "got: {err}");
+}
+
+fn in_session(ctx: &mut ToolContext) {
+    ctx.session_id = Some(AGENT_SESSION.parse().expect("a session id"));
+}
+
+fn as_subagent(ctx: &mut ToolContext) {
+    in_session(ctx);
+    ctx.task_id = Some(Arc::from(SUBAGENT_TASK));
+}
+
+/// Runs `first` as the main agent of a session, then `second` in a context
+/// of the caller's shape.
+fn run_after(
+    first: &str,
+    second: &str,
+    shape: impl FnOnce(&mut ToolContext),
+) -> Result<String, String> {
+    let (reg, _host) = setup();
+    let _ = exec_code(&reg, &shaped_ctx(&reg, in_session), first);
+    exec_code(&reg, &shaped_ctx(&reg, shape), second)
+}
+
+#[test]
+fn globals_persist_between_runs_of_one_agent() {
+    let out = run_after("kept = 41", "print(kept + 1)", in_session).expect("kept must be there");
+    assert_eq!(out, "42");
+}
+
+#[test_case::test_case(as_subagent, true ; "a_subagent")]
+#[test_case::test_case(|_| {}, false ; "a_run_outside_a_session")]
+fn globals_stay_with_the_agent_that_made_them(shape: fn(&mut ToolContext), hint: bool) {
+    let err = run_after("kept = 41", "print(kept)", shape).expect_err("kept must be unknown");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+    assert_eq!(err.contains(LOST_GLOBALS_HINT_SUBSTR), hint, "got: {err}");
+}
+
+#[test]
+fn a_typo_in_a_sandbox_with_globals_gets_no_lost_globals_hint() {
+    let err = run_after("kept = 41", "print(kpet)", in_session).expect_err("typo must raise");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+    assert!(!err.contains(LOST_GLOBALS_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case(OVER_WARN_SHARE_ALLOC, true ; "past_the_share_a_copy_needs")]
+#[test_case::test_case("small = [0] * 1000", false ; "with_room_to_spare")]
+fn a_run_says_when_the_globals_fill_the_sandbox(code: &str, noted: bool) {
+    let out = run_after("kept = 41", code, in_session).expect("the run fits");
+    assert_eq!(out.contains(KEPT_NOTE_SUBSTR), noted, "got: {out}");
+}
+
+#[test]
+fn running_out_of_memory_says_the_globals_are_gone() {
+    let err = run_after("kept = 41", OVER_LIMIT_ALLOC, in_session).expect_err("must not fit");
+    assert!(err.contains(MEMORY_HINT_SUBSTR), "got: {err}");
 }
 
 #[test]

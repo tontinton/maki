@@ -133,6 +133,7 @@ The rules:
 | [`maki.image`](#maki-image) | Small building blocks for working with images: probe metadata, decode pixels, resize, and encode back to bytes. |
 | [`maki.image.Image`](#maki-image-Image) | An image you can inspect, resize, and re-encode. |
 | [`maki.interpreter`](#maki-interpreter) | Run Python code in a memory-safe, time-limited sandbox. |
+| [`maki.interpreter.Session`](#maki-interpreter-Session) | A Python sandbox that keeps its globals between runs. |
 | [`maki.json`](#maki-json) | JSON encoding, decoding, and schema validation. |
 | [`maki.json.SchemaValidator`](#maki-json-SchemaValidator) | A compiled JSON Schema validator. |
 | [`maki.keymap`](#maki-keymap) | Key mappings, modeled after `vim.keymap`. |
@@ -3938,14 +3939,21 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{code}` (`string`) Python source code to execute.
 - `{opts}` (`table`) Required fields:
   - `timeout` (`integer`) execution time limit in seconds.
-  - `max_memory_mb` (`integer`) memory limit in megabytes.
+  - `max_memory_mb` (`integer`) memory limit in megabytes. Not read with
+    a `session`, which has its own.
   - `on_output` (`function`) called with each stdout line (string) as it is
     produced. Must not yield.
 
   Optional fields:
 
+  - `session` (`maki.interpreter.Session?`) run in this sandbox instead of
+    a fresh one, so {code} sees the globals earlier runs left and leaves
+    its own. A run that raises keeps what it had assigned by then. A
+    session takes one run at a time, and a second one gets the error
+    `"session is busy with another run"`.
   - `preamble` (`string?`) Python source (imports, helpers) compiled ahead of
-    {code}. Tracebacks are rebased so line 1 is {code} line 1.
+    {code}. Tracebacks are rebased so line 1 is {code} line 1. Not read
+    with a `session`, which has its own.
   - `tools` (`table?`) map of `name -> function` for tools the sandbox may call.
     Each function receives the tool input table and must return `(string)` or
     `(nil, err)`. Tool calls are batched and dispatched concurrently.
@@ -3981,6 +3989,67 @@ local result, err = maki.interpreter.run("print(2 + 2)", {
 })
 if err then error(err) end
 if result.stdout then print(result.stdout) end
+```
+
+---
+
+### `maki.interpreter.session()` {#maki-interpreter-session}
+
+```lua
+maki.interpreter.session({opts})
+```
+
+Create a Python sandbox that keeps its globals between runs: the
+variables, functions and imports of one `maki.interpreter.run()` are there
+for the next one that gets the same session.
+
+What the globals hold counts toward {opts}.max_memory_mb in every later
+run. Python frees a value once no name refers to it (monty has no `del`,
+so assign `None`). A run that goes over the limit raises `MemoryError`
+and empties the session, since monty cannot free what the run was
+building.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) `max_memory_mb` (integer) - memory limit in megabytes,
+  shared by every run and what they keep. `preamble` (string?) - Python
+  source compiled ahead of the code of each run.
+
+**Returns:** maki.interpreter.Session
+
+**Example:**
+
+```lua
+local session = maki.interpreter.session({ max_memory_mb = 64 })
+local opts = { session = session, timeout = 10, on_output = print }
+maki.interpreter.run("rows = [1, 2, 3]", opts)
+maki.interpreter.run("print(sum(rows))", opts) -- 6
+```
+
+
+## maki.interpreter.Session {#maki-interpreter-Session}
+
+A Python sandbox that keeps its globals between runs. Create one with `maki.interpreter.session()` and pass it to `maki.interpreter.run()` as `opts.session`. It lives in memory only, and is gone once nothing in Lua holds it.
+
+---
+
+### `Session:kept_bytes()` {#Session-kept_bytes}
+
+```lua
+Session:kept_bytes()
+```
+
+How many bytes the globals hold, which is what every later run starts with on its memory bill. The count is rough: memory a tool result brought in is partly missed.
+
+**Returns:** (`integer?`) Bytes kept, or nil while a run has the session.
+
+**Example:**
+
+```lua
+local kept = session:kept_bytes()
+if kept and kept > 32 * 1024 * 1024 then print("getting full") end
 ```
 
 
