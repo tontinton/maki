@@ -37,18 +37,35 @@ local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep
 local MISSING_MODULE_HINT =
   "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
 -- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
--- so `key=d.get` fails as if the method were missing. Built-in types are the
--- lowercase ones, a class of the script's own keeps the plain error.
+-- so `key=d.get` fails as if the method were missing. A method the script does
+-- call is a real mistake, like `.get()` on a tool result, which is a string.
 local METHOD_VALUE_HINT =
   "\n\nHint: a built-in method can be called here but not passed as a value, like `key=d.get`. Use a lambda: `key=lambda k: d[k]`."
+local ATTRIBUTE_NAME = "'([%w_]+)'$"
+local IDENTIFIER_CHAR = "[%w_]"
+local CALL_OPEN = "^%s*%("
+
+local function passed_as_value(exception, code)
+  local name = exception:match(ATTRIBUTE_NAME)
+  if not name then
+    return false
+  end
+  for after in code:gmatch("%." .. name .. "()") do
+    if not code:sub(after, after):match(IDENTIFIER_CHAR) and not code:match(CALL_OPEN, after) then
+      return true
+    end
+  end
+  return false
+end
+
 local ERROR_HINTS = {
   { "^ModuleNotFoundError: No module named 'tools'", TOOLS_MODULE_HINT },
   { "^ModuleNotFoundError: No module named", MISSING_MODULE_HINT },
   { "^NameError: name 'tools' is not defined", TOOLS_MODULE_HINT },
   { "^AttributeError: module 'asyncio' has no attribute", ASYNCIO_HINT },
   { "^ImportError: cannot import name '[^']*' from 'asyncio'", ASYNCIO_HINT },
-  { "^AttributeError: '%l+' object has no attribute", METHOD_VALUE_HINT },
-  { "^AttributeError: type object '%l+' has no attribute", METHOD_VALUE_HINT },
+  { "^AttributeError: '%l+' object has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
+  { "^AttributeError: type object '%l+' has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
 }
 -- `asyncio.gather` cancels its siblings the moment one call raises, throwing away
 -- results the model already paid for, so `gather` awaits each call in its own
@@ -450,7 +467,7 @@ local function handler(input, ctx)
     local hint = input.code:find(ASYNCIO_GATHER, 1, true) and GATHER_HINT or ""
     local exception = err:match(EXCEPTION_LINE) or ""
     for _, entry in ipairs(ERROR_HINTS) do
-      if exception:find(entry[1]) then
+      if exception:find(entry[1]) and (not entry.when or entry.when(exception, input.code)) then
         hint = hint .. entry[2]
         break
       end
