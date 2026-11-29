@@ -39,6 +39,9 @@ const REMOVAL_UNSUPPORTED: &str =
     "removing or renaming files is not supported in the sandbox, use the bash tool";
 const HOST_TIME_EXCEEDED: &str =
     "time limit exceeded: sleeps and filesystem queries may add up to the script timeout at most";
+/// A sandbox holding less than `1 / BLAMELESS_SHARE` of the limit is not the
+/// one that filled it.
+const BLAMELESS_SHARE: usize = 2;
 const SHARED_MEMORY_NOTE: &str =
     "another run was using the memory limit at the same time, so the globals were kept";
 const MAX_URANDOM_BYTES: usize = 1024 * 1024;
@@ -257,18 +260,26 @@ impl Session {
         // Monty never frees what a statement was building when the limit
         // hit, and nothing in the sandbox can reach it to free it later.
         // Overlapping runs share one bill, so this one may have paid for
-        // another's memory. Its globals are not to blame then, and stay.
+        // another's memory, and then its globals stay. Only a sandbox that is
+        // mostly empty gets that benefit of the doubt: one that keeps the
+        // leftovers of its own overflow would fail every run from here on.
+        let kept = sandbox.as_ref().map_or(0, SandboxScope::kept);
+        let blameless = alloc::budget_is_shared()
+            && self
+                .limits
+                .max_memory
+                .is_some_and(|limit| kept < limit / BLAMELESS_SHARE);
         let result = match result {
-            Err(InterpreterError::OutOfMemory(msg)) if alloc::budget_is_shared() => Err(
-                InterpreterError::Runtime(format!("{msg}\n{SHARED_MEMORY_NOTE}")),
-            ),
+            Err(InterpreterError::OutOfMemory(msg)) if blameless => Err(InterpreterError::Runtime(
+                format!("{msg}\n{SHARED_MEMORY_NOTE}"),
+            )),
             other => other,
         };
         self.kept_bytes = match result {
             Err(InterpreterError::OutOfMemory(_)) => 0,
             _ => {
                 self.repl = repl;
-                sandbox.as_ref().map_or(0, SandboxScope::kept)
+                kept
             }
         };
         // CPython closes open files when a script dies, so their writes land even then.
@@ -1289,8 +1300,9 @@ mod tests {
         run_code(&code, &tools, None, small_memory_limits()).unwrap();
     }
 
-    #[test]
-    fn running_out_of_memory_next_to_another_run_keeps_the_globals() {
+    #[test_case("x = 1", true ; "kept_by_a_sandbox_that_holds_little")]
+    #[test_case("x = 1\na = [0] * 100_000", false ; "lost_by_a_sandbox_that_is_mostly_full")]
+    fn running_out_of_memory_next_to_another_run(held: &str, globals_kept: bool) {
         let (release, parked) = std::sync::mpsc::channel::<()>();
         let (entered, ready) = std::sync::mpsc::channel();
         let other = std::thread::spawn(move || {
@@ -1305,15 +1317,16 @@ mod tests {
         ready.recv().unwrap();
 
         let mut session = Session::new(NO_PREAMBLE, small_memory_limits());
-        feed(&mut session, "x = 1").unwrap();
-        let msg = feed(&mut session, OVER_LIMIT_ALLOC)
+        feed(&mut session, held).unwrap();
+        let msg = feed(&mut session, "big = [0] * 10_000_000")
             .unwrap_err()
             .to_string();
+        let after = feed(&mut session, "x");
         release.send(()).unwrap();
         other.join().unwrap();
 
-        assert!(msg.contains(SHARED_MEMORY_NOTE), "got: {msg}");
-        assert_eq!(feed(&mut session, "x").unwrap().output, Some(json!(1)));
+        assert_eq!(msg.contains(SHARED_MEMORY_NOTE), globals_kept, "got: {msg}");
+        assert_eq!(after.is_ok(), globals_kept);
     }
 
     #[test]
