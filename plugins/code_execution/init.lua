@@ -41,13 +41,31 @@ local MISSING_MODULE_HINT =
 -- call is a real mistake, like `.get()` on a tool result, which is a string.
 local METHOD_VALUE_HINT =
   "\n\nHint: a built-in method can be called here but not passed as a value, like `key=d.get`. Use a lambda: `key=lambda k: d[k]`."
-local ATTRIBUTE_NAME = "'([%w_]+)'$"
+local MISSING_ATTRIBUTE = "'(%l+)' .*has no attribute '([%w_]+)'$"
 local IDENTIFIER_CHAR = "[%w_]"
 local CALL_OPEN = "^%s*%("
+-- The methods someone would hand to `key=`, `map` or `filter`. A name that
+-- is none of them is a field that does not exist, like `.stdout` on a tool
+-- result, and no lambda fixes that.
+local BUILTIN_METHODS = {
+  str = "upper lower strip lstrip rstrip split rsplit splitlines join replace startswith endswith find rfind index count format encode title capitalize casefold swapcase isdigit isalpha isalnum isspace isupper islower zfill partition rpartition removeprefix removesuffix",
+  dict = "get keys values items pop setdefault update copy __getitem__ __contains__",
+  list = "append extend insert pop remove index count sort reverse copy __getitem__ __contains__",
+  set = "add discard remove pop update union intersection difference issubset issuperset copy __contains__",
+}
+
+local function is_builtin_method(type_name, name)
+  for method in (BUILTIN_METHODS[type_name] or ""):gmatch("%S+") do
+    if method == name then
+      return true
+    end
+  end
+  return false
+end
 
 local function passed_as_value(exception, code)
-  local name = exception:match(ATTRIBUTE_NAME)
-  if not name then
+  local type_name, name = exception:match(MISSING_ATTRIBUTE)
+  if not is_builtin_method(type_name, name) then
     return false
   end
   for after in code:gmatch("%." .. name .. "()") do
