@@ -899,6 +899,7 @@ mod tests {
                 ..Default::default()
             },
             model: "test-model".into(),
+            provider: Default::default(),
             cost,
             subsidised_list_cost: None,
             context_size,

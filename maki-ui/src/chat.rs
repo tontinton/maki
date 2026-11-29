@@ -1116,6 +1116,7 @@ mod tests {
             },
             usage: Default::default(),
             model: String::new(),
+            provider: Default::default(),
             cost: None,
             subsidised_list_cost: None,
             context_size: None,

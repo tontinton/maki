@@ -22,6 +22,7 @@ use crossterm::event::{
     Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
 use futures::future::{LocalBoxFuture, select_all};
+use futures::stream::{FuturesUnordered, StreamExt};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
 use maki_agent::permissions::PermissionManager;
@@ -79,7 +80,7 @@ use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
-use crate::components::usage_modal::UsageFetchState;
+use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{Action, ExitRequest};
 use crate::decor_worker;
 use crate::input::InputReader;
@@ -595,22 +596,48 @@ impl SpawnCtx {
 /// A plugin polling a slug needs the live instance whatever tab it is in:
 /// after a failover the original slug may only be served by a background
 /// session. Fresh providers keep headless and no-session answers consistent.
+/// The live provider for `slug` if any tab still serves it, else a fresh one.
+/// Shared by the `/usage` quota fetch and the Lua `fetch_provider_usage` reply.
+async fn resolve_provider_for_slug(
+    live: &[(Arc<str>, Arc<dyn Provider>)],
+    slug: &str,
+) -> Result<Arc<dyn Provider>, String> {
+    if let Some((_, provider)) = live.iter().find(|(s, _)| &**s == slug) {
+        return Ok(Arc::clone(provider));
+    }
+    let lookup = slug.to_owned();
+    blocking(move || maki_providers::provider::provider_for_slug(&lookup, Timeouts::default()))
+        .await
+        .map(Arc::from)
+        .map_err(|e| e.user_message())
+}
+
 async fn provider_usage_reply(slots: Vec<Arc<ArcSwap<ModelSlot>>>, slug: String) -> UiReply {
-    let live = slots.iter().find_map(|slot| {
-        let slot = slot.load_full();
-        (slot.model.provider.as_ref() == slug.as_str()).then(|| Arc::clone(&slot.provider))
-    });
-    match live {
-        Some(provider) => fetch_provider_usage(provider.as_ref(), &slug).await,
-        None => {
-            let lookup = slug.clone();
-            let provider = blocking(move || {
-                maki_providers::provider::provider_for_slug(&lookup, Timeouts::default())
-            })
-            .await
-            .map_err(|e| e.user_message())?;
-            fetch_provider_usage(provider.as_ref(), &slug).await
-        }
+    let live: Vec<(Arc<str>, Arc<dyn Provider>)> = slots
+        .iter()
+        .map(|slot| {
+            let slot = slot.load_full();
+            (Arc::clone(&slot.model.provider), Arc::clone(&slot.provider))
+        })
+        .collect();
+    let provider = resolve_provider_for_slug(&live, &slug).await?;
+    fetch_provider_usage(provider.as_ref(), &slug).await
+}
+
+/// One provider's quota for the `/usage` modal, resolving the provider through
+/// [`resolve_provider_for_slug`].
+async fn provider_quota_for_slug(
+    live: &[(Arc<str>, Arc<dyn Provider>)],
+    slug: &str,
+) -> UsageFetchState {
+    let provider = match resolve_provider_for_slug(live, slug).await {
+        Ok(provider) => provider,
+        Err(message) => return UsageFetchState::Error(message),
+    };
+    match provider.fetch_usage().await {
+        Ok(Some(usage)) => UsageFetchState::Ready(usage),
+        Ok(None) => UsageFetchState::Unsupported,
+        Err(e) => UsageFetchState::Error(e.user_message()),
     }
 }
 
@@ -2640,16 +2667,56 @@ impl<'t> EventLoop<'t> {
 
     fn refresh_usage(&mut self) {
         let rt = &self.sessions[self.focused];
-        let provider = Arc::clone(&rt.slot.load().provider);
+        let current = Arc::clone(&rt.slot.load().model.provider);
+        let mut slugs: Vec<Arc<str>> = vec![Arc::clone(&current)];
+        // Providers named by the session's rows, keyed `provider/id`. Dedup: a
+        // provider with several models must yield one quota entry, or the merge
+        // loop fills the first copy twice and the rest sit on `Loading` forever.
+        for key in rt.app.state.session.usage_by_spec().keys() {
+            if let Some((provider, _)) = key.split_once('/')
+                && !slugs.iter().any(|s| &**s == provider)
+            {
+                slugs.push(Arc::from(provider));
+            }
+        }
         let slot = Arc::clone(&rt.app.usage_slot);
-        slot.store(Some(Arc::new(UsageFetchState::Loading)));
+        slot.store(Some(Arc::new(
+            slugs
+                .iter()
+                .map(|slug| ProviderQuota {
+                    slug: Arc::clone(slug),
+                    state: UsageFetchState::Loading,
+                })
+                .collect::<Vec<_>>(),
+        )));
+        let live: Vec<(Arc<str>, Arc<dyn Provider>)> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                let loaded = s.slot.load();
+                (
+                    Arc::clone(&loaded.model.provider),
+                    Arc::clone(&loaded.provider),
+                )
+            })
+            .collect();
+        let live = Arc::new(live);
         tokio::spawn(async move {
-            let state = match provider.fetch_usage().await {
-                Ok(Some(usage)) => UsageFetchState::Ready(usage),
-                Ok(None) => UsageFetchState::Unsupported,
-                Err(e) => UsageFetchState::Error(e.user_message()),
-            };
-            slot.store(Some(Arc::new(state)));
+            let mut pending = FuturesUnordered::new();
+            for slug in slugs {
+                let live = Arc::clone(&live);
+                pending.push(async move {
+                    let state = provider_quota_for_slug(&live, &slug).await;
+                    (slug, state)
+                });
+            }
+            let mut merged = slot.load_full().map(|v| (*v).clone()).unwrap_or_default();
+            while let Some((slug, state)) = pending.next().await {
+                if let Some(q) = merged.iter_mut().find(|q| q.slug == slug) {
+                    q.state = state;
+                }
+                slot.store(Some(Arc::new(merged.clone())));
+            }
         });
     }
 

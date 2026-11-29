@@ -106,13 +106,13 @@ impl SessionState {
         let (thinking, pending_thinking, fast, pending_fast) =
             clamp(session.meta.thinking.into(), session.meta.fast, &model);
         let token_usage = session.token_usage;
-        let cost = settle_session(&token_usage, session.usage_by_model_mut(), &model, fast);
+        let cost = settle_session(&token_usage, session.usage_by_spec_mut(), &model, fast);
         // Unlike `cost` there is nothing to settle: the list price was
         // recorded per turn and never moves, so resuming just adds the rows
         // back up. Without it a resumed subsidised session reads `$0.000`
         // with no reference figure until the next turn lands.
         let subsidised_list_cost = session
-            .usage_by_model()
+            .usage_by_spec()
             .values()
             .filter_map(|usage| usage.subsidised_list_cost)
             .reduce(|total, cost| total + cost);
@@ -313,6 +313,7 @@ mod tests {
         let mut session = session_with_counters();
         session.add_model_usage(
             UNRESOLVABLE_MODEL,
+            "anthropic",
             session.token_usage.billed(Some(RECORDED_COST)),
         );
         let state = resumed(session, &test_model());
@@ -327,6 +328,7 @@ mod tests {
         let mut session = session_with_counters();
         session.add_model_usage(
             UNRESOLVABLE_MODEL,
+            "anthropic",
             session
                 .token_usage
                 .billed_with_subsidised_list_cost(Some(0.0), Some(RECORDED_LIST_COST)),
@@ -342,6 +344,7 @@ mod tests {
         let mut session = session_with_counters();
         session.add_model_usage(
             UNRESOLVABLE_MODEL,
+            "anthropic",
             session.token_usage.billed(Some(RECORDED_COST)),
         );
         assert_eq!(resumed(session, &test_model()).subsidised_list_cost, None);
@@ -558,14 +561,16 @@ mod tests {
         let mut session = session_with_counters();
         session.add_model_usage(
             UNRESOLVABLE_MODEL,
+            "anthropic",
             session.token_usage.billed(Some(RECORDED_COST)),
         );
 
         let state = resumed(session, &test_model());
 
-        let by_model = state.session.usage_by_model();
+        let by_model = state.session.usage_by_spec();
         assert!(
-            by_model.len() == 1 && by_model.contains_key(UNRESOLVABLE_MODEL),
+            by_model.len() == 1
+                && by_model.contains_key(&format!("anthropic/{UNRESOLVABLE_MODEL}")),
             "{USAGE_REATTRIBUTED}"
         );
     }

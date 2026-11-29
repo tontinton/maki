@@ -2982,6 +2982,7 @@ mod tests {
             message: Message::default(),
             usage,
             model: model.into(),
+            provider: Default::default(),
             cost: Some(cost),
             subsidised_list_cost: None,
             context_size: None,

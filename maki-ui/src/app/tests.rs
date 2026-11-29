@@ -16,6 +16,7 @@ use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::split_layout::MIN_CHAT_ROWS;
+use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{
     BackgroundOutcome, DisplayRole, ExitRequest, NoticeDetail, ToolStatus, buffer_text, key,
     test_model,
@@ -459,6 +460,7 @@ fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEven
         message: Default::default(),
         usage,
         model: model.into(),
+        provider: Default::default(),
         cost,
         subsidised_list_cost: None,
         context_size: None,
@@ -2235,7 +2237,7 @@ fn session_cost_sums_what_each_model_recorded() {
     let stored: f64 = app
         .state
         .session
-        .usage_by_model()
+        .usage_by_spec()
         .values()
         .filter_map(|u| u.cost)
         .sum();
@@ -2267,7 +2269,7 @@ fn reset_session_clears_the_bill_and_the_model_breakdown() {
     app.reset_session();
 
     assert_eq!(app.state.cost, None);
-    assert!(app.state.session.usage_by_model().is_empty());
+    assert!(app.state.session.usage_by_spec().is_empty());
 }
 
 /// `None` is what hides the cost, so an unpriced turn must leave the total
@@ -2293,7 +2295,11 @@ fn resumed_session_keeps_adding_to_the_restored_bill() {
     let mut app = test_app();
     let mut stored = AppSession::new("test-model", "/tmp");
     stored.token_usage = RESTORED_TOKENS;
-    stored.add_model_usage(RESTORED_MODEL, RESTORED_TOKENS.billed(Some(RESTORED_COST)));
+    stored.add_model_usage(
+        RESTORED_MODEL,
+        "anthropic",
+        RESTORED_TOKENS.billed(Some(RESTORED_COST)),
+    );
 
     app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
     assert_eq!(app.state.cost, Some(RESTORED_COST));
@@ -2396,7 +2402,7 @@ fn tool_inside_subagent_chat_gets_its_turn_usage() {
 }
 
 #[test]
-fn turn_complete_accumulates_usage_by_model() {
+fn turn_complete_accumulates_usage_by_spec() {
     let mut app = app_with_subagent();
 
     app.update(agent_msg(turn_complete(
@@ -2423,7 +2429,7 @@ fn turn_complete_accumulates_usage_by_model() {
         None,
     ));
 
-    let by_model = app.state.session.usage_by_model();
+    let by_model = app.state.session.usage_by_spec();
     assert_eq!(by_model.len(), 2);
     let main = &by_model["main-model"];
     assert_eq!(main.input, 100);
@@ -3297,7 +3303,10 @@ fn usage_quota_arriving_in_the_background_owes_a_frame() {
     let slot = Arc::clone(&app.usage_slot);
 
     assert_owes_one_frame(&mut app, || {
-        slot.store(Some(Arc::new(UsageFetchState::Loading)));
+        slot.store(Some(Arc::new(vec![ProviderQuota {
+            slug: "test".into(),
+            state: UsageFetchState::Loading,
+        }])));
     });
 }
 

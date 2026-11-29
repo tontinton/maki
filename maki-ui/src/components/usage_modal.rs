@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 
@@ -24,21 +25,39 @@ use crate::theme;
 
 const TITLE: &str = " Token usage ";
 const PREFIX: &str = "  ";
+const QUOTA_LABEL: &str = "quota";
+const TODAY_LABEL: &str = "today";
+const SESSION_LABEL: &str = "this session";
+/// Marks the provider the session runs on now, so the bare-id fallback and
+/// the selected model's pricing in its section are legible.
+const ACTIVE_MARK: &str = " (active)";
+const SUB_LABEL_GAP: &str = "   ";
+/// Continuation indent aligning quota lines under the value after `quota`.
+const QUOTA_CONT: &str = "          ";
 const MODEL_COL_MIN: usize = 16;
 const NUM_COL: usize = 7;
 const COL_GAP: usize = 2;
-const NO_USAGE_ENDPOINT: &str = "no usage endpoint for this provider";
+const NO_USAGE_ENDPOINT: &str = "no usage endpoint";
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
 
 /// Live provider quota fetch, shared from the event loop. A detached task
 /// drops the answer into the slot, and [`UsageModal::poll`] is what notices.
+#[derive(Clone)]
 pub enum UsageFetchState {
     Loading,
     Ready(ProviderUsage),
     Unsupported,
     Error(String),
+}
+
+/// One provider's quota, keyed by slug, so `/usage` can show a balance for every
+/// provider a session billed, not just the active one.
+#[derive(Clone)]
+pub struct ProviderQuota {
+    pub slug: Arc<str>,
+    pub state: UsageFetchState,
 }
 
 pub struct UsageModalContext<'a> {
@@ -58,7 +77,7 @@ pub struct UsageModalContext<'a> {
 pub struct UsageModal {
     open: bool,
     scroll: ModalScroll,
-    quota: Watch<UsageFetchState>,
+    quota: Watch<Vec<ProviderQuota>>,
 }
 
 impl UsageModal {
@@ -73,7 +92,7 @@ impl UsageModal {
     /// Picks up a finished quota fetch. Nothing wakes the loop when the task
     /// stores its result, so an unpolled modal sits on `Loading` until the
     /// user happens to press a key.
-    pub fn poll(&mut self, slot: &ArcSwapOption<UsageFetchState>) -> Dirty {
+    pub fn poll(&mut self, slot: &ArcSwapOption<Vec<ProviderQuota>>) -> Dirty {
         if !self.open {
             return Dirty::NO;
         }
@@ -153,7 +172,7 @@ impl UsageModal {
 
 fn build_lines(
     ctx: &UsageModalContext,
-    quota: Option<&UsageFetchState>,
+    quotas: Option<&Vec<ProviderQuota>>,
     theme: &crate::theme::Theme,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
@@ -172,58 +191,117 @@ fn build_lines(
         theme,
     )));
 
-    if let Some(state) = quota {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            format!("{PREFIX}{} quota", ctx.model.provider_display_name()),
-            theme.keybind_section,
-        )));
-        lines.extend(quota_lines(state, theme, ctx.clock_format));
-        if let Some(ready) = provider_usage(state)
-            && !ready.by_model_today.is_empty()
-        {
-            let model_w = model_col_width(ready.by_model_today.iter().map(|row| &row.model));
-            lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                format!("{PREFIX}By model (provider, today)"),
-                theme.keybind_section,
-            )));
-            lines.push(Line::from(provider_by_model_header(model_w, theme)));
-            for row in &ready.by_model_today {
-                lines.push(Line::from(provider_by_model_row(row, model_w, fg)));
+    let current = ctx.model.provider.as_ref();
+
+    // One section per provider: the `quota` sub-section lives under the
+    // provider name, the model table follows after a blank line. The provider
+    // comes from the `provider/id` row key; only a provider-less
+    // `add_model_usage` (never a real turn) can leave a slash-less key, which
+    // reads as the current provider's.
+    let mut groups: BTreeMap<&str, Vec<(&String, &StoredTokenUsage)>> = BTreeMap::new();
+    for (id, usage) in ctx.by_model {
+        let provider = id.split_once('/').map_or(current, |(p, _)| p);
+        groups.entry(provider).or_default().push((id, usage));
+    }
+
+    let mut order: Vec<&str> = Vec::new();
+    if let Some(quotas) = quotas {
+        for q in quotas {
+            let slug: &str = &q.slug;
+            if !order.contains(&slug) {
+                order.push(slug);
             }
         }
     }
-
-    if ctx.by_model.is_empty() {
-        return lines;
+    for provider in groups.keys().copied() {
+        if !order.contains(&provider) {
+            order.push(provider);
+        }
     }
+    order.sort_by_key(|provider| provider_display(provider));
 
-    let mut entries: Vec<(&String, &StoredTokenUsage)> = ctx.by_model.iter().collect();
-    entries.sort_by_key(|(_, u)| Reverse(u.total()));
-
-    let model_w = model_col_width(entries.iter().map(|(id, _)| id));
-
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        format!("{PREFIX}Per model"),
-        theme.keybind_section,
-    )));
-    lines.push(Line::from(header_row(model_w, theme)));
-
-    for (id, usage) in entries {
-        let cost = model_cost(id, usage, ctx.model, ctx.fast);
-        lines.push(Line::from(model_row(
-            id,
-            usage,
-            cost,
-            model_w,
-            fg,
-            theme.status_dim,
+    for provider in order {
+        let quota = quotas.and_then(|qs| qs.iter().find(|q| &*q.slug == provider));
+        let rows = groups.get_mut(provider).filter(|rows| !rows.is_empty());
+        if quota.is_none() && rows.is_none() {
+            continue;
+        }
+        let active = provider == current;
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{PREFIX}{}{}",
+                provider_display(provider),
+                if active { ACTIVE_MARK } else { "" }
+            ),
+            theme.keybind_section,
         )));
+
+        if let Some(q) = quota {
+            lines.extend(quota_block(&q.state, theme, ctx.clock_format));
+            if let UsageFetchState::Ready(ready) = &q.state
+                && !ready.by_model_today.is_empty()
+            {
+                let model_w = model_col_width(ready.by_model_today.iter().map(|row| &row.model));
+                lines.push(Line::default());
+                lines.push(sublabel(TODAY_LABEL, theme));
+                lines.push(Line::from(provider_by_model_header(model_w, theme)));
+                for row in &ready.by_model_today {
+                    lines.push(Line::from(provider_by_model_row(row, model_w, fg)));
+                }
+            }
+        }
+
+        let Some(rows) = rows else { continue };
+        rows.sort_by_key(|(_, usage)| Reverse(usage.total()));
+        let model_w = model_col_width(rows.iter().map(|(id, _)| model_display(id)));
+        lines.push(Line::default());
+        lines.push(sublabel(SESSION_LABEL, theme));
+        lines.push(Line::from(header_row(model_w, theme)));
+        for (id, usage) in rows.iter() {
+            let cost = model_cost(id, usage, ctx.model, ctx.fast);
+            lines.push(Line::from(model_row(
+                model_display(id),
+                usage,
+                cost,
+                model_w,
+                fg,
+                theme.status_dim,
+            )));
+        }
     }
 
     lines
+}
+
+/// The provider's quota under its `quota` sub-label: the label rides the
+/// first line, later lines align under the value column.
+fn quota_block(
+    state: &UsageFetchState,
+    theme: &crate::theme::Theme,
+    clock: ClockFormat,
+) -> Vec<Line<'static>> {
+    let mut block = quota_lines(state, theme, clock);
+    if let Some(first) = block.first_mut() {
+        let spans = std::mem::take(&mut first.spans);
+        if let Some(head) = spans.first() {
+            let rest = head.content.strip_prefix(PREFIX).unwrap_or(&head.content);
+            let mut labelled = vec![
+                Span::styled(format!("{PREFIX}{QUOTA_LABEL}"), theme.status_dim),
+                Span::styled(format!("{SUB_LABEL_GAP}{rest}"), head.style),
+            ];
+            labelled.extend(spans.into_iter().skip(1));
+            *first = Line::from(labelled);
+        }
+        for line in block.iter_mut().skip(1) {
+            line.spans.insert(0, Span::raw(QUOTA_CONT));
+        }
+    }
+    block
+}
+
+fn sublabel(name: &str, theme: &crate::theme::Theme) -> Line<'static> {
+    Line::from(Span::styled(format!("{PREFIX}{name}"), theme.status_dim))
 }
 
 fn totals_row(
@@ -291,12 +369,14 @@ fn header_row(model_w: usize, theme: &crate::theme::Theme) -> Vec<Span<'static>>
     ]
 }
 
-fn provider_usage(state: &UsageFetchState) -> Option<&ProviderUsage> {
-    if let UsageFetchState::Ready(usage) = state {
-        Some(usage)
-    } else {
-        None
-    }
+fn provider_display(slug: &str) -> &str {
+    maki_providers::spec::ProviderRegistry::for_slug(slug).map_or(slug, |spec| spec.display_name)
+}
+
+/// A row key is a `provider/id` spec; the section heading already names the
+/// provider, so the row shows just the model half. A legacy bare id shows whole.
+fn model_display(key: &str) -> &str {
+    key.split_once('/').map_or(key, |(_, model)| model)
 }
 
 fn provider_by_model_header(model_w: usize, theme: &crate::theme::Theme) -> Vec<Span<'static>> {
@@ -683,8 +763,97 @@ mod tests {
             .map(|(_, cost)| cost.trim().to_string())
     }
 
-    fn slot(state: UsageFetchState) -> ArcSwapOption<UsageFetchState> {
-        ArcSwapOption::from_pointee(state)
+    /// Rows are keyed by `provider/id`, so the same model served by two
+    /// providers stays in two sections, and a slash-less row (written by a
+    /// provider-less `add_model_usage`, never a real turn) falls back to the
+    /// provider the session runs now.
+    #[test]
+    fn models_group_under_the_provider_that_billed_them() {
+        let model = test_model(); // provider: "anthropic"
+        let by_model = HashMap::from([
+            (
+                "anthropic/current-model".to_string(),
+                stored(Some(RECORDED_COST)),
+            ),
+            (
+                "provider-a/m_alpha".to_string(),
+                stored(Some(RECORDED_COST)),
+            ),
+            ("provider-b/m_beta".to_string(), stored(Some(RECORDED_COST))),
+            ("legacy-model".to_string(), stored(Some(RECORDED_COST))),
+        ]);
+        let ctx = UsageModalContext {
+            total: &TokenUsage::default(),
+            total_cost: None,
+            total_list_cost: None,
+            by_model: &by_model,
+            model: &model,
+            fast: false,
+            clock_format: ClockFormat::Hour24,
+        };
+        let rows = line_texts(&build_lines(&ctx, None, &crate::theme::current()));
+
+        let header = |p: &str| {
+            format!(
+                "{PREFIX}{}{}",
+                provider_display(p),
+                if p == "anthropic" { ACTIVE_MARK } else { "" }
+            )
+        };
+        let headers: Vec<String> = ["anthropic", "provider-a", "provider-b"]
+            .iter()
+            .map(|p| header(p))
+            .collect();
+        let sections: Vec<&String> = rows.iter().filter(|l| headers.contains(l)).collect();
+        assert_eq!(sections.len(), 3, "one section per provider: {rows:?}");
+        assert_eq!(
+            rows.iter()
+                .filter(|l| l.ends_with(ACTIVE_MARK.trim_start()))
+                .count(),
+            1,
+            "only the current provider is marked active: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter().filter(|l| l.ends_with(SESSION_LABEL)).count(),
+            3,
+            "each section's table is labelled with its scope: {rows:?}"
+        );
+
+        let ids = ["current-model", "m_alpha", "m_beta", "legacy-model"];
+        let mut section = String::new();
+        let mut group_of: HashMap<&str, String> = HashMap::new();
+        for line in &rows {
+            if headers.contains(line) {
+                section = line.clone();
+            } else if let Some(id) = ids.iter().copied().find(|id| line.contains(id)) {
+                group_of.insert(id, section.clone());
+            }
+        }
+
+        assert_eq!(group_of.len(), 4, "every row placed: {group_of:?}");
+        assert!(group_of["m_alpha"].contains("provider-a"), "{group_of:?}");
+        assert!(
+            !group_of["m_alpha"].contains("provider-b"),
+            "a row never joins another provider's section: {group_of:?}"
+        );
+        assert!(group_of["m_beta"].contains("provider-b"), "{group_of:?}");
+        assert_eq!(
+            group_of["current-model"],
+            header("anthropic"),
+            "{group_of:?}"
+        );
+        assert_eq!(
+            group_of["legacy-model"],
+            header("anthropic"),
+            "a bare-id row joins the current provider: {group_of:?}",
+        );
+    }
+
+    fn slot(state: UsageFetchState) -> ArcSwapOption<Vec<ProviderQuota>> {
+        ArcSwapOption::from_pointee(vec![ProviderQuota {
+            slug: Arc::from("test"),
+            state,
+        }])
     }
 
     fn render(modal: &mut UsageModal) -> String {
@@ -729,7 +898,10 @@ mod tests {
         assert_eq!(modal.poll(&slot), Dirty::YES, "{OWED}");
         assert_eq!(modal.poll(&slot), Dirty::NO, "{QUIET}");
 
-        slot.store(Some(Arc::new(UsageFetchState::Unsupported)));
+        slot.store(Some(Arc::new(vec![ProviderQuota {
+            slug: Arc::from("test"),
+            state: UsageFetchState::Unsupported,
+        }])));
         assert_eq!(
             modal.poll(&slot),
             Dirty::YES,

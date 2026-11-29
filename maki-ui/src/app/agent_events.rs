@@ -74,7 +74,7 @@ fn fill_missing_subagent_info(chat: &mut Chat, info: &SubagentInfo) {
 }
 
 impl App {
-    fn bill(&mut self, chat_idx: usize, model: &str, usage: StoredTokenUsage) {
+    fn bill(&mut self, chat_idx: usize, model: &str, provider: &str, usage: StoredTokenUsage) {
         self.state.token_usage += TokenUsage::from(usage);
         add_cost(&mut self.state.cost, usage.cost);
         add_cost(&mut self.chats[chat_idx].cost, usage.cost);
@@ -86,7 +86,9 @@ impl App {
             &mut self.chats[chat_idx].list_cost,
             usage.subsidised_list_cost,
         );
-        self.state.session_mut().add_model_usage(model, usage);
+        self.state
+            .session_mut()
+            .add_model_usage(model, provider, usage);
     }
 
     /// Run-scoped delivery for the tab's own agent: restore snapshots go to
@@ -341,6 +343,7 @@ impl App {
             self.bill(
                 chat_idx,
                 &tc.model,
+                &tc.provider,
                 tc.usage
                     .billed_with_subsidised_list_cost(tc.cost, tc.subsidised_list_cost),
             );

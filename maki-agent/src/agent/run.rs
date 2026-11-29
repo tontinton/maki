@@ -1066,6 +1066,7 @@ impl<'h> Agent<'h> {
                 message: response.message.clone(),
                 usage: response.usage,
                 model: self.model.id.clone(),
+                provider: Arc::clone(&self.model.provider),
                 cost,
                 subsidised_list_cost: self
                     .model

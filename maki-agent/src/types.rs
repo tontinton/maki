@@ -1179,6 +1179,12 @@ pub struct TurnCompleteEvent {
     pub message: Message,
     pub usage: TokenUsage,
     pub model: String,
+    /// The provider slug that served the turn. `model` is a bare id with no
+    /// provider in it, so a provider reached only in earlier turns could not be
+    /// named without this. Additive (`Serialize`-only event); empty when a
+    /// fixture never set it.
+    #[serde(default)]
+    pub provider: Arc<str>,
     #[serde(skip)]
     pub cost: Option<f64>,
     /// What the same turn would have cost at the provider's published list
