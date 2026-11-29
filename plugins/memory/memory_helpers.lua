@@ -6,6 +6,7 @@ M.CAP_HINT_REWRITE = "rewrite the memory to fit under the cap"
 M.CAP_HINT_NARROW = "narrow tags or read files by path"
 M.CAP_HINT_FILTER = "filter `list` by `tags`"
 M.NO_MEMORIES_MSG = "No memories yet."
+M.TAGS_FROM_STEM = "none, indexed under the filename stem"
 
 local MAX_TAG_LEN = 64
 local MAX_REJECT_DISPLAY = 64
@@ -19,8 +20,19 @@ local UNREADABLE_PREFIX = "warning: unreadable memory files: "
 local EDIT_HINT = "Notes are plain files; to change one, use `edit` on "
 local NO_MATCH_MSG = "no memory files matched any of the given tags; use `list` to see available tags"
 local PRUNE_ADVISORY = "Consider removing or consolidating stale memories to stay under " .. M.MAX_TAGS .. " tags."
+local APPEND_TAGS_KEPT =
+  "kept the tags the memory already has: `tags` and any frontmatter in `content` only head a new memory, and `write` retags one"
+local function append_over_cap(path, size)
+  return "appending to "
+    .. path
+    .. " would make it "
+    .. size
+    .. " bytes, over the "
+    .. M.MAX_FILE_BYTES
+    .. " byte cap: condense it with `write` or start a new memory"
+end
 
-local COMMANDS = { "list", "read", "write", "delete" }
+local COMMANDS = { "list", "read", "write", "append", "delete" }
 local VALID_COMMANDS = {}
 for _, c in ipairs(COMMANDS) do
   VALID_COMMANDS[c] = true
@@ -50,7 +62,7 @@ function M.project_id(path)
   return base .. "-" .. M.fnv1a_64(path)
 end
 
-function M.safe_resolve(memories_dir, relative: string?)
+function M.safe_resolve(memories_dir, relative: string?): (string?, string?)
   if not relative or relative == "" then
     return nil, "path is required"
   end
@@ -65,7 +77,7 @@ function M.safe_resolve(memories_dir, relative: string?)
   if resolved:sub(1, #prefix) ~= prefix then
     return nil, "path traversal outside memories directory is not allowed"
   end
-  return resolved
+  return resolved, nil
 end
 
 local function file_entries(dir)
@@ -160,12 +172,12 @@ function M.validate_input(input, dir)
     if not has_path and not has_tags then
       return "'path' or 'tags' is required for read"
     end
-  elseif cmd == "write" then
+  elseif cmd == "write" or cmd == "append" then
     if not has_path then
-      return "'path' is required for write"
+      return "'path' is required for " .. cmd
     end
     if not input.content then
-      return "'content' is required for write"
+      return "'content' is required for " .. cmd
     end
   elseif cmd == "delete" then
     if not has_path then
@@ -443,6 +455,23 @@ function M.take_frontmatter(content)
   end
 end
 
+-- A frontmatter block in `content` is honoured but worth teaching around, so the
+-- result says where the tags went instead of leaving that to guesswork.
+function M.advisory_suffix(note, stripped, adopted)
+  local parts = {}
+  if note then
+    parts[#parts + 1] = note
+  end
+  if stripped then
+    if adopted then
+      parts[#parts + 1] = "used the tags from the frontmatter in `content`. Pass `tags` instead"
+    else
+      parts[#parts + 1] = "removed the frontmatter from `content`. The `tags` argument is what tags a note"
+    end
+  end
+  return #parts > 0 and (". " .. table.concat(parts, ". ")) or ""
+end
+
 function M.cap_read_output(s, hint, ctx)
   if (ctx and ctx:output_mode() == "full") or #s <= M.MAX_FILE_BYTES then
     return s
@@ -468,6 +497,87 @@ function M.validate_write_size(content)
       .. "); split the memory or trim to stay under the cap"
   end
   return nil
+end
+
+-- A running note grows by delta: `append` keeps the model from re-sending what is
+-- already on disk, which is where a `write`-only update loop spends its tokens.
+-- An existing note keeps its own header, so `tags` only heads a note that does not
+-- exist yet, and the reply names the tags the note ends up with either way.
+function M.append_note(dir, path, content, tags)
+  local file_path, err = M.safe_resolve(dir, path)
+  if not file_path then
+    return nil, err
+  end
+  local inline_tags, body, stripped = M.take_frontmatter(content)
+  local size_err = M.validate_write_size(body)
+  if size_err then
+    return nil, size_err
+  end
+  local _, mkdir_err = maki.fs.mkdir(dir, { parents = true })
+  if mkdir_err then
+    return nil, "append error: " .. mkdir_err
+  end
+
+  -- Reading the note costs the model nothing, and it is the only way to land the
+  -- delta on a line of its own: `write` trims the body it stores, so a note can
+  -- well end without a newline.
+  local on_disk = maki.fs.read(file_path)
+  local explicit = tags and #tags > 0
+  local wanted = explicit and tags or inline_tags
+  local head = ""
+  local note
+  local tagstr
+  local chunk = body
+  if on_disk then
+    local kept = M.take_frontmatter(on_disk)
+    tagstr = kept and #kept > 0 and table.concat(kept, ", ") or M.TAGS_FROM_STEM
+    if wanted then
+      -- The header on disk stays, so the only thing worth saying is that this
+      -- call's tags went nowhere, whatever shape they arrived in.
+      note = APPEND_TAGS_KEPT
+      stripped = false
+    end
+    if not on_disk:find("\n$") then
+      chunk = "\n" .. chunk
+    end
+  else
+    local normalized, tag_err, tag_note = M.validate_write_tags(wanted or {})
+    if tag_err then
+      return nil, tag_err
+    end
+    head = M.encode_frontmatter(normalized)
+    note = tag_note
+    tagstr = #normalized > 0 and table.concat(normalized, ", ") or M.TAGS_FROM_STEM
+  end
+  if not chunk:find("\n$") then
+    chunk = chunk .. "\n"
+  end
+
+  -- `read` keeps the head and cuts the tail, so a note grown past the cap would
+  -- hide its newest appends from every later session. Refuse the delta instead
+  -- and leave the note as it is, the same way `write` refuses an over-cap body.
+  local size = (on_disk and #on_disk or 0) + #head + #chunk
+  if size > M.MAX_FILE_BYTES then
+    return nil, append_over_cap(path, size)
+  end
+
+  local ok, append_err = maki.fs.append(file_path, head .. chunk)
+  if not ok then
+    return nil, "append error: " .. tostring(append_err)
+  end
+
+  local out = "appended "
+    .. path
+    .. " ("
+    .. (on_disk and "now " or "created, ")
+    .. size
+    .. " bytes; tags: "
+    .. tagstr
+    .. ")"
+  return {
+    llm_output = out .. M.advisory_suffix(note, stripped, not explicit and inline_tags ~= nil),
+    body = body,
+  }
 end
 
 function M.format_read_entry(name, size, content)

@@ -117,21 +117,6 @@ end
 
 -- A frontmatter block in `content` is honoured but worth teaching around, so the
 -- result says where the tags went instead of leaving that to guesswork.
-local function advisory_suffix(note, stripped, adopted)
-  local parts = {}
-  if note then
-    parts[#parts + 1] = note
-  end
-  if stripped then
-    if adopted then
-      parts[#parts + 1] = "used the tags from the frontmatter in `content`. Pass `tags` instead"
-    else
-      parts[#parts + 1] = "removed the frontmatter from `content`. The `tags` argument is what tags a note"
-    end
-  end
-  return #parts > 0 and (". " .. table.concat(parts, ". ")) or ""
-end
-
 local function cmd_write(path, content, tags, dir, ctx)
   local file_path, err = helpers.safe_resolve(dir, path)
   if not file_path then
@@ -162,11 +147,22 @@ local function cmd_write(path, content, tags, dir, ctx)
     llm_output = "wrote "
       .. path
       .. " (tags: "
-      .. (#normalized > 0 and table.concat(normalized, ", ") or "none, indexed under the filename stem")
+      .. (#normalized > 0 and table.concat(normalized, ", ") or helpers.TAGS_FROM_STEM)
       .. ")"
-      .. advisory_suffix(note, stripped, adopted),
+      .. helpers.advisory_suffix(note, stripped, adopted),
     body = render_content(body, path, ctx),
   }
+end
+
+-- A running note grows by delta, so `append` never asks the model to re-send what
+-- is already on it. The reply view shows the delta, not the whole note.
+local function cmd_append(path, content, tags, dir, ctx)
+  local res, err = helpers.append_note(dir, path, content, tags)
+  if not res then
+    return nil, err
+  end
+  res.body = render_content(res.body, path, ctx)
+  return res
 end
 
 local function cmd_delete(path, dir)
@@ -199,6 +195,7 @@ maki.api.register_tool({
     .. "- Notes are retrieved by tag; reuse the tags from your system prompt when they fit.\n"
     .. "- Save important context before compaction or to build up project knowledge.\n"
     .. "- Keep entries concise and current. Delete outdated information.\n"
+    .. "- `append` adds to a note without reading it back or resending what is on it; `write` condenses or replaces a note.\n"
     .. "- Notes are plain files; `list` and `read` report the dir, so use the edit tool on `<dir>/<name>` for targeted changes.",
 
   schema = {
@@ -206,11 +203,12 @@ maki.api.register_tool({
     properties = {
       command = {
         type = "string",
-        enum = { "list", "read", "write", "delete" },
-        hint = "memory has no search or append. Use list or read with tags to find an entry, then write it back with the new content.",
+        enum = { "list", "read", "write", "append", "delete" },
+        hint = "memory has no search. Use list or read with tags to find an entry, then write it back with the new content.",
         description = "- `list`: tag-grouped index, no bodies; optional `tags`.\n"
           .. "- `read`: one body by `path`, or collated bodies by `tags`.\n"
           .. "- `write`: create/overwrite `path` with `content`; optional `tags`.\n"
+          .. "- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.\n"
           .. "- `delete`: `path`.",
         required = true,
       },
@@ -218,11 +216,14 @@ maki.api.register_tool({
         type = "string",
         description = "Relative path, e.g. 'architecture.md'.",
       },
-      content = { type = "string", description = "Body for write. Tags go in `tags`. Never include frontmatter." },
+      content = {
+        type = "string",
+        description = "Body for write or append. Tags go in `tags`. Never include frontmatter.",
+      },
       tags = {
         type = "array",
         items = { type = "string" },
-        description = "snake_case tags. Filter for list/read; assigned on write (defaults to filename stem).",
+        description = "snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem).",
       },
     },
   },
@@ -238,7 +239,7 @@ maki.api.register_tool({
   end,
 
   restore = function(input, output, _is_error, ctx)
-    local content = (input.command == "write" and input.content) or output
+    local content = ((input.command == "write" or input.command == "append") and input.content) or output
     return render_content(content, input.path or "memory.md", ctx)
   end,
 
@@ -267,6 +268,8 @@ maki.api.register_tool({
       end
     elseif cmd == "write" then
       result, err = cmd_write(input.path, input.content, input.tags, dir, ctx)
+    elseif cmd == "append" then
+      result, err = cmd_append(input.path, input.content, input.tags, dir, ctx)
     elseif cmd == "delete" then
       result, err = cmd_delete(input.path, dir)
     end
