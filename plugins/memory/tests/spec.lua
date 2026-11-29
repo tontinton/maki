@@ -17,6 +17,7 @@ local cap_read_output = h.cap_read_output
 local validate_write_tags = h.validate_write_tags
 local validate_write_size = h.validate_write_size
 local validate_input = h.validate_input
+local append_note = h.append_note
 
 local NO_MATCH_MSG = "no memory files matched any of the given tags; use `list` to see available tags"
 local FULL_CTX = {
@@ -673,6 +674,7 @@ case("validate_input", function()
     { command = "read", path = "a.md" },
     { command = "write", path = "a.md", content = "x" },
     { command = "write", path = "a.md", content = "x", tags = {} },
+    { command = "append", path = "a.md", content = "x" },
     { command = "delete", path = "a.md" },
   }
   for i, input in ipairs(ok_inputs) do
@@ -686,12 +688,73 @@ case("validate_input", function()
     { { command = "read", tags = "auth" }, "must be an array" },
     { { command = "write" }, "path" },
     { { command = "write", path = "a.md" }, "content" },
+    { { command = "append" }, "path" },
+    { { command = "append", path = "a.md" }, "content" },
     { { command = "delete" }, "path" },
   }
   for _, v in ipairs(bad) do
     local err = validate_input(v[1])
     assert(err and err:find(v[2]), "expected error matching '" .. v[2] .. "', got: " .. tostring(err))
   end
+end)
+
+local ONE_TAG = encode_frontmatter({ "auth" })
+
+case_tmp("append_note_creates_a_note_then_adds_to_it", function(dir)
+  local res, err = append_note(dir, "log.md", "## first\n", { "auth" })
+  eq(err, nil, "create")
+  assert(res.llm_output:find("^appended log%.md %(created, %d+ bytes; tags: auth%)"), res.llm_output)
+
+  res, err = append_note(dir, "log.md", "## second\n")
+  eq(err, nil, "append")
+  assert(res.llm_output:find("^appended log%.md %(now %d+ bytes; tags: auth%)"), res.llm_output)
+
+  eq(
+    maki.fs.read(maki.fs.joinpath(dir, "log.md")),
+    ONE_TAG .. "## first\n## second\n",
+    "one header, both bodies in order"
+  )
+end)
+
+case_tmp("append_note_keeps_the_header_of_an_existing_note", function(dir)
+  write_mem(dir, "log.md", { "auth" }, "one\n")
+  local res = append_note(dir, "log.md", "two\n", { "sessions" })
+  assert(res.llm_output:find("kept the tags", 1, true), res.llm_output)
+  eq(maki.fs.read(maki.fs.joinpath(dir, "log.md")), ONE_TAG .. "one\ntwo\n", "retagging is write's")
+end)
+
+case_tmp("append_note_peels_a_frontmatter_block_off_content", function(dir)
+  write_mem(dir, "log.md", { "auth" }, "one\n")
+  local res = append_note(dir, "log.md", "---\ntags:\n  - net\n---\ntwo\n")
+  assert(res.llm_output:find("kept the tags", 1, true), res.llm_output)
+  eq(maki.fs.read(maki.fs.joinpath(dir, "log.md")), ONE_TAG .. "one\ntwo\n", "the inline header never reaches the body")
+end)
+
+case_tmp("append_note_lands_the_delta_on_a_line_of_its_own", function(dir)
+  -- `write` trims the body it stores, so this note has no closing newline.
+  maki.fs.write(maki.fs.joinpath(dir, "log.md"), ONE_TAG .. "one")
+  append_note(dir, "log.md", "two")
+  eq(maki.fs.read(maki.fs.joinpath(dir, "log.md")), ONE_TAG .. "one\ntwo\n", "both newlines were added")
+end)
+
+case_tmp("append_note_refuses_deltas_that_would_outgrow_the_read_cap", function(dir)
+  local seed = string.rep("x", h.MAX_FILE_BYTES - 2)
+  maki.fs.write(maki.fs.joinpath(dir, "big.md"), seed)
+  local res, err = append_note(dir, "big.md", "more\n")
+  assert(res == nil, "an over-cap append must not report success")
+  assert(err:find("over the " .. h.MAX_FILE_BYTES .. " byte cap", 1, true), err)
+  assert(err:find("condense it with `write`", 1, true), err)
+  eq(maki.fs.read(maki.fs.joinpath(dir, "big.md")), seed, "the note is left unchanged")
+end)
+
+case_tmp("append_note_refuses_any_delta_on_a_note_already_over_the_cap", function(dir)
+  -- The unknown-command hint sends models to `edit`, so a note can end up over
+  -- the cap without ever going through `write`.
+  local seed = string.rep("x", h.MAX_FILE_BYTES + 100)
+  maki.fs.write(maki.fs.joinpath(dir, "fat.md"), seed)
+  local res, err = append_note(dir, "fat.md", "one")
+  assert(res == nil and err:find("byte cap", 1, true), "even one byte is refused: " .. tostring(err))
+  eq(maki.fs.read(maki.fs.joinpath(dir, "fat.md")), seed, "the note is left unchanged")
 end)
 
 case("unknown_command_points_at_the_edit_tool", function()

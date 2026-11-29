@@ -257,10 +257,10 @@ Persistent, project-scoped scratchpad for learnings, patterns, decisions, and go
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create/overwrite `path` with `content`; optional `tags`.<br>- `delete`: `path`. |
-| `content` | string | no | Body for write. Tags go in `tags`. Never include frontmatter. |
+| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create/overwrite `path` with `content`; optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.<br>- `delete`: `path`. |
+| `content` | string | no | Body for write or append. Tags go in `tags`. Never include frontmatter. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
-| `tags` | array | no | snake_case tags. Filter for list/read; assigned on write (defaults to filename stem). |
+| `tags` | array | no | snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem). |
 
 ### `skill` {#skill}
 
