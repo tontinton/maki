@@ -103,6 +103,7 @@ declare maki: {
   },
   interpreter: {
     run: @checked (code: string, opts: any) -> (any, string?),
+    session: @checked (opts: any) -> (any),
   },
   json: {
     encode: @checked (value: any) -> (string?, string?),

@@ -25,6 +25,10 @@
 //! guardrail against runaway agent code, not a security boundary. Once
 //! monty ships `set_memory_probe` (pydantic/monty#740) the counter becomes
 //! thread-local and the sharing and rebasing go away.
+//!
+//! A session keeps its globals between runs, so each scope also counts what
+//! its own thread leaves allocated. The next run of that session starts with
+//! those bytes already on its bill.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -37,17 +41,30 @@ use monty_types::{BASELINE_MEMORY, LIVE_MEMORY};
 static ALLOC: CountingAllocator = CountingAllocator;
 
 thread_local! {
-    static IN_SANDBOX: Cell<bool> = const { Cell::new(false) };
+    /// `Some` while the thread holds a [`SandboxScope`]: the bytes its session
+    /// has left allocated. Signed, because the thread also frees blocks it was
+    /// never charged for.
+    static KEPT: Cell<Option<isize>> = const { Cell::new(None) };
 }
 
 struct CountingAllocator;
 
-fn in_sandbox() -> bool {
-    IN_SANDBOX.try_with(Cell::get).unwrap_or(false)
+fn signed(size: usize) -> isize {
+    isize::try_from(size).unwrap_or(isize::MAX)
+}
+
+/// Whether the thread is in a scope, which is also when the bytes count.
+fn track(delta: isize) -> bool {
+    KEPT.try_with(|kept| {
+        kept.get()
+            .map(|bytes| kept.set(Some(bytes.saturating_add(delta))))
+            .is_some()
+    })
+    .unwrap_or(false)
 }
 
 fn charge(size: usize) {
-    if in_sandbox() {
+    if track(signed(size)) {
         LIVE_MEMORY.fetch_add(size, Relaxed);
     }
 }
@@ -56,7 +73,7 @@ fn charge(size: usize) {
 /// (allocated outside the scope), and wrapping below zero would read as a
 /// huge live count and trip the limit instantly.
 fn refund(size: usize) {
-    if in_sandbox() {
+    if track(-signed(size)) {
         let _ = LIVE_MEMORY.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(size)));
     }
 }
@@ -92,23 +109,31 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ACTIVE_SCOPES: AtomicUsize = AtomicUsize::new(0);
 
 /// Marks the current thread as the interpreter's for the scope's lifetime.
-/// The first live scope rebases the counters so the run starts from zero;
-/// later ones join its budget rather than forgiving it their usage.
+/// The first live scope rebases the counters so the run starts from the
+/// `kept` bytes of its session; later ones join its budget rather than
+/// forgiving it their usage.
 pub(crate) struct SandboxScope;
 
 impl SandboxScope {
-    pub(crate) fn enter() -> Self {
+    pub(crate) fn enter(kept: usize) -> Self {
         if ACTIVE_SCOPES.fetch_add(1, Relaxed) == 0 {
-            BASELINE_MEMORY.store(LIVE_MEMORY.load(Relaxed), Relaxed);
+            let live = LIVE_MEMORY.load(Relaxed);
+            BASELINE_MEMORY.store(live.saturating_sub(kept), Relaxed);
         }
-        IN_SANDBOX.set(true);
+        KEPT.set(Some(signed(kept)));
         SandboxScope
+    }
+
+    pub(crate) fn kept(&self) -> usize {
+        KEPT.get()
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .unwrap_or(0)
     }
 }
 
 impl Drop for SandboxScope {
     fn drop(&mut self) {
-        IN_SANDBOX.set(false);
+        KEPT.set(None);
         ACTIVE_SCOPES.fetch_sub(1, Relaxed);
     }
 }
