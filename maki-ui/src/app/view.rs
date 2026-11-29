@@ -218,8 +218,7 @@ impl App {
     }
 
     fn render_background(&self, frame: &mut Frame) {
-        let bg =
-            Block::default().style(ratatui::style::Style::new().bg(theme::current().background));
+        let bg = Block::new().style(ratatui::style::Style::new().bg(theme::current().background));
         bg.render(frame.area(), frame.buffer_mut());
     }
 
@@ -271,7 +270,7 @@ impl App {
                 layout.bottom_area
             };
             let hint = Line::from(Span::styled(NO_INPUT_TAB_HINT, theme::current().tool_dim));
-            let sep = Block::default()
+            let sep = Block::new()
                 .borders(Borders::TOP)
                 .border_style(self.separator_style())
                 .title_top(hint.right_aligned());

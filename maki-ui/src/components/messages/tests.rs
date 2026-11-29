@@ -3538,7 +3538,7 @@ fn scrollbar_sits_on_the_theme_window_background() {
     terminal
         .draw(|f| {
             ratatui::widgets::Widget::render(
-                ratatui::widgets::Block::default()
+                ratatui::widgets::Block::new()
                     .style(ratatui::style::Style::new().bg(crate::theme::current().background)),
                 f.area(),
                 f.buffer_mut(),

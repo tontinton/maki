@@ -14,7 +14,7 @@ use crate::theme;
 use maki_providers::format_tokens;
 use notify::{Config, Error, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -348,7 +348,7 @@ impl StatusBar {
 
         frame.render_widget(Paragraph::new(Line::from(left_spans)), left_area);
         frame.render_widget(
-            Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+            Paragraph::new(Line::from(right_spans)).right_aligned(),
             right_area,
         );
     }

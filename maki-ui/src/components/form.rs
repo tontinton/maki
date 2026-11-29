@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 
 pub(crate) const FORM_WRAP: Wrap = Wrap { trim: false };
 
@@ -16,8 +16,7 @@ pub(crate) fn render_form(
     lines: Vec<Line<'static>>,
     scroll: (u16, u16),
 ) -> Rect {
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(t.panel_border)
         .title_top(Line::from(title.to_string()).left_aligned())
