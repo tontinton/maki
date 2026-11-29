@@ -4041,7 +4041,7 @@ A Python sandbox that keeps its globals between runs. Create one with `maki.inte
 Session:kept_bytes()
 ```
 
-How many bytes the globals hold, which is what every later run starts with on its memory bill. The count is rough: memory a tool result brought in is partly missed.
+How many bytes the globals hold, which is what every later run starts with on its memory bill. The count is approximate.
 
 **Returns:** (`integer?`) Bytes kept, or nil while a run has the session.
 

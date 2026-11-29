@@ -55,8 +55,7 @@ holds it.",
         name: "kept_bytes",
         args: "",
         desc: "How many bytes the globals hold, which is what every later \
-run starts with on its memory bill. The count is rough: memory a tool result \
-brought in is partly missed.",
+run starts with on its memory bill. The count is approximate.",
         params: &[],
         returns: "(integer?) Bytes kept, or nil while a run has the session.",
         guard: None,

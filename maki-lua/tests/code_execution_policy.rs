@@ -52,6 +52,8 @@ const OVER_LIMIT_ALLOC: &str = "big = [0] * 10_000_000";
 /// About 61 MB, past the share of the default 128 MB limit that warns.
 const OVER_WARN_SHARE_ALLOC: &str = "big = [0] * 4_000_000";
 const KEPT_NOTE_SUBSTR: &str = "MB of the 128 MB memory limit";
+const NESTED_RUN: &str = "nested_run";
+const SEPARATE_SANDBOX_NOTE_SUBSTR: &str = "ran in a separate one";
 const AGENT_SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
 const SUBAGENT_TASK: &str = "sub-1";
 const CODE_EXECUTION: &str = "code_execution";
@@ -152,6 +154,19 @@ maki.api.register_tool({{
             if d.name == "{CODE_EXECUTION}" then return d.description end
         end
         return {{ llm_output = "{CODE_EXECUTION} missing", is_error = true }}
+    end,
+}})
+maki.api.register_tool({{
+    name = "{NESTED_RUN}",
+    description = "runs a script while the calling script still has the sandbox",
+    audiences = {{ "main", "interpreter" }},
+    schema = {{
+        type = "object",
+        required = {{ "code" }},
+        properties = {{ code = {{ type = "string" }} }},
+    }},
+    handler = function(input, ctx)
+        return maki.agent.call_tool(ctx, "{CODE_EXECUTION}", {{ code = input.code }})
     end,
 }})
 maki.api.register_tool({{
@@ -559,6 +574,14 @@ fn a_typo_in_a_sandbox_with_globals_gets_no_lost_globals_hint() {
 fn a_run_says_when_the_globals_fill_the_sandbox(code: &str, noted: bool) {
     let out = run_after("kept = 41", code, in_session).expect("the run fits");
     assert_eq!(out.contains(KEPT_NOTE_SUBSTR), noted, "got: {out}");
+}
+
+#[test]
+fn a_run_that_overlaps_another_says_it_kept_nothing() {
+    let code = format!("print(await {NESTED_RUN}(code='shadow = 1'))\nprint(kept)");
+    let out = run_after("kept = 41", &code, in_session).expect("both runs succeed");
+    assert!(out.contains(SEPARATE_SANDBOX_NOTE_SUBSTR), "got: {out}");
+    assert!(out.ends_with("41"), "got: {out}");
 }
 
 #[test]

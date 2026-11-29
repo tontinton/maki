@@ -22,7 +22,7 @@ use monty_types::{
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::alloc::SandboxScope;
+use crate::alloc::{self, SandboxScope};
 use crate::convert::{json_to_monty, monty_to_json};
 use crate::disk::{self, Cleared};
 use crate::error::InterpreterError;
@@ -108,16 +108,18 @@ struct StreamingWriter<'a> {
 
 impl PrintWriterCallback for StreamingWriter<'_> {
     fn stdout_write(&mut self, output: Cow<'_, str>) -> Result<(), MontyException> {
-        self.buffer.push_str(&output);
+        alloc::host(|| self.buffer.push_str(&output));
         Ok(())
     }
 
     fn stdout_push(&mut self, ch: char) -> Result<(), MontyException> {
-        self.buffer.push(ch);
-        if ch == '\n' {
-            (self.on_line)(&self.buffer[self.flushed_pos..]);
-            self.flushed_pos = self.buffer.len();
-        }
+        alloc::host(|| {
+            self.buffer.push(ch);
+            if ch == '\n' {
+                (self.on_line)(&self.buffer[self.flushed_pos..]);
+                self.flushed_pos = self.buffer.len();
+            }
+        });
         Ok(())
     }
 }
@@ -160,8 +162,7 @@ impl Session {
         }
     }
 
-    /// What the globals hold, as far as the allocator saw it: memory a tool
-    /// result brought in from another thread is missing.
+    /// What the globals hold, as closely as the allocator can tell.
     pub fn kept_bytes(&self) -> usize {
         self.kept_bytes
     }
@@ -253,15 +254,15 @@ impl Session {
         let (repl, result) = driver.run(repl, script);
         // Monty never frees what a statement was building when the limit
         // hit, and nothing in the sandbox can reach it to free it later.
-        match result {
-            Err(InterpreterError::OutOfMemory(_)) => drop(repl),
-            _ => self.repl = repl,
-        }
-        if let Some(sandbox) = &sandbox {
-            self.kept_bytes = sandbox.kept();
-        }
+        self.kept_bytes = match result {
+            Err(InterpreterError::OutOfMemory(_)) => 0,
+            _ => {
+                self.repl = repl;
+                sandbox.as_ref().map_or(0, SandboxScope::kept)
+            }
+        };
         // CPython closes open files when a script dies, so their writes land even then.
-        match (result, driver.host.flush_all()) {
+        match (result, alloc::host(|| driver.host.flush_all())) {
             (result, Ok(())) => result,
             (Ok(_), Err(e)) => Err(e),
             (Err(e), Err(flush_err)) => {
@@ -330,8 +331,9 @@ impl Driver<'_, '_> {
         loop {
             step = match step {
                 Ok(ReplProgress::Complete { repl, value }) => {
-                    let output =
-                        (value != MontyObject::none()).then(|| monty_to_json(value.as_ref()));
+                    let output = alloc::host(|| {
+                        (value != MontyObject::none()).then(|| monty_to_json(value.as_ref()))
+                    });
                     return (repl, Ok(output));
                 }
                 Ok(suspended) => self.resume(suspended),
@@ -344,18 +346,20 @@ impl Driver<'_, '_> {
         match suspended {
             ReplProgress::Complete { .. } => Ok(suspended),
             ReplProgress::FunctionCall(call) => {
-                let name = call.function_name.clone();
-                let args_json: Vec<Value> = call.args.args().map(monty_to_json).collect();
-                let kwargs_json: Vec<(String, Value)> = call
-                    .args
-                    .kwargs()
-                    .map(|(k, v)| (k.to_string(), monty_to_json(v)))
-                    .collect();
+                let (name, args, kwargs) = alloc::host(|| {
+                    let args: Vec<Value> = call.args.args().map(monty_to_json).collect();
+                    let kwargs: Vec<(String, Value)> = call
+                        .args
+                        .kwargs()
+                        .map(|(k, v)| (k.to_string(), monty_to_json(v)))
+                        .collect();
+                    (call.function_name.clone(), args, kwargs)
+                });
 
                 debug!(
                     function = %name,
-                    num_args = args_json.len(),
-                    num_kwargs = kwargs_json.len(),
+                    num_args = args.len(),
+                    num_kwargs = kwargs.len(),
                     "interpreter: function call"
                 );
 
@@ -367,29 +371,29 @@ impl Driver<'_, '_> {
                 };
                 if self.resolver.is_some() {
                     let call_id = call.call_id;
-                    self.pending_calls.insert(
-                        call_id,
-                        PendingCall {
+                    alloc::host(|| {
+                        self.pending_calls.insert(
                             call_id,
-                            name,
-                            args: args_json,
-                            kwargs: kwargs_json,
-                        },
-                    );
+                            PendingCall {
+                                call_id,
+                                name,
+                                args,
+                                kwargs,
+                            },
+                        )
+                    });
                     return Ok(call.resume_pending(self.print_writer.reborrow())?);
                 }
-                let result = self.host.flush_all().and_then(|()| {
-                    tool_fn(&name, args_json, kwargs_json).map_err(|message| {
-                        InterpreterError::ToolCall {
+                let result = alloc::host(|| {
+                    self.host.flush_all().and_then(|()| {
+                        tool_fn(&name, args, kwargs).map_err(|message| InterpreterError::ToolCall {
                             tool: name.clone(),
                             message,
-                        }
+                        })
                     })
                 });
                 match result {
-                    Ok(value) => {
-                        Ok(call.resume(json_to_monty(value), self.print_writer.reborrow())?)
-                    }
+                    Ok(value) => Ok(call.resume(adopted(value), self.print_writer.reborrow())?),
                     Err(error) => Err(Stopped::new(call.into_repl(), error)),
                 }
             }
@@ -413,7 +417,12 @@ impl Driver<'_, '_> {
                 // Taking the call out still moves a big write rather than
                 // copying it, and `resume` never looks at the placeholder.
                 let os_call = mem::replace(&mut call.function_call, OsFunctionCall::GetEnviron);
-                match self.host.serve(os_call) {
+                if let OsFunctionCall::WriteText(write) | OsFunctionCall::AppendText(write) =
+                    &os_call
+                {
+                    alloc::release(write.data.len());
+                }
+                match alloc::host(|| self.host.serve(os_call)) {
                     Ok(answer) => Ok(call.resume(answer, self.print_writer.reborrow())?),
                     Err(error) => Err(Stopped::new(call.into_repl(), error)),
                 }
@@ -425,13 +434,15 @@ impl Driver<'_, '_> {
                     return Err(Stopped::new(state.into_repl(), unsupported));
                 };
 
-                let batch: Vec<PendingCall> = state
-                    .pending_call_ids()
-                    .iter()
-                    .filter_map(|id| self.pending_calls.remove(id))
-                    .collect();
-
-                let resolved = match self.host.flush_all().and_then(|()| resolver(batch)) {
+                let resolved = alloc::host(|| {
+                    let batch: Vec<PendingCall> = state
+                        .pending_call_ids()
+                        .iter()
+                        .filter_map(|id| self.pending_calls.remove(id))
+                        .collect();
+                    self.host.flush_all().and_then(|()| resolver(batch))
+                });
+                let resolved = match resolved {
                     Ok(resolved) => resolved,
                     Err(error) => return Err(Stopped::new(state.into_repl(), error)),
                 };
@@ -439,7 +450,7 @@ impl Driver<'_, '_> {
                 let results: Vec<(u32, ExtFunctionResult)> = resolved
                     .into_iter()
                     .map(|(id, result)| match result {
-                        Ok(val) => (id, ExtFunctionResult::Return(json_to_monty(val))),
+                        Ok(val) => (id, ExtFunctionResult::Return(adopted(val))),
                         Err(msg) => (
                             id,
                             ExtFunctionResult::Error(MontyException::new(
@@ -454,6 +465,14 @@ impl Driver<'_, '_> {
             }
         }
     }
+}
+
+/// A tool result was built on another thread, so no allocation charged the
+/// sandbox for it, yet it is the sandbox that keeps it. Tools answer with
+/// text, which is all that is counted.
+fn adopted(result: Value) -> MontyObject {
+    alloc::adopt(result.as_str().map_or(0, str::len));
+    json_to_monty(result)
 }
 
 /// Keeps what the script writes with `open()` and `pathlib` in memory until
@@ -611,7 +630,10 @@ impl OsHost<'_> {
         if let Some(index) = self.pending.iter().position(|w| same_file(&w.path, &path)) {
             self.flush_at(index)?;
         }
-        self.call(FileOp::Read(path)).map(MontyObject::string)
+        self.call(FileOp::Read(path)).map(|content| {
+            alloc::adopt(content.len());
+            MontyObject::string(content)
+        })
     }
 
     /// Monty moves the file position by the number we return, and text
@@ -930,6 +952,8 @@ mod tests {
     const KEPT_ALLOC: &str = "a = [0] * 100_000";
     const SECOND_ALLOC: &str = "b = [0] * 100_000";
     const NAME_ERROR: &str = "NameError";
+    const PRINTED_BYTES: usize = 1024 * 1024;
+    const PRINT_A_MEGABYTE: &str = "for i in range(1024):\n    print('x' * 1023)";
     const EARLIER_RUN_FRAME: &str = "File \"<python-input-0>\", line 2, in fail";
     const NESTED_TIMEOUT: Duration = Duration::from_secs(5);
     const NESTED_DEADLOCK: &str = "nested run deadlocked";
@@ -1232,6 +1256,45 @@ mod tests {
         let msg = feed(&mut session, "a").unwrap_err().to_string();
         assert!(msg.contains(NAME_ERROR), "got: {msg}");
         feed(&mut session, SECOND_ALLOC).unwrap();
+    }
+
+    /// Shape of workflow mode again: the subagent's sandbox outlives its run,
+    /// and the script that waited for it must not go on paying for it.
+    #[test]
+    fn waiting_script_is_not_billed_for_globals_a_subagent_kept() {
+        let subagent = Arc::new(std::sync::Mutex::new(Session::new(
+            NO_PREAMBLE,
+            small_memory_limits(),
+        )));
+        let task: ToolFn = Box::new(move |_, _, _| {
+            let subagent = Arc::clone(&subagent);
+            std::thread::spawn(move || feed(&mut subagent.lock().unwrap(), KEPT_ALLOC).map(drop))
+                .join()
+                .unwrap()
+                .map_err(|e| e.to_string())?;
+            Ok(json!(null))
+        });
+        let tools = HashMap::from([("task".to_owned(), task)]);
+        let code = format!("task()\n{SECOND_ALLOC}");
+        run_code(&code, &tools, None, small_memory_limits()).unwrap();
+    }
+
+    #[test]
+    fn printed_output_is_not_billed_as_kept() {
+        let mut session = Session::new(NO_PREAMBLE, default_limits());
+        feed(&mut session, PRINT_A_MEGABYTE).unwrap();
+        assert!(session.kept_bytes() < PRINTED_BYTES / 2);
+    }
+
+    #[test]
+    fn kept_tool_result_is_billed() {
+        let big: ToolFn = Box::new(|_, _, _| Ok(json!("x".repeat(PRINTED_BYTES))));
+        let tools = HashMap::from([("big".to_owned(), big)]);
+        let mut session = Session::new(NO_PREAMBLE, default_limits());
+        session
+            .run("kept = big()", &tools, None, None, &mut |_| {})
+            .unwrap();
+        assert!(session.kept_bytes() >= PRINTED_BYTES);
     }
 
     #[test]
