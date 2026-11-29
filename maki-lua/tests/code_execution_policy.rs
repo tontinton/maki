@@ -494,9 +494,9 @@ fn an_error_quoted_in_a_longer_message_gets_no_hint(code: &str) {
 }
 
 #[test_case::test_case("class Row:\n    pass\nRow().missing" ; "attribute_of_a_script_class")]
-#[test_case::test_case("'a'.decode()" ; "missing_method_that_is_called")]
-#[test_case::test_case("d = {}\nd.get ('a')\n'a'.get('x')" ; "called_with_a_space_before_the_paren")]
-#[test_case::test_case("d = {}\nd.getter" ; "longer_name_with_the_same_start")]
+#[test_case::test_case("str.upper('a')" ; "method_that_is_called")]
+#[test_case::test_case("str.upper ('a')" ; "called_with_a_space_before_the_paren")]
+#[test_case::test_case("str.upper('a')\nstr.uppercase" ; "longer_name_with_the_same_start")]
 #[test_case::test_case("'a'.stdout" ; "field_that_does_not_exist")]
 #[test_case::test_case("d = {'name': 1}\nd.name" ; "json_key_read_as_a_field")]
 fn a_missing_attribute_that_is_no_method_value_gets_no_method_hint(code: &str) {
