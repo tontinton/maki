@@ -100,6 +100,7 @@ const PACK_BUSY_ERR: &str = "a package command is already running";
 const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\" or \"plan\"";
 const PACK_PANIC_ERR: &str = "the package command stopped unexpectedly";
 const FORKED_MSG: &str = "Forked, {key} to switch back";
+const SUSPEND_UNAVAILABLE_MSG: &str = "Ctrl+Z needs a job control shell";
 const CWD_GONE_FLASH: &str = "current directory no longer exists. /cd to move elsewhere";
 /// A `/reload` cannot ask the terminal: its input reader owns the tty.
 const RESTART_FOR_BACKGROUND: &str =
@@ -2546,6 +2547,9 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::PreparePack(command) => self.start_pack(idx, command),
+            Action::Suspend if !terminal::can_suspend() => {
+                self.sessions[idx].app.flash(SUSPEND_UNAVAILABLE_MSG.into())
+            }
             Action::Suspend => {
                 self.clear_program_status();
                 let _pause = self.input.pause();
