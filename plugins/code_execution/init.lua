@@ -142,7 +142,7 @@ local opts = maki.api.register_options(output_limits.extend({
     desc = "Script execution time budget in seconds; waiting on tool calls does not count. A call's `timeout` param overrides it.",
   },
   max_memory_mb = {
-    default = 128,
+    default = 50,
     min = 10,
     desc = "Memory limit for the Python sandbox (MB). Globals kept from earlier runs count toward it.",
   },
@@ -237,11 +237,11 @@ local description = [[Execute Python in a sandbox where every tool is an async f
 
 Use for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!
 
+%s
 - All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.
 - Tool results are complete. Only what you print/return is capped.
 - Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
 - Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
-%s
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
 - Skip it when a single tool call needs no transformation.
 - NOT a thinking scratchpad. Reason in your response text.

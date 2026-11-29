@@ -49,9 +49,9 @@ const NAME_ERROR: &str = "NameError";
 const LOST_GLOBALS_HINT_SUBSTR: &str = "started with an empty sandbox";
 const MEMORY_HINT_SUBSTR: &str = "the sandbox was emptied";
 const OVER_LIMIT_ALLOC: &str = "big = [0] * 10_000_000";
-/// About 61 MB, past the share of the default 128 MB limit that warns.
-const OVER_WARN_SHARE_ALLOC: &str = "big = [0] * 4_000_000";
-const KEPT_NOTE_SUBSTR: &str = "MB of the 128 MB memory limit";
+/// About 30 MB, past the share of the default 50 MB limit that warns.
+const OVER_WARN_SHARE_ALLOC: &str = "big = [0] * 2_000_000";
+const KEPT_NOTE_SUBSTR: &str = "MB of the 50 MB memory limit";
 const NESTED_RUN: &str = "nested_run";
 const KEEPS_GLOBALS_LINE: &str = "- Globals persist between runs";
 const FRESH_SANDBOX_LINE: &str = "- Fresh sandbox each run";
