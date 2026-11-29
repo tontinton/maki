@@ -413,6 +413,7 @@ mod tests {
             message,
             usage: TokenUsage::default(),
             model: "m".into(),
+            provider: Default::default(),
             cost: None,
             subsidised_list_cost: None,
             context_size,

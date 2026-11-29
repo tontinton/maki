@@ -397,7 +397,7 @@ impl App {
                 total: &self.state.token_usage,
                 total_cost: self.state.cost,
                 total_list_cost: self.state.subsidised_list_cost,
-                by_model: self.state.session.usage_by_model(),
+                by_model: self.state.session.usage_by_spec(),
                 model: &self.state.model,
                 fast: self.state.fast,
                 clock_format: self.ui_config.clock_format,

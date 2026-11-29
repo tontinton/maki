@@ -54,7 +54,7 @@ use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
-use crate::components::usage_modal::{UsageFetchState, UsageModal};
+use crate::components::usage_modal::{ProviderQuota, UsageModal};
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
@@ -607,7 +607,7 @@ pub struct App {
     /// purpose: a kind the project adds mid-session is not something the user
     /// was shown, so `/trust` must not cover it and the next start asks.
     pub(crate) trust: TrustState,
-    pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
+    pub(crate) usage_slot: Arc<ArcSwapOption<Vec<ProviderQuota>>>,
     /// The model picked for this tab while its provider is still building.
     /// Until it lands a run starts on the old one, so the status bar shows
     /// both.
