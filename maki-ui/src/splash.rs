@@ -636,6 +636,24 @@ mod tests {
         buffer_text(&buf)
     }
 
+    /// The top row is left out: it carries the crate version.
+    #[test_case(60, 15, "splash_even_margins" ; "even_margins")]
+    #[test_case(61, 16, "splash_odd_margins"  ; "odd_margins")]
+    fn still_splash_layout(width: u16, height: u16, snapshot: &str) {
+        let mut splash = Splash::new(false);
+        splash.tip_seed = 0;
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        splash.render(area, &mut buf, Color::Blue, &[]);
+
+        let rows: Vec<String> = area
+            .rows()
+            .skip(1)
+            .map(|row| row.positions().map(|p| buf[p].symbol()).collect())
+            .collect();
+        insta::assert_snapshot!(snapshot, rows.join("\n"));
+    }
+
     #[test_case(false ; "hidden_while_its_plugin_is_disabled")]
     #[test_case(true  ; "shown_once_its_plugin_registered_the_command")]
     fn plugin_tip_follows_its_command(loaded: bool) {

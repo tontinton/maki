@@ -79,3 +79,37 @@ impl Modal<'_> {
         (popup, inner)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use test_case::test_case;
+
+    const MODAL: Modal<'static> = Modal {
+        title: " Title ",
+        width_percent: 50,
+        min_width: 20,
+        max_height_percent: 80,
+    };
+    const CONTENT_HEIGHT: u16 = 3;
+
+    #[test_case(40, 11, "modal_even_margins" ; "even_margins")]
+    #[test_case(41, 12, "modal_odd_margins"  ; "odd_margins")]
+    fn popup_is_centred_with_its_footer_on_the_border(width: u16, height: u16, snapshot: &str) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                MODAL.render_with_footer(
+                    frame,
+                    frame.area(),
+                    CONTENT_HEIGHT,
+                    Some(Line::from(" Esc close ")),
+                );
+            })
+            .unwrap();
+        insta::assert_snapshot!(snapshot, terminal.backend());
+    }
+}

@@ -1,0 +1,9 @@
+---
+source: maki-ui/src/components/form.rs
+expression: terminal.backend()
+---
+"╭ Form ──────────────────────╮"
+"│a line long enough that it  │"
+"│has to wrap                 │"
+"│second                      │"
+"╰────────────────────────────╯"

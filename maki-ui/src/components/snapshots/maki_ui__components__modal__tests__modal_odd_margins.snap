@@ -1,0 +1,16 @@
+---
+source: maki-ui/src/components/modal.rs
+expression: terminal.backend()
+---
+"                                         "
+"                                         "
+"                                         "
+"                                         "
+"           ╭ Title ───────────╮          "
+"           │                  │          "
+"           │                  │          "
+"           │                  │          "
+"           ╰ Esc close ───────╯          "
+"                                         "
+"                                         "
+"                                         "

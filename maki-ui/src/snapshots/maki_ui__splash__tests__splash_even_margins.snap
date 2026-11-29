@@ -1,0 +1,12 @@
+---
+source: maki-ui/src/splash.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                            
+                                                            
+                            maki                            
+                    the efficient coder                     
+                                                            
+                Ctrl+H help · /help in chat                 
+                                                            
+      tip: Ctrl+S to grab file paths with fuzzy search

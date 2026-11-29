@@ -102,6 +102,8 @@ fn truncate_line(
 mod tests {
     use super::*;
 
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use test_case::test_case;
 
     #[test]
@@ -109,6 +111,21 @@ mod tests {
         assert_eq!(height(0), 0);
         assert_eq!(height(1), 3);
         assert_eq!(height(3), 5);
+    }
+
+    #[test_case(None,    "queue_panel"         ; "nothing_focused")]
+    #[test_case(Some(1), "queue_panel_focused" ; "second_entry_focused")]
+    fn panel_layout(focus: Option<usize>, snapshot: &str) {
+        let entries =
+            ["first prompt", "a second prompt that runs past the panel"].map(|text| QueueEntry {
+                text: Cow::Borrowed(text),
+                color: ratatui::style::Color::Blue,
+            });
+        let mut terminal = Terminal::new(TestBackend::new(36, height(entries.len()))).unwrap();
+        terminal
+            .draw(|frame| view(frame, frame.area(), &entries, focus))
+            .unwrap();
+        insta::assert_snapshot!(snapshot, terminal.backend());
     }
 
     const HINT: (&str, &str, &str) = (" - hint", "", "");

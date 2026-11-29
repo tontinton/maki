@@ -41,3 +41,33 @@ pub(crate) fn selected_prefix(t: &Theme, is_selected: bool) -> (&'static str, St
         ("  ", Style::new().fg(t.foreground))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::theme;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn form_layout() {
+        let mut terminal = Terminal::new(TestBackend::new(30, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_form(
+                    &theme::current(),
+                    " Form ",
+                    frame,
+                    frame.area(),
+                    vec![
+                        Line::from("a line long enough that it has to wrap"),
+                        Line::from("second"),
+                    ],
+                    (0, 0),
+                );
+            })
+            .unwrap();
+        insta::assert_snapshot!(terminal.backend());
+    }
+}
