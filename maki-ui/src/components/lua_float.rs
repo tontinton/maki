@@ -4,9 +4,9 @@ use crossterm::event::KeyEvent;
 use maki_agent::{BufWatch, SharedBuf, SnapshotLine, SpanStyle};
 use maki_lua::{Anchor, Axis, Border, FloatConfig, Key, Split, TitlePos, WinCommand, WinEvent};
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{HorizontalAlignment, Position, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -598,17 +598,16 @@ impl FloatManager {
         };
 
         let block = if let Some(bt) = border_type {
-            let mut b = Block::default()
-                .borders(Borders::ALL)
+            let mut b = Block::bordered()
                 .border_type(bt)
                 .border_style(t.panel_border)
                 .style(ratatui::style::Style::new().bg(t.background));
 
             if !win.config.title.is_empty() {
                 let alignment = match win.config.title_pos {
-                    TitlePos::Left => ratatui::layout::Alignment::Left,
-                    TitlePos::Center => ratatui::layout::Alignment::Center,
-                    TitlePos::Right => ratatui::layout::Alignment::Right,
+                    TitlePos::Left => HorizontalAlignment::Left,
+                    TitlePos::Center => HorizontalAlignment::Center,
+                    TitlePos::Right => HorizontalAlignment::Right,
                 };
                 b = b
                     .title(win.config.title.as_str())
@@ -620,7 +619,7 @@ impl FloatManager {
             }
             b
         } else {
-            Block::default().style(ratatui::style::Style::new().bg(t.background))
+            Block::new().style(ratatui::style::Style::new().bg(t.background))
         };
 
         let inner = block.inner(popup);

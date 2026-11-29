@@ -695,7 +695,7 @@ impl InputBox {
         }
 
         let text = Text::from(styled_lines);
-        let mut block = Block::default()
+        let mut block = Block::new()
             .borders(Borders::TOP | Borders::BOTTOM)
             .border_type(BorderType::Plain)
             .border_style(border_style);
