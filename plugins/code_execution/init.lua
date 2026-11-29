@@ -36,12 +36,19 @@ local TOOLS_MODULE_HINT = "\n\nHint: tools are globals, call them directly. Ther
 local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep`."
 local MISSING_MODULE_HINT =
   "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
+-- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
+-- so `key=d.get` fails as if the method were missing. Built-in types are the
+-- lowercase ones, a class of the script's own keeps the plain error.
+local METHOD_VALUE_HINT =
+  "\n\nHint: a built-in method can be called here but not passed as a value, like `key=d.get`. Use a lambda: `key=lambda k: d[k]`."
 local ERROR_HINTS = {
   { "^ModuleNotFoundError: No module named 'tools'", TOOLS_MODULE_HINT },
   { "^ModuleNotFoundError: No module named", MISSING_MODULE_HINT },
   { "^NameError: name 'tools' is not defined", TOOLS_MODULE_HINT },
   { "^AttributeError: module 'asyncio' has no attribute", ASYNCIO_HINT },
   { "^ImportError: cannot import name '[^']*' from 'asyncio'", ASYNCIO_HINT },
+  { "^AttributeError: '%l+' object has no attribute", METHOD_VALUE_HINT },
+  { "^AttributeError: type object '%l+' has no attribute", METHOD_VALUE_HINT },
 }
 -- `asyncio.gather` cancels its siblings the moment one call raises, throwing away
 -- results the model already paid for, so `gather` awaits each call in its own
