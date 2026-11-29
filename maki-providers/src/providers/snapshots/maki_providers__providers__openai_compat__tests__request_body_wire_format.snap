@@ -57,6 +57,24 @@ expression: body
         }
       },
       "type": "function"
+    },
+    {
+      "function": {
+        "description": "Fetch a URL",
+        "name": "srv__fetch",
+        "parameters": {
+          "properties": {
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
     }
   ]
 }
