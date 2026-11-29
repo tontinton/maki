@@ -864,6 +864,7 @@ mod tests {
 
     use crate::headers::parse_headers;
     use crate::model::{FactSources, Model, ModelPricing, ModelTier};
+    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
     use crate::test_support::{Canned, serve, sse_body};
 
     const TEST_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
@@ -1734,6 +1735,22 @@ data: [DONE]\n\n";
             Some(0.8),
         );
         assert_eq!(body.get("top_p") == Some(&json!(0.8)), sent);
+    }
+
+    /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.
+    #[test]
+    fn request_body_wire_format() {
+        let body = test_provider().build_body(
+            &test_model(ModelFamily::Generic),
+            &tool_load_turn(),
+            SYSTEM,
+            &tools(),
+            ThinkingConfig::Off,
+            None,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(body);
+        });
     }
 
     #[test]

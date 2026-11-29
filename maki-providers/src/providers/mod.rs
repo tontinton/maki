@@ -48,6 +48,8 @@ pub(crate) mod openai;
 pub(crate) mod openai_compat;
 pub mod opencode;
 pub mod plugin;
+#[cfg(test)]
+pub(crate) mod wire_fixture;
 pub(crate) mod xai;
 pub(crate) mod zai;
 

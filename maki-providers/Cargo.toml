@@ -41,6 +41,7 @@ rustls-platform-verifier = { workspace = true }
 webpki = { workspace = true }
 
 [dev-dependencies]
+insta = { workspace = true }
 rcgen = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

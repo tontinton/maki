@@ -585,6 +585,7 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
+    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
     use crate::test_support::{sse_body, sse_event};
 
     const OVERLOAD_MESSAGE: &str = "Our servers are currently overloaded. Please try again later.";
@@ -659,6 +660,23 @@ mod tests {
             input.last().unwrap()["content"][0]["text"],
             json!(USER_PROMPT)
         );
+    }
+
+    /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.
+    #[test_case(SystemChannel::DeveloperMessage, "responses_body_developer_message" ; "developer_message")]
+    #[test_case(SystemChannel::Instructions, "responses_body_instructions" ; "instructions")]
+    fn request_body_wire_format(channel: SystemChannel, snapshot: &str) {
+        let body = build_body(
+            &Model::from_spec(GPT_SPEC).unwrap(),
+            &tool_load_turn(),
+            SYSTEM,
+            &tools(),
+            true,
+            channel,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(snapshot, body);
+        });
     }
 
     async fn run_sse(sse: &str) -> (Result<StreamResponse, AgentError>, Vec<ProviderEvent>) {
