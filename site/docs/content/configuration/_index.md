@@ -69,6 +69,7 @@ All fields are optional. A typo in a field name is an error at startup.
 | `splash_animation` | bool | `true` | - | Show splash animation on startup |
 | `scrollbar` | bool | `true` | - | Show vertical scrollbar in scrollable areas |
 | `inline_images` | bool | `true` | - | Render inline images in terminals with graphics support |
+| `hyperlinks` | bool | `true` | - | Make links in the transcript clickable OSC 8 terminal hyperlinks and open them on click; terminals without hyperlink support ignore the escapes |
 | `notifications` | string | `auto` | - | Notification method: auto, osc9, bell, notify, or off |
 | `program_status` | bool | `true` | - | Report session state (idle, working, blocked, done, error) to the terminal with OSC 7501 |
 | `flash_duration_ms` | u64 | `1500` | - | Duration of flash messages (ms) |

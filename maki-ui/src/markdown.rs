@@ -6,6 +6,7 @@ use maki_markdown::Emphasis;
 use maki_markdown::render::{self, Line as RLine, LineKind, Span as RSpan, StyleToken};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 pub const TRUNCATION_PREFIX: &str = "...";
 pub const EXPAND_HINT: &str = "click to expand";
@@ -114,15 +115,27 @@ fn paint_line(line: &RLine, text_style: Style, t: &Theme) -> Line<'static> {
                  text,
                  style,
                  emphasis,
+                 link,
              }| {
-                Span::styled(
-                    text.clone(),
-                    style_for_token(style, *emphasis, base, preserve_color, t),
-                )
+                let mut style = style_for_token(style, *emphasis, base, preserve_color, t);
+                if link.is_some() {
+                    style = overlay_style(style, t.link);
+                }
+                Span::styled(text.clone(), style)
             },
         )
         .collect::<Vec<_>>();
     Line::from(spans)
+}
+
+/// A link painted on one source line: `line` indexes the returned lines,
+/// `x`/`width` are display cells from the line's left edge (prefix included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkRun {
+    pub line: usize,
+    pub x: u16,
+    pub width: u16,
+    pub url: String,
 }
 
 pub fn should_truncate(hidden: usize) -> bool {
@@ -206,6 +219,17 @@ pub(crate) fn paint_semantic(
     text_style: Style,
     prefix_style: Style,
 ) -> Vec<Line<'static>> {
+    paint_semantic_with_links(semantic, prefix, text_style, prefix_style).0
+}
+
+/// [`paint_semantic`] plus the link runs, with line indexes into the
+/// returned vector.
+pub(crate) fn paint_semantic_with_links(
+    semantic: &[RLine],
+    prefix: &str,
+    text_style: Style,
+    prefix_style: Style,
+) -> (Vec<Line<'static>>, Vec<LinkRun>) {
     let t = theme::current();
     let mut lines: Vec<Line<'static>> = semantic
         .iter()
@@ -214,18 +238,38 @@ pub(crate) fn paint_semantic(
 
     if lines.is_empty() {
         lines.push(prefix_line(prefix, prefix_style));
-        return lines;
+        return (lines, Vec::new());
     }
 
-    if shares_line_with_prefix(&semantic[0].kind) {
-        if !prefix.is_empty() {
-            lines[0].spans.insert(0, prefix_span(prefix, prefix_style));
-        }
+    // A standalone leader line shifts every source line down by one; an
+    // inlined prefix only shifts the columns of line 0.
+    let inlined = shares_line_with_prefix(&semantic[0].kind) && !prefix.is_empty();
+    if inlined {
+        lines[0].spans.insert(0, prefix_span(prefix, prefix_style));
     } else if !prefix.is_empty() {
         lines.insert(0, prefix_line(prefix, prefix_style));
     }
+    let line_offset = usize::from(!inlined && !prefix.is_empty());
+    let prefix_width = if inlined { prefix.width() } else { 0 };
 
-    lines
+    let mut links = Vec::new();
+    for (i, rl) in semantic.iter().enumerate() {
+        let mut x = if i == 0 { prefix_width } else { 0 };
+        for span in &rl.spans {
+            let w = span.text.width();
+            if let Some(url) = &span.link {
+                links.push(LinkRun {
+                    line: i + line_offset,
+                    x: x as u16,
+                    width: w as u16,
+                    url: url.clone(),
+                });
+            }
+            x += w;
+        }
+    }
+
+    (lines, links)
 }
 
 pub fn text_to_lines(
@@ -236,6 +280,27 @@ pub fn text_to_lines(
     width: u16,
     max_line_bytes: Option<usize>,
 ) -> Vec<Line<'static>> {
+    text_to_lines_with_links(
+        text,
+        prefix,
+        text_style,
+        prefix_style,
+        width,
+        max_line_bytes,
+    )
+    .0
+}
+
+/// [`text_to_lines`] plus the link runs painted on the lines, for callers
+/// that make links clickable.
+pub fn text_to_lines_with_links(
+    text: &str,
+    prefix: &str,
+    text_style: Style,
+    prefix_style: Style,
+    width: u16,
+    max_line_bytes: Option<usize>,
+) -> (Vec<Line<'static>>, Vec<LinkRun>) {
     let truncated;
     let text = match max_line_bytes {
         Some(limit) => {
@@ -245,7 +310,7 @@ pub fn text_to_lines(
         None => text,
     };
     let semantic = render::Renderer::unwrapped().render(text, width);
-    paint_semantic(&semantic, prefix, text_style, prefix_style)
+    paint_semantic_with_links(&semantic, prefix, text_style, prefix_style)
 }
 
 pub struct TruncatedOutput<'a> {
@@ -479,6 +544,52 @@ mod tests {
         let base = Style::new().fg(ratatui::style::Color::Cyan);
         let lines = plain_lines(input, "p> ", base, base);
         assert_eq!(lines_text(&lines), expected);
+    }
+
+    #[test]
+    fn links_paint_underlined_and_report_their_runs() {
+        let base = Style::new().fg(ratatui::style::Color::Cyan);
+        let (lines, links) = text_to_lines_with_links(
+            "see [the docs](https://docs.example.com) now",
+            "p> ",
+            base,
+            base,
+            80,
+            None,
+        );
+        assert_eq!(lines_text(&lines), &["p> see the docs now"]);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].line, 0);
+        assert_eq!(links[0].url, "https://docs.example.com");
+        assert_eq!(usize::from(links[0].x), "p> see ".len());
+        assert_eq!(usize::from(links[0].width), "the docs".len());
+        let link_span = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.content.contains("the docs"))
+            .expect("the link label is painted");
+        assert!(link_span.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn a_standalone_prefix_shifts_link_line_indexes() {
+        let base = Style::new();
+        // A code block forces the prefix onto its own leader line.
+        let (lines, links) = text_to_lines_with_links(
+            "```\n[not a link in code](https://no.example)\n```\nsee [x](https://example.com)",
+            "p> ",
+            base,
+            base,
+            80,
+            None,
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://example.com");
+        assert!(
+            links[0].line > 0,
+            "the leader line shifts the paragraph down"
+        );
+        assert_eq!(lines_text(&lines)[links[0].line], "see x");
     }
 
     #[test_case(5,  "click to expand"   ; "collapsed_shows_expand")]

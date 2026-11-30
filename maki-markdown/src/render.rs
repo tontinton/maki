@@ -51,6 +51,9 @@ pub struct Span {
     pub text: String,
     pub style: StyleToken,
     pub emphasis: Emphasis,
+    /// Link destination when the span is part of a markdown link or an
+    /// autolinked URL; carried through wrapping so consumers can hit-test it.
+    pub link: Option<String>,
 }
 
 impl Span {
@@ -59,6 +62,7 @@ impl Span {
             text: text.into(),
             style,
             emphasis: Emphasis::default(),
+            link: None,
         }
     }
 
@@ -67,6 +71,21 @@ impl Span {
             text: text.into(),
             style,
             emphasis,
+            link: None,
+        }
+    }
+
+    pub fn with_link(
+        text: impl Into<String>,
+        style: StyleToken,
+        emphasis: Emphasis,
+        link: Option<String>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            style,
+            emphasis,
+            link,
         }
     }
 }
@@ -236,7 +255,9 @@ fn coalesce_adjacent_spans(spans: &mut Vec<Span>) {
     }
     let mut write = 0;
     for read in 1..spans.len() {
-        if spans[write].style == spans[read].style && spans[write].emphasis == spans[read].emphasis
+        if spans[write].style == spans[read].style
+            && spans[write].emphasis == spans[read].emphasis
+            && spans[write].link == spans[read].link
         {
             let tail = mem::take(&mut spans[read].text);
             spans[write].text.push_str(&tail);
@@ -329,6 +350,7 @@ fn render_line_block(lb: &LineBlock, lines: &mut Vec<Line>, ctx: &RenderCtx) {
         text,
         kind: sk,
         emphasis,
+        link,
     } in parse_inline(&lb.inline)
     {
         // Code keeps its own token inside headings so consumers can layer
@@ -340,7 +362,7 @@ fn render_line_block(lb: &LineBlock, lines: &mut Vec<Line>, ctx: &RenderCtx) {
         } else {
             StyleToken::Text
         };
-        content_spans.push(Span::with_emphasis(text, style, emphasis));
+        content_spans.push(Span::with_link(text, style, emphasis, link));
     }
 
     let marker_width = marker.as_ref().map_or(0, |m| m.text.width());
@@ -583,6 +605,7 @@ fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
         let mut text = span.text.as_str();
         let style = span.style.clone();
         let emphasis = span.emphasis;
+        let link = span.link.clone();
 
         while !text.is_empty() {
             let fits = fit_width(text, remaining);
@@ -596,10 +619,11 @@ fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
             if fits == 0 || (word_end.is_none() && !current.is_empty()) {
                 if current.is_empty() {
                     let head = first_grapheme_len(text);
-                    current.push(Span::with_emphasis(
+                    current.push(Span::with_link(
                         text[..head].to_owned(),
                         style.clone(),
                         emphasis,
+                        link.clone(),
                     ));
                     text = &text[head..];
                 }
@@ -610,10 +634,11 @@ fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
             }
             let take = word_end.unwrap_or(fits);
             let skip = take + usize::from(text[take..].starts_with(' '));
-            current.push(Span::with_emphasis(
+            current.push(Span::with_link(
                 text[..take].to_owned(),
                 style.clone(),
                 emphasis,
+                link.clone(),
             ));
             remaining -= text[..take].width();
             text = &text[skip..];
@@ -641,6 +666,7 @@ fn cell_spans(cell: &str, header: bool) -> Vec<Span> {
                  text,
                  kind,
                  emphasis,
+                 link,
              }| {
                 let mut emphasis = emphasis;
                 if header {
@@ -651,7 +677,7 @@ fn cell_spans(cell: &str, header: bool) -> Vec<Span> {
                 } else {
                     StyleToken::Text
                 };
-                Span::with_emphasis(text, style, emphasis)
+                Span::with_link(text, style, emphasis, link)
             },
         )
         .collect()
@@ -1358,6 +1384,59 @@ mod tests {
                 text.trim().to_owned()
             })
             .collect()
+    }
+
+    #[test]
+    fn wrap_spans_keeps_link_on_every_piece() {
+        let spans = vec![Span::with_link(
+            "aa bb cc",
+            StyleToken::Text,
+            Emphasis::default(),
+            Some("https://example.com".to_owned()),
+        )];
+        let rows = wrap_spans(spans, 5);
+        assert!(rows.len() > 1);
+        assert!(
+            rows.iter()
+                .flatten()
+                .all(|s| s.link.as_deref() == Some("https://example.com"))
+        );
+    }
+
+    #[test]
+    fn render_carries_link_into_paragraph_spans() {
+        let lines = render("see [the docs](https://docs.example.com) now", 80);
+        let spans: Vec<&Span> = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .filter(|s| s.link.is_some())
+            .collect();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "the docs");
+        assert_eq!(spans[0].link.as_deref(), Some("https://docs.example.com"));
+    }
+
+    #[test]
+    fn render_autolinks_bare_url() {
+        let lines = render("go to https://example.com/x now", 80);
+        let spans: Vec<&Span> = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .filter(|s| s.link.is_some())
+            .collect();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "https://example.com/x");
+    }
+
+    #[test]
+    fn render_does_not_linkify_code_blocks() {
+        let lines = render("```\nhttps://example.com\n```", 80);
+        assert!(
+            lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .all(|s| s.link.is_none())
+        );
     }
 
     #[test_case(WARNING_CELL ; "emoji_presentation_sequence")]

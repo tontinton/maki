@@ -9,6 +9,7 @@ use ratatui_image::{
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
+use crate::hyperlinks::ScreenLink;
 use crate::terminal_image::InlineImage;
 
 use super::segment::Segment;
@@ -18,6 +19,8 @@ pub(super) struct RenderCursor {
     y: u16,
     bottom: u16,
     viewport: Rect,
+    /// Screen rects of the links painted so far, collected while rendering.
+    hitmap: Vec<ScreenLink>,
 }
 
 impl RenderCursor {
@@ -29,7 +32,12 @@ impl RenderCursor {
             y: viewport.y,
             bottom: viewport.y + viewport.height,
             viewport,
+            hitmap: Vec::new(),
         }
+    }
+
+    pub fn take_hitmap(&mut self) -> Vec<ScreenLink> {
+        std::mem::take(&mut self.hitmap)
     }
 
     pub fn past_bottom(&self) -> bool {
@@ -162,21 +170,49 @@ impl RenderCursor {
             base = base.add_modifier(Modifier::REVERSED);
         }
         let cols = seg.gutter_cols(self.viewport.width);
+        let seg_x = self.viewport.x + cols;
+        let seg_width = self.viewport.width - cols;
         let mut walk = seg.rows_from(self.skip, self.viewport.width);
         while self.y < self.bottom
-            && let Some((lines, rows)) = walk.next_chunk(self.bottom - self.y)
+            && let Some((lines, rows, line_rows)) = walk.next_chunk_detailed(self.bottom - self.y)
         {
+            let chunk_start = walk.chunk_start();
             // The first chunk starts at the top of the line `skip` lands in, so
             // only the rows above `skip` inside that line are left to drop.
             // `render` zeroes `skip`, so later chunks drop nothing.
             self.skip = self.skip.saturating_sub(rows.start);
+            let skip = self.skip;
             // The gutter paints from the top of what is visible, so the marker
             // only goes in while the segment's first row is on screen.
             let marker = seg
                 .gutter
                 .as_ref()
                 .filter(|_| rows.start == 0 && self.skip == 0);
+            let y0 = self.y;
             self.render(lines, rows.end - rows.start, base, cols, marker, frame);
+            // A link only becomes a terminal hyperlink when its whole label
+            // sits on one visible screen row; a wrapped label stays plain.
+            let mut row = rows.start;
+            for (j, rows_taken) in line_rows.iter().enumerate() {
+                let screen_y =
+                    i32::from(y0) + i32::from(row) - i32::from(rows.start) - i32::from(skip);
+                if *rows_taken == 1 && screen_y >= 0 && (screen_y as u16) < self.bottom {
+                    let screen_y = screen_y as u16;
+                    for link in seg.links.iter().filter(|l| l.line == chunk_start + j) {
+                        if link.x >= seg_width {
+                            continue;
+                        }
+                        let width = link.width.min(seg_width - link.x);
+                        self.hitmap.push(ScreenLink {
+                            y: screen_y,
+                            x: seg_x + link.x,
+                            width,
+                            url: link.url.clone(),
+                        });
+                    }
+                }
+                row += rows_taken;
+            }
         }
     }
 }
