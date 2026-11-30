@@ -1,6 +1,6 @@
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
-local partial = require("maki.partial")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
+local partial = require("@maki/partial")
 local bash_log = require("bash_log")
 
 local RTK_REWRITE_TIMEOUT_MS = 2000

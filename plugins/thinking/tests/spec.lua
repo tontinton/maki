@@ -1,6 +1,6 @@
 local Picker = require("thinking_picker")
 local Window = require("thinking_window")
-local th = require("maki.test_helpers")
+local th = require("@maki/test_helpers")
 
 local case = th.case
 local eq = th.eq

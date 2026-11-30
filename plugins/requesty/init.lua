@@ -1,6 +1,6 @@
 -- Requesty, as a declaration plus the one hook the openai codec cannot spell.
 
-local parse = require("maki.provider_parse")
+local parse = require("@maki/provider_parse")
 
 -- Requesty's own curated routing policies, with short stable ids like
 -- `claude-sonnet-4-5`, listed before the raw `<vendor>/<model>` catalog.

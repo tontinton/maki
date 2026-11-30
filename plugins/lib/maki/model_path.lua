@@ -1,4 +1,4 @@
-local shorten_path = require("maki.shorten_path")
+local shorten_path = require("./shorten_path")
 
 -- For paths the model reuses. Like `shorten_path`, but never starts with `~`:
 -- Python and a quoted shell argument take that literally.

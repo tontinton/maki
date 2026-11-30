@@ -2,7 +2,7 @@ local Events = require("events")
 local Menu = require("menu")
 local Sources = require("sources")
 local Trigger = require("trigger")
-local th = require("maki.test_helpers")
+local th = require("@maki/test_helpers")
 
 local case = th.case
 local eq = th.eq
