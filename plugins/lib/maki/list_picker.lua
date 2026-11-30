@@ -1,6 +1,6 @@
-local Color = require("maki.color")
-local ListNav = require("maki.list_nav")
-local TextInput = require("maki.text_input")
+local Color = require("./color")
+local ListNav = require("./list_nav")
+local TextInput = require("./text_input")
 
 local ListPicker = {}
 ListPicker.__index = ListPicker

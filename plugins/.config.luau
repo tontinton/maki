@@ -3,6 +3,7 @@ return {
     languagemode = "nonstrict",
     -- `luau-analyze` reports `#` on untyped strings as `TableOperations`, and `ImplicitReturn` is style.
     lint = { TableOperations = false, ImplicitReturn = false },
+    aliases = { maki = "./lib/maki" },
   },
   lute = {
     check = { definitions = { maki = "./maki.d.luau" } },

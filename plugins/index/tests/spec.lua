@@ -5,7 +5,7 @@
 -- existing file as a template) and adding a require line below — keep them
 -- alphabetized.
 
-local th = require("maki.test_helpers")
+local th = require("@maki/test_helpers")
 local case = th.case
 local eq = th.eq
 local mktmpdir = function()
@@ -13,7 +13,7 @@ local mktmpdir = function()
 end
 local rmtree = th.rmtree
 
-local dir_listing = require("maki.dir_listing")
+local dir_listing = require("@maki/dir_listing")
 
 local function mock_ctx()
   return {

@@ -1,4 +1,4 @@
-local ToolView = require("maki.tool_view")
+local ToolView = require("@maki/tool_view")
 
 local MIN_CARD_LINES = 10
 local CARD_WIDTH = 80

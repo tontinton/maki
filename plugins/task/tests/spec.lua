@@ -1,7 +1,7 @@
 local Jobs = require("jobs")
 local Rows = require("picker_rows")
 local Runner = require("runner")
-local th = require("maki.test_helpers")
+local th = require("@maki/test_helpers")
 
 local case = th.case
 local eq = th.eq
