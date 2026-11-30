@@ -12,7 +12,7 @@
       "status": 200
     },
     {
-      "body": "{\"vibe_budget\": {\"usage_percentage\": 42.5, \"initial_budget\": 200.0, \"reset_at\": \"2026-12-01T00:00:00Z\", \"payg_enabled\": true}}",
+      "body": "{\"vibe_budget\": {\"usage_percentage\": 42.5, \"initial_budget\": 200.0, \"reset_at\": \"2026-06-01T00:00:00Z\", \"payg_enabled\": true}}",
       "headers": {
         "content-type": "application/json"
       },
@@ -28,7 +28,7 @@
             "detail": "past 100% is billed (PAYG)",
             "label": "Monthly Vibe Code allowance",
             "percentage": 42,
-            "reset_at": 1796083200000
+            "reset_at": 1780272000000
           }
         ],
         "plan": "vibe-code-pro"
