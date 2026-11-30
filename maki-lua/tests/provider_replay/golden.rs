@@ -686,6 +686,7 @@ mod tests {
     const DATED_PATH: &str = "/global/activity?start_date=2026-09-23&end_date=2026-09-23";
     const NEXT_DATED_PATH: &str = "/spend/logs/v2?start_date=2026-09-24&end_date=2026-09-24";
     const STALE_PATH: &str = "/global/activity?start_date=2026-09-22&end_date=2026-09-22";
+    const UNDATED_PATH: &str = "/v1/billing/subscription";
 
     fn observation(path: &str, reset_at: u64) -> Value {
         json!({
@@ -719,6 +720,30 @@ mod tests {
         assert_eq!(
             observed.pointer(LIMITS_POINTER).unwrap()[0][RESET_AT_KEY],
             expected_reset_at
+        );
+    }
+
+    /// A recorded usage golden holds either form of its midnight `reset_at`:
+    /// the raw epoch the recording day left behind, or the placeholder from a
+    /// provider whose value tracks the clock. Both must compare equal to the
+    /// same call on the day that raw epoch ends, the day the bug hid.
+    #[test_case(json!(SEPTEMBER_24_MS) ; "recorded_raw_epoch")]
+    #[test_case(json!(NEXT_UTC_MIDNIGHT) ; "recorded_placeholder")]
+    fn the_compare_scrubs_the_recorded_reset_at_with_the_call(recorded_reset_at: Value) {
+        let mut recorded = observation(UNDATED_PATH, SEPTEMBER_24_MS);
+        recorded.pointer_mut(LIMITS_POINTER).unwrap()[0][RESET_AT_KEY] = recorded_reset_at;
+        let golden = GoldenFile {
+            call: Value::Null,
+            script: Value::Null,
+            plugins: HashMap::new(),
+            expected: Some(recorded),
+        };
+        let at = NOON.parse().unwrap();
+        assert_golden(
+            Path::new("an in-memory golden"),
+            golden,
+            observation(UNDATED_PATH, SEPTEMBER_24_MS),
+            &[at, at],
         );
     }
 }
