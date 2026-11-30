@@ -1,7 +1,7 @@
-local truncate = require("maki.truncate")
-local ToolView = require("maki.tool_view")
-local shorten_path = require("maki.shorten_path")
-local output_limits = require("maki.output_limits")
+local truncate = require("@maki/truncate")
+local ToolView = require("@maki/tool_view")
+local shorten_path = require("@maki/shorten_path")
+local output_limits = require("@maki/output_limits")
 
 local NO_FILES_FOUND = "No files found"
 

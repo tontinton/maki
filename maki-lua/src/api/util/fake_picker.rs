@@ -28,7 +28,10 @@ const PICKER_LIBS: [(&str, &str); 4] = [
 ];
 const PICKER_PRELUDE: &str = "
     local modules = {}
-    function require(name) return assert(modules[name], name) end
+    function require(path)
+        local lib = path:match('^@maki/(.+)$') or path:match('^%./(.+)$')
+        return assert(modules[lib and 'maki.' .. lib or path], path)
+    end
     function install_module(name, source) modules[name] = assert(loadstring(source))() end
     function fake_win(keys)
         local win = {width = 80, height = 20}

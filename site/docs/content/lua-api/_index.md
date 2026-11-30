@@ -9757,7 +9757,7 @@ function M.extend(spec)
 
 --- Returns max_lines, max_bytes: tool override when set, agent-wide otherwise.
 --- Both nil in full mode.
-function M.resolve(opts, ctx)
+function M.resolve(opts, ctx): (number?, number?)
 
 --- opts.max_line_bytes, or 0 (no limit) in full mode.
 function M.line_bytes(opts, ctx)
@@ -10048,7 +10048,7 @@ function ToolView.restore_markdown(output: string, is_error: boolean?, opts: Opt
 
 ```lua
 --!strict
---- require("maki.truncate")(text, max_lines, max_bytes)
+--- require("@maki/truncate")(text, max_lines, max_bytes)
 --- Cuts {text} to the limits and notes how many bytes it dropped. A nil limit
 --- is unlimited.
 ```

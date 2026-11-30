@@ -1,4 +1,4 @@
-local dir_listing = require("maki.dir_listing")
+local dir_listing = require("@maki/dir_listing")
 
 local M = {}
 

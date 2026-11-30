@@ -11,7 +11,7 @@
 --      host: a broken child degrades to plain rendering, never sinks the
 --      batch.
 
-local ToolView = require("maki.tool_view")
+local ToolView = require("@maki/tool_view")
 
 local MAX_BATCH_SIZE = 25
 local SEPARATOR = "──────────────────"

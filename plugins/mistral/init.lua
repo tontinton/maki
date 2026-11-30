@@ -1,6 +1,6 @@
 -- Mistral, as a declaration plus the hooks the openai codec cannot spell.
 
-local parse = require("maki.provider_parse")
+local parse = require("@maki/provider_parse")
 
 local MODELS_PATH = "/models"
 -- The billing endpoints sit in the versioned API, next to /models. The budget

@@ -2,8 +2,8 @@
 -- picker.lua registers the command and the keymap when this file is loaded, so
 -- the two cannot be enabled apart and left pointing at each other's absence.
 
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
 require("jobs")
 require("picker")
 require("stop")

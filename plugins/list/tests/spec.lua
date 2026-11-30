@@ -1,5 +1,5 @@
 local list_helpers = require("list_helpers")
-local th = require("maki.test_helpers")
+local th = require("@maki/test_helpers")
 
 local case = th.case
 local eq = th.eq

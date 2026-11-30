@@ -4,7 +4,7 @@
 -- right for a model that advertises the knob and wrong for every other one, so
 -- `build_body` takes it back off where discovery did not vouch for it.
 
-local parse = require("maki.provider_parse")
+local parse = require("@maki/provider_parse")
 
 local MODEL_INFO_PATH = "/model/info"
 -- The name of the knob both in `supported_openai_params` and on the wire.

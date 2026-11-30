@@ -3178,6 +3178,9 @@ mod bundled_manifests {
     });
     const LUA_EXT: &str = "lua";
     const REQUIRE_CALL: &str = "require(";
+    const MAKI_ALIAS_PREFIX: &str = "@maki/";
+    const SIBLING_PREFIX: &str = "./";
+    const LIB_MAKI_DIR: &str = "maki";
     const PROVIDER_REGISTER: &str = "maki.provider.register";
     const TOOL_REGISTER: &str = "maki.api.register_tool";
     const API_KEY_ENV_FIELD: &str = "api_key_env";
@@ -3287,6 +3290,19 @@ mod bundled_manifests {
         })
     }
 
+    /// Where a require would be in `lib`. Only `lib/maki` files require a
+    /// sibling by path, so `./x` is read as one of them.
+    fn lib_path(require: &str) -> String {
+        let module = require
+            .strip_prefix(MAKI_ALIAS_PREFIX)
+            .or_else(|| require.strip_prefix(SIBLING_PREFIX))
+            .map_or_else(
+                || require.replace('.', "/"),
+                |rest| format!("{LIB_MAKI_DIR}/{rest}"),
+            );
+        format!("{module}.{LUA_EXT}")
+    }
+
     /// A guard resolves against the calling plugin, so a `lib` helper spends
     /// the caller's permissions and counts as the caller's usage. `lib` is the
     /// only plugin another one reaches into: anything else a `require` names is
@@ -3302,10 +3318,9 @@ mod bundled_manifests {
         while let Some(source) = sources.get(next).copied() {
             next += 1;
             let reached: Vec<&'static str> = required_module_names(source)
-                .filter(|modname| seen.insert(*modname))
-                .filter_map(|modname| {
-                    lib_dir().get_file(format!("{}.{LUA_EXT}", modname.replace('.', "/")))
-                })
+                .map(lib_path)
+                .filter(|path| seen.insert(path.clone()))
+                .filter_map(|path| lib_dir().get_file(path))
                 .filter_map(runtime_lua)
                 .collect();
             sources.extend(reached);
