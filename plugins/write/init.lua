@@ -1,5 +1,5 @@
-local shorten_path = require("maki.shorten_path")
-local ToolView = require("maki.tool_view")
+local shorten_path = require("@maki/shorten_path")
+local ToolView = require("@maki/tool_view")
 
 local DESCRIPTION = [[Write content to a file, replacing existing content.
 

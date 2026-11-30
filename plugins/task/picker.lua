@@ -7,9 +7,9 @@
 -- refresh rebuilds the rows from maki.task.list() and maki.fn.joblist(), and
 -- previewing is just maki.task.focus() with a restore on cancel.
 
-local TextInput = require("maki.text_input")
-local ListPicker = require("maki.list_picker")
-local ListNav = require("maki.list_nav")
+local TextInput = require("@maki/text_input")
+local ListPicker = require("@maki/list_picker")
+local ListNav = require("@maki/list_nav")
 local Rows = require("picker_rows")
 
 local TITLE = " Tasks "

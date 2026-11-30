@@ -1,4 +1,4 @@
-local shorten_path = require("maki.shorten_path")
+local shorten_path = require("@maki/shorten_path")
 
 local DESCRIPTION =
   [[View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.

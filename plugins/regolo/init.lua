@@ -1,7 +1,7 @@
 -- Regolo, as a declaration plus the catalogue and the usage report the openai
 -- codec cannot fetch.
 
-local parse = require("maki.provider_parse")
+local parse = require("@maki/provider_parse")
 
 local MODELS_PATH = "/models"
 -- The management endpoints live at the host root, outside the versioned API.

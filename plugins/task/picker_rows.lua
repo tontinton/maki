@@ -3,7 +3,7 @@
 -- rows away and builds them again, so nothing here can drift from the host
 -- list.
 
-local ListPicker = require("maki.list_picker")
+local ListPicker = require("@maki/list_picker")
 
 local RUNNING_SECTION = "Running"
 local JOBS_SECTION = "Jobs"
