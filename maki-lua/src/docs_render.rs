@@ -201,6 +201,8 @@ const AGENT_NOTES: &str = r#"## Notes for the agent
   create files there with the normal write and edit tools.
 - You cannot run slash commands or restart maki, so ask the user to run
   `/reload` and to reproduce the problem, then read the log yourself.
+- MCP servers are set up in `mcp.toml`, not in Lua, and this skill does not
+  cover that file. Fetch https://maki.sh/docs/mcp/ for its keys.
 
 "#;
 
