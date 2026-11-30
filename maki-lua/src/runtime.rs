@@ -94,7 +94,11 @@ use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
     load_plugin_permissions,
 };
+use crate::string_require::{DISK_MODULE_DIR, ModuleLayout};
 
+const LUA_FRAME: &str = "Lua";
+/// The chunk mlua wraps every async host function in.
+const MLUA_ASYNC_POLL_CHUNK: &str = "=__mlua_async_poll";
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
 const INTERRUPT_CANCELLED_MSG: &str = "plugin interrupted: task cancelled";
 const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
@@ -1684,7 +1688,7 @@ impl RequireRoot {
     /// resolved root must still be inside the resolved package directory. A
     /// package with no `lua/` simply has no module root, which is not an error.
     fn sandboxed(plugin_dir: &Path) -> Option<Self> {
-        let dir = plugin_dir.join("lua").canonicalize().ok()?;
+        let dir = plugin_dir.join(DISK_MODULE_DIR).canonicalize().ok()?;
         let root = plugin_dir
             .canonicalize()
             .unwrap_or_else(|_| plugin_dir.to_path_buf());
@@ -1840,9 +1844,32 @@ impl Drop for Waiting {
     }
 }
 
+/// The name of the chunk whose Lua code made the running host call. C frames
+/// and mlua's own poll wrapper are skipped, so `pcall(require, ...)` still
+/// finds the file that wrote it.
+fn calling_chunk(lua: &Lua) -> Option<String> {
+    (0..)
+        .map_while(|level| {
+            lua.inspect_stack(level, |frame| {
+                let source = frame.source();
+                (source.what == LUA_FRAME)
+                    .then_some(source.source)
+                    .flatten()
+                    .filter(|chunk| chunk != MLUA_ASYNC_POLL_CHUNK)
+                    .map(Cow::into_owned)
+            })
+        })
+        .flatten()
+        .next()
+}
+
 struct ModuleLoader {
     bundled: BundledModules,
     require_root: Option<RequireRoot>,
+    layout: ModuleLayout,
+    /// Every name a chunk of this plugin was loaded under. A module whose
+    /// body failed is in here too, since a closure it made can outlive it.
+    module_chunks: Mutex<HashSet<Arc<str>>>,
     env: Table,
     codegen: CodegenQueue,
     loaded: Table,
@@ -1941,8 +1968,31 @@ impl ModuleLoader {
             )));
         };
 
+        self.module_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(Arc::from(modname));
         queue_codegen(&self.codegen, &func);
         Ok(func)
+    }
+
+    /// The dot name a require asks for. A string require (`./sibling`,
+    /// `@self/inner`) resolves from the file that wrote it, which is the chunk
+    /// on the Lua stack that called `require`. Only a module's chunk is named
+    /// after a module, so any other chunk is an entry file.
+    ///
+    /// Call it before the first await: later polls run off the caller's stack.
+    fn module_name(&self, lua: &Lua, path: &str) -> Result<String, mlua::Error> {
+        self.layout
+            .module_name(path, || {
+                calling_chunk(lua).filter(|chunk| {
+                    self.module_chunks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(chunk.as_str())
+                })
+            })
+            .map_err(mlua::Error::runtime)
     }
 
     /// A module body runs as its own call and may yield, so its top level can
@@ -4190,11 +4240,15 @@ impl LuaRuntime {
         &self,
         maki: mlua::Table,
         require_root: Option<RequireRoot>,
+        layout: ModuleLayout,
     ) -> Result<mlua::Table, mlua::Error> {
         let env = self.lua.create_table()?;
         env.set("maki", maki)?;
 
-        env.set("require", self.create_require_fn(&env, require_root)?)?;
+        env.set(
+            "require",
+            self.create_require_fn(&env, require_root, layout)?,
+        )?;
 
         let meta = self.lua.create_table()?;
         meta.set("__index", self.lua.globals())?;
@@ -4209,19 +4263,25 @@ impl LuaRuntime {
         &self,
         env: &mlua::Table,
         require_root: Option<RequireRoot>,
+        layout: ModuleLayout,
     ) -> Result<Function, mlua::Error> {
         let loader = Arc::new(ModuleLoader {
             bundled: self.bundled.clone(),
             require_root,
+            layout,
+            module_chunks: Mutex::default(),
             env: env.clone(),
             codegen: self.codegen_queue.clone(),
             loaded: self.lua.create_table()?,
             loads: Arc::default(),
         });
 
-        self.lua.create_async_function(move |lua, modname: String| {
+        self.lua.create_async_function(move |lua, path: String| {
             let loader = Arc::clone(&loader);
-            async move { loader.require(&lua, &modname).await }
+            async move {
+                let modname = loader.module_name(&lua, &path)?;
+                loader.require(&lua, &modname).await
+            }
         })
     }
 
@@ -4278,9 +4338,15 @@ impl LuaRuntime {
         let pack_ops_checkpoint = with_packs(&self.lua, |packs| packs.pending.len());
 
         let require_root = plugin_dir.as_ref().and_then(|dir| match config {
-            Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
+            Some(_) => Some(RequireRoot::trusted(dir.join(DISK_MODULE_DIR))),
             None => RequireRoot::sandboxed(dir),
         });
+        let layout = match (&plugin_dir, authority) {
+            (Some(_), _) if package => ModuleLayout::Package,
+            (Some(_), _) => ModuleLayout::Config,
+            (None, DeclAuthority::Bundled) => ModuleLayout::Bundled(Arc::clone(&name)),
+            (None, _) => ModuleLayout::Flat,
+        };
         let maki = create_maki_global(
             &self.lua,
             Arc::clone(&self.pending),
@@ -4309,7 +4375,9 @@ impl LuaRuntime {
             .map_err(map_err)?;
             maki.set("pack", pack).map_err(map_err)?;
         }
-        let env = self.build_env(maki, require_root).map_err(map_err)?;
+        let env = self
+            .build_env(maki, require_root, layout)
+            .map_err(map_err)?;
         if let Some(mut envs) = self.lua.app_data_mut::<PluginEnvs>() {
             envs.0.insert(Arc::clone(&name), env.to_pointer() as usize);
         }
