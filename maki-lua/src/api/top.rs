@@ -174,7 +174,7 @@ fn notify(
 /// @param handler function|nil Handler `function(msg, level?, opts?)`, or nil.
 /// @return
 /// @example
-/// local Toast = require("maki.toast")
+/// local Toast = require("@maki/toast")
 /// maki.set_notify_handler(function(msg, level, opts)
 ///   Toast.show(msg, { title = opts and opts.title, level = level })
 /// end)
