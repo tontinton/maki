@@ -2539,6 +2539,7 @@ mod tests {
                     underline,
                 },
                 emphasis: maki_markdown::Emphasis::default(),
+                link: None,
             };
             let val = span_style_to_lua(&lua, &span).unwrap();
             let tbl = match val {

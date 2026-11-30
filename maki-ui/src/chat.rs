@@ -14,6 +14,7 @@ use crate::components::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, NoticeDetail, ToolRole,
     ToolStatus,
 };
+use crate::hyperlinks::ScreenLink;
 use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
@@ -148,6 +149,11 @@ impl Chat {
     /// The handle `maki.task` addresses a task by, see `app::tasks`.
     pub(crate) fn task_id(&self) -> Option<&Arc<str>> {
         self.messages_panel.task_id()
+    }
+
+    /// Screen rects of the links painted in the active chat's last frame.
+    pub(crate) fn link_hitmap(&self) -> &[ScreenLink] {
+        self.messages_panel.link_hitmap()
     }
 
     pub(crate) fn request_restores(&mut self) {
