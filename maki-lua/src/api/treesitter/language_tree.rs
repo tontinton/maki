@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use crate::language::Language;
 use maki_lua_macro::{lua_class, lua_fn};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
-use tree_sitter::{Parser, Tree};
+use tree_sitter::{Language, Parser, Tree};
 
 use super::tree::LuaTree;
 
@@ -30,7 +29,7 @@ impl LuaLanguageTree {
         }
         let mut parser = Parser::new();
         parser
-            .set_language(&self.lang.ts_language())
+            .set_language(&self.lang)
             .map_err(|e| mlua::Error::runtime(format!("failed to set language: {e}")))?;
         let tree = parser
             .parse(self.source.as_bytes(), None)

@@ -34,7 +34,7 @@ pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     maki_storage::paths::expand_tilde(Path::new(path))
 }
 
-fn make_absolute(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn make_absolute(path: &str) -> Result<PathBuf, String> {
     let p = expand_tilde(path);
     if p.is_absolute() {
         Ok(p)

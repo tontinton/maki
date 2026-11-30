@@ -8,8 +8,8 @@ use regex::{Error as RegexError, Regex};
 use tree_sitter::{Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
 use crate::docs::{FnDoc, ParamDoc};
-use crate::language::Language;
 
+use super::language::resolve_language;
 use super::node::LuaNode;
 
 const KNOWN_PREDICATES: &[&str] = &[
@@ -142,9 +142,8 @@ lua_class! {
 /// local q = maki.treesitter.query.parse("lua", "(identifier) @id")
 #[lua_fn]
 fn parse(_lua: &Lua, lang: String, query: String) -> mlua::Result<LuaQuery> {
-    let ts_lang = Language::from_name(&lang)
-        .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?
-        .ts_language();
+    let ts_lang = resolve_language(&lang)
+        .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?;
     let q = Query::new(&ts_lang, &query)
         .map_err(|e| mlua::Error::runtime(format!("query parse error: {e}")))?;
     Ok(LuaQuery { inner: Arc::new(q) })

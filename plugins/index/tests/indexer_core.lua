@@ -1,7 +1,15 @@
 local th = require("maki.test_helpers")
 local helpers = require("tests.helpers")
+local indexer = require("indexer")
 local case = th.case
+local eq = th.eq
 local idx_with_meta = helpers.idx_with_meta
+
+local MISSING_GRAMMAR = "no_such_grammar"
+
+local function root_type(_, root)
+  return root:type() .. "\n"
+end
 
 local function meta_count(meta)
   local n = 0
@@ -76,4 +84,14 @@ mod tests {
     end
     assert(found, "section header '" .. hdr .. "' not found in output")
   end
+end)
+
+case("core_plugin_language_parses_with_its_grammar", function()
+  eq(indexer.index_source("local x = 1\n", { parser = "lua", extract = root_type }), "chunk\n")
+end)
+
+case("core_plugin_language_without_its_grammar_answers_an_error", function()
+  local skeleton, err = indexer.index_source("", { parser = MISSING_GRAMMAR, extract = root_type })
+  eq(skeleton, nil)
+  assert(err:find(MISSING_GRAMMAR, 1, true), "error should name the grammar: " .. tostring(err))
 end)

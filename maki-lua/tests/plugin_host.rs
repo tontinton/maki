@@ -9071,3 +9071,30 @@ fn jobwait_drains_a_job_past_its_queue_bound() {
     let expected = PAST_BOUND_LINES * (PADDED_LINE_BYTES + 1) - 1;
     assert_eq!(out, expected.to_string());
 }
+
+const PLUGIN_LANGUAGE_EXT: &str = "lualike";
+const PLUGIN_LANGUAGE_OUTLINE: &str = "chunk";
+const GRAMMAR_WITHOUT_OUTLINE: &str = "grammar is loaded, but no plugin outlines it";
+
+#[test_case::test_case(PLUGIN_LANGUAGE_EXT, Ok(PLUGIN_LANGUAGE_OUTLINE) ; "plugin_language_is_outlined")]
+#[test_case::test_case("starlark", Err(GRAMMAR_WITHOUT_OUTLINE) ; "grammar_without_extractor_says_so")]
+fn index_asks_plugins_for_extensions_it_ships_nothing_for(ext: &str, expected: Result<&str, &str>) {
+    let (reg, host) = builtins_host();
+    let src = format!(
+        r#"
+maki.api.set_slot("index.languages", function(prev, ext, U)
+  if ext ~= "{PLUGIN_LANGUAGE_EXT}" then return prev(ext, U) end
+  return {{ parser = "lua", extract = function(_, root) return root:type() .. "\n" end }}
+end)
+"#
+    );
+    host.load_source("lualike_language", &src).unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = tmp.path().join(format!("probe.{ext}"));
+    std::fs::write(&file, "local x = 1\n").unwrap();
+    let out = exec_tool(&reg, "index", json!({ "path": file }));
+    match expected {
+        Ok(outline) => assert_eq!(out.unwrap(), outline),
+        Err(reason) => assert!(out.as_ref().unwrap_err().contains(reason), "{out:?}"),
+    }
+}

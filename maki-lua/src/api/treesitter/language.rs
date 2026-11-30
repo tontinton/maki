@@ -1,39 +1,135 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::hash_map::Entry;
+use std::mem;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use libloading::{Library, Symbol};
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Table, Value as LuaValue};
+use tree_sitter::{LANGUAGE_VERSION, Language as TsLanguage, MIN_COMPATIBLE_LANGUAGE_VERSION};
+use tree_sitter_language::LanguageFn;
 
-use crate::api::util::pair::{Pair, err_pair};
+use crate::api::fs::make_absolute;
+use crate::api::util::convert::TableExt;
+use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::language::Language;
+use crate::plugin_permissions::{Permission, PluginPermissions, require};
+
+const SYMBOL_PREFIX: &str = "tree_sitter_";
+const LANGUAGE_NOT_FOUND: &str = "language not found";
+const LOAD_FAILED: &str = "cannot load";
+const BUILT_IN: &str = "is built in, so maki parses it with its own grammar";
+const ALREADY_LOADED: &str = "is already loaded from";
+
+type LanguageConstructor = unsafe extern "C" fn() -> *const ();
+
+/// Grammars `add` loaded from a path. Process wide, like the libraries behind them.
+static LOADED: LazyLock<Mutex<HashMap<String, Loaded>>> = LazyLock::new(Mutex::default);
+
+struct Loaded {
+    path: PathBuf,
+    language: TsLanguage,
+}
 
 struct LangRegistry {
     lang_to_filetypes: HashMap<String, Vec<String>>,
     filetype_to_lang: HashMap<String, String>,
 }
 
-/// Registers {lang} for use with tree-sitter.
-/// Call this to confirm a language grammar is available. Like
-/// `vim.treesitter.language.add`. Custom grammar paths are not yet supported.
+/// Registers {lang} for use with tree-sitter. Like `vim.treesitter.language.add`.
+/// Without a `path` it confirms a grammar is available. With one it loads a
+/// compiled parser, such as one a distro package, nvim-treesitter or Helix
+/// installed, for every plugin until maki exits. That runs native code, so it
+/// needs the `run` permission. A built-in language cannot be replaced, and a
+/// name stays bound to the first path loaded for it.
 ///
 /// @param lang string Language name, e.g. `"rust"`.
-/// @param opts table? Options table (the `path` key is not yet supported).
-/// @return (boolean?, string?) `true`, or nil plus an error if {lang} is unknown.
+/// @param opts table? Options table:
+///   - path (string): parser library to load, e.g. `"/usr/lib/tree_sitter/vim.so"`.
+///   - symbol_name (string): constructor to call. Default `tree_sitter_{lang}`.
+/// @return (boolean?, string?) `true`, or nil plus an error if {lang} is unknown or fails to load.
 /// @example
 /// if not maki.treesitter.language.add("lua") then return end
+/// maki.treesitter.language.add("vim", { path = "/usr/lib/tree_sitter/vim.so" })
 #[lua_fn]
-fn add(_lua: &Lua, lang: String, opts: Option<Table>) -> mlua::Result<Pair<bool>> {
-    if let Some(ref opts) = opts
-        && opts.contains_key("path")?
-    {
-        return Err(mlua::Error::runtime(
-            "custom grammar paths not supported yet",
-        ));
+fn add(
+    lua: &Lua,
+    #[ctx] grants: PluginPermissions,
+    lang: String,
+    opts: Option<Table>,
+) -> mlua::Result<Pair<bool>> {
+    let opt = |key| opts.as_ref().map(|o| o.opt::<String>(key)).transpose();
+    let Some(path) = opt("path")?.flatten() else {
+        if resolve_language(&lang).is_none() {
+            return Ok(err_pair(format!("{LANGUAGE_NOT_FOUND}: {lang}")));
+        }
+        return Ok((Some(true), None));
+    };
+    require(lua, &grants, Permission::Run)?;
+    if Language::from_name(&lang).is_some() {
+        return Ok(err_pair(format!("{lang} {BUILT_IN}")));
     }
-    if Language::from_name(&lang).is_none() {
-        return Ok(err_pair(format!("language not found: {lang}")));
+    let path = try_pair!(make_absolute(&path));
+    let symbol = opt("symbol_name")?
+        .flatten()
+        .unwrap_or_else(|| format!("{SYMBOL_PREFIX}{lang}"));
+    let mut loaded = LOADED
+        .lock()
+        .map_err(|_| mlua::Error::runtime("grammar registry lock poisoned"))?;
+    match loaded.entry(lang) {
+        Entry::Occupied(entry) if entry.get().path != path => {
+            return Ok(err_pair(format!(
+                "{} {ALREADY_LOADED} {}",
+                entry.key(),
+                entry.get().path.display()
+            )));
+        }
+        Entry::Occupied(_) => {}
+        Entry::Vacant(slot) => {
+            let language = try_pair!(load_grammar(&path, &symbol));
+            tracing::info!(
+                lang = slot.key(),
+                path = %path.display(),
+                abi = language.abi_version(),
+                "loaded tree-sitter grammar"
+            );
+            slot.insert(Loaded { path, language });
+        }
     }
     Ok((Some(true), None))
+}
+
+fn load_grammar(path: &Path, symbol: &str) -> Result<TsLanguage, String> {
+    let display = path.display();
+    // SAFETY: loading runs the library's initializers, which `run` already trusts.
+    let library =
+        unsafe { Library::new(path) }.map_err(|e| format!("{LOAD_FAILED} {display}: {e}"))?;
+    let language = {
+        // SAFETY: tree-sitter grammars export their constructor with this signature.
+        let constructor: Symbol<LanguageConstructor> = unsafe { library.get(symbol.as_bytes()) }
+            .map_err(|e| format!("no {symbol} in {display}: {e}"))?;
+        // SAFETY: the constructor returns a static `TSLanguage` that lives in `library`.
+        TsLanguage::new(unsafe { LanguageFn::from_raw(*constructor) })
+    };
+    let abi = language.abi_version();
+    if !(MIN_COMPATIBLE_LANGUAGE_VERSION..=LANGUAGE_VERSION).contains(&abi) {
+        return Err(format!(
+            "{display} has ABI {abi}, maki reads {MIN_COMPATIBLE_LANGUAGE_VERSION} to {LANGUAGE_VERSION}"
+        ));
+    }
+    // The language points into the library, so the library stays mapped for good.
+    mem::forget(library);
+    Ok(language)
+}
+
+/// A built-in grammar, or one `add` loaded from a path.
+pub(crate) fn resolve_language(lang: &str) -> Option<TsLanguage> {
+    if let Some(builtin) = Language::from_name(lang) {
+        return Some(builtin.ts_language());
+    }
+    let loaded = LOADED.lock().ok()?;
+    loaded.get(lang).map(|grammar| grammar.language.clone())
 }
 
 /// Associates {lang} with one or more filetypes, so you can look up the right
@@ -103,7 +199,7 @@ fn get_lang(
         return Ok(Some(lang.clone()));
     }
     drop(guard);
-    if Language::from_name(&filetype).is_some() {
+    if resolve_language(&filetype).is_some() {
         return Ok(Some(filetype));
     }
     Ok(None)
@@ -145,9 +241,8 @@ fn get_filetypes(
 /// for _, nt in ipairs(info.node_types) do print(nt) end
 #[lua_fn]
 fn inspect(lua: &Lua, lang: String) -> mlua::Result<Table> {
-    let language = Language::from_name(&lang)
-        .ok_or_else(|| mlua::Error::runtime(format!("language not found: {lang}")))?
-        .ts_language();
+    let language = resolve_language(&lang)
+        .ok_or_else(|| mlua::Error::runtime(format!("{LANGUAGE_NOT_FOUND}: {lang}")))?;
 
     let tbl = lua.create_table()?;
     tbl.raw_set("abi_version", language.abi_version())?;
@@ -187,17 +282,67 @@ lua_table! {
     /// maki.treesitter.language.add("lua")
     /// maki.treesitter.language.register("lua", "luau")
     /// ```
-    extend "maki.treesitter.language" => fn language_fns(reg: Arc<Mutex<LangRegistry>>), DOCS [
-        add, register(reg), get_lang(reg), get_filetypes(reg), inspect,
+    extend "maki.treesitter.language" => fn language_fns(reg: Arc<Mutex<LangRegistry>>, grants: PluginPermissions), DOCS [
+        add(grants), register(reg), get_lang(reg), get_filetypes(reg), inspect,
     ]
 }
 
-pub(crate) fn create_language_module(lua: &Lua) -> mlua::Result<Table> {
+pub(crate) fn create_language_module(lua: &Lua, grants: &PluginPermissions) -> mlua::Result<Table> {
     let reg = Arc::new(Mutex::new(LangRegistry {
         lang_to_filetypes: HashMap::new(),
         filetype_to_lang: HashMap::new(),
     }));
     let t = lua.create_table()?;
-    language_fns(&t, lua, reg)?;
+    language_fns(&t, lua, reg, grants.clone())?;
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use mlua::Function;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::plugin_permissions::PERMISSION_DENIED;
+
+    const MISSING_LIBRARY: &str = "/nonexistent/parser/nu.so";
+
+    fn add_fn(lua: &Lua, grants: &PluginPermissions) -> Function {
+        create_language_module(lua, grants)
+            .unwrap()
+            .get("add")
+            .unwrap()
+    }
+
+    fn add_from(lua: &Lua, grants: &PluginPermissions, lang: &str) -> mlua::Result<Pair<bool>> {
+        let opts = lua.create_table().unwrap();
+        opts.set("path", MISSING_LIBRARY).unwrap();
+        add_fn(lua, grants).call((lang, opts))
+    }
+
+    #[test_case("lua", (Some(true), None) ; "built_in")]
+    #[test_case("cobol", (None, Some(format!("{LANGUAGE_NOT_FOUND}: cobol"))) ; "unknown")]
+    fn add_without_a_path_needs_no_grant(lang: &str, expected: Pair<bool>) {
+        let lua = Lua::new();
+        let answer: Pair<bool> = add_fn(&lua, &PluginPermissions::denied())
+            .call(lang)
+            .unwrap();
+        assert_eq!(answer, expected);
+    }
+
+    #[test]
+    fn add_with_a_path_needs_run() {
+        let lua = Lua::new();
+        let err = add_from(&lua, &PluginPermissions::denied(), "nu").unwrap_err();
+        assert!(err.to_string().contains(PERMISSION_DENIED), "{err}");
+    }
+
+    #[test_case("rust", BUILT_IN ; "built_in_language")]
+    #[test_case("nu_missing", LOAD_FAILED ; "missing_library")]
+    fn add_with_a_path_answers_an_error(lang: &str, reason: &str) {
+        let lua = Lua::new();
+        let (ok, err) = add_from(&lua, &PluginPermissions::trusted(), lang).unwrap();
+        assert_eq!(ok, None);
+        assert!(err.as_deref().unwrap().contains(reason), "{err:?}");
+    }
 }

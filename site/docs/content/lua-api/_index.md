@@ -6094,21 +6094,27 @@ maki.treesitter.language.register("lua", "luau")
 maki.treesitter.language.add({lang}, {opts?})
 ```
 
-Registers {lang} for use with tree-sitter.
-Call this to confirm a language grammar is available. Like
-`vim.treesitter.language.add`. Custom grammar paths are not yet supported.
+Registers {lang} for use with tree-sitter. Like `vim.treesitter.language.add`.
+Without a `path` it confirms a grammar is available. With one it loads a
+compiled parser, such as one a distro package, nvim-treesitter or Helix
+installed, for every plugin until maki exits. That runs native code, so it
+needs the `run` permission. A built-in language cannot be replaced, and a
+name stays bound to the first path loaded for it.
 
 **Parameters:**
 
 - `{lang}` (`string`) Language name, e.g. `"rust"`.
-- `{opts?}` (`table?`) Options table (the `path` key is not yet supported).
+- `{opts?}` (`table?`) Options table:
+  - `path` (`string`) parser library to load, e.g. `"/usr/lib/tree_sitter/vim.so"`.
+  - `symbol_name` (`string`) constructor to call. Default `tree_sitter_{lang}`.
 
-**Returns:** (`boolean?`, `string?`) `true`, or nil plus an error if {lang} is unknown.
+**Returns:** (`boolean?`, `string?`) `true`, or nil plus an error if {lang} is unknown or fails to load.
 
 **Example:**
 
 ```lua
 if not maki.treesitter.language.add("lua") then return end
+maki.treesitter.language.add("vim", { path = "/usr/lib/tree_sitter/vim.so" })
 ```
 
 ---

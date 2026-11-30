@@ -8,12 +8,13 @@ use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{AnyUserData, Lua, LuaString, Result as LuaResult, Table};
 
 use crate::api::util::pair::{Pair, err_pair};
-use crate::language::Language;
+use crate::plugin_permissions::PluginPermissions;
+use language::resolve_language;
 use language_tree::LuaLanguageTree;
 use node::LuaNode;
 
 fn parse_impl(lua: &Lua, source: String, lang_name: String) -> LuaResult<Pair<AnyUserData>> {
-    let Some(lang) = Language::from_name(&lang_name) else {
+    let Some(lang) = resolve_language(&lang_name) else {
         return Ok(err_pair(format!("no language registered: {lang_name}")));
     };
     let tree = LuaLanguageTree::new(source.into(), lang_name.into(), lang);
@@ -196,10 +197,10 @@ lua_table! {
     ]
 }
 
-pub(crate) fn create_treesitter_table(lua: &Lua) -> LuaResult<Table> {
+pub(crate) fn create_treesitter_table(lua: &Lua, grants: &PluginPermissions) -> LuaResult<Table> {
     let t = lua.create_table()?;
     add_treesitter_fns(&t, lua)?;
-    t.set("language", language::create_language_module(lua)?)?;
+    t.set("language", language::create_language_module(lua, grants)?)?;
     t.set("query", query::create_query_module(lua)?)?;
     Ok(t)
 }

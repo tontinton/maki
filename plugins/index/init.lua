@@ -10,6 +10,11 @@ local opts = maki.api.register_options({
   max_file_size_mb = { default = 2, min = 1, desc = "Refuse to index files larger than this many MB." },
 })
 
+-- Asked only for an extension index ships no language for, so a plugin adds
+-- languages but never changes how a shipped one is outlined. A layer's
+-- extractor reads the file index read, so it pays fs_read.
+local plugin_language = maki.api.declare_slot("index.languages", function() end, { capability = { "fs_read" } })
+
 local function split_trailing_range(line)
   local pos = line:find(" %[%d[%d%-,]*%]$")
   if not pos then
@@ -211,9 +216,15 @@ Return a compact overview of a source file: imports, type definitions, function 
         return { llm_output = "Unsupported file type: (no extension). Use the read tool instead.", is_error = true }
       end
 
-      lang = indexer.EXT_TO_LANG[ext]
+      lang = indexer.EXT_TO_LANG[ext] or plugin_language(ext, indexer.U)
       if not lang then
-        return { llm_output = "Unsupported file type: ." .. ext .. ". Use the read tool instead.", is_error = true }
+        local parsed = maki.treesitter.language.add(ext)
+            and " (a " .. ext .. " grammar is loaded, but no plugin outlines it)"
+          or ""
+        return {
+          llm_output = "Unsupported file type: ." .. ext .. parsed .. ". Use the read tool instead.",
+          is_error = true,
+        }
       end
     end
 

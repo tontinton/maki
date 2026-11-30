@@ -43,6 +43,8 @@ flume = { workspace = true }
 futures = { workspace = true }
 pin-project-lite = { workspace = true }
 tree-sitter = { workspace = true }
+libloading = { workspace = true }
+tree-sitter-language = { workspace = true }
 unicode-width = { workspace = true }
 url = { workspace = true }
 regex = { workspace = true }

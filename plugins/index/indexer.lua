@@ -875,6 +875,13 @@ end
 -- costs most of the plugin's load time, so they load on first use.
 local EXTRACTORS = {}
 
+local function wrap(name, lang)
+  validate_lang(name, lang)
+  return lang.extract or function(source, root)
+    return default_extract(lang, source, root)
+  end
+end
+
 local function extractor_for(name)
   if EXTRACTORS[name] then
     return EXTRACTORS[name]
@@ -889,22 +896,16 @@ local function extractor_for(name)
   -- MODULE.bazel are detected by filename (not by extension), and all three
   -- share the "starlark" tree-sitter parser.
   local bazel_kind = name:match("^bazel_(.+)$")
-  local lang = require(bazel_kind and ("lang.bazel." .. bazel_kind) or ("lang." .. name))(U)
-  validate_lang(name, lang)
-
-  local extract = lang.extract or function(source, root)
-    return default_extract(lang, source, root)
-  end
+  local extract = wrap(name, require(bazel_kind and ("lang.bazel." .. bazel_kind) or ("lang." .. name))(U))
   EXTRACTORS[name] = extract
   return extract
 end
 
-local function index_source(source, lang_name)
-  local extractor = extractor_for(LANG_ALIASES[lang_name] or lang_name)
-  if not extractor then
-    return nil, "unsupported language: " .. tostring(lang_name)
+local function outline(source, grammar, extractor)
+  local parser, err = maki.treesitter.get_parser(source, grammar)
+  if not parser then
+    return nil, err
   end
-  local parser = maki.treesitter.get_parser(source, parser_name(lang_name))
   local root = parser:parse()[1]:root()
   local skeleton, meta = extractor(source, root)
   -- An empty skeleton reads as "this file declares nothing", and that is the
@@ -913,6 +914,20 @@ local function index_source(source, lang_name)
     skeleton = PARSE_ERROR_NOTE .. "\n"
   end
   return skeleton, meta
+end
+
+-- {lang} is a built-in language name, or the table a plugin answers through the
+-- `index.languages` slot: what a lang/*.lua module returns, plus `parser`.
+local function index_source(source, lang)
+  if type(lang) == "table" then
+    assert(type(lang.parser) == "string", "index.languages: missing parser")
+    return outline(source, lang.parser, wrap(lang.parser, lang))
+  end
+  local extractor = extractor_for(LANG_ALIASES[lang] or lang)
+  if not extractor then
+    return nil, "unsupported language: " .. tostring(lang)
+  end
+  return outline(source, parser_name(lang), extractor)
 end
 
 local LANG_TO_EXT = {}
@@ -924,6 +939,7 @@ end
 
 return {
   index_source = index_source,
+  U = U,
   EXT_TO_LANG = EXT_TO_LANG,
   LANG_TO_EXT = LANG_TO_EXT,
   FILENAME_TO_LANG = FILENAME_TO_LANG,
