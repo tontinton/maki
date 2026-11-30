@@ -78,6 +78,7 @@ const RESET_AT_KEY: &str = "reset_at";
 const LIMITS_POINTER: &str = "/outcome/usage/limits";
 const TODAY: &str = "<today>";
 const NEXT_UTC_MIDNIGHT: &str = "<next-utc-midnight>";
+const NO_CLOCK: Vec<Timestamp> = Vec::new();
 
 const PROMPT: &str = "read a.txt";
 const SYSTEM: &str = "You are a replay fixture.";
@@ -286,13 +287,13 @@ fn replay(path: &Path) {
         .expect(NO_SLUG);
 
     let replay = Replay::open(slug, script.leak(), golden.plugins.clone());
-    let observed = match &call {
-        Call::Stream(turn) => replay.stream(turn),
-        Call::Discovered(turn) => replay.discovered(slug, turn),
+    let (observed, clock) = match &call {
+        Call::Stream(turn) => (replay.stream(turn), NO_CLOCK),
+        Call::Discovered(turn) => (replay.discovered(slug, turn), NO_CLOCK),
         Call::Usage {} => replay.usage(),
-        Call::Models {} => replay.models(),
+        Call::Models {} => (replay.models(), NO_CLOCK),
     };
-    assert_golden(path, golden, &observed);
+    assert_golden(path, golden, observed, &clock);
 }
 
 /// The question every turn asks unless its golden says otherwise, so two
@@ -362,19 +363,18 @@ impl Replay {
         })
     }
 
-    fn usage(&self) -> Value {
+    fn usage(&self) -> (Value, Vec<Timestamp>) {
         let before = Timestamp::now();
         let result = runtime().block_on(self.provider.fetch_usage());
         let after = Timestamp::now();
-        let mut observed = json!({
+        let observed = json!({
             REQUESTS_KEY: self.recorded(),
             OUTCOME_KEY: match &result {
                 Ok(usage) => json!({ USAGE_KEY: usage }),
                 Err(e) => failure(e),
             },
         });
-        normalise_clock(&mut observed, &[before, after]);
-        observed
+        (observed, vec![before, after])
     }
 
     fn models(&self) -> Value {
@@ -450,8 +450,9 @@ fn listing(listed: &Result<Vec<ModelInfo>, AgentError>) -> Value {
     }
 }
 
-/// Takes the wall clock out of a usage observation without a clock seam in
-/// production: today's UTC date inside a request path becomes `<today>`, and
+/// Takes the wall clock out of a usage observation, applied to both sides of
+/// the golden compare, without a clock seam in production: today's UTC date
+/// inside a request path becomes `<today>`, and
 /// a `reset_at` equal to the next UTC midnight becomes `<next-utc-midnight>`.
 ///
 /// `samples` are read before and after the call and each is accepted, so a
@@ -638,8 +639,16 @@ fn sorted(value: &Value) -> Value {
 /// when the golden has none and `UPDATE_GOLDENS=1`. Both sides are
 /// canonicalised, so this asserts what the provider did and never which
 /// crates the test binary was linked against.
-fn assert_golden(path: &Path, mut golden: GoldenFile, observed: &Value) {
-    let observed = canonical_observation(&through_text(observed));
+///
+/// `clock` is the usage call's before/after samples, empty otherwise. Both
+/// sides go through [`normalise_clock`] with them: the wall clock is no more
+/// a provider fact than the link graph is, and a golden recorded the day
+/// before its `reset_at` midnight holds the raw epoch where one recorded on
+/// that day holds the placeholder. Scrubbing only the observed side made
+/// either file fail exactly on the other day.
+fn assert_golden(path: &Path, mut golden: GoldenFile, mut observed: Value, clock: &[Timestamp]) {
+    normalise_clock(&mut observed, clock);
+    let observed = canonical_observation(&through_text(&observed));
     let Some(recorded) = &golden.expected else {
         assert!(
             env::var(UPDATE_ENV).is_ok_and(|value| value == UPDATE_ON),
@@ -650,7 +659,8 @@ fn assert_golden(path: &Path, mut golden: GoldenFile, observed: &Value) {
         fs::write(path, pretty(&golden) + "\n").expect(WRITE_FAILED);
         return;
     };
-    let expected = canonical_observation(recorded);
+    let mut expected = canonical_observation(recorded);
+    normalise_clock(&mut expected, clock);
     assert!(
         observed == expected,
         "{} drifted\n--- recorded\n{}\n--- observed\n{}",
