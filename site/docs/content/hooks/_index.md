@@ -384,35 +384,6 @@ maki.api.set_slot("completion.sources", function(prev, sources)
 end)
 ```
 
-## Index languages
-
-The `index` tool asks the `index.languages` slot about a file extension it
-ships no language for. Layering it needs `fs_read`, because the extractor you
-return reads the file. Answer with the table a module in
-`plugins/index/lang/` builds, plus `parser`, the grammar to parse with. The
-second argument holds the helpers those modules receive. A grammar maki does
-not ship can be loaded with
-[`maki.treesitter.language.add`](/docs/lua-api/#maki-treesitter-language-add),
-which needs `run`:
-
-```lua
-maki.treesitter.language.add("vim", { path = "/usr/lib/tree_sitter/vim.so" })
-
-maki.api.set_slot("index.languages", function(prev, ext, U)
-  if ext ~= "vim" then
-    return prev(ext, U)
-  end
-  return {
-    parser = "vim",
-    extract = function(source, root)
-      return "" -- the outline index returns, one entry per line
-    end,
-  }
-end)
-```
-
-A language index ships keeps its own outline, so a layer cannot change it.
-
 | Field | Meaning |
 | --- | --- |
 | `trigger` | one punctuation character. Typed at the start of a word, it opens the popup. Sources on `@` add rows next to the files. |
@@ -439,6 +410,36 @@ needs `run` as well.
 
 The popup does not open on a `!` line. Completion holds no `run`, so Enter
 would refuse a shell line it completed.
+
+## Index languages
+
+The `index` tool asks the `index.languages` slot which language a file
+extension is. Layering it needs `fs_read`, because the extractor you return
+reads the file. Answer with the table a module in
+`plugins/index/lang/` builds, plus `parser`, the grammar to parse with. The
+second argument holds the helpers those modules receive, and it is read-only.
+A grammar maki does not ship can be loaded with
+[`maki.treesitter.language.add`](/docs/lua-api/#maki-treesitter-language-add),
+which needs `run`:
+
+```lua
+maki.treesitter.language.add("vim", { path = "/usr/lib/tree_sitter/vim.so" })
+
+maki.api.set_slot("index.languages", function(prev, ext, U)
+  if ext ~= "vim" then
+    return prev(ext, U)
+  end
+  return {
+    parser = "vim",
+    extract = function(source, root)
+      return "" -- the outline index returns, one entry per line
+    end,
+  }
+end)
+```
+
+Answer for an extension maki ships to replace its outline, or call `prev` to
+keep maki's own.
 
 ## Permission prompt
 

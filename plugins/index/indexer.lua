@@ -780,7 +780,7 @@ local function format_skeleton(entries, test_lines, module_doc, import_sep)
   return table.concat(out, "\n") .. "\n", meta
 end
 
-local U = {
+local U = table.freeze({
   SECTION = SECTION,
   FIELD_TRUNCATE_THRESHOLD = FIELD_TRUNCATE_THRESHOLD,
   CHILD_DETAILED = CHILD_DETAILED,
@@ -804,7 +804,7 @@ local U = {
   extract_fields_truncated = extract_fields_truncated,
   extract_body_members = extract_body_members,
   format_skeleton = format_skeleton,
-}
+})
 
 local function default_extract(lang, source, root)
   if lang.validate_root then
