@@ -60,3 +60,25 @@ case("python_class_methods_have_ranged_meta", function()
   local text, meta = idx_with_meta(src, "python")
   helpers.assert_ranged_meta(text, meta, { "connect(", "fetch(", "close(" })
 end)
+
+case("python_decorators_share_the_method_line", function()
+  local src = "class Server:\n    @property\n    def port(self) -> int:\n        return 1\n"
+  has(idx(src, "python"), { "@property port(self) -> int [2-4]" })
+end)
+
+case("python_type_parameters_touch_the_name_and_the_parameters", function()
+  local src = "def generic[T](x: T) -> T: ...\nclass Box:\n    def put[U](self, u: U) -> U: ...\n"
+  has(idx(src, "python"), { "generic[T](x: T) -> T [1]", "put[U](self, u: U) -> U [3]" })
+end)
+
+case("python_method_shows_every_decorator", function()
+  local src = "class Server:\n    @staticmethod\n    @cache\n    @retry(3)\n    def port() -> int:\n        return 1\n"
+  has(idx(src, "python"), { "@staticmethod @cache @retry(3) port() -> int [2-6]" })
+end)
+
+case("python_definitions_inside_a_function_are_not_listed", function()
+  local src = "def outer():\n    LIMIT = 1\n    def inner():\n        pass\n    class Local:\n        pass\n"
+  local out = idx(src, "python")
+  has(out, { "outer()" })
+  helpers.lacks(out, { "LIMIT", "inner", "Local" })
+end)
