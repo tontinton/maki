@@ -6115,17 +6115,20 @@ fn restore_tool_async_ordering_and_delivery() {
     );
 }
 
+/// The paths are not `.md`: compiling the markdown syntax costs seconds of
+/// CPU in a debug build, which a loaded CI runner stretches past the 30s
+/// restore barrier, and the assertions only read plain text.
 #[test_case::test_case(
     "write",
-    serde_json::json!({"path": "/tmp/x.md", "content": "alpha\nbeta"}),
-    "wrote 10 bytes to /tmp/x.md",
+    serde_json::json!({"path": "/tmp/x.txt", "content": "alpha\nbeta"}),
+    "wrote 10 bytes to /tmp/x.txt",
     &["alpha", "beta"]
     ; "write_tool_restores_file_content"
 )]
 #[test_case::test_case(
     "memory",
-    serde_json::json!({"command": "write", "path": "n.md", "content": "gamma"}),
-    "wrote n.md (1 lines)",
+    serde_json::json!({"command": "write", "path": "n.txt", "content": "gamma"}),
+    "wrote n.txt (1 lines)",
     &["gamma"]
     ; "memory_write_restores_saved_content"
 )]
