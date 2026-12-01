@@ -1,5 +1,6 @@
 local Jobs = require("jobs")
 local Rows = require("picker_rows")
+local Runner = require("runner")
 local th = require("maki.test_helpers")
 
 local case = th.case
@@ -365,6 +366,37 @@ case("the job count is taken from the job list on every event", function()
 
   maki.ui.status_segment = real_segment
   maki.fn.joblist = real_joblist
+end)
+
+--- The card the host paints --------------------------------------------------
+
+local function prompts_of(capture, live)
+  local sess = { prompts = {} }
+  function sess:prompt(_, opts)
+    self.prompts[#self.prompts + 1] = opts or false
+    return { text = "done" }
+  end
+  local was = Runner.live
+  Runner.live = live
+  local ok, err = pcall(Runner.run, sess, { message = "go", capture = capture, error_context = "" }, "card")
+  Runner.live = was
+  assert(ok, err)
+  return sess.prompts
+end
+
+case("every_prompt_of_a_live_task_paints_the_same_card", function()
+  local prompts = prompts_of({}, true)
+  eq(#prompts, 3, "a run that never reported gets nudged twice")
+  for _, opts in ipairs(prompts) do
+    eq(opts.view, "card")
+    eq(opts.lines, Runner.live_lines)
+  end
+end)
+
+case("a_task_without_live_paints_nothing", function()
+  local prompts = prompts_of(nil, false)
+  eq(#prompts, 1)
+  eq(prompts[1], false, "no options, so the host draws no card")
 end)
 
 th.report()

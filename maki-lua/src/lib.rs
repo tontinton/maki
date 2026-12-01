@@ -72,6 +72,7 @@ pub mod test_support {
     use tokio::sync::mpsc::unbounded_channel;
 
     pub use crate::api::autocmd::content_omitted_message;
+    pub use crate::api::card::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK};
     use crate::api::keymap::{InputMode, KeymapStore, KeymapWriter, SetOpts};
     use crate::api::util::command::{
         HintEntries, HintReader, HintWriter, LuaCommandInfo, LuaCommandReader, LuaCommandWriter,
