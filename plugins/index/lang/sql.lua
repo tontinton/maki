@@ -205,10 +205,7 @@ return function(U)
   return {
     import_separator = ".",
 
-    is_doc_comment = function(node, _source)
-      local kind = node:type()
-      return kind == "comment" or kind == "marginalia"
-    end,
+    doc_comments = { comment = {}, marginalia = {} },
 
     extract_nodes = extract_nodes,
   }
