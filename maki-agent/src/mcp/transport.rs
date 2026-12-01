@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use maki_providers::headers::parse_headers;
 use maki_providers::http::error_chain;
+use maki_providers::{IMAGE_PLACEHOLDER, ImageMediaType, ImageSource};
 use maki_providers::{strip_provider_keys, with_system_trust};
 use maki_storage::{StateDir, blocking};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
@@ -49,6 +51,8 @@ use crate::ChildGuard;
 
 pub(super) const CLIENT_NAME: &str = "maki";
 const TOOL_ERROR_CODE: i64 = -1;
+const UNTYPED_BLOB: &str = "binary resource";
+const UNSUPPORTED_BLOCK: &str = "[unsupported content omitted]";
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -57,7 +61,7 @@ pub trait McpTransport: Send + Sync {
         &'a self,
         name: &'a str,
         args: &'a Value,
-    ) -> BoxFuture<'a, Result<String, McpError>>;
+    ) -> BoxFuture<'a, Result<ToolReply, McpError>>;
     fn get_prompt<'a>(
         &'a self,
         name: &'a str,
@@ -223,7 +227,7 @@ impl McpTransport for Connection {
         &'a self,
         name: &'a str,
         args: &'a Value,
-    ) -> BoxFuture<'a, Result<String, McpError>> {
+    ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
         Box::pin(async move {
             let start = Instant::now();
             let mut params = CallToolRequestParams::new(name.to_owned());
@@ -231,12 +235,12 @@ impl McpTransport for Connection {
                 params = params.with_arguments(arguments.clone());
             }
             let result = self.request(self.peer.call_tool(params)).await?;
-            let text = joined_text(&result.content);
+            let reply = ToolReply::from(result.content);
             if result.is_error == Some(true) {
                 return Err(McpError::RpcError {
                     server: self.name.to_string(),
                     code: TOOL_ERROR_CODE,
-                    message: text,
+                    message: reply.text,
                 });
             }
             info!(
@@ -245,7 +249,7 @@ impl McpTransport for Connection {
                 duration_ms = start.elapsed().as_millis() as u64,
                 "MCP tools/call response"
             );
-            Ok(text)
+            Ok(reply)
         })
     }
 
@@ -560,19 +564,52 @@ fn reparse<T: DeserializeOwned>(
         })
 }
 
-fn joined_text(content: &[ContentBlock]) -> String {
-    content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(content) => Some(content.text.as_str()),
-            ContentBlock::Resource(embedded) => match &embedded.resource {
-                ResourceContents::TextResourceContents { text, .. } => Some(text.as_str()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// A tool call's content blocks in the two forms a model takes. `text` has a
+/// line for every block: an [`IMAGE_PLACEHOLDER`] where one became an image,
+/// and a note where one is binary no model reads, so a reply that only held
+/// a file does not look empty.
+#[derive(Debug, Default)]
+pub struct ToolReply {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+}
+
+impl From<Vec<ContentBlock>> for ToolReply {
+    fn from(content: Vec<ContentBlock>) -> Self {
+        let mut images = Vec::new();
+        let mut binary = |mime_type: &str, data: String| -> Cow<'static, str> {
+            ImageMediaType::from_mime(mime_type).map_or_else(
+                || format!("[{mime_type} omitted]").into(),
+                |media_type| {
+                    images.push(ImageSource::new(media_type, data.into()));
+                    IMAGE_PLACEHOLDER.into()
+                },
+            )
+        };
+        let text = content
+            .into_iter()
+            .map(|block| -> Cow<'static, str> {
+                match block {
+                    ContentBlock::Text(content) => content.text.into(),
+                    ContentBlock::Image(content) => binary(&content.mime_type, content.data),
+                    ContentBlock::Audio(content) => binary(&content.mime_type, content.data),
+                    ContentBlock::Resource(embedded) => match embedded.resource {
+                        ResourceContents::TextResourceContents { text, .. } => text.into(),
+                        ResourceContents::BlobResourceContents {
+                            mime_type, blob, ..
+                        } => binary(mime_type.as_deref().unwrap_or(UNTYPED_BLOB), blob),
+                        _ => UNSUPPORTED_BLOCK.into(),
+                    },
+                    ContentBlock::ResourceLink(link) => {
+                        format!("[resource link: {}]", link.uri).into()
+                    }
+                    _ => UNSUPPORTED_BLOCK.into(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self { text, images }
+    }
 }
 
 fn start_failed(server: &str, reason: impl ToString) -> McpError {
@@ -686,6 +723,7 @@ mod tests {
     const SESSION_ID: &str = "session-1";
     const TOOL_TEXT: &str = "hi";
     const RESOURCE_TEXT: &str = "fn main() {}";
+    const IMAGE_DATA: &str = "aGVsbG8=";
     const FIRST_TOOL: &str = "first";
     const LAST_TOOL: &str = "last";
     const NEXT_CURSOR: &str = "page-2";
@@ -913,16 +951,50 @@ mod tests {
         let connection = connect(&http_config(&base, &[]), None).await.unwrap();
         assert!(connection.declares_tools());
         assert_eq!(connection.list_tools().await.unwrap().len(), 1);
-        let text = connection.call_tool("echo", &json!({})).await.unwrap();
-        assert_eq!(text, TOOL_TEXT);
+        let reply = connection.call_tool("echo", &json!({})).await.unwrap();
+        assert_eq!(reply.text, TOOL_TEXT);
     }
 
-    #[test_case(json!({"type": "resource", "resource": {"uri": "repo://a", "text": RESOURCE_TEXT}}), &[TOOL_TEXT, RESOURCE_TEXT] ; "embedded_text_resource")]
-    #[test_case(json!({"type": "resource", "resource": {"uri": "repo://a", "blob": "aGk="}}), &[TOOL_TEXT] ; "embedded_blob_resource")]
-    fn tool_reply_keeps_the_text_of_embedded_resources(block: Value, expected: &[&str]) {
+    #[test_case(json!({"type": "resource", "resource": {"uri": "repo://a", "text": RESOURCE_TEXT}}), RESOURCE_TEXT, None ; "embedded_text_resource")]
+    #[test_case(json!({"type": "image", "mimeType": "image/png", "data": IMAGE_DATA}), IMAGE_PLACEHOLDER, Some(ImageMediaType::Png) ; "image")]
+    #[test_case(json!({"type": "resource", "resource": {"uri": "repo://a", "mimeType": "image/jpeg", "blob": IMAGE_DATA}}), IMAGE_PLACEHOLDER, Some(ImageMediaType::Jpeg) ; "embedded_image_resource")]
+    #[test_case(json!({"type": "image", "mimeType": "image/svg+xml", "data": IMAGE_DATA}), "[image/svg+xml omitted]", None ; "image_no_model_reads")]
+    #[test_case(json!({"type": "resource", "resource": {"uri": "repo://a", "mimeType": "application/pdf", "blob": "aGk="}}), "[application/pdf omitted]", None ; "embedded_blob_resource")]
+    #[test_case(json!({"type": "resource", "resource": {"uri": "repo://a", "blob": "aGk="}}), "[binary resource omitted]", None ; "blob_without_mime_type")]
+    #[test_case(json!({"type": "audio", "mimeType": "audio/wav", "data": ""}), "[audio/wav omitted]", None ; "audio")]
+    #[test_case(json!({"type": "resource_link", "uri": "repo://big", "name": "big"}), "[resource link: repo://big]", None ; "resource_link")]
+    fn tool_reply_keeps_every_block(block: Value, line: &str, image: Option<ImageMediaType>) {
         let content: Vec<ContentBlock> =
             serde_json::from_value(json!([{"type": "text", "text": TOOL_TEXT}, block])).unwrap();
-        assert_eq!(joined_text(&content), expected.join("\n"));
+        let reply = ToolReply::from(content);
+        assert_eq!(reply.text, format!("{TOOL_TEXT}\n{line}"));
+        let images: Vec<_> = reply
+            .images
+            .iter()
+            .map(|source| (source.media_type, &*source.data))
+            .collect();
+        let expected: Vec<_> = image
+            .iter()
+            .map(|media_type| (*media_type, IMAGE_DATA))
+            .collect();
+        assert_eq!(images, expected);
+    }
+
+    #[test]
+    fn tool_reply_keeps_images_in_block_order() {
+        let content: Vec<ContentBlock> = serde_json::from_value(json!([
+            {"type": "image", "mimeType": "image/png", "data": IMAGE_DATA},
+            {"type": "text", "text": TOOL_TEXT},
+            {"type": "image", "mimeType": "image/gif", "data": IMAGE_DATA},
+        ]))
+        .unwrap();
+        let reply = ToolReply::from(content);
+        assert_eq!(
+            reply.text,
+            [IMAGE_PLACEHOLDER, TOOL_TEXT, IMAGE_PLACEHOLDER].join("\n")
+        );
+        let media_types: Vec<_> = reply.images.iter().map(|s| s.media_type).collect();
+        assert_eq!(media_types, [ImageMediaType::Png, ImageMediaType::Gif]);
     }
 
     #[tokio::test]
