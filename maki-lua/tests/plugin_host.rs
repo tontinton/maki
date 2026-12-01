@@ -9804,7 +9804,9 @@ fn bash_names_the_file_tool_a_command_stands_in_for(command: &str, expected: Opt
 #[test_case::test_case("cd {} && pwd" ; "plain_hint_still_applies")]
 fn bash_cd_hint_steps_aside_for_arguments_that_are_not_plain_paths(template: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_str().unwrap();
+    // `pwd` prints the real path, and macOS keeps its tempdirs behind the `/var` symlink.
+    let real_dir = dir.path().canonicalize().unwrap();
+    let path = real_dir.to_str().unwrap();
     let reply = bash_reply(&template.replace("{}", path), |_| {});
     assert_eq!(
         reply.lines().next().unwrap_or_default(),
