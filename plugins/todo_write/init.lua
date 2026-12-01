@@ -1,4 +1,4 @@
-local ToolView = require("maki.tool_view")
+local ToolView = require("@maki/tool_view")
 
 local MAIN_TASK = "main"
 -- The panel already shows the live list, so the chat keeps each call folded to

@@ -26,9 +26,9 @@ local ACCEPT_HEADERS = {
   markdown = "text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,application/xml;q=0.8,*/*;q=0.5",
 }
 
-local truncate = require("maki.truncate")
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
+local truncate = require("@maki/truncate")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
 
 local opts = maki.api.register_options(output_limits.extend({
   max_response_bytes = {

@@ -1,6 +1,6 @@
-local ToolView = require("maki.tool_view")
-local shorten_path = require("maki.shorten_path")
-local output_limits = require("maki.output_limits")
+local ToolView = require("@maki/tool_view")
+local shorten_path = require("@maki/shorten_path")
+local output_limits = require("@maki/output_limits")
 
 local HIGHLIGHT_CONTEXT_LINES = 200
 local CUT_NOTE = "\n\nLines cut at %d bytes, the `...` at their end is not in the file: %s"

@@ -22,14 +22,22 @@ Plugins live in the maki config dir. There are two of them, same layout:
 
 ```
 init.lua        the only file maki runs; require()s plugins, calls maki.setup()
-lua/<name>.lua  plugin modules, loaded by require("<name>")
+lua/<name>.lua  plugin modules, loaded by require("@self/lua/<name>")
 plugin.toml     permission grants for every Lua file in the dir
 ```
 
-Nothing under `lua/` loads on its own. A module name is its path under `lua/`
-without the extension: `lua/browser.lua` is `require("browser")`,
-`lua/acme/tools.lua` is `require("acme.tools")`. `require` cannot reach files
-outside that directory.
+Nothing under `lua/` loads on its own. `require` takes a Luau path, without
+the extension:
+
+- `@self/` is the directory of the `init.lua` that calls it, so `init.lua` loads
+  `lua/browser.lua` with `require("@self/lua/browser")`.
+- `./` and `../` start from the file that calls it: `lua/acme/tools.lua` loads
+  `lua/acme/http.lua` with `require("./http")`. In an `init.lua` they start one
+  directory higher, which is how Luau reads them.
+- `@maki/` is the helpers that ship with maki, like `require("@maki/truncate")`.
+
+`require` cannot reach files outside `lua/`. Neovim-style dot names work too and
+give the same module: `require("acme.tools")` is `lua/acme/tools.lua`.
 
 A module can call `maki.fs` and the other async APIs at its top level. In a
 `require` cycle, the `require` that closes the cycle returns `true` rather than
@@ -55,7 +63,7 @@ maki.api.register_tool({
 2. Load it from `~/.config/maki/init.lua`, creating that file if missing:
 
 ```lua
-require("hello")
+require("@self/lua/hello")
 ```
 
 3. Grant the permissions it needs in `~/.config/maki/plugin.toml`, creating
@@ -108,10 +116,10 @@ handling, LLM output truncation, collapsible UI view. It is a bundled plugin,
 so it opens with `register_options`, which your own plugin skips:
 
 ```lua
-local truncate = require("maki.truncate")
-local ToolView = require("maki.tool_view")
-local shorten_path = require("maki.shorten_path")
-local output_limits = require("maki.output_limits")
+local truncate = require("@maki/truncate")
+local ToolView = require("@maki/tool_view")
+local shorten_path = require("@maki/shorten_path")
+local output_limits = require("@maki/output_limits")
 
 local NO_FILES_FOUND = "No files found"
 

@@ -1,6 +1,6 @@
-local dir_listing = require("maki.dir_listing")
+local dir_listing = require("@maki/dir_listing")
 local list_helpers = require("list_helpers")
-local shorten_path = require("maki.shorten_path")
+local shorten_path = require("@maki/shorten_path")
 
 local DESCRIPTION =
   [[List directory contents. Returns entry names sorted alphabetically, directories first with a trailing /.

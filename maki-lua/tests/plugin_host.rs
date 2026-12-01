@@ -1650,7 +1650,7 @@ fn require_sandbox_escape_blocked() {
     let lua_dir = tmp.path().join("lua");
     std::fs::create_dir_all(&lua_dir).unwrap();
 
-    std::fs::write(tmp.path().join("init.lua"), "require(\"../../escape\")\n").unwrap();
+    std::fs::write(tmp.path().join("init.lua"), "require(\"/etc/escape\")\n").unwrap();
 
     let init_path = tmp.path().join("init.lua");
     let reg = fresh_registry();
@@ -1979,6 +1979,159 @@ assert(g.ok == true)
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_plugin_file(&init_path).unwrap();
+}
+
+fn plugin_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for (path, source) in files {
+        let path = tmp.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    tmp
+}
+
+const HELPERS_MODULE: (&str, &str) = ("lua/helpers.lua", "return { name = 'helpers' }\n");
+const SHOUT_MODULE: (&str, &str) = ("lua/tools/shout.lua", "return { name = 'shout' }\n");
+
+/// `late` and `in_comparator` run from `init.lua`, long after `tools.greet`
+/// finished loading, so the caller has to come from the Lua stack and not
+/// from the load in progress. The comparator cannot yield either.
+#[test]
+fn string_require_resolves_from_the_file_that_wrote_it() {
+    let tmp = plugin_tree(&[
+        HELPERS_MODULE,
+        SHOUT_MODULE,
+        (
+            "lua/tools/greet.lua",
+            r#"
+local M = { shout = require("./shout"), helpers = require("../helpers") }
+function M.late()
+    return select(2, pcall(require, "./shout"))
+end
+function M.in_comparator()
+    local seen
+    table.sort({ 2, 1 }, function(a, b)
+        seen = require("./shout")
+        return a < b
+    end)
+    return seen
+end
+return M
+"#,
+        ),
+        (
+            "init.lua",
+            r#"
+local greet = require("@self/lua/tools/greet")
+assert(greet == require("tools.greet"), "the dot name loaded a second copy")
+assert(greet == require("tools/greet"), "the slashed name loaded a second copy")
+assert(greet.shout == require("tools.shout"))
+assert(greet.helpers == require("@self/lua/helpers"))
+assert(greet.late() == greet.shout, tostring(greet.late()))
+assert(greet.in_comparator() == greet.shout)
+"#,
+        ),
+    ]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_plugin_file(&tmp.path().join("init.lua")).unwrap();
+}
+
+/// A closure outlives the module that made it even when the module's body
+/// then fails, and its requires still belong to that module's file.
+#[test]
+fn string_require_in_a_closure_of_a_failed_module_resolves_from_that_module() {
+    let tmp = plugin_tree(&[
+        SHOUT_MODULE,
+        ("lua/sink.lua", "return {}\n"),
+        (
+            "lua/tools/broken.lua",
+            r#"
+require("../sink").late = function()
+    return require("./shout")
+end
+error("deliberate")
+"#,
+        ),
+        (
+            "init.lua",
+            r#"
+assert(not pcall(require, "tools.broken"))
+assert(require("sink").late() == require("tools.shout"))
+"#,
+        ),
+    ]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_plugin_file(&tmp.path().join("init.lua")).unwrap();
+}
+
+#[test]
+fn require_cycle_through_both_spellings_returns_the_sentinel() {
+    let tmp = plugin_tree(&[
+        ("lua/cycle/a.lua", "return { b = require('./b') }\n"),
+        ("lua/cycle/b.lua", "return { a = require('cycle.a') }\n"),
+        (
+            "init.lua",
+            "assert(require('@self/lua/cycle/a').b.a == true)\n",
+        ),
+    ]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_plugin_file(&tmp.path().join("init.lua")).unwrap();
+}
+
+/// `maki.dir_listing` requires its own neighbours by path, so this also
+/// covers a bundled module resolving `./` inside a plugin loaded from disk.
+#[test]
+fn maki_alias_and_dot_name_share_one_module() {
+    let tmp = plugin_tree(&[(
+        "init.lua",
+        r#"
+local color = require("@maki/color")
+assert(type(color) == "table", type(color))
+assert(color == require("maki.color"), "the alias loaded a second copy")
+assert(require("@maki/dir_listing") == require("maki.dir_listing"))
+"#,
+    )]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_plugin_file(&tmp.path().join("init.lua")).unwrap();
+}
+
+#[test]
+fn package_entrypoint_reaches_its_modules_by_path() {
+    let pkg = plugin_tree(&[
+        HELPERS_MODULE,
+        (
+            "plugin/main.lua",
+            r#"assert(require("../lua/helpers") == require("helpers"))"#,
+        ),
+    ]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_package(
+        "pathy",
+        pkg.path(),
+        maki_lua::PluginPermissions::trusted(),
+        Default::default(),
+    )
+    .unwrap();
+}
+
+#[test_case::test_case("./lua/helpers", "use '@self/'" ; "dot_slash_in_an_init")]
+#[test_case::test_case("@self/helpers", "resolves outside" ; "beside_the_entry_file")]
+#[test_case::test_case("@std/helpers", "unknown alias" ; "undefined_alias")]
+fn string_require_out_of_reach_is_refused(path: &str, expected: &str) {
+    let init = format!("require(\"{path}\")\n");
+    let tmp = plugin_tree(&[HELPERS_MODULE, ("init.lua", &init)]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let err = host
+        .load_plugin_file(&tmp.path().join("init.lua"))
+        .expect_err("the require must fail");
+    assert!(err.to_string().contains(expected), "got: {err}");
 }
 
 #[test]

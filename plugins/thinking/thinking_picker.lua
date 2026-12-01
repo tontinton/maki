@@ -10,7 +10,7 @@
 -- Module names are shared across bundled plugins, hence the prefix: a plain
 -- `picker` would collide with the one the task plugin ships.
 
-local ListNav = require("maki.list_nav")
+local ListNav = require("@maki/list_nav")
 
 local M = {}
 

@@ -1,7 +1,7 @@
-local truncate = require("maki.truncate")
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
-local th = require("maki.test_helpers")
+local truncate = require("@maki/truncate")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
+local th = require("@maki/test_helpers")
 
 -- Splitting a line is a method, not a key, so the random walk names it apart
 -- from the keys it presses.
@@ -536,7 +536,7 @@ case("tool_view_restore_markdown_falls_back_when_rendering_fails", function()
   eq(text, RESTORE_OUTPUT, "a failing renderer must not swallow the output")
 end)
 
-local TextInput = require("maki.text_input")
+local TextInput = require("@maki/text_input")
 
 case("text_input_insert_and_value", function()
   local input = TextInput.new()
@@ -1324,7 +1324,7 @@ case("text_input_trace_cases", function()
   end
 end)
 
-local ListPicker = require("maki.list_picker")
+local ListPicker = require("@maki/list_picker")
 
 case("set_highlight_number_width_scales", function()
   local buf = mock_buf()
@@ -1822,7 +1822,7 @@ end
 -- single line a picker would guess. Whatever it draws is what the window pins,
 -- or the query scrolls out from under itself.
 case("render_header_pins_the_height_it_actually_drew", function()
-  local TextInput = require("maki.text_input")
+  local TextInput = require("@maki/text_input")
   local win = mock_win()
   local input = TextInput.new()
   local lines = {}
@@ -1862,7 +1862,7 @@ case("picker_keys_are_normalized_and_bad_ones_are_dropped", function()
   eq(set["<nope>"], nil, "a key maki cannot name is dropped, not stored to never match")
 end)
 
-local ListNav = require("maki.list_nav")
+local ListNav = require("@maki/list_nav")
 
 local UP = "<Up>"
 local DOWN = "<Down>"
@@ -2081,7 +2081,7 @@ for _, c in ipairs(PICKER_KEY_CASES) do
   end)
 end
 
-local parse = require("maki.provider_parse")
+local parse = require("@maki/provider_parse")
 
 local NULL_AS_NIL = { luanil = { object = true, array = true } }
 

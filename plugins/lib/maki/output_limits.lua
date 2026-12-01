@@ -35,7 +35,7 @@ end
 
 --- Returns max_lines, max_bytes: tool override when set, agent-wide otherwise.
 --- Both nil in full mode.
-function M.resolve(opts, ctx)
+function M.resolve(opts, ctx): (number?, number?)
   if ctx:output_mode() == "full" then
     return nil, nil
   end

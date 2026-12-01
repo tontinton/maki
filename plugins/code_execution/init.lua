@@ -3,9 +3,9 @@
 -- dispatch live in Rust, which exposes primitives only (`maki.api.get_tools`,
 -- `maki.agent.call_tool`); orchestration policy is here.
 
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
-local partial = require("maki.partial")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
+local partial = require("@maki/partial")
 
 local MAX_SCRIPT_LINES = 2000
 local OPEN_READ_CHECK_LINES = 1

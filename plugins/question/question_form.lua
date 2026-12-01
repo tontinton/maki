@@ -1,5 +1,5 @@
-local ListNav = require("maki.list_nav")
-local TextInput = require("maki.text_input")
+local ListNav = require("@maki/list_nav")
+local TextInput = require("@maki/text_input")
 
 local QuestionForm = {}
 
