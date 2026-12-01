@@ -131,7 +131,7 @@ __global (
 ]==]
   eq(
     idx(src, "v"),
-    "consts:\n  const first [1-3]\n  const second [4]\n  global counter int [6-8]\n  global label [9]\n  global flag bool [10]\n"
+    "consts:\n  const first [3]\n  const second [4]\n  __global counter int [8]\n  __global label [9]\n  __global flag bool [10]\n"
   )
 end)
 
