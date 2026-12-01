@@ -54,12 +54,12 @@ func main() {
     "B",
     "var GlobalVar",
     "types:",
-    "struct Point",
+    "Point struct",
     "X int",
     "Y int",
-    "interface Reader",
+    "Reader interface",
     "Read(p []byte) (int, error)",
-    "type Alias",
+    "Alias = int",
     "impls:",
     "(p *Point) Distance() float64",
     "fns:",
@@ -79,4 +79,47 @@ type Storage interface {
 ]==]
   local text, meta = idx_with_meta(src, "go")
   helpers.assert_ranged_meta(text, meta, { "Get(key", "Set(key", "Delete(key" })
+end)
+
+case("go_declarations_inside_a_function_are_not_listed", function()
+  local src = [==[
+package main
+
+func outer() {
+	type local struct{ hidden int }
+	const inner = 1
+	var table = []struct{ name string }{}
+	_ = table
+}
+]==]
+  local out = idx(src, "go")
+  has(out, { "outer()" })
+  helpers.lacks(out, { "local", "hidden", "inner", "name string" })
+end)
+
+case("go_generics_and_long_types_stay_whole", function()
+  local long = "func(c *Controller, prev, received, next []Message, records []RecordNumberInfo)"
+  local src = "package main\n\nfunc keys[K comparable, V any](m map[K]V) []K { return nil }\n\ntype Write = "
+    .. long
+    .. "\n\ntype Stringer interface {\n\tio.Writer\n}\n"
+  has(idx(src, "go"), { "keys[K comparable, V any](m map[K]V) []K", "Write = " .. long, "io.Writer [8]" })
+end)
+
+case("go_multiline_types_fold_onto_one_line", function()
+  local src = [==[
+package main
+
+type Handler func(a int,
+	b string) (int,
+	error)
+
+type Server struct {
+	io.Reader
+	hooks struct {
+		before func()
+	}
+}
+]==]
+  local out = idx(src, "go")
+  has(out, { "Handler func(a int, b string) (int, error)", "io.Reader", "hooks struct { before func() }" })
 end)
