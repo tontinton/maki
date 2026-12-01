@@ -38,14 +38,14 @@ set globalValue(int value) {
   has(out, {
     "classes:",
     "class Person",
-    "name String",
-    "age int",
-    "greet() String",
-    "get yearsUntil100 int",
+    "String name",
+    "int age",
+    "String greet()",
+    "int get yearsUntil100",
     "set incrementAge(int years)",
     "fns:",
-    "topLevelGreet(String name) String",
-    "get globalValue int",
+    "String topLevelGreet(String name)",
+    "int get globalValue",
     "set globalValue(int value)",
   })
 end)
@@ -82,7 +82,7 @@ class Shape {
     "classes:",
     "class Shape",
     "Shape.unit()",
-    "Shape.fromJson(Map json)",
+    "factory Shape.fromJson(Map json)",
   })
 end)
 
@@ -97,8 +97,8 @@ class A<T> {
   has(out, {
     "classes:",
     "class A<T>",
-    "transform<R>(R input) T",
-    "asyncMethod<T>() Future<T>",
+    "T transform<R>(R input)",
+    "Future<T> asyncMethod<T>()",
   })
 end)
 
@@ -116,8 +116,56 @@ int plain() => 2;
 ]==]
   local out = idx(src, "dart")
   has(out, {
-    "foo() String [1-3]",
-    "bar() int [5-6]",
-    "plain() int [9]",
+    "String foo() [1-3]",
+    "int bar() [5-6]",
+    "int plain() [9]",
+  })
+end)
+
+case("dart_declarations_inside_a_body_are_not_listed", function()
+  local src = [==[
+class Service {
+  void process() {
+    void localHelper() {}
+    var localValue = 1;
+  }
+}
+
+void topLevel() {
+  int nested(int x) => x;
+}
+]==]
+  local out = idx(src, "dart")
+  has(out, { "void process() [2-5]", "void topLevel() [8-10]" })
+  helpers.lacks(out, { "localHelper", "localValue", "nested" })
+end)
+
+case("dart_extensions_enums_and_inheritance", function()
+  local src = [==[
+abstract class Person<T> extends Base<T> with Walker implements Comparable<T> {
+  static const int maxAge = 120, minAge = 0;
+  bool operator ==(Object other) => true;
+  void describe();
+}
+
+extension on int {
+  int twice() => this * 2;
+}
+
+extension type Meters(int value) implements int {}
+
+enum Color { red('r'), green('g') }
+]==]
+  has(idx(src, "dart"), {
+    "class Person<T> extends Base<T> with Walker implements Comparable<T> [1-5]",
+    "int maxAge",
+    "int minAge",
+    "bool operator ==(Object other) [3]",
+    "void describe() [4]",
+    "extension on int [7-9]",
+    "int twice() [8]",
+    "extension type Meters(int value) implements int [11]",
+    "enum Color [13]",
+    "red, green",
   })
 end)
