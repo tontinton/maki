@@ -2,75 +2,39 @@
 -- and at-rules. Declarations are the body of the rule that owns them and are
 -- never indexed on their own.
 return function(U)
-  local get_text = U.get_text
-  local compact_ws = U.compact_ws
-  local truncate = U.truncate
-  local find_child = U.find_child
-  local new_entry = U.new_entry
-  local simple_import = U.simple_import
-  local format_skeleton = U.format_skeleton
-  local SECTION = U.SECTION
-
   local LABEL_TRUNCATE = 80
-  local IMPORT_PREFIXES = { "@import%s+" }
-
-  -- At-rules, labeled with their prelude (`@media screen and (min-width: 0)`).
-  local STATEMENT_KINDS = {
-    at_rule = true,
-    keyframes_statement = true,
-    media_statement = true,
-    scope_statement = true,
-    supports_statement = true,
+  -- A rule set is labeled with its selectors, an at-rule with its prelude
+  -- (`@media screen and (min-width: 0)`).
+  local NESTING = { "at_rule", "media_statement", "scope_statement", "supports_statement", "rule_set" }
+  local RULES = {
+    "(rule_set (selectors) @context.label)",
+    "[(at_rule) (media_statement) (scope_statement) (supports_statement) (keyframes_statement)] @context.label",
   }
 
-  local function label(text)
-    return truncate((compact_ws(text):gsub("^%s+", ""):gsub("%s+$", "")), LABEL_TRUNCATE)
-  end
-
-  local function rule_entry(node, source)
-    local kind = node:type()
-    if kind == "rule_set" then
-      return new_entry(SECTION.Rule, node, label(get_text(find_child(node, "selectors") or node, source)))
+  local patterns = { "(import_statement) @import @path" }
+  for _, rule in ipairs(RULES) do
+    patterns[#patterns + 1] = rule .. " @definition.rule"
+    -- Rules nested one level deep (inside `@media`, or CSS nesting) are worth a
+    -- line of their own; anything deeper is detail.
+    for _, parent in ipairs(NESTING) do
+      patterns[#patterns + 1] = ("(%s (block %s @definition.method))"):format(parent, rule)
     end
-    if STATEMENT_KINDS[kind] then
-      -- A prelude cannot contain `{`, so the first brace is where the block
-      -- starts and everything before it is the label.
-      return new_entry(SECTION.Rule, node, label(get_text(node, source):match("^[^{]*")))
-    end
-    return nil
-  end
-
-  -- Rules nested one level deep (inside `@media`, or CSS nesting) are worth a
-  -- line of their own; anything deeper is detail.
-  local function top_entry(node, source)
-    local entry = rule_entry(node, source)
-    if not entry then
-      return nil
-    end
-    local block = find_child(node, "block")
-    for _, child in ipairs(block and block:children() or {}) do
-      local nested = rule_entry(child, source)
-      if nested then
-        entry.children[#entry.children + 1] = nested
-      end
-    end
-    return entry
   end
 
   return {
-    extract = function(source, root)
-      local entries = {}
-      for _, child in ipairs(root:children()) do
-        if child:type() == "import_statement" then
-          entries[#entries + 1] = simple_import(child, source, IMPORT_PREFIXES, "/")
-        else
-          local entry = top_entry(child, source)
-          if entry then
-            entries[#entries + 1] = entry
-          end
-        end
-      end
-      return format_skeleton(entries, {}, nil, "/")
-    end,
+    import_separator = "/",
+
+    render = {
+      -- A prelude cannot contain `{`, so the first brace is where the block
+      -- starts and everything before it is the label.
+      ["context.label"] = function(node, source)
+        local text = U.compact_ws(U.get_text(node, source):match("^[^{]*"))
+        return U.truncate((text:gsub("^%s+", ""):gsub("%s+$", "")), LABEL_TRUNCATE)
+      end,
+    },
+
+    import_prefixes = { "@import%s+" },
+
+    query = table.concat(patterns, "\n"),
   }
 end
