@@ -1988,6 +1988,24 @@ mod tests {
     const UPDATE_HINT_SLOT: &str = "memory/tags";
     const GONE_HINT_SLOT: &str = "todo/after_instructions";
     const UPDATE_HINT: &str = "rust, cache";
+
+    const STORED_DISPLAY_TEXT: &str = "fix the test [image]";
+    const STORED_AT: u64 = 1_793_600_000_123;
+    const STORED_THINKING: &str = "the test waits on a timer";
+    const STORED_SIGNATURE: &str = "sig";
+    const STORED_REASONING_ID: &str = "rs_1";
+    const STORED_TOOL: &str = "bash";
+    const STORED_SIGNED_CALL: &str = "toolu_signed";
+    const STORED_INPUT_ERROR: &str = "invalid JSON arguments";
+    const STORED_NEWER_BLOCK: &str = "from_a_newer_build";
+    const STORED_RECEIPT: &str = "moved to the background";
+    const STORED_LOADED_TOOL: &str = "srv__fetch";
+    const STORED_NOTICE: &str = "task finished";
+    const STORED_MODEL: &str = "anthropic/claude-opus-5-5";
+    const STORED_CWD: &str = "/project";
+    const STORED_INSTRUCTIONS: &str = "be brief";
+    /// Where [`stored_transcript`] keeps its assistant turn.
+    const STORED_ASSISTANT_INDEX: usize = 2;
     const UNKNOWN_BLOCK_TYPE: &str = "server_tool_use";
     const NEWER_MEDIA_TYPE: &str = "image/heic";
     const UNKNOWN_VARIANT_NAME: &str = "unknown";
@@ -2131,6 +2149,122 @@ mod tests {
         };
         assert_eq!(serde_json::to_value(&message).unwrap(), stored);
         assert_eq!(serde_json::from_value::<Message>(stored).unwrap(), message);
+    }
+
+    /// Every block, field and kind a session file can hold, next to a bare
+    /// message that shows what is left out when unset.
+    fn stored_transcript() -> Vec<Message> {
+        let settled = |end| TaskSettled {
+            task: TASK_ID.into(),
+            end,
+        };
+        let context_update = |update| Message {
+            kind: MessageKind::ContextUpdate(Arc::new(update)),
+            ..Message::user(UPDATE_TEXT.into())
+        };
+        vec![
+            Message::user(PROMPT.into()),
+            Message {
+                display_text: Some(STORED_DISPLAY_TEXT.into()),
+                created_at: Some(STORED_AT),
+                content: vec![
+                    ContentBlock::Text {
+                        text: PROMPT.into(),
+                    },
+                    ContentBlock::Image {
+                        source: ImageSource::new(ImageMediaType::Png, INTERNED_DATA.into()),
+                    },
+                ],
+                ..Default::default()
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: STORED_THINKING.into(),
+                        signature: None,
+                        reasoning_id: None,
+                    },
+                    ContentBlock::Thinking {
+                        thinking: STORED_THINKING.into(),
+                        signature: Some(STORED_SIGNATURE.into()),
+                        reasoning_id: Some(STORED_REASONING_ID.into()),
+                    },
+                    ContentBlock::RedactedThinking {
+                        data: OTHER_DATA.into(),
+                    },
+                    ContentBlock::tool_use(TASK_ID, STORED_TOOL, json!({"command": "ls"})),
+                    ContentBlock::ToolUse {
+                        id: STORED_SIGNED_CALL.into(),
+                        name: STORED_TOOL.into(),
+                        input: json!({}),
+                        thought_signature: Some(STORED_SIGNATURE.into()),
+                        input_error: Some(STORED_INPUT_ERROR.into()),
+                    },
+                    ContentBlock::Unknown(json!({"type": STORED_NEWER_BLOCK, "payload": [1, 2]})),
+                ],
+                ..Default::default()
+            },
+            Message {
+                receipts: vec![TASK_ID.into()],
+                content: vec![
+                    ContentBlock::tool_result(TASK_ID, STORED_RECEIPT, false),
+                    ContentBlock::ToolResult {
+                        tool_use_id: STORED_SIGNED_CALL.into(),
+                        content: STORED_INPUT_ERROR.into(),
+                        is_error: true,
+                        loaded_tools: vec![STORED_LOADED_TOOL.into()],
+                    },
+                ],
+                ..Default::default()
+            },
+            Message {
+                kind: MessageKind::Observation,
+                answers: Some(TaskAnswer::Part(settled(TaskEnd::Failed))),
+                ..Message::user(STORED_NOTICE.into())
+            },
+            Message {
+                kind: MessageKind::Observation,
+                answers: Some(TaskAnswer::Settles(settled(TaskEnd::Finished))),
+                markdown: true,
+                ..Message::user(STORED_NOTICE.into())
+            },
+            context_update(FactsUpdate {
+                date: Some(UPDATE_DATE.into()),
+                model: Some(STORED_MODEL.into()),
+                cwd: Some(STORED_CWD.into()),
+                instructions: Some(STORED_INSTRUCTIONS.into()),
+                plan: Some(PlanChange::Entered(UPDATE_PLAN.into())),
+                hints: BTreeMap::from([
+                    (UPDATE_HINT_SLOT.into(), Some(UPDATE_HINT.into())),
+                    (GONE_HINT_SLOT.into(), None),
+                ]),
+            }),
+            context_update(FactsUpdate {
+                plan: Some(PlanChange::Ended),
+                ..FactsUpdate::default()
+            }),
+        ]
+    }
+
+    #[test]
+    fn stored_messages_wire_format() {
+        let transcript = stored_transcript();
+        let stored = serde_json::to_value(&transcript).unwrap();
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(stored);
+        });
+
+        let mut read_back = transcript;
+        for block in &mut read_back[STORED_ASSISTANT_INDEX].content {
+            if let ContentBlock::ToolUse { input_error, .. } = block {
+                *input_error = None;
+            }
+        }
+        assert_eq!(
+            serde_json::from_value::<Vec<Message>>(stored).unwrap(),
+            read_back
+        );
     }
 
     /// `created_at` is a frozen session-format field: written only when set, read
