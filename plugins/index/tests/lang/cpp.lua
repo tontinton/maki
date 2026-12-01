@@ -67,3 +67,59 @@ typedef unsigned long ulong;
     "typedef unsigned long ulong",
   })
 end)
+
+case("cpp_templates_namespaces_and_members", function()
+  local src = [==[
+namespace outer {
+namespace {
+template<typename T, int N>
+class Array : public Base<T> {
+public:
+    virtual T& at(int i) const = 0;
+    int size() const noexcept { return N; }
+private:
+    T data[N];
+};
+}
+int* make(int n);
+}
+void Shape::describe() noexcept {}
+auto trailing(int x) -> int { return x; }
+using Callback = void (*)(int);
+]==]
+  has(idx(src, "cpp"), {
+    "outer, (anonymous)",
+    "template<typename T, int N> class Array : public Base<T> [3-10]",
+    "virtual T& at(int i) const = 0 [6]",
+    "int size() const noexcept [7]",
+    "T data[N]",
+    "int* make(int n) [12]",
+    "void Shape::describe() noexcept [14]",
+    "auto trailing(int x) -> int [15]",
+    "using Callback = void (*)(int) [16]",
+  })
+end)
+
+case("cpp_function_pointer_member_is_a_field", function()
+  local src = "class Hooks {\n  int (*on_read)(int);\n  int *lookup(int);\n};\n"
+  local out = idx(src, "cpp")
+  has(out, { "int (*on_read)(int)\n", "int *lookup(int) [3]" })
+end)
+
+case("cpp_declarations_inside_a_body_are_not_listed", function()
+  local src = [==[
+class Service {
+    void process() {
+        struct Local { int q; };
+        int local_proto(int);
+    }
+};
+
+void top_level() {
+    class LocalClass { void hidden(); };
+}
+]==]
+  local out = idx(src, "cpp")
+  has(out, { "void process() [2-5]", "void top_level() [8-10]" })
+  helpers.lacks(out, { "Local", "local_proto", "hidden" })
+end)
