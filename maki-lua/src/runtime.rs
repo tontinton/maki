@@ -55,6 +55,7 @@ use crate::agent_autocmd::HostEvent;
 use crate::api::action::{ActionStore, clear_plugin_actions};
 use crate::api::agent::adopt_session;
 use crate::api::autocmd::AutocmdStore;
+use crate::api::card::owed_paints;
 use crate::api::fs::publish_walks;
 use crate::api::keymap::KeymapReader;
 use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
@@ -5906,6 +5907,7 @@ pub fn spawn(
                 Rc::clone(&rt.plugins),
                 move_requests,
             ));
+            local.spawn_local(owed_paints(&rt.lua).serve());
             {
                 let lua = rt.lua.clone();
                 local.spawn_local(async move {
@@ -6413,8 +6415,12 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::test_support::{MOVED_CALL_ID, call_scope, moved_home};
     use super::*;
+    use crate::api::card::OwedPaints;
+    use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::jobs::JobSpec;
@@ -6543,6 +6549,7 @@ mod tests {
         PendingLoad,
         Waiting,
         HighlightWait,
+        Painter,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6568,6 +6575,7 @@ mod tests {
     #[test_case(LuaOwned::PendingLoad ; "pending_load")]
     #[test_case(LuaOwned::Waiting ; "waiting")]
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
+    #[test_case(LuaOwned::Painter ; "painter")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6647,6 +6655,25 @@ mod tests {
                     loads.lock_pending()[OUTER_MODULE].waits_for.is_empty(),
                     "the wait must be taken back"
                 );
+            }
+            LuaOwned::Painter => {
+                let buf = Arc::new(SharedBuf::new());
+                let changes = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&changes);
+                buf.set_on_change(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                });
+                let owed = OwedPaints::default();
+
+                drop_in_collector(&lua, busy_painter(Arc::clone(&buf), owed.clone()));
+
+                assert_eq!(
+                    changes.load(Ordering::SeqCst),
+                    0,
+                    "a real watcher would call into the VM the sweep holds"
+                );
+                owed.paint();
+                assert_eq!(changes.load(Ordering::SeqCst), 1, "the frame still lands");
             }
             LuaOwned::HighlightWait => {
                 let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
