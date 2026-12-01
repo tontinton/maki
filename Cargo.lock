@@ -3999,6 +3999,7 @@ dependencies = [
  "etcetera",
  "futures",
  "getrandom 0.4.3",
+ "insta",
  "reqwest",
  "serde",
  "serde_json",

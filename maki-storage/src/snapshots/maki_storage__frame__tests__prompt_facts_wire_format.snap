@@ -1,0 +1,20 @@
+---
+source: maki-storage/src/frame.rs
+expression: stored
+---
+[
+  {
+    "cwd": "/repo",
+    "date": "2026-10-02",
+    "hints": {
+      "memory/after_instructions": "tags: a"
+    },
+    "instructions": "be nice",
+    "model": "anthropic/claude-opus-5-5"
+  },
+  {
+    "cwd": "/repo",
+    "date": "2026-10-02",
+    "model": "anthropic/claude-opus-5-5"
+  }
+]

@@ -1,0 +1,162 @@
+---
+source: maki-providers/src/types.rs
+expression: stored
+---
+[
+  {
+    "content": [
+      {
+        "text": "fix the flaky login test",
+        "type": "text"
+      }
+    ],
+    "role": "user"
+  },
+  {
+    "content": [
+      {
+        "text": "fix the flaky login test",
+        "type": "text"
+      },
+      {
+        "source": {
+          "data": "aW50ZXJuZWQtcGF5bG9hZA==",
+          "media_type": "image/png",
+          "type": "base64"
+        },
+        "type": "image"
+      }
+    ],
+    "created_at": 1793600000123,
+    "display_text": "fix the test [image]",
+    "role": "user"
+  },
+  {
+    "content": [
+      {
+        "thinking": "the test waits on a timer",
+        "type": "thinking"
+      },
+      {
+        "reasoning_id": "rs_1",
+        "signature": "sig",
+        "thinking": "the test waits on a timer",
+        "type": "thinking"
+      },
+      {
+        "data": "b3RoZXItcGF5bG9hZA==",
+        "type": "redacted_thinking"
+      },
+      {
+        "id": "toolu_moved",
+        "input": {
+          "command": "ls"
+        },
+        "name": "bash",
+        "type": "tool_use"
+      },
+      {
+        "id": "toolu_signed",
+        "input": {},
+        "name": "bash",
+        "thought_signature": "sig",
+        "type": "tool_use"
+      },
+      {
+        "payload": [
+          1,
+          2
+        ],
+        "type": "from_a_newer_build"
+      }
+    ],
+    "role": "assistant"
+  },
+  {
+    "content": [
+      {
+        "content": "moved to the background",
+        "tool_use_id": "toolu_moved",
+        "type": "tool_result"
+      },
+      {
+        "content": "invalid JSON arguments",
+        "is_error": true,
+        "loaded_tools": [
+          "srv__fetch"
+        ],
+        "tool_use_id": "toolu_signed",
+        "type": "tool_result"
+      }
+    ],
+    "receipts": [
+      "toolu_moved"
+    ],
+    "role": "user"
+  },
+  {
+    "content": [
+      {
+        "text": "task finished",
+        "type": "text"
+      }
+    ],
+    "kind": "observation",
+    "partial": {
+      "end": "failed",
+      "task": "toolu_moved"
+    },
+    "role": "user"
+  },
+  {
+    "content": [
+      {
+        "text": "task finished",
+        "type": "text"
+      }
+    ],
+    "kind": "observation",
+    "markdown": true,
+    "role": "user",
+    "settles": {
+      "end": "finished",
+      "task": "toolu_moved"
+    }
+  },
+  {
+    "content": [
+      {
+        "text": "<context-update>plan mode is on</context-update>",
+        "type": "text"
+      }
+    ],
+    "facts": {
+      "cwd": "/project",
+      "date": "2026-10-02",
+      "hints": {
+        "memory/tags": "rust, cache",
+        "todo/after_instructions": null
+      },
+      "instructions": "be brief",
+      "model": "anthropic/claude-opus-5-5",
+      "plan": {
+        "entered": "/project/.maki/plan.md"
+      }
+    },
+    "kind": "context_update",
+    "role": "user"
+  },
+  {
+    "content": [
+      {
+        "text": "<context-update>plan mode is on</context-update>",
+        "type": "text"
+      }
+    ],
+    "facts": {
+      "plan": "ended"
+    },
+    "kind": "context_update",
+    "role": "user"
+  }
+]
