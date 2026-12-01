@@ -69,6 +69,11 @@ const ONE_LINE_BYTES: usize = 4 * 1024 * 1024;
 const SAVED_PREFIX: &str = "Page saved to ";
 const LAST_HEADING: &str = "## End";
 const READ_LINE_BYTES: usize = 500;
+const OUTLINE_HEADINGS: usize = 100;
+const HEADING_ENTRY: &str = ": #";
+const TOP_HEADING_ENTRY: &str = ": # ";
+const GREP_HINT: &str = "Search it with grep";
+const LEFT_OUT_NOTE: &str = " more headings, grep for '^#' to list them]";
 const LATIN1_E_ACUTE: u8 = 0xe9;
 const BINARY_TYPE: &str = "application/pdf";
 const BINARY_PAYLOAD: &[u8] = b"%PDF-1.7\n\0\x01\x02";
@@ -653,6 +658,46 @@ fn webfetch_saves_a_long_page_and_replies_with_its_outline(word: &str, joiner: &
         .parse()
         .unwrap();
     assert_eq!(lines[heading_line - 1], LAST_HEADING);
+}
+
+#[test_case::test_case(1, OUTLINE_HEADINGS - 1, 0, 0 => (OUTLINE_HEADINGS, 1, None) ; "every_heading_when_they_fit")]
+#[test_case::test_case(1, OUTLINE_HEADINGS + 5, 0, 0 => (OUTLINE_HEADINGS, 1, Some(6)) ; "a_level_that_overflows_fills_the_rest")]
+#[test_case::test_case(OUTLINE_HEADINGS, 0, 3, 0 => (OUTLINE_HEADINGS, OUTLINE_HEADINGS, Some(3)) ; "deeper_levels_dropped_once_full")]
+#[test_case::test_case(2, 0, 3, 5 => (10, 2, None) ; "a_skipped_level_does_not_stop_the_search")]
+#[test_case::test_case(OUTLINE_HEADINGS + 5, 0, 0, 0 => (OUTLINE_HEADINGS, OUTLINE_HEADINGS, Some(5)) ; "one_level_cut_at_the_cap")]
+fn webfetch_outline_keeps_the_levels_that_fit(
+    h1: usize,
+    h2: usize,
+    h3: usize,
+    h4: usize,
+) -> (usize, usize, Option<usize>) {
+    let (_registry, _host, mut ctx) = setup();
+    ctx.session_id = Some(SessionRef::generate());
+    // Deepest level first, so a cut in page order would lose the top headings.
+    let page: String = [(4, h4), (3, h3), (2, h2), (1, h1)]
+        .iter()
+        .flat_map(|&(level, count)| {
+            (0..count).map(move |n| {
+                format!(
+                    "<h{level}>Part {n}</h{level}><p>{}</p>",
+                    "word ".repeat(MODEL_BYTES)
+                )
+            })
+        })
+        .collect();
+    ctx.config.max_output_bytes = page.len();
+    ctx.config.max_output_lines = OUTLINE_HEADINGS * 2;
+    let (url, server) = serve_once(HTML_TYPE, page.as_bytes());
+    let output = run(&ctx, "webfetch", json!({ "url": url })).unwrap();
+    server.join().unwrap();
+
+    assert!(output.contains(GREP_HINT), "{output}");
+    let shown = |marker: &str| output.lines().filter(|line| line.contains(marker)).count();
+    let left_out = output
+        .lines()
+        .find_map(|line| line.strip_suffix(LEFT_OUT_NOTE))
+        .map(|line| line.trim_start_matches('[').parse().unwrap());
+    (shown(HEADING_ENTRY), shown(TOP_HEADING_ENTRY), left_out)
 }
 
 /// Copying the rest of the line after every cut took minutes at this size.

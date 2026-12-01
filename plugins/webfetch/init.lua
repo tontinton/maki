@@ -14,10 +14,12 @@ local NO_SESSION_ERR = "the call has no session"
 local PAGE_EXT = ".md"
 local PREVIEW_LINES = 20
 local PREVIEW_BYTES = 2048
-local SAVED_OUTLINE =
-  "Page saved to %s (%d bytes, %d lines). Read the part you need with offset and limit. Headings by line:\n%s"
-local SAVED_PREVIEW =
-  "Page saved to %s (%d bytes, %d lines). Read the part you need with offset and limit. It starts with:\n%s"
+local OUTLINE_HEADINGS = 100
+local SAVED =
+  "Page saved to %s (%d bytes, %d lines). Search it with grep, or read the part you need with offset and limit. "
+local SAVED_OUTLINE = SAVED .. "Headings by line:\n%s"
+local SAVED_PREVIEW = SAVED .. "It starts with:\n%s"
+local HEADINGS_LEFT_OUT = "\n[%d more headings, grep for '^#' to list them]"
 local ACCEPT_HEADERS = {
   html = "text/html,*/*;q=0.5",
   text = "text/plain,text/html;q=0.9,*/*;q=0.5",
@@ -55,16 +57,19 @@ local function is_prose(content_type: string): boolean
   return false
 end
 
+type Heading = { level: number, entry: string }
+
 -- Breaks long lines, at a space where there is one, so `read` shows all of them, and notes where
 -- each heading lands. Code blocks, table rows and headings stay as they are.
-local function lay_out(text: string): ({ string }, { string })
-  local lines: { string }, headings: { string } = {}, {}
+local function lay_out(text: string): ({ string }, { Heading })
+  local lines: { string }, headings: { Heading } = {}, {}
   local fenced = false
   for line in text:gmatch("([^\n]*)\n?") do
+    local _, marker_end = line:find(HEADING)
     if line:find(FENCE) then
       fenced = not fenced
-    elseif not fenced and line:find(HEADING) then
-      headings[#headings + 1] = ("%d: %s"):format(#lines + 1, line)
+    elseif not fenced and marker_end then
+      headings[#headings + 1] = { level = marker_end - 1, entry = ("%d: %s"):format(#lines + 1, line) }
     end
     if not fenced and not line:find(UNWRAPPED) then
       -- Walks the line by index: copying the rest after every cut is quadratic,
@@ -89,6 +94,31 @@ local function lay_out(text: string): ({ string }, { string })
     lines[#lines + 1] = line
   end
   return lines, headings
+end
+
+-- A changelog has hundreds of headings, most of them the same few sub-headings. The outline keeps
+-- every level that fits, and the first level that does not fills the slots left over.
+local function outline(headings: { Heading }): string
+  local per_level: { [number]: number }, deepest = {}, 0
+  for _, heading in ipairs(headings) do
+    per_level[heading.level] = (per_level[heading.level] or 0) + 1
+    deepest = math.max(deepest, heading.level)
+  end
+  local whole_levels, spare = 0, OUTLINE_HEADINGS
+  while whole_levels < deepest and (per_level[whole_levels + 1] or 0) <= spare do
+    whole_levels = whole_levels + 1
+    spare = spare - (per_level[whole_levels] or 0)
+  end
+  local entries: { string } = {}
+  for _, heading in ipairs(headings) do
+    local cut_level = heading.level == whole_levels + 1
+    if heading.level <= whole_levels or (cut_level and spare > 0) then
+      entries[#entries + 1] = heading.entry
+      spare = cut_level and spare - 1 or spare
+    end
+  end
+  local left_out = #headings - #entries
+  return table.concat(entries, "\n") .. (left_out > 0 and HEADINGS_LEFT_OUT:format(left_out) or "")
 end
 
 local fallback_page_seq = 0
@@ -125,8 +155,7 @@ local function save_page(ctx, text: string, max_lines: number?, max_bytes: numbe
     return nil, write_err
   end
   if #headings > 0 then
-    local outline = truncate(table.concat(headings, "\n"), max_lines, max_bytes)
-    return SAVED_OUTLINE:format(path, #page, #lines, outline)
+    return SAVED_OUTLINE:format(path, #page, #lines, truncate(outline(headings), max_lines, max_bytes))
   end
   return SAVED_PREVIEW:format(path, #page, #lines, truncate(page, PREVIEW_LINES, PREVIEW_BYTES))
 end
