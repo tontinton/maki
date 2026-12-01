@@ -152,10 +152,14 @@ jobs:
       - run: just lint
 
   test:
-    name: Test
+    name: Test${{ matrix.os == 'macos-latest' && ' (macOS)' || '' }}
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     env:
       NEXTEST_PROFILE: ci
     steps:
@@ -167,7 +171,10 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: just,cargo-nextest
-      - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+      - if: runner.os == 'Linux'
+        run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+      - if: runner.os == 'macOS'
+        run: brew install ripgrep
       - run: just test
 
   machete:
