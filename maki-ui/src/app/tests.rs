@@ -5796,7 +5796,54 @@ fn retry_clears_subagent_in_progress_tools() {
         Some("research"),
     ));
     assert_eq!(app.chats[1].in_progress_count(), 0);
-    assert!(app.retry_info.is_none());
+    assert!(
+        app.retry_info.is_some(),
+        "a subagent's wait reads as frozen as the main chat's, so it banners too"
+    );
+}
+
+/// A scheduled resume is announced in the transcript - of the chat that hit it
+/// and of the main one a subagent's would otherwise hide it from.
+#[test]
+fn a_long_retry_is_announced_in_the_transcript() {
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+
+    app.update(agent_msg(AgentEvent::Retry {
+        attempt: 1,
+        message: "reset at noon".into(),
+        delay_ms: 10 * 60 * 1000,
+    }));
+    assert_eq!(app.chats[0].last_message_role(), Some(&DisplayRole::Notice));
+
+    app.update(subagent_msg(
+        AgentEvent::Retry {
+            attempt: 1,
+            message: "reset at noon".into(),
+            delay_ms: 10 * 60 * 1000,
+        },
+        TASK_ID,
+        Some("research"),
+    ));
+    assert_eq!(app.chats[0].last_message_role(), Some(&DisplayRole::Notice));
+    assert_eq!(app.chats[1].last_message_role(), Some(&DisplayRole::Notice));
+}
+
+/// Short backoffs stay off the transcript: the next attempt erases them.
+#[test]
+fn a_short_retry_stays_off_the_transcript() {
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+
+    app.update(agent_msg(AgentEvent::Retry {
+        attempt: 1,
+        message: "overloaded".into(),
+        delay_ms: 1000,
+    }));
+    assert!(app.retry_info.is_some());
+    assert_ne!(app.chats[0].last_message_role(), Some(&DisplayRole::Notice));
 }
 
 fn auth_retry_enter(app: &mut App) -> Vec<Action> {

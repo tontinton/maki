@@ -292,6 +292,19 @@ pub(crate) async fn stream_with_retry(
                 // the one tail after them is the only way round the loop.
                 let (message, delay) = if rotated {
                     (e.retry_message(), Duration::ZERO)
+                } else if let Some(until) = e.quoted_reset_at() {
+                    // A plan that quotes its reset in the body outlasts any
+                    // backoff, and says when asking again is worth the tokens.
+                    // The full error leads, so the refusal the user hit is
+                    // what they read, with the schedule after it.
+                    (
+                        format!(
+                            "{e}{}{}",
+                            maki_providers::RESET_MESSAGE_PREFIX,
+                            local_time(&until)
+                        ),
+                        retry.reset_delay(wait_until(&until)),
+                    )
                 } else if let Some(kind) = e.retry_kind() {
                     let Some(delay) = retry.next_delay(kind, e.retry_after()) else {
                         return Err(e.into());
@@ -350,6 +363,23 @@ pub(crate) async fn stream_with_retry(
             }
         }
     }
+}
+
+/// How long until a moment the provider quoted, never negative.
+fn wait_until(until: &jiff::Zoned) -> Duration {
+    jiff::Timestamp::now()
+        .until(until)
+        .ok()
+        .and_then(|span| u64::try_from(span.get_seconds()).ok())
+        .map_or(Duration::ZERO, Duration::from_secs)
+}
+
+/// The reset moment in the clock the user reads, since the provider quotes it
+/// on its own.
+fn local_time(zoned: &jiff::Zoned) -> String {
+    zoned
+        .with_time_zone(jiff::tz::TimeZone::system())
+        .to_string()
 }
 
 fn emit_api_request(model: &Model, r: &StreamResponse, opts: RequestOptions, took: Duration) {
@@ -721,6 +751,19 @@ mod tests {
 
     const FIRST_ATTEMPT: u32 = 1;
     const NO_WAIT: u64 = 0;
+    const MS_PER_HOUR: u64 = 60 * 60 * 1000;
+
+    /// A reset two hours from now, written the way Z.AI writes one: civil time
+    /// in Beijing, rounded down to the second it would quote.
+    fn reset_two_hours_out() -> String {
+        let zone = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap_or(jiff::tz::TimeZone::UTC);
+        jiff::Timestamp::now()
+            .checked_add(jiff::Span::new().hours(2))
+            .unwrap()
+            .to_zoned(zone)
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    }
 
     /// A race wakes from whichever side gets there first, so racing the token
     /// against the request still sent it about half the time. `race` checks the
@@ -937,6 +980,108 @@ mod tests {
             assert_eq!(*delay_ms, NO_WAIT, "a rotation waits for nothing");
         }
         result
+    }
+
+    /// A provider that quotes its plan reset in the body instead of a
+    /// `Retry-After`: the next request is due at that moment, not after a
+    /// backoff that would only draw another 429.
+    struct QuotingServer {
+        body: String,
+    }
+
+    impl Provider for QuotingServer {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> maki_providers::provider::BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move { Err(AgentError::api(RATE_LIMITED, self.body.clone())) })
+        }
+
+        fn list_models(
+            &self,
+        ) -> maki_providers::provider::BoxFuture<
+            '_,
+            Result<Vec<maki_providers::ModelInfo>, AgentError>,
+        > {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    fn plan_reset_body(until: &str) -> String {
+        format!(
+            r#"{{"error":{{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at {until}"}}}}"#
+        )
+    }
+
+    /// The reset is two hours out, far past every backoff, so a loop that only
+    /// backed off would retry inside the window the server just closed. The
+    /// clock starts at the quoted second, so a run that ignores it comes due at
+    /// once instead of parking.
+    #[tokio::test(start_paused = true)]
+    async fn a_quoted_reset_is_waited_out_before_the_next_attempt() {
+        const WAIT_HOURS: i64 = 2;
+        let server = QuotingServer {
+            body: plan_reset_body(&reset_two_hours_out()),
+        };
+
+        let model = strict_model(STRICT_WINDOW);
+        let messages = transcript();
+        let tools = json!([]);
+        let (tx, mut rx) = unbounded_channel();
+        let (trigger, cancel) = CancelToken::new();
+        let sending = async move {
+            stream_with_retry(
+                StreamRequest {
+                    provider: &server,
+                    model: &model,
+                    messages: &messages,
+                    system: "",
+                    tools: &tools,
+                    opts: RequestOptions::default(),
+                    output_budget: TURN_BUDGET,
+                    session_id: None,
+                    retry: no_budget(),
+                },
+                None,
+                &EventSender::new(tx, 0),
+                &cancel,
+            )
+            .await
+        };
+        let mut landing = tokio::spawn(sending);
+        let announced = loop {
+            tokio::select! {
+                biased;
+                envelope = rx.recv() => {
+                    let envelope = envelope.expect("the run ended without announcing its wait");
+                    if matches!(envelope.event, AgentEvent::Retry { .. }) {
+                        break envelope.event;
+                    }
+                }
+                _ = &mut landing => panic!("the attempt came back early"),
+            }
+        };
+        let AgentEvent::Retry {
+            message, delay_ms, ..
+        } = announced
+        else {
+            unreachable!("the loop only breaks on a retry");
+        };
+        assert!(
+            message.contains(maki_providers::RESET_MESSAGE_PREFIX),
+            "{message}"
+        );
+        assert!(message.contains("API error (429)"), "{message}");
+        let want_ms = (WAIT_HOURS as u64 - 1) * MS_PER_HOUR;
+        assert!(delay_ms >= want_ms, "{delay_ms} is short of the reset");
+        trigger.cancel();
+        let _ = landing.await.expect("the run ends once cancelled");
     }
 
     /// The reported regression: a 429 on the first key used to spend the rate

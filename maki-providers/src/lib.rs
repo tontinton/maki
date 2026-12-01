@@ -23,7 +23,7 @@ pub(crate) mod types;
 
 pub use browser::open_url;
 pub use child_env::{shell_command, strip_provider_keys};
-pub use error::{AgentError, Overflow};
+pub use error::{AgentError, Overflow, RESET_MESSAGE_PREFIX};
 pub use maki_storage::sessions::add_cost;
 pub use model::{
     FactSource, FactSources, FastPricing, Model, ModelEntry, ModelError, ModelFamily, ModelInfo,

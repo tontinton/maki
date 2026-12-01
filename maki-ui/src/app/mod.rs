@@ -113,6 +113,9 @@ const EXIT_COMMAND: &str = "/exit";
 /// Bypasses the per-run staleness filter because re-bake replies
 /// don't belong to any real agent run.
 pub(crate) const RESTORE_RUN_ID: u64 = u64::MAX;
+/// Past this a retry is a scheduled resume, not a blip, so it is announced in
+/// the transcript and not just the status bar.
+pub(crate) const RETRY_NOTICE_DELAY_MS: u64 = 60_000;
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 // Short, because the flash shares the status bar with the model and cost.
