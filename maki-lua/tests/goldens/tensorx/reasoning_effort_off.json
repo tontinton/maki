@@ -1,69 +1,78 @@
 {
   "call": {
     "endpoint": "discovered",
-    "model": "tensorx/openai/gpt-oss-120b",
+    "model": "tensorx/z-ai/glm-5.3",
     "thinking": {
       "kind": "off"
     }
   },
   "script": [
     {
-      "status": 200,
+      "body": "{\"data\":[\n{\"id\":\"Systran/faster-whisper-large-v3\",\"object\":\"model\",\"mode\":\"audio_transcription\"},\n{\"id\":\"deepseek/deepseek-v4-flash-0731\",\"object\":\"model\",\"mode\":\"chat\",\"context_window\":1048576,\"max_output_tokens\":64000,\"supports_reasoning\":true,\"supports_vision\":true,\"supports_prompt_caching\":true,\"pricing\":{\"input_usd_per_million\":0.25,\"output_usd_per_million\":0.3,\"cached_input_usd_per_million\":0.0625,\"reasoning_usd_per_million\":0}},\n{\"id\":\"z-ai/glm-5.2\",\"object\":\"model\",\"mode\":\"chat\",\"context_window\":1048576,\"max_output_tokens\":64000,\"supports_reasoning\":true,\"pricing\":{\"input_usd_per_million\":1.5,\"output_usd_per_million\":4.5,\"cached_input_usd_per_million\":0.375}},\n{\"id\":\"z-ai/glm-5.3\",\"object\":\"model\",\"mode\":\"chat\",\"context_window\":1048576,\"max_output_tokens\":64000,\"supports_reasoning\":true,\"pricing\":{\"input_usd_per_million\":1.75,\"output_usd_per_million\":4.5,\"cached_input_usd_per_million\":0.4375}},\n{\"id\":\"z-ai/glm-lite\",\"object\":\"model\",\"mode\":\"chat\"}\n]}",
       "headers": {
         "content-type": "application/json"
       },
-      "body": "{\"data\":[\n{\"model_name\":\"z-ai/glm-5.2\",\"model_info\":{\"mode\":\"chat\",\"supported_openai_params\":[\"max_tokens\",\"tools\",\"thinking\"]}},\n{\"model_name\":\"openai/gpt-oss-120b\",\"model_info\":{\"mode\":\"chat\",\"supported_openai_params\":[\"max_tokens\",\"tools\",\"reasoning_effort\"]}},\n{\"model_name\":\"qwen/qwen3.5-397b\",\"model_info\":{\"mode\":\"chat\",\"supported_openai_params\":[\"thinking\",\"reasoning_effort\"]}},\n{\"model_name\":\"deepseek/deepseek-flash\",\"model_info\":{\"mode\":\"chat\",\"supported_openai_params\":[\"max_tokens\",\"tools\"]}},\n{\"model_name\":\"deepseek/deepseek-reasoner\",\"model_info\":{\"mode\":\"chat\",\"supported_openai_params\":[\"tools\"]}}\n]}"
+      "status": 200
     },
     {
-      "status": 200,
+      "body": "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"weighing the options\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n",
       "headers": {
         "content-type": "text/event-stream"
       },
-      "body": "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"weighing the options\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n"
+      "status": 200
     }
   ],
   "expected": {
     "discovery": {
       "models": [
         {
-          "context_window": null,
-          "id": "deepseek/deepseek-flash",
-          "max_output_tokens": null,
-          "pricing": null,
-          "supports_thinking": null,
-          "supports_vision": false,
+          "context_window": 1048576,
+          "id": "deepseek/deepseek-v4-flash-0731",
+          "max_output_tokens": 64000,
+          "pricing": {
+            "cache_read": 0.0625,
+            "cache_write": 0.0,
+            "fast": null,
+            "input": 0.25,
+            "output": 0.3
+          },
+          "supports_thinking": true,
+          "supports_vision": true,
           "tier": null
         },
         {
-          "context_window": null,
-          "id": "deepseek/deepseek-reasoner",
-          "max_output_tokens": null,
-          "pricing": null,
-          "supports_thinking": null,
-          "supports_vision": false,
-          "tier": null
-        },
-        {
-          "context_window": null,
-          "id": "openai/gpt-oss-120b",
-          "max_output_tokens": null,
-          "pricing": null,
-          "supports_thinking": null,
-          "supports_vision": false,
-          "tier": null
-        },
-        {
-          "context_window": null,
-          "id": "qwen/qwen3.5-397b",
-          "max_output_tokens": null,
-          "pricing": null,
-          "supports_thinking": null,
-          "supports_vision": false,
-          "tier": null
-        },
-        {
-          "context_window": null,
+          "context_window": 1048576,
           "id": "z-ai/glm-5.2",
+          "max_output_tokens": 64000,
+          "pricing": {
+            "cache_read": 0.375,
+            "cache_write": 0.0,
+            "fast": null,
+            "input": 1.5,
+            "output": 4.5
+          },
+          "supports_thinking": true,
+          "supports_vision": false,
+          "tier": null
+        },
+        {
+          "context_window": 1048576,
+          "id": "z-ai/glm-5.3",
+          "max_output_tokens": 64000,
+          "pricing": {
+            "cache_read": 0.4375,
+            "cache_write": 0.0,
+            "fast": null,
+            "input": 1.75,
+            "output": 4.5
+          },
+          "supports_thinking": true,
+          "supports_vision": false,
+          "tier": null
+        },
+        {
+          "context_window": null,
+          "id": "z-ai/glm-lite",
           "max_output_tokens": null,
           "pricing": null,
           "supports_thinking": null,
@@ -132,15 +141,15 @@
           "user-agent": "<volatile>"
         },
         "method": "GET",
-        "path": "/v1/model/info"
+        "path": "/v1/models"
       },
       {
-        "body": "{\"messages\":[{\"content\":\"You are a replay fixture.\",\"role\":\"system\"},{\"content\":\"read a.txt\",\"role\":\"user\"}],\"model\":\"openai/gpt-oss-120b\",\"reasoning_effort\":\"none\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Read a file\",\"name\":\"read\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}]}",
+        "body": "{\"messages\":[{\"content\":\"You are a replay fixture.\",\"role\":\"system\"},{\"content\":\"read a.txt\",\"role\":\"user\"}],\"model\":\"z-ai/glm-5.3\",\"reasoning_effort\":\"none\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Read a file\",\"name\":\"read\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"}]}",
         "headers": {
           "accept": "*/*",
           "accept-encoding": "deflate, gzip",
           "authorization": "Bearer sk-replay",
-          "content-length": "395",
+          "content-length": "388",
           "content-type": "application/json",
           "host": "<volatile>",
           "user-agent": "<volatile>"
