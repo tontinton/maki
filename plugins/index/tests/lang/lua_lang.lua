@@ -38,3 +38,19 @@ end
     "M:method(self, val)",
   })
 end)
+
+case("lua_declarations_inside_a_body_are_not_listed", function()
+  local src = [==[
+local JSON = require("cjson")
+local TABLE = {
+  a = 1,
+}
+function process(data)
+  local function inner(z) end
+  local INNER_CONST = 1
+end
+]==]
+  local out = idx(src, "lua_lang")
+  has(out, { "cjson", "TABLE = { a = 1, } [2-4]", "process(data) [5-8]" })
+  helpers.lacks(out, { "JSON", "inner", "INNER_CONST" })
+end)
