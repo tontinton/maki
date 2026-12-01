@@ -6773,6 +6773,44 @@ fn interpreter_on_output_streams_lines() {
     assert_eq!(out, "a|b;stdout=a\nb");
 }
 
+const INTERP_SESSION_BUSY_ERR: &str = "session is busy with another run";
+
+/// The second run starts from a tool call of the first, which is the only
+/// way two runs of one plugin overlap without a second thread.
+#[test]
+fn interpreter_session_keeps_globals_and_takes_one_run_at_a_time() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "interp_session",
+            description = "test",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local lines = {{}}
+                local opts = {{
+                    session = maki.interpreter.session({{ max_memory_mb = 50 }}),
+                    timeout = 10,
+                    on_output = function(line) table.insert(lines, line) end,
+                }}
+                opts.tools = {{
+                    nested = function()
+                        local _, err = maki.interpreter.run("kept = 0", opts)
+                        return err
+                    end,
+                }}
+                maki.interpreter.run("kept = 41\nprint(await nested())", opts)
+                maki.interpreter.run("print(kept + 1)", opts)
+                return table.concat(lines, "|")
+            end
+        }})"#,
+    );
+    host.load_source("interp_session_plugin", &src).unwrap();
+    let out = exec_tool(&reg, "interp_session", serde_json::json!({})).unwrap();
+    assert_eq!(out, format!("{INTERP_SESSION_BUSY_ERR}|42"));
+}
+
 const SESSION_CLOSED_ERR: &str = "session closed";
 
 fn interp_tool_plugin(name: &str, python: &str, tools_lua: &str) -> String {

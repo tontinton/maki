@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf, absolute};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use monty::{MontyRun, RunProgress};
+use monty::{MontyRepl, ReplProgress, ReplStartError};
 use monty_types::{
     CompileOptions, ExcType, ExtFunctionResult, MkdirCallArgs, MontyException, MontyFileHandle,
     MontyObject, NameLookupResult, OpenCallArgs, OsFunctionCall, PathStringDataArgs, PrintWriter,
@@ -22,13 +22,16 @@ use monty_types::{
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::alloc::SandboxScope;
+use crate::alloc::{self, SandboxScope};
 use crate::convert::{json_to_monty, monty_to_json};
 use crate::disk::{self, Cleared};
 use crate::error::InterpreterError;
 
 const DEFAULT_MAX_RECURSION: usize = 100;
 const SCRIPT_NAME: &str = "agent.py";
+const FRAME_PREFIX: &str = "  File \"";
+const FRAME_LINE: &str = "\", line ";
+const RUN_FILE_PREFIX: &str = "<python-input-";
 const OS_CALLS_DENIED: &str = "OS calls are not permitted";
 const BINARY_FILES_UNSUPPORTED: &str = "binary files are not supported, open in text mode";
 const EXCLUSIVE_CREATE_UNSUPPORTED: &str = "exclusive creation is not supported, open with 'w'";
@@ -36,6 +39,11 @@ const REMOVAL_UNSUPPORTED: &str =
     "removing or renaming files is not supported in the sandbox, use the bash tool";
 const HOST_TIME_EXCEEDED: &str =
     "time limit exceeded: sleeps and filesystem queries may add up to the script timeout at most";
+/// A sandbox holding less than `1 / BLAMELESS_SHARE` of the limit is not the
+/// one that filled it.
+const BLAMELESS_SHARE: usize = 2;
+const SHARED_MEMORY_NOTE: &str =
+    "another run was using the memory limit at the same time, so the globals were kept";
 const MAX_URANDOM_BYTES: usize = 1024 * 1024;
 const VERBATIM_PREFIX: &str = r"\\?\";
 /// Environment variables often hold secrets, and nobody approves what a script
@@ -105,22 +113,23 @@ struct StreamingWriter<'a> {
 
 impl PrintWriterCallback for StreamingWriter<'_> {
     fn stdout_write(&mut self, output: Cow<'_, str>) -> Result<(), MontyException> {
-        self.buffer.push_str(&output);
+        alloc::host(|| self.buffer.push_str(&output));
         Ok(())
     }
 
     fn stdout_push(&mut self, ch: char) -> Result<(), MontyException> {
-        self.buffer.push(ch);
-        if ch == '\n' {
-            (self.on_line)(&self.buffer[self.flushed_pos..]);
-            self.flushed_pos = self.buffer.len();
-        }
+        alloc::host(|| {
+            self.buffer.push(ch);
+            if ch == '\n' {
+                (self.on_line)(&self.buffer[self.flushed_pos..]);
+                self.flushed_pos = self.buffer.len();
+            }
+        });
         Ok(())
     }
 }
 
-/// `preamble` holds imports and helpers; it is compiled ahead of `code` as one
-/// script, and tracebacks come back rebased so line 1 is `code` line 1.
+/// One run in a sandbox of its own, which keeps nothing.
 pub fn run(
     code: &str,
     preamble: &str,
@@ -130,188 +139,339 @@ pub fn run(
     limits: ResourceLimits,
     on_output: &mut dyn FnMut(&str),
 ) -> Result<InterpreterResult, InterpreterError> {
-    let mut writer = StreamingWriter {
-        buffer: String::new(),
-        flushed_pos: 0,
-        on_line: on_output,
-    };
-    let preamble = preamble.trim_end_matches('\n');
-    let script = if preamble.is_empty() {
-        code.to_owned()
-    } else {
-        format!("{preamble}\n{code}")
-    };
-    let output = execute(
-        script,
-        tools,
-        resolver,
-        files,
-        limits,
-        &mut PrintWriter::Callback(&mut writer),
-    )
-    .map_err(|e| {
-        let offset = preamble.lines().count();
-        match e {
-            InterpreterError::Parse(msg) => InterpreterError::Parse(rebase_traceback(&msg, offset)),
-            InterpreterError::Runtime(msg) => {
-                InterpreterError::Runtime(rebase_traceback(&msg, offset))
-            }
-            other => other,
-        }
-    })?;
-    Ok(InterpreterResult {
-        output,
-        stdout: writer.buffer,
-    })
+    Session::new(preamble, limits).run(code, tools, resolver, files, on_output)
 }
 
-fn execute(
-    script: String,
-    tools: &HashMap<String, ToolFn>,
-    resolver: Option<&AsyncResolver>,
-    files: Option<&FileFn>,
+/// A sandbox whose globals outlive a run, so the next one finds the
+/// variables, functions and imports of every run before it, like the cells of
+/// a notebook. A run that raises keeps what it had assigned by then, except
+/// that running out of memory empties the sandbox.
+pub struct Session {
+    repl: MontyRepl,
+    preamble: String,
     limits: ResourceLimits,
-    print_writer: &mut PrintWriter<'_>,
-) -> Result<Option<Value>, InterpreterError> {
-    let _sandbox = limits.max_memory.is_some().then(SandboxScope::enter);
-    let mut host = OsHost {
-        files,
-        pending: Vec::new(),
-        cwd: sandbox_cwd()?,
-        clock: HostClock {
-            spent: Duration::ZERO,
-            limit: limits.max_total_sleep,
-        },
-    };
-    let result = drive(script, tools, resolver, &mut host, limits, print_writer);
-    // CPython closes open files when a script dies, so their writes land even then.
-    match (result, host.flush_all()) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(e)) => Err(e),
-        (Err(e), Err(flush_err)) => {
-            warn!(error = %flush_err, "buffered file write failed after the run failed");
-            Err(e)
+    /// What the globals hold, which counts toward `max_memory` in every run.
+    kept_bytes: usize,
+}
+
+impl Session {
+    /// `preamble` holds imports and helpers. It is compiled ahead of each
+    /// run's code as one script, and tracebacks come back rebased so line 1
+    /// is code line 1.
+    pub fn new(preamble: &str, limits: ResourceLimits) -> Self {
+        Self {
+            repl: empty_repl(&limits),
+            preamble: preamble.trim_end_matches('\n').to_owned(),
+            limits,
+            kept_bytes: 0,
+        }
+    }
+
+    /// What the globals hold, as closely as the allocator can tell.
+    pub fn kept_bytes(&self) -> usize {
+        self.kept_bytes
+    }
+
+    /// The memory limit is the session's and stays as it was created.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.limits.max_feed_duration = Some(timeout);
+        self.limits.max_total_sleep = Some(timeout);
+        self.repl.tracker_mut().set_max_feed_duration(timeout);
+    }
+
+    pub fn run(
+        &mut self,
+        code: &str,
+        tools: &HashMap<String, ToolFn>,
+        resolver: Option<&AsyncResolver>,
+        files: Option<&FileFn>,
+        on_output: &mut dyn FnMut(&str),
+    ) -> Result<InterpreterResult, InterpreterError> {
+        let mut writer = StreamingWriter {
+            buffer: String::new(),
+            flushed_pos: 0,
+            on_line: on_output,
+        };
+        let script = if self.preamble.is_empty() {
+            code.to_owned()
+        } else {
+            format!("{}\n{code}", self.preamble)
+        };
+        let script_name = self.repl.next_script_name();
+        let output = self
+            .execute(
+                &script,
+                tools,
+                resolver,
+                files,
+                &mut PrintWriter::Callback(&mut writer),
+            )
+            .map_err(|e| {
+                let offset = self.preamble.lines().count();
+                match e {
+                    InterpreterError::Parse(msg) => {
+                        InterpreterError::Parse(rebase_traceback(&msg, &script_name, offset))
+                    }
+                    InterpreterError::Runtime(msg) => {
+                        InterpreterError::Runtime(rebase_traceback(&msg, &script_name, offset))
+                    }
+                    InterpreterError::OutOfMemory(msg) => {
+                        InterpreterError::OutOfMemory(rebase_traceback(&msg, &script_name, offset))
+                    }
+                    other => other,
+                }
+            })?;
+        Ok(InterpreterResult {
+            output,
+            stdout: writer.buffer,
+        })
+    }
+
+    fn execute(
+        &mut self,
+        script: &str,
+        tools: &HashMap<String, ToolFn>,
+        resolver: Option<&AsyncResolver>,
+        files: Option<&FileFn>,
+        print_writer: &mut PrintWriter<'_>,
+    ) -> Result<Option<Value>, InterpreterError> {
+        let sandbox = self
+            .limits
+            .max_memory
+            .map(|_| SandboxScope::enter(self.kept_bytes));
+        let mut driver = Driver {
+            tools,
+            resolver,
+            host: OsHost {
+                files,
+                pending: Vec::new(),
+                cwd: sandbox_cwd()?,
+                clock: HostClock {
+                    spent: Duration::ZERO,
+                    limit: self.limits.max_total_sleep,
+                },
+            },
+            pending_calls: HashMap::new(),
+            print_writer,
+        };
+        // A panic in there leaves the session with the empty sandbox.
+        let repl = mem::replace(&mut self.repl, empty_repl(&self.limits));
+        let (repl, result) = driver.run(repl, script);
+        // Monty never frees what a statement was building when the limit
+        // hit, and nothing in the sandbox can reach it to free it later.
+        // Overlapping runs share one bill, so this one may have paid for
+        // another's memory, and then its globals stay. Only a sandbox that is
+        // mostly empty gets that benefit of the doubt: one that keeps the
+        // leftovers of its own overflow would fail every run from here on.
+        let kept = sandbox.as_ref().map_or(0, SandboxScope::kept);
+        let blameless = alloc::budget_is_shared()
+            && self
+                .limits
+                .max_memory
+                .is_some_and(|limit| kept < limit / BLAMELESS_SHARE);
+        let result = match result {
+            Err(InterpreterError::OutOfMemory(msg)) if blameless => Err(InterpreterError::Runtime(
+                format!("{msg}\n{SHARED_MEMORY_NOTE}"),
+            )),
+            other => other,
+        };
+        self.kept_bytes = match result {
+            Err(InterpreterError::OutOfMemory(_)) => 0,
+            _ => {
+                self.repl = repl;
+                kept
+            }
+        };
+        // CPython closes open files when a script dies, so their writes land even then.
+        match (result, alloc::host(|| driver.host.flush_all())) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(e)) => Err(e),
+            (Err(e), Err(flush_err)) => {
+                warn!(error = %flush_err, "buffered file write failed after the run failed");
+                Err(e)
+            }
         }
     }
 }
 
-fn drive(
-    script: String,
-    tools: &HashMap<String, ToolFn>,
-    resolver: Option<&AsyncResolver>,
-    host: &mut OsHost<'_>,
-    limits: ResourceLimits,
-    print_writer: &mut PrintWriter<'_>,
-) -> Result<Option<Value>, InterpreterError> {
-    let mut runner = MontyRun::new(script, SCRIPT_NAME, vec![], CompileOptions::default())
-        .map_err(|e| InterpreterError::Parse(e.to_string()))?;
-    runner.set_cwd(&host.cwd);
+fn empty_repl(limits: &ResourceLimits) -> MontyRepl {
+    MontyRepl::new(
+        SCRIPT_NAME,
+        ResourceTracker::new(limits.clone()),
+        CompileOptions::default(),
+    )
+}
 
-    let tracker = ResourceTracker::new(limits);
+/// A run the host ended, with the sandbox as the script left it.
+struct Stopped {
+    repl: MontyRepl,
+    error: InterpreterError,
+}
 
-    let mut progress = runner
-        .start(vec![], tracker, print_writer.reborrow())
-        .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
+impl Stopped {
+    fn new(repl: MontyRepl, error: InterpreterError) -> Box<Self> {
+        Box::new(Self { repl, error })
+    }
+}
 
-    let mut pending_calls: HashMap<u32, PendingCall> = HashMap::new();
+impl From<Box<ReplStartError>> for Box<Stopped> {
+    fn from(raised: Box<ReplStartError>) -> Self {
+        let ReplStartError { repl, error } = *raised;
+        let message = error.to_string();
+        let error = match error.exc_type() {
+            ExcType::SyntaxError => InterpreterError::Parse(message),
+            ExcType::MemoryError => InterpreterError::OutOfMemory(message),
+            _ => InterpreterError::Runtime(message),
+        };
+        Stopped::new(repl, error)
+    }
+}
 
-    loop {
-        match progress {
-            RunProgress::Complete(obj) => {
-                return Ok((obj != MontyObject::none()).then(|| monty_to_json(obj.as_ref())));
-            }
-            RunProgress::FunctionCall(call) => {
-                let name = call.function_name.clone();
-                let args_json: Vec<Value> = call.args.args().map(monty_to_json).collect();
-                let kwargs_json: Vec<(String, Value)> = call
-                    .args
-                    .kwargs()
-                    .map(|(k, v)| (k.to_string(), monty_to_json(v)))
-                    .collect();
+struct Driver<'a, 'w> {
+    tools: &'a HashMap<String, ToolFn>,
+    resolver: Option<&'a AsyncResolver>,
+    host: OsHost<'a>,
+    pending_calls: HashMap<u32, PendingCall>,
+    print_writer: &'a mut PrintWriter<'w>,
+}
+
+impl Driver<'_, '_> {
+    fn run(
+        &mut self,
+        mut repl: MontyRepl,
+        script: &str,
+    ) -> (MontyRepl, Result<Option<Value>, InterpreterError>) {
+        repl.set_cwd(&self.host.cwd);
+        let mut step = repl
+            .feed_start(
+                script,
+                Vec::<(String, MontyObject)>::new(),
+                self.print_writer.reborrow(),
+            )
+            .map_err(Box::<Stopped>::from);
+        loop {
+            step = match step {
+                Ok(ReplProgress::Complete { repl, value }) => {
+                    let output = alloc::host(|| {
+                        (value != MontyObject::none()).then(|| monty_to_json(value.as_ref()))
+                    });
+                    return (repl, Ok(output));
+                }
+                Ok(suspended) => self.resume(suspended),
+                Err(stopped) => return (stopped.repl, Err(stopped.error)),
+            };
+        }
+    }
+
+    fn resume(&mut self, suspended: ReplProgress) -> Result<ReplProgress, Box<Stopped>> {
+        match suspended {
+            ReplProgress::Complete { .. } => Ok(suspended),
+            ReplProgress::FunctionCall(call) => {
+                let (name, args, kwargs) = alloc::host(|| {
+                    let args: Vec<Value> = call.args.args().map(monty_to_json).collect();
+                    let kwargs: Vec<(String, Value)> = call
+                        .args
+                        .kwargs()
+                        .map(|(k, v)| (k.to_string(), monty_to_json(v)))
+                        .collect();
+                    (call.function_name.clone(), args, kwargs)
+                });
 
                 debug!(
                     function = %name,
-                    num_args = args_json.len(),
-                    num_kwargs = kwargs_json.len(),
+                    num_args = args.len(),
+                    num_kwargs = kwargs.len(),
                     "interpreter: function call"
                 );
 
-                if resolver.is_some() && tools.contains_key(name.as_str()) {
+                let Some(tool_fn) = self.tools.get(name.as_str()) else {
+                    return Ok(call.resume(
+                        ExtFunctionResult::NotFound(name),
+                        self.print_writer.reborrow(),
+                    )?);
+                };
+                if self.resolver.is_some() {
                     let call_id = call.call_id;
-                    pending_calls.insert(
-                        call_id,
-                        PendingCall {
+                    alloc::host(|| {
+                        self.pending_calls.insert(
                             call_id,
-                            name,
-                            args: args_json,
-                            kwargs: kwargs_json,
-                        },
-                    );
-                    progress = call
-                        .resume_pending(print_writer.reborrow())
-                        .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
-                } else if let Some(tool_fn) = tools.get(name.as_str()) {
-                    host.flush_all()?;
-                    let result = tool_fn(&name, args_json, kwargs_json).map_err(|e| {
-                        InterpreterError::ToolCall {
+                            PendingCall {
+                                call_id,
+                                name,
+                                args,
+                                kwargs,
+                            },
+                        )
+                    });
+                    return Ok(call.resume_pending(self.print_writer.reborrow())?);
+                }
+                let result = alloc::host(|| {
+                    self.host.flush_all().and_then(|()| {
+                        tool_fn(&name, args, kwargs).map_err(|message| InterpreterError::ToolCall {
                             tool: name.clone(),
-                            message: e,
-                        }
-                    })?;
-                    progress = call
-                        .resume(json_to_monty(result), print_writer.reborrow())
-                        .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
-                } else {
-                    progress = call
-                        .resume(ExtFunctionResult::NotFound(name), print_writer.reborrow())
-                        .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
+                            message,
+                        })
+                    })
+                });
+                match result {
+                    Ok(value) => Ok(call.resume(adopted(value), self.print_writer.reborrow())?),
+                    Err(error) => Err(Stopped::new(call.into_repl(), error)),
                 }
             }
-            RunProgress::NameLookup(lookup) => {
+            ReplProgress::NameLookup(lookup) => {
                 let name = &lookup.name;
                 debug!(name = %name, "interpreter: name lookup");
 
-                let result = if tools.contains_key(name.as_str()) {
+                let result = if self.tools.contains_key(name.as_str()) {
                     NameLookupResult::Value(MontyObject::function(name.clone(), None))
                 } else {
                     NameLookupResult::Undefined
                 };
-
-                progress = lookup
-                    .resume(result, print_writer.reborrow())
-                    .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
+                Ok(lookup.resume(result, self.print_writer.reborrow())?)
             }
-            RunProgress::OsCall(mut call) => {
-                if host.files.is_none() {
-                    return Err(InterpreterError::Sandboxed(OS_CALLS_DENIED.into()));
+            ReplProgress::OsCall(mut call) => {
+                if self.host.files.is_none() {
+                    let denied = InterpreterError::Sandboxed(OS_CALLS_DENIED.into());
+                    return Err(Stopped::new(call.into_repl(), denied));
                 }
                 // Not `resume_with`, because `serve` may end the run instead.
                 // Taking the call out still moves a big write rather than
                 // copying it, and `resume` never looks at the placeholder.
                 let os_call = mem::replace(&mut call.function_call, OsFunctionCall::GetEnviron);
-                let answer = host.serve(os_call)?;
-                progress = call
-                    .resume(answer, print_writer.reborrow())
-                    .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
+                if let OsFunctionCall::WriteText(write) | OsFunctionCall::AppendText(write) =
+                    &os_call
+                {
+                    alloc::release(write.data.len());
+                }
+                match alloc::host(|| self.host.serve(os_call)) {
+                    Ok(answer) => Ok(call.resume(answer, self.print_writer.reborrow())?),
+                    Err(error) => Err(Stopped::new(call.into_repl(), error)),
+                }
             }
-            RunProgress::ResolveFutures(state) => {
-                let resolver = resolver.ok_or_else(|| {
-                    InterpreterError::Sandboxed("async operations are not supported".into())
-                })?;
+            ReplProgress::ResolveFutures(state) => {
+                let Some(resolver) = self.resolver else {
+                    let unsupported =
+                        InterpreterError::Sandboxed("async operations are not supported".into());
+                    return Err(Stopped::new(state.into_repl(), unsupported));
+                };
 
-                let ids = state.pending_call_ids().to_vec();
-                let batch: Vec<PendingCall> = ids
-                    .iter()
-                    .filter_map(|id| pending_calls.remove(id))
-                    .collect();
-
-                host.flush_all()?;
-                let resolved = resolver(batch)?;
+                let resolved = alloc::host(|| {
+                    let batch: Vec<PendingCall> = state
+                        .pending_call_ids()
+                        .iter()
+                        .filter_map(|id| self.pending_calls.remove(id))
+                        .collect();
+                    self.host.flush_all().and_then(|()| resolver(batch))
+                });
+                let resolved = match resolved {
+                    Ok(resolved) => resolved,
+                    Err(error) => return Err(Stopped::new(state.into_repl(), error)),
+                };
 
                 let results: Vec<(u32, ExtFunctionResult)> = resolved
                     .into_iter()
                     .map(|(id, result)| match result {
-                        Ok(val) => (id, ExtFunctionResult::Return(json_to_monty(val))),
+                        Ok(val) => (id, ExtFunctionResult::Return(adopted(val))),
                         Err(msg) => (
                             id,
                             ExtFunctionResult::Error(MontyException::new(
@@ -322,12 +482,18 @@ fn drive(
                     })
                     .collect();
 
-                progress = state
-                    .resume(results, print_writer.reborrow())
-                    .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
+                Ok(state.resume(results, self.print_writer.reborrow())?)
             }
         }
     }
+}
+
+/// A tool result was built on another thread, so no allocation charged the
+/// sandbox for it, yet it is the sandbox that keeps it. Tools answer with
+/// text, which is all that is counted.
+fn adopted(result: Value) -> MontyObject {
+    alloc::adopt(result.as_str().map_or(0, str::len));
+    json_to_monty(result)
 }
 
 /// Keeps what the script writes with `open()` and `pathlib` in memory until
@@ -485,7 +651,10 @@ impl OsHost<'_> {
         if let Some(index) = self.pending.iter().position(|w| same_file(&w.path, &path)) {
             self.flush_at(index)?;
         }
-        self.call(FileOp::Read(path)).map(MontyObject::string)
+        self.call(FileOp::Read(path)).map(|content| {
+            alloc::adopt(content.len());
+            MontyObject::string(content)
+        })
     }
 
     /// Monty moves the file position by the number we return, and text
@@ -722,17 +891,24 @@ fn lexical_absolute(path: &str) -> Option<PathBuf> {
 /// Monty counts lines in the whole script, so user frames come back
 /// `preamble_lines` too high. Preamble frames are dropped along with their
 /// source excerpt: the caller never wrote those lines, so pointing at them only
-/// sends it hunting through code it cannot see.
-fn rebase_traceback(msg: &str, preamble_lines: usize) -> String {
-    let prefix = format!("  File \"{SCRIPT_NAME}\", line ");
+/// sends it hunting through code it cannot see. Monty names each run of a
+/// session `<python-input-N>`, so this run is renamed to the one name the
+/// caller knows, and a frame in a function from an earlier run keeps monty's.
+fn rebase_traceback(msg: &str, script_name: &str, preamble_lines: usize) -> String {
     let mut kept: Vec<Cow<'_, str>> = Vec::new();
     let mut in_preamble_frame = false;
     for line in msg.lines() {
-        match line.strip_prefix(&prefix).and_then(split_line_number) {
-            Some((number, rest)) => {
+        match run_frame(line) {
+            Some((file, number, rest)) => {
                 in_preamble_frame = number <= preamble_lines;
                 if !in_preamble_frame {
-                    kept.push(format!("{prefix}{}{rest}", number - preamble_lines).into());
+                    let file = if file == script_name {
+                        SCRIPT_NAME
+                    } else {
+                        file
+                    };
+                    let number = number - preamble_lines;
+                    kept.push(format!("{FRAME_PREFIX}{file}{FRAME_LINE}{number}{rest}").into());
                 }
             }
             None if in_preamble_frame && line.starts_with(' ') => {}
@@ -745,6 +921,14 @@ fn rebase_traceback(msg: &str, preamble_lines: usize) -> String {
     kept.join("\n")
 }
 
+/// The file, line number and tail of a traceback line that points into a run.
+fn run_frame(line: &str) -> Option<(&str, usize, &str)> {
+    let (file, rest) = line.strip_prefix(FRAME_PREFIX)?.split_once(FRAME_LINE)?;
+    let (number, rest) = split_line_number(rest)?;
+    file.starts_with(RUN_FILE_PREFIX)
+        .then_some((file, number, rest))
+}
+
 fn split_line_number(rest: &str) -> Option<(usize, &str)> {
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
@@ -753,10 +937,15 @@ fn split_line_number(rest: &str) -> Option<(usize, &str)> {
 }
 
 pub fn limits(timeout: Duration, max_memory: usize) -> ResourceLimits {
-    ResourceLimits::default()
+    untimed_limits(max_memory)
         .max_feed_duration(timeout)
         // Monty leaves enforcing this to the host, see `HostClock`.
         .max_total_sleep(timeout)
+}
+
+/// For a [`Session`] that gets its timeout per run, see [`Session::set_timeout`].
+pub fn untimed_limits(max_memory: usize) -> ResourceLimits {
+    ResourceLimits::default()
         .max_memory(max_memory)
         .max_recursion_depth(DEFAULT_MAX_RECURSION)
 }
@@ -780,6 +969,13 @@ mod tests {
     const SMALL_MAX_MEMORY: usize = 2 * 1024 * 1024;
     const OVER_LIMIT_ALLOC: &str = "x = [0] * 10_000_000";
     const MEMORY_ERR_FRAGMENT: &str = "memory";
+    /// Either fits in `SMALL_MAX_MEMORY` alone, both together do not.
+    const KEPT_ALLOC: &str = "a = [0] * 100_000";
+    const SECOND_ALLOC: &str = "b = [0] * 100_000";
+    const NAME_ERROR: &str = "NameError";
+    const PRINTED_BYTES: usize = 1024 * 1024;
+    const PRINT_A_MEGABYTE: &str = "for i in range(1024):\n    print('x' * 1023)";
+    const EARLIER_RUN_FRAME: &str = "File \"<python-input-0>\", line 2, in fail";
     const NESTED_TIMEOUT: Duration = Duration::from_secs(5);
     const NESTED_DEADLOCK: &str = "nested run deadlocked";
     const USER_ERROR_LINE: usize = 2;
@@ -1038,6 +1234,126 @@ mod tests {
         });
         let result = rx.recv_timeout(NESTED_TIMEOUT).expect(NESTED_DEADLOCK);
         assert_eq!(result.unwrap().output, Some(json!(5)));
+    }
+
+    fn feed(session: &mut Session, code: &str) -> Result<InterpreterResult, InterpreterError> {
+        session.run(code, &empty_tools(), None, None, &mut |_| {})
+    }
+
+    #[test_case("x = 41", "x + 1", json!(42) ; "variable")]
+    #[test_case("def double(n):\n    return n * 2", "double(21)", json!(42) ; "function")]
+    #[test_case("import json", "json.dumps([1])", json!("[1]") ; "import")]
+    #[test_case("x = 1\nraise ValueError('late')", "x", json!(1) ; "assigned_before_the_run_raised")]
+    #[test_case("x = 1\nopen('f')", "x", json!(1) ; "assigned_before_the_host_ended_the_run")]
+    #[test_case("x = 1\ndef", "x", json!(1) ; "untouched_by_a_run_that_does_not_parse")]
+    fn globals_survive_into_the_next_run(first: &str, second: &str, expected: Value) {
+        let mut session = Session::new(NO_PREAMBLE, default_limits());
+        let _ = feed(&mut session, "x = 1");
+        let _ = feed(&mut session, first);
+        assert_eq!(feed(&mut session, second).unwrap().output, Some(expected));
+    }
+
+    #[test]
+    fn kept_globals_count_toward_the_memory_limit() {
+        let mut session = Session::new(NO_PREAMBLE, small_memory_limits());
+        feed(&mut session, KEPT_ALLOC).unwrap();
+        assert_memory_error(feed(&mut session, SECOND_ALLOC).unwrap_err());
+    }
+
+    #[test]
+    fn dropped_global_gives_its_memory_back() {
+        let mut session = Session::new(NO_PREAMBLE, small_memory_limits());
+        feed(&mut session, KEPT_ALLOC).unwrap();
+        feed(&mut session, &format!("a = None\n{SECOND_ALLOC}")).unwrap();
+    }
+
+    /// Monty never frees what a statement was building when the limit hit,
+    /// so the session would stay full of garbage nothing can reach.
+    #[test]
+    fn running_out_of_memory_empties_the_session() {
+        let mut session = Session::new(NO_PREAMBLE, small_memory_limits());
+        feed(&mut session, KEPT_ALLOC).unwrap();
+        feed(&mut session, SECOND_ALLOC).unwrap_err();
+        let msg = feed(&mut session, "a").unwrap_err().to_string();
+        assert!(msg.contains(NAME_ERROR), "got: {msg}");
+        feed(&mut session, SECOND_ALLOC).unwrap();
+    }
+
+    /// Shape of workflow mode again: the subagent's sandbox outlives its run,
+    /// and the script that waited for it must not go on paying for it.
+    #[test]
+    fn waiting_script_is_not_billed_for_globals_a_subagent_kept() {
+        let subagent = Arc::new(std::sync::Mutex::new(Session::new(
+            NO_PREAMBLE,
+            small_memory_limits(),
+        )));
+        let task: ToolFn = Box::new(move |_, _, _| {
+            let subagent = Arc::clone(&subagent);
+            std::thread::spawn(move || feed(&mut subagent.lock().unwrap(), KEPT_ALLOC).map(drop))
+                .join()
+                .unwrap()
+                .map_err(|e| e.to_string())?;
+            Ok(json!(null))
+        });
+        let tools = HashMap::from([("task".to_owned(), task)]);
+        let code = format!("task()\n{SECOND_ALLOC}");
+        run_code(&code, &tools, None, small_memory_limits()).unwrap();
+    }
+
+    #[test_case("x = 1", true ; "kept_by_a_sandbox_that_holds_little")]
+    #[test_case("x = 1\na = [0] * 100_000", false ; "lost_by_a_sandbox_that_is_mostly_full")]
+    fn running_out_of_memory_next_to_another_run(held: &str, globals_kept: bool) {
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let park: ToolFn = Box::new(move |_, _, _| {
+                entered.send(()).unwrap();
+                parked.recv().unwrap();
+                Ok(json!(null))
+            });
+            let tools = HashMap::from([("park".to_owned(), park)]);
+            run_code("park()", &tools, None, small_memory_limits()).unwrap();
+        });
+        ready.recv().unwrap();
+
+        let mut session = Session::new(NO_PREAMBLE, small_memory_limits());
+        feed(&mut session, held).unwrap();
+        let msg = feed(&mut session, "big = [0] * 10_000_000")
+            .unwrap_err()
+            .to_string();
+        let after = feed(&mut session, "x");
+        release.send(()).unwrap();
+        other.join().unwrap();
+
+        assert_eq!(msg.contains(SHARED_MEMORY_NOTE), globals_kept, "got: {msg}");
+        assert_eq!(after.is_ok(), globals_kept);
+    }
+
+    #[test]
+    fn printed_output_is_not_billed_as_kept() {
+        let mut session = Session::new(NO_PREAMBLE, default_limits());
+        feed(&mut session, PRINT_A_MEGABYTE).unwrap();
+        assert!(session.kept_bytes() < PRINTED_BYTES / 2);
+    }
+
+    #[test]
+    fn kept_tool_result_is_billed() {
+        let big: ToolFn = Box::new(|_, _, _| Ok(json!("x".repeat(PRINTED_BYTES))));
+        let tools = HashMap::from([("big".to_owned(), big)]);
+        let mut session = Session::new(NO_PREAMBLE, default_limits());
+        session
+            .run("kept = big()", &tools, None, None, &mut |_| {})
+            .unwrap();
+        assert!(session.kept_bytes() >= PRINTED_BYTES);
+    }
+
+    #[test]
+    fn frame_from_an_earlier_run_is_rebased_under_its_own_name() {
+        let mut session = Session::new(RAISING_PREAMBLE, default_limits());
+        feed(&mut session, "def fail():\n    raise ValueError('later')").unwrap();
+        let msg = feed(&mut session, "fail()").unwrap_err().to_string();
+        assert!(msg.contains(EARLIER_RUN_FRAME), "got: {msg}");
+        assert_eq!(reported_lines(&msg), vec![1], "got: {msg}");
     }
 
     #[test]

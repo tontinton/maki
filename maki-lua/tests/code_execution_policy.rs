@@ -46,6 +46,18 @@ const HYPHEN_ALIAS: &str = "srv__get_docs";
 /// call reached MCP instead of dying at name lookup.
 const MCP_REACHED_ERR: &str = "unknown MCP tool";
 const NAME_ERROR: &str = "NameError";
+const LOST_GLOBALS_HINT_SUBSTR: &str = "started with an empty sandbox";
+const MEMORY_HINT_SUBSTR: &str = "the sandbox was emptied";
+const OVER_LIMIT_ALLOC: &str = "big = [0] * 10_000_000";
+/// About 30 MB, past the share of the default 50 MB limit that warns.
+const OVER_WARN_SHARE_ALLOC: &str = "big = [0] * 2_000_000";
+const KEPT_NOTE_SUBSTR: &str = "MB of the 50 MB memory limit";
+const NESTED_RUN: &str = "nested_run";
+const KEEPS_GLOBALS_LINE: &str = "- Globals persist between runs";
+const FRESH_SANDBOX_LINE: &str = "- Fresh sandbox each run";
+const SEPARATE_SANDBOX_NOTE_SUBSTR: &str = "ran in a separate one";
+const AGENT_SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
+const SUBAGENT_TASK: &str = "sub-1";
 const CODE_EXECUTION: &str = "code_execution";
 const TOOLS_MCP_PROBE: &str = "tools_mcp_probe";
 /// Stands in for an ACP client tool: dispatched from the context, not the
@@ -144,6 +156,19 @@ maki.api.register_tool({{
             if d.name == "{CODE_EXECUTION}" then return d.description end
         end
         return {{ llm_output = "{CODE_EXECUTION} missing", is_error = true }}
+    end,
+}})
+maki.api.register_tool({{
+    name = "{NESTED_RUN}",
+    description = "runs a script while the calling script still has the sandbox",
+    audiences = {{ "main", "interpreter" }},
+    schema = {{
+        type = "object",
+        required = {{ "code" }},
+        properties = {{ code = {{ type = "string" }} }},
+    }},
+    handler = function(input, ctx)
+        return maki.agent.call_tool(ctx, "{CODE_EXECUTION}", {{ code = input.code }})
     end,
 }})
 maki.api.register_tool({{
@@ -502,6 +527,94 @@ fn an_error_quoted_in_a_longer_message_gets_no_hint(code: &str) {
 fn a_missing_attribute_that_is_no_method_value_gets_no_method_hint(code: &str) {
     let err = run_code(code).expect_err("the script raises");
     assert!(!err.contains(METHOD_VALUE_HINT_SUBSTR), "got: {err}");
+}
+
+fn in_session(ctx: &mut ToolContext) {
+    ctx.session_id = Some(AGENT_SESSION.parse().expect("a session id"));
+}
+
+fn as_subagent(ctx: &mut ToolContext) {
+    in_session(ctx);
+    ctx.task_id = Some(Arc::from(SUBAGENT_TASK));
+}
+
+/// Runs `first` as the main agent of a session, then `second` in a context
+/// of the caller's shape.
+fn run_after(
+    first: &str,
+    second: &str,
+    shape: impl FnOnce(&mut ToolContext),
+) -> Result<String, String> {
+    let (reg, _host) = setup();
+    let _ = exec_code(&reg, &shaped_ctx(&reg, in_session), first);
+    exec_code(&reg, &shaped_ctx(&reg, shape), second)
+}
+
+#[test]
+fn globals_persist_between_runs_of_one_agent() {
+    let out = run_after("kept = 41", "print(kept + 1)", in_session).expect("kept must be there");
+    assert_eq!(out, "42");
+}
+
+#[test_case::test_case(as_subagent ; "a_subagent")]
+#[test_case::test_case(|_| {} ; "a_run_outside_a_session")]
+fn only_the_main_agent_of_a_session_sees_its_globals(shape: fn(&mut ToolContext)) {
+    let err = run_after("kept = 41", "print(kept)", shape).expect_err("kept must be unknown");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+}
+
+#[test]
+fn a_subagent_keeps_no_globals() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, as_subagent);
+    exec_code(&reg, &ctx, "kept = 41").expect("the first run succeeds");
+    let err = exec_code(&reg, &ctx, "print(kept)").expect_err("kept must be gone");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+}
+
+#[test]
+fn a_new_sandbox_explains_a_missing_name() {
+    let (reg, _host) = setup();
+    let err = exec_code(&reg, &shaped_ctx(&reg, in_session), "print(kept)")
+        .expect_err("kept was never set");
+    assert!(err.contains(LOST_GLOBALS_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case(ToolAudience::MAIN, KEEPS_GLOBALS_LINE ; "main_agent")]
+#[test_case::test_case(ToolAudience::GENERAL_SUB, FRESH_SANDBOX_LINE ; "subagent")]
+fn describe_says_whether_globals_persist(audience: ToolAudience, line: &str) {
+    let (reg, _host) = setup();
+    let desc = describe(&reg, &ToolFilter::All, audience, false);
+    assert!(desc.contains(line), "got: {desc}");
+    assert!(!desc.contains("%s"), "got: {desc}");
+}
+
+#[test]
+fn a_typo_in_a_sandbox_with_globals_gets_no_lost_globals_hint() {
+    let err = run_after("kept = 41", "print(kpet)", in_session).expect_err("typo must raise");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+    assert!(!err.contains(LOST_GLOBALS_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case(OVER_WARN_SHARE_ALLOC, true ; "past_the_share_a_copy_needs")]
+#[test_case::test_case("small = [0] * 1000", false ; "with_room_to_spare")]
+fn a_run_says_when_the_globals_fill_the_sandbox(code: &str, noted: bool) {
+    let out = run_after("kept = 41", code, in_session).expect("the run fits");
+    assert_eq!(out.contains(KEPT_NOTE_SUBSTR), noted, "got: {out}");
+}
+
+#[test]
+fn a_run_that_overlaps_another_says_it_kept_nothing() {
+    let code = format!("print(await {NESTED_RUN}(code='shadow = 1'))\nprint(kept)");
+    let out = run_after("kept = 41", &code, in_session).expect("both runs succeed");
+    assert!(out.contains(SEPARATE_SANDBOX_NOTE_SUBSTR), "got: {out}");
+    assert!(out.ends_with("41"), "got: {out}");
+}
+
+#[test]
+fn running_out_of_memory_says_the_globals_are_gone() {
+    let err = run_after("kept = 41", OVER_LIMIT_ALLOC, in_session).expect_err("must not fit");
+    assert!(err.contains(MEMORY_HINT_SUBSTR), "got: {err}");
 }
 
 #[test]
