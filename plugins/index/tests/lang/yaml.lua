@@ -5,6 +5,11 @@ local idx = helpers.idx
 local has = helpers.has
 local lacks = helpers.lacks
 
+case("yaml_sequence_directly_in_a_sequence_contributes_its_keys", function()
+  local src = "nested_seq:\n  - - inner: 1\n    - other: 2\n"
+  has(idx(src, "yaml"), { "nested_seq", "inner [2]", "other [3]" })
+end)
+
 case("yaml_top_level_keys", function()
   local src = [==[
 name: maki

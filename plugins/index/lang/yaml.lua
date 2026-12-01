@@ -1,104 +1,49 @@
--- YAML is data, not code: there are no functions or types to extract.
--- The useful skeleton is the top-level mapping keys (config sections, service
--- names, etc.) with one level of nested mapping keys as their children, so a
--- glance at the index shows the document's shape. Sequence values and scalars
--- are not indexed on their own — they only matter as the body of the key that
--- owns them. Sequences of mappings are unwrapped one level so a list of objects
--- still contributes its keys.
+-- YAML is data, not code: the skeleton is the top-level mapping keys with one
+-- level of nested keys under them. A sequence of mappings is unwrapped, also
+-- one that sits directly in another sequence, so a list of objects still
+-- contributes its keys.
 return function(U)
-  local get_text = U.get_text
-  local compact_ws = U.compact_ws
-  local new_entry = U.new_entry
-  local format_skeleton = U.format_skeleton
-  local SECTION = U.SECTION
-
-  local pair_entry, for_each_pair
-
-  local function key_text(pair, source)
-    local key_node = pair:field("key")[1]
-    if not key_node then
-      return nil
-    end
-    local raw = get_text(key_node, source)
-    local cleaned = compact_ws(raw):gsub("^%s+", ""):gsub("%s+$", "")
-    cleaned = cleaned:gsub('^"(.-)"$', "%1"):gsub("^'(.-)'$", "%1")
-    if cleaned == "" then
-      return nil
-    end
-    return cleaned
-  end
-
-  local SEQUENCE_KINDS = {
-    block_sequence = true,
-    block_sequence_item = true,
-    flow_sequence = true,
+  local KEY = "key: (_) @name"
+  local BLOCK = ("(block_node (block_mapping (block_mapping_pair %s) @definition.method))"):format(KEY)
+  local FLOW = ("(flow_node (flow_mapping (flow_pair %s) @definition.method))"):format(KEY)
+  local BLOCK_ITEM = "(block_node (block_sequence (block_sequence_item %s)))"
+  local FLOW_VALUES = { FLOW, ("(flow_node (flow_sequence %s))"):format(FLOW) }
+  local BLOCK_VALUES = {
+    BLOCK,
+    BLOCK_ITEM:format(BLOCK),
+    BLOCK_ITEM:format(BLOCK_ITEM:format(BLOCK)),
+    BLOCK_ITEM:format(FLOW),
+    table.unpack(FLOW_VALUES),
   }
 
-  local function for_each_pair_fn(node, source, callback)
-    if not node then
-      return
-    end
-    local kind = node:type()
-    if kind == "block_node" or kind == "flow_node" or SEQUENCE_KINDS[kind] then
-      for _, child in ipairs(node:children()) do
-        for_each_pair(child, source, callback)
-      end
-      return
-    end
-    if kind == "block_mapping" or kind == "flow_mapping" then
-      for _, child in ipairs(node:children()) do
-        local ck = child:type()
-        if ck == "block_mapping_pair" or ck == "flow_pair" then
-          callback(child)
-        end
-      end
+  local patterns = {}
+  for _, pair in ipairs({ { "block_mapping_pair", BLOCK_VALUES }, { "flow_pair", FLOW_VALUES } }) do
+    patterns[#patterns + 1] = ("(%s %s) @definition.key"):format(pair[1], KEY)
+    for _, value in ipairs(pair[2]) do
+      patterns[#patterns + 1] = ("(%s value: %s)"):format(pair[1], value)
     end
   end
-  for_each_pair = for_each_pair_fn
-
-  local function pair_entry_fn(pair, source, recurse)
-    local key = key_text(pair, source)
-    if not key then
-      return nil
-    end
-    local entry = new_entry(SECTION.Constant, pair, key)
-    if recurse then
-      local children = {}
-      for_each_pair(pair:field("value")[1], source, function(child)
-        local e = pair_entry(child, source, false)
-        if e then
-          children[#children + 1] = e
-        end
-      end)
-      entry.children = children
-    end
-    return entry
-  end
-  pair_entry = pair_entry_fn
 
   return {
-    extract = function(source, root)
-      local entries = {}
-      for _, child in ipairs(root:children()) do
-        if child:type() == "document" then
-          for _, doc_child in ipairs(child:children()) do
-            for_each_pair(doc_child, source, function(pair)
-              local e = pair_entry(pair, source, true)
-              if e then
-                entries[#entries + 1] = e
-              end
-            end)
-          end
-        else
-          for_each_pair(child, source, function(pair)
-            local e = pair_entry(pair, source, true)
-            if e then
-              entries[#entries + 1] = e
-            end
-          end)
-        end
-      end
-      return format_skeleton(entries, {}, nil, ".")
-    end,
+    import_separator = ".",
+    transparent = {
+      document = true,
+      block_node = true,
+      block_mapping = true,
+      block_sequence = true,
+      block_sequence_item = true,
+      flow_node = true,
+      flow_mapping = true,
+      flow_sequence = true,
+    },
+
+    render = {
+      name = function(node, source)
+        local key = U.compact_ws(U.get_text(node, source)):gsub("^%s+", ""):gsub("%s+$", "")
+        return (key:gsub('^"(.-)"$', "%1"):gsub("^'(.-)'$", "%1"))
+      end,
+    },
+
+    query = table.concat(patterns, "\n"),
   }
 end
