@@ -1,227 +1,69 @@
-return function(U)
-  local get_text = U.get_text
-  local find_child = U.find_child
-  local compact_ws = U.compact_ws
-  local new_entry = U.new_entry
-  local simple_import = U.simple_import
-  local SECTION = U.SECTION
-  local CHILD_BRIEF = U.CHILD_BRIEF
-  local prefixed = U.prefixed
-  local extract_enum_variants = U.extract_enum_variants
-  local extract_body_members = U.extract_body_members
+return function(_U)
+  local MODIFIERS = "(attribute_list)* @context (modifier)* @context"
+  local METHOD = ("(method_declaration %s returns: (_) @context name: (_) @name type_parameters: (_)? @context parameters: (_) @context)"):format(
+    MODIFIERS
+  )
+  local PROPERTY = ("(property_declaration %s type: (_) @context name: (_) @name) @definition.field"):format(MODIFIERS)
+  local CLASS_MEMBERS = ([[
+    (declaration_list [
+      %s
+      (constructor_declaration %s name: (_) @name parameters: (_) @context)
+    ] @definition.method)
+    (declaration_list (field_declaration %s
+      (variable_declaration type: (_) @context [(variable_declarator name: (_) @name) "," @context]+)
+    ) @definition.field)
+    (declaration_list %s)
+  ]]):format(METHOD, MODIFIERS, MODIFIERS, PROPERTY)
 
-  local MODIFIER_KEYWORDS = {
-    public = true,
-    private = true,
-    protected = true,
-    internal = true,
-    static = true,
-    abstract = true,
-    sealed = true,
-    override = true,
-    virtual = true,
-    async = true,
-    readonly = true,
-    extern = true,
-    partial = true,
-    new = true,
-    unsafe = true,
-    volatile = true,
-  }
-
-  local function modifiers_text_free(node, source)
-    local parts = {}
-    for _, child in ipairs(node:children()) do
-      local ckind = child:type()
-      if ckind == "modifier" then
-        local t = get_text(child, source)
-        if MODIFIER_KEYWORDS[t] then
-          parts[#parts + 1] = t
-        end
-      elseif ckind == "attribute_list" then
-        parts[#parts + 1] = get_text(child, source)
-      end
+  -- One pattern per member kind, each inside {container}.
+  local function members(container, patterns)
+    local out = {}
+    for pattern in patterns:gmatch("%b()") do
+      out[#out + 1] = ("(%s body: %s)"):format(container, pattern)
     end
-    return table.concat(parts, " ")
+    return table.concat(out, "\n")
   end
 
-  local function base_list_text(node, source)
-    local bl = find_child(node, "base_list")
-    if not bl then
-      return ""
-    end
-    local t = get_text(bl, source):match("^%s*(.-)%s*$")
-    t = t:gsub("^:", ""):match("^%s*(.-)%s*$")
-    return " : " .. t
-  end
-
-  local function method_signature_free(node, source)
-    local mods = modifiers_text_free(node, source)
-    local ret = node:field("returns")[1] or node:field("type")[1]
-    local ret_str = ret and (get_text(ret, source) .. " ") or ""
-    local name_node = node:field("name")[1]
-    if not name_node then
-      return nil
-    end
-    local name = get_text(name_node, source)
-    local params_node = find_child(node, "parameter_list")
-    local params = params_node and get_text(params_node, source) or "()"
-    return compact_ws(prefixed(mods, ret_str .. name .. params))
-  end
-
-  local function field_text_free(node, source)
-    local mods = modifiers_text_free(node, source)
-    local decl = find_child(node, "variable_declaration")
-    if not decl then
-      return compact_ws(prefixed(mods, get_text(node, source)))
-    end
-    local type_node = decl:field("type")[1]
-    local type_str = type_node and get_text(type_node, source) or "_"
-    local names = {}
-    for _, child in ipairs(decl:children()) do
-      if child:type() == "variable_declarator" then
-        local nn = child:field("name")[1]
-        if nn then
-          names[#names + 1] = get_text(nn, source)
-        end
-      end
-    end
-    local name_str = #names > 0 and table.concat(names, ", ") or "_"
-    return compact_ws(prefixed(mods, type_str .. " " .. name_str))
-  end
-
-  local function property_text_free(node, source)
-    local mods = modifiers_text_free(node, source)
-    local type_node = node:field("type")[1]
-    local type_str = type_node and (get_text(type_node, source) .. " ") or ""
-    local name_node = node:field("name")[1]
-    local name = name_node and get_text(name_node, source) or "_"
-    return compact_ws(prefixed(mods, type_str .. name))
-  end
-
-  local CLASS_RULES = {
-    { kind = "method_declaration", handler = "method", fn = method_signature_free },
-    { kind = "constructor_declaration", handler = "method", fn = method_signature_free },
-    { kind = "field_declaration", handler = "field", fn = field_text_free, counter = "field" },
-    { kind = "property_declaration", handler = "field", fn = property_text_free, counter = "field" },
-  }
-
-  local INTERFACE_RULES = {
-    { kind = "method_declaration", handler = "method", fn = method_signature_free },
-    { kind = "property_declaration", handler = "field", fn = property_text_free, counter = "field" },
-  }
-
-  local function extract_class_like(node, source, section, keyword)
-    local mods = modifiers_text_free(node, source)
-    local name_node = node:field("name")[1]
-    if not name_node then
-      return nil
-    end
-    local name = get_text(name_node, source)
-    local bases = base_list_text(node, source)
-    local text = compact_ws(prefixed(mods, keyword .. " " .. name .. " " .. bases))
-    local entry = new_entry(section, node, text)
-    local body = find_child(node, "declaration_list")
-    if body then
-      entry.children = extract_body_members(body, source, CLASS_RULES)
-    end
-    return entry
-  end
-
-  local function extract_interface(node, source)
-    local mods = modifiers_text_free(node, source)
-    local name_node = node:field("name")[1]
-    if not name_node then
-      return nil
-    end
-    local name = get_text(name_node, source)
-    local bases = base_list_text(node, source)
-    local text = compact_ws(prefixed(mods, "interface " .. name .. bases))
-    local entry = new_entry(SECTION.Trait, node, text)
-    local body = find_child(node, "declaration_list")
-    if body then
-      entry.children = extract_body_members(body, source, INTERFACE_RULES)
-    end
-    return entry
-  end
-
-  local function extract_enum(node, source)
-    local mods = modifiers_text_free(node, source)
-    local name_node = node:field("name")[1]
-    if not name_node then
-      return nil
-    end
-    local name = get_text(name_node, source)
-    local text = compact_ws(prefixed(mods, "enum " .. name))
-    local entry = new_entry(SECTION.Type, node, text)
-    local body = find_child(node, "enum_member_declaration_list")
-    if body then
-      entry.children = extract_enum_variants(body, source, "enum_member_declaration")
-      entry.child_kind = CHILD_BRIEF
-    end
-    return entry
-  end
-
-  local function extract_record(node, source)
-    local mods = modifiers_text_free(node, source)
-    local name_node = node:field("name")[1]
-    if not name_node then
-      return nil
-    end
-    local name = get_text(name_node, source)
-    local params_node = find_child(node, "parameter_list")
-    local params = params_node and get_text(params_node, source) or ""
-    local bases = base_list_text(node, source)
-    local text = compact_ws(prefixed(mods, "record " .. name .. params .. bases))
-    return new_entry(SECTION.Type, node, text)
-  end
-
-  local function extract_namespace(node, source)
-    local name_node = node:field("name")[1]
-    if not name_node then
-      return nil
-    end
-    return new_entry(SECTION.Module, node, get_text(name_node, source))
+  local function declaration(keyword, kind)
+    return ([[(%s_declaration
+      %s "%s" @context name: (_) @name (type_parameter_list)? @context (base_list)? @context) @definition.%s]]):format(
+      keyword,
+      MODIFIERS,
+      keyword,
+      kind
+    )
   end
 
   return {
     import_separator = ".",
 
-    is_doc_comment = function(node, source)
-      local kind = node:type()
-      if kind == "single_line_doc_comment" then
-        return true
-      end
-      if kind == "comment" then
-        return get_text(node, source):sub(1, 3) == "///"
-      end
-      return false
-    end,
+    doc_comments = { single_line_doc_comment = {}, comment = { "///" } },
 
-    extract_nodes = function(node, source, _attrs)
-      local kind = node:type()
-      if kind == "using_directive" then
-        return { simple_import(node, source, { "using%s+" }, ".") }
-      elseif kind == "namespace_declaration" or kind == "file_scoped_namespace_declaration" then
-        local e = extract_namespace(node, source)
-        return e and { e } or {}
-      elseif kind == "class_declaration" then
-        local e = extract_class_like(node, source, SECTION.Class, "class")
-        return e and { e } or {}
-      elseif kind == "struct_declaration" then
-        local e = extract_class_like(node, source, SECTION.Type, "struct")
-        return e and { e } or {}
-      elseif kind == "interface_declaration" then
-        local e = extract_interface(node, source)
-        return e and { e } or {}
-      elseif kind == "enum_declaration" then
-        local e = extract_enum(node, source)
-        return e and { e } or {}
-      elseif kind == "record_declaration" then
-        local e = extract_record(node, source)
-        return e and { e } or {}
-      end
-      return {}
-    end,
+    import_prefixes = { "using%s+" },
+
+    query = table.concat({
+      "(using_directive) @import @path",
+      [[[
+        (namespace_declaration name: (_) @name)
+        (file_scoped_namespace_declaration name: (_) @name)
+      ] @definition.module]],
+      declaration("class", "class"),
+      members("class_declaration", CLASS_MEMBERS),
+      declaration("struct", "type"),
+      members("struct_declaration", CLASS_MEMBERS),
+      declaration("interface", "trait"),
+      members(
+        "interface_declaration",
+        ("(declaration_list %s @definition.method)\n(declaration_list %s)"):format(METHOD, PROPERTY)
+      ),
+      ([[(enum_declaration %s "enum" @context name: (_) @name (base_list)? @context) @definition.type]]):format(
+        MODIFIERS
+      ),
+      [[(enum_declaration body: (enum_member_declaration_list
+        (enum_member_declaration name: (_) @name) @definition.variant) (#set! unlimited "true"))]],
+      ([[(record_declaration
+        %s "record" @context name: (_) @name (type_parameter_list)? @context
+        (parameter_list)? @context (base_list)? @context) @definition.type]]):format(MODIFIERS),
+    }, "\n"),
   }
 end

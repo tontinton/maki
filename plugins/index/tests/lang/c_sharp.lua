@@ -66,3 +66,8 @@ public struct Vector3 : IEquatable<Vector3>
     "public struct Vector3",
   })
 end)
+
+case("csharp_field_lists_every_declarator", function()
+  local src = 'class C {\n    private int _x, _y;\n    public static readonly string A = "a", B = "b";\n}\n'
+  has(idx(src, "c_sharp"), { "private int _x, _y", "public static readonly string A, B" })
+end)
