@@ -157,6 +157,12 @@ always_load = true
 
 Good for small servers you rely on every turn. On a big server it defeats the point: every definition is back in your context on every request.
 
+## Tool results
+
+Text and embedded text resources reach the model as they are. An image in PNG, JPEG, GIF or WebP reaches it as an image, and the result text has an `[image]` line in its place. Other binary content, such as audio, leaves a line like `[audio/wav omitted]`.
+
+A call made from `code_execution` or `batch` returns the text alone, with a note that the image was left out. Call the tool directly to see it.
+
 ## Naming and namespacing
 
 Server names are ASCII alphanumeric, hyphens ok (no dots). Tools get prefixed with their server name: a `read` tool on the `filesystem` server becomes `filesystem__read`. Because of this, `__` is reserved and names can't collide with built-in tools.

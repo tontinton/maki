@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::fmt::Write;
 use std::ops::AddAssign;
+use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -163,6 +164,10 @@ pub struct TextOutput {
     /// [`ContentBlock::ToolResult`] for providers to expand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loaded_tools: Vec<String>,
+    /// Pixels the call returned beside its text, in the order `text` marks
+    /// them. Each rides to the model as a [`ContentBlock::Image`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageSource>,
 }
 
 impl From<String> for TextOutput {
@@ -172,6 +177,7 @@ impl From<String> for TextOutput {
             instructions: None,
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         }
     }
 }
@@ -196,6 +202,8 @@ impl<'de> Deserialize<'de> for TextOutput {
                 state: Option<serde_json::Value>,
                 #[serde(default)]
                 loaded_tools: Vec<String>,
+                #[serde(default)]
+                images: Vec<ImageSource>,
             },
         }
         match Raw::deserialize(deserializer)? {
@@ -205,11 +213,13 @@ impl<'de> Deserialize<'de> for TextOutput {
                 instructions,
                 state,
                 loaded_tools,
+                images,
             } => Ok(Self {
                 text,
                 instructions,
                 state,
                 loaded_tools,
+                images,
             }),
         }
     }
@@ -335,6 +345,14 @@ impl ToolOutput {
         }
     }
 
+    pub fn images(&self) -> &[ImageSource] {
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => &t.images,
+            Self::Image { source, .. } => slice::from_ref(source),
+            _ => &[],
+        }
+    }
+
     pub fn owned_instructions(&self) -> Option<Vec<InstructionBlock>> {
         self.instructions()
             .filter(|b| !b.is_empty())
@@ -388,6 +406,14 @@ impl ToolOutput {
                 Some(&mut t.text)
             }
             _ => None,
+        }
+    }
+
+    /// A hook that denies an output only ever saw its text, so the pixels
+    /// beside it go too.
+    pub fn drop_images(&mut self) {
+        if let Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) = self {
+            t.images.clear();
         }
     }
 
@@ -591,11 +617,9 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
             is_error: r.is_error,
             loaded_tools: r.output.loaded_tools().to_vec(),
         });
-        if let ToolOutput::Image { source, .. } = r.output.as_ref() {
-            images.push(ContentBlock::Image {
-                source: source.clone(),
-            });
-        }
+        images.extend(r.output.images().iter().map(|source| ContentBlock::Image {
+            source: source.clone(),
+        }));
     }
     // Anthropic wants every tool_result before other content in the user
     // message, so images go after all results.
@@ -1536,6 +1560,7 @@ mod tests {
     use std::pin::pin;
 
     use futures::FutureExt;
+    use maki_providers::ImageMediaType;
     use test_case::test_case;
 
     #[test_case(ToolOutput::Plain("ok".into()),                      Some("1 line")      ; "plain_short_annotates")]
@@ -1551,19 +1576,31 @@ mod tests {
     }
 
     const FILTERABLE_TEXT: &str = "body";
+    const PIXELS: &str = "aGVsbG8=";
+
+    fn text_with_images(images: &[&str]) -> TextOutput {
+        TextOutput {
+            images: images
+                .iter()
+                .map(|data| ImageSource::new(ImageMediaType::Jpeg, Arc::from(*data)))
+                .collect(),
+            ..FILTERABLE_TEXT.into()
+        }
+    }
 
     fn text_with_state() -> TextOutput {
         TextOutput {
             text: FILTERABLE_TEXT.into(),
             instructions: None,
             state: Some(serde_json::json!({ "text": FILTERABLE_TEXT })),
-            loaded_tools: Vec::new(),
+            ..FILTERABLE_TEXT.into()
         }
     }
 
     #[test_case(ToolOutput::Plain(FILTERABLE_TEXT.into()),   Some(FILTERABLE_TEXT) ; "plain_without_state_lends_text")]
     #[test_case(ToolOutput::Plain(text_with_state()),        None                  ; "plain_with_state_withholds_text")]
     #[test_case(ToolOutput::Markdown(text_with_state()),     None                  ; "markdown_with_state_withholds_text")]
+    #[test_case(ToolOutput::Plain(text_with_images(&[PIXELS])), Some(FILTERABLE_TEXT) ; "plain_with_images_lends_text")]
     #[test_case(ToolOutput::ReadDir(FILTERABLE_TEXT.into()), Some(FILTERABLE_TEXT) ; "read_dir_without_state_lends_text")]
     #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: String::new(), after: String::new(), summary: FILTERABLE_TEXT.into() }, None ; "diff_withholds_text")]
     fn filterable_text_needs_text_to_be_the_sole_representation(
@@ -1757,12 +1794,23 @@ mod tests {
             backgrounded: false,
         };
 
+        let mcp_images = ToolOutput::Plain(text_with_images(&["b25l", "dHdv"]));
+
         let msg = tool_results(vec![
             done("t1", image("aGVsbG8=")),
-            done("t2", ToolOutput::Plain("ok".into())),
+            done("t2", mcp_images),
             done("t3", image("aW1n")),
         ]);
-        assert_eq!(msg.content.len(), 5);
+        let pixels: Vec<&str> = msg
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Image { source } => Some(&*source.data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pixels, ["aGVsbG8=", "b25l", "dHdv", "aW1n"]);
+        assert_eq!(msg.content.len(), 7);
         assert!(
             matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t1" && content == "[image: pic.png 1KB]")
         );
@@ -1772,12 +1820,15 @@ mod tests {
         assert!(
             matches!(&msg.content[2], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "t3")
         );
-        assert!(
-            matches!(&msg.content[3], ContentBlock::Image { source } if &*source.data == "aGVsbG8=")
-        );
-        assert!(
-            matches!(&msg.content[4], ContentBlock::Image { source } if &*source.data == "aW1n")
-        );
+    }
+
+    #[test]
+    fn text_output_images_survive_a_session_save() {
+        let output = ToolOutput::Plain(text_with_images(&[PIXELS]));
+        let saved = serde_json::to_string(&output).unwrap();
+        let loaded: ToolOutput = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.as_text(), FILTERABLE_TEXT);
+        assert_eq!(&*loaded.images()[0].data, PIXELS);
     }
 
     #[test_case(
@@ -1991,6 +2042,7 @@ mod tests {
             instructions: Some(blocks),
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         });
         let json = serde_json::to_string(&output).unwrap();
         let parsed: ToolOutput = serde_json::from_str(&json).unwrap();
@@ -2051,6 +2103,7 @@ mod tests {
             }]),
             state: None,
             loaded_tools: Vec::new(),
+            images: Vec::new(),
         });
         let text = output.as_text();
         assert!(text.contains("fn main()"), "{INCLUDES_MSG}");

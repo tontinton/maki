@@ -44,7 +44,7 @@ use self::config::{
     ServerConfig, Transport, load_config, parse_server, transport_kind,
 };
 use self::error::McpError;
-use self::transport::{McpTransport, PromptMessage, PromptRole};
+use self::transport::{McpTransport, PromptMessage, PromptRole, ToolReply};
 use crate::McpPromptRef;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
@@ -734,7 +734,11 @@ impl McpHandle {
         })
     }
 
-    pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, McpError> {
+    pub async fn call_tool(
+        &self,
+        qualified_name: &str,
+        args: &Value,
+    ) -> Result<ToolReply, McpError> {
         let (raw_name, transport) = {
             let idx = self.index.load();
             let Some(t) = idx.tools.get(qualified_name) else {
@@ -1303,7 +1307,7 @@ pub mod test_support {
 
     use super::config::McpServerStatus;
     use super::error::McpError;
-    use super::transport::{BoxFuture, McpTransport, PromptMessage};
+    use super::transport::{BoxFuture, McpTransport, PromptMessage, ToolReply};
     use super::{
         McpHandle, McpManagerInner, McpSession, McpSnapshot, McpToolDef, SEPARATOR, ServerEntry,
         ToolIndex, publish,
@@ -1361,7 +1365,7 @@ pub mod test_support {
             &'a self,
             name: &'a str,
             _args: &'a Value,
-        ) -> BoxFuture<'a, Result<String, McpError>> {
+        ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
             Box::pin(async move { Err(McpError::UnknownTool { name: name.into() }) })
         }
         fn get_prompt<'a>(
@@ -1554,11 +1558,11 @@ mod tests {
             &'a self,
             _name: &'a str,
             _args: &'a Value,
-        ) -> transport::BoxFuture<'a, Result<String, McpError>> {
+        ) -> transport::BoxFuture<'a, Result<ToolReply, McpError>> {
             Box::pin(async move {
                 self.call_entered.notify_one();
                 let _g = self.call_gate.lock().await;
-                Ok("ok".into())
+                Ok(ToolReply::default())
             })
         }
         fn get_prompt<'a>(

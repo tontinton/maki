@@ -1873,10 +1873,12 @@ fn message_images(
     msg.images
         .iter()
         .map(|source| (source.clone(), Some(IMAGE_PLACEHOLDER)))
-        .chain(match msg.tool_output.as_deref() {
-            Some(ToolOutput::Image { source, .. }) => Some((source.clone(), None)),
-            _ => None,
-        })
+        .chain(
+            msg.tool_output
+                .iter()
+                .flat_map(|output| output.images())
+                .map(|source| (source.clone(), None)),
+        )
 }
 
 fn message_style(role: &DisplayRole) -> RoleStyle {
