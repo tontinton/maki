@@ -70,3 +70,35 @@ end
   local text, meta = idx_with_meta(src, "elixir")
   helpers.assert_ranged_meta(text, meta, { "add", "validate" })
 end)
+
+case("elixir_declarations_inside_a_body_are_not_listed", function()
+  local src = [==[
+alias Top.Level, as: TL
+
+defmodule MyApp.Web do
+  alias MyApp.{Repo, User}
+  @timeout 5000
+
+  def process(conn) when is_map(conn) do
+    alias Inner.Alias
+    :ok
+  end
+
+  defmodule Nested do
+    def nested_fn(x), do: x
+  end
+end
+
+describe "thing" do
+  def in_describe(x), do: x
+end
+]==]
+  local out = idx(src, "elixir")
+  has(out, {
+    "alias: MyApp.{Repo, User}",
+    "alias: Top.Level",
+    "defmodule MyApp.Web [3-15]",
+    "def process(conn) when is_map(conn) [7-10]",
+  })
+  helpers.lacks(out, { "Inner", "Nested", "nested_fn", "in_describe", "timeout" })
+end)
