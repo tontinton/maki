@@ -293,3 +293,53 @@ void process(const char *input, size_t len);
     })
   end
 end)
+
+case("c_declarators_keep_their_pointers", function()
+  local src = [==[
+static inline const char *name_of(int id);
+char **split(const char *s, char sep) { return 0; }
+int (*fp)(int);
+void (*signal(int sig, void (*handler)(int)))(int);
+typedef struct Node Node;
+typedef union Value { int i; float f; } Value;
+typedef int (*compare_fn)(const void *, const void *);
+extern int counter;
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+char ***ppp_fn(int x);
+]==]
+  local out = idx(src, "c")
+  has(out, {
+    "char ***ppp_fn(int x) [10]",
+    "char *name_of(int id) [1]",
+    "char **split(const char *s, char sep) [2]",
+    "int (*fp)(int) [3]",
+    "void (*signal(int sig, void (*handler)(int)))(int) [4]",
+    "typedef struct Node Node [5]",
+    "typedef union Value Value [6]",
+    "float f",
+    "typedef int (*compare_fn)(const void *, const void *) [7]",
+    "macros:",
+    "MIN(a, b)",
+  })
+  helpers.lacks(out, { "counter" })
+end)
+
+case("c_declarations_inside_a_body_are_not_listed", function()
+  local src = [==[
+#ifndef GUARD_H
+#if FEATURE
+int guarded(void);
+#endif
+#endif
+
+int helper(int x) {
+    struct Local { int z; };
+    int nested_decl(int);
+    typedef int local_t;
+    return x;
+}
+]==]
+  local out = idx(src, "c")
+  has(out, { "int guarded(void) [3]", "int helper(int x) [7-12]" })
+  helpers.lacks(out, { "Local", "nested_decl", "local_t" })
+end)
