@@ -1928,7 +1928,7 @@ idle, so a session you only drop can stay open for the rest of the run.
 ### `Session:prompt()` {#Session-prompt}
 
 ```lua
-Session:prompt({message})
+Session:prompt({message}, {opts?})
 ```
 
 Send a message to the subagent and wait for its full response. The agent
@@ -1945,9 +1945,20 @@ keeps the prompt waiting. When the call finishes, the subagent gets its
 result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
+With `view`, the host paints a live card of the run into that buffer: a
+status line, the latest calls and how they ended, and the last line the
+subagent wrote. Show it on the call's row with `ctx:live_buf()`. Handing
+the same buffer to the next prompt keeps the counts going. A run that ends
+well empties the buffer, so the call's reply can take the row. One that
+fails or is cancelled leaves its last frame there.
+
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
+- `{opts?}` (`table?`) Optional fields:
+  - `view` (`Buf?`) buffer from `maki.ui.buf` to paint the live card into.
+  - `lines` (`integer?`) lines under the status line, shared by the calls and
+    the streamed text. 1 to 12. Default: 4.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the
