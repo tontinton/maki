@@ -235,7 +235,7 @@ impl McpTransport for Connection {
                 params = params.with_arguments(arguments.clone());
             }
             let result = self.request(self.peer.call_tool(params)).await?;
-            let reply = ToolReply::from(result.content);
+            let reply = ToolReply::from(result.content).or_structured(result.structured_content);
             if result.is_error == Some(true) {
                 return Err(McpError::RpcError {
                     server: self.name.to_string(),
@@ -574,6 +574,19 @@ pub struct ToolReply {
     pub images: Vec<ImageSource>,
 }
 
+impl ToolReply {
+    /// Some servers answer only in `structuredContent` and leave the text
+    /// block empty, like github's `request_copilot_review`.
+    fn or_structured(mut self, structured: Option<Value>) -> Self {
+        if self.text.trim().is_empty()
+            && let Some(structured) = structured
+        {
+            self.text = structured.to_string();
+        }
+        self
+    }
+}
+
 impl From<Vec<ContentBlock>> for ToolReply {
     fn from(content: Vec<ContentBlock>) -> Self {
         let mut images = Vec::new();
@@ -722,6 +735,7 @@ mod tests {
     const LISTING_TIMEOUT: Duration = Duration::from_secs(1);
     const SESSION_ID: &str = "session-1";
     const TOOL_TEXT: &str = "hi";
+    const STRUCTURED_TEXT: &str = r#"{"status":"requested"}"#;
     const RESOURCE_TEXT: &str = "fn main() {}";
     const IMAGE_DATA: &str = "aGVsbG8=";
     const FIRST_TOOL: &str = "first";
@@ -995,6 +1009,17 @@ mod tests {
         );
         let media_types: Vec<_> = reply.images.iter().map(|s| s.media_type).collect();
         assert_eq!(media_types, [ImageMediaType::Png, ImageMediaType::Gif]);
+    }
+
+    #[test_case(json!([{"type": "text", "text": ""}]), STRUCTURED_TEXT ; "empty_text_block")]
+    #[test_case(json!([]), STRUCTURED_TEXT ; "no_blocks")]
+    #[test_case(json!([{"type": "text", "text": TOOL_TEXT}]), TOOL_TEXT ; "text_wins")]
+    #[test_case(json!([{"type": "image", "mimeType": "image/png", "data": IMAGE_DATA}]), IMAGE_PLACEHOLDER ; "image_wins")]
+    fn tool_reply_falls_back_to_structured_content(content: Value, text: &str) {
+        let content: Vec<ContentBlock> = serde_json::from_value(content).unwrap();
+        let structured = serde_json::from_str(STRUCTURED_TEXT).unwrap();
+        let reply = ToolReply::from(content).or_structured(Some(structured));
+        assert_eq!(reply.text, text);
     }
 
     #[tokio::test]
