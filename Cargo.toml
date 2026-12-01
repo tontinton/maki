@@ -112,6 +112,7 @@ test-case = "3"
 ignore = "0.4"
 strum = { version = "0.28", features = ["derive"] }
 htmd = "0.6"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["std"] }
 tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 globset = "0.4"
@@ -257,4 +258,6 @@ codegen-units = 1
 # Pinned to a v5.3.0 backport of trishume/syntect#706, remove once that ships.
 [patch.crates-io]
 crossterm = { git = "https://github.com/crossterm-rs/crossterm", rev = "94ed7154e35d24a2f643c61760e1eb05b8ca9e63" }
-syntect = { git = "https://github.com/tontinton/syntect", rev = "01df275f6f25da670e5ba5b7128cb89d03795119" }
+# CJK-friendly emphasis (pulldown-cmark/pulldown-cmark#1059) is only on main, remove once it ships.
+pulldown-cmark = { git = "https://github.com/pulldown-cmark/pulldown-cmark", rev = "a9dc6d93641238c5256e6e7a6a6ed072483c6e5e" }
+syntect ={ git = "https://github.com/tontinton/syntect", rev = "01df275f6f25da670e5ba5b7128cb89d03795119" }

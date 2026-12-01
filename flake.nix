@@ -118,6 +118,8 @@
       gitDepHashes = {
         "git+https://github.com/crossterm-rs/crossterm?rev=94ed7154e35d24a2f643c61760e1eb05b8ca9e63#94ed7154e35d24a2f643c61760e1eb05b8ca9e63" =
           "sha256-r2Xsxw8+eqESsJKaax5pb/rIWshkoqi5E81Dkh8snZ8=";
+        "git+https://github.com/pulldown-cmark/pulldown-cmark?rev=a9dc6d93641238c5256e6e7a6a6ed072483c6e5e#a9dc6d93641238c5256e6e7a6a6ed072483c6e5e" =
+          "sha256-8Aox1ZgNBkFF1s5brXhx1Dn3sOBvLDiXRiyFhZ1RGoE=";
         "git+https://github.com/tontinton/syntect?rev=01df275f6f25da670e5ba5b7128cb89d03795119#01df275f6f25da670e5ba5b7128cb89d03795119" =
           "sha256-ZszhXL+Bd0zZGOfOodvP4z6dLD3jJr3pO07riwFUC70=";
       };
