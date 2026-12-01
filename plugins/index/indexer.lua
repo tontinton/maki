@@ -696,67 +696,7 @@ local function format_skeleton(entries, test_lines, module_doc, import_sep)
   return table.concat(out, "\n") .. "\n", meta
 end
 
-local function prefixed(vis, rest)
-  if vis == "" then
-    return rest
-  end
-  return vis .. " " .. rest
-end
-
-local function extract_enum_variants(body, source, variant_kind)
-  local values = {}
-  for _, child in ipairs(body:children()) do
-    if child:type() == variant_kind then
-      local name_node = child:field("name")[1]
-      local name = name_node and get_text(name_node, source) or "_"
-      values[#values + 1] = name
-    end
-  end
-  return values
-end
-
-local function extract_body_members(body, source, rules)
-  local members = {}
-  local field_counts = {}
-  for _, child in ipairs(body:children()) do
-    local kind = child:type()
-    local rule = nil
-    for _, r in ipairs(rules) do
-      if r.kind == kind then
-        rule = r
-        break
-      end
-    end
-    if rule then
-      if rule.handler == "method" then
-        local sig = rule.fn(child, source)
-        if sig then
-          local lr = format_range(line_start(child), line_end(child))
-          members[#members + 1] = ranged(sig, lr)
-        end
-      elseif rule.handler == "field" then
-        local counter = rule.counter or kind
-        field_counts[counter] = (field_counts[counter] or 0) + 1
-        if field_counts[counter] <= FIELD_TRUNCATE_THRESHOLD then
-          local text = rule.fn(child, source)
-          local lr = format_range(line_start(child), line_end(child))
-          members[#members + 1] = ranged(text, lr)
-        end
-      end
-    end
-  end
-  for _, count in pairs(field_counts) do
-    if count > FIELD_TRUNCATE_THRESHOLD then
-      members[#members + 1] = truncated_msg(count)
-    end
-  end
-  return members
-end
-
 local U = {
-  prefixed = prefixed,
-  extract_enum_variants = extract_enum_variants,
-  extract_body_members = extract_body_members,
   SECTION = SECTION,
   FIELD_TRUNCATE_THRESHOLD = FIELD_TRUNCATE_THRESHOLD,
   CHILD_BRIEF = CHILD_BRIEF,
