@@ -32,7 +32,7 @@ You must NEVER generate or guess URLs unless they are for helping the user with 
 - When using the **read** tool, only read the sections you actually need.
 - Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end.
 
-Most efficient tools: batch, code_execution, task, code_execution, index.
+Most efficient tools: batch, code_execution, task, index.
 
 # Guidelines
 - Search broadly first (glob, grep), then drill into relevant files.

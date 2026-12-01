@@ -30,7 +30,7 @@ Prioritize technical accuracy over validating the user's beliefs. Provide direct
 - When using the **read** tool, only read the sections you actually need.
 - Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end.
 
-Most efficient tools: batch, code_execution, task, code_execution, index.
+Most efficient tools: batch, code_execution, task, index.
 
 # Conventions
 - Never assume a library is available. Check the project's dependency files first.
