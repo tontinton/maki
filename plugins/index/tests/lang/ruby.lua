@@ -57,7 +57,7 @@ end
     "parse(input)",
     "Animal",
     "initialize(name)",
-    "speak()",
+    "speak [17-18]",
     "Dog < Animal",
     "initialize(name, breed)",
     "self.create(name)",
@@ -80,4 +80,37 @@ end
 ]==]
   local text, meta = idx_with_meta(src, "ruby")
   helpers.assert_ranged_meta(text, meta, { "hello", "goodbye" })
+end)
+
+case("ruby_declarations_inside_a_body_are_not_listed", function()
+  local src = [==[
+module Outer
+  module Inner
+    class Parser < Base::Thing
+      def parse(input, key:, &blk)
+        def nested_def; end
+      end
+      def Parser.build; end
+      class Hidden
+        def hidden_method; end
+      end
+    end
+    def self.module_fn(x); end
+  end
+end
+
+def standalone
+  LOCAL_CONST = 1
+end
+]==]
+  local out = idx(src, "ruby")
+  has(out, {
+    "Outer, Inner",
+    "Parser < Base::Thing [3-11]",
+    "parse(input, key:, &blk) [4-6]",
+    "Parser.build [7]",
+    "self.module_fn(x) [12]",
+    "standalone [16-18]",
+  })
+  helpers.lacks(out, { "nested_def", "Hidden", "hidden_method", "LOCAL_CONST" })
 end)
