@@ -59,17 +59,17 @@ usingnamespace @import("std/testing.zig");
     "const MAX_SIZE",
     "var global_counter: u32",
     "types:",
-    "struct Point",
+    "const Point = struct",
     "x: f32",
     "y: f32",
-    "enum Color",
+    "const Color = enum",
     "red, green, blue",
-    "union Value",
+    "const Value = union",
     "int: i32",
     "float: f64",
-    "error MyError",
+    "const MyError = error",
     "OutOfMemory, InvalidArgument",
-    "opaque OpaqueHandle",
+    "const OpaqueHandle = opaque",
     "fns:",
     "add(a: i32, b: i32) i32",
     "internal_helper()",
@@ -96,7 +96,7 @@ pub fn add(a: i32, b: i32) i32 {
   has(out, {
     "module doc: [1-2]",
     "types:",
-    "struct Point",
+    "const Point = struct",
     "fns:",
     "add(a: i32, b: i32) i32",
   })
@@ -155,7 +155,7 @@ const Foo = struct {
     "imports:",
     "std",
     "types:",
-    "struct Foo",
+    "const Foo = struct",
   })
 end)
 
@@ -177,7 +177,7 @@ pub const Big = struct {
   local out = idx(src, "zig")
   has(out, {
     "types:",
-    "struct Big",
+    "const Big = struct",
     "a: u8",
     "h: u8",
     "truncated",
@@ -192,5 +192,28 @@ pub const Point = struct {
 };
 ]==]
   local text, meta = idx_with_meta(src, "zig")
-  helpers.assert_fields_no_ranged_meta(text, meta, "struct Point", { "x: f32", "y: f32" })
+  helpers.assert_fields_no_ranged_meta(text, meta, "const Point = struct", { "x: f32", "y: f32" })
+end)
+
+case("zig_declarations_inside_a_body_are_not_listed", function()
+  local src = [==[
+const mem = @import("std").mem;
+
+const Point = struct {
+    x: f32 = 0,
+    const Inner = struct { q: u8 };
+    pub fn len(self: Point) f32 {
+        return self.x;
+    }
+};
+
+pub fn add(a: i32, b: i32) i32 {
+    const Local = struct { v: u8 };
+    var counter: i32 = 1;
+    return a + b;
+}
+]==]
+  local out = idx(src, "zig")
+  has(out, { "const mem [1]", "const Point = struct [3-9]", "x: f32", "add(a: i32, b: i32) i32 [11-15]" })
+  helpers.lacks(out, { "imports:", "Inner", "len", "Local", "counter" })
 end)
