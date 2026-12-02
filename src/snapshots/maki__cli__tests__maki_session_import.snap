@@ -1,0 +1,15 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Store a JSON transcript as a new session in this directory and print its ID
+
+Usage: maki session import [FILE]
+
+Arguments:
+  [FILE]
+          Transcript file, or stdin when omitted or `-`
+
+Options:
+  -h, --help
+          Print help
