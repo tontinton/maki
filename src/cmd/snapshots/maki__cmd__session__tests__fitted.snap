@@ -1,0 +1,9 @@
+---
+source: src/cmd/session.rs
+expression: "render_table(&summaries, TABLE_NOW, budget)"
+---
+Session ID             Title                 Project                    Updated
+────────────────────────────────────────────────────────────────────────────────
+CNK1hV6GWoysH3KQMm5wv  fix the bug           /workspace/maki            just now
+CNK1hV6GWoysH3KQMm5ww  rework the session …  …/nested/project/checkout  1w ago
+CNK1hV6GWoysH3KQMm5wx  文档 review 🚀        /workspace/文档            1d ago
