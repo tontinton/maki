@@ -13,7 +13,7 @@ for _, keys in ipairs({
   { "<M-p>", false, true, "Previous user prompt" },
 }) do
   local binding = keys
-  maki.keymap.set("n", binding[1], function()
+  maki.keymap.set({ "n", "i" }, binding[1], function()
     local positions, err = maki.ui.transcript_positions()
     if not positions then
       maki.notify(err, "error")
