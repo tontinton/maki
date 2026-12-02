@@ -43,6 +43,7 @@ libc = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+insta = { workspace = true }
 test-case = { workspace = true }
 
 [workspace]

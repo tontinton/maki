@@ -3554,6 +3554,7 @@ dependencies = [
  "clap",
  "color-eyre",
  "futures",
+ "insta",
  "libc",
  "maki-acp",
  "maki-agent",
