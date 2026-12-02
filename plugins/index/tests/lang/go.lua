@@ -123,3 +123,16 @@ type Server struct {
   local out = idx(src, "go")
   has(out, { "Handler func(a int, b string) (int, error)", "io.Reader", "hooks struct { before func() }" })
 end)
+
+case("go_names_declared_together", function()
+  local src = [==[
+package main
+
+type Copy struct {
+	Src, Dst string
+}
+
+var first, second int
+]==]
+  has(idx(src, "go"), { "Src, Dst string", "var first, second int" })
+end)

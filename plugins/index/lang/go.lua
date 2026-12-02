@@ -20,15 +20,15 @@ return function(_U)
       (type_declaration (type_alias name: (_) @name "=" @context type: (_) @context) @definition.type)
 
       (type_declaration (type_spec type: (struct_type (field_declaration_list
-        (field_declaration name: (_)? @name type: (_) @context) @definition.field))))
+        (field_declaration [name: (_) ","]? @name type: (_) @context) @definition.field))))
       (type_declaration (type_spec type: (interface_type
         (method_elem name: (_) @name parameters: (_) @context result: (_)? @context) @definition.method)))
       (type_declaration (type_spec type: (interface_type (type_elem) @context.short @definition.method)))
 
-      (const_declaration (const_spec name: (_) @name type: (_)? @context) @definition.constant)
+      (const_declaration (const_spec [(identifier) ","] @name type: (_)? @context) @definition.constant)
       (var_declaration "var" @context [
-        (var_spec name: (_) @name type: (_)? @context) @definition.constant
-        (var_spec_list (var_spec name: (_) @name type: (_)? @context) @definition.constant)
+        (var_spec [name: (_) ","] @name type: (_)? @context) @definition.constant
+        (var_spec_list (var_spec [name: (_) ","] @name type: (_)? @context) @definition.constant)
       ])
     ]],
   }
