@@ -1,0 +1,17 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+List sessions
+
+Usage: maki session list [OPTIONS]
+
+Options:
+  -g, --global
+          Show sessions from all projects
+
+      --json
+          Print machine-readable session summaries, one JSON array
+
+  -h, --help
+          Print help

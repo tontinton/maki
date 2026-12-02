@@ -1,0 +1,11 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Show authentication status for all providers
+
+Usage: maki auth status
+
+Options:
+  -h, --help
+          Print help
