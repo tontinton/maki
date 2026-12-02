@@ -290,6 +290,12 @@ pub trait Tool: Send + Sync + 'static {
     fn tool_kind(&self) -> Option<&str> {
         None
     }
+    /// Whether a call may run beside its neighbours in a turn. `false` runs
+    /// it alone and in the model's order, so the call after it sees what it
+    /// changed.
+    fn parallel(&self) -> bool {
+        false
+    }
     /// `None` is undeclared reach, which every consumer prices as everything.
     /// Only an explicit [`ToolReach::Inert`] is free.
     fn reach(&self) -> Option<ToolReach> {

@@ -194,6 +194,7 @@ end
 maki.api.register_tool({
   name = "websearch",
   kind = "fetch",
+  parallel = true,
   description = "Search the web for real-time information using "
     .. provider.label
     .. ".\n\n"
