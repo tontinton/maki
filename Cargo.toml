@@ -162,7 +162,7 @@ rustls-platform-verifier = { version = "0.7", default-features = false }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
-windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.101", features = ["Win32_Globalization"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
 webbrowser = "1.2"
