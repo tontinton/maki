@@ -130,6 +130,10 @@ local function compact_ws(s)
   return (s:gsub("%s+", " "))
 end
 
+local function fold_lines(s)
+  return (s:gsub("%s*\n%s*", " "))
+end
+
 local function truncate(s, max)
   if #s <= max then
     return s
@@ -484,7 +488,7 @@ local function ends_with_truncation(s)
   if s:sub(-#TRUNCATED_SUFFIX) == TRUNCATED_SUFFIX then
     return true
   end
-  return s:sub(1, 1) == "[" and s:sub(-#TRUNCATED_INFIX) == TRUNCATED_INFIX
+  return s:find("%[%d+" .. TRUNCATED_INFIX .. "$") ~= nil
 end
 
 local function emit_body_with_range(body, range, out, meta)
@@ -781,6 +785,7 @@ local U = {
 -- container is a line under it, and anywhere else an entry of its own.
 local KIND_SECTION = {
   ["function"] = SECTION.Function,
+  routine = SECTION.Function,
   method = SECTION.Impl,
   impl = SECTION.Impl,
   type = SECTION.Type,
@@ -791,23 +796,31 @@ local KIND_SECTION = {
   macro = SECTION.Macro,
 }
 local MEMBER = { method = true, field = true, variant = true }
-local CONTAINER = { type = true, trait = true, impl = true, class = true }
+local CONTAINER = { type = true, trait = true, impl = true, class = true, routine = true }
 local DEFINITION_PREFIX = "definition."
 local IMPORT = "import"
 local IMPORT_PATH = "path"
 local IMPORT_PREFIX = "path.prefix"
+local IMPORT_KEYWORD = "import.keyword"
+local RANGE_START = "start"
 local NAME = "name"
 local CONTEXT = "context"
 local SHORT_CONTEXT = "context.short"
+local TRAILING_CONTEXT = "context.trailing"
 local DOC = "doc"
 local MODULE_DOC = "doc.module"
 local ATTRIBUTE_NODE = "attribute"
 local MARK = { [DOC] = true, [MODULE_DOC] = true, [ATTRIBUTE_NODE] = true }
 local METHOD = "method"
 local VARIANT = "variant"
+local GROUP = "group"
 local KEPT = "kept"
 local RANGED = "ranged"
 local ATTRIBUTES = "attributes"
+local PREFIX = "prefix"
+local SUFFIX = "suffix"
+local SPACED = "spaced"
+local SHORT = "short"
 local SHORT_CONTEXT_LENGTH = 60
 -- Every pattern starts at a child of the root, so nothing declared inside a
 -- function body is ever matched.
@@ -826,28 +839,38 @@ local function by_first(a, b)
 end
 
 -- The line a definition shows: its `@name` and `@context` captures in source
--- order, set apart by a space unless they touch in the source.
-local function definition_text(pieces, source)
+-- order, set apart by a space unless they touch in the source. A language's
+-- `summaries` may give a capture name a function that words the node itself.
+-- `@context.trailing` pieces come after all the others, like a type after its name.
+local function definition_text(pieces, source, summaries, spaced, short_length)
   for _, piece in ipairs(pieces) do
     locate(piece, piece.node)
   end
   table.sort(pieces, by_first)
-  local parts = {}
-  local last = -1
+  local parts, trailing = {}, {}
+  local last, last_trailing = -1, -1
   for _, piece in ipairs(pieces) do
-    if piece.first >= last then
-      local text = source:sub(piece.first + 1, piece.last)
-      if piece.name == SHORT_CONTEXT then
-        text = truncate(compact_ws(text), SHORT_CONTEXT_LENGTH)
+    if piece.name == TRAILING_CONTEXT then
+      if piece.first >= last_trailing then
+        trailing[#trailing + 1] = " " .. compact_ws(source:sub(piece.first + 1, piece.last))
+        last_trailing = piece.last
       end
-      if #parts > 0 and piece.first > last then
+    elseif piece.first >= last then
+      local summarize = summaries and summaries[piece.name]
+      local text = summarize and summarize(piece.node, source) or source:sub(piece.first + 1, piece.last)
+      if piece.name == SHORT_CONTEXT then
+        text = truncate(fold_lines(text), short_length or SHORT_CONTEXT_LENGTH)
+      else
+        text = compact_ws(text)
+      end
+      if #parts > 0 and (spaced or piece.first > last) then
         parts[#parts + 1] = " "
       end
       parts[#parts + 1] = text
       last = piece.last
     end
   end
-  return compact_ws(table.concat(parts))
+  return table.concat(parts) .. table.concat(trailing)
 end
 
 local function import_paths(text, sep)
@@ -858,7 +881,7 @@ end
 -- line, or an import with its paths.
 local function read_match(names, captures)
   local found = { pieces = {}, paths = {} }
-  local path_nodes = {}
+  local path_nodes, path_prefix = {}, nil
   for index, nodes in pairs(captures) do
     local name = names[index]
     if name == IMPORT then
@@ -866,7 +889,11 @@ local function read_match(names, captures)
     elseif name == IMPORT_PATH then
       path_nodes = nodes
     elseif name == IMPORT_PREFIX then
-      found.prefix = nodes[1]
+      path_prefix = nodes[1]
+    elseif name == IMPORT_KEYWORD then
+      found.keyword = nodes[1]
+    elseif name == RANGE_START then
+      found.start = nodes[1]
     elseif name:sub(1, #DEFINITION_PREFIX) == DEFINITION_PREFIX then
       found.node = nodes[1]
       found.kind = name:sub(#DEFINITION_PREFIX + 1)
@@ -880,46 +907,105 @@ local function read_match(names, captures)
     end
   end
   for _, node in ipairs(path_nodes) do
-    table.insert(found.paths, { node = node, prefix = found.prefix })
+    table.insert(found.paths, { node = node, prefix = path_prefix })
   end
   return found
 end
 
-local function add_member(container, definition, text)
-  local entry = container.entry
-  local line = ranged(text, format_range(definition.line_start, definition.line_end))
-  if definition.kind == METHOD then
-    table.insert(entry.children, line)
-    return
+-- Matches of one pattern repeat the nodes they share, and each is a piece once.
+local function add_pieces(definition, pieces)
+  for _, piece in ipairs(pieces) do
+    local id = piece.node:id()
+    if not definition.piece_ids[id] then
+      definition.piece_ids[id] = true
+      table.insert(definition.pieces, piece)
+    end
   end
+end
+
+-- {text_of} words the member, which a field past the threshold never needs.
+local function add_member(container, definition, text_of)
+  local entry = container.entry
   if definition.kind == VARIANT then
     entry.child_kind = CHILD_BRIEF
   end
-  container.fields = container.fields + 1
-  if container.fields > FIELD_TRUNCATE_THRESHOLD and not definition.kept then
-    container.dropped = true
-    return
+  if definition.kind ~= METHOD then
+    container.fields = container.fields + 1
+    if container.fields > FIELD_TRUNCATE_THRESHOLD and not definition.kept then
+      container.dropped = true
+      return
+    end
   end
-  table.insert(entry.children, definition.ranged and line or text)
+  local text = (container.member_prefix or "") .. text_of(definition)
+  local shows_range = definition.kind == METHOD or definition.ranged
+  local range = format_range(definition.line_start, definition.line_end)
+  table.insert(entry.children, shows_range and ranged(text, range) or text)
 end
 
 local function close_container(container)
   if container.dropped then
-    table.insert(container.entry.children, truncated_msg(container.fields))
+    table.insert(container.entry.children, (container.member_prefix or "") .. truncated_msg(container.fields))
+  end
+end
+
+-- Collects {scope} and every node below it whose children are top-level
+-- declarations too, which are the kinds a language names in `scopes`: an
+-- `#ifdef` block in C, a namespace body in C++.
+local function declaration_scopes(scope, kinds, scopes)
+  scopes[#scopes + 1] = scope
+  for _, child in ipairs(scope:named_children()) do
+    if kinds[child:type()] then
+      declaration_scopes(child, kinds, scopes)
+    end
+  end
+  return scopes
+end
+
+-- The query's matches at the top level of the root and of each scope in it.
+local function top_level_matches(query, scope_kinds, root, source)
+  local scopes = scope_kinds and declaration_scopes(root, scope_kinds, {}) or { root }
+  local next_scope = 1
+  local matches = function() end
+  return function()
+    while true do
+      local pattern, captures, properties = matches()
+      if pattern then
+        return pattern, captures, properties
+      end
+      local scope = scopes[next_scope]
+      if not scope then
+        return nil
+      end
+      next_scope = next_scope + 1
+      matches = query:iter_matches(scope, source, nil, nil, TOP_LEVEL)
+    end
   end
 end
 
 -- Runs the language's query over the top-level declarations and returns the
 -- entries in source order, each with the byte it starts at, and the ids of
--- the nodes it marked. The query uses
--- the capture names of tree-sitter's tag queries: `@definition.<kind>` on the
--- declaration and `@name` on its name, plus `@context` on whatever else its
--- line should show. `@import` marks an import and `@path` each path in it.
+-- the nodes it marked. The query uses the capture names of tree-sitter's tag
+-- queries, and any capture not listed here only serves a pattern's predicates.
+--
+-- `@definition.<kind>` is on the declaration, `@name` on its name and
+-- `@context` on whatever else its line should show. Matches of one pattern on
+-- one declaration add up, and when several patterns match it, the first in the
+-- query wins. `@start` is a node whose first line the range starts at instead.
+-- A `@definition.group` inside a container puts its own line and a dot in
+-- front of the members inside it, and counts their fields by itself.
+--
+-- `@import` marks an import, `@path` each path in it, `@path.prefix` what
+-- every one of those paths starts with, and `@import.keyword` the kind of
+-- import, as the imports section groups them.
+--
 -- `@doc` marks a doc comment, `@doc.module` a module's own and `@attribute` an
--- attribute, as they stand in front of a declaration. Any other capture only serves the pattern's predicates. When several
--- patterns match one node, the first in the query wins. Fields past the
--- threshold are left out, unless their pattern sets `kept`, and a pattern that
--- sets `attributes` lists the language's `shown_attrs` above its entry.
+-- attribute, as they stand in front of a declaration.
+--
+-- A pattern sets these with `#set!`: `prefix` and `suffix` start and end its
+-- line with that text, `spaced` puts a space between pieces that touch, and
+-- `short` is the length its `@context.short` is cut at. Fields past the
+-- threshold are left out unless `kept`, a field shows its lines when `ranged`,
+-- and `attributes` lists the language's `shown_attrs` above the entry.
 local function query_entries(lang, parser, source, root)
   lang.compiled = lang.compiled or {}
   local query = lang.compiled[parser] or maki.treesitter.query.parse(parser, lang.query)
@@ -928,12 +1014,17 @@ local function query_entries(lang, parser, source, root)
 
   local definitions, imports = {}, {}
   local marked = { [DOC] = {}, [MODULE_DOC] = {}, [ATTRIBUTE_NODE] = {} }
-  for pattern, captures, properties in query:iter_matches(root, source, nil, nil, TOP_LEVEL) do
+  for pattern, captures, properties in top_level_matches(query, lang.scopes, root, source) do
     local found = read_match(names, captures)
+    local pieces = found.pieces
     found.pattern = pattern
     found.kept = properties[KEPT]
     found.ranged = properties[RANGED]
     found.attributes = properties[ATTRIBUTES]
+    found.prefix = properties[PREFIX]
+    found.suffix = properties[SUFFIX]
+    found.spaced = properties[SPACED]
+    found.short = tonumber(properties[SHORT])
     local seen = found.import and imports or definitions
     local id = (found.import or found.node):id()
     local earlier = seen[id]
@@ -942,8 +1033,10 @@ local function query_entries(lang, parser, source, root)
     elseif found.import and earlier and earlier.pattern == pattern then
       table.move(found.paths, 1, #found.paths, #earlier.paths + 1, earlier.paths)
     elseif earlier and earlier.pattern == pattern then
-      table.move(found.pieces, 1, #found.pieces, #earlier.pieces + 1, earlier.pieces)
+      add_pieces(earlier, found.pieces)
     elseif not earlier or pattern < earlier.pattern then
+      found.pieces, found.piece_ids = {}, {}
+      add_pieces(found, pieces)
       seen[id] = found
     end
   end
@@ -960,13 +1053,17 @@ local function query_entries(lang, parser, source, root)
       table.move(expanded, 1, #expanded, #paths + 1, paths)
     end
     locate(import, import.import)
-    local entry = import_entry(import.line_start, import.line_end, paths)
+    local keyword = import.keyword and get_text(import.keyword, source)
+    local entry = import_entry(import.line_start, import.line_end, paths, keyword)
     table.insert(entries, { first = import.first, entry = entry })
   end
 
   local ordered = {}
   for _, definition in pairs(definitions) do
     locate(definition, definition.node)
+    if definition.start then
+      definition.line_start = line_start(definition.start)
+    end
     ordered[#ordered + 1] = definition
   end
   table.sort(ordered, function(a, b)
@@ -976,18 +1073,26 @@ local function query_entries(lang, parser, source, root)
     return a.last > b.last
   end)
 
+  local function text_of(definition)
+    local text = definition_text(definition.pieces, source, lang.summaries, definition.spaced, definition.short)
+    return (definition.prefix or "") .. text .. (definition.suffix or "")
+  end
+
   local open = {}
   for _, definition in ipairs(ordered) do
     while #open > 0 and open[#open].last <= definition.first do
       close_container(table.remove(open))
     end
     local container = open[#open]
-    local text = definition_text(definition.pieces, source)
     local section = KIND_SECTION[definition.kind]
-    if container and MEMBER[definition.kind] then
-      add_member(container, definition, text)
+    if container and definition.kind == GROUP then
+      definition.entry, definition.fields = container.entry, 0
+      definition.member_prefix = text_of(definition) .. "."
+      open[#open + 1] = definition
+    elseif container and MEMBER[definition.kind] then
+      add_member(container, definition, text_of)
     elseif section then
-      definition.entry = item_entry(section, definition.line_start, definition.line_end, text)
+      definition.entry = item_entry(section, definition.line_start, definition.line_end, text_of(definition))
       definition.entry.shows_attrs = definition.attributes
       table.insert(entries, { first = definition.first, entry = definition.entry })
       if CONTAINER[definition.kind] then
@@ -996,8 +1101,8 @@ local function query_entries(lang, parser, source, root)
       end
     end
   end
-  for _, container in ipairs(open) do
-    close_container(container)
+  for depth = #open, 1, -1 do
+    close_container(open[depth])
   end
 
   table.sort(entries, by_first)
