@@ -228,6 +228,16 @@ fn write_theme_section(out: &mut String) {
     .unwrap();
     writeln!(
         out,
+        "A theme can set `[ui] separator` to paint the rule under the transcript \
+         and around the input box. Without it, the rule follows the mode colour \
+         at rest and `input_border` while the agent works. A set `separator` \
+         wins in both states. The mode colours `mode_build`, `mode_plan` and \
+         `mode_bash` are `[ui]` styles, so they can carry a background and \
+         modifiers.\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
         "A color can be a hex value, a number from `0` to `255` for a palette \
          entry, or one of these names: `default`, `black`, `red`, `green`, \
          `yellow`, `blue`, `magenta`, `cyan`, `gray`, `light-red`, \

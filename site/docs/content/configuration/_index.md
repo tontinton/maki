@@ -114,6 +114,8 @@ user_bg = { bg = "#1d2021" }
 
 `user` is the `you> ` prefix. `cursor` colors the caret in pickers, while the chat input uses your terminal's own cursor.
 
+A theme can set `[ui] separator` to paint the rule under the transcript and around the input box. Without it, the rule follows the mode colour at rest and `input_border` while the agent works. A set `separator` wins in both states. The mode colours `mode_build`, `mode_plan` and `mode_bash` are `[ui]` styles, so they can carry a background and modifiers.
+
 A color can be a hex value, a number from `0` to `255` for a palette entry, or one of these names: `default`, `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`, `light-red`, `light-green`, `light-yellow`, `light-blue`, `light-magenta`, `light-cyan`, `light-gray`, and `white`. `default` is the terminal default. Names and numbers follow the palette your terminal defines, so they stay correct where hex colors do not, such as nested tmux over SSH.
 
 In a terminal without 24-bit color, Maki uses the closest of the 256 classic colors. If it detects your terminal wrong, set `MAKI_TRUECOLOR=1` or `MAKI_TRUECOLOR=0`.
