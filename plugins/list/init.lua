@@ -18,6 +18,7 @@ maki.api.register_tool({
   name = "list",
   permission = "fs_read",
   kind = "read",
+  parallel = true,
   description = DESCRIPTION,
 
   schema = {

@@ -3192,7 +3192,7 @@ mod bundled_manifests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use include_dir::{Dir, DirEntry, File};
-    use maki_agent::tools::{ToolReach, ToolRegistry};
+    use maki_agent::tools::{Parallel, ToolReach, ToolRegistry};
     use maki_config::{DEFAULT_BUILTINS, PluginsConfig};
     use strum::VariantArray;
     use test_case::test_case;
@@ -3205,6 +3205,19 @@ mod bundled_manifests {
     use crate::plugin_permissions::{Permission, PluginPermissions, SENDS_PROMPT};
 
     const TEST_DIR: &str = "tests";
+    const BUNDLED_PARALLEL_TOOLS: [(&str, Parallel); 11] = [
+        ("bash", Parallel::SameTool),
+        ("glob", Parallel::Always),
+        ("grep", Parallel::Always),
+        ("index", Parallel::Always),
+        ("list", Parallel::Always),
+        ("read", Parallel::Always),
+        ("skill", Parallel::Always),
+        ("task", Parallel::Always),
+        ("view_image", Parallel::Always),
+        ("webfetch", Parallel::Always),
+        ("websearch", Parallel::Always),
+    ];
     const READS_FILES: Option<ToolReach> = Some(ToolReach::Capability {
         permission: Permission::FsRead,
         prompted: false,
@@ -3268,6 +3281,23 @@ mod bundled_manifests {
                 )
             })
             .collect()
+    }
+
+    /// A bundled tool runs beside its neighbours only by choice: one that
+    /// writes and lands here races the call the model issued after it.
+    #[test]
+    fn bundled_parallel_tools_are_the_listed_ones() {
+        let registry = Arc::new(ToolRegistry::new());
+        let mut host = PluginHost::new(Arc::clone(&registry)).expect("host starts");
+        host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
+            .expect("every bundled plugin loads");
+        let tools = registry.iter();
+        let parallel: BTreeMap<&str, Parallel> = tools
+            .iter()
+            .map(|tool| (tool.name(), tool.tool.parallel()))
+            .filter(|(_, parallel)| *parallel != Parallel::Never)
+            .collect();
+        assert_eq!(parallel, BTreeMap::from(BUNDLED_PARALLEL_TOOLS));
     }
 
     fn tool_permissions() -> BTreeMap<String, BTreeSet<Permission>> {

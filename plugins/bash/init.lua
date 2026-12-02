@@ -768,6 +768,7 @@ local opts = maki.api.register_options(output_limits.extend({
 maki.api.register_tool({
   name = "bash",
   kind = "execute",
+  parallel = "same_tool",
   description = description,
   schema = {
     type = "object",

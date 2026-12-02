@@ -236,6 +236,7 @@ maki.api.register_tool({
   name = "read",
   permission = "fs_read",
   kind = "read",
+  parallel = true,
   description = DESCRIPTION,
 
   schema = {

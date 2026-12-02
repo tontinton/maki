@@ -520,6 +520,7 @@ as in `start` and restore, it returns `(nil, err)`.
     - `state` (`any`) Serializable state forwarded to restore.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
+  - `parallel` (`boolean|string`) Which calls next to it in the model's turn a call may run beside. Default: false, which runs it alone and in the model's order, so the next call sees what it changed. `true` runs it beside other tools that set `true`. Use it for a tool that only reads, or whose calls are meant to run side by side. `"same_tool"` runs it beside calls to the same tool only.
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
   - `header` (`function`) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
   - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.

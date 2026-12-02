@@ -267,6 +267,18 @@ pub trait ToolInvocation: Send + Sync {
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a>;
 }
 
+/// Which neighbours in the model's turn a call may run beside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parallel {
+    /// None. It runs in the model's order, so the call after it sees what it
+    /// changed.
+    Never,
+    /// Calls to the same tool.
+    SameTool,
+    /// Calls to any tool that says the same.
+    Always,
+}
+
 pub trait Tool: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn description(&self, ctx: &DescriptionContext) -> Cow<'_, str>;
@@ -292,6 +304,9 @@ pub trait Tool: Send + Sync + 'static {
     }
     fn tool_kind(&self) -> Option<&str> {
         None
+    }
+    fn parallel(&self) -> Parallel {
+        Parallel::Never
     }
     /// `None` is undeclared reach, which every consumer prices as everything.
     /// Only an explicit [`ToolReach::Inert`] is free.

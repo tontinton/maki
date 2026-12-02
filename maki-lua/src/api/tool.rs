@@ -15,9 +15,9 @@ use maki_agent::tools::schema::{
     ParamSchema, normalize_properties, to_json_schema, try_from_json, validate,
 };
 use maki_agent::tools::{
-    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-    PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation,
-    ToolReach, is_tool_enabled, timeout_annotation,
+    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, Parallel,
+    ParseError, PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolFilter,
+    ToolInvocation, ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
     BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput, ToolOutput,
@@ -187,6 +187,9 @@ impl DeclaredReach<PermissionScopeSpec> {
 }
 
 const NEEDS_BACKGROUND_KEY: &str = "needs_background";
+const PARALLEL_KEY: &str = "parallel";
+const PARALLEL_SAME_TOOL: &str = "same_tool";
+const PARALLEL_TYPE_ERR: &str = "register_tool: 'parallel' must be a boolean or \"same_tool\"";
 
 /// What a tool offers only to a session whose model can move a call to the
 /// background itself.
@@ -222,6 +225,7 @@ pub(crate) struct ToolMeta {
     pub(crate) schema: &'static ParamSchema,
     pub(crate) audience: ToolAudience,
     pub(crate) kind: Option<Arc<str>>,
+    pub(crate) parallel: Parallel,
     pub(crate) mutable_path_field: Option<Arc<str>>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) start_annotation: Option<StartAnnotation>,
@@ -355,6 +359,10 @@ impl Tool for LuaTool {
 
     fn tool_kind(&self) -> Option<&str> {
         self.meta.kind.as_deref()
+    }
+
+    fn parallel(&self) -> Parallel {
+        self.meta.parallel
     }
 
     fn examples(&self) -> Option<Value> {
@@ -807,6 +815,7 @@ fn register_prompt(
 ///                                state       (any)     Serializable state forwarded to restore.
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
+///   parallel        (boolean|string) Which calls next to it in the model's turn a call may run beside. Default: false, which runs it alone and in the model's order, so the next call sees what it changed. `true` runs it beside other tools that set `true`. Use it for a tool that only reads, or whose calls are meant to run side by side. `"same_tool"` runs it beside calls to the same tool only.
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
 ///   header          (function) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
 ///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
@@ -901,6 +910,7 @@ fn register_tool(
         .get::<String>("kind")
         .ok()
         .map(|s| Arc::from(s.as_str()));
+    let parallel = parse_parallel(&spec)?;
     let audience = parse_audience(audiences, ToolAudience::default())?;
     let background_only = BackgroundOnly::from_spec(&spec, &schema_val)?;
     let timeout = parse_timeout(&spec)?;
@@ -937,6 +947,7 @@ fn register_tool(
                 schema: param_schema,
                 audience,
                 kind,
+                parallel,
                 mutable_path_field,
                 timeout,
                 start_annotation,
@@ -1745,6 +1756,15 @@ fn parse_timeout(spec: &Table) -> LuaResult<Option<Duration>> {
     }
 }
 
+fn parse_parallel(spec: &Table) -> LuaResult<Parallel> {
+    match spec.get(PARALLEL_KEY)? {
+        LuaValue::Nil | LuaValue::Boolean(false) => Ok(Parallel::Never),
+        LuaValue::Boolean(true) => Ok(Parallel::Always),
+        LuaValue::String(s) if s == PARALLEL_SAME_TOOL => Ok(Parallel::SameTool),
+        _ => Err(mlua::Error::runtime(PARALLEL_TYPE_ERR)),
+    }
+}
+
 fn spec_opt<T: mlua::FromLua>(spec: &Table, key: &str, expected: &str) -> LuaResult<Option<T>> {
     spec.opt::<T>(key)
         .map_err(|_| mlua::Error::runtime(format!("register_tool: '{key}' must be {expected}")))
@@ -2320,6 +2340,7 @@ mod tests {
                 schema,
                 audience: ToolAudience::default(),
                 kind: None,
+                parallel: Parallel::Never,
                 mutable_path_field: None,
                 timeout: Some(Duration::from_secs(60)),
                 start_annotation: None,
@@ -2509,6 +2530,21 @@ mod tests {
     fn timeout_err(lua: &Lua, value: LuaValue) {
         let err = parse_timeout(&timeout_spec(lua, value)).unwrap_err();
         assert!(err.to_string().contains(TIMEOUT_PARSE_ERR));
+    }
+
+    #[test_case::test_case("nil",           Some(Parallel::Never)    ; "unset")]
+    #[test_case::test_case("false",         Some(Parallel::Never)    ; "off")]
+    #[test_case::test_case("true",          Some(Parallel::Always)   ; "on")]
+    #[test_case::test_case("\"same_tool\"", Some(Parallel::SameTool) ; "same_tool")]
+    #[test_case::test_case("\"same\"",      None                     ; "unknown_name")]
+    #[test_case::test_case("0",             None                     ; "number")]
+    fn parallel_is_a_boolean_or_same_tool(value: &str, expected: Option<Parallel>) {
+        let lua = Lua::new();
+        let spec = lua
+            .load(format!("{{ {PARALLEL_KEY} = {value} }}"))
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(parse_parallel(&spec).ok(), expected);
     }
 
     #[test]
