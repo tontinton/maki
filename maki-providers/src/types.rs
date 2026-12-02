@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use jiff::Timestamp;
+use maki_config::providers::ThinkingDisplay;
 use maki_storage::frame::FactsUpdate;
 use maki_storage::intern;
 pub use maki_storage::sessions::Effort;
@@ -467,6 +468,10 @@ pub enum ContentBlock {
         /// own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_id: Option<String>,
+        /// A note to the user between tool calls rather than reasoning, so it
+        /// renders as assistant text. The wire still sends it back as thinking.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        progress_update: bool,
     },
     RedactedThinking {
         data: String,
@@ -1038,6 +1043,10 @@ pub enum ProviderEvent {
     ThinkingDelta {
         text: String,
     },
+    /// A whole progress-update block, sent once it closes.
+    ProgressUpdate {
+        text: String,
+    },
     ToolUseStart {
         id: String,
         name: String,
@@ -1592,7 +1601,7 @@ impl ThinkingConfig {
     /// Anthropic messages API body. Adaptive-thinking models get the native
     /// adaptive knob plus `output_config.effort`; legacy models get a plain
     /// token budget.
-    pub fn apply_to_body(self, body: &mut Value, model: &Model) {
+    pub fn apply_to_body(self, body: &mut Value, model: &Model, display: ThinkingDisplay) {
         if requires_adaptive(&model.id) {
             if matches!(self, Self::Off) {
                 return;
@@ -1600,7 +1609,11 @@ impl ThinkingConfig {
             // These models default `display` to "omitted", so thinking arrives
             // empty and tool calls pop up out of nowhere in the UI. Asking for
             // the summary back costs nothing: thinking tokens bill the same.
-            body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+            let display = match display {
+                ThinkingDisplay::Summarized => "summarized",
+                ThinkingDisplay::Updates => "updates",
+            };
+            body["thinking"] = json!({"type": "adaptive", "display": display});
             if let Some(effort) = self.effort_str(&dialect::ANTHROPIC_ADAPTIVE, model) {
                 body["output_config"]["effort"] = json!(effort);
             }
@@ -2184,11 +2197,13 @@ mod tests {
                         thinking: STORED_THINKING.into(),
                         signature: None,
                         reasoning_id: None,
+                        progress_update: false,
                     },
                     ContentBlock::Thinking {
                         thinking: STORED_THINKING.into(),
                         signature: Some(STORED_SIGNATURE.into()),
                         reasoning_id: Some(STORED_REASONING_ID.into()),
+                        progress_update: false,
                     },
                     ContentBlock::RedactedThinking {
                         data: OTHER_DATA.into(),
@@ -2796,7 +2811,23 @@ mod tests {
     #[test_case(ThinkingConfig::Effort(Max), "claude-opus-5.5", json!({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "max"}}) ; "effort_max_passthrough")]
     fn thinking_apply_to_body(config: ThinkingConfig, model_id: &str, expected: Value) {
         let mut body = json!({});
-        config.apply_to_body(&mut body, &thinking_model(model_id));
+        config.apply_to_body(
+            &mut body,
+            &thinking_model(model_id),
+            ThinkingDisplay::Summarized,
+        );
+        assert_eq!(body, expected);
+    }
+
+    #[test_case(ThinkingConfig::Adaptive, "claude-opus-5.5", json!({"thinking": {"type": "adaptive", "display": "updates"}}) ; "adaptive_model_asks_for_updates")]
+    #[test_case(ThinkingConfig::Budget(2048), "claude-opus-4-5", json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}) ; "legacy_model_ignores_display")]
+    fn thinking_apply_to_body_updates(config: ThinkingConfig, model_id: &str, expected: Value) {
+        let mut body = json!({});
+        config.apply_to_body(
+            &mut body,
+            &thinking_model(model_id),
+            ThinkingDisplay::Updates,
+        );
         assert_eq!(body, expected);
     }
 
@@ -3391,6 +3422,7 @@ mod tests {
             thinking: "x".into(),
             signature: None,
             reasoning_id: None,
+            progress_update: false,
         };
         let json = serde_json::to_value(&block).unwrap();
         assert!(json.get("signature").is_none());

@@ -297,6 +297,17 @@ pub struct ProviderOverride {
 /// Every struct in a provider entry refuses unknown keys. Otherwise a key maki
 /// never reads, like `drop_params` or a typo'd `api_key_evn`, parses fine and
 /// quietly does nothing.
+/// What an Anthropic-protocol provider returns in thinking blocks. `Updates`
+/// trades the reasoning summaries for the progress updates the model writes
+/// between tool calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingDisplay {
+    #[default]
+    Summarized,
+    Updates,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderDef {
@@ -366,6 +377,11 @@ pub struct ProviderDef {
     /// row at its own URL, `false` for a custom slug or another `base_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_deferred_tools: Option<bool>,
+    /// Anthropic codec only (not catalog). `updates` hides the reasoning
+    /// summaries and shows the model's progress updates between tool calls as
+    /// its reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_display: Option<ThinkingDisplay>,
     /// Opencode-only: when `Some(false)`, free catalog models are hidden
     /// entirely. Defaults to `false` when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
