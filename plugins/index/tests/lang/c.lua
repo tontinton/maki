@@ -293,3 +293,43 @@ void process(const char *input, size_t len);
     })
   end
 end)
+
+case("c_pointer_return_types", function()
+  local src = [==[
+static const char *name(void) { return 0; }
+char **argv_dup(char **argv);
+]==]
+  has(idx(src, "c"), { "char *name(void)", "char **argv_dup(char **argv)" })
+end)
+
+case("c_typedef_lists_every_alias", function()
+  local src = [==[
+typedef struct _Foo { int x; } Foo, *PFoo;
+typedef union U U;
+]==]
+  has(idx(src, "c"), { "typedef struct _Foo Foo, *PFoo", "int x", "union U" })
+end)
+
+case("c_nested_conditionals", function()
+  local src = [==[
+#ifndef GUARD_H
+#define GUARD_H
+#if defined(A)
+#ifdef B
+int deep(void);
+struct Deep { int x; };
+#else
+int in_else(void);
+#endif
+#endif
+extern "C" {
+#ifdef C
+typedef int nested_t;
+#endif
+}
+#endif
+]==]
+  local out = idx(src, "c")
+  has(out, { "GUARD_H", "int deep(void)", "struct Deep", "int x", "typedef int nested_t" })
+  helpers.lacks(out, { "in_else" })
+end)
