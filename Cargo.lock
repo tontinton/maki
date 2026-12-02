@@ -3585,6 +3585,7 @@ dependencies = [
  "agent-client-protocol-schema",
  "color-eyre",
  "futures",
+ "insta",
  "jiff 1.1.0",
  "maki-agent",
  "maki-config",
