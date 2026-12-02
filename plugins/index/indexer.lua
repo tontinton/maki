@@ -785,15 +785,17 @@ local KIND_SECTION = {
   impl = SECTION.Impl,
   type = SECTION.Type,
   trait = SECTION.Trait,
+  class = SECTION.Class,
   constant = SECTION.Constant,
   module = SECTION.Module,
   macro = SECTION.Macro,
 }
 local MEMBER = { method = true, field = true, variant = true }
-local CONTAINER = { type = true, trait = true, impl = true }
+local CONTAINER = { type = true, trait = true, impl = true, class = true }
 local DEFINITION_PREFIX = "definition."
 local IMPORT = "import"
 local IMPORT_PATH = "path"
+local IMPORT_PREFIX = "path.prefix"
 local NAME = "name"
 local CONTEXT = "context"
 local SHORT_CONTEXT = "context.short"
@@ -804,6 +806,7 @@ local MARK = { [DOC] = true, [MODULE_DOC] = true, [ATTRIBUTE_NODE] = true }
 local METHOD = "method"
 local VARIANT = "variant"
 local KEPT = "kept"
+local RANGED = "ranged"
 local ATTRIBUTES = "attributes"
 local SHORT_CONTEXT_LENGTH = 60
 -- Every pattern starts at a child of the root, so nothing declared inside a
@@ -830,17 +833,19 @@ local function definition_text(pieces, source)
   end
   table.sort(pieces, by_first)
   local parts = {}
-  local last
+  local last = -1
   for _, piece in ipairs(pieces) do
-    local text = source:sub(piece.first + 1, piece.last)
-    if piece.name == SHORT_CONTEXT then
-      text = truncate(compact_ws(text), SHORT_CONTEXT_LENGTH)
+    if piece.first >= last then
+      local text = source:sub(piece.first + 1, piece.last)
+      if piece.name == SHORT_CONTEXT then
+        text = truncate(compact_ws(text), SHORT_CONTEXT_LENGTH)
+      end
+      if #parts > 0 and piece.first > last then
+        parts[#parts + 1] = " "
+      end
+      parts[#parts + 1] = text
+      last = piece.last
     end
-    if last and piece.first > last then
-      parts[#parts + 1] = " "
-    end
-    parts[#parts + 1] = text
-    last = piece.last
   end
   return compact_ws(table.concat(parts))
 end
@@ -853,12 +858,15 @@ end
 -- line, or an import with its paths.
 local function read_match(names, captures)
   local found = { pieces = {}, paths = {} }
+  local path_nodes = {}
   for index, nodes in pairs(captures) do
     local name = names[index]
     if name == IMPORT then
       found.import = nodes[1]
     elseif name == IMPORT_PATH then
-      table.move(nodes, 1, #nodes, #found.paths + 1, found.paths)
+      path_nodes = nodes
+    elseif name == IMPORT_PREFIX then
+      found.prefix = nodes[1]
     elseif name:sub(1, #DEFINITION_PREFIX) == DEFINITION_PREFIX then
       found.node = nodes[1]
       found.kind = name:sub(#DEFINITION_PREFIX + 1)
@@ -871,13 +879,17 @@ local function read_match(names, captures)
       end
     end
   end
+  for _, node in ipairs(path_nodes) do
+    table.insert(found.paths, { node = node, prefix = found.prefix })
+  end
   return found
 end
 
 local function add_member(container, definition, text)
   local entry = container.entry
+  local line = ranged(text, format_range(definition.line_start, definition.line_end))
   if definition.kind == METHOD then
-    table.insert(entry.children, ranged(text, format_range(definition.line_start, definition.line_end)))
+    table.insert(entry.children, line)
     return
   end
   if definition.kind == VARIANT then
@@ -888,7 +900,7 @@ local function add_member(container, definition, text)
     container.dropped = true
     return
   end
-  table.insert(entry.children, text)
+  table.insert(entry.children, definition.ranged and line or text)
 end
 
 local function close_container(container)
@@ -920,6 +932,7 @@ local function query_entries(lang, parser, source, root)
     local found = read_match(names, captures)
     found.pattern = pattern
     found.kept = properties[KEPT]
+    found.ranged = properties[RANGED]
     found.attributes = properties[ATTRIBUTES]
     local seen = found.import and imports or definitions
     local id = (found.import or found.node):id()
@@ -928,6 +941,8 @@ local function query_entries(lang, parser, source, root)
       marked[found.mark][id] = true
     elseif found.import and earlier and earlier.pattern == pattern then
       table.move(found.paths, 1, #found.paths, #earlier.paths + 1, earlier.paths)
+    elseif earlier and earlier.pattern == pattern then
+      table.move(found.pieces, 1, #found.pieces, #earlier.pieces + 1, earlier.pieces)
     elseif not earlier or pattern < earlier.pattern then
       seen[id] = found
     end
@@ -936,8 +951,11 @@ local function query_entries(lang, parser, source, root)
   local entries = {}
   for _, import in pairs(imports) do
     local paths = {}
-    for _, node in ipairs(import.paths) do
-      local text = get_text(node, source)
+    for _, path in ipairs(import.paths) do
+      local text = get_text(path.node, source)
+      if path.prefix then
+        text = get_text(path.prefix, source) .. lang.import_separator .. text
+      end
       local expanded = lang.import_paths and lang.import_paths(text) or import_paths(text, lang.import_separator)
       table.move(expanded, 1, #expanded, #paths + 1, paths)
     end
