@@ -174,7 +174,7 @@ include_dir = "0.7"
 mlua = { version = "0.12", features = ["luau", "luau-jit", "async", "send", "serde"] }
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
-tree-sitter-c-sharp = "0.23"
+tree-sitter-c-sharp = "0.24"
 tree-sitter-clojure-orchard = "0.2"
 tree-sitter-cpp = "0.23"
 tree-sitter-elixir = "0.3"
