@@ -254,8 +254,8 @@ pub fn set_ui_palette(palette: HashMap<String, String>) {
     UI_PALETTE.store(Arc::new(palette));
 }
 
-pub fn ui_palette() -> HashMap<String, String> {
-    (**UI_PALETTE.load()).clone()
+pub fn ui_palette() -> Arc<HashMap<String, String>> {
+    UI_PALETTE.load_full()
 }
 
 pub fn ui_style(name: &str) -> Option<UiStyle> {

@@ -7927,8 +7927,9 @@ The running theme's `[palette]`: the names a theme file defines and the
 colours they stand for. A picker can offer the user's own colours first
 instead of a fixed list.
 
-**Returns:** (`table`) Name to colour, each spelled as `maki.ui.theme_color` spells
-  it. Empty when the theme has no `[palette]`.
+**Returns:** (`table`) Name to colour. Each value is the raw string the theme file
+  spells, unresolved: "#rrggbb", an ANSI name or index, "default", or
+  another palette key. Empty when the theme has no `[palette]`.
 
 **Example:**
 
@@ -8387,7 +8388,7 @@ maki.api.create_autocmd("TurnEnd", {
 maki.ui.set_theme_style({name}, {style})
 ```
 
-Repaints one theme style, such as `"separator"` or `"panel_border"`, and keeps it painted across a theme switch. The last plugin to set a name wins. Unloading the plugin, or passing nil, gives the theme its own value back. A name the theme cannot paint, or a style built only from a bare color such as `"background"`, is logged and ignored.
+Repaints one theme style, such as `"separator"` or `"panel_border"`, and keeps it painted across a theme switch. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `"background"`, is logged and ignored. Each call repaints the transcript, so do not call it for every frame.
 
 **Parameters:**
 

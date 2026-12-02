@@ -1395,7 +1395,7 @@ impl<'t> EventLoop<'t> {
                 style,
             } => {
                 if let Err(error) = crate::theme::set_style_override(&plugin, &name, style) {
-                    warn!(%error, %name, "failed to override a theme style");
+                    warn!(%error, %name, %plugin, "failed to override a theme style");
                 }
             }
             UiAction::SetWindowTitle(title) => {

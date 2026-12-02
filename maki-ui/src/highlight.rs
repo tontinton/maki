@@ -15,17 +15,23 @@ pub(crate) fn is_ready() -> bool {
     maki_highlight::is_ready()
 }
 
-/// Also publishes every named style to Lua, behind `maki.ui.theme_style`.
-pub(crate) fn refresh_syntax_theme() {
-    let theme = theme::current();
-    maki_highlight::set_theme(theme.syntax.clone());
-    maki_highlight::set_ui_palette(theme.palette.clone());
+/// Publishes every named style to Lua, behind `maki.ui.theme_style`. A plugin
+/// style override changes only this, so the syntax theme and its block cache
+/// survive.
+pub(crate) fn refresh_ui_styles() {
     maki_highlight::set_ui_styles(
         theme::STYLE_NAMES
             .iter()
             .map(|name| ((*name).to_owned(), ui_style(theme::style_by_name(name))))
             .collect(),
     );
+}
+
+pub(crate) fn refresh_syntax_theme() {
+    let theme = theme::current();
+    maki_highlight::set_theme(theme.syntax.clone());
+    maki_highlight::set_ui_palette(theme.palette.clone());
+    refresh_ui_styles();
 }
 
 fn ui_style(style: Style) -> maki_highlight::UiStyle {
