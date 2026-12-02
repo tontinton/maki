@@ -647,10 +647,14 @@ impl Route<'_> {
         }
     }
 
-    /// Only a registry tool can declare itself parallel. Every other route
-    /// runs alone, because nothing says what a call to it changes.
+    /// A registry tool declares it, an MCP server hints it. Every other
+    /// route runs alone, because nothing says what a call to it changes.
     fn parallel(&self) -> bool {
-        matches!(self, Self::Native(entry) if entry.tool.parallel())
+        match self {
+            Self::Native(entry) => entry.tool.parallel(),
+            Self::Mcp(mcp, qualified) => mcp.is_read_only(qualified),
+            Self::Local(_) | Self::ToolSearch(_) | Self::Unknown => false,
+        }
     }
 
     /// What hooking this call would lend. Every route answers here, so a new
