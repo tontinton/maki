@@ -218,6 +218,7 @@ impl Chat {
                 self.messages_panel.clear_prompt_progress();
                 self.messages_panel.text_delta(&text);
             }
+            AgentEvent::ProgressUpdate { text } => self.messages_panel.progress_update(text),
             AgentEvent::ToolPending { id, name } => self.messages_panel.tool_pending(id, &name),
             AgentEvent::ToolStart(e) => {
                 if !self.running_calls.iter().any(|call| call.id == e.id) {
@@ -826,9 +827,17 @@ pub fn history_to_display(
                                 vec![source.clone()],
                             ));
                         }
-                        ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
-                            display
-                                .push(DisplayMessage::new(DisplayRole::Thinking, thinking.clone()));
+                        ContentBlock::Thinking {
+                            thinking,
+                            progress_update,
+                            ..
+                        } if !thinking.is_empty() => {
+                            let role = if *progress_update {
+                                DisplayRole::Assistant
+                            } else {
+                                DisplayRole::Thinking
+                            };
+                            display.push(DisplayMessage::new(role, thinking.clone()));
                         }
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -1507,8 +1516,9 @@ mod tests {
         assert!(display[0].text.contains("fn main"));
     }
 
-    #[test]
-    fn history_to_display_thinking_blocks() {
+    #[test_case(false, DisplayRole::Thinking ; "reasoning")]
+    #[test_case(true, DisplayRole::Assistant ; "progress_update")]
+    fn history_to_display_thinking_blocks(progress_update: bool, role: DisplayRole) {
         let msgs = vec![Message {
             role: Role::Assistant,
             content: vec![
@@ -1516,6 +1526,7 @@ mod tests {
                     thinking: "reasoning".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update,
                 },
                 ContentBlock::Text {
                     text: "answer".into(),
@@ -1526,7 +1537,7 @@ mod tests {
         }];
         let display = history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default());
         assert_eq!(display.len(), 2);
-        assert_eq!(display[0].role, DisplayRole::Thinking);
+        assert_eq!(display[0].role, role);
         assert_eq!(display[0].text, "reasoning");
         assert_eq!(display[1].role, DisplayRole::Assistant);
     }

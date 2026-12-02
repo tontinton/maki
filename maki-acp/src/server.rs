@@ -1380,7 +1380,9 @@ fn start_event_pump(
                     continue;
                 }
                 _ if subagent.is_some() => continue,
-                AgentEvent::TextDelta { text } => translate::text_delta(&text),
+                AgentEvent::TextDelta { text } | AgentEvent::ProgressUpdate { text } => {
+                    translate::text_delta(&text)
+                }
                 AgentEvent::ThinkingDelta { text } => translate::thinking_delta(&text),
                 AgentEvent::ToolPending { id, name } => translate::tool_pending(&id, &name),
                 AgentEvent::ToolStart(event) => {

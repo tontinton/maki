@@ -20,6 +20,7 @@ use sse_stream::{Error as SseError, Sse, SseByteStream};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use maki_config::providers::ThinkingDisplay;
 use maki_storage::auth::{
     OAuthTokens, delete_tokens, load_tokens_async, lock_tokens_async, save_tokens,
 };
@@ -222,6 +223,9 @@ pub struct ResolvedAuth {
     /// `[<slug>] top_p`, carried with the auth so whoever the slug's
     /// credentials reach (aperture routes, catalog sub-providers) sends it.
     pub top_p: Option<f64>,
+    /// `[<slug>] thinking_display`, carried with the auth so every provider on
+    /// the Anthropic codec (custom, plugin, aperture routes) honors it.
+    pub thinking_display: ThinkingDisplay,
 }
 
 impl ResolvedAuth {
@@ -235,10 +239,12 @@ impl ResolvedAuth {
             headers: parse_headers(headers).map_err(|e| header_error(slug, &e))?,
             config_headers: Vec::new(),
             top_p: None,
+            thinking_display: ThinkingDisplay::Summarized,
         };
         if let Some(def) = maki_config::providers::ProvidersConfig::load().get(slug) {
             auth.apply_config_headers(slug, &def.headers)?;
             auth.top_p = def.top_p;
+            auth.thinking_display = def.thinking_display.unwrap_or_default();
         }
         Ok(auth)
     }
@@ -292,6 +298,7 @@ impl ResolvedAuth {
             headers: HeaderMap::new(),
             config_headers: Vec::new(),
             top_p: None,
+            thinking_display: ThinkingDisplay::Summarized,
         }
     }
 
@@ -342,6 +349,7 @@ impl ResolvedAuth {
             headers: parse_headers(headers).expect(TEST_HEADERS_INVALID),
             config_headers: Vec::new(),
             top_p: None,
+            thinking_display: ThinkingDisplay::Summarized,
         }
     }
 

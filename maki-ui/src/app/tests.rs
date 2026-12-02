@@ -11505,6 +11505,7 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
                 thinking: "ignored".into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             },
             ContentBlock::Text { text: long },
         ],
