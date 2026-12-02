@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::iter;
 use std::mem;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,9 +27,11 @@ const MAX_LINES: usize = 12;
 const VIEW_OPT: &str = "view";
 const LINES_OPT: &str = "lines";
 const VIEW_TYPE_ERR: &str = "view must be a maki.ui.buf";
-/// Each token would repaint the card, and every repaint wakes the buffer's Lua
-/// watchers, so streamed text waits this long between frames.
-const REFRESH: Duration = Duration::from_millis(120);
+/// Every repaint wakes the buffer's Lua watchers, so the card paints at most
+/// once this often. It matches how often the UI flushes shell output
+/// (`STREAM_FLUSH_INTERVAL` in maki-ui's `app/shell.rs`). maki-lua does not
+/// depend on maki-ui, so the two can't share one constant.
+const REFRESH: Duration = Duration::from_millis(100);
 const TEXT_CLIP_BYTES: usize = 160;
 
 pub const RUNNING: &str = "running";
@@ -214,8 +217,8 @@ pub(crate) struct Card {
     streaming: String,
     last_line: String,
     ending: Option<Ending>,
-    repaint_at: Option<Instant>,
-    text_waits_until: Instant,
+    dirty: bool,
+    next_paint: Instant,
     owed: OwedPaints,
 }
 
@@ -230,8 +233,8 @@ impl Card {
             streaming: String::new(),
             last_line: String::new(),
             ending: None,
-            repaint_at: None,
-            text_waits_until: Instant::now(),
+            dirty: false,
+            next_paint: Instant::now(),
             owed,
         }
     }
@@ -255,7 +258,7 @@ impl Card {
         self.owed.paint();
         self.end_line();
         if self.ending.take().is_some() {
-            self.repaint_now();
+            self.dirty = true;
         }
     }
 
@@ -263,8 +266,7 @@ impl Card {
         match activity {
             SessionActivity::Text(piece) => {
                 self.stream(&piece);
-                let at = self.text_waits_until;
-                self.repaint_at = Some(self.repaint_at.map_or(at, |owed| owed.min(at)));
+                self.dirty = true;
             }
             SessionActivity::ToolStart { id, header } => {
                 self.end_line();
@@ -277,12 +279,12 @@ impl Card {
                     header,
                     state: CallState::Running,
                 });
-                self.repaint_now();
+                self.dirty = true;
             }
             SessionActivity::ToolHeader { id, header } => {
                 if let Some(call) = self.calls.iter_mut().rfind(|call| call.id == id) {
                     call.header = header;
-                    self.repaint_now();
+                    self.dirty = true;
                 }
             }
             SessionActivity::ToolDone { id, ok } => {
@@ -296,24 +298,27 @@ impl Card {
                     } else {
                         CallState::Failed
                     };
-                    self.repaint_now();
+                    self.dirty = true;
                 }
             }
             SessionActivity::TurnDone => {
                 self.end_line();
                 self.turns += 1;
-                self.repaint_now();
+                self.dirty = true;
             }
         }
     }
 
-    fn repaint_now(&mut self) {
-        self.repaint_at = Some(Instant::now());
+    /// A change paints at once, unless the last frame was less than
+    /// [`REFRESH`] ago. Then it waits out the rest, and whatever else changes
+    /// meanwhile lands in the same frame.
+    fn due(&self) -> Option<Instant> {
+        self.dirty.then_some(self.next_paint)
     }
 
     fn paint(&mut self) {
-        self.repaint_at = None;
-        self.text_waits_until = Instant::now() + REFRESH;
+        self.dirty = false;
+        self.next_paint = Instant::now() + REFRESH;
         if !self.quiet() {
             self.frame().paint();
         }
@@ -325,7 +330,7 @@ impl Card {
         let frame = match ending {
             Some(ending) => self.end(ending),
             None => {
-                self.repaint_at = None;
+                self.dirty = false;
                 (!self.quiet()).then(|| Frame {
                     buf: Arc::clone(&self.buf),
                     lines: Vec::new(),
@@ -348,7 +353,7 @@ impl Card {
     fn end(&mut self, ending: Ending) -> Option<Frame> {
         self.end_line();
         self.ending = Some(ending);
-        self.repaint_at = None;
+        self.dirty = false;
         for call in &mut self.calls {
             if call.state == CallState::Running {
                 call.state = CallState::Cancelled;
@@ -529,7 +534,7 @@ impl<'a> Painter<'a> {
         let Self { feed, card } = self;
         let mut run = pin!(run);
         loop {
-            let due = card.as_ref().and_then(|card| card.repaint_at);
+            let due = card.as_ref().and_then(|card| card.due());
             tokio::select! {
                 biased;
                 out = &mut run => return out,
@@ -538,10 +543,10 @@ impl<'a> Painter<'a> {
                         card.paint();
                     }
                 }
+                // Without taking in the rest too, a burst on a card that may
+                // paint now would paint once per event.
                 Some(activity) = feed.recv() => {
-                    if let Some(card) = card.as_deref_mut() {
-                        card.apply(activity);
-                    }
+                    take_in(card, iter::once(activity).chain(waiting(feed)));
                 }
             }
         }
@@ -550,13 +555,24 @@ impl<'a> Painter<'a> {
     /// Takes in what the relay queued after the race, then paints how the run
     /// ended.
     pub(crate) fn finish(mut self, ending: Option<Ending>) {
-        while let Ok(activity) = self.feed.try_recv() {
-            if let Some(card) = self.card.as_deref_mut() {
-                card.apply(activity);
-            }
-        }
+        take_in(&mut self.card, waiting(self.feed));
         if let Some(card) = self.card.take() {
             card.finish(ending);
+        }
+    }
+}
+
+fn waiting(
+    feed: &mut UnboundedReceiver<SessionActivity>,
+) -> impl Iterator<Item = SessionActivity> + '_ {
+    iter::from_fn(|| feed.try_recv().ok())
+}
+
+/// Drains the activities even without a card, so the feed never piles up.
+fn take_in(card: &mut Option<&mut Card>, activities: impl Iterator<Item = SessionActivity>) {
+    for activity in activities {
+        if let Some(card) = card.as_deref_mut() {
+            card.apply(activity);
         }
     }
 }
@@ -596,6 +612,8 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time::sleep;
 
     use super::*;
 
@@ -689,7 +707,7 @@ mod tests {
             header: vec![span(DRAWN, DRAWN_STYLE)],
         });
         assert!(card.quiet());
-        assert_eq!(card.repaint_at, None);
+        assert!(!card.dirty);
     }
 
     #[test]
@@ -874,17 +892,45 @@ mod tests {
         assert_eq!(buf_text(&card.buf), [format!("{RUNNING}{SEP}turn 1")]);
     }
 
+    #[test_case(true, REFRESH ; "right_after_a_paint_waits_out_the_refresh")]
+    #[test_case(false, Duration::ZERO ; "on_a_rested_card_paints_at_once")]
     #[tokio::test(start_paused = true)]
-    async fn streamed_text_waits_for_the_refresh_and_a_call_does_not() {
+    async fn a_burst_of_activity_lands_in_one_frame(just_painted: bool, wait: Duration) {
         let mut card = card(DEFAULT_LINES);
-        text(&mut card, "first");
-        assert_eq!(card.repaint_at, Some(Instant::now()), "nothing painted yet");
+        card.apply(SessionActivity::TurnDone);
         card.paint();
+        if !just_painted {
+            sleep(REFRESH).await;
+        }
+        let painted_at = Arc::new(Mutex::new(Vec::new()));
+        card.buf.set_on_change({
+            let painted_at = Arc::clone(&painted_at);
+            move || painted_at.lock().unwrap().push(Instant::now())
+        });
+        let (relay, mut feed) = unbounded_channel();
+        for piece in ["a", "b"] {
+            relay.send(SessionActivity::Text(piece.into())).unwrap();
+        }
+        relay
+            .send(SessionActivity::ToolStart {
+                id: "ls".into(),
+                header: vec![span("ls", STYLE_TOOL)],
+            })
+            .unwrap();
 
-        text(&mut card, " and more");
-        assert_eq!(card.repaint_at, Some(Instant::now() + REFRESH));
+        let burst_at = Instant::now();
+        let mut painter = Painter::new(&mut feed, Some(&mut card));
+        painter.race(sleep(REFRESH * 2)).await;
+        drop(painter);
 
-        start(&mut card, "ls");
-        assert_eq!(card.repaint_at, Some(Instant::now()));
+        assert_eq!(*painted_at.lock().unwrap(), [burst_at + wait]);
+        assert_eq!(
+            buf_text(&card.buf),
+            [
+                format!("{RUNNING}{SEP}{ONE_TOOL}{SEP}{TURN}1"),
+                format!("{TOOL_MARK}ls ·"),
+                format!("{TEXT_INDENT}ab"),
+            ]
+        );
     }
 }
