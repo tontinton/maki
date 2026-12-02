@@ -1961,10 +1961,12 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 ///
 /// With `view`, the host paints a live card of the run into that buffer: a
 /// status line, the latest calls and how they ended, and the last line the
-/// subagent wrote. Show it on the call's row with `ctx:live_buf()`. Handing
-/// the same buffer to the next prompt keeps the counts going. A run that ends
-/// well empties the buffer, so the call's reply can take the row. One that
-/// fails or is cancelled leaves its last frame there.
+/// subagent wrote. Show it on the call's row with `ctx:live_buf()`. Make the
+/// buffer with `maki.ui.buf({ scratch = true })`, so it does not take the
+/// call's row before the card has anything to show. Handing the same buffer
+/// to the next prompt keeps the counts going. A run that ends well empties the
+/// buffer, so the call's reply can take the row. One that fails or is
+/// cancelled leaves its last frame there.
 ///
 /// @param message string User message to send.
 /// @param opts table? Optional fields:
