@@ -1719,6 +1719,7 @@ mod tests {
             thinking: "stalled".into(),
             signature: None,
             reasoning_id: None,
+            progress_update: false,
         }])
     }
 
@@ -1730,6 +1731,7 @@ mod tests {
                 thinking: THOUGHT.into(),
                 signature: Some(THOUGHT_SIGNATURE.into()),
                 reasoning_id: None,
+                progress_update: false,
             },
         );
         response
@@ -4184,6 +4186,7 @@ mod tests {
                     thinking: "hmm".into(),
                     signature: Some("sig".into()),
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 ContentBlock::Text {
                     text: "done".into(),
