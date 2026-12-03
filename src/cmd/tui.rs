@@ -363,7 +363,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     }
 
     setup::init_logging(&stack.config.storage, trust.project_config.config_root());
-    setup::init_telemetry(&stack.config.telemetry);
+    setup::init_telemetry();
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
 
