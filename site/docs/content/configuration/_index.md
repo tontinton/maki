@@ -376,6 +376,7 @@ maki.setup({
 | `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
 | `live_lines` | integer | `4` | 1 | Lines the live card gives to calls and streamed text, under its status line. Values above 12 are cut to 12. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |
+| `uncapped_thinking` | boolean | `false` | - | Let the `thinking` input go above the parent's thinking level, e.g. a strong parent on medium handing a weaker model high. Only enable if you trust callers to decide how hard a subagent thinks. |
 
 ### `plugins.webfetch`
 
