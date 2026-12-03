@@ -130,6 +130,10 @@ local function compact_ws(s)
   return (s:gsub("%s+", " "))
 end
 
+local function fold_lines(s)
+  return (s:gsub("%s*\n%s*", " "))
+end
+
 local function truncate(s, max)
   if #s <= max then
     return s
@@ -368,11 +372,11 @@ end
 local CHILD_DETAILED = "detailed"
 local CHILD_BRIEF = "brief"
 
-local function new_entry(section, node, text)
+local function item_entry(section, first_line, last_line, text)
   return {
     section = section,
-    line_start = line_start(node),
-    line_end = line_end(node),
+    line_start = first_line,
+    line_end = last_line,
     kind = "item",
     text = text,
     children = {},
@@ -381,19 +385,34 @@ local function new_entry(section, node, text)
   }
 end
 
-local function new_import_entry(node, paths, keyword)
+local function new_entry(section, node, text)
+  return item_entry(section, line_start(node), line_end(node), text)
+end
+
+local function import_entry(first_line, last_line, paths, keyword)
   return {
     section = SECTION.Import,
-    line_start = line_start(node),
-    line_end = line_end(node),
+    line_start = first_line,
+    line_end = last_line,
     kind = "import",
     paths = paths,
     keyword = keyword,
   }
 end
 
-local function simple_import(node, source, prefixes, sep)
-  local text = get_text(node, source)
+local function new_import_entry(node, paths, keyword)
+  return import_entry(line_start(node), line_end(node), paths, keyword)
+end
+
+local function split_path(text, sep)
+  local path = {}
+  for part in text:gmatch("[^" .. sep:gsub("%W", "%%%0") .. "]+") do
+    path[#path + 1] = part
+  end
+  return path
+end
+
+local function simple_import_path(text, prefixes, sep)
   local cleaned = text
   for _, prefix in ipairs(prefixes) do
     local m = cleaned:match("^" .. prefix .. "(.*)")
@@ -402,141 +421,19 @@ local function simple_import(node, source, prefixes, sep)
       break
     end
   end
-  cleaned = cleaned:gsub(";%s*$", ""):match("^%s*(.-)%s*$")
-  local paths = {}
-  local path = {}
-  for part in cleaned:gmatch("[^" .. sep:gsub("([%.%\\])", "%%%1") .. "]+") do
-    path[#path + 1] = part
-  end
-  paths[1] = path
-  return new_import_entry(node, paths)
+  return split_path(cleaned:gsub(";%s*$", ""):match("^%s*(.-)%s*$"), sep)
 end
 
-local function prefixed(vis, rest)
-  if vis == "" then
-    return rest
-  end
-  return vis .. " " .. rest
-end
-
-local function extract_enum_variants(body, source, variant_kind)
-  local values = {}
-  for _, child in ipairs(body:children()) do
-    if child:type() == variant_kind then
-      local name_node = child:field("name")[1]
-      local name = name_node and get_text(name_node, source) or "_"
-      values[#values + 1] = name
-    end
-  end
-  return values
-end
-
-local function extract_fields_truncated(body, source, field_kinds, format_fn)
-  if type(field_kinds) == "string" then
-    field_kinds = { field_kinds }
-  end
-  local fields = {}
-  local total = 0
-  for _, child in ipairs(body:children()) do
-    if table.find(field_kinds, child:type()) then
-      total = total + 1
-      if total <= FIELD_TRUNCATE_THRESHOLD then
-        fields[#fields + 1] = format_fn(child, source)
-      end
-    end
-  end
-  if total > FIELD_TRUNCATE_THRESHOLD then
-    fields[#fields + 1] = truncated_msg(total)
-  end
-  return fields
-end
-
-local function extract_body_members(body, source, rules)
-  local members = {}
-  local field_counts = {}
-  for _, child in ipairs(body:children()) do
-    local kind = child:type()
-    local rule = nil
-    for _, r in ipairs(rules) do
-      if r.kind == kind then
-        rule = r
-        break
-      end
-    end
-    if rule then
-      if rule.handler == "method" then
-        local sig = rule.fn(child, source)
-        if sig then
-          local lr = format_range(line_start(child), line_end(child))
-          members[#members + 1] = ranged(sig, lr)
-        end
-      elseif rule.handler == "field" then
-        local counter = rule.counter or kind
-        field_counts[counter] = (field_counts[counter] or 0) + 1
-        if field_counts[counter] <= FIELD_TRUNCATE_THRESHOLD then
-          local text = rule.fn(child, source)
-          local lr = format_range(line_start(child), line_end(child))
-          members[#members + 1] = ranged(text, lr)
-        end
-      end
-    end
-  end
-  for _, count in pairs(field_counts) do
-    if count > FIELD_TRUNCATE_THRESHOLD then
-      members[#members + 1] = truncated_msg(count)
-    end
-  end
-  return members
-end
-
--- Walks backwards from a node to find where its doc comments begin,
--- so the line range covers the full annotated item.
-local function doc_comment_start_line(node, source, is_doc_comment_fn, is_attr_fn)
-  local earliest = nil
-  local prev = node:prev_sibling()
-  while prev do
-    if is_attr_fn and is_attr_fn(prev) then
-      prev = prev:prev_sibling()
-    elseif is_doc_comment_fn(prev, source) then
-      earliest = line_start(prev)
-      prev = prev:prev_sibling()
-    else
-      break
-    end
-  end
-  return earliest
-end
-
-local function collect_preceding_attrs(node, is_attr_fn)
-  if not is_attr_fn then
-    return {}
-  end
-  local attrs = {}
-  local prev = node:prev_sibling()
-  while prev do
-    if is_attr_fn(prev) then
-      attrs[#attrs + 1] = prev
-      prev = prev:prev_sibling()
-    else
-      break
-    end
-  end
-  local n = #attrs
-  for i = 1, math.floor(n / 2) do
-    attrs[i], attrs[n - i + 1] = attrs[n - i + 1], attrs[i]
-  end
-  return attrs
+local function simple_import(node, source, prefixes, sep)
+  return new_import_entry(node, { simple_import_path(get_text(node, source), prefixes, sep) })
 end
 
 -- Module-level docs (like //! in Rust) sit before any real item.
 -- We collect them as a range and stop at the first non-doc node.
-local function detect_module_doc(root, source, is_module_doc_fn, is_attr_fn)
-  if not is_module_doc_fn then
-    return nil
-  end
+local function detect_module_doc(root, is_module_doc, is_attr)
   local start_line, end_line_val
   for _, child in ipairs(root:children()) do
-    if is_module_doc_fn(child, source) then
+    if is_module_doc(child) then
       local l = line_start(child)
       if not start_line then
         start_line = l
@@ -549,7 +446,7 @@ local function detect_module_doc(root, source, is_module_doc_fn, is_attr_fn)
         el = er + 1
       end
       end_line_val = el
-    elseif not (is_attr_fn and is_attr_fn(child)) and not child:extra() then
+    elseif not is_attr(child) and not child:extra() then
       break
     end
   end
@@ -568,7 +465,7 @@ local function ends_with_truncation(s)
   if s:sub(-#TRUNCATED_SUFFIX) == TRUNCATED_SUFFIX then
     return true
   end
-  return s:sub(1, 1) == "[" and s:sub(-#TRUNCATED_INFIX) == TRUNCATED_INFIX
+  return s:find("%[%d+" .. TRUNCATED_INFIX .. "$") ~= nil
 end
 
 local function emit_body_with_range(body, range, out, meta)
@@ -783,14 +680,11 @@ end
 local U = {
   SECTION = SECTION,
   FIELD_TRUNCATE_THRESHOLD = FIELD_TRUNCATE_THRESHOLD,
-  CHILD_DETAILED = CHILD_DETAILED,
-  CHILD_BRIEF = CHILD_BRIEF,
   get_text = get_text,
   line_start = line_start,
   line_end = line_end,
   find_child = find_child,
   compact_ws = compact_ws,
-  TRUNCATED_SUFFIX = TRUNCATED_SUFFIX,
   truncate = truncate,
   truncated_msg = truncated_msg,
   new_entry = new_entry,
@@ -799,14 +693,352 @@ local U = {
   expand_import = expand_import,
   format_range = format_range,
   ranged = ranged,
-  prefixed = prefixed,
-  extract_enum_variants = extract_enum_variants,
-  extract_fields_truncated = extract_fields_truncated,
-  extract_body_members = extract_body_members,
   format_skeleton = format_skeleton,
 }
 
-local function default_extract(lang, source, root)
+-- What a query's `@definition.<kind>` capture becomes. A member inside a
+-- container is a line under it, and anywhere else an entry of its own.
+local KIND_SECTION = {
+  ["function"] = SECTION.Function,
+  routine = SECTION.Function,
+  method = SECTION.Impl,
+  impl = SECTION.Impl,
+  type = SECTION.Type,
+  trait = SECTION.Trait,
+  class = SECTION.Class,
+  constant = SECTION.Constant,
+  module = SECTION.Module,
+  macro = SECTION.Macro,
+}
+local MEMBER = { method = true, field = true, variant = true }
+local CONTAINER = { type = true, trait = true, impl = true, class = true, routine = true }
+local DEFINITION_PREFIX = "definition."
+local IMPORT = "import"
+local IMPORT_PATH = "path"
+local IMPORT_PREFIX = "path.prefix"
+local IMPORT_KEYWORD = "import.keyword"
+local RANGE_START = "start"
+local NAME = "name"
+local CONTEXT = "context"
+local SHORT_CONTEXT = "context.short"
+local TRAILING_CONTEXT = "context.trailing"
+local DOC = "doc"
+local MODULE_DOC = "doc.module"
+local ATTRIBUTE_NODE = "attribute"
+local MARK = { [DOC] = true, [MODULE_DOC] = true, [ATTRIBUTE_NODE] = true }
+local METHOD = "method"
+local VARIANT = "variant"
+local GROUP = "group"
+local KEPT = "kept"
+local RANGED = "ranged"
+local ATTRIBUTES = "attributes"
+local PREFIX = "prefix"
+local SUFFIX = "suffix"
+local SPACED = "spaced"
+local SHORT = "short"
+local SHORT_CONTEXT_LENGTH = 60
+-- Every pattern starts at a child of the root, so nothing declared inside a
+-- function body is ever matched.
+local TOP_LEVEL = { max_start_depth = 1 }
+
+-- Every method call on a node finds it in the tree again, so one call fetches
+-- all that the engine needs to know about where {node} is, onto {item}.
+local function locate(item, node)
+  local first_row, _, first, last_row, _, last = node:range(true)
+  item.first, item.last = first, last
+  item.line_start, item.line_end = first_row + 1, last_row + 1
+end
+
+local function by_first(a, b)
+  return a.first < b.first
+end
+
+-- The line a definition shows: its `@name` and `@context` captures in source
+-- order, set apart by a space unless they touch in the source. A language's
+-- `summaries` may give a capture name a function that words the node itself.
+-- `@context.trailing` pieces come after all the others, like a type after its name.
+local function definition_text(pieces, source, summaries, spaced, short_length)
+  for _, piece in ipairs(pieces) do
+    locate(piece, piece.node)
+  end
+  table.sort(pieces, by_first)
+  local parts, trailing = {}, {}
+  local last, last_trailing = -1, -1
+  for _, piece in ipairs(pieces) do
+    if piece.name == TRAILING_CONTEXT then
+      if piece.first >= last_trailing then
+        trailing[#trailing + 1] = " " .. compact_ws(source:sub(piece.first + 1, piece.last))
+        last_trailing = piece.last
+      end
+    elseif piece.first >= last then
+      local summarize = summaries and summaries[piece.name]
+      local text = summarize and summarize(piece.node, source) or source:sub(piece.first + 1, piece.last)
+      if piece.name == SHORT_CONTEXT then
+        text = truncate(fold_lines(text), short_length or SHORT_CONTEXT_LENGTH)
+      else
+        text = compact_ws(text)
+      end
+      if #parts > 0 and (spaced or piece.first > last) then
+        parts[#parts + 1] = " "
+      end
+      parts[#parts + 1] = text
+      last = piece.last
+    end
+  end
+  return table.concat(parts) .. table.concat(trailing)
+end
+
+local function import_paths(text, sep)
+  return { split_path(text:match("^[\"'](.+)[\"']$") or text, sep) }
+end
+
+-- One match of the language's query: a definition with the pieces of its
+-- line, or an import with its paths.
+local function read_match(names, captures)
+  local found = { pieces = {}, paths = {} }
+  local path_nodes, path_prefix = {}, nil
+  for index, nodes in pairs(captures) do
+    local name = names[index]
+    if name == IMPORT then
+      found.import = nodes[1]
+    elseif name == IMPORT_PATH then
+      path_nodes = nodes
+    elseif name == IMPORT_PREFIX then
+      path_prefix = nodes[1]
+    elseif name == IMPORT_KEYWORD then
+      found.keyword = nodes[1]
+    elseif name == RANGE_START then
+      found.start = nodes[1]
+    elseif name:sub(1, #DEFINITION_PREFIX) == DEFINITION_PREFIX then
+      found.node = nodes[1]
+      found.kind = name:sub(#DEFINITION_PREFIX + 1)
+    elseif MARK[name] then
+      found.node = nodes[1]
+      found.mark = name
+    elseif name == NAME or name:sub(1, #CONTEXT) == CONTEXT then
+      for _, node in ipairs(nodes) do
+        table.insert(found.pieces, { name = name, node = node })
+      end
+    end
+  end
+  for _, node in ipairs(path_nodes) do
+    table.insert(found.paths, { node = node, prefix = path_prefix })
+  end
+  return found
+end
+
+-- Matches of one pattern repeat the nodes they share, and each is a piece once.
+local function add_pieces(definition, pieces)
+  for _, piece in ipairs(pieces) do
+    local id = piece.node:id()
+    if not definition.piece_ids[id] then
+      definition.piece_ids[id] = true
+      table.insert(definition.pieces, piece)
+    end
+  end
+end
+
+-- {text_of} words the member, which a field past the threshold never needs.
+local function add_member(container, definition, text_of)
+  local entry = container.entry
+  if definition.kind == VARIANT then
+    entry.child_kind = CHILD_BRIEF
+  end
+  if definition.kind ~= METHOD then
+    container.fields = container.fields + 1
+    if container.fields > FIELD_TRUNCATE_THRESHOLD and not definition.kept then
+      container.dropped = true
+      return
+    end
+  end
+  local text = (container.member_prefix or "") .. text_of(definition)
+  local shows_range = definition.kind == METHOD or definition.ranged
+  local range = format_range(definition.line_start, definition.line_end)
+  table.insert(entry.children, shows_range and ranged(text, range) or text)
+end
+
+local function close_container(container)
+  if container.dropped then
+    table.insert(container.entry.children, (container.member_prefix or "") .. truncated_msg(container.fields))
+  end
+end
+
+-- Collects {scope} and every node below it whose children are top-level
+-- declarations too, which are the kinds a language names in `scopes`: an
+-- `#ifdef` block in C, a namespace body in C++.
+local function declaration_scopes(scope, kinds, scopes)
+  scopes[#scopes + 1] = scope
+  for _, child in ipairs(scope:named_children()) do
+    if kinds[child:type()] then
+      declaration_scopes(child, kinds, scopes)
+    end
+  end
+  return scopes
+end
+
+-- The query's matches at the top level of the root and of each scope in it.
+local function top_level_matches(query, scope_kinds, root, source)
+  local scopes = scope_kinds and declaration_scopes(root, scope_kinds, {}) or { root }
+  local next_scope = 1
+  local matches = function() end
+  return function()
+    while true do
+      local pattern, captures, properties = matches()
+      if pattern then
+        return pattern, captures, properties
+      end
+      local scope = scopes[next_scope]
+      if not scope then
+        return nil
+      end
+      next_scope = next_scope + 1
+      matches = query:iter_matches(scope, source, nil, nil, TOP_LEVEL)
+    end
+  end
+end
+
+-- Runs the language's query over the top-level declarations and returns the
+-- entries in source order, each with the byte it starts at, and the ids of
+-- the nodes it marked. The query uses the capture names of tree-sitter's tag
+-- queries, and any capture not listed here only serves a pattern's predicates.
+--
+-- `@definition.<kind>` is on the declaration, `@name` on its name and
+-- `@context` on whatever else its line should show. Matches of one pattern on
+-- one declaration add up, and when several patterns match it, the first in the
+-- query wins. `@start` is a node whose first line the range starts at instead.
+-- A `@definition.group` inside a container puts its own line and a dot in
+-- front of the members inside it, and counts their fields by itself.
+--
+-- `@import` marks an import, `@path` each path in it, `@path.prefix` what
+-- every one of those paths starts with, and `@import.keyword` the kind of
+-- import, as the imports section groups them.
+--
+-- `@doc` marks a doc comment, `@doc.module` a module's own and `@attribute` an
+-- attribute, as they stand in front of a declaration.
+--
+-- A pattern sets these with `#set!`: `prefix` and `suffix` start and end its
+-- line with that text, `spaced` puts a space between pieces that touch, and
+-- `short` is the length its `@context.short` is cut at. Fields past the
+-- threshold are left out unless `kept`, a field shows its lines when `ranged`,
+-- and `attributes` lists the language's `shown_attrs` above the entry.
+local function query_entries(lang, parser, source, root)
+  lang.compiled = lang.compiled or {}
+  local query = lang.compiled[parser] or maki.treesitter.query.parse(parser, lang.query)
+  lang.compiled[parser] = query
+  local names = query.captures
+
+  local definitions, imports = {}, {}
+  local marked = { [DOC] = {}, [MODULE_DOC] = {}, [ATTRIBUTE_NODE] = {} }
+  for pattern, captures, properties in top_level_matches(query, lang.scopes, root, source) do
+    local found = read_match(names, captures)
+    local pieces = found.pieces
+    found.pattern = pattern
+    found.kept = properties[KEPT]
+    found.ranged = properties[RANGED]
+    found.attributes = properties[ATTRIBUTES]
+    found.prefix = properties[PREFIX]
+    found.suffix = properties[SUFFIX]
+    found.spaced = properties[SPACED]
+    found.short = tonumber(properties[SHORT])
+    local seen = found.import and imports or definitions
+    local id = (found.import or found.node):id()
+    local earlier = seen[id]
+    if found.mark then
+      marked[found.mark][id] = true
+    elseif found.import and earlier and earlier.pattern == pattern then
+      table.move(found.paths, 1, #found.paths, #earlier.paths + 1, earlier.paths)
+    elseif earlier and earlier.pattern == pattern then
+      add_pieces(earlier, found.pieces)
+    elseif not earlier or pattern < earlier.pattern then
+      found.pieces, found.piece_ids = {}, {}
+      add_pieces(found, pieces)
+      seen[id] = found
+    end
+  end
+
+  local entries = {}
+  for _, import in pairs(imports) do
+    local paths = {}
+    for _, path in ipairs(import.paths) do
+      local text = get_text(path.node, source)
+      if path.prefix then
+        text = get_text(path.prefix, source) .. lang.import_separator .. text
+      end
+      local expanded = lang.import_paths and lang.import_paths(text) or import_paths(text, lang.import_separator)
+      table.move(expanded, 1, #expanded, #paths + 1, paths)
+    end
+    locate(import, import.import)
+    local keyword = import.keyword and get_text(import.keyword, source)
+    local entry = import_entry(import.line_start, import.line_end, paths, keyword)
+    table.insert(entries, { first = import.first, entry = entry })
+  end
+
+  local ordered = {}
+  for _, definition in pairs(definitions) do
+    locate(definition, definition.node)
+    if definition.start then
+      definition.line_start = line_start(definition.start)
+    end
+    ordered[#ordered + 1] = definition
+  end
+  table.sort(ordered, function(a, b)
+    if a.first ~= b.first then
+      return a.first < b.first
+    end
+    return a.last > b.last
+  end)
+
+  local function text_of(definition)
+    local text = definition_text(definition.pieces, source, lang.summaries, definition.spaced, definition.short)
+    return (definition.prefix or "") .. text .. (definition.suffix or "")
+  end
+
+  local open = {}
+  for _, definition in ipairs(ordered) do
+    while #open > 0 and open[#open].last <= definition.first do
+      close_container(table.remove(open))
+    end
+    local container = open[#open]
+    local section = KIND_SECTION[definition.kind]
+    if container and definition.kind == GROUP then
+      definition.entry, definition.fields = container.entry, 0
+      definition.member_prefix = text_of(definition) .. "."
+      open[#open + 1] = definition
+    elseif container and MEMBER[definition.kind] then
+      add_member(container, definition, text_of)
+    elseif section then
+      definition.entry = item_entry(section, definition.line_start, definition.line_end, text_of(definition))
+      definition.entry.shows_attrs = definition.attributes
+      table.insert(entries, { first = definition.first, entry = definition.entry })
+      if CONTAINER[definition.kind] then
+        definition.fields = 0
+        open[#open + 1] = definition
+      end
+    end
+  end
+  for depth = #open, 1, -1 do
+    close_container(open[depth])
+  end
+
+  table.sort(entries, by_first)
+  return entries, marked
+end
+
+local function matching_attrs(attrs, source, words)
+  local texts = {}
+  for _, attr in ipairs(attrs) do
+    local text = get_text(attr, source)
+    for _, word in ipairs(words) do
+      if text:find(word, 1, true) then
+        texts[#texts + 1] = text
+        break
+      end
+    end
+  end
+  return texts
+end
+
+local function default_extract(lang, parser, source, root)
   if lang.validate_root then
     local err = lang.validate_root(root)
     if err then
@@ -816,32 +1048,52 @@ local function default_extract(lang, source, root)
   local entries = {}
   local test_lines = {}
 
-  local is_doc = lang.is_doc_comment
-  local is_attr = lang.is_attr
+  local queried, marked = query_entries(lang, parser, source, root)
+  local function marks(kind)
+    return function(node)
+      return marked[kind][node:id()]
+    end
+  end
+  local is_doc = marks(DOC)
+  local is_attr = marks(ATTRIBUTE_NODE)
   local is_test = lang.is_test_node
+  local next_queried = 1
+  local attrs, doc_start = {}, nil
 
   for _, child in ipairs(root:children()) do
-    -- Attributes and doc comments get attached to the next real item instead.
-    if not ((is_attr and is_attr(child)) or (is_doc and is_doc(child, source))) then
-      local attrs = collect_preceding_attrs(child, is_attr)
+    local extracted = {}
+    local _, _, _, _, _, last = child:range(true)
+    while queried[next_queried] and queried[next_queried].first < last do
+      extracted[#extracted + 1] = queried[next_queried].entry
+      next_queried = next_queried + 1
+    end
+    -- Attributes and doc comments get attached to the next real item instead:
+    -- the attributes right in front of it, and the line its doc comments
+    -- start at, so the line range covers the full annotated item.
+    if is_attr(child) then
+      attrs[#attrs + 1] = child
+    elseif is_doc(child) then
+      attrs = {}
+      doc_start = doc_start or line_start(child)
+    else
       if is_test and is_test(child, source, attrs) then
         test_lines[#test_lines + 1] = line_start(child)
       else
-        local extracted = lang.extract_nodes(child, source, attrs)
         for i, entry in ipairs(extracted) do
-          if i == 1 and is_doc then
-            local doc_start = doc_comment_start_line(child, source, is_doc, is_attr)
-            if doc_start and doc_start < entry.line_start then
-              entry.line_start = doc_start
-            end
+          if entry.shows_attrs then
+            entry.attrs = matching_attrs(attrs, source, lang.shown_attrs)
+          end
+          if i == 1 and doc_start and doc_start < entry.line_start then
+            entry.line_start = doc_start
           end
           entries[#entries + 1] = entry
         end
       end
+      attrs, doc_start = {}, nil
     end
   end
 
-  local module_doc = detect_module_doc(root, source, lang.is_module_doc, is_attr)
+  local module_doc = detect_module_doc(root, marks(MODULE_DOC), is_attr)
   return format_skeleton(entries, test_lines, module_doc, lang.import_separator)
 end
 
@@ -850,9 +1102,9 @@ local function validate_lang(name, lang)
     assert(type(lang.extract) == "function", name .. ": extract must be a function")
     return
   end
-  assert(type(lang.extract_nodes) == "function", name .. ": missing extract_nodes")
+  assert(type(lang.query) == "string", name .. ": missing query or extract")
   assert(type(lang.import_separator) == "string", name .. ": missing import_separator")
-  for _, opt in ipairs({ "is_doc_comment", "is_module_doc", "is_attr", "is_test_node", "validate_root" }) do
+  for _, opt in ipairs({ "is_test_node", "validate_root" }) do
     local v = lang[opt]
     assert(v == nil or type(v) == "function", name .. ": " .. opt .. " must be nil or function")
   end
@@ -891,9 +1143,10 @@ local function extractor_for(name)
   local lang = require(bazel_kind and ("lang.bazel." .. bazel_kind) or ("lang." .. name))(U)
   validate_lang(name, lang)
 
-  local extract = lang.extract or function(source, root)
-    return default_extract(lang, source, root)
-  end
+  local extract = lang.extract
+    or function(source, root, parser)
+      return default_extract(lang, parser, source, root)
+    end
   EXTRACTORS[name] = extract
   return extract
 end
@@ -903,9 +1156,9 @@ local function index_source(source, lang_name)
   if not extractor then
     return nil, "unsupported language: " .. tostring(lang_name)
   end
-  local parser = maki.treesitter.get_parser(source, parser_name(lang_name))
-  local root = parser:parse()[1]:root()
-  local skeleton, meta = extractor(source, root)
+  local parser = parser_name(lang_name)
+  local root = maki.treesitter.get_parser(source, parser):parse()[1]:root()
+  local skeleton, meta = extractor(source, root, parser)
   -- An empty skeleton reads as "this file declares nothing", and that is the
   -- wrong story to tell when the parser choked on the file instead.
   if skeleton == "" and root:has_error() then

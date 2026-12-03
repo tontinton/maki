@@ -198,3 +198,8 @@ interface Big {
     "types:\n  interface Big [1-12]\n    a int\n    b() string\n    Reader\n    d(x int)\n    e string\n    f() bool\n    g int\n    h()\n    [2 more truncated]\n"
   )
 end)
+
+case("v_group_range_starts_at_the_group_despite_comments", function()
+  local src = "const (\n  // leading\n  first = 1\n  second = 2\n)\n"
+  eq(idx(src, "v"), "consts:\n  const first [1-3]\n  const second [4]\n")
+end)
