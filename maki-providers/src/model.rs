@@ -227,7 +227,19 @@ impl ModelPricing {
                 f.input * Self::CACHE_WRITE_MULTIPLIER,
                 f.input * Self::CACHE_READ_MULTIPLIER,
             ),
-            _ => (self.input, self.output, self.cache_write, self.cache_read),
+            // Rows that never quoted a write rate leave this at 0. Those
+            // tokens used to be billed as input; pricing them at 0 would
+            // make the writes free.
+            _ => (
+                self.input,
+                self.output,
+                if self.cache_write == 0.0 {
+                    self.input
+                } else {
+                    self.cache_write
+                },
+                self.cache_read,
+            ),
         }
     }
 }
@@ -1689,6 +1701,20 @@ mod tests {
         let cost = usage.estimate(&pricing, false);
         let expected = 3.0 + 1.5 + 0.75 + 0.15;
         assert!((cost - expected).abs() < 1e-10);
+    }
+
+    #[test]
+    fn missing_cache_write_rate_falls_back_to_input() {
+        let usage = TokenUsage {
+            input: 0,
+            output: 0,
+            cache_creation: 1_000_000,
+            cache_read: 0,
+            ..Default::default()
+        };
+        let paid = ModelPricing::per_million(3.00, 15.00, 0.0, 0.30);
+        assert!((usage.estimate(&paid, false) - 3.0).abs() < EPSILON);
+        assert_eq!(usage.estimate(&ModelPricing::ZERO, false), 0.0);
     }
 
     /// A bill wins outright, and the two ways it used to get lost are the two

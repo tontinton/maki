@@ -561,6 +561,12 @@ struct ChunkChoice {
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
+    #[serde(
+        default,
+        alias = "cache_creation_tokens",
+        alias = "cache_creation_input_tokens"
+    )]
+    cache_write_tokens: u64,
 }
 
 #[derive(Deserialize)]
@@ -738,15 +744,18 @@ pub async fn parse_sse(
         };
 
         if let Some(u) = chunk.usage {
-            let cached = u
+            let (cached, cache_creation) = u
                 .prompt_tokens_details
-                .map_or(0, |d| d.cached_tokens)
-                .max(u.prompt_cache_hit_tokens);
+                .map_or((0, 0), |d| (d.cached_tokens, d.cache_write_tokens));
+            let cached = cached.max(u.prompt_cache_hit_tokens);
             usage = TokenUsage {
-                input: u.prompt_tokens.saturating_sub(cached),
+                input: u
+                    .prompt_tokens
+                    .saturating_sub(cached)
+                    .saturating_sub(cache_creation),
                 output: u.completion_tokens,
                 cache_read: cached,
-                cache_creation: 0,
+                cache_creation,
                 cost: u
                     .cost
                     .filter(|_| usage_cost)
@@ -994,6 +1003,26 @@ data: [DONE]\n\n";
         assert_eq!(resp.usage.input, 20);
         assert_eq!(resp.usage.cache_read, 80);
         assert_eq!(resp.usage.output, 10);
+    }
+
+    #[test_case("cache_write_tokens" ; "canonical")]
+    #[test_case("cache_creation_tokens" ; "cache_creation_tokens")]
+    #[test_case("cache_creation_input_tokens" ; "cache_creation_input_tokens")]
+    #[tokio::test]
+    async fn parse_sse_cache_writes_are_not_fresh_input(write_field: &str) {
+        let sse = format!(
+            "data: {{\"choices\":[{{\"finish_reason\":\"stop\",\"delta\":{{}}}}],\"usage\":{{\"prompt_tokens\":292765,\"completion_tokens\":6080,\"prompt_tokens_details\":{{\"cached_tokens\":250368,\"{write_field}\":42304}}}}}}\n\ndata: [DONE]\n\n"
+        );
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 93);
+        assert_eq!(resp.usage.cache_read, 250368);
+        assert_eq!(resp.usage.cache_creation, 42304);
+        assert_eq!(resp.usage.output, 6080);
     }
 
     /// OpenRouter quotes the bill on the same chunk as the token counts, so the

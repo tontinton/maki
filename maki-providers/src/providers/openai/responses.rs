@@ -564,15 +564,17 @@ fn parse_usage(event: &Value) -> Option<TokenUsage> {
     let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
     let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
 
-    let cached = u["input_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap_or(0);
+    let details = &u["input_tokens_details"];
+    let cached = details["cached_tokens"].as_u64().unwrap_or(0);
+    let cache_creation = details["cache_write_tokens"].as_u64().unwrap_or(0);
 
     Some(TokenUsage {
-        input: input_tokens.saturating_sub(cached),
+        input: input_tokens
+            .saturating_sub(cached)
+            .saturating_sub(cache_creation),
         output: output_tokens,
         cache_read: cached,
-        cache_creation: 0,
+        cache_creation,
         cost: copilot_usd(&event["copilot_usage"]),
     })
 }
@@ -762,6 +764,22 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
             })
             .collect();
         assert_eq!(deltas, vec!["Hello", " world"]);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_cache_writes_are_not_fresh_input() {
+        let sse = "\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":292765,\"output_tokens\":6080,\"input_tokens_details\":{\"cached_tokens\":250368,\"cache_write_tokens\":42304}}}}\n\
+\n";
+
+        let (resp, _events) = run_sse(sse).await;
+        let resp = resp.unwrap();
+
+        assert_eq!(resp.usage.input, 93);
+        assert_eq!(resp.usage.cache_read, 250368);
+        assert_eq!(resp.usage.cache_creation, 42304);
+        assert_eq!(resp.usage.output, 6080);
     }
 
     #[tokio::test]
