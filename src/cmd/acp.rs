@@ -96,7 +96,7 @@ pub async fn run(
     setup::remember_thinking(&mut config.session_defaults, &storage);
 
     setup::init_logging(&config.storage, trust.project_config.config_root());
-    setup::init_telemetry(&config.telemetry);
+    setup::init_telemetry();
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
 

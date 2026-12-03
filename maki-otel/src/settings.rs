@@ -1,7 +1,6 @@
 //! maki's own telemetry switches: the variables the OpenTelemetry SDK does not
-//! read, which win over `init.lua`. Everything else is left to the SDK.
+//! read. Everything else is left to the SDK.
 
-use maki_config::TelemetryConfig;
 use thiserror::Error;
 
 pub const ENV_ENABLE: &str = "MAKI_ENABLE_TELEMETRY";
@@ -18,9 +17,6 @@ pub const DEFAULT_CONTENT_MAX_LENGTH: usize = 10_240;
 /// The one attribute that is on by default: a session is the unit teams slice
 /// by, and one maki process only ever reports a handful of them.
 pub const DEFAULT_METRICS_INCLUDE_SESSION_ID: bool = true;
-
-const LUA_METRICS_EXPORTER: &str = "telemetry.metrics_exporter";
-const LUA_LOGS_EXPORTER: &str = "telemetry.logs_exporter";
 
 const EXPECTED_EXPORTER: &str = "otlp, console or none";
 const EXPECTED_BOOL: &str = "true or false";
@@ -63,59 +59,37 @@ pub struct Settings {
 
 /// `None` when telemetry is off. Env lookups go through `env` so tests never
 /// touch the process environment.
-pub fn resolve(
-    lua: &TelemetryConfig,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<Option<Settings>, InvalidSetting> {
+pub fn resolve(env: impl Fn(&str) -> Option<String>) -> Result<Option<Settings>, InvalidSetting> {
     let env = |key: &'static str| {
         env(key)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .map(|value| (key, value))
     };
-    let flag = |key, lua: Option<bool>, default| {
-        env(key)
-            .map(|(key, value)| parse_bool(key, &value))
-            .transpose()
-            .map(|flag| flag.or(lua).unwrap_or(default))
-    };
+    let flag = |key, default| env(key).map_or(Ok(default), |value| parse_bool(key, &value));
+    let exporters = |key| env(key).map_or(Ok(Vec::new()), |value| parse_exporters(key, &value));
 
     // The OTel kill switch outranks our own opt in, so an org can turn every
-    // SDK off in one place without touching a checked-in `init.lua`.
-    if flag(ENV_SDK_DISABLED, None, false)? || !flag(ENV_ENABLE, lua.enabled, false)? {
+    // SDK off in one place.
+    if flag(ENV_SDK_DISABLED, false)? || !flag(ENV_ENABLE, false)? {
         return Ok(None);
     }
-    let exporters = |key, lua_key, lua_value: &Option<String>| {
-        env(key)
-            .or_else(|| lua_value.clone().map(|value| (lua_key, value)))
-            .map_or(Ok(Vec::new()), |(key, value)| parse_exporters(key, &value))
-    };
-    let content_max_length = match env(ENV_CONTENT_MAX_LENGTH) {
-        Some((key, value)) => value
-            .parse()
-            .map_err(|_| InvalidSetting::new(key, &value, EXPECTED_COUNT))?,
-        None => lua.content_max_length.unwrap_or(DEFAULT_CONTENT_MAX_LENGTH),
-    };
+    let content_max_length =
+        env(ENV_CONTENT_MAX_LENGTH).map_or(Ok(DEFAULT_CONTENT_MAX_LENGTH), |value| {
+            value
+                .parse()
+                .map_err(|_| InvalidSetting::new(ENV_CONTENT_MAX_LENGTH, &value, EXPECTED_COUNT))
+        })?;
 
     Ok(Some(Settings {
-        metrics_exporters: exporters(
-            ENV_METRICS_EXPORTER,
-            LUA_METRICS_EXPORTER,
-            &lua.metrics_exporter,
-        )?,
-        logs_exporters: exporters(ENV_LOGS_EXPORTER, LUA_LOGS_EXPORTER, &lua.logs_exporter)?,
+        metrics_exporters: exporters(ENV_METRICS_EXPORTER)?,
+        logs_exporters: exporters(ENV_LOGS_EXPORTER)?,
         metrics_include_session_id: flag(
             ENV_METRICS_INCLUDE_SESSION_ID,
-            lua.metrics_include_session_id,
             DEFAULT_METRICS_INCLUDE_SESSION_ID,
         )?,
-        metrics_include_version: flag(
-            ENV_METRICS_INCLUDE_VERSION,
-            lua.metrics_include_version,
-            false,
-        )?,
-        log_user_prompts: flag(ENV_LOG_USER_PROMPTS, lua.log_user_prompts, false)?,
-        log_tool_details: flag(ENV_LOG_TOOL_DETAILS, lua.log_tool_details, false)?,
+        metrics_include_version: flag(ENV_METRICS_INCLUDE_VERSION, false)?,
+        log_user_prompts: flag(ENV_LOG_USER_PROMPTS, false)?,
+        log_tool_details: flag(ENV_LOG_TOOL_DETAILS, false)?,
         content_max_length,
     }))
 }
@@ -160,15 +134,8 @@ mod tests {
         move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
-    fn enabled_lua() -> TelemetryConfig {
-        TelemetryConfig {
-            enabled: Some(true),
-            ..TelemetryConfig::default()
-        }
-    }
-
     fn resolve_env(pairs: &[(&str, &str)]) -> Result<Option<Settings>, InvalidSetting> {
-        resolve(&TelemetryConfig::default(), env_from(pairs))
+        resolve(env_from(pairs))
     }
 
     #[test]
@@ -177,29 +144,9 @@ mod tests {
     }
 
     #[test]
-    fn env_disable_overrides_lua_enable() {
-        assert_eq!(
-            resolve(&enabled_lua(), env_from(&[(ENV_ENABLE, "0")])).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn sdk_disabled_wins_over_every_opt_in() {
-        let env = env_from(&[(ENV_SDK_DISABLED, "true"), (ENV_ENABLE, "1")]);
-        assert_eq!(resolve(&enabled_lua(), env).unwrap(), None);
-    }
-
-    #[test]
-    fn env_exporter_beats_lua() {
-        let lua = TelemetryConfig {
-            metrics_exporter: Some("otlp".to_string()),
-            ..enabled_lua()
-        };
-        let settings = resolve(&lua, env_from(&[(ENV_METRICS_EXPORTER, "console")]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(settings.metrics_exporters, vec![Exporter::Console]);
+    fn sdk_disabled_wins_over_the_opt_in() {
+        let env = [(ENV_SDK_DISABLED, "true"), (ENV_ENABLE, "1")];
+        assert_eq!(resolve_env(&env).unwrap(), None);
     }
 
     #[test_case("otlp", &[Exporter::Otlp]; "otlp_only")]
@@ -215,17 +162,11 @@ mod tests {
 
     #[test]
     fn rejects_unknown_exporter() {
-        let err = resolve(
-            &TelemetryConfig {
-                metrics_exporter: Some("prometheus".to_string()),
-                ..enabled_lua()
-            },
-            env_from(&[]),
-        )
-        .unwrap_err();
+        let err =
+            resolve_env(&[(ENV_ENABLE, "1"), (ENV_METRICS_EXPORTER, "prometheus")]).unwrap_err();
         assert_eq!(
             err,
-            InvalidSetting::new(LUA_METRICS_EXPORTER, "prometheus", EXPECTED_EXPORTER)
+            InvalidSetting::new(ENV_METRICS_EXPORTER, "prometheus", EXPECTED_EXPORTER)
         );
     }
 
