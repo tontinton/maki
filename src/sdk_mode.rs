@@ -413,6 +413,31 @@ fn maki_to_claude_tool_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+fn init_payload(
+    cwd: &str,
+    tool_names: &[String],
+    model_id: &str,
+    permission_mode: PermissionMode,
+) -> SystemPayload {
+    let tools: Vec<&str> = tool_names
+        .iter()
+        .map(|name| maki_to_claude_tool_name(name))
+        .collect();
+    SystemPayload {
+        subtype: "init",
+        extra: serde_json::json!({
+            "cwd": cwd,
+            "tools": tools,
+            "model": model_id,
+            "permissionMode": permission_mode.as_str(),
+            "apiKeySource": "none",
+            "mcp_servers": [],
+            "slash_commands": [],
+            "output_style": "default",
+        }),
+    }
+}
+
 #[derive(Clone)]
 struct SdkWriter {
     session_id: SessionRef,
@@ -621,24 +646,12 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         session_id: handle.session_id.clone(),
         out_tx,
     };
-    let tools: Vec<&str> = handle
-        .tool_names
-        .iter()
-        .map(|t| maki_to_claude_tool_name(t))
-        .collect();
-    writer.emit_system(
-        "init",
-        serde_json::json!({
-            "cwd": working_dir,
-            "tools": tools,
-            "model": startup_model.id,
-            "permissionMode": permission_mode.as_str(),
-            "apiKeySource": "none",
-            "mcp_servers": [],
-            "slash_commands": [],
-            "output_style": "default",
-        }),
-    )?;
+    writer.emit(WireInner::System(init_payload(
+        &working_dir,
+        &handle.tool_names,
+        &startup_model.id,
+        permission_mode,
+    )))?;
 
     let shared = Arc::new(Mutex::new(Shared {
         model: startup_model.clone(),
@@ -1538,15 +1551,12 @@ mod tests {
     #[test]
     fn wire_messages() {
         let payloads = [
-            WireInner::System(SystemPayload {
-                subtype: "init",
-                extra: serde_json::json!({
-                    "cwd": "/tmp",
-                    "tools": ["Read"],
-                    "model": "test",
-                    "permissionMode": "default",
-                }),
-            }),
+            WireInner::System(init_payload(
+                "/tmp",
+                &["read".to_owned(), "mcp__docs__search".to_owned()],
+                "test",
+                PermissionMode::Default,
+            )),
             WireInner::Assistant(AssistantPayload {
                 message: AssistantMessage {
                     id: "msg_1".into(),
