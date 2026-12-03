@@ -346,6 +346,82 @@ fn render(panel: &mut MessagesPanel, width: u16, height: u16) -> ratatui::Termin
     render_sel(panel, width, height, false)
 }
 
+fn link_panel(text: &str) -> MessagesPanel {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, text.to_owned()));
+    panel
+}
+
+#[test]
+fn markdown_link_produces_a_hitmap_entry_over_its_label() {
+    let mut panel = link_panel("see [the docs](https://docs.example.com) now");
+    let term = render(&mut panel, 80, 10);
+    let hits = panel.link_hitmap();
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    assert_eq!(hit.url, "https://docs.example.com");
+    assert_eq!(usize::from(hit.width), "the docs".len());
+    let buf = term.backend().buffer();
+    let label: String = (hit.x..hit.x + hit.width)
+        .map(|x| buf[(x, hit.y)].symbol())
+        .collect();
+    assert_eq!(label, "the docs");
+}
+
+#[test]
+fn bare_url_produces_a_hitmap_entry_over_the_url() {
+    let mut panel = link_panel("go to https://example.com/x now");
+    let term = render(&mut panel, 80, 10);
+    let hits = panel.link_hitmap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].url, "https://example.com/x");
+    let buf = term.backend().buffer();
+    let label: String = (hits[0].x..hits[0].x + hits[0].width)
+        .map(|x| buf[(x, hits[0].y)].symbol())
+        .collect();
+    assert_eq!(label, "https://example.com/x");
+}
+
+#[test]
+fn a_link_whose_label_wraps_stays_plain() {
+    let mut panel = link_panel("[aaaaaaaaaa bbbbbbbbbb cccccccccc](https://example.com)");
+    render(&mut panel, 30, 10);
+    assert!(panel.link_hitmap().is_empty());
+}
+
+#[test]
+fn clicking_a_link_opens_its_url() {
+    let mut panel = link_panel("see [the docs](https://docs.example.com) now");
+    render(&mut panel, 80, 10);
+    let hit = panel.link_hitmap()[0].clone();
+    let area = ratatui::layout::Rect::new(0, 0, 80, 10);
+    let outcome = panel.handle_click(hit.y, hit.x, area);
+    assert_eq!(
+        outcome,
+        ClickOutcome::OpenUrl("https://docs.example.com".to_owned())
+    );
+    // A click off the link keeps the old behavior.
+    let outcome = panel.handle_click(hit.y, 0, area);
+    assert_eq!(outcome, ClickOutcome::None);
+}
+
+#[test]
+fn hyperlinks_disabled_suppresses_click_to_open() {
+    let config = UiConfig {
+        hyperlinks: false,
+        ..UiConfig::default()
+    };
+    let mut panel = MessagesPanel::new(config, EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        "see [the docs](https://docs.example.com) now".to_owned(),
+    ));
+    render(&mut panel, 80, 10);
+    let hit = panel.link_hitmap()[0].clone();
+    let area = ratatui::layout::Rect::new(0, 0, 80, 10);
+    assert_eq!(panel.handle_click(hit.y, hit.x, area), ClickOutcome::None);
+}
+
 fn rebuild(panel: &mut MessagesPanel) {
     render(panel, 80, 24);
 }
@@ -835,6 +911,7 @@ fn search_text_instruction_segment_indexes_its_own_blocks() {
 fn user_message_shows_as_typed(text: &str) {
     let message = DisplayMessage::new(DisplayRole::User, text.into());
     let rows: Vec<String> = build_message_lines(&message, &user_style(), VIEW_WIDTH, VIEW_WIDTH)
+        .0
         .iter()
         .map(|row| row.to_string())
         .collect();
@@ -3510,6 +3587,8 @@ fn notice_detail_follows_its_format(markdown: bool, text: &str, expected_row: &s
         markdown,
     };
     let rows: Vec<String> = notice_detail_lines(&detail, VIEW_WIDTH)
+        .0
+        .iter()
         .map(|row| row.to_string())
         .collect();
     assert!(rows.iter().any(|row| row == expected_row), "{rows:?}");

@@ -1,3 +1,4 @@
+use crate::markdown::LinkRun;
 use crate::render_worker::RenderWorker;
 use crate::repaint::Dirty;
 use crate::terminal_image::InlineImage;
@@ -68,6 +69,9 @@ impl HighlightKey {
 #[derive(Default)]
 pub(super) struct Segment {
     lines: Vec<Line<'static>>,
+    /// Link runs painted on `lines` (source line index, cell offset/width,
+    /// URL), filled where the lines are built from markdown.
+    pub links: Vec<LinkRun>,
     pub images: Vec<InlineImage>,
     pub tool_id: Option<String>,
     /// Drawn on the first row only, left of the body. The height cache does
@@ -205,6 +209,7 @@ impl Segment {
             measure: wrap::Measure::new(self.body_width(width)),
             next_line: 0,
             row: 0,
+            last_start: 0,
         };
         walk.seek(start_row);
         walk
@@ -365,6 +370,8 @@ pub struct RowWalk<'a> {
     next_line: usize,
     /// Display row the line at `next_line` starts on.
     row: u16,
+    /// Source line the last chunk returned by `next_chunk` started at.
+    last_start: usize,
 }
 
 impl<'a> RowWalk<'a> {
@@ -381,17 +388,37 @@ impl<'a> RowWalk<'a> {
     /// While a line is left one is always taken, so a loop over this moves and
     /// ends even at `max_rows` of zero.
     pub fn next_chunk(&mut self, max_rows: u16) -> Option<(&'a [Line<'static>], Range<u16>)> {
+        self.next_chunk_detailed(max_rows)
+            .map(|(lines, rows, _)| (lines, rows))
+    }
+
+    /// [`Self::next_chunk`] plus the display rows each returned line takes,
+    /// and the source line the chunk starts at.
+    pub fn next_chunk_detailed(
+        &mut self,
+        max_rows: u16,
+    ) -> Option<(&'a [Line<'static>], Range<u16>, Vec<u16>)> {
         let (start, top) = (self.next_line, self.row);
+        let mut line_rows = Vec::new();
         while let Some(line) = self.lines.get(self.next_line) {
             self.next_line += 1;
-            self.row = self.row.saturating_add(self.measure.rows(line));
+            let rows = self.measure.rows(line);
+            self.row = self.row.saturating_add(rows);
+            line_rows.push(rows);
             // Rows are u16 everywhere above this, so nothing past the
             // saturation point can be addressed, selected or copied anyway.
             if self.row == u16::MAX || self.row - top >= max_rows {
                 break;
             }
         }
-        (self.next_line > start).then(|| (&self.lines[start..self.next_line], top..self.row))
+        self.last_start = start;
+        (self.next_line > start)
+            .then(|| (&self.lines[start..self.next_line], top..self.row, line_rows))
+    }
+
+    /// The source line the last chunk returned started at.
+    pub fn chunk_start(&self) -> usize {
+        self.last_start
     }
 
     /// Backs up to the start of the line covering `target`, or off the end.

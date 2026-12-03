@@ -76,6 +76,10 @@ pub struct InlineSpan {
     pub text: String,
     pub kind: SpanKind,
     pub emphasis: Emphasis,
+    /// Destination of a markdown link or autolinked URL, when the span is
+    /// part of one. Only http/https URLs are recognized, so a span carrying
+    /// one is always safe to hand to a terminal hyperlink or a browser.
+    pub link: Option<String>,
 }
 
 impl InlineSpan {
@@ -84,6 +88,7 @@ impl InlineSpan {
             text: text.into(),
             kind: SpanKind::Text,
             emphasis,
+            link: None,
         }
     }
 
@@ -92,6 +97,16 @@ impl InlineSpan {
             text: text.into(),
             kind: SpanKind::Code,
             emphasis,
+            link: None,
+        }
+    }
+
+    pub fn linked(text: impl Into<String>, emphasis: Emphasis, link: String) -> Self {
+        Self {
+            text: text.into(),
+            kind: SpanKind::Text,
+            emphasis,
+            link: Some(link),
         }
     }
 }
@@ -523,20 +538,45 @@ fn parse_inline_impl(text: &str, base: Emphasis, mode: ParseMode) -> Vec<InlineS
     let mut pos = 0;
     let mut plain_start = 0;
 
-    let flush_plain =
-        |spans: &mut Vec<InlineSpan>, plain: &str, base: Emphasis, mode: ParseMode| {
-            if plain.is_empty() {
-                return;
-            }
-            match mode {
-                ParseMode::WithCode => {
-                    spans.extend(parse_inline_impl(plain, base, ParseMode::EmphasisOnly))
+    let flush_plain = |spans: &mut Vec<InlineSpan>,
+                       plain: &str,
+                       base: Emphasis,
+                       mode: ParseMode| {
+        if plain.is_empty() {
+            return;
+        }
+        match mode {
+            ParseMode::WithCode => {
+                // Bare URLs autolink; their label is the URL itself, so
+                // the run is emitted whole instead of re-parsing emphasis
+                // inside it (`_` is common in URLs).
+                for (run, href) in autolink_split(plain) {
+                    match href {
+                        Some(url) => spans.push(InlineSpan::linked(run, base, url)),
+                        None => spans.extend(parse_inline_impl(run, base, ParseMode::EmphasisOnly)),
+                    }
                 }
-                ParseMode::EmphasisOnly => spans.push(InlineSpan::text(plain.to_owned(), base)),
             }
-        };
+            ParseMode::EmphasisOnly => spans.push(InlineSpan::text(plain.to_owned(), base)),
+        }
+    };
 
     while pos < bytes.len() {
+        if bytes[pos] == b'['
+            && let Some((label, url, end)) = parse_link_at(text, pos)
+        {
+            flush_plain(&mut spans, &text[plain_start..pos], base, mode);
+            // The explicit link wins over any autolink found in its label.
+            for span in parse_inline_impl(label, base, mode) {
+                spans.push(InlineSpan {
+                    link: Some(url.to_owned()),
+                    ..span
+                });
+            }
+            pos = end;
+            plain_start = pos;
+            continue;
+        }
         if mode == ParseMode::WithCode && bytes[pos] == b'`' {
             let run_len = count_backtick_run(bytes, pos);
             if let Some((cs, ce, close_end)) = find_code_span_close(bytes, pos, run_len)
@@ -581,6 +621,83 @@ fn parse_inline_impl(text: &str, base: Emphasis, mode: ParseMode) -> Vec<InlineS
         flush_plain(&mut spans, &text[plain_start..], base, mode);
     }
     spans
+}
+
+/// `[label](url)` starting at `pos`, as `(label, url, end)` where `end` is
+/// past the closing `)`. Only single-line links with an http/https URL parse;
+/// anything else stays literal text.
+fn parse_link_at(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
+    let bytes = text.as_bytes();
+    let label_end = (pos + 1..bytes.len())
+        .take_while(|&i| bytes[i] != b'\n')
+        .find(|&i| bytes[i] == b']')?;
+    if bytes.get(label_end + 1) != Some(&b'(') {
+        return None;
+    }
+    let url_end = (label_end + 2..bytes.len())
+        .take_while(|&i| bytes[i] != b'\n')
+        .find(|&i| bytes[i] == b')')?;
+    let url = &text[label_end + 2..url_end];
+    if !is_http_url(url) {
+        return None;
+    }
+    let label = &text[pos + 1..label_end];
+    let label = if label.is_empty() { url } else { label };
+    Some((label, url, url_end + 1))
+}
+
+/// Only http/https with a non-empty authority-ish rest and no whitespace or
+/// control characters, so a link target can always go to a terminal hyperlink
+/// or a browser unfiltered.
+fn is_http_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Punctuation a bare URL never keeps at its right end.
+const URL_TRAILING: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '>'];
+
+/// Split `text` into runs, each with the http(s) URL it autolinks to
+/// (`None` = plain text).
+fn autolink_split(text: &str) -> Vec<(&str, Option<String>)> {
+    let mut out = Vec::new();
+    let mut plain_from = 0;
+    for (i, _) in text.char_indices() {
+        let rest = &text[i..];
+        let scheme_len = rest
+            .strip_prefix("https://")
+            .map(|_| "https://".len())
+            .or_else(|| rest.strip_prefix("http://").map(|_| "http://".len()));
+        let Some(scheme_len) = scheme_len else {
+            continue;
+        };
+        if i > plain_from && !text[plain_from..i].ends_with(char::is_whitespace) {
+            // Mid-word scheme mention: not a link start.
+            continue;
+        }
+        let url_start = i + scheme_len;
+        let url_end = text[url_start..]
+            .find(|c: char| c.is_whitespace() || c.is_control())
+            .map_or(text.len(), |n| url_start + n);
+        let candidate = text[i..url_end].trim_end_matches(URL_TRAILING);
+        if !is_http_url(candidate) {
+            continue;
+        }
+        if plain_from < i {
+            out.push((&text[plain_from..i], None));
+        }
+        out.push((candidate, Some(candidate.to_owned())));
+        plain_from = i + candidate.len();
+    }
+    if plain_from < text.len() {
+        out.push((&text[plain_from..], None));
+    }
+    out
 }
 
 enum InlineMatch {
@@ -830,6 +947,56 @@ mod tests {
         assert_eq!(spans[0].text, "hello world");
         assert_eq!(spans[0].kind, SpanKind::Text);
         assert!(spans[0].emphasis.is_empty());
+    }
+
+    #[test]
+    fn parse_inline_link_marks_label_and_strips_delimiters() {
+        let spans = parse_inline("see [the docs](https://docs.example.com) now");
+        assert_eq!(span_text(&spans), "see the docs now");
+        let link = &spans[1];
+        assert_eq!(link.text, "the docs");
+        assert_eq!(link.link.as_deref(), Some("https://docs.example.com"));
+        assert!(spans[0].link.is_none() && spans[2].link.is_none());
+    }
+
+    #[test]
+    fn parse_inline_link_label_keeps_emphasis_and_inherits_link() {
+        let spans = parse_inline("[**bold**](https://example.com)");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "bold");
+        assert_eq!(spans[0].emphasis, Emphasis::BOLD);
+        assert_eq!(spans[0].link.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn parse_inline_non_http_link_target_stays_literal() {
+        let spans = parse_inline("[x](file:///etc/passwd)");
+        assert_eq!(span_text(&spans), "[x](file:///etc/passwd)");
+        assert!(spans.iter().all(|s| s.link.is_none()));
+    }
+
+    #[test]
+    fn parse_inline_bare_url_autolinks() {
+        let spans = parse_inline("go to https://example.com/a_b now");
+        assert_eq!(span_text(&spans), "go to https://example.com/a_b now");
+        assert!(spans[0].link.is_none());
+        assert_eq!(spans[1].link.as_deref(), Some("https://example.com/a_b"));
+        assert_eq!(spans[1].text, "https://example.com/a_b");
+        assert!(spans[2].link.is_none());
+    }
+
+    #[test]
+    fn parse_inline_autolink_trims_trailing_punctuation() {
+        let spans = parse_inline("(see https://example.com/x).");
+        let linked: Vec<_> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(linked, ["https://example.com/x"]);
+        assert_eq!(span_text(&spans), "(see https://example.com/x).");
+    }
+
+    #[test]
+    fn parse_inline_mid_word_scheme_is_not_a_link() {
+        let spans = parse_inline("xhttps://example.com");
+        assert!(spans.iter().all(|s| s.link.is_none()));
     }
 
     #[test]
