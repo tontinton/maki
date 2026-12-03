@@ -2,8 +2,7 @@ use std::fmt::Write;
 
 use maki_config::{
     AgentConfig, ConfigField, ConfigValue, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES,
-    NetConfig, ProviderConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines,
-    UiConfig,
+    NetConfig, ProviderConfig, StorageConfig, TOP_LEVEL_FIELDS, ToolOutputLines, UiConfig,
 };
 use maki_lua::PluginOptionSpecs;
 
@@ -24,7 +23,6 @@ const PROVIDER_MODEL_FIELDS: &[ConfigField] = &[
         ty: "bool | string",
         default: ConfigValue::Str("none"),
         min: None,
-        env: None,
         description: "Thinking level, with the same values as `always_thinking`",
     },
     ConfigField {
@@ -32,39 +30,28 @@ const PROVIDER_MODEL_FIELDS: &[ConfigField] = &[
         ty: "u32",
         default: ConfigValue::Str("none"),
         min: None,
-        env: None,
         description: "Context window in tokens. Under a provider key it can only lower a model's window. See [window size](/docs/context/#window-size)",
     },
 ];
 
-type ExtraColumn = (&'static str, fn(&ConfigField) -> String);
-
 fn write_table(out: &mut String, fields: &[ConfigField]) {
-    let extra: Option<ExtraColumn> = if fields.iter().any(|f| f.env.is_some()) {
-        Some(("Env", |f| {
-            f.env.map_or("-".to_string(), |e| {
-                e.split(", ")
-                    .map(|v| format!("`{v}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-        }))
-    } else if fields.iter().any(|f| f.min.is_some()) {
-        Some(("Min", |f| f.min.map_or("-".to_string(), |v| v.to_string())))
+    let has_min = fields.iter().any(|f| f.min.is_some());
+    let (header, rule) = if has_min {
+        (" Min |", "-----|")
     } else {
-        None
+        ("", "")
     };
-
-    let (header, rule) = extra.map_or((String::new(), ""), |(name, _)| {
-        (format!(" {name} |"), "-----|")
-    });
     writeln!(out, "| Field | Type | Default |{header} Description |").unwrap();
     writeln!(out, "|-------|------|---------|{rule}-------------|").unwrap();
     for f in fields {
-        let cell = extra.map_or(String::new(), |(_, cell)| format!(" {} |", cell(f)));
+        let min = if has_min {
+            format!(" {} |", f.min.map_or("-".to_string(), |v| v.to_string()))
+        } else {
+            String::new()
+        };
         writeln!(
             out,
-            "| `{name}` | {ty} | `{default}` |{cell} {desc} |",
+            "| `{name}` | {ty} | `{default}` |{min} {desc} |",
             name = f.name,
             ty = escape_pipes(f.ty),
             default = f.default.format_default(),
@@ -350,19 +337,6 @@ fn write_instructions_section(out: &mut String) {
     .unwrap();
 }
 
-fn write_telemetry_section(out: &mut String) {
-    write_section(out, "telemetry", TelemetryConfig::FIELDS);
-    writeln!(
-        out,
-        "The Env column names the matching environment variable. For \
-         `enabled`, the exporters, `metrics_include_*`, \
-         `log_user_prompts`, `log_tool_details` and `content_max_length`, \
-         the variable wins. Every other field is passed to the OpenTelemetry SDK and wins \
-         over its variable. See [Telemetry](/docs/telemetry/).\n"
-    )
-    .unwrap();
-}
-
 fn write_tool_output_section(out: &mut String) {
     writeln!(out, "### `ui.tool_output_lines`\n").unwrap();
     writeln!(
@@ -481,7 +455,6 @@ All fields are optional. A typo in a field name is an error at startup.
     write_net_section(&mut out);
     write_trust_section(&mut out);
     write_instructions_section(&mut out);
-    write_telemetry_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(

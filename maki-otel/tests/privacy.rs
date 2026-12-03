@@ -6,9 +6,11 @@
 
 use std::time::Duration;
 
-use maki_config::TelemetryConfig;
 use maki_otel::emit::{self, ToolResult};
 use maki_otel::logs::{EVENT_TOOL_RESULT, EVENT_USER_PROMPT};
+use maki_otel::settings::{ENV_ENABLE, ENV_LOGS_EXPORTER};
+use opentelemetry_otlp::{OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_PROTOCOL};
+use opentelemetry_sdk::logs::OTEL_BLRP_SCHEDULE_DELAY;
 use serde_json::Value;
 
 mod support;
@@ -19,7 +21,7 @@ const EXPORTER_OTLP: &str = "otlp";
 const PROTOCOL_HTTP_JSON: &str = "http/json";
 /// Keeps the interval timer out of the test; the one export comes from
 /// shutdown.
-const NEVER_MS: u64 = 3_600_000;
+const NEVER_MS: &str = "3600000";
 const SESSION_ID: &str = "sess-privacy";
 /// Multi-byte on purpose: the exported length must count chars, not bytes.
 const SECRET_PROMPT: &str = "the 秘密 prompt";
@@ -45,17 +47,16 @@ fn attr<'a>(record: &'a Value, key: &str) -> Option<&'a Value> {
 
 #[test]
 fn prompt_text_and_tool_input_stay_home_by_default() {
-    support::isolate_env();
-    let (endpoint, server) = support::serve_once();
-    let config = TelemetryConfig {
-        enabled: Some(true),
-        logs_exporter: Some(EXPORTER_OTLP.to_string()),
-        protocol: Some(PROTOCOL_HTTP_JSON.to_string()),
-        endpoint: Some(endpoint),
-        logs_interval_ms: Some(NEVER_MS),
-        ..TelemetryConfig::default()
-    };
-    maki_otel::init(&config).expect("telemetry should start");
+    let (endpoint, listener) = support::bind();
+    support::set_env(&[
+        (ENV_ENABLE, "1"),
+        (ENV_LOGS_EXPORTER, EXPORTER_OTLP),
+        (OTEL_EXPORTER_OTLP_PROTOCOL, PROTOCOL_HTTP_JSON),
+        (OTEL_EXPORTER_OTLP_ENDPOINT, &endpoint),
+        (OTEL_BLRP_SCHEDULE_DELAY, NEVER_MS),
+    ]);
+    let server = support::serve_once(listener);
+    maki_otel::init().expect("telemetry should start");
     assert!(
         !maki_otel::logs_tool_details(),
         "tool details must be opt-in"
