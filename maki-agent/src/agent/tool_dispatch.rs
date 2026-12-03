@@ -58,6 +58,7 @@ const GIT_COMMIT: &str = "git commit";
 const GH_PR_CREATE: &str = "gh pr create";
 
 const ERROR_CANCELLED: &str = "cancelled";
+const NEVER_STARTED_MESSAGE: &str = "cancelled before this call started, so it did not run";
 const ERROR_TIMEOUT: &str = "timeout";
 const ERROR_DENIED: &str = "permission_denied";
 const ERROR_NOT_FOUND: &str = "not_found";
@@ -643,6 +644,16 @@ impl Route<'_> {
             Self::Mcp(..) => Cow::Borrowed(SOURCE_MCP),
             Self::ToolSearch(_) => Cow::Borrowed(TOOL_SEARCH_TOOL_NAME),
             Self::Unknown => Cow::Borrowed(SOURCE_UNKNOWN),
+        }
+    }
+
+    /// A registry tool declares it, an MCP server hints it. Every other
+    /// route runs alone, because nothing says what a call to it changes.
+    fn parallel(&self) -> bool {
+        match self {
+            Self::Native(entry) => entry.tool.parallel(),
+            Self::Mcp(mcp, qualified) => mcp.is_read_only(qualified),
+            Self::Local(_) | Self::ToolSearch(_) | Self::Unknown => false,
         }
     }
 
@@ -1353,7 +1364,17 @@ async fn execute_mcp_tool(
     )
 }
 
-/// Deduplicates doom-loop repeats, then runs remaining calls in parallel.
+/// A call the dispatcher will run, and whether it may share its slot.
+struct ModelCall {
+    id: String,
+    name: String,
+    input: Value,
+    parallel: bool,
+}
+
+/// Deduplicates doom-loop repeats, then runs the remaining calls in the
+/// model's order. Neighbouring calls to parallel tools run together, every
+/// other call runs alone, so a call never races the one it was issued after.
 /// `true` when one of them moved to the background.
 pub(super) async fn process_tool_calls(
     response: maki_providers::StreamResponse,
@@ -1378,7 +1399,7 @@ pub(super) async fn process_tool_calls(
     history.push(response.message);
 
     let mut immediate_errors: Vec<ToolDoneEvent> = Vec::new();
-    let mut runnable: Vec<(String, String, Value)> = Vec::new();
+    let mut runnable: Vec<ModelCall> = Vec::new();
 
     for (id, name, input, input_error) in tool_uses {
         if recent_calls.is_doom_loop(&name, &input) {
@@ -1402,7 +1423,12 @@ pub(super) async fn process_tool_calls(
                 input_preview = %crate::tools::schema::preview(&input.to_string()),
                 "parsing tool call"
             );
-            runnable.push((id, name.clone(), input.clone()));
+            runnable.push(ModelCall {
+                parallel: resolve(ctx, &name).route.parallel(),
+                id,
+                name: name.clone(),
+                input: input.clone(),
+            });
         }
         recent_calls.record(name, &input);
     }
@@ -1411,41 +1437,54 @@ pub(super) async fn process_tool_calls(
         event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
-    let mut ids = Vec::with_capacity(runnable.len());
-    let mut calls = Vec::with_capacity(runnable.len());
-    for (id, name, input) in runnable {
-        let event_tx_clone = ctx.event_tx.clone();
-        let scope = Arc::new(CallScope::new(id.clone(), &ctx.cancel));
-        let tool_ctx = ToolContext {
-            tool_use_id: Some(id.clone()),
-            call_instructions: CallInstructions::default(),
-            cancel: scope.cancel().clone(),
-            call: Some(Arc::clone(&scope)),
-            ..ctx.clone()
-        };
-        let guard = CallGuard::new(scope);
-        ids.push(id.clone());
-        // Abort on drop, so a run that ends mid-turn takes its calls with it.
-        calls.push(AbortOnDropHandle::new(tokio::spawn(async move {
-            let _guard = guard;
-            let done = run(id, &name, &input, &tool_ctx, CallOrigin::Model).await;
-            event_tx_clone.try_send(AgentEvent::ToolDone(Box::new(done.clone())));
-            done
-        })));
-    }
-
-    // In the order the model issued the calls, whatever order they finished in.
-    let results: Vec<ToolDoneEvent> = join_all(calls)
-        .await
-        .into_iter()
-        .zip(ids)
-        .map(|(joined, id)| {
+    let mut results: Vec<ToolDoneEvent> = Vec::with_capacity(runnable.len());
+    for group in runnable.chunk_by(|a, b| a.parallel && b.parallel) {
+        // A call that waited its turn must not start once the run is over.
+        if ctx.cancel.is_cancelled() {
+            for call in group {
+                let done = ToolDoneEvent::new(
+                    call.id.clone(),
+                    Arc::from(call.name.as_str()),
+                    ToolOutput::Plain(NEVER_STARTED_MESSAGE.into()),
+                    true,
+                );
+                event_tx.try_send(AgentEvent::ToolDone(Box::new(done.clone())));
+                results.push(done);
+            }
+            continue;
+        }
+        let calls = group.iter().map(|call| {
+            let (id, name, input) = (call.id.clone(), call.name.clone(), call.input.clone());
+            let event_tx = ctx.event_tx.clone();
+            let scope = Arc::new(CallScope::new(id.clone(), &ctx.cancel));
+            let tool_ctx = ToolContext {
+                tool_use_id: Some(id.clone()),
+                call_instructions: CallInstructions::default(),
+                cancel: scope.cancel().clone(),
+                call: Some(Arc::clone(&scope)),
+                ..ctx.clone()
+            };
+            let guard = CallGuard::new(scope);
+            // Abort on drop, so a run that ends mid-turn takes its calls with it.
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                let _guard = guard;
+                let done = run(id, &name, &input, &tool_ctx, CallOrigin::Model).await;
+                event_tx.try_send(AgentEvent::ToolDone(Box::new(done.clone())));
+                done
+            }))
+        });
+        // In the order the model issued the calls, whatever order they finished in.
+        let joined = join_all(calls).await;
+        results.extend(joined.into_iter().zip(group).map(|(joined, call)| {
             joined.unwrap_or_else(|e| {
                 error!(error = %e, "tool task panicked");
-                ToolDoneEvent::error(id, format!("internal error: tool panicked: {e}"))
+                ToolDoneEvent::error(
+                    call.id.clone(),
+                    format!("internal error: tool panicked: {e}"),
+                )
             })
-        })
-        .collect();
+        }));
+    }
 
     let moved = results.iter().any(|done| done.backgrounded);
     let mut all_results = results;
@@ -1537,7 +1576,7 @@ mod tests {
     use std::pin::pin;
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::FutureExt;
     use maki_config::project::{self, TrustMode};
@@ -3617,7 +3656,7 @@ mod tests {
         ids: &[&str],
         run: CancelToken,
         on_call: impl Fn(&ToolContext) + Send + Sync + 'static,
-    ) -> Vec<CallView> {
+    ) -> (Vec<CallView>, Message) {
         let (tx, _rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
         let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
@@ -3638,16 +3677,18 @@ mod tests {
             }),
         )]));
 
+        let mut history = History::new(Vec::new());
         process_tool_calls(
             probe_turn(ids),
             &mut RecentCalls::new(),
-            &mut History::new(Vec::new()),
+            &mut history,
             &event_tx,
             &ctx,
         )
         .await
         .unwrap();
-        std::mem::take(&mut *views.lock().unwrap())
+        let results = history.as_slice().last().unwrap().clone();
+        (std::mem::take(&mut *views.lock().unwrap()), results)
     }
 
     fn malformed_response() -> StreamResponse {
@@ -3738,9 +3779,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_calls_each_get_their_own_scope_and_token_that_ends_with_the_call() {
+    async fn calls_each_get_their_own_scope_and_token_that_ends_with_the_call() {
         let (_run_trigger, run) = CancelToken::new();
-        let views = run_turn(&PARALLEL_IDS, run.clone(), |_| {}).await;
+        let (views, _) = run_turn(&PARALLEL_IDS, run.clone(), |_| {}).await;
 
         assert_eq!(views.len(), PARALLEL_IDS.len());
         for view in &views {
@@ -3817,11 +3858,162 @@ mod tests {
         assert!(answers[1].2.contains(PANIC_MESSAGE), "{}", answers[1].2);
     }
 
+    const PARALLEL_PROBE: &str = "parallel_probe";
+    const SERIAL_PROBE: &str = "serial_probe";
+    const YIELDS_FIELD: &str = "yields";
+
+    /// Counts how many of its calls are inside `execute` at once. A call
+    /// yields `yields` times, so an earlier call can be made to finish last.
+    #[derive(Clone)]
+    struct OverlapProbe {
+        name: &'static str,
+        yields: u64,
+        running: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    impl ToolInvocation for OverlapProbe {
+        fn start_header(&self) -> HeaderFuture {
+            HeaderFuture::Ready(HeaderResult::plain(self.name.into()))
+        }
+        fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
+            Box::pin(async move {
+                let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(running, Ordering::SeqCst);
+                for _ in 0..self.yields {
+                    tokio::task::yield_now().await;
+                }
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(String::new().into())))
+            })
+        }
+    }
+
+    impl Tool for OverlapProbe {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self, _ctx: &DescriptionContext) -> std::borrow::Cow<'_, str> {
+            self.name.into()
+        }
+        fn schema(&self) -> Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn parallel(&self) -> bool {
+            self.name == PARALLEL_PROBE
+        }
+        fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            Ok(Box::new(Self {
+                yields: input[YIELDS_FIELD].as_u64().unwrap_or_default(),
+                ..self.clone()
+            }))
+        }
+    }
+
+    #[test_case(&[PARALLEL_PROBE, PARALLEL_PROBE],               2 ; "parallel_tools_overlap")]
+    #[test_case(&[SERIAL_PROBE, SERIAL_PROBE],                   1 ; "serial_tools_take_turns")]
+    #[test_case(&[SERIAL_PROBE, PARALLEL_PROBE],                 1 ; "a_parallel_call_waits_for_the_serial_one_before_it")]
+    #[test_case(&[PARALLEL_PROBE, SERIAL_PROBE, PARALLEL_PROBE], 1 ; "a_serial_call_splits_the_parallel_ones_around_it")]
+    #[test_case(&[SERIAL_PROBE, PARALLEL_PROBE, PARALLEL_PROBE], 2 ; "parallel_calls_after_a_serial_one_overlap")]
+    #[tokio::test]
+    async fn only_neighbouring_parallel_tools_overlap(turn: &[&str], expected_peak: usize) {
+        let (tx, _rx) = unbounded_channel::<Envelope>();
+        let event_tx = EventSender::new(tx, 0);
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        let (running, peak) = (Arc::default(), Arc::<AtomicUsize>::default());
+        let registry = ToolRegistry::new();
+        for name in [PARALLEL_PROBE, SERIAL_PROBE] {
+            register(
+                &registry,
+                Arc::new(OverlapProbe {
+                    name,
+                    yields: 0,
+                    running: Arc::clone(&running),
+                    peak: Arc::clone(&peak),
+                }),
+            );
+        }
+        ctx.registry = Arc::new(registry);
+        let response = StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: turn
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tool)| {
+                        ContentBlock::tool_use(
+                            i.to_string(),
+                            *tool,
+                            json!({ YIELDS_FIELD: turn.len() - i }),
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut history = History::new(Vec::new());
+        process_tool_calls(
+            response,
+            &mut RecentCalls::new(),
+            &mut history,
+            &event_tx,
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(peak.load(Ordering::SeqCst), expected_peak);
+        let answered: Vec<String> = history
+            .as_slice()
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id.clone(),
+                other => panic!("not a tool result: {other:?}"),
+            })
+            .collect();
+        let issued: Vec<String> = (0..turn.len()).map(|i| i.to_string()).collect();
+        assert_eq!(answered, issued);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_starts_no_further_serial_call() {
+        let (run_trigger, run) = CancelToken::new();
+        let run_trigger = Mutex::new(Some(run_trigger));
+        let (views, results) = run_turn(&PARALLEL_IDS, run, move |_| {
+            if let Some(trigger) = run_trigger.lock().unwrap().take() {
+                trigger.cancel();
+            }
+        })
+        .await;
+
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, PARALLEL_IDS[0]);
+        let answers: Vec<(&str, &str)> = results
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } => (tool_use_id.as_str(), content.as_str()),
+                other => panic!("not a tool result: {other:?}"),
+            })
+            .collect();
+        assert_eq!(answers.len(), PARALLEL_IDS.len());
+        assert_eq!(answers[1], (PARALLEL_IDS[1], NEVER_STARTED_MESSAGE));
+    }
+
     #[tokio::test]
     async fn cancelling_the_run_cancels_an_unmoved_call() {
         let (run_trigger, run) = CancelToken::new();
         let run_trigger = Mutex::new(Some(run_trigger));
-        let views = run_turn(&PARALLEL_IDS[..1], run, move |_| {
+        let (views, _) = run_turn(&PARALLEL_IDS[..1], run, move |_| {
             if let Some(trigger) = run_trigger.lock().unwrap().take() {
                 trigger.cancel();
             }
