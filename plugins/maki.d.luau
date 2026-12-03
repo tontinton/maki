@@ -232,6 +232,8 @@ declare maki: {
     input_submit: @checked (opts: any) -> (boolean?, string?),
     chat_item: @checked (opts: any) -> (),
     status_segment: @checked (opts: any) -> (),
+    transcript_positions: @checked () -> (any, string?),
+    highlight_transcript: @checked (line: number, duration_ms: number, style: string) -> (boolean?, string?),
   },
   uv: {
     cwd: @checked () -> (string?),
