@@ -493,6 +493,22 @@ case("replace_lines_refuses_stale_line_numbers", function()
   has(range_first, "out of range")
 end)
 
+case("replace_lines_mismatch_shows_where_long_lines_differ", function()
+  local shared = "- [ ] `ci/affected.sh` treats any `Cargo.lock` change"
+  local content = shared .. " as affecting everything\n" .. shared .. " às affecting nothing\n"
+
+  local _, prefix = replace_lines(content, 1, 1, "XXX", shared)
+  has(prefix, 'line 1 is "…` change as affecting everything", not "…` change"')
+  has(prefix, "only the start of that line")
+
+  local _, later = replace_lines(content, 1, 1, "XXX", shared .. " as affecting nothing")
+  has(later, 'is "…fecting everything", not "…fecting nothing"')
+  has(later, STALE_MSG)
+
+  local _, inside_a_char = replace_lines(content, 2, 2, "XXX", shared .. " ás affecting nothing")
+  has(inside_a_char, 'is "… change às affecting nothing", not "… change ás affecting nothing"')
+end)
+
 case("replace_lines_insert_mode", function()
   local content = "aaa\nbbb\nccc\n"
 
