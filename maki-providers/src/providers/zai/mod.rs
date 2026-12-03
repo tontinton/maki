@@ -33,7 +33,7 @@ const CODING_MODEL: &str = "zai/glm-5.4";
 const LOGIN_URL: &str = "https://z.ai/manage-apikey/apikey-list";
 const MAX_TOKENS_FIELD: &str = "max_tokens";
 const AUTH_NOTE: &str = "(shared across both endpoints)";
-const MODELS_NOTE: &str = "The model list comes from the `/models` endpoint of the plan you log in with, so a model Z.AI adds shows up without a Maki update. A model missing from the table above reads its limits, vision and rates from models.dev, and its tier from the closest row (`glm-5.5` is strong like `glm-5`). The coding plan's models.dev entry lends limits and vision to a model only that plan serves so far, and never its zero rates.";
+const MODELS_NOTE: &str = "The model list comes from the `/models` endpoint of the plan you log in with, so a model Z.AI adds shows up without a Maki update. A model missing from the table above reads its limits, vision and rates from models.dev, and its tier from the closest row (`glm-5.5` is strong like `glm-5`). A `glm-5.x` the table never named gets the `glm-5.` row's limits; anything newer gets the provider defaults (1M context, 131k output). Tiers still come from the closest row, and a release stays unpriced - unknown, never free - until models.dev prices it. The coding plan's models.dev entry lends limits and vision to a model only that plan serves so far, and never its zero rates.";
 
 static CONFIG_STANDARD: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(SLUG),
@@ -80,8 +80,8 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     thinking_fields_fallback: |_| None,
     accepts_arbitrary_models: false,
     catalog_is_authoritative: false,
-    fallback_max_output: Some(16_000),
-    fallback_context_window: 128_000,
+    fallback_max_output: Some(131_072),
+    fallback_context_window: 1_000_000,
     models_toml: include_str!("../../../models/zai.toml"),
     pricing_schedule: None,
     build: Build::Native(Native {
@@ -324,8 +324,9 @@ mod tests {
 
     const LONG_CONTEXT: u32 = 1_000_000;
     const GLM_5_CONTEXT: u32 = 200_000;
-    const UNCURATED_TEXT_MODEL: &str = "glm-5.5";
-    const UNCURATED_VISION_MODEL: &str = "glm-5.5-flash";
+    /// No curated prefix covers either, so only models.dev can answer.
+    const UNCURATED_TEXT_MODEL: &str = "glm-6";
+    const UNCURATED_VISION_MODEL: &str = "glm-6-flash";
     const UNCURATED_TEXT_CONTEXT: u32 = 256_000;
     const UNCURATED_OUTPUT: u32 = 64_000;
 
@@ -379,9 +380,27 @@ mod tests {
         assert_eq!(model.max_output_tokens, Some(UNCURATED_OUTPUT));
         assert_eq!(model.supports_vision(), vision);
         assert!(
-            !model.pricing.is_zero(),
-            "a prepaid plan's zero is not a rate"
+            model.pricing.is_zero() && model.free().is_none(),
+            "a prepaid plan's zeros price nothing: unknown, not free"
         );
+    }
+
+    /// The regression GLM-5.4 was released into: a model neither the table nor
+    /// models.dev names matched `glm-5` by prefix and took its 200k window and
+    /// would have taken nothing for output, while every GLM that shipped after
+    /// it holds 1M and 131k. The `glm-5.` row covers the next minor, and the
+    /// raised defaults cover the next major.
+    #[test_case("glm-5.5", 1_000_000, Some(131_072) ; "next_minor_reads_the_glm_5_row")]
+    #[test_case("glm-6", 1_000_000, Some(131_072)   ; "next_major_reads_the_defaults")]
+    fn a_release_no_table_names_keeps_the_long_window(
+        id: &str,
+        expected_window: u32,
+        expected_output: Option<u32>,
+    ) {
+        let mut model = Model::from_spec(&format!("{SLUG}/{id}")).unwrap();
+        adjust_model(&mut model);
+        assert_eq!(model.context_window, expected_window);
+        assert_eq!(model.max_output_tokens, expected_output);
     }
 
     fn uncurated_plan_catalog() -> String {
