@@ -63,7 +63,7 @@ const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
 const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
-const NOTICE_DETAIL_DIM: f32 = 0.7;
+const NOTICE_DETAIL_DIM: f32 = 0.25;
 /// What a click in the transcript asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
