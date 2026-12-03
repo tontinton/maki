@@ -6423,7 +6423,7 @@ mod tests {
     use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
-    use crate::jobs::JobSpec;
+    use crate::jobs::{JobSpec, STDIN_QUEUE_BYTES};
     use crate::loader::HOST_RUNTIME;
     use futures::FutureExt;
     use maki_agent::cancel::CancelTrigger;
@@ -6550,6 +6550,7 @@ mod tests {
         Waiting,
         HighlightWait,
         Painter,
+        WaitingSend,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6576,6 +6577,7 @@ mod tests {
     #[test_case(LuaOwned::Waiting ; "waiting")]
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
     #[test_case(LuaOwned::Painter ; "painter")]
+    #[test_case(LuaOwned::WaitingSend ; "waiting_send")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6674,6 +6676,38 @@ mod tests {
                 );
                 owed.paint();
                 assert_eq!(changes.load(Ordering::SeqCst), 1, "the frame still lands");
+            }
+            LuaOwned::WaitingSend => {
+                let id = with_jobs(&lua, |store| {
+                    store.start(JobSpec {
+                        pipe_stdin: true,
+                        ..JobSpec::new(JobOwner::Task(1), SLEEPING_JOB)
+                    })
+                })
+                .unwrap();
+                let writer = || {
+                    with_jobs(&lua, |store| store.stdin_writer(id, Some(1), TEST_PLUGIN)).unwrap()
+                };
+                let room_for_one_empty_send = vec![0; STDIN_QUEUE_BYTES - 2 * size_of::<Vec<u8>>()];
+                assert!(
+                    HOST_RUNTIME
+                        .block_on(writer().send(room_for_one_empty_send))
+                        .is_ok()
+                );
+                let blocked = writer();
+                let mut sending = Box::pin(async move { blocked.send(vec![1]).await });
+                assert!(
+                    sending.as_mut().now_or_never().is_none(),
+                    "the send must wait for room before the collector drops it"
+                );
+
+                drop_in_collector(&lua, sending);
+
+                assert_eq!(
+                    writer().send(Vec::new()).now_or_never(),
+                    Some(Ok(0)),
+                    "the dropped send must hand back its place and the room it held"
+                );
             }
             LuaOwned::HighlightWait => {
                 let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
