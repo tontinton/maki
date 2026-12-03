@@ -1118,6 +1118,15 @@ const ADAPTIVE_SINCE_OPUS: (u32, u32) = (4, 7);
 const THINKS_BY_DEFAULT_SINCE: (u32, u32) = (5, 0);
 const GEMINI_LEVEL_SINCE: u32 = 3;
 const OPUS: &str = "opus";
+/// First version per family that writes progress updates between tool calls.
+/// Others get `summarized`: under `updates` their reasoning comes back empty
+/// with nothing in its place.
+const PROGRESS_UPDATES_SINCE: [(&str, (u32, u32)); 4] = [
+    (OPUS, (5, 5)),
+    ("sonnet", (5, 5)),
+    ("fable", (5, 0)),
+    ("mythos", (5, 1)),
+];
 const CLAUDE: &str = "claude";
 const GEMINI: &str = "gemini";
 const LATEST: &str = "latest";
@@ -1162,6 +1171,14 @@ fn requires_adaptive(model_id: &str) -> bool {
             ADAPTIVE_SINCE
         };
         version >= since
+    })
+}
+
+fn writes_progress_updates(model_id: &str) -> bool {
+    claude_version(model_id).is_some_and(|(family, version)| {
+        PROGRESS_UPDATES_SINCE
+            .iter()
+            .any(|(since_family, since)| family == *since_family && version >= *since)
     })
 }
 
@@ -1610,8 +1627,8 @@ impl ThinkingConfig {
             // empty and tool calls pop up out of nowhere in the UI. Asking for
             // the summary back costs nothing: thinking tokens bill the same.
             let display = match display {
-                ThinkingDisplay::Summarized => "summarized",
-                ThinkingDisplay::Updates => "updates",
+                ThinkingDisplay::Updates if writes_progress_updates(&model.id) => "updates",
+                ThinkingDisplay::Updates | ThinkingDisplay::Summarized => "summarized",
             };
             body["thinking"] = json!({"type": "adaptive", "display": display});
             if let Some(effort) = self.effort_str(&dialect::ANTHROPIC_ADAPTIVE, model) {
@@ -2820,6 +2837,7 @@ mod tests {
     }
 
     #[test_case(ThinkingConfig::Adaptive, "claude-opus-5.5", json!({"thinking": {"type": "adaptive", "display": "updates"}}) ; "adaptive_model_asks_for_updates")]
+    #[test_case(ThinkingConfig::Adaptive, "claude-haiku-5-5", json!({"thinking": {"type": "adaptive", "display": "summarized"}}) ; "model_without_updates_keeps_summaries")]
     #[test_case(ThinkingConfig::Budget(2048), "claude-opus-4-5", json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}) ; "legacy_model_ignores_display")]
     fn thinking_apply_to_body_updates(config: ThinkingConfig, model_id: &str, expected: Value) {
         let mut body = json!({});
@@ -2844,6 +2862,19 @@ mod tests {
     #[test_case("gpt-5", None ; "not_claude")]
     fn claude_version_parses(model_id: &str, expected: Option<(&str, (u32, u32))>) {
         assert_eq!(claude_version(model_id), expected);
+    }
+
+    #[test_case("claude-opus-5-5", true ; "opus_5_5")]
+    #[test_case("claude-opus-6", true ; "later_opus")]
+    #[test_case("claude-sonnet-5-5", true ; "sonnet_5_5")]
+    #[test_case("claude-fable-5", true ; "fable_5")]
+    #[test_case("claude-mythos-5-1", true ; "mythos_5_1")]
+    #[test_case("claude-opus-5", false ; "opus_5")]
+    #[test_case("claude-mythos-5", false ; "mythos_5")]
+    #[test_case("claude-haiku-5-5", false ; "haiku_5_5")]
+    #[test_case("claude-mythos-preview", false ; "mythos_preview")]
+    fn writes_progress_updates_by_version(model_id: &str, expected: bool) {
+        assert_eq!(writes_progress_updates(model_id), expected);
     }
 
     const TRIMMED_TURN: u32 = 8_192;
