@@ -428,35 +428,12 @@ local function simple_import(node, source, prefixes, sep)
   return new_import_entry(node, { simple_import_path(get_text(node, source), prefixes, sep) })
 end
 
-local function extract_fields_truncated(body, source, field_kinds, format_fn)
-  if type(field_kinds) == "string" then
-    field_kinds = { field_kinds }
-  end
-  local fields = {}
-  local total = 0
-  for _, child in ipairs(body:children()) do
-    if table.find(field_kinds, child:type()) then
-      total = total + 1
-      if total <= FIELD_TRUNCATE_THRESHOLD then
-        fields[#fields + 1] = format_fn(child, source)
-      end
-    end
-  end
-  if total > FIELD_TRUNCATE_THRESHOLD then
-    fields[#fields + 1] = truncated_msg(total)
-  end
-  return fields
-end
-
 -- Module-level docs (like //! in Rust) sit before any real item.
 -- We collect them as a range and stop at the first non-doc node.
-local function detect_module_doc(root, source, is_module_doc_fn, is_attr_fn)
-  if not is_module_doc_fn then
-    return nil
-  end
+local function detect_module_doc(root, is_module_doc, is_attr)
   local start_line, end_line_val
   for _, child in ipairs(root:children()) do
-    if is_module_doc_fn(child, source) then
+    if is_module_doc(child) then
       local l = line_start(child)
       if not start_line then
         start_line = l
@@ -469,7 +446,7 @@ local function detect_module_doc(root, source, is_module_doc_fn, is_attr_fn)
         el = er + 1
       end
       end_line_val = el
-    elseif not (is_attr_fn and is_attr_fn(child)) and not child:extra() then
+    elseif not is_attr(child) and not child:extra() then
       break
     end
   end
@@ -700,70 +677,9 @@ local function format_skeleton(entries, test_lines, module_doc, import_sep)
   return table.concat(out, "\n") .. "\n", meta
 end
 
-local function prefixed(vis, rest)
-  if vis == "" then
-    return rest
-  end
-  return vis .. " " .. rest
-end
-
-local function extract_enum_variants(body, source, variant_kind)
-  local values = {}
-  for _, child in ipairs(body:children()) do
-    if child:type() == variant_kind then
-      local name_node = child:field("name")[1]
-      local name = name_node and get_text(name_node, source) or "_"
-      values[#values + 1] = name
-    end
-  end
-  return values
-end
-
-local function extract_body_members(body, source, rules)
-  local members = {}
-  local field_counts = {}
-  for _, child in ipairs(body:children()) do
-    local kind = child:type()
-    local rule = nil
-    for _, r in ipairs(rules) do
-      if r.kind == kind then
-        rule = r
-        break
-      end
-    end
-    if rule then
-      if rule.handler == "method" then
-        local sig = rule.fn(child, source)
-        if sig then
-          local lr = format_range(line_start(child), line_end(child))
-          members[#members + 1] = ranged(sig, lr)
-        end
-      elseif rule.handler == "field" then
-        local counter = rule.counter or kind
-        field_counts[counter] = (field_counts[counter] or 0) + 1
-        if field_counts[counter] <= FIELD_TRUNCATE_THRESHOLD then
-          local text = rule.fn(child, source)
-          local lr = format_range(line_start(child), line_end(child))
-          members[#members + 1] = ranged(text, lr)
-        end
-      end
-    end
-  end
-  for _, count in pairs(field_counts) do
-    if count > FIELD_TRUNCATE_THRESHOLD then
-      members[#members + 1] = truncated_msg(count)
-    end
-  end
-  return members
-end
-
 local U = {
-  prefixed = prefixed,
-  extract_enum_variants = extract_enum_variants,
-  extract_body_members = extract_body_members,
   SECTION = SECTION,
   FIELD_TRUNCATE_THRESHOLD = FIELD_TRUNCATE_THRESHOLD,
-  CHILD_BRIEF = CHILD_BRIEF,
   get_text = get_text,
   line_start = line_start,
   line_end = line_end,
@@ -777,7 +693,6 @@ local U = {
   expand_import = expand_import,
   format_range = format_range,
   ranged = ranged,
-  extract_fields_truncated = extract_fields_truncated,
   format_skeleton = format_skeleton,
 }
 
@@ -1133,45 +1048,37 @@ local function default_extract(lang, parser, source, root)
   local entries = {}
   local test_lines = {}
 
-  local queried, marked
-  if lang.query then
-    queried, marked = query_entries(lang, parser, source, root)
-  end
-  -- A query marks these nodes itself, a hand-written extractor has a hook.
-  local function marks(kind, hook)
-    return marked and function(node)
+  local queried, marked = query_entries(lang, parser, source, root)
+  local function marks(kind)
+    return function(node)
       return marked[kind][node:id()]
-    end or hook
+    end
   end
-  local is_doc = marks(DOC, lang.is_doc_comment)
-  local is_attr = marks(ATTRIBUTE_NODE, lang.is_attr)
+  local is_doc = marks(DOC)
+  local is_attr = marks(ATTRIBUTE_NODE)
   local is_test = lang.is_test_node
   local next_queried = 1
   local attrs, doc_start = {}, nil
 
   for _, child in ipairs(root:children()) do
-    local extracted
-    if queried then
-      extracted = {}
-      local _, _, _, _, _, last = child:range(true)
-      while queried[next_queried] and queried[next_queried].first < last do
-        extracted[#extracted + 1] = queried[next_queried].entry
-        next_queried = next_queried + 1
-      end
+    local extracted = {}
+    local _, _, _, _, _, last = child:range(true)
+    while queried[next_queried] and queried[next_queried].first < last do
+      extracted[#extracted + 1] = queried[next_queried].entry
+      next_queried = next_queried + 1
     end
     -- Attributes and doc comments get attached to the next real item instead:
     -- the attributes right in front of it, and the line its doc comments
     -- start at, so the line range covers the full annotated item.
-    if is_attr and is_attr(child) then
+    if is_attr(child) then
       attrs[#attrs + 1] = child
-    elseif is_doc and is_doc(child, source) then
+    elseif is_doc(child) then
       attrs = {}
       doc_start = doc_start or line_start(child)
     else
       if is_test and is_test(child, source, attrs) then
         test_lines[#test_lines + 1] = line_start(child)
       else
-        extracted = extracted or lang.extract_nodes(child, source, attrs)
         for i, entry in ipairs(extracted) do
           if entry.shows_attrs then
             entry.attrs = matching_attrs(attrs, source, lang.shown_attrs)
@@ -1186,7 +1093,7 @@ local function default_extract(lang, parser, source, root)
     end
   end
 
-  local module_doc = detect_module_doc(root, source, marks(MODULE_DOC, lang.is_module_doc), is_attr)
+  local module_doc = detect_module_doc(root, marks(MODULE_DOC), is_attr)
   return format_skeleton(entries, test_lines, module_doc, lang.import_separator)
 end
 
@@ -1195,12 +1102,9 @@ local function validate_lang(name, lang)
     assert(type(lang.extract) == "function", name .. ": extract must be a function")
     return
   end
-  assert(
-    type(lang.query) == "string" or type(lang.extract_nodes) == "function",
-    name .. ": missing query or extract_nodes"
-  )
+  assert(type(lang.query) == "string", name .. ": missing query or extract")
   assert(type(lang.import_separator) == "string", name .. ": missing import_separator")
-  for _, opt in ipairs({ "is_doc_comment", "is_module_doc", "is_attr", "is_test_node", "validate_root" }) do
+  for _, opt in ipairs({ "is_test_node", "validate_root" }) do
     local v = lang[opt]
     assert(v == nil or type(v) == "function", name .. ": " .. opt .. " must be nil or function")
   end
