@@ -561,7 +561,11 @@ struct ChunkChoice {
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "cache_creation_tokens",
+        alias = "cache_creation_input_tokens"
+    )]
     cache_write_tokens: u64,
 }
 
@@ -705,33 +709,6 @@ pub(crate) fn assistant_response(
     }
 }
 
-/// Cache writes are already inside `prompt_tokens`. If we only subtract
-/// cache reads, those writes get billed as fresh input, which is cheaper
-/// than a write on models that price them separately.
-fn token_usage_from_chunk(
-    u: ChunkUsage,
-    usage_cost: bool,
-    copilot_usage: Option<&Value>,
-) -> TokenUsage {
-    let (cached, cache_creation) = u
-        .prompt_tokens_details
-        .map_or((0, 0), |d| (d.cached_tokens, d.cache_write_tokens));
-    let cached = cached.max(u.prompt_cache_hit_tokens);
-    TokenUsage {
-        input: u
-            .prompt_tokens
-            .saturating_sub(cached)
-            .saturating_sub(cache_creation),
-        output: u.completion_tokens,
-        cache_read: cached,
-        cache_creation,
-        cost: u
-            .cost
-            .filter(|_| usage_cost)
-            .or_else(|| copilot_usage.and_then(copilot_usd)),
-    }
-}
-
 pub async fn parse_sse(
     mut events: SseBody,
     event_tx: &UnboundedSender<ProviderEvent>,
@@ -767,7 +744,23 @@ pub async fn parse_sse(
         };
 
         if let Some(u) = chunk.usage {
-            usage = token_usage_from_chunk(u, usage_cost, chunk.copilot_usage.as_ref());
+            let (cached, cache_creation) = u
+                .prompt_tokens_details
+                .map_or((0, 0), |d| (d.cached_tokens, d.cache_write_tokens));
+            let cached = cached.max(u.prompt_cache_hit_tokens);
+            usage = TokenUsage {
+                input: u
+                    .prompt_tokens
+                    .saturating_sub(cached)
+                    .saturating_sub(cache_creation),
+                output: u.completion_tokens,
+                cache_read: cached,
+                cache_creation,
+                cost: u
+                    .cost
+                    .filter(|_| usage_cost)
+                    .or_else(|| chunk.copilot_usage.as_ref().and_then(copilot_usd)),
+            };
         }
 
         let Some(choice) = chunk.choices.into_iter().next() else {
@@ -1012,11 +1005,14 @@ data: [DONE]\n\n";
         assert_eq!(resp.usage.output, 10);
     }
 
-    /// Cache writes live in `prompt_tokens` next to cache reads. Billing them
-    /// as fresh input understates the bill when writes cost more than input.
+    #[test_case("cache_write_tokens" ; "canonical")]
+    #[test_case("cache_creation_tokens" ; "cache_creation_tokens")]
+    #[test_case("cache_creation_input_tokens" ; "cache_creation_input_tokens")]
     #[tokio::test]
-    async fn parse_sse_cache_writes_are_not_fresh_input() {
-        let sse = "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":292765,\"completion_tokens\":6080,\"prompt_tokens_details\":{\"cached_tokens\":250368,\"cache_write_tokens\":42304}}}\n\ndata: [DONE]\n\n";
+    async fn parse_sse_cache_writes_are_not_fresh_input(write_field: &str) {
+        let sse = format!(
+            "data: {{\"choices\":[{{\"finish_reason\":\"stop\",\"delta\":{{}}}}],\"usage\":{{\"prompt_tokens\":292765,\"completion_tokens\":6080,\"prompt_tokens_details\":{{\"cached_tokens\":250368,\"{write_field}\":42304}}}}}}\n\ndata: [DONE]\n\n"
+        );
 
         let (tx, _rx) = unbounded_channel();
         let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
