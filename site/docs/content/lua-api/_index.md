@@ -2791,6 +2791,9 @@ Requires the `run` [plugin permission](#plugin-permissions).
   - `stdout` (`string|false?`) append stdout to this path, or `false` to
     discard it.
   - `stderr` (`string|false?`) same for stderr; both may name one path.
+  - `stdin` (`string?`) `"pipe"` to write to the job with `chansend`.
+    Defaults to `"null"`, no input. Neovim defaults to `"pipe"`, but a
+    job that reads an open pipe with no data hangs.
   - `scope` (`string|table?`) job lifetime. `"task"` (default) ends the job
     with the current call. `"plugin"` keeps it alive until the plugin
     unloads or reloads. `{ session = "<id>" }` keeps it alive until that
@@ -3046,6 +3049,78 @@ local id = maki.fn.jobfind("log-tail")
 if not id then
   id = maki.fn.jobstart("tail -F /tmp/log", { name = "log-tail", scope = "plugin" })
 end
+```
+
+---
+
+### `maki.fn.chansend()` {#maki-fn-chansend}
+
+```lua
+maki.fn.chansend({job_id}, {data})
+```
+
+Write {data} to job {job_id}'s stdin. Start the job with `stdin = "pipe"`.
+Unlike `vim.fn.chansend`, an error returns nil and a message instead of 0.
+List items use newline separators. A newline inside an item becomes NUL.
+The final item has no newline suffix.
+
+Each call is written whole, so two calls never mix. `chansend` never
+yields: data the job has not read yet waits in a queue. Once about 16 MiB
+waits, the queue is full, and `chansend` returns nil and an error and
+queues nothing. Send it again after the job reads.
+
+You can call it in a `maki.async.on_cancel` hook. Give the job a `plugin`
+or `session` scope for that, because a task job is killed with its task.
+
+The job's output still arrives as lines, also when you send raw bytes.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{data}` (`string|integer|table`) Text to write, a number, or a list of
+  strings and numbers.
+
+**Returns:** (`integer?`, `string?`) Bytes accepted, or nil and an error.
+
+**Example:**
+
+```lua
+local id = maki.fn.jobstart({ "cat" }, { stdin = "pipe" })
+maki.fn.chansend(id, "hello\n")
+maki.fn.chanclose(id, "stdin")
+maki.fn.jobwait(id)
+```
+
+---
+
+### `maki.fn.chanclose()` {#maki-fn-chanclose}
+
+```lua
+maki.fn.chanclose({job_id}, {stream})
+```
+
+Close job {job_id}'s stdin, so the job reads end of file once it has read
+what `chansend` queued. Like `vim.fn.chanclose`, but only for the
+`"stdin"` stream: without a stream, Neovim closes every stream, while this
+closes stdin. The {stream} argument is kept, so a call written for Neovim
+works unchanged. A later `chansend` answers the no-pipe error.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{stream}` (`string?`) `"stdin"`, which is also the default. Any other
+  stream throws.
+
+**Returns:** (`integer?`, `string?`) `1`, as Neovim returns, or nil and an error.
+
+**Example:**
+
+```lua
+maki.fn.chanclose(id, "stdin")
 ```
 
 ---
