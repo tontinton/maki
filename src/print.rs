@@ -415,6 +415,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         match event {
             AgentEvent::TextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ProgressUpdate { .. }
             | AgentEvent::ToolPending { .. }
             | AgentEvent::ToolStart(_)
             | AgentEvent::ToolOutput { .. }

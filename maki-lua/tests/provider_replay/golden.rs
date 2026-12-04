@@ -422,7 +422,7 @@ impl Replay {
             &tx,
             RequestOptions {
                 thinking: turn.thinking.into(),
-                fast: false,
+                ..Default::default()
             },
             turn.session.as_ref(),
         ));

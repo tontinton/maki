@@ -290,6 +290,12 @@ impl MessagesPanel {
         self.streaming_text.push(text);
     }
 
+    pub fn progress_update(&mut self, text: String) {
+        self.flush();
+        self.messages
+            .push(DisplayMessage::new(DisplayRole::Assistant, text));
+    }
+
     pub fn tool_pending(&mut self, id: String, name: &str) {
         self.flush();
         let role = DisplayRole::Tool(Box::new(ToolRole {

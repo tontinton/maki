@@ -43,7 +43,9 @@ use maki_agent::{
     ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
-use maki_config::{Effect, PermissionRule, PermissionsConfig, PluginsConfig, ToolKey, UiConfig};
+use maki_config::{
+    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
+};
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
@@ -4850,6 +4852,7 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     let opts = RequestOptions {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
+        ..Default::default()
     };
     let mut info = subagent_info(TASK_ID, "research");
     info.opts = Some(opts);
@@ -11505,6 +11508,7 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
                 thinking: "ignored".into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             },
             ContentBlock::Text { text: long },
         ],
@@ -13175,6 +13179,7 @@ const SUBAGENT_PROMPT: &str = "find the auth middleware";
 const MOVED_OPTS: RequestOptions = RequestOptions {
     thinking: ThinkingConfig::Effort(Effort::High),
     fast: true,
+    display: ThinkingDisplay::Summarized,
 };
 
 fn speak_after_the_move(app: &mut App, info: SubagentInfo) {

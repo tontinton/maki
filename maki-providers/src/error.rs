@@ -36,6 +36,7 @@ const RETRY_AFTER_HEADER: &str = "retry-after";
 /// Responses implementation spells the rejection with a different `code`, so
 /// the field is the only stable part of the answer.
 const REASONING_SUMMARY_PARAM: &str = "reasoning.summary";
+const THINKING_DISPLAY_PARAM: &str = "thinking.display";
 /// How a server refuses a body it will not take. OpenAI, Azure and LiteLLM
 /// answer 400, and servers that validate with pydantic, like vLLM, answer 422.
 /// Auth, permission, billing and routing failures have statuses of their own,
@@ -308,6 +309,12 @@ impl AgentError {
     /// <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking>
     pub fn is_thinking_unbound(&self) -> bool {
         matches!(self, Self::Api { status: 400, message, .. } if message.contains(THINKING_UNBOUND))
+    }
+
+    /// The endpoint does not take `thinking.display: "updates"`, like a
+    /// gateway that drops the beta header that enables it.
+    pub fn is_display_updates_refused(&self) -> bool {
+        matches!(self, Self::Api { status, message, .. } if BODY_REFUSED_STATUSES.contains(status) && message.contains(THINKING_DISPLAY_PARAM))
     }
 
     /// The server will not take the body as it is, and none of the narrower
@@ -926,6 +933,17 @@ mod tests {
         let err = api_msg(status, message);
         assert_eq!(err.is_thinking_unbound(), expected);
         assert!(!err.is_retryable() || status >= 500);
+    }
+
+    #[test_case(400, "thinking.display: Input should be 'summarized' or 'omitted'", true ; "invalid_value")]
+    #[test_case(422, "thinking.display: Extra inputs are not permitted", true ; "unprocessable")]
+    #[test_case(400, "messages.3.content.0.thinking.signature: invalid", false ; "other_thinking_field")]
+    #[test_case(500, "thinking.display: overloaded", false ; "server_error")]
+    fn is_display_updates_refused(status: u16, message: &str, expected: bool) {
+        assert_eq!(
+            api_msg(status, message).is_display_updates_refused(),
+            expected
+        );
     }
 
     #[test_case(400, PLAIN_MESSAGE, true             ; "bad_request")]

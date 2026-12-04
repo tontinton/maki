@@ -1106,7 +1106,7 @@ impl EventPump {
                     self.emit_stream(events)?;
                 }
             }
-            AgentEvent::ThinkingDelta { text } => {
+            AgentEvent::ThinkingDelta { text } | AgentEvent::ProgressUpdate { text } => {
                 if self.include_partial_messages {
                     let model = self.model_id();
                     let events = self.synth.thinking_delta(&model, text);
