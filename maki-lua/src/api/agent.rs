@@ -154,6 +154,7 @@ fn session_opts(
     RequestOptions {
         thinking: thinking.map_or(parent.thinking, |t| t.clamp_to(parent.thinking)),
         fast: fast.unwrap_or(parent.fast),
+        ..parent
     }
     .clamped(model)
 }
@@ -2362,7 +2363,7 @@ mod tests {
         intermediate.thinking_fields = Some(Box::new(serde_json::from_value(fields).unwrap()));
         let root = RequestOptions {
             thinking: parent,
-            fast: false,
+            ..Default::default()
         };
 
         for requested in [None, Some(ThinkingConfig::Adaptive)] {

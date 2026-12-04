@@ -425,6 +425,7 @@ impl App {
         let opts = chat.opts.unwrap_or(RequestOptions {
             thinking: self.state.thinking.shown(&self.state.model),
             fast: self.state.fast,
+            ..Default::default()
         });
         let (mode_label, mode_style) = self.mode_label();
         let picking = self

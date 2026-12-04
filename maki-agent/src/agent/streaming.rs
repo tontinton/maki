@@ -439,7 +439,7 @@ mod tests {
     fn opts_with(thinking: ThinkingConfig) -> RequestOptions {
         RequestOptions {
             thinking,
-            fast: false,
+            ..Default::default()
         }
     }
 

@@ -2841,7 +2841,7 @@ mod tests {
             model: &model,
             opts: RequestOptions {
                 thinking: requested,
-                fast: false,
+                ..Default::default()
             }
             .clamped(&model),
             discovered: None,
@@ -2886,7 +2886,7 @@ mod tests {
             model: &model,
             opts: RequestOptions {
                 thinking,
-                fast: false,
+                ..Default::default()
             },
             discovered: None,
         };

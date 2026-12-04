@@ -390,6 +390,14 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         description: "Pin the thinking level of every new session: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level",
     },
+    ConfigField {
+        name: "thinking_display",
+        ty: "string",
+        default: ConfigValue::Str("summarized"),
+        min: None,
+        env: None,
+        description: "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus 5.5, Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls, such as an answer to a message you queued while they worked, and maki shows them as the model's reply. Reasoning summaries are then hidden. Other models ignore it. If the API rejects it, maki falls back to `summarized` until restart",
+    },
 ];
 
 /// Expand `${VAR}` references in a config value from the process environment.
@@ -486,6 +494,16 @@ fn check(
     Ok(())
 }
 
+/// `Updates` trades the reasoning summaries for the progress updates the model
+/// writes to the user between tool calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingDisplay {
+    #[default]
+    Summarized,
+    Updates,
+}
+
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum AlwaysThinking {
@@ -542,6 +560,7 @@ pub struct RawConfig {
     pub always_fast: Option<bool>,
     pub always_workflow: Option<bool>,
     pub always_thinking: Option<AlwaysThinking>,
+    pub thinking_display: Option<ThinkingDisplay>,
     #[serde(default)]
     #[merge(nested)]
     pub ui: UiFileConfig,
@@ -585,6 +604,7 @@ impl RawConfig {
         self.validate_plugin_tables(packages)?;
         let mut agent = AgentConfig::from_file(self.agent);
         agent.instructions = InstructionsConfig::from_file(self.instructions)?;
+        agent.thinking_display = self.thinking_display.unwrap_or_default();
         Ok(Config {
             always_yolo: self.always_yolo.unwrap_or(false),
             session_defaults: SessionDefaults {
@@ -1468,6 +1488,10 @@ pub struct AgentConfig {
     /// `[agent]` section, because only the global `init.lua` may set them.
     #[config(skip, default = "InstructionsConfig::default()")]
     pub instructions: InstructionsConfig,
+
+    /// Set from the top-level `thinking_display` in `into_config`.
+    #[config(skip, default = "ThinkingDisplay::Summarized")]
+    pub thinking_display: ThinkingDisplay,
 }
 
 impl AgentConfig {
@@ -1490,6 +1514,7 @@ impl AgentConfig {
             allowed_tools: Vec::new(),
             disabled_tools: Vec::new(),
             instructions: InstructionsConfig::default(),
+            thinking_display: ThinkingDisplay::Summarized,
         }
     }
 }
@@ -3409,6 +3434,22 @@ mod tests {
         };
         let err = raw.into_config(&[]).err().expect("expected config error");
         assert!(matches!(err, ConfigError::Thinking(_)));
+    }
+
+    #[test_case(None, ThinkingDisplay::Summarized ; "unset")]
+    #[test_case(Some(ThinkingDisplay::Updates), ThinkingDisplay::Updates ; "updates")]
+    fn into_config_hands_thinking_display_to_the_agent(
+        set: Option<ThinkingDisplay>,
+        expected: ThinkingDisplay,
+    ) {
+        let raw = RawConfig {
+            thinking_display: set,
+            ..Default::default()
+        };
+        assert_eq!(
+            raw.into_config(&[]).unwrap().agent.thinking_display,
+            expected
+        );
     }
 
     #[test_case("max_output_bytes",  0 ; "zero_output_bytes")]

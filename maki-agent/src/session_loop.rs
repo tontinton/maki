@@ -72,6 +72,7 @@ pub async fn run_turns(
     let opts = RequestOptions {
         thinking: input.thinking,
         fast: input.fast,
+        ..Default::default()
     };
     let mut prompt = Some(input);
     let mut notices = Vec::new();
