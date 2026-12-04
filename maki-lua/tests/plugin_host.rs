@@ -28,7 +28,7 @@ use maki_agent::{
 };
 use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
-    ThinkingLines, ToolKey, ToolOutputLines,
+    ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
 };
 use maki_lua::test_support::{fire_autocmd, runtime};
 use maki_lua::{
@@ -4239,6 +4239,7 @@ fn setup_all_sections_at_once() {
                 always_yolo = true,
                 always_fast = true,
                 always_thinking = "adaptive",
+                thinking_display = "updates",
                 ui = { splash_animation = false, mouse_scroll_lines = 5 },
                 agent = {
                     max_output_lines = 9000,
@@ -4261,6 +4262,7 @@ fn setup_all_sections_at_once() {
         raw.always_thinking,
         Some(AlwaysThinking::Mode("adaptive".into()))
     );
+    assert_eq!(raw.thinking_display, Some(ThinkingDisplay::Updates));
     assert_eq!(raw.ui.splash_animation, Some(false));
     assert_eq!(raw.ui.mouse_scroll_lines, Some(5));
     assert_eq!(raw.agent.max_output_lines, Some(9000));
@@ -8886,10 +8888,12 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
     const OPENED_UNDER: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Adaptive,
         fast: false,
+        display: ThinkingDisplay::Summarized,
     };
     const LOWERED_TO: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Off,
         fast: false,
+        display: ThinkingDisplay::Summarized,
     };
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();

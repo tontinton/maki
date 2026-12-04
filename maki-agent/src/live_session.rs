@@ -799,6 +799,7 @@ mod tests {
     use std::fs;
 
     use futures::FutureExt;
+    use maki_config::ThinkingDisplay;
     use maki_providers::{ContentBlock, Role, ThinkingConfig};
     use test_case::test_case;
 
@@ -809,6 +810,7 @@ mod tests {
     const CHAT_OPTS: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Adaptive,
         fast: true,
+        display: ThinkingDisplay::Summarized,
     };
     const PLAN_FILE: &str = "/tmp/plan.md";
     const EDITED_FILE: &str = "foo.rs";

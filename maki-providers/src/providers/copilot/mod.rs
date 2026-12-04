@@ -24,8 +24,8 @@ use crate::{
     AgentError, Effort, EffortDialect, Message, ProviderEvent, RequestOptions, StreamResponse,
     ThinkingConfig, dialect,
 };
+use maki_config::ThinkingDisplay;
 use maki_config::providers::Protocol;
-use maki_config::providers::ThinkingDisplay;
 
 pub mod auth;
 
