@@ -17,7 +17,7 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_sigv4::http_request::{self as sigv4, SignableBody, SignableRequest, SigningSettings};
 use aws_sigv4::sign::v4;
 use base64::Engine;
-use maki_config::providers::ThinkingDisplay;
+use maki_config::ThinkingDisplay;
 use maki_storage::id::SessionRef;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, Request};

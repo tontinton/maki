@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use jiff::Timestamp;
-use maki_config::providers::ThinkingDisplay;
+use maki_config::ThinkingDisplay;
 use maki_storage::frame::FactsUpdate;
 use maki_storage::intern;
 pub use maki_storage::sessions::Effort;
@@ -1627,8 +1627,8 @@ impl ThinkingConfig {
             // empty and tool calls pop up out of nowhere in the UI. Asking for
             // the summary back costs nothing: thinking tokens bill the same.
             let display = match display {
-                ThinkingDisplay::Updates if writes_progress_updates(&model.id) => "updates",
-                ThinkingDisplay::Updates | ThinkingDisplay::Summarized => "summarized",
+                ThinkingDisplay::Updates => "updates",
+                ThinkingDisplay::Summarized => "summarized",
             };
             body["thinking"] = json!({"type": "adaptive", "display": display});
             if let Some(effort) = self.effort_str(&dialect::ANTHROPIC_ADAPTIVE, model) {
@@ -1868,6 +1868,8 @@ pub struct RequestOptions {
     pub thinking: ThinkingConfig,
     /// Raw user preference, reconciled by [`RequestOptions::clamped`] before use.
     pub fast: bool,
+    /// Raw user preference like `fast`. Only the Anthropic codec reads it.
+    pub display: ThinkingDisplay,
 }
 
 impl RequestOptions {
@@ -1878,6 +1880,11 @@ impl RequestOptions {
         Self {
             thinking: self.thinking.clamped(model),
             fast: self.fast && model.supports_fast(),
+            display: if writes_progress_updates(&model.id) {
+                self.display
+            } else {
+                ThinkingDisplay::Summarized
+            },
         }
     }
 }
@@ -2837,7 +2844,6 @@ mod tests {
     }
 
     #[test_case(ThinkingConfig::Adaptive, "claude-opus-5.5", json!({"thinking": {"type": "adaptive", "display": "updates"}}) ; "adaptive_model_asks_for_updates")]
-    #[test_case(ThinkingConfig::Adaptive, "claude-haiku-5-5", json!({"thinking": {"type": "adaptive", "display": "summarized"}}) ; "model_without_updates_keeps_summaries")]
     #[test_case(ThinkingConfig::Budget(2048), "claude-opus-4-5", json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}) ; "legacy_model_ignores_display")]
     fn thinking_apply_to_body_updates(config: ThinkingConfig, model_id: &str, expected: Value) {
         let mut body = json!({});
@@ -2864,17 +2870,22 @@ mod tests {
         assert_eq!(claude_version(model_id), expected);
     }
 
-    #[test_case("claude-opus-5-5", true ; "opus_5_5")]
-    #[test_case("claude-opus-6", true ; "later_opus")]
-    #[test_case("claude-sonnet-5-5", true ; "sonnet_5_5")]
-    #[test_case("claude-fable-5", true ; "fable_5")]
-    #[test_case("claude-mythos-5-1", true ; "mythos_5_1")]
-    #[test_case("claude-opus-5", false ; "opus_5")]
-    #[test_case("claude-mythos-5", false ; "mythos_5")]
-    #[test_case("claude-haiku-5-5", false ; "haiku_5_5")]
-    #[test_case("claude-mythos-preview", false ; "mythos_preview")]
-    fn writes_progress_updates_by_version(model_id: &str, expected: bool) {
-        assert_eq!(writes_progress_updates(model_id), expected);
+    #[test_case("claude-opus-5-5", ThinkingDisplay::Updates ; "opus_5_5")]
+    #[test_case("claude-opus-6", ThinkingDisplay::Updates ; "later_opus")]
+    #[test_case("claude-sonnet-5-5", ThinkingDisplay::Updates ; "sonnet_5_5")]
+    #[test_case("claude-fable-5", ThinkingDisplay::Updates ; "fable_5")]
+    #[test_case("claude-mythos-5-1", ThinkingDisplay::Updates ; "mythos_5_1")]
+    #[test_case("claude-opus-5", ThinkingDisplay::Summarized ; "opus_5")]
+    #[test_case("claude-mythos-5", ThinkingDisplay::Summarized ; "mythos_5")]
+    #[test_case("claude-haiku-5-5", ThinkingDisplay::Summarized ; "haiku_5_5")]
+    #[test_case("claude-mythos-preview", ThinkingDisplay::Summarized ; "mythos_preview")]
+    #[test_case("gpt-5", ThinkingDisplay::Summarized ; "not_claude")]
+    fn request_options_clamped_display(model_id: &str, expected: ThinkingDisplay) {
+        let opts = RequestOptions {
+            display: ThinkingDisplay::Updates,
+            ..Default::default()
+        };
+        assert_eq!(opts.clamped(&thinking_model(model_id)).display, expected);
     }
 
     const TRIMMED_TURN: u32 = 8_192;
@@ -3181,7 +3192,7 @@ mod tests {
         model.thinking_override = Some(Support::Required);
         let thinking = RequestOptions {
             thinking: ThinkingConfig::Off,
-            fast: false,
+            ..Default::default()
         }
         .clamped(&model)
         .thinking;
@@ -3337,7 +3348,7 @@ mod tests {
         model.thinking_override = thinking_override;
         let opts = RequestOptions {
             thinking,
-            fast: false,
+            ..Default::default()
         };
         assert_eq!(opts.clamped(&model).thinking, expected);
     }
@@ -3419,6 +3430,7 @@ mod tests {
         let opts = RequestOptions {
             thinking: ThinkingConfig::Off,
             fast: true,
+            ..Default::default()
         };
         assert!(!opts.clamped(&model).fast);
     }

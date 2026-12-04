@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-use maki_config::providers::ThinkingDisplay;
+use maki_config::ThinkingDisplay;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -640,7 +640,7 @@ impl EventParser {
 mod tests {
     use std::sync::Arc;
 
-    use maki_config::providers::ThinkingDisplay;
+    use maki_config::ThinkingDisplay;
     use serde_json::{Value, json};
     use test_case::test_case;
 

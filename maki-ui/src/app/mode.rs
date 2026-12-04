@@ -161,11 +161,12 @@ impl App {
         RequestOptions {
             thinking: self.state.thinking,
             fast: self.state.fast,
+            ..Default::default()
         }
     }
 
     pub(crate) fn build_agent_input(&self, msg: &QueuedMessage) -> AgentInput {
-        let RequestOptions { thinking, fast } = self.request_options();
+        let RequestOptions { thinking, fast, .. } = self.request_options();
         AgentInput {
             message: msg.text.clone(),
             mode: self.agent_mode(),

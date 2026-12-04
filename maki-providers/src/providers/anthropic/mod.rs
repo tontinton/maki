@@ -20,8 +20,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 use url::Url;
 
+use maki_config::ThinkingDisplay;
 use maki_config::providers::Protocol;
-use maki_config::providers::ThinkingDisplay;
 
 use crate::headers::header_value;
 use crate::model::{Model, ModelFamily};
@@ -48,8 +48,6 @@ const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 const DISPLAY_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
-const DISPLAY_UPDATES: &str = "updates";
-const DISPLAY_REJECTED_HINT: &str = "thinking.display";
 const BETA_HEADER: &str = "anthropic-beta";
 const BETA_SEPARATOR: &str = ",";
 const MONEY_EXPONENT: u32 = 2;
@@ -125,10 +123,6 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
 };
 
 inventory::submit!(SPEC.config_row());
-
-fn is_display_rejected(error: &AgentError) -> bool {
-    matches!(error, AgentError::Api { status: 400 | 422, message, .. } if message.contains(DISPLAY_REJECTED_HINT))
-}
 
 fn create(timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
     if bedrock::is_enabled() {
@@ -591,10 +585,10 @@ impl Provider for Anthropic {
 
             let mut auth = self.auth.lock().unwrap().clone();
             let anthropic_api = is_anthropic_api(self.base_url(&auth));
-            let requested = if self.updates_refused.load(Ordering::Relaxed) {
+            let display = if self.updates_refused.load(Ordering::Relaxed) {
                 ThinkingDisplay::Summarized
             } else {
-                auth.thinking_display
+                opts.display
             };
             let mut body = shared::build_request_body_with_system(
                 model,
@@ -602,7 +596,7 @@ impl Provider for Anthropic {
                 &system_blocks,
                 tools,
                 opts.thinking,
-                requested,
+                display,
                 auth.top_p,
             );
             body["model"] = json!(shared::strip_long_context(&model.id));
@@ -624,20 +618,17 @@ impl Provider for Anthropic {
                 self.session_id.apply(session, &mut body, &mut auth)?;
             }
 
-            let updates = body["thinking"]["display"] == DISPLAY_UPDATES;
-            let display = if updates {
+            let updates = display == ThinkingDisplay::Updates;
+            if updates {
                 betas.push(DISPLAY_UPDATES_BETA);
-                ThinkingDisplay::Updates
-            } else {
-                ThinkingDisplay::Summarized
-            };
+            }
 
             debug!(model = %model.id, num_messages = messages.len(), thinking = ?opts.thinking, ?betas, "sending API request");
             match self
                 .do_stream_request(&auth, &body, event_tx, &betas, display)
                 .await
             {
-                Err(error) if updates && is_display_rejected(&error) => {
+                Err(error) if updates && error.is_display_updates_refused() => {
                     warn!(%error, model = %model.id, "thinking display updates rejected, falling back to summarized");
                     self.updates_refused.store(true, Ordering::Relaxed);
                     body["thinking"]["display"] = json!("summarized");
@@ -787,19 +778,6 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
-    #[test_case(400, "thinking.display: Input should be 'summarized' or 'omitted'", true ; "invalid_value")]
-    #[test_case(422, "thinking.display: Extra inputs are not permitted", true ; "unprocessable")]
-    #[test_case(400, "messages.3.content.0.thinking.signature: invalid", false ; "other_thinking_field")]
-    #[test_case(500, "thinking.display: overloaded", false ; "server_error")]
-    fn display_rejection_is_recognized(status: u16, message: &str, expected: bool) {
-        let error = AgentError::Api {
-            status,
-            message: message.into(),
-            retry_after: None,
-        };
-        assert_eq!(is_display_rejected(&error), expected);
-    }
-
     const END_TURN: Canned = Canned::sse(
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
     );
@@ -812,12 +790,12 @@ mod tests {
     #[tokio::test]
     async fn rejected_updates_fall_back_to_summarized_for_good() {
         let (base_url, requests) = serve(REFUSED_THEN_LATER);
-        let mut auth = ResolvedAuth::for_test(Some(base_url), Vec::new());
-        auth.thinking_display = ThinkingDisplay::Updates;
+        let auth = ResolvedAuth::for_test(Some(base_url), Vec::new());
         let provider = Anthropic::with_auth(Arc::new(Mutex::new(auth)), Timeouts::default());
         let model = Model::from_spec("anthropic/claude-sonnet-5-5").unwrap();
         let opts = RequestOptions {
             thinking: ThinkingConfig::Adaptive,
+            display: ThinkingDisplay::Updates,
             ..Default::default()
         };
         let (tx, _rx) = unbounded_channel();
@@ -843,7 +821,7 @@ mod tests {
         assert_eq!(
             sent,
             [
-                (json!(DISPLAY_UPDATES), true),
+                (json!("updates"), true),
                 (json!("summarized"), false),
                 (json!("summarized"), false),
             ]

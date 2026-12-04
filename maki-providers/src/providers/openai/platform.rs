@@ -976,6 +976,7 @@ mod tests {
         let opts = RequestOptions {
             thinking: ThinkingConfig::Adaptive,
             fast,
+            ..Default::default()
         };
         assert_eq!(opts.clamped(&model).fast, expected);
         let mut body = responses::build_body(

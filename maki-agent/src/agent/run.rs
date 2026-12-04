@@ -326,7 +326,11 @@ impl<'h> Agent<'h> {
             prompt: _,
             source,
         } = input;
-        self.begin(RequestOptions { thinking, fast });
+        self.begin(RequestOptions {
+            thinking,
+            fast,
+            ..Default::default()
+        });
         self.mode = mode;
         self.workflow = workflow;
         // Each message of a burst is judged on its own, and one kept message is
@@ -422,7 +426,10 @@ impl<'h> Agent<'h> {
         self.carry_from = self.history.len();
         self.stop_continuations = 0;
         self.moved_last_round = false;
-        self.opts = opts;
+        self.opts = RequestOptions {
+            display: self.config.thinking_display,
+            ..opts
+        };
     }
 
     async fn drive(&mut self) -> Result<DoneReason, AgentError> {
@@ -1481,6 +1488,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use maki_config::ThinkingDisplay;
     use maki_providers::model::FastSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::isolated_home;
@@ -2618,6 +2626,22 @@ mod tests {
         let (turns, reason) = run_agent(provider, max_turns).await;
         assert_eq!(turns, expected_turns);
         assert_eq!(reason, expected_reason);
+    }
+
+    #[test_case(ThinkingDisplay::Summarized ; "summarized")]
+    #[test_case(ThinkingDisplay::Updates ; "updates")]
+    #[tokio::test]
+    async fn requests_carry_the_configured_thinking_display(display: ThinkingDisplay) {
+        let provider = Arc::new(MockProvider::new(vec![text_response(StopReason::EndTurn)]));
+        let requests = Arc::clone(&provider.requests);
+        let mut history = History::new(Vec::new());
+        let model = Model::from_spec("anthropic/claude-sonnet-5-5").unwrap();
+        let (mut agent, _event_rx) = make_agent_with(provider, model, &mut history);
+        agent.config.thinking_display = display;
+        agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        assert_eq!(requests.lock().unwrap()[0].opts.display, display);
     }
 
     /// `--max-budget-usd`: the turn that crosses the cap finishes, and the

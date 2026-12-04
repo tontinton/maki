@@ -14,8 +14,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use maki_config::ThinkingDisplay;
 use maki_config::providers::ProvidersConfig;
-use maki_config::providers::ThinkingDisplay;
 use reqwest::Client;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
