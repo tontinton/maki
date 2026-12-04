@@ -11,6 +11,7 @@ use jiff::{Zoned, tz::TimeZone};
 use reqwest::Response;
 use serde_json::Value;
 use tokio::sync::mpsc::error::SendError;
+use tracing::warn;
 
 use crate::{
     headers::HeaderError,
@@ -53,6 +54,7 @@ const QUOTED_ZONE: &str = "Asia/Shanghai";
 /// What [`TimeZone::get`] answers when it knows no database: UTC, which would
 /// read every quote eight hours late.
 const QUOTED_FIXED_ZONE: &str = "UTC";
+const QUOTED_ZONE_OFFSET_SECS: i32 = 8 * 3600;
 /// A quoted moment already behind us is the clock the reset runs on, not the
 /// provider's, so it means "now". Past this the quote belongs to another
 /// billing period and the window in it is wrong.
@@ -486,10 +488,7 @@ impl AgentError {
         else {
             return None;
         };
-        let zone = TimeZone::get(QUOTED_ZONE)
-            .ok()
-            .filter(|tz| tz.iana_name() != Some(QUOTED_FIXED_ZONE))
-            .unwrap_or(jiff::tz::TimeZone::UTC);
+        let zone = quoted_zone()?;
         let marker = RESET_MARKERS
             .iter()
             .find(|marker| message.contains(**marker))?;
@@ -537,6 +536,22 @@ impl From<maki_storage::StorageError> for AgentError {
             other => Self::api(0, other.to_string()),
         }
     }
+}
+
+/// The zone a provider quotes its reset in, or `None` when this build cannot
+/// resolve it. China has kept one offset since 1991, so a failed lookup falls
+/// back to a fixed `+08:00` rather than UTC: reading every quote eight hours
+/// late parks the run inside the window that just refused it, and it draws
+/// another 429 instead of a reset.
+fn quoted_zone() -> Option<TimeZone> {
+    let tz = TimeZone::get(QUOTED_ZONE)
+        .ok()
+        .filter(|tz| tz.iana_name() != Some(QUOTED_FIXED_ZONE));
+    if tz.is_none() {
+        warn!("no tz database, reading quoted resets as a fixed +08:00");
+    }
+    let fallback = jiff::tz::Offset::from_seconds(QUOTED_ZONE_OFFSET_SECS).ok()?;
+    Some(tz.unwrap_or_else(|| TimeZone::fixed(fallback)))
 }
 
 /// A header someone wrote that cannot go on a request, named in the message.
@@ -917,14 +932,15 @@ mod tests {
         assert_eq!(parse_retry_after(value), expected);
     }
 
-    /// Z.AI's plan windows: the body names the moment, Beijing time, and the
-    /// next attempt is worth making at it and not before.
+    /// Z.AI's plan windows: the body names the moment in Beijing time, and the
+    /// next attempt is worth making at it and not before. An hour out, read in
+    /// the zone it was written in.
     #[test]
     fn a_quoted_reset_is_read_in_the_provider_clock() {
         let until = jiff::Timestamp::now()
-            .checked_add(jiff::Span::new().hours(1))
+            .checked_add(jiff::Span::new().hours(2))
             .unwrap()
-            .to_zoned(TimeZone::UTC)
+            .to_zoned(quoted_zone().expect("the provider zone resolves"))
             .strftime("%Y-%m-%d %H:%M:%S")
             .to_string();
         let quoted = api_msg(
@@ -934,8 +950,35 @@ mod tests {
             ),
         );
         let reset = quoted.quoted_reset_at().expect("the body names a moment");
-        // The wall clock is what Z.AI wrote; the zone is not what it said.
         assert_eq!(reset.strftime("%Y-%m-%d %H:%M:%S").to_string(), until);
+        let seconds = jiff::Timestamp::now().until(&reset).unwrap().get_seconds();
+        let minutes = seconds / 60;
+        assert!(
+            (115..=120).contains(&minutes),
+            "{minutes} minutes is not two hours"
+        );
+    }
+
+    /// The parser once answered UTC because this build had no zone data, so
+    /// every reset landed eight hours late and the retry drew another 429. The
+    /// conversion itself is what has to be right, whatever the host has.
+    #[test]
+    fn a_quoted_reset_converts_through_the_provider_offset() {
+        let quoted = api_msg(
+            429,
+            r#"{"error":{"code":"1308","message":"will reset at 2026-12-05 03:59:30"}}"#,
+        );
+        let reset = quoted.quoted_reset_at().expect("the body names a moment");
+        assert_eq!(
+            reset.strftime("%Y-%m-%d %H:%M:%S").to_string(),
+            "2026-12-05 03:59:30",
+            "the wall clock is what Z.AI wrote"
+        );
+        assert_eq!(
+            reset.timestamp().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "2026-12-04T19:59:30Z",
+            "03:59:30 in Beijing is the evening before in UTC, not midday"
+        );
     }
 
     #[test_case(400, QUOTED_RESET_BODY ; "only_a_rate_limit_quotes_a_reset")]
