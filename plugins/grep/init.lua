@@ -3,6 +3,7 @@ local ToolView = require("maki.tool_view")
 local shorten_path = require("maki.shorten_path")
 local color = require("maki.color")
 local output_limits = require("maki.output_limits")
+local ignore_note = require("maki.ignore_note")
 
 local NO_MATCHES = "No files found"
 local COUNT_TOTAL = "%d %s in %d %s"
@@ -230,9 +231,7 @@ maki.api.register_tool({
   name = "grep",
   permission = "fs_read",
   kind = "search",
-  description = [[Search file contents using regex.
-
-- Respects .gitignore.
+  description = "Search file contents using regex.\n\n" .. ignore_note() .. "\n" .. [[
 - Results grouped by file, sorted by modification time.
 - Prefer speculative parallel searches over sequential rounds of glob+grep.
 - Do NOT wrap the pattern in quotes. Do NOT double-escape (e.g. `\[` not `\\[`).

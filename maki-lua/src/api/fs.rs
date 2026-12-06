@@ -1092,17 +1092,31 @@ async fn touched<E>(path: PathBuf, result: Result<(), E>) -> Result<(), E> {
     result
 }
 
+/// Whether `maki.fs.glob`, `maki.fs.grep` and the file index skip gitignored
+/// files when not told otherwise. Set by `agent.gitignore`. `.ignore` files
+/// and `.git` are skipped either way.
+///
+/// @return (boolean) True when gitignored files are skipped.
+/// @example
+/// local note = maki.fs.gitignore_default() and "skips gitignored files" or "includes gitignored files"
+#[lua_fn]
+fn gitignore_default(_lua: &Lua) -> LuaResult<bool> {
+    Ok(maki_agent::tools::gitignore())
+}
+
 /// Find files matching one or more glob patterns, walked fresh on every call.
 ///
 /// Reads any path the plugin is allowed to read and keeps nothing afterwards.
 /// `maki.fs.fuzzy_files` ranks a walk the host caches instead, which is
 /// cheaper per keystroke but only covers the current working directory.
 ///
-/// Respects `.gitignore` by default. Pass `sort = "mtime"` to get the most
-/// recently modified files first.
+/// Skips `.git` and whatever `.ignore` files list. Gitignored files are
+/// skipped unless `gitignore` is false, which defaults to the `agent.gitignore`
+/// setting (see `maki.fs.gitignore_default`). Pass `sort = "mtime"` to get the
+/// most recently modified files first.
 ///
 /// @param pattern string|string[] Glob pattern or array of patterns.
-/// @param opts table? `path` (string): search root. `limit` (integer): max results. `gitignore` (boolean, default true): respect .gitignore. `sort` (string): `"mtime"` sorts newest first.
+/// @param opts table? `path` (string): search root. `limit` (integer): max results. `gitignore` (boolean): skip gitignored files, defaults to `maki.fs.gitignore_default()`. `sort` (string): `"mtime"` sorts newest first.
 /// @return (string[]?, string?) Array of absolute file paths, or nil plus an error message.
 /// @example
 /// local files, err = maki.fs.glob("**/*.lua", { path = "plugins", limit = 10 })
@@ -1131,7 +1145,7 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
     let gitignore = opts
         .as_ref()
         .and_then(|t| t.opt_bool("gitignore"))
-        .unwrap_or(true);
+        .unwrap_or_else(maki_agent::tools::gitignore);
     let sort = opts.as_ref().and_then(|t| t.get::<String>("sort").ok());
     let sort_mtime = sort.as_deref() == Some("mtime");
 
@@ -1185,7 +1199,7 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
 /// returning the lines.
 ///
 /// @param pattern string Regular expression to search for.
-/// @param opts table? `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches.
+/// @param opts table? `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `gitignore` (boolean): skip gitignored files, defaults to `maki.fs.gitignore_default()`.
 /// @return (table?, string?) Array of `{path, matches}` tables for the files with a match, newest first, or nil plus an error message.
 /// @example
 /// local counts, err = maki.fs.grep_count("TODO", { path = "src" })
@@ -1201,6 +1215,9 @@ async fn grep_counts(
     params.path = opts.as_ref().opt("path")?;
     params.include = opts.as_ref().opt("include")?;
     params.exclude = opts.as_ref().opt("exclude")?;
+    if let Some(gitignore) = opts.as_ref().and_then(|t| t.opt_bool("gitignore")) {
+        params.gitignore = gitignore;
+    }
     let counts = match spawn_blocking(move || grep_count(&params))
         .await
         .map_err(mlua::Error::external)?
@@ -1226,7 +1243,7 @@ async fn grep_counts(
 /// `max_line_bytes` cut also has `cut = true`, and its `text` ends in `...`.
 ///
 /// @param pattern string Regular expression to search for.
-/// @param opts table? `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited).
+/// @param opts table? `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited). `gitignore` (boolean): skip gitignored files, defaults to `maki.fs.gitignore_default()`.
 /// @return (table?, string?, table?) Array of `{path, groups}` tables, or nil plus an error message. When `limit` cut results, a third value `{ groups, files }` counts the match groups left out and the files they came from.
 /// @example
 /// local hits, err, omitted = maki.fs.grep("TODO", { path = "src", include = "*.rs", limit = 5 })
@@ -1267,6 +1284,9 @@ async fn grep(
         }
         if let Ok(v) = opts.get::<usize>("max_line_bytes") {
             params.max_line_bytes = v;
+        }
+        if let Some(v) = opts.opt_bool("gitignore") {
+            params.gitignore = v;
         }
     }
 
@@ -1463,8 +1483,9 @@ type RankedRoot = Result<(PathBuf, FileReader, Option<Ranked>), String>;
 /// tree, and both rank alike. Use `maki.fs.glob` for patterns, a path outside
 /// the cwd, or a tree read fresh right now. Only `limit` items ever cross into
 /// Lua whatever the size of the repo, paths come back relative to the root
-/// with a trailing separator on the directories, and `.gitignore` and `.git`
-/// are respected. `highlights` cost a second matcher pass, so ask for them
+/// with a trailing separator on the directories, and `.git`, `.ignore` files
+/// and, per `maki.fs.gitignore_default()`, `.gitignore` are respected.
+/// `highlights` cost a second matcher pass, so ask for them
 /// only to draw matches.
 ///
 /// `complete` is false while a walk is filling the list, so an empty `items`
@@ -1609,7 +1630,7 @@ lua_table! {
         read(perms), read_bytes(perms), read_lines(perms), metadata(perms), dirname, basename,
         joinpath, normalize, abspath, parents, root(perms), relpath, ext,
         dir(perms), write(perms), append(perms), atomic_write(perms), rename(perms),
-        rm(perms), mkdir(perms), glob(perms), grep(perms), grep_counts(perms), fuzzy_files(perms, plugin),
+        rm(perms), mkdir(perms), glob(perms), grep(perms), grep_counts(perms), gitignore_default, fuzzy_files(perms, plugin),
     ]
 }
 
@@ -2962,17 +2983,25 @@ mod tests {
         assert_eq!(result.len().unwrap(), 2);
     }
 
-    /// The fixture ignores through `.ignore` so the walker needs no git repo,
-    /// and hides a directory rather than a file because the glob patterns turn
-    /// into whitelist overrides that outrank a file-level ignore rule.
-    #[test_case(None, 0 ; "omitted_key_keeps_the_true_default")]
-    #[test_case(Some(false), 1 ; "false_includes_ignored_files")]
+    /// Hides directories rather than files because the glob patterns turn into
+    /// whitelist overrides that outrank a file-level ignore rule.
+    #[test_case(None,        0 ; "omitted_key_keeps_the_true_default")]
+    #[test_case(Some(true),  0 ; "true_hides_gitignored_files")]
+    #[test_case(Some(false), 1 ; "false_includes_gitignored_but_not_dot_ignored_files")]
     #[tokio::test]
     async fn glob_gitignore_option(gitignore: Option<bool>, expected_hits: Integer) {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".ignore"), "sub/\n").unwrap();
-        std::fs::create_dir(tmp.path().join("sub")).unwrap();
-        std::fs::write(tmp.path().join("sub/ignored.log"), "").unwrap();
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        std::fs::write(tmp.path().join(".ignore"), "dot_ignored/\n").unwrap();
+        std::fs::write(tmp.path().join(".gitignore"), "git_ignored/\n").unwrap();
+        for dir in ["dot_ignored", "git_ignored"] {
+            std::fs::create_dir(tmp.path().join(dir)).unwrap();
+            std::fs::write(tmp.path().join(dir).join("hidden.log"), "").unwrap();
+        }
 
         let lua = Lua::new();
         let tbl =

@@ -11,7 +11,7 @@ use ignore::WalkState;
 use regex::bytes::Regex;
 use tracing::debug;
 
-use super::{mtime, resolve_search_path, truncate_bytes, walk_builder};
+use super::{gitignore, mtime, resolve_search_path, truncate_bytes, walk_builder_opts};
 
 pub(super) const INVALID_REGEX: &str = "invalid regex pattern";
 const MULTILINE_HEAP_LIMIT: usize = 64 * 1024 * 1024;
@@ -31,6 +31,7 @@ pub struct GrepParams {
     pub context_after: usize,
     pub limit: usize,
     pub max_line_bytes: usize,
+    pub gitignore: bool,
 }
 
 impl GrepParams {
@@ -44,6 +45,7 @@ impl GrepParams {
             context_after: 0,
             limit: 100,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            gitignore: gitignore(),
         }
     }
 }
@@ -86,6 +88,7 @@ fn search_files<T: Send>(
         path = %search_path,
         context_before = params.context_before,
         context_after = params.context_after,
+        gitignore = params.gitignore,
         is_multiline,
         "grep executing"
     );
@@ -106,7 +109,7 @@ fn search_files<T: Send>(
         .map_err(|e| format!("{INVALID_REGEX}: {e}"))?;
 
     let patterns: Vec<&str> = params.include.as_deref().into_iter().collect();
-    let walker = walk_builder(&search_path, &patterns)?;
+    let walker = walk_builder_opts(&search_path, &patterns, params.gitignore)?;
 
     let mut builder = SearcherBuilder::new();
     builder

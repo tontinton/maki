@@ -811,6 +811,7 @@ pub struct AgentFileConfig {
     pub stale_read_check: Option<bool>,
     pub rtk: Option<bool>,
     pub shell: Option<ShellPreference>,
+    pub gitignore: Option<bool>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -1446,6 +1447,12 @@ pub struct AgentConfig {
     )]
     pub shell: ShellPreference,
 
+    #[config(
+        default = true,
+        desc = "Skip gitignored files in grep, glob and the file picker. When false, only `.ignore` files decide what search skips, so local files like `.env` stay findable"
+    )]
+    pub gitignore: bool,
+
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
 
@@ -1485,6 +1492,7 @@ impl AgentConfig {
             stale_read_check: file.stale_read_check.unwrap_or(true),
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
+            gitignore: file.gitignore.unwrap_or(true),
             max_turns: None,
             max_budget_usd: None,
             allowed_tools: Vec::new(),

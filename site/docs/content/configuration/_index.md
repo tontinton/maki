@@ -152,6 +152,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
+| `gitignore` | bool | `true` | - | Skip gitignored files in grep, glob and the file picker. When false, only `.ignore` files decide what search skips, so local files like `.env` stay findable |
 
 ### `provider`
 

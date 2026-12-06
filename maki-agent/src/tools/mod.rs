@@ -31,6 +31,7 @@ use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
@@ -516,12 +517,26 @@ fn format_rel(prefix: &str, fallback: &str, rel: &Path) -> String {
     }
 }
 
-/// Convenience wrapper that always respects gitignore.
-pub fn walk_builder(root: &str, patterns: &[&str]) -> Result<WalkBuilder, String> {
-    walk_builder_opts(root, patterns, true)
+static GITIGNORE: AtomicBool = AtomicBool::new(true);
+
+/// The `agent.gitignore` setting, stored process-wide because the file index
+/// and the `maki.fs` searches are shared by every session.
+pub fn set_gitignore(respect: bool) {
+    GITIGNORE.store(respect, Ordering::Relaxed);
 }
 
-/// `.git` is always excluded, even when `gitignore` is false. A root that
+pub fn gitignore() -> bool {
+    GITIGNORE.load(Ordering::Relaxed)
+}
+
+/// Only switches the git rules. `.ignore` files always apply.
+pub(crate) fn git_rules(wb: &mut WalkBuilder, respect: bool) -> &mut WalkBuilder {
+    wb.git_ignore(respect)
+        .git_global(respect)
+        .git_exclude(respect)
+}
+
+/// `.git` is always excluded and `.ignore` files always apply. A root that
 /// cannot be read is an error here, because the walk itself would drop it and
 /// come back empty.
 pub fn walk_builder_opts(
@@ -547,13 +562,7 @@ pub fn walk_builder_opts(
         .map_err(|e| format!("invalid glob pattern: {e}"))?;
 
     let mut wb = WalkBuilder::new(root);
-    wb.hidden(false).overrides(overrides);
-    if !gitignore {
-        wb.ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false);
-    }
+    git_rules(wb.hidden(false).overrides(overrides), gitignore);
     Ok(wb)
 }
 
@@ -741,6 +750,37 @@ pub mod test_support {
     use super::*;
 
     pub const GUARDED_TOOL_NAME: &str = "guarded_mock";
+    #[cfg(test)]
+    pub(crate) const IGNORE_FIXTURE_REPO: &str = "repo";
+    #[cfg(test)]
+    pub(crate) const GITIGNORED_FILE: &str = "mise.local.toml";
+    #[cfg(test)]
+    pub(crate) const IGNORE_FIXTURE_CONTENT: &str = "needle";
+
+    /// A repo whose parent `.ignore` hides `node_modules/` and `*.o`, like a
+    /// `~/.ignore`, and whose `.gitignore` hides a local config file.
+    #[cfg(test)]
+    pub(crate) fn ignore_fixture() -> tempfile::TempDir {
+        let tmp = tempfile::TempDir::new().unwrap();
+        fs::write(tmp.path().join(".ignore"), "node_modules/\n*.o\n").unwrap();
+        let repo = tmp.path().join(IGNORE_FIXTURE_REPO);
+        fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        fs::write(repo.join(".gitignore"), format!("{GITIGNORED_FILE}\n")).unwrap();
+        for file in [
+            "main.c",
+            "main.o",
+            GITIGNORED_FILE,
+            "node_modules/pkg/index.js",
+        ] {
+            fs::write(repo.join(file), IGNORE_FIXTURE_CONTENT).unwrap();
+        }
+        tmp
+    }
 
     /// Registry and routing tests care about the name and audience only, never
     /// about what the tool returns.
@@ -955,6 +995,9 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use super::test_support::{
+        GITIGNORED_FILE, IGNORE_FIXTURE_CONTENT, IGNORE_FIXTURE_REPO, ignore_fixture,
+    };
     use super::*;
 
     const LINE_LIMIT: usize = 500;
@@ -1215,7 +1258,7 @@ mod tests {
             // A developer's global gitignore decides for itself whether a
             // dotfile like `.env` is ignored, and this test is about our
             // filters, not theirs.
-            let mut wb = walk_builder(&root_str, patterns).unwrap();
+            let mut wb = walk_builder_opts(&root_str, patterns, true).unwrap();
             wb.git_global(false);
             wb.build()
                 .flatten()
@@ -1309,67 +1352,78 @@ mod tests {
             return;
         }
         let root = tmp.path().to_string_lossy();
-        let err = walk_builder(&root, &[]).unwrap_err();
+        let err = walk_builder_opts(&root, &[], true).unwrap_err();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
         assert!(err.contains(root.as_ref()), "got: {err}");
     }
 
-    #[test]
-    fn walk_builder_opts_gitignore_false_includes_ignored() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
+    #[test_case(true,  &["main.c"]                  ; "gitignore_true_hides_gitignored_files")]
+    #[test_case(false, &["main.c", GITIGNORED_FILE] ; "gitignore_false_keeps_parent_ignore_rules")]
+    fn grep_and_walk_gitignore(gitignore: bool, expected_hits: &[&str]) {
+        let tmp = ignore_fixture();
+        let repo = tmp.path().join(IGNORE_FIXTURE_REPO);
 
-        std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(root)
-            .status()
-            .unwrap();
-        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
-        fs::write(root.join("test.log"), "log data").unwrap();
-        fs::write(root.join("test.txt"), "text data").unwrap();
+        let mut found: Vec<String> = walk_builder_opts(&repo.to_string_lossy(), &[], gitignore)
+            .unwrap()
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .map(|e| {
+                e.path()
+                    .strip_prefix(&repo)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        found.sort();
+        let mut expected_files = [&[".gitignore"], expected_hits].concat();
+        expected_files.sort();
+        assert_eq!(found, expected_files);
 
-        let root_str = root.to_string_lossy();
-
-        let collect = |wb: WalkBuilder| -> Vec<String> {
-            wb.build()
-                .flatten()
-                .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
-                .map(|e| e.into_path().to_string_lossy().to_string())
-                .collect::<Vec<_>>()
+        let params = grep::GrepParams {
+            path: Some(repo.to_string_lossy().into_owned()),
+            gitignore,
+            ..grep::GrepParams::new(IGNORE_FIXTURE_CONTENT.into())
         };
+        let mut hits: Vec<String> = grep::grep_count(&params)
+            .unwrap()
+            .into_iter()
+            .map(|file| {
+                file.path
+                    .strip_prefix(&repo)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        hits.sort();
+        assert_eq!(hits, expected_hits);
+    }
 
-        let with_ignored = collect(walk_builder_opts(&root_str, &[], false).unwrap());
-        assert!(
-            with_ignored.iter().any(|p| p.ends_with("test.log")),
-            "gitignore=false should include test.log, got: {with_ignored:?}"
-        );
-        assert!(
-            with_ignored.iter().any(|p| p.ends_with("test.txt")),
-            "gitignore=false should include test.txt, got: {with_ignored:?}"
-        );
+    #[test_case(true  ; "gitignore_true")]
+    #[test_case(false ; "gitignore_false")]
+    fn ignored_dir_given_as_root_is_walked(gitignore: bool) {
+        let tmp = ignore_fixture();
+        let ignored_dir = tmp.path().join(IGNORE_FIXTURE_REPO).join("node_modules");
 
-        let without_ignored = collect(walk_builder_opts(&root_str, &[], true).unwrap());
-        assert!(
-            !without_ignored.iter().any(|p| p.ends_with("test.log")),
-            "gitignore=true should exclude test.log, got: {without_ignored:?}"
-        );
-        assert!(
-            without_ignored.iter().any(|p| p.ends_with("test.txt")),
-            "gitignore=true should include test.txt, got: {without_ignored:?}"
-        );
+        let found: Vec<PathBuf> = walk_builder_opts(&ignored_dir.to_string_lossy(), &[], gitignore)
+            .unwrap()
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .map(|e| e.path().strip_prefix(&ignored_dir).unwrap().to_owned())
+            .collect();
 
-        assert!(
-            !with_ignored.iter().any(|p| p.contains(".git/")),
-            ".git/ must be excluded even with gitignore=false, got: {with_ignored:?}"
-        );
+        assert_eq!(found, [Path::new("pkg/index.js")]);
     }
 
     #[test]
     fn walk_builder_invalid_pattern_returns_error() {
         let tmp = TempDir::new().unwrap();
         let root_str = tmp.path().to_string_lossy();
-        let err = walk_builder(&root_str, &["["]).unwrap_err();
+        let err = walk_builder_opts(&root_str, &["["], true).unwrap_err();
         assert!(
             err.contains("invalid glob pattern"),
             "expected 'invalid glob pattern', got: {err}"

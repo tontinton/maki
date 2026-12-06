@@ -3594,15 +3594,17 @@ Reads any path the plugin is allowed to read and keeps nothing afterwards.
 `maki.fs.fuzzy_files` ranks a walk the host caches instead, which is
 cheaper per keystroke but only covers the current working directory.
 
-Respects `.gitignore` by default. Pass `sort = "mtime"` to get the most
-recently modified files first.
+Skips `.git` and whatever `.ignore` files list. Gitignored files are
+skipped unless `gitignore` is false, which defaults to the `agent.gitignore`
+setting (see `maki.fs.gitignore_default`). Pass `sort = "mtime"` to get the
+most recently modified files first.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{pattern}` (`string|string[]`) Glob pattern or array of patterns.
-- `{opts?}` (`table?`) `path` (string): search root. `limit` (integer): max results. `gitignore` (boolean, default true): respect .gitignore. `sort` (string): `"mtime"` sorts newest first.
+- `{opts?}` (`table?`) `path` (string): search root. `limit` (integer): max results. `gitignore` (boolean): skip gitignored files, defaults to `maki.fs.gitignore_default()`. `sort` (string): `"mtime"` sorts newest first.
 
 **Returns:** (`string[]?`, `string?`) Array of absolute file paths, or nil plus an error message.
 
@@ -3634,7 +3636,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{pattern}` (`string`) Regular expression to search for.
-- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited).
+- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited). `gitignore` (boolean): skip gitignored files, defaults to `maki.fs.gitignore_default()`.
 
 **Returns:** (`table?`, `string?`, `table?`) Array of `{path, groups}` tables, or nil plus an error message. When `limit` cut results, a third value `{ groups, files }` counts the match groups left out and the files they came from.
 
@@ -3669,7 +3671,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{pattern}` (`string`) Regular expression to search for.
-- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches.
+- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `gitignore` (boolean): skip gitignored files, defaults to `maki.fs.gitignore_default()`.
 
 **Returns:** (`table?`, `string?`) Array of `{path, matches}` tables for the files with a match, newest first, or nil plus an error message.
 
@@ -3679,6 +3681,26 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 local counts, err = maki.fs.grep_count("TODO", { path = "src" })
 if err then return end
 for _, file in ipairs(counts) do print(file.path .. ": " .. file.matches) end
+```
+
+---
+
+### `maki.fs.gitignore_default()` {#maki-fs-gitignore_default}
+
+```lua
+maki.fs.gitignore_default()
+```
+
+Whether `maki.fs.glob`, `maki.fs.grep` and the file index skip gitignored
+files when not told otherwise. Set by `agent.gitignore`. `.ignore` files
+and `.git` are skipped either way.
+
+**Returns:** (`boolean`) True when gitignored files are skipped.
+
+**Example:**
+
+```lua
+local note = maki.fs.gitignore_default() and "skips gitignored files" or "includes gitignored files"
 ```
 
 ---
@@ -3697,8 +3719,9 @@ picker (`Ctrl+S`), so a call ranks an existing list instead of walking the
 tree, and both rank alike. Use `maki.fs.glob` for patterns, a path outside
 the cwd, or a tree read fresh right now. Only `limit` items ever cross into
 Lua whatever the size of the repo, paths come back relative to the root
-with a trailing separator on the directories, and `.gitignore` and `.git`
-are respected. `highlights` cost a second matcher pass, so ask for them
+with a trailing separator on the directories, and `.git`, `.ignore` files
+and, per `maki.fs.gitignore_default()`, `.gitignore` are respected.
+`highlights` cost a second matcher pass, so ask for them
 only to draw matches.
 
 `complete` is false while a walk is filling the list, so an empty `items`
@@ -9646,6 +9669,22 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 -- forgives differing lines, so callers can warn about an edit made
 -- against a file the model no longer saw correctly.
 function M.replace(content, old_string, new_string, replace_all)
+```
+
+### `require("maki.ignore_note")`
+
+```lua
+--!strict
+local PASS_PATH = "Pass an ignored dir as path to search it."
+
+local function ignore_note(): string
+  if maki.fs.gitignore_default() then
+    return "- Respects .gitignore and .ignore files. " .. PASS_PATH
+  end
+  return "- Includes gitignored files. Respects .ignore files. " .. PASS_PATH
+end
+
+return ignore_note
 ```
 
 ### `require("maki.list_nav")`

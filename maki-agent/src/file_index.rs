@@ -31,6 +31,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{debug, error, warn};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::tools;
+
 /// Paths one `ignore` worker gathers before it takes the walk lock to hand
 /// them over. Publishing is a clone of the batch pointers, so batching keeps
 /// both that and the lock off the per-entry path.
@@ -1011,6 +1013,21 @@ fn walk_tree(shared: Arc<Shared>, _permit: WalkPermit) {
     while walk_once(&shared) {}
 }
 
+fn walker(root: &Path, gitignore: bool) -> Result<WalkBuilder, ignore::Error> {
+    let overrides = OverrideBuilder::new(root).add(GIT_DIR_GLOB)?.build()?;
+    let mut builder = WalkBuilder::new(root);
+    tools::git_rules(
+        builder
+            .hidden(false)
+            // Depth 0 is the root, which strips to an empty name: a bare
+            // separator at the top of every list, selected by default.
+            .min_depth(Some(1))
+            .overrides(overrides),
+        gitignore,
+    );
+    Ok(builder)
+}
+
 /// One pass over the tree, answering whether another was asked for while this
 /// one was being cancelled. The same thread runs it: it already holds the
 /// walk permit, and this root was marked running for the whole of the pass.
@@ -1020,11 +1037,8 @@ fn walk_once(shared: &Arc<Shared>) -> bool {
         generation: lock(&shared.walk).generation,
     };
     let root = shared.root.clone();
-    let overrides = match OverrideBuilder::new(&root)
-        .add(GIT_DIR_GLOB)
-        .and_then(|b| b.build())
-    {
-        Ok(overrides) => overrides,
+    let builder = match walker(&root, tools::gitignore()) {
+        Ok(builder) => builder,
         // Silently walking `.git` instead would bury every object file in
         // every list maki ranks, so this ends the walk and says why.
         Err(e) => {
@@ -1032,13 +1046,6 @@ fn walk_once(shared: &Arc<Shared>) -> bool {
             return false;
         }
     };
-    let mut builder = WalkBuilder::new(&root);
-    builder
-        .hidden(false)
-        // Depth 0 is the root, which strips to an empty name: a bare
-        // separator at the top of every list, selected by default.
-        .min_depth(Some(1))
-        .overrides(overrides);
     builder.build_parallel().run(|| {
         let shared = Arc::clone(shared);
         let root = root.clone();
@@ -1309,6 +1316,33 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     const NON_UTF8_NAME: &[u8] = b"bad\xff.rs";
     const HAND_PUBLISHED: &str = "made_up.rs";
+
+    #[test_case(true,  &[".gitignore", "main.c"]                        ; "gitignore_true_hides_gitignored_files")]
+    #[test_case(false, &[".gitignore", "main.c", tools::test_support::GITIGNORED_FILE] ; "gitignore_false_keeps_parent_ignore_rules")]
+    fn walker_gitignore(gitignore: bool, expected: &[&str]) {
+        let tmp = tools::test_support::ignore_fixture();
+        let repo = tmp.path().join(tools::test_support::IGNORE_FIXTURE_REPO);
+
+        // Parallel like `walk_once`: the sequential walker with a min depth
+        // never reads the root's own ignore files.
+        let found = Mutex::new(Vec::new());
+        walker(&repo, gitignore).unwrap().build_parallel().run(|| {
+            Box::new(|entry| {
+                let path = entry.unwrap().into_path();
+                let rel = path
+                    .strip_prefix(&repo)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                lock(&found).push(rel);
+                WalkState::Continue
+            })
+        });
+        let mut found = found.into_inner().unwrap();
+        found.sort();
+
+        assert_eq!(found, expected);
+    }
 
     fn tree(files: &[&str]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

@@ -2,6 +2,7 @@ local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local shorten_path = require("maki.shorten_path")
 local output_limits = require("maki.output_limits")
+local ignore_note = require("maki.ignore_note")
 
 local NO_FILES_FOUND = "No files found"
 
@@ -18,9 +19,8 @@ maki.api.register_tool({
   name = "glob",
   permission = "fs_read",
   kind = "search",
-  description = [[Find files by glob pattern.
-
-- Respects .gitignore. Matches dotfiles.
+  description = "Find files by glob pattern.\n\n" .. ignore_note() .. "\n" .. [[
+- Matches dotfiles.
 - Returns absolute paths sorted by modification time (newest first).
 - Prefer speculative parallel searches over sequential rounds of glob+grep.]],
 
@@ -57,7 +57,6 @@ maki.api.register_tool({
 
     local files, err = maki.fs.glob(pattern, {
       path = input.path,
-      gitignore = true,
       sort = "mtime",
       limit = ctx:output_mode() == "compact" and opts.search_result_limit or nil,
     })
