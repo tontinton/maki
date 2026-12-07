@@ -16,7 +16,7 @@ env:
   # renovate: datasource=pypi depName=ruff
   RUFF_VERSION: 0.17.6
   # renovate: datasource=pypi depName=ty
-  TY_VERSION: 0.0.108
+  TY_VERSION: 0.0.115
 
 jobs:
   lint:
