@@ -620,7 +620,7 @@ end }})
     );
     load(&host, "listener", &listener);
 
-    session.observe(&Envelope {
+    session.observer().observe(&Envelope {
         event: AgentEvent::Done {
             usage: TokenUsage {
                 input: u64::from(TURN_INPUT),

@@ -132,11 +132,6 @@ pub struct HostedSession {
 }
 
 impl HostedSession {
-    /// See [`SessionObserver::observe`].
-    pub fn observe(&self, envelope: &Envelope) {
-        self.observer.observe(envelope);
-    }
-
     /// For a pump that runs apart from what holds the session open.
     pub fn observer(&self) -> SessionObserver {
         self.observer.clone()
