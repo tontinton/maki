@@ -52,7 +52,7 @@ use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::normalize_title;
+use maki_storage::sessions::{SessionError, normalize_title};
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -1757,26 +1757,37 @@ impl<'t> EventLoop<'t> {
                     }
                 };
                 let mut claim = None;
+                let mut ended = false;
                 if let Some(i) = self.position(id) {
                     if i == self.focused {
                         let _ = reply_tx.send(Err(DELETE_FOCUSED_ERR.into()));
                         return;
                     }
                     let rt = self.remove_runtime(i);
-                    self.ctx
-                        .lua_event_handle
-                        .end_session(rt.id(), SessionEndReason::Delete);
                     rt.handles.cancel_all();
                     claim = Some(rt.app.state.claim.clone());
+                    ended = true;
                 }
-                self.ctx.storage_writer.delete(id, claim, move |res| {
+                let done = move |res: Result<(), SessionError>| {
                     let reply = match res {
                         Ok(()) => Ok(json!(true)),
                         Err(e) if e.is_not_found() => Ok(json!(true)),
                         Err(e) => Err(e.to_string()),
                     };
                     let _ = reply_tx.send(reply);
-                });
+                };
+                if ended {
+                    // A `SessionEnd` handler reads the session it ends, so the
+                    // files stay until the handlers return or time out.
+                    let events = self.ctx.lua_event_handle.clone();
+                    let writer = Arc::clone(&self.ctx.storage_writer);
+                    tokio::spawn(async move {
+                        events.end_sessions([id], SessionEndReason::Delete).await;
+                        writer.delete(id, claim, done);
+                    });
+                } else {
+                    self.ctx.storage_writer.delete(id, claim, done);
+                }
             }
             SessionRequest::Live => {
                 let list: Vec<_> = self
