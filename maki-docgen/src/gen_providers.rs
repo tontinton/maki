@@ -59,7 +59,7 @@ You can also set `base_url` for a built-in provider in `~/.config/maki/providers
 base_url = "http://xxxx:1234/v1"
 ```
 
-The built-in provider still owns the slug, so `api_key_env`, `discover_models`, `models` and `protocol` are ignored with a warning. Use a custom slug if you need those. `ollama` and `llama-cpp` read `protocol` values `openai` and `openai-responses` to pick the chat or Responses API.
+The built-in provider still owns the slug, so `api_key_env`, `discover_models` and `protocol` are ignored with a warning, and so is a `models` entry except its `context_window`. Use a custom slug if you need the rest. `ollama` and `llama-cpp` read `protocol` values `openai` and `openai-responses` to pick the chat or Responses API, and they ignore `context_window` on a model row.
 
 ### Self-signed certificates
 
@@ -91,6 +91,8 @@ Sources rank by how sure they are to describe the exact model you asked for:
 3. models.dev.
 4. A curated row for a close relative, reached by shared prefix. `glm-5.4` falls back to `glm-5` here, and takes its family and tier from it either way.
 5. The provider's defaults, with no cost estimate.
+
+A `context_window` on that model's `providers.toml` row is the window, and it beats every source above, in either direction. Ollama and llama.cpp ignore the row and keep the number the server reports. A `context_window` on the provider is a ceiling for every model that has no row. It replaces the global `context_window` in [`maki.setup`](/docs/configuration/), which covers every provider that does not set one. Either ceiling can only make the window smaller. `/context 50000` lowers the current session further, and `/context model` writes the row.
 
 A curated row is checked against the provider's own pricing page, so it wins for the id it names. For a relative it loses to models.dev, because a rate nobody checked against the id you typed is only a guess.
 
@@ -207,6 +209,7 @@ supports_vision = false
 | `enable_free_models` | bool | Opencode only. Show free catalog models (default false) |
 | `subsidised_by` | string | Name of the flat subscription prepaying this provider (e.g. `"Max"`). Models bill $0 and show the published list price beside it as a reference. The list-price fallback needs `protocol = "anthropic"` |
 | `supports_deferred_tools` | bool | The endpoint can load a deferred MCP tool without rewriting the cached tools prefix (see [MCP](../mcp/#loads-and-the-prompt-cache)). True for Anthropic direct and Bedrock. A custom `protocol = "anthropic"` provider, or a built-in pointed at another `base_url`, defaults to false and opts in here |
+| `context_window` | u32 | Ceiling in tokens for every model of this provider that has no row of its own. Replaces the global ceiling. A model row still wins for that model |
 | `models` | array | Declared models for custom providers (see below) |
 | `overrides` | table | Aperture only. Per-upstream model overrides (see below) |
 
@@ -216,7 +219,7 @@ supports_vision = false
 |-------|------|---------|-------|
 | `id` | string | required | Model id. Spec becomes `{{slug}}/{{id}}` |
 | `tier` | string | `medium` | `weak`, `medium`, `strong`, or `compaction`. With `discover_models = true`, a declared tier counts only for models the server lists |
-| `context_window` | u32 | protocol default | Tokens of context |
+| `context_window` | u32 | resolved window | Tokens of context. When set, this is the window and it beats discovery. Ollama and llama.cpp ignore it |
 | `max_output_tokens` | u32 | protocol default | Max completion tokens |
 | `supports_tool_examples` | bool | protocol default | |
 | `supports_thinking` | bool | protocol default | |
@@ -282,7 +285,7 @@ context_window = 262144
 supports_vision = true
 ```
 
-Provider-level fields apply to every model from that upstream; per-model entries under `models` win field by field. Fields: `context_window`, `max_output_tokens`, `supports_thinking`, `supports_vision`, `base` (remaps an opaque vendor to a native provider; e.g. `llama-cpp`, `google`, `anthropic`), `path_prefix`, and `like` (see [Borrowing with like](#borrowing-with-like)). Model ids containing dots must be quoted (`"qwen3.6"`) since TOML treats a bare dotted key as a nested table.
+Provider-level fields apply to every model from that upstream, and per-model entries under `models` win field by field. `context_window` on the upstream is the window for every model from it, and one on a model is that model's window, so either can be lower or higher than discovery. The other fields are `max_output_tokens`, `supports_thinking`, `supports_vision`, `base` (remaps an opaque vendor to a native provider, for example `llama-cpp`, `google`, `anthropic`), `path_prefix`, and `like` (see [Borrowing with like](#borrowing-with-like)). Model ids containing dots must be quoted (`"qwen3.6"`) since TOML treats a bare dotted key as a nested table.
 
 Without `like`, an Aperture model borrows from the row its upstream id names when Maki knows that provider, so `aperture/openai/gpt-5.4` reads like `openai/gpt-5.4`. For limits, explicit fields win, then the gateway's published limits, then the routed table, then Aperture's fallback. Price comes only from the gateway. A namespaced or unfamiliar id needs a pin:
 
