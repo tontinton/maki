@@ -38,6 +38,8 @@ const PROBE_SCHEMA: &str = r#"{ type = "object", properties = {}, additionalProp
 /// for the wrong reason, and this one is only reached when something is stuck.
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
 const DISPATCH_POLL: Duration = Duration::from_millis(10);
+const TURN_INPUT: u32 = 1_000;
+const WINDOW: u32 = 200_000;
 
 fn host() -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
@@ -586,8 +588,6 @@ end }})
 /// handler must still read the finished turn, not a working one.
 #[test]
 fn turn_end_handler_reads_its_finished_turn() {
-    const TURN_INPUT: u32 = 1_000;
-    const WINDOW: u32 = 200_000;
     let (reg, host) = host();
     let plugins = HeadlessHost::many(host.event_handle());
     let id = SessionRef::from(MakiId::generate());

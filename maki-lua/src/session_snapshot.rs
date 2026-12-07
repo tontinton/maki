@@ -278,6 +278,7 @@ mod tests {
     const FIRST_TURN_INPUT: u32 = 1_000;
     const SECOND_TURN_INPUT: u32 = 400;
     const TURN_COST: f64 = 0.25;
+    const RESTORED_COST: f64 = 3.0;
     const WINDOW: u32 = 200_000;
     const TITLE: &str = "fix the build";
     const MODEL: &str = "anthropic/claude-sonnet-4-5";
@@ -539,7 +540,6 @@ mod tests {
     /// and what it spends next adds to that.
     #[test]
     fn a_resumed_session_reads_its_restored_bill_and_adds_to_it() {
-        const RESTORED_COST: f64 = 3.0;
         let session = SessionRef::generate();
         let _live = publish(session.id(), blank_header());
         let snapshot = HeadlessSnapshot::from(&SessionOpening {

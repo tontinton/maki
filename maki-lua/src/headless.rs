@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn a_resumed_opening_starts_from_the_bill_it_recorded() {
         let model = Model::from_spec(SPEC).expect("a shipped model");
-        let mut session = StoredSession::new(SPEC, "/work");
+        let mut session = StoredSession::new(SPEC, CWD);
         session.token_usage = TokenUsage {
             input: 1_000,
             ..Default::default()
