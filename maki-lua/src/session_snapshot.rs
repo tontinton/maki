@@ -238,6 +238,9 @@ impl HeadlessSnapshot {
         Arc::new(move || {
             let id = session.id();
             let header = live_header(id).map_or_else(|| opening.clone(), Arc::unwrap_or_clone);
+            // Before the totals lock: sdk mode's `mode` takes a mutex, and the
+            // pump's `observe` would wait behind it.
+            let mode = mode();
             let totals = lock(&totals);
             let mut snapshot = SessionSnapshot::unhosted(id, header, totals.status());
             snapshot.id = session.to_string();
@@ -245,7 +248,7 @@ impl HeadlessSnapshot {
             if snapshot.model.is_empty() {
                 snapshot.model.clone_from(&opening.model);
             }
-            snapshot.mode = mode();
+            snapshot.mode = mode;
             snapshot.focused = focused;
             snapshot.usage = totals.usage;
             snapshot.context_size = totals.context_size;
