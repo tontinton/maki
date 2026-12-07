@@ -1559,7 +1559,7 @@ impl<'t> EventLoop<'t> {
             }
             rt.last_status = status;
             handle.fire(
-                Some(&rt.id()),
+                Some(&SessionRef::from(rt.id())),
                 HostEvent::SessionStatusChanged {
                     title: &rt.app.state.session.title,
                     status: rt.last_status.as_str(),
@@ -1580,7 +1580,7 @@ impl<'t> EventLoop<'t> {
             }
             rt.last_title = rt.app.state.session.title.clone();
             handle.fire(
-                Some(&rt.id()),
+                Some(&SessionRef::from(rt.id())),
                 HostEvent::SessionTitleChanged {
                     title: &rt.last_title,
                     focused: i == self.focused,
@@ -1598,7 +1598,7 @@ impl<'t> EventLoop<'t> {
             rt.last_tasks
                 .diff(session_id, rt.app.task_states(), |task| {
                     handle.fire(
-                        Some(&session_id),
+                        Some(&SessionRef::from(session_id)),
                         HostEvent::TaskStatusChanged {
                             id: task.id,
                             name: task.name,
@@ -1614,7 +1614,7 @@ impl<'t> EventLoop<'t> {
     /// `maki.agent.list()` already finds a stopped plugin task gone.
     fn emit_task_stopped(&self, idx: usize, id: &str, plugin: Option<&str>) {
         self.ctx.lua_event_handle.fire(
-            Some(&self.sessions[idx].app.state.session.id),
+            Some(&SessionRef::from(self.sessions[idx].app.state.session.id)),
             HostEvent::TaskStopped { id, plugin },
         );
     }
@@ -1687,14 +1687,14 @@ impl<'t> EventLoop<'t> {
         let eh = &self.ctx.lua_event_handle;
         if previous_session != Some(session_id) {
             eh.fire(
-                Some(&session_id),
+                Some(&SessionRef::from(session_id)),
                 HostEvent::SessionFocusChanged {
                     previous_session_id: previous_session.map(|id| id.to_string()),
                 },
             );
         }
         eh.fire(
-            Some(&session_id),
+            Some(&SessionRef::from(session_id)),
             HostEvent::TaskFocusChanged { id: &task_id },
         );
         if switched {
