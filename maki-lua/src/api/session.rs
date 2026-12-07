@@ -1506,6 +1506,7 @@ mod tests {
             usage: TokenUsage::default(),
             context_size: 0,
             cost: None,
+            stored: None,
         };
         let registered = sessions.register(&opening, &HeadlessSnapshot::default(), || MODE_BUILD);
         (registered, live)

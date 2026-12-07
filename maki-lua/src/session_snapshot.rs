@@ -464,6 +464,7 @@ mod tests {
             usage: TokenUsage::default(),
             context_size: 0,
             cost: None,
+            stored: None,
         }
     }
 
@@ -568,6 +569,27 @@ mod tests {
         assert_eq!(read["model"], MODEL);
         assert_eq!(read["cwd"], CWD);
         assert_eq!(read["status"], STATUS_IDLE);
+    }
+
+    /// A resumed session reads as it was stored until its first turn connects.
+    #[test]
+    fn a_read_before_any_header_keeps_what_the_stored_session_carried() {
+        let session = SessionRef::generate();
+        let mut stored = StoredSession::new(MODEL, "/stored");
+        stored.set_title(TITLE.into());
+        stored.meta.fast = true;
+        let sessions = HeadlessSessions::default();
+        let opening = SessionOpening {
+            stored: Some(SessionHeader::of(&stored)),
+            ..opening(session.clone())
+        };
+        let _registered = sessions.register(&opening, &HeadlessSnapshot::default(), || MODE_PLAN);
+
+        let read = sessions.provider()(Some(session.as_str())).unwrap();
+
+        assert_eq!(read["title"], TITLE);
+        assert_eq!(read["fast"], true);
+        assert_eq!(read["cwd"], CWD, "the driver's, not the stored one");
     }
 
     /// A stored session keeps the cwd it started in, the driver's tools run in

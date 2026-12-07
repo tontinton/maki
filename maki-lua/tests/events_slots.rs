@@ -605,6 +605,7 @@ fn turn_end_handler_reads_its_finished_turn() {
         usage: TokenUsage::default(),
         context_size: 0,
         cost: None,
+        stored: None,
     };
     let session = plugins.open(opening, || MODE_BUILD);
     let listener = format!(

@@ -80,6 +80,9 @@ pub struct SessionOpening {
     pub context_size: u32,
     /// What that spend billed, `None` on an unpriced model.
     pub cost: Option<f64>,
+    /// What the stored session carried (title, mode, thinking, fast). `None`
+    /// for a new one.
+    pub stored: Option<SessionHeader>,
 }
 
 impl SessionOpening {
@@ -103,6 +106,7 @@ impl SessionOpening {
             usage,
             context_size: resumed.context_size,
             cost,
+            stored: resumed.session.as_ref().map(SessionHeader::of),
         }
     }
 
@@ -114,7 +118,10 @@ impl SessionOpening {
             model: self.model.clone(),
             usage: self.usage,
             context_size: self.context_size,
-            ..SessionHeader::of(&StoredSession::new("", ""))
+            ..self
+                .stored
+                .clone()
+                .unwrap_or_else(|| SessionHeader::of(&StoredSession::new("", "")))
         }
     }
 }
