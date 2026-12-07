@@ -27,6 +27,7 @@ use crate::types::{
 pub use maki_config::providers::ModelTier;
 use maki_config::providers::{
     ProviderDef, ProvidersConfig, ThinkingFields, base_url_override, builtin_provider,
+    is_local_endpoint,
 };
 use url::Url;
 
@@ -37,6 +38,7 @@ pub const FACT_SOURCE_TABLE: &str = "table";
 pub const FACT_SOURCE_LIKE: &str = "like";
 pub const FACT_SOURCE_CATALOG: &str = "catalog";
 pub const FACT_SOURCE_DEFAULT: &str = "default";
+pub const FACT_SOURCE_SESSION: &str = "session";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
@@ -556,6 +558,39 @@ fn local_thinking_overlay(
     )
 }
 
+/// The window a `providers.toml` row states for this model. A local endpoint
+/// ignores the row. An Aperture model reads its per-model override, then its
+/// upstream's, which is the window for that whole upstream.
+fn stated_model_window(slug: &str, model_id: &str) -> Option<u32> {
+    if is_local_endpoint(slug) {
+        return None;
+    }
+    let config = ProvidersConfig::load_or_default();
+    let def = config.get(slug)?;
+    if slug == crate::providers::aperture::SLUG {
+        let (upstream, id) = model_id.split_once('/')?;
+        let over = def.overrides.get(upstream)?;
+        return over
+            .models
+            .get(id)
+            .and_then(|fields| fields.context_window)
+            .or(over.default.context_window);
+    }
+    def.models
+        .iter()
+        .find(|row| row.id == model_id)?
+        .context_window
+}
+
+/// The provider's ceiling when it states one, otherwise the global ceiling.
+fn context_ceiling_for(slug: &str) -> Option<u32> {
+    let config = ProvidersConfig::load_or_default();
+    config
+        .get(slug)
+        .and_then(|def| def.context_window)
+        .or_else(maki_config::context_ceiling)
+}
+
 /// `Required` marks APIs that reject requests with thinking disabled;
 /// [`crate::RequestOptions::clamped`] raises `Off` to minimal effort for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,6 +647,8 @@ pub enum FactSource {
     /// Nothing described this model, so a provider or family default applies.
     #[default]
     Default,
+    /// The session's own cap, set with `/context`.
+    Session,
 }
 
 impl FactSource {
@@ -623,6 +660,7 @@ impl FactSource {
             Self::Like => FACT_SOURCE_LIKE,
             Self::Catalog => FACT_SOURCE_CATALOG,
             Self::Default => FACT_SOURCE_DEFAULT,
+            Self::Session => FACT_SOURCE_SESSION,
         }
     }
 }
@@ -751,7 +789,7 @@ impl Model {
         };
         let thinking_fields =
             overlay_fields.or_else(|| entry.and_then(|e| e.thinking_fields.clone().map(Box::new)));
-        Self {
+        let mut model = Self {
             id: model_id.to_string(),
             provider: Arc::from(slug),
             tier,
@@ -776,7 +814,9 @@ impl Model {
                 thinking: thinking_source,
                 vision: FactSource::Default,
             },
-        }
+        };
+        model.apply_configured_context();
+        model
     }
 
     /// Build a `Model` from a models.dev catalogue sub-provider (nvidia,
@@ -791,7 +831,7 @@ impl Model {
         } else {
             FactSource::Default
         };
-        Self {
+        let mut model = Self {
             id: model_id.to_string(),
             provider: Arc::from(slug),
             tier: ModelTier::Medium,
@@ -814,7 +854,9 @@ impl Model {
                 thinking: FactSource::Catalog,
                 vision: FactSource::Catalog,
             },
-        }
+        };
+        model.apply_configured_context();
+        model
     }
 
     pub fn supports_thinking(&self) -> bool {
@@ -1057,6 +1099,34 @@ impl Model {
 
     pub fn spec(&self) -> String {
         format!("{}/{}", self.provider, self.id)
+    }
+
+    /// A `providers.toml` model row replaces the resolved window. Otherwise the
+    /// provider's ceiling, or the global one, caps it. A session cap is applied
+    /// later and only lowers further. A local endpoint ignores its model row:
+    /// the server's number is the window, and a ceiling still applies.
+    pub fn apply_configured_context(&mut self) {
+        if let Some(stated) = stated_model_window(&self.provider, &self.id) {
+            self.context_window = stated;
+            self.sources.context_window = FactSource::Config;
+            return;
+        }
+        if let Some(ceiling) = context_ceiling_for(&self.provider)
+            && ceiling < self.context_window
+        {
+            self.context_window = ceiling;
+            self.sources.context_window = FactSource::Config;
+        }
+    }
+
+    /// This model under a session's context window cap, `None` when the cap
+    /// leaves the window as it is. A cap only ever lowers the window.
+    pub fn capped_context(&self, cap: Option<u32>) -> Option<Model> {
+        let cap = cap.filter(|&cap| cap < self.context_window)?;
+        let mut model = self.clone();
+        model.context_window = cap;
+        model.sources.context_window = FactSource::Session;
+        Some(model)
     }
 
     /// What the provider charges right now, so it is only ever correct for a
@@ -1621,6 +1691,26 @@ mod tests {
         assert_eq!(model.output_tokens(), expected);
     }
 
+    const CATALOG_WINDOW: u32 = 200_000;
+
+    #[test_case(Some(50_000), Some(50_000) ; "a_lower_cap_bites")]
+    #[test_case(Some(CATALOG_WINDOW), None ; "a_cap_at_the_window_leaves_it")]
+    #[test_case(Some(1_000_000), None ; "a_cap_never_raises_the_window")]
+    #[test_case(None, None ; "no_cap")]
+    fn capped_context_only_lowers_the_window(cap: Option<u32>, expected: Option<u32>) {
+        let model = Model {
+            context_window: CATALOG_WINDOW,
+            ..Model::from_spec("openai/gpt-5.6-sol").unwrap()
+        };
+
+        let capped = model.capped_context(cap);
+
+        assert_eq!(capped.as_ref().map(|m| m.context_window), expected);
+        if let Some(capped) = capped {
+            assert_eq!(capped.sources.context_window, FactSource::Session);
+        }
+    }
+
     #[tokio::test]
     async fn from_spec_with_policy_resolves_allowed_exact_spec() {
         let policy = policy(&["openai/gpt-5.6-sol"], &[]);
@@ -2099,6 +2189,167 @@ mod tests {
         );
         assert_eq!(wrapped.spec(), format!("my-ollama-wrap/{model_id}"));
         assert_eq!(wrapped.context_window, expected_window);
+    }
+
+    const ROW_WINS: &str = "a providers.toml row replaces the resolved window";
+    const CEILING_CAPS: &str = "a ceiling only lowers a model with no row";
+    const ROW_BEATS_CEILING: &str = "a model row replaces the ceiling";
+    const PROVIDER_REPLACES_GLOBAL: &str = "a provider ceiling replaces the global one";
+    const LOCAL_IGNORES_ROW: &str = "a local endpoint ignores its model row";
+    const CONTEXT_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
+    const CONTEXT_ID: &str = "claude-sonnet-4-20250514";
+
+    fn write_provider(slug: &str, def: maki_config::providers::ProviderDef) {
+        let mut config = maki_config::providers::ProvidersConfig::load_or_default();
+        config.upsert(slug.to_string(), def);
+        config.save().expect("save providers.toml");
+    }
+
+    #[test]
+    fn a_model_row_replaces_the_window_in_either_direction() {
+        let _home = isolated_home();
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        let raised = before.saturating_add(1);
+        write_provider(
+            "anthropic",
+            maki_config::providers::ProviderDef {
+                models: vec![maki_config::providers::ModelDef {
+                    id: CONTEXT_ID.into(),
+                    context_window: Some(raised),
+                    ..maki_config::providers::ModelDef::default()
+                }],
+                ..maki_config::providers::ProviderDef::default()
+            },
+        );
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(model.context_window, raised, "{ROW_WINS}");
+        assert_eq!(
+            model.sources.context_window,
+            FactSource::Config,
+            "{ROW_WINS}"
+        );
+
+        let lowered = before / 2;
+        write_provider(
+            "anthropic",
+            maki_config::providers::ProviderDef {
+                models: vec![maki_config::providers::ModelDef {
+                    id: CONTEXT_ID.into(),
+                    context_window: Some(lowered),
+                    ..maki_config::providers::ModelDef::default()
+                }],
+                ..maki_config::providers::ProviderDef::default()
+            },
+        );
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(model.context_window, lowered, "{ROW_WINS}");
+    }
+
+    #[test]
+    fn a_provider_ceiling_caps_until_a_row_replaces_it() {
+        let _home = isolated_home();
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        let ceiling = before / 2;
+        write_provider(
+            "anthropic",
+            maki_config::providers::ProviderDef {
+                context_window: Some(ceiling),
+                ..maki_config::providers::ProviderDef::default()
+            },
+        );
+        let capped = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(capped.context_window, ceiling, "{CEILING_CAPS}");
+        assert_eq!(
+            capped.sources.context_window,
+            FactSource::Config,
+            "{CEILING_CAPS}"
+        );
+
+        write_provider(
+            "anthropic",
+            maki_config::providers::ProviderDef {
+                context_window: Some(ceiling),
+                models: vec![maki_config::providers::ModelDef {
+                    id: CONTEXT_ID.into(),
+                    context_window: Some(before),
+                    ..maki_config::providers::ModelDef::default()
+                }],
+                ..maki_config::providers::ProviderDef::default()
+            },
+        );
+        let row = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(row.context_window, before, "{ROW_BEATS_CEILING}");
+    }
+
+    #[test]
+    fn a_provider_ceiling_replaces_the_global_one() {
+        let _home = isolated_home();
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        maki_config::install_context_ceiling(Some(1));
+        write_provider(
+            "anthropic",
+            maki_config::providers::ProviderDef {
+                context_window: Some(before),
+                ..maki_config::providers::ProviderDef::default()
+            },
+        );
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(model.context_window, before, "{PROVIDER_REPLACES_GLOBAL}");
+        maki_config::install_context_ceiling(None);
+    }
+
+    #[test]
+    fn the_global_ceiling_caps_a_model_with_no_row() {
+        let _home = isolated_home();
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        let ceiling = before / 2;
+        maki_config::install_context_ceiling(Some(ceiling));
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(model.context_window, ceiling, "{CEILING_CAPS}");
+        maki_config::install_context_ceiling(None);
+    }
+
+    #[test]
+    fn a_local_endpoint_ignores_its_model_row() {
+        use crate::model::ModelInfo;
+
+        let _home = isolated_home();
+        let model_id = "served-window";
+        let served = 131_072;
+        model_registry::set_known_models(
+            "ollama",
+            vec![ModelInfo {
+                context_window: Some(served),
+                ..ModelInfo::id_only(model_id.to_string())
+            }],
+        );
+        write_provider(
+            "ollama",
+            maki_config::providers::ProviderDef {
+                context_window: Some(8_192),
+                models: vec![maki_config::providers::ModelDef {
+                    id: model_id.into(),
+                    context_window: Some(999_999),
+                    ..maki_config::providers::ModelDef::default()
+                }],
+                ..maki_config::providers::ProviderDef::default()
+            },
+        );
+        let model = Model::from_spec(&format!("ollama/{model_id}")).unwrap();
+        assert_eq!(model.context_window, 8_192, "{LOCAL_IGNORES_ROW}");
+        model_registry::set_known_models("ollama", Vec::new());
+    }
+
+    #[test]
+    fn context_model_writes_the_row_and_default_removes_it() {
+        let _home = isolated_home();
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        maki_config::providers::set_model_context_window(CONTEXT_SPEC, Some(1_234)).unwrap();
+        let written = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(written.context_window, 1_234, "{ROW_WINS}");
+        maki_config::providers::set_model_context_window(CONTEXT_SPEC, None).unwrap();
+        let cleared = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(cleared.context_window, before, "{ROW_WINS}");
     }
 
     /// "We could not read a price" must never reach the picker as "free", so

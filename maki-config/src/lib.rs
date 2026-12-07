@@ -3,6 +3,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -28,6 +29,24 @@ pub const UNTRUSTED_PROJECT_WRITE: &str =
 /// from any session or tab of this process land one after another instead of
 /// the last write dropping the others.
 static PERMISSION_WRITE: Mutex<()> = Mutex::new(());
+
+/// `0` means no global ceiling. A real ceiling is at least one token, and
+/// `into_config` already drops a zero.
+static CONTEXT_CEILING: AtomicU32 = AtomicU32::new(0);
+
+/// The ceiling model resolution reads. A config load installs it, and a reload
+/// replaces it, so the next resolve sees the file the process is running with.
+pub fn install_context_ceiling(ceiling: Option<u32>) {
+    CONTEXT_CEILING.store(ceiling.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The installed global ceiling, `None` when this process has none.
+pub fn context_ceiling() -> Option<u32> {
+    match CONTEXT_CEILING.load(Ordering::Relaxed) {
+        0 => None,
+        window => Some(window),
+    }
+}
 
 pub mod project;
 pub use project::{GatedFile, ProjectConfig, policy_grant};
@@ -392,6 +411,14 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         description: "Pin the thinking level of every new session: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level",
     },
+    ConfigField {
+        name: "context_window",
+        ty: "u32",
+        default: ConfigValue::Str("none"),
+        min: None,
+        env: None,
+        description: "Ceiling in tokens for every model that does not set its own window in providers.toml. A provider's context_window replaces it for that provider. Unset means no ceiling",
+    },
 ];
 
 /// Expand `${VAR}` references in a config value from the process environment.
@@ -552,6 +579,9 @@ pub struct RawConfig {
     pub always_fast: Option<bool>,
     pub always_workflow: Option<bool>,
     pub always_thinking: Option<AlwaysThinking>,
+    /// Ceiling for every model that does not state its own window. A
+    /// provider's `context_window` replaces it for that provider.
+    pub context_window: Option<u32>,
     #[serde(default)]
     #[merge(nested)]
     pub ui: UiFileConfig,
@@ -597,6 +627,7 @@ impl RawConfig {
         agent.instructions = InstructionsConfig::from_file(self.instructions)?;
         Ok(Config {
             always_yolo: self.always_yolo.unwrap_or(false),
+            context_window: self.context_window.filter(|window| *window > 0),
             session_defaults: SessionDefaults {
                 fast: self.always_fast.unwrap_or(false),
                 workflow: self.always_workflow.unwrap_or(false),
@@ -1219,6 +1250,8 @@ pub struct PermissionsConfig {
 #[derive(Clone)]
 pub struct Config {
     pub always_yolo: bool,
+    /// Tokens. `None` means no global ceiling.
+    pub context_window: Option<u32>,
     pub session_defaults: SessionDefaults,
     pub ui: UiConfig,
     pub agent: AgentConfig,
@@ -3723,6 +3756,7 @@ mod tests {
     fn validate_rejects_invalid_sections(section: &str, field: &str, value: u64) {
         let mut config = Config {
             always_yolo: false,
+            context_window: None,
             session_defaults: SessionDefaults::default(),
             ui: UiConfig::default(),
             agent: AgentConfig::default(),

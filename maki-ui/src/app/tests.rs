@@ -160,6 +160,8 @@ const CURSOR_ON_INPUT: &str = "the focused input box reports its caret for the c
 const OVERLAY_TAKES_THE_CURSOR: &str = "an overlay unfocuses the input box, so no cell is a cursor";
 /// Stands in for a size the provider measured, baseline included.
 const MEASURED_CONTEXT: u32 = 100_000;
+/// A session cap that must not ride into the next session.
+const CAPPED_CONTEXT: u32 = 50_000;
 const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
 const DOCUMENT_TEXT: &str = "moved in from another maki";
@@ -1215,6 +1217,7 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     app.state.mode = Mode::Plan;
     app.state.plan = restored_plan("plan.md");
     app.state.context_size = MEASURED_CONTEXT;
+    app.state.context_window = Some(CAPPED_CONTEXT);
     app.input_box.set_input("half a thought");
     app.queue_and_notify(queued_msg("q"));
     app.permissions.load_session_rules(vec![session_rule()]);
@@ -10341,6 +10344,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": false,
             "supports_thinking": false,
             "supports_fast": false,
+            "context_window": 128_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 
@@ -10358,6 +10363,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": true,
             "supports_thinking": true,
             "supports_fast": true,
+            "context_window": 200_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 }
