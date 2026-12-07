@@ -44,7 +44,7 @@ pub struct SessionSnapshotSlot(pub SessionSnapshotFn);
 
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
 const SESSION_REQUIRED_ERR: &str = "session is required";
-const NOT_LIVE_ERR: &str = "session not live";
+pub(crate) const NOT_LIVE_ERR: &str = "session not live";
 const NO_FOCUSED_ERR: &str = "no focused session";
 const EMPTY_ARRAY_ERR: &str =
     "expected an array, got an empty table (copy with maki.deepcopy to keep it a list)";

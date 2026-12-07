@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use maki_agent::agent::{LoadedInstructions, tool_dispatch};
+use maki_agent::agent::{LoadedInstructions, base_tools, live_snapshot, told_mode, tool_dispatch};
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::tools::interpreter_bridge;
@@ -34,6 +34,7 @@ use maki_providers::{
     AgentError, ContentBlock, ContextGauge, Message, Model, RequestOptions, Role, ThinkingConfig,
     add_cost,
 };
+use maki_storage::frame::StoredFrame;
 use maki_storage::id::MakiId;
 use maki_storage::now_epoch;
 use maki_storage::sessions::StoredThinking;
@@ -74,6 +75,13 @@ const TASK_SCOPE: &str = "task";
 const SESSION_SCOPE: &str = "session";
 const NO_REGISTRY_ERR: &str = "tool registry not available";
 const TOOLS_ARRAY_ERR: &str = "tools must be an array";
+const FORK_CONFLICT_ERR: &str =
+    "fork cannot be combined with checkpoint, tools or system: the chat brings its own";
+const FORK_EMPTY_ERR: &str = "the session to fork has no messages yet";
+const FORK_NO_PROMPT_ERR: &str =
+    "the session to fork has no system prompt until its first request, send it a message first";
+const ONLY_WITHOUT_FORK_ERR: &str =
+    "only needs fork: without it, narrow tools with maki.agent.tools";
 pub const UNPAID_REACH_ERR: &str = "this plugin does not hold what these tools reach";
 pub const UNDECLARED_REACH: &str = "declare no permission and need";
 const MCP_ENTRY: &str = "mcp = true";
@@ -191,6 +199,62 @@ fn seed_ctx(
     }))
 }
 
+/// Works on any live chat that said something. Whether a request already went
+/// out only decides what the fork costs.
+fn fork_origin(id: &str) -> Result<Arc<HistorySnapshot>, String> {
+    let id = id.parse::<MakiId>().map_err(|e| e.to_string())?;
+    let origin = live_snapshot(id).ok_or_else(|| not_live(id))?;
+    if origin.messages.is_empty() {
+        return Err(FORK_EMPTY_ERR.to_owned());
+    }
+    // An imported chat before its first run. Anthropic answers an empty
+    // system with a 400.
+    if origin
+        .frame
+        .as_deref()
+        .and_then(StoredFrame::prefix)
+        .is_none()
+    {
+        return Err(FORK_NO_PROMPT_ERR.to_owned());
+    }
+    Ok(origin)
+}
+
+/// Whether a fork may run a tool its origin lists. The origin's array was
+/// built for the main audience, and dispatch does not check audiences.
+fn fork_may_run(name: &str, audience: ToolAudience, only: Option<&[String]>) -> bool {
+    only.is_none_or(|only| only.iter().any(|allowed| allowed == name))
+        && ToolRegistry::global()
+            .get(name)
+            .is_some_and(|entry| entry.tool.audience().contains(audience))
+}
+
+/// Base definitions only: the session injects MCP definitions per request,
+/// so baking them into a tools array would freeze the catalog. A session
+/// opened from Lua is a subagent's, and a subagent never moves a call itself,
+/// so it is not offered what only that needs.
+fn base_definitions(
+    agent: &AgentContext,
+    model: &Model,
+    base: ToolFilter,
+    audience: ToolAudience,
+    workflow: bool,
+    mcp: bool,
+) -> JsonValue {
+    let ctx = DescriptionContext {
+        filter: &config_filter(base, agent, model),
+        audience,
+        workflow,
+        mcp: mcp && agent.mcp.is_some(),
+    };
+    ToolRegistry::global().definitions_with_background(
+        &maki_agent::template::env_vars(),
+        &ctx,
+        model.supports_tool_examples(),
+        false,
+    )
+}
+
 /// A plugin denied `run` could hand `bash` to a model and let YOLO or an allow
 /// rule run it, and in a session of the plugin's own nobody answers a prompt
 /// at all. So a session pays for each tool the [`Authority`] a hook on it
@@ -201,8 +265,9 @@ fn seed_ctx(
 fn delegated_reach(
     lua: &Lua,
     perms: &PluginPermissions,
-    tools: &[JsonValue],
+    tools: &[&str],
     mcp: bool,
+    fork: bool,
 ) -> Result<(), String> {
     let registry = lua
         .app_data_ref::<Arc<ToolRegistry>>()
@@ -222,7 +287,7 @@ fn delegated_reach(
     if mcp_unpaid {
         undeclared.push(MCP_ENTRY);
     }
-    for name in tools.iter().filter_map(|def| def["name"].as_str()) {
+    for &name in tools {
         if !seen.insert(name) {
             continue;
         }
@@ -252,10 +317,12 @@ fn delegated_reach(
     }
     let mut fixes = Vec::new();
     if !excepted.is_empty() {
-        fixes.push(format!(
-            "leave them out of tools with except = {{ {} }} in maki.agent.tools",
-            excepted.join(", ")
-        ));
+        let names = excepted.join(", ");
+        fixes.push(if fork {
+            format!("narrow the fork with only, leaving out {names}")
+        } else {
+            format!("leave them out of tools with except = {{ {names} }} in maki.agent.tools")
+        });
     }
     if mcp_unpaid {
         fixes.push(MCP_HINT.to_owned());
@@ -924,25 +991,7 @@ async fn tools(
         (_, Some(e)) => ToolFilter::AllExcept(e),
         _ => ToolFilter::All,
     };
-    let filter = config_filter(base, &agent, model);
-
-    let vars = maki_agent::template::env_vars();
-    let ctx_desc = DescriptionContext {
-        filter: &filter,
-        audience,
-        workflow,
-        mcp: mcp_enabled && agent.mcp.is_some(),
-    };
-    // Base definitions only: the session injects MCP definitions per
-    // request, so baking them into a tools array would freeze the catalog.
-    // A session opened from Lua is a subagent's, and a subagent never moves a
-    // call itself, so it is not offered what only that needs.
-    let defs = ToolRegistry::global().definitions_with_background(
-        &vars,
-        &ctx_desc,
-        model.supports_tool_examples(),
-        false,
-    );
+    let defs = base_definitions(&agent, model, base, audience, workflow, mcp_enabled);
 
     Ok((Some(json_to_lua(&lua, &defs)?), None))
 }
@@ -1181,6 +1230,24 @@ async fn dispatch_child(
 /// session, so opening one fails with "session not live". The
 /// [maki.agent](#maki-agent) overview has a full monitor.
 ///
+/// `fork` opens a side agent that already knows a live chat. It starts from
+/// the chat's messages and system prompt, and sends the chat's own tool array
+/// with them, so it reads the chat's prompt cache instead of paying for the
+/// transcript again. The chat itself never changes.
+/// A fork of a chat in plan mode is in plan mode too.
+///
+/// So a fork lists every tool of the chat, but it may run only those its
+/// `audience` can use, narrowed by `only`, and MCP tools only with
+/// `mcp = true`. Any other call is refused. Tell the fork in its prompt what
+/// it may use, so it does not waste a turn on the rest. The plugin pays only
+/// for what may run, so with `only = {}` the tools cost nothing.
+///
+/// A chat that sent nothing since it was resumed has no cache to share, and
+/// `local_tools` or another `model_spec` miss it. The fork still works, but it
+/// pays full price for the transcript and lists only what it may run.
+/// Leave `thinking` out too: on Anthropic, a setting other than the chat's
+/// drops the cached messages.
+///
 /// @param ctx LuaCtx|table Agent context, or `opts` when called without one.
 /// @param opts table? Required with a ctx. Optional fields:
 ///   `session` (string) - required without a ctx: id of the live chat session
@@ -1191,7 +1258,14 @@ async fn dispatch_child(
 ///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`
 ///     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
 ///     permissions still come from the new session.
+///   `fork` (string?) - id of a live chat session to start from, see above.
+///     Requires `session_read`. Cannot be combined with `checkpoint`, `tools`
+///     or `system`, since the chat brings its own.
+///   `only` (string[]?) - only with `fork`: names of the tools it may run.
+///     `{}` means none. Default: every tool `audience` can use. MCP tools
+///     follow `mcp` instead.
 ///   `model_spec` (string?) - model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
+///     A `fork` defaults to the model its chat last ran on.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
 ///   `local_tools` (table?) - map of `name -> spec` for Lua-backed tools. Each spec
@@ -1204,7 +1278,8 @@ async fn dispatch_child(
 ///   `audience` (string?) - tool audience for capability gating. Default: `"general_sub"`.
 ///   `mcp` (boolean?) - give the session MCP tools. Their definitions are
 ///     injected each turn (deferred behind `tool_search`), so do not put MCP
-///     definitions in `tools`. Default: `false`.
+///     definitions in `tools`. A `fork` lists the chat's MCP tools either way,
+///     and this lets it call them. Default: `false`.
 ///   `thinking` (string|integer?) - thinking mode: `"off"`, `"adaptive"`, an
 ///     effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
 ///     `"max"`), or a budget integer (token count). Inherits the parent
@@ -1224,6 +1299,12 @@ async fn dispatch_child(
 /// local result, prompt_err = sess:prompt("Summarize this file.")
 /// sess:close()
 /// if prompt_err then error(prompt_err) end
+///
+/// -- Ask about a live chat on its warm cache, with no tools to run.
+/// local side, fork_err = maki.agent.session(ctx, { fork = id, only = {} })
+/// if fork_err then error(fork_err) end
+/// local answer = side:prompt("Answer from this chat only: why sqlite?")
+/// side:close()
 #[lua_fn]
 async fn session(
     lua: Lua,
@@ -1253,13 +1334,11 @@ async fn session(
             (agent_ctx, opts, Some((session, task, cancel)))
         }
     };
-    let history = match opts.opt::<UserDataRef<SessionCheckpoint>>("checkpoint")? {
-        Some(saved) => {
-            require(&lua, &perms, Permission::SessionRead)?;
-            History::restored(saved.0.messages.as_ref().clone()).with_frame(saved.0.frame.clone())
-        }
-        None => History::new(Vec::new()),
-    };
+    let checkpoint = opts
+        .opt::<UserDataRef<SessionCheckpoint>>("checkpoint")?
+        .map(|saved| Arc::clone(&saved.0));
+    let fork: Option<String> = opts.opt("fork")?;
+    let only: Option<Vec<String>> = opts.opt("only")?;
     let model_spec: Option<String> = opts.opt("model_spec")?;
     let system: Option<String> = opts.opt("system")?;
     let tools_val: Option<LuaValue> = opts.opt("tools")?;
@@ -1274,6 +1353,22 @@ async fn session(
     };
     let fast: Option<bool> = opts.opt("fast")?;
     let mcp_enabled: bool = opts.opt::<bool>("mcp")?.unwrap_or(false);
+
+    if fork.is_some() && (checkpoint.is_some() || tools_val.is_some() || system.is_some()) {
+        return Ok(err_pair(FORK_CONFLICT_ERR));
+    }
+    if only.is_some() && fork.is_none() {
+        return Ok(err_pair(ONLY_WITHOUT_FORK_ERR));
+    }
+    if fork.is_some() || checkpoint.is_some() {
+        require(&lua, &perms, Permission::SessionRead)?;
+    }
+    let fork = match fork {
+        Some(id) => Some(try_pair!(fork_origin(&id))),
+        None => None,
+    };
+    // The cache is on the model the chat's array was fitted for.
+    let model_spec = model_spec.or_else(|| Some(fork.as_ref()?.tools.as_ref()?.model.clone()));
 
     let (model, provider): (Model, Arc<dyn provider::Provider>) = match model_spec.as_deref() {
         // Re-resolving the parent's own spec would drop what the spec cannot
@@ -1300,20 +1395,43 @@ async fn session(
         let _ = sink.send(ToolLive::Annotation(model.spec()));
     }
 
-    let mut tools_json = match tools_val {
-        Some(val) => match lua_to_json(&lua, &val)? {
-            JsonValue::Array(defs) => defs,
-            _ => return Err(mlua::Error::runtime(TOOLS_ARRAY_ERR)),
-        },
-        None => vec![],
+    // Another model or one more tool misses the origin's cache, and then there
+    // is no reason to list what can't run.
+    let live = fork
+        .as_ref()
+        .and_then(|origin| origin.tools.as_ref().zip(origin.frame.as_ref()))
+        .filter(|(sent, _)| {
+            sent.model == model.spec() && local_tools_tbl.as_ref().is_none_or(Table::is_empty)
+        });
+    let listed = match (tools_val, live) {
+        (Some(val), _) => lua_to_json(&lua, &val)?,
+        (None, Some((sent, frame))) => base_tools(&sent.wire, frame),
+        (None, None) if fork.is_some() => {
+            let base = only.clone().map_or(ToolFilter::All, ToolFilter::Only);
+            base_definitions(&agent_ctx, &model, base, audience, false, mcp_enabled)
+        }
+        (None, None) => JsonValue::Array(Vec::new()),
     };
+    let JsonValue::Array(mut tools_json) = listed else {
+        return Err(mlua::Error::runtime(TOOLS_ARRAY_ERR));
+    };
+    let mut callable: Vec<&str> = tools_json
+        .iter()
+        .filter_map(|def| def["name"].as_str())
+        .collect();
+    if live.is_some() {
+        callable.retain(|name| fork_may_run(name, audience, only.as_deref()));
+    }
     let reaches_mcp = mcp_enabled && agent_ctx.mcp.is_some();
     try_pair!(delegated_reach(
         &lua,
         &perms.now(&lua),
-        &tools_json,
-        reaches_mcp
+        &callable,
+        reaches_mcp,
+        fork.is_some(),
     ));
+    let fork_callable: Option<Vec<String>> =
+        live.map(|_| callable.into_iter().map(str::to_owned).collect());
 
     let mut local_map: HashMap<String, LocalTool> = HashMap::new();
     if let Some(tbl) = local_tools_tbl {
@@ -1376,6 +1494,34 @@ async fn session(
         &agent_ctx.model.spec(),
         &model,
     );
+
+    // The array is the caller's, and the filter comes out of it, so whatever
+    // the caller left out is also a name this session cannot dispatch or bind
+    // inside its sandbox. Only a fork that sends its origin's array lists more.
+    let definitions = JsonValue::Array(tools_json);
+    let tools = match fork_callable {
+        Some(callable) => RequestTools::with_callable(definitions, callable),
+        None => RequestTools::assembled(definitions, &agent_ctx.config, &model),
+    };
+    let context = match &fork {
+        Some(origin) => RunContext::forked(origin, tools, &model),
+        None => RunContext::fixed(system.unwrap_or_default(), tools),
+    };
+    let mut history = match fork.as_ref().or(checkpoint.as_ref()) {
+        Some(saved) => {
+            History::restored(saved.messages.as_ref().clone()).with_frame(saved.frame.clone())
+        }
+        None => History::new(Vec::new()),
+    };
+    let mcp = agent_ctx
+        .mcp
+        .as_ref()
+        .filter(|_| mcp_enabled)
+        .map(|mcp| McpSession::new(McpHandle::clone(mcp), history.as_slice()));
+    if let Some((sent, frame)) = live {
+        let wire = Arc::clone(&sent.wire);
+        history = history.with_live_frame(frame, wire, &context, mcp.as_ref(), &model);
+    }
 
     let (stream_guard, sub_events) = event_stream();
     let sub_event_tx = stream_guard.sender(0);
@@ -1527,13 +1673,7 @@ async fn session(
         "subagent session opened"
     );
 
-    // The array is the caller's, and the filter comes out of it, so whatever
-    // the caller left out is also a name this session cannot dispatch or bind
-    // inside its sandbox.
-    let tools = RequestTools::assembled(JsonValue::Array(tools_json), &agent_ctx.config, &model);
-    let system = system.unwrap_or_default();
-    let context: RunContextBuilder =
-        Arc::new(move |_, _| Box::pin(ready(RunContext::fixed(system.clone(), tools.clone()))));
+    let context: RunContextBuilder = Arc::new(move |_, _| Box::pin(ready(context.clone())));
 
     let state = RunState {
         params: AgentParams {
@@ -1565,11 +1705,8 @@ async fn session(
         },
         context,
         opts,
-        mcp: agent_ctx
-            .mcp
-            .as_ref()
-            .filter(|_| mcp_enabled)
-            .map(|mcp| McpSession::new(McpHandle::clone(mcp), history.as_slice())),
+        mode: fork.as_deref().map(told_mode).unwrap_or_default(),
+        mcp,
         history: history.with_mirror(Arc::clone(cancellation.control.transcript())),
         gauge: ContextGauge::default(),
         loaded_instructions: LoadedInstructions::new(),
@@ -1816,6 +1953,8 @@ struct RunState {
     context: RunContextBuilder,
     /// Already reconciled against `params.model`, so every reader agrees.
     opts: RequestOptions,
+    /// Build, unless it forked a chat that is in plan mode.
+    mode: AgentMode,
     /// Fresh per session so `tool_search` loads never leak between a
     /// subagent and its parent.
     mcp: Option<McpSession>,
@@ -2168,12 +2307,15 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// kept across calls, so you can have a multi-turn conversation.
 ///
 /// The returned table has fields: `text` (string), `duration_ms` (integer),
-/// `input_tokens` (integer), `output_tokens` (integer). `text` is an empty
-/// string when the subagent produced no text block (e.g. it only called
-/// tools). `stats` counts this session's own work since it opened, even
-/// without a view: `turns` (completed model responses), `tool_calls`
-/// (completed calls, including errors), and `failed_tool_calls`.
-/// A new session starts at zero, even when opened from a checkpoint.
+/// `input_tokens` (integer), `output_tokens` (integer),
+/// `cache_read_input_tokens` (integer), `cache_creation_input_tokens`
+/// (integer). `input_tokens` counts every input token, cached ones included.
+/// `text` is an empty string when the subagent produced no text block (e.g.
+/// it only called tools). `stats` counts this session's own work since it
+/// opened, even without a view: `turns` (completed model responses),
+/// `tool_calls` (completed calls, including errors), and
+/// `failed_tool_calls`. A new session starts at zero, even when opened from
+/// a checkpoint or a fork.
 ///
 /// A tool call the user moves to the background (Ctrl+B in the session's tab)
 /// keeps the prompt waiting. When the call finishes, the subagent gets its
@@ -2308,6 +2450,7 @@ async fn prompt(
     let history_len = s.history.len();
     let input = AgentInput {
         earlier,
+        mode: s.mode.clone(),
         ..plugin_input(message, s.opts)
     };
     let (tx, mut feed) = unbounded_channel();
@@ -2392,6 +2535,8 @@ async fn prompt(
     tbl.set("duration_ms", control.opened().elapsed().as_millis() as u64)?;
     tbl.set("input_tokens", usage.total_input())?;
     tbl.set("output_tokens", usage.output)?;
+    tbl.set("cache_read_input_tokens", usage.cache_read)?;
+    tbl.set("cache_creation_input_tokens", usage.cache_creation)?;
     let stats = s.done.borrow().1.clone();
     tbl.set("stats", lua.to_value(&stats)?)?;
     Ok((Some(tbl), None))
@@ -2613,14 +2758,18 @@ mod tests {
     const CHILD_PARENT_SPEC: &str = "llama-cpp/other";
     const SAME_MODEL_INHERITS: &str =
         "a child on the parent's own model inherits, so a picked level is not dropped";
+    use arc_swap::ArcSwap;
     use futures::FutureExt;
     use futures::future::select;
+    use maki_agent::agent::publish_live_history;
+    use maki_agent::mcp::test_support::stub_session;
     use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
     use maki_agent::tools::test_support::{mock_tool, stub_ctx_with, stub_seed};
     use maki_agent::tools::{ToolAudience, ToolSource};
     use maki_agent::{
         BackgroundNotice, Cutter, DoneReason, MovedTrigger, SessionMailbox, SharedBuf,
-        SnapshotSpan, SpanStyle, TaskEnd, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+        SharedMessages, SnapshotSpan, SpanStyle, TaskEnd, ToolDeferral, ToolOutput, ToolStartEvent,
+        TurnCompleteEvent,
     };
     use maki_config::ToolKey;
     use maki_providers::model::ThinkingSupport;
@@ -2629,8 +2778,9 @@ mod tests {
         AgentError, ContentBlock, FactSource, Message, ModelInfo, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
     };
+    use maki_storage::frame::{FactsUpdate, PlanChange, PromptFacts};
     use maki_storage::id::SessionRef;
-    use maki_storage::sessions::Effort;
+    use maki_storage::sessions::{Effort, SessionTools};
     use mlua::AnyUserData;
     use serde_json::json;
     use std::collections::VecDeque;
@@ -2644,6 +2794,7 @@ mod tests {
 
     use super::*;
     use crate::api::card::{DETAIL_GUTTER, OutputTail, STATS_MARK, STYLE_TOOL, TEXT_MARK};
+    use crate::api::session::NOT_LIVE_ERR;
     use crate::api::task::create_task_table;
     use crate::api::ui::buf::click_fn;
     use crate::background::{NO_RUNNING_SUBAGENT, NONE_RUNNING};
@@ -2691,6 +2842,18 @@ mod tests {
     // Malformed on purpose: an unknown slug would warm the catalog, which
     // fetches models.dev.
     const STALE_SPEC: &str = "removed-model";
+    const FORK_SPEC: &str = "anthropic/claude-opus-5";
+    const FORK_SYSTEM: &str = "You port the store to sqlite.";
+    const FORK_QUESTION: &str = "Why sqlite?";
+    const FORK_CWD: &str = "/origin";
+    const FORK_PLAN: &str = "/plans/fork.md";
+    const FORK_SIGNATURE: &str = "bound-to-the-origin";
+    const MAIN_ONLY_TOOL: &str = "fork_main_only";
+    const SHARED_TOOL: &str = "fork_shared";
+    const EXTRA_TOOL: &str = "extra";
+    const EARLY_MCP: (&str, &str) = ("stub.early", "connected before the first message");
+    const LATE_MCP: (&str, &str) = ("stub.late", "connected after it");
+    const LATE_MCP_WIRE: &str = "stub__late";
 
     /// Every model resolution reads the installed settings, so a test that
     /// installs one has to put the empty table back.
@@ -5110,6 +5273,403 @@ mod tests {
                 Some(format!("{NO_RUNNING_SUBAGENT} {gone}; {NONE_RUNNING}"))
             );
         }
+    }
+
+    struct Origin {
+        id: MakiId,
+        mirror: SharedMessages,
+        snapshot: Arc<HistorySnapshot>,
+    }
+
+    impl Origin {
+        fn publish(snapshot: HistorySnapshot) -> Self {
+            let id = MakiId::generate();
+            let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(snapshot));
+            publish_live_history(id, &mirror);
+            Self {
+                id,
+                snapshot: mirror.load_full(),
+                mirror,
+            }
+        }
+    }
+
+    /// A live chat in the middle of a tool call, and `ctx` set up as one of its
+    /// calls. One MCP server connected after its first request, and its prompt
+    /// states another cwd. `sent` is false for a chat that was only resumed.
+    fn origin_chat(ctx: &mut ToolContext, sent: bool) -> Origin {
+        for (name, audience) in [
+            (MAIN_ONLY_TOOL, ToolAudience::MAIN),
+            (SHARED_TOOL, ToolAudience::all()),
+        ] {
+            let source = ToolSource {
+                plugin: PLUGIN.into(),
+            };
+            let _ = ToolRegistry::global().register(mock_tool(name, audience), source);
+        }
+        ctx.model = Arc::new(Model::from_spec(FORK_SPEC).unwrap());
+        ctx.mcp = Some(stub_session(&[EARLY_MCP, LATE_MCP]));
+
+        let deferral = ToolDeferral::for_model(&ctx.model);
+        let mut wire = json!([{ "name": MAIN_ONLY_TOOL }, { "name": SHARED_TOOL }]);
+        let base = wire.as_array().unwrap().len();
+        stub_session(&[EARLY_MCP]).extend_tools(&mut wire, deferral);
+        stub_session(&[EARLY_MCP, LATE_MCP]).append_late_tools(&mut wire, deferral);
+        let mcp_tools = wire.as_array().unwrap()[base..].to_vec();
+        let facts = PromptFacts {
+            date: maki_agent::template::env_vars()
+                .apply("{date}")
+                .into_owned(),
+            cwd: FORK_CWD.into(),
+            model: FORK_SPEC.into(),
+            ..Default::default()
+        };
+
+        let mut snapshot = HistorySnapshot::new(vec![
+            Message::user(FORK_QUESTION.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: FIRST_REPLY.into(),
+                        signature: Some(FORK_SIGNATURE.into()),
+                        reasoning_id: None,
+                        progress_update: false,
+                    },
+                    ContentBlock::tool_use(CALL_ID, SHARED_TOOL, json!({})),
+                ],
+                ..Default::default()
+            },
+        ]);
+        snapshot.frame = Some(Arc::new(StoredFrame::new(
+            FORK_SYSTEM.into(),
+            String::new(),
+            Some(facts),
+            mcp_tools,
+        )));
+        snapshot.tools = sent.then(|| SessionTools {
+            model: FORK_SPEC.into(),
+            wire: Arc::new(wire),
+        });
+        Origin::publish(snapshot)
+    }
+
+    async fn open_with(
+        lua: &Lua,
+        ctx: &ToolContext,
+        perms: PluginPermissions,
+        opts: &str,
+    ) -> LuaResult<Pair<AnyUserData>> {
+        lua.set_app_data(Arc::clone(ToolRegistry::global_arc()));
+        let ctx = lua.create_userdata(LuaCtx::handler(ctx)).unwrap();
+        let opts = lua.load(format!("return {{ {opts} }}")).eval().unwrap();
+        session(
+            lua.clone(),
+            Arc::from(PLUGIN),
+            perms,
+            LuaEither::Left(ctx.borrow().unwrap()),
+            Some(opts),
+        )
+        .await
+    }
+
+    async fn open_fork(lua: &Lua, ctx: &ToolContext, origin: &Origin, opts: &str) -> AnyUserData {
+        let opts = format!("fork = '{}', {opts}", origin.id);
+        let (sess, error) = open_with(lua, ctx, PluginPermissions::trusted(), &opts)
+            .await
+            .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        sess.unwrap()
+    }
+
+    /// The request lists all of these, so only dispatch keeps a fork to what
+    /// its plugin asked and paid for.
+    #[test_case("", SHARED_TOOL, true ; "tool_of_its_audience")]
+    #[test_case("", MAIN_ONLY_TOOL, false ; "main_only_tool")]
+    #[test_case("only = { 'fork_main_only' }", MAIN_ONLY_TOOL, false ; "only_does_not_widen_the_audience")]
+    #[test_case("only = {}", SHARED_TOOL, false ; "nothing_allowed")]
+    #[test_case("", LATE_MCP_WIRE, false ; "mcp_left_off")]
+    #[test_case("mcp = true, only = {}", LATE_MCP_WIRE, true ; "mcp_turned_on")]
+    #[tokio::test]
+    async fn a_fork_runs_only_what_it_may(opts: &str, tool: &str, runs: bool) {
+        let lua = Lua::new();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let origin = origin_chat(&mut ctx, true);
+        let mut calling = response(FIRST_REPLY, StopReason::ToolUse);
+        calling
+            .message
+            .content
+            .push(ContentBlock::tool_use(REQUEST_ID, tool, json!({})));
+        let replies = [calling, response(CHILD_RESPONSE, StopReason::EndTurn)];
+        ctx.provider = Arc::new(ResponseProvider(AsyncMutex::new(replies.into())));
+        let sess = open_fork(&lua, &ctx, &origin, opts).await;
+
+        assert_eq!(
+            prompt_text(&lua, &sess).await,
+            (Some(CHILD_RESPONSE.to_owned()), None)
+        );
+        let result = session_state(&sess, |state| {
+            state
+                .history
+                .as_slice()
+                .iter()
+                .flat_map(|m| &m.content)
+                .find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } if tool_use_id == REQUEST_ID => Some(content.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert_eq!(
+            result.contains(tool_dispatch::NOT_CALLABLE_HERE),
+            !runs,
+            "{result}"
+        );
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
+    }
+
+    /// The late server sits after `tool_search` in the origin's array, where a
+    /// rebuilt one would not put it.
+    #[test_case("" ; "without_mcp")]
+    #[test_case("mcp = true" ; "with_mcp")]
+    #[tokio::test]
+    async fn a_fork_goes_on_from_the_exact_request_of_its_origin(opts: &str) {
+        let lua = Lua::new();
+        let (mut ctx, mut requests) = scripted_ctx();
+        let origin = origin_chat(&mut ctx, true);
+        let sess = open_fork(&lua, &ctx, &origin, opts).await;
+        prompt_text(&lua, &sess).await;
+        prompt_text(&lua, &sess).await;
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
+
+        let first = requests.recv().await.unwrap();
+        assert_eq!(first.system, FORK_SYSTEM);
+        assert_eq!(first.tools, *origin.snapshot.tools.as_ref().unwrap().wire);
+        let (kept, added) = first.messages.split_at(origin.snapshot.messages.len());
+        assert_eq!(kept, origin.snapshot.messages.as_slice());
+        assert_eq!(
+            added[0].content,
+            [ContentBlock::tool_result(CALL_ID, UNAVAILABLE_RESULT, true)]
+        );
+        assert!(
+            added.iter().any(Message::is_context_update),
+            "the fork never heard that its cwd is not the one in the prompt"
+        );
+        assert_append_only(&first, &requests.recv().await.unwrap());
+        assert!(
+            Arc::ptr_eq(&origin.mirror.load().messages, &origin.snapshot.messages),
+            "the fork wrote to its origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_of_a_chat_in_plan_mode_stays_in_it() {
+        let lua = Lua::new();
+        let (mut ctx, mut requests) = scripted_ctx();
+        let chat = origin_chat(&mut ctx, true).snapshot;
+        let mut messages = chat.messages.to_vec();
+        messages.push(Message::context_update(
+            FORK_PLAN.into(),
+            FactsUpdate {
+                plan: Some(PlanChange::Entered(FORK_PLAN.into())),
+                ..FactsUpdate::default()
+            },
+        ));
+        let mut planning = HistorySnapshot::new(messages);
+        planning.frame = chat.frame.clone();
+        planning.tools = chat.tools.clone();
+        let origin = Origin::publish(planning);
+
+        let sess = open_fork(&lua, &ctx, &origin, "").await;
+        prompt_text(&lua, &sess).await;
+        let mode = session_state(&sess, |state| state.mode.clone());
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(mode, AgentMode::Plan(FORK_PLAN.into()));
+        let request = requests.recv().await.unwrap();
+        let told = request
+            .messages
+            .iter()
+            .filter_map(Message::facts_update)
+            .filter(|update| update.plan.is_some())
+            .count();
+        assert_eq!(told, 1, "the fork was told that plan mode changed");
+    }
+
+    /// With no cache to share, the fork gets an array of its own, and the
+    /// signatures bound to the old one go.
+    #[test_case(false, "", &[SHARED_TOOL] ; "resumed_origin")]
+    #[test_case(true, "local_tools = { extra = { description = 'x', input_schema = { type = 'object' }, handler = function() return 'x' end } }", &[SHARED_TOOL, EXTRA_TOOL] ; "tool_of_its_own")]
+    #[tokio::test]
+    async fn a_fork_without_a_cache_lists_only_what_it_may_run(
+        sent: bool,
+        opts: &str,
+        expected: &[&str],
+    ) {
+        let lua = Lua::new();
+        let (mut ctx, mut requests) = scripted_ctx();
+        let origin = origin_chat(&mut ctx, sent);
+        let opts = format!("only = {{ '{MAIN_ONLY_TOOL}', '{SHARED_TOOL}' }}, {opts}");
+        let sess = open_fork(&lua, &ctx, &origin, &opts).await;
+        prompt_text(&lua, &sess).await;
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
+
+        let request = requests.recv().await.unwrap();
+        assert_eq!(request.system, FORK_SYSTEM);
+        let listed: Vec<&str> = request
+            .tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|def| def["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, expected);
+        assert_eq!(texts(&request.messages).first(), Some(&FORK_QUESTION));
+        assert!(matches!(
+            request.messages[1].content[0],
+            ContentBlock::Thinking {
+                signature: None,
+                ..
+            }
+        ));
+    }
+
+    /// The chat's tools cost everything here, and a plugin that wants a text
+    /// answer must not pay for them.
+    #[tokio::test]
+    async fn a_fork_pays_only_for_what_it_may_run() {
+        let lua = Lua::new();
+        let (mut ctx, _requests) = scripted_ctx();
+        let origin = origin_chat(&mut ctx, true);
+        let fork = format!("fork = '{}'", origin.id);
+        let nothing = PluginPermissions::denied();
+        let mut reader = nothing.clone();
+        reader.set(Permission::SessionRead, true);
+
+        assert!(open_with(&lua, &ctx, nothing, &fork).await.is_err());
+
+        let (_, error) = open_with(&lua, &ctx, reader.clone(), &fork).await.unwrap();
+        let error = error.unwrap();
+        assert!(error.starts_with(UNPAID_REACH_ERR), "{error}");
+        assert!(error.contains(SHARED_TOOL), "{error}");
+        assert!(!error.contains(MAIN_ONLY_TOOL), "{error}");
+
+        let (sess, error) = open_with(&lua, &ctx, reader, &format!("{fork}, only = {{}}"))
+            .await
+            .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        close(lua.clone(), sess.unwrap().borrow().unwrap(), None)
+            .await
+            .unwrap();
+    }
+
+    #[test_case("fork = id, checkpoint = saved", FORK_CONFLICT_ERR ; "with_checkpoint")]
+    #[test_case("fork = id, tools = {}", FORK_CONFLICT_ERR ; "with_tools")]
+    #[test_case("fork = id, system = 'be brief'", FORK_CONFLICT_ERR ; "with_system")]
+    #[test_case("only = {}", ONLY_WITHOUT_FORK_ERR ; "only_without_fork")]
+    #[test_case("fork = gone", NOT_LIVE_ERR ; "not_live")]
+    #[test_case("fork = empty", FORK_EMPTY_ERR ; "no_messages")]
+    #[test_case("fork = imported", FORK_NO_PROMPT_ERR ; "no_system_prompt_yet")]
+    #[tokio::test]
+    async fn a_bad_fork_is_an_error_pair(opts: &str, expected: &str) {
+        let lua = Lua::new();
+        let (mut ctx, _requests) = scripted_ctx();
+        let origin = origin_chat(&mut ctx, true);
+        let empty = Origin::publish(HistorySnapshot::new(Vec::new()));
+        let globals = lua.globals();
+        globals.set("id", origin.id.to_string()).unwrap();
+        globals.set("empty", empty.id.to_string()).unwrap();
+        let mut imported = HistorySnapshot::new(origin.snapshot.messages.to_vec());
+        imported.frame = Some(Arc::new(StoredFrame::facts_only(PromptFacts::default())));
+        let imported = Origin::publish(imported);
+        globals.set("imported", imported.id.to_string()).unwrap();
+        globals.set("gone", MakiId::generate().to_string()).unwrap();
+        globals
+            .set("saved", SessionCheckpoint(Arc::clone(&origin.snapshot)))
+            .unwrap();
+
+        let (sess, error) = open_with(&lua, &ctx, PluginPermissions::trusted(), opts)
+            .await
+            .unwrap();
+
+        assert!(sess.is_none());
+        let error = error.unwrap();
+        assert!(error.starts_with(expected), "{error}");
+    }
+
+    /// The origin's model does not resolve, so opening shows which one the
+    /// fork picked.
+    #[test_case(None, false ; "the_origins_by_default")]
+    #[test_case(Some(FORK_SPEC), true ; "the_one_it_names")]
+    #[tokio::test]
+    async fn a_fork_picks_its_model(model_spec: Option<&str>, opens: bool) {
+        let lua = Lua::new();
+        let (mut ctx, _requests) = scripted_ctx();
+        let mut snapshot = HistorySnapshot::clone(&origin_chat(&mut ctx, true).snapshot);
+        snapshot.tools.as_mut().unwrap().model = STALE_SPEC.into();
+        let origin = Origin::publish(snapshot);
+        let model_spec =
+            model_spec.map_or_else(String::new, |spec| format!("model_spec = '{spec}'"));
+        let opts = format!("fork = '{}', {model_spec}", origin.id);
+
+        let (sess, error) = open_with(&lua, &ctx, PluginPermissions::trusted(), &opts)
+            .await
+            .unwrap();
+
+        assert_eq!(sess.is_some(), opens, "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_reports_what_the_cache_served() {
+        let lua = Lua::new();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let reply = StreamResponse {
+            usage: TokenUsage {
+                input: 100,
+                output: 20,
+                cache_creation: 500,
+                cache_read: 900,
+                cost: None,
+            },
+            ..response(CHILD_RESPONSE, StopReason::EndTurn)
+        };
+        ctx.provider = Arc::new(ResponseProvider(AsyncMutex::new([reply].into())));
+        let sess = native_session(&lua, &ctx).await;
+
+        let (tbl, error) = prompt(
+            lua.clone(),
+            sess.borrow().unwrap(),
+            SESSION_PROMPT.into(),
+            None,
+        )
+        .await
+        .unwrap();
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
+
+        assert!(error.is_none(), "{error:?}");
+        let tbl = tbl.unwrap();
+        let reported = [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .map(|key| tbl.get::<u64>(key).unwrap());
+        assert_eq!(reported, [1500, 20, 900, 500]);
     }
 
     /// The task table, called as a model call of the chat reading `mailbox`.

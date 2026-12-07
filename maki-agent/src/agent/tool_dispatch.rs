@@ -44,6 +44,9 @@ const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were n
 /// retrying them.
 const MCP_SERVER_GONE: &str =
     "Its MCP server is not connected or no longer offers it, so it cannot be called now.";
+/// A fork lists its origin's whole array for the prompt cache, so a listed
+/// name can be one it may not run.
+pub const NOT_CALLABLE_HERE: &str = "This session cannot call it, even if it is listed.";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 const MCP_SUMMARY_PREFIX: &str = "mcp: ";
 const SEARCH_QUERY_FIELD: &str = "query";
@@ -861,10 +864,12 @@ async fn run_inner(
         }
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
-            let mut text = format!("{UNKNOWN_TOOL_PREFIX}: {name}");
-            if ctx.mcp.is_some() && is_wire_name(name) {
-                text = format!("{text}. {MCP_SERVER_GONE}");
-            }
+            let why = if ctx.mcp.is_some() && is_wire_name(name) {
+                MCP_SERVER_GONE
+            } else {
+                NOT_CALLABLE_HERE
+            };
+            let text = format!("{UNKNOWN_TOOL_PREFIX}: {name}. {why}");
             ToolDoneEvent::new(
                 id,
                 Arc::from(UNKNOWN_MCP),
@@ -3360,6 +3365,11 @@ mod tests {
         assert!(text.starts_with(UNKNOWN_TOOL_PREFIX), "got: {text}");
         assert!(text.contains(name), "got: {text}");
         assert_eq!(text.contains(MCP_SERVER_GONE), server_gone, "got: {text}");
+        assert_eq!(
+            text.contains(NOT_CALLABLE_HERE),
+            !server_gone,
+            "got: {text}"
+        );
     }
 
     /// Outside the project only a rule lets the write through, since there is
