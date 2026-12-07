@@ -96,7 +96,7 @@ impl SessionOpening {
             || (TokenUsage::default(), None),
             |session| {
                 // A copy: settling fills estimates the run must not save back.
-                let mut by_model = session.usage_by_model().clone();
+                let mut by_model = session.usage_by_spec().clone();
                 let cost = settle_session(&session.token_usage, &mut by_model, model, false);
                 (session.token_usage, cost)
             },
@@ -196,6 +196,7 @@ mod tests {
         };
         session.add_model_usage(
             &model.id,
+            model.provider.as_ref(),
             StoredTokenUsage {
                 input: 1_000,
                 cost: Some(RECORDED_COST),
