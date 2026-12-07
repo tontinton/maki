@@ -33,7 +33,7 @@ pub(crate) const GEMINI_PATH_PREFIX: &str = "/v1beta";
 /// For upstreams whose base url already carries its own path.
 pub(crate) const NO_PATH_PREFIX: &str = "";
 
-pub(super) const SLUG: &str = "aperture";
+pub(crate) const SLUG: &str = "aperture";
 const DISPLAY_NAME: &str = "Aperture";
 /// Tailscale handles auth, so there is no key and no login URL.
 const NO_ENV_VAR: &str = "";
@@ -432,9 +432,12 @@ fn parse_models(body: &Value, overrides: &Overrides) -> Vec<ModelInfo> {
                 } else {
                     format!("{provider_id}/{id}")
                 },
-                context_window: ov
-                    .context_window
-                    .or_else(|| payload_u32(m, "context_window_tokens")),
+                context_window: listed_context_window(
+                    overrides,
+                    provider_id,
+                    id,
+                    payload_u32(m, "context_window_tokens"),
+                ),
                 max_output_tokens: ov
                     .max_output_tokens
                     .or_else(|| payload_u32(m, "max_output_tokens")),
@@ -463,19 +466,34 @@ fn payload_u32(model: &Value, field: &str) -> Option<u32> {
     u32::try_from(model[field].as_u64()?).ok()
 }
 
-/// Reconcile a model's metadata against its routed native provider's static
-/// table, then layer user overrides on top. The static table is the baseline
-/// (so `aperture/zai/glm-5.2` picks up Zai's real `context_window` without
-/// being hand-duplicated in the overrides config); explicit overrides still win.
+/// What the listing states: a model override is that model's window, an
+/// upstream one is the window for all of its models, and the gateway's
+/// published number is the fallback. A stated window replaces it, in either
+/// direction.
+fn listed_context_window(
+    overrides: &Overrides,
+    provider_id: &str,
+    model_id: &str,
+    payload: Option<u32>,
+) -> Option<u32> {
+    let over = overrides.get(provider_id);
+    over.and_then(|over| over.models.get(model_id))
+        .and_then(|fields| fields.context_window)
+        .or_else(|| over.and_then(|over| over.default.context_window))
+        .or(payload)
+}
+
 fn apply_adjustments(model: &mut Model, overrides: &Overrides) {
     let Some((provider_id, model_id)) = model.id.split_once('/') else {
         return;
     };
-    let ov = merged_override(overrides, provider_id, model_id);
+    let provider_id = provider_id.to_string();
+    let model_id = model_id.to_string();
+    let ov = merged_override(overrides, &provider_id, &model_id);
     let payload = model_registry::discovered(SLUG, &model.id);
     let payload_context = payload.as_ref().and_then(|info| info.context_window);
     let payload_output = payload.as_ref().and_then(|info| info.max_output_tokens);
-    let routed = routed_spec(provider_id, &ov);
+    let routed = routed_spec(&provider_id, &ov);
     if let Some(spec) = routed {
         model.family = spec.family;
         if model.thinking_override.is_none() {
@@ -483,7 +501,7 @@ fn apply_adjustments(model: &mut Model, overrides: &Overrides) {
                 ThinkingSupport::from_flags(Some(spec.supports_thinking), false);
             model.sources.thinking = FactSource::Default;
         }
-        if let Some(entry) = lookup_entry(spec.models(), model_id) {
+        if let Some(entry) = lookup_entry(spec.models(), &model_id) {
             if let Some((tokens, source)) = sourced(payload_context, entry.context_window) {
                 model.context_window = tokens;
                 model.sources.context_window = source;
@@ -494,7 +512,7 @@ fn apply_adjustments(model: &mut Model, overrides: &Overrides) {
             }
         }
     }
-    if let Some((borrowed, source)) = borrowed_capabilities(&ov, routed, provider_id, model_id) {
+    if let Some((borrowed, source)) = borrowed_capabilities(&ov, routed, &provider_id, &model_id) {
         model.family = borrowed.family;
         model.supports_tool_examples_override = model
             .supports_tool_examples_override
@@ -503,10 +521,6 @@ fn apply_adjustments(model: &mut Model, overrides: &Overrides) {
             model.supports_vision_override = borrowed.supports_vision;
             model.sources.vision = source;
         }
-    }
-    if let Some(cw) = ov.context_window {
-        model.context_window = cw;
-        model.sources.context_window = FactSource::Config;
     }
     if let Some(tokens) = ov.max_output_tokens {
         model.max_output_tokens = Some(tokens);
@@ -520,6 +534,7 @@ fn apply_adjustments(model: &mut Model, overrides: &Overrides) {
         model.supports_vision_override = Some(vision);
         model.sources.vision = FactSource::Config;
     }
+    model.apply_configured_context();
 }
 
 /// The gateway's own limit describes this deployment, so it outranks the
@@ -923,6 +938,32 @@ mod tests {
         assert!(parse_models(&json!({"data": []}), &Overrides::new()).is_empty());
     }
 
+    /// The window rows come from `providers.toml`, since `apply_configured_context`
+    /// is the one place that applies them.
+    fn write_aperture_config(
+        upstream: &str,
+        default: OverrideFields,
+        models: &[(&str, OverrideFields)],
+    ) {
+        let mut config = ProvidersConfig::load_or_default();
+        config
+            .providers
+            .entry(SLUG.to_string())
+            .or_default()
+            .overrides
+            .insert(
+                upstream.to_string(),
+                ProviderOverride {
+                    default,
+                    models: models
+                        .iter()
+                        .map(|(id, fields)| (id.to_string(), fields.clone()))
+                        .collect(),
+                },
+            );
+        config.save().expect("save providers.toml");
+    }
+
     #[test]
     fn apply_adjustments_uses_routed_provider_static_table() {
         let mut model = Model::from_spec("aperture/zai/glm-5.2").unwrap();
@@ -984,11 +1025,19 @@ mod tests {
                 ..ModelInfo::default()
             }],
         );
+        let _home = isolated_home();
+        write_aperture_config(
+            "zai",
+            OverrideFields {
+                context_window: Some(1_000),
+                ..Default::default()
+            },
+            &[],
+        );
         let overrides = Overrides::from([(
             "zai".to_string(),
             ProviderOverride {
                 default: OverrideFields {
-                    context_window: Some(1_000),
                     max_output_tokens: Some(500),
                     ..Default::default()
                 },
@@ -1004,19 +1053,17 @@ mod tests {
 
     #[test]
     fn apply_adjustments_override_wins_over_static_table() {
-        let mut overrides = Overrides::new();
-        overrides.insert(
-            "zai".into(),
-            ProviderOverride {
-                default: OverrideFields {
-                    context_window: Some(200_000),
-                    ..Default::default()
-                },
+        let _home = isolated_home();
+        write_aperture_config(
+            "zai",
+            OverrideFields {
+                context_window: Some(200_000),
                 ..Default::default()
             },
+            &[],
         );
         let mut model = Model::from_spec("aperture/zai/glm-5.2").unwrap();
-        apply_adjustments(&mut model, &overrides);
+        apply_adjustments(&mut model, &Overrides::new());
         assert_eq!(model.context_window, 200_000);
         assert_eq!(model.max_output_tokens, Some(131_072));
     }
@@ -1125,10 +1172,21 @@ mod tests {
 
     #[test]
     fn a_stated_field_wins_over_like() {
+        let _home = isolated_home();
+        write_aperture_config(
+            OPAQUE_UPSTREAM,
+            OverrideFields::default(),
+            &[(
+                OPAQUE_MODEL,
+                OverrideFields {
+                    context_window: Some(1_000),
+                    ..Default::default()
+                },
+            )],
+        );
         let model = opaque_model(&opaque_override(OverrideFields {
             like: Some(CLAUDE_TARGET.into()),
             supports_vision: Some(false),
-            context_window: Some(1_000),
             ..Default::default()
         }));
         assert_eq!(model.family, ModelFamily::Claude);

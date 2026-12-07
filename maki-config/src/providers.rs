@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+use toml_edit::{DocumentMut, Item, Table};
 use tracing::debug;
 
 use maki_storage::paths;
@@ -17,6 +18,11 @@ use maki_storage::sessions::Effort;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 const PROVIDERS_FILE: &str = "providers.toml";
+const APERTURE_SLUG: &str = "aperture";
+const LOCAL_CONTEXT_ROW: &str =
+    "this server reports its own context window, so a model row does not apply";
+const BAD_MODEL_SPEC: &str = "model spec must be provider/model";
+const BAD_APERTURE_SPEC: &str = "an Aperture model is aperture/<upstream>/<model>";
 const BAD_CONFIG_EXIT_CODE: i32 = 2;
 /// The only built-in that reads `enable_free_models`.
 const OPENCODE_SLUG: &str = "opencode";
@@ -124,7 +130,7 @@ impl FromStr for ModelTier {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDef {
     pub id: String,
@@ -258,7 +264,7 @@ inventory::collect!(BuiltInProvider);
 static REGISTERED: LazyLock<ArcSwap<Vec<&'static BuiltInProvider>>> =
     LazyLock::new(ArcSwap::default);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverrideFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,6 +380,12 @@ pub struct ProviderDef {
     /// providers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub overrides: HashMap<String, ProviderOverride>,
+    /// Ceiling for every model of this provider that does not state its own
+    /// `context_window`. A model row replaces it, in either direction, and so
+    /// does an Aperture upstream window. Unset leaves the global ceiling from
+    /// `maki.setup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelDef>,
 }
@@ -433,14 +445,29 @@ impl ProvidersConfig {
         result
     }
 
+    /// Writes the file as an edit of what is already there, so comments and
+    /// key order survive for everything this config did not change. A file
+    /// that does not parse is an error, never something to write over.
     pub fn save(&self) -> Result<(), std::io::Error> {
         let path = providers_file_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let content = toml::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&path, content)?;
+        let existing = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let invalid =
+            |e: toml_edit::TomlError| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        let mut doc: DocumentMut = existing.parse().map_err(invalid)?;
+        let fresh: DocumentMut = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+            .parse()
+            .map_err(invalid)?;
+        merge_table(doc.as_table_mut(), fresh.as_table());
+        maki_storage::atomic_write(&path, doc.to_string().as_bytes())
+            .map_err(std::io::Error::other)?;
         // A write the cache cannot distinguish from what it holds (same length
         // inside one mtime tick) would otherwise serve the old parse.
         *PARSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -459,6 +486,121 @@ impl ProvidersConfig {
     pub fn remove(&mut self, slug: &str) -> bool {
         self.providers.remove(slug).is_some()
     }
+}
+
+/// Makes `target` state what `fresh` does, keeping the comments and order of
+/// every entry whose value did not change, and dropping entries `fresh` no
+/// longer has.
+fn merge_table(target: &mut Table, fresh: &Table) {
+    target.retain(|key, _| fresh.contains_key(key));
+    for (key, new) in fresh {
+        match (target.get_mut(key), new) {
+            (Some(Item::Table(old)), Item::Table(new)) => merge_table(old, new),
+            (Some(Item::ArrayOfTables(old)), Item::ArrayOfTables(new))
+                if old.len() == new.len() =>
+            {
+                for (old, new) in old.iter_mut().zip(new.iter()) {
+                    merge_table(old, new);
+                }
+            }
+            (Some(old), new) if old.to_string() == new.to_string() => {}
+            (Some(old), new) => *old = new.clone(),
+            (None, new) => {
+                target.insert(key, new.clone());
+            }
+        }
+    }
+}
+
+/// Writes `context_window` on the row for `spec` (`provider/model`, or
+/// `aperture/<upstream>/<model>`). `None` clears that row's window. A local
+/// endpoint refuses the write: its server is the window.
+pub fn set_model_context_window(spec: &str, window: Option<u32>) -> Result<(), String> {
+    let (slug, model_id) = spec.split_once('/').ok_or(BAD_MODEL_SPEC)?;
+    if is_local_endpoint(slug) {
+        return Err(LOCAL_CONTEXT_ROW.to_string());
+    }
+    // A file that does not parse is an error, never an empty config to save over.
+    let mut config = ProvidersConfig::read()?;
+    if slug == APERTURE_SLUG {
+        let (upstream, id) = model_id.split_once('/').ok_or(BAD_APERTURE_SPEC)?;
+        set_aperture_window(&mut config, upstream, id, window);
+    } else {
+        set_row_window(&mut config, slug, model_id, window);
+    }
+    config.save().map_err(|e| e.to_string())
+}
+
+fn set_row_window(config: &mut ProvidersConfig, slug: &str, model_id: &str, window: Option<u32>) {
+    if window.is_none() && !config.providers.contains_key(slug) {
+        return;
+    }
+    let def = config.providers.entry(slug.to_string()).or_default();
+    if let Some(row) = def.models.iter_mut().find(|row| row.id == model_id) {
+        row.context_window = window;
+    } else if let Some(window) = window {
+        def.models.push(ModelDef {
+            id: model_id.to_string(),
+            context_window: Some(window),
+            ..ModelDef::default()
+        });
+    } else {
+        return;
+    }
+    // A built-in's rows only override its catalog, so clearing the window of a
+    // row that states nothing drops that row alone. A custom provider's rows
+    // declare its models, so they always stay.
+    if builtin_provider(slug).is_some()
+        && let Some(idx) = def.models.iter().position(|row| row.id == model_id)
+        && row_states_nothing(&def.models[idx])
+    {
+        def.models.remove(idx);
+    }
+}
+
+fn set_aperture_window(
+    config: &mut ProvidersConfig,
+    upstream: &str,
+    model_id: &str,
+    window: Option<u32>,
+) {
+    if window.is_none() && !config.providers.contains_key(APERTURE_SLUG) {
+        return;
+    }
+    let def = config
+        .providers
+        .entry(APERTURE_SLUG.to_string())
+        .or_default();
+    let entry = def.overrides.entry(upstream.to_string()).or_default();
+    if let Some(window) = window {
+        entry
+            .models
+            .entry(model_id.to_string())
+            .or_default()
+            .context_window = Some(window);
+    } else if let Some(fields) = entry.models.get_mut(model_id) {
+        fields.context_window = None;
+    }
+    if let Some(entry) = def.overrides.get_mut(upstream) {
+        entry.models.retain(|_, fields| !override_is_blank(fields));
+        if entry.models.is_empty() && override_is_blank(&entry.default) {
+            def.overrides.remove(upstream);
+        }
+    }
+}
+
+/// A row written only to hold a window. Dropping it on a clear leaves the
+/// curated tier alone. Equality against a default row keeps this true when a
+/// field is added later.
+fn row_states_nothing(row: &ModelDef) -> bool {
+    *row == ModelDef {
+        id: row.id.clone(),
+        ..ModelDef::default()
+    }
+}
+
+fn override_is_blank(fields: &OverrideFields) -> bool {
+    *fields == OverrideFields::default()
 }
 
 /// The `providers.toml` we already read, or where a fresh one goes; one file
@@ -608,7 +750,7 @@ pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str
     if !def.models.is_empty() {
         if local {
             ignored.extend(ignored_local_model_fields(&def.models));
-        } else {
+        } else if def.models.iter().any(row_sets_ignored_builtin_field) {
             ignored.push("models");
         }
     }
@@ -616,6 +758,14 @@ pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str
         ignored.push("enable_free_models");
     }
     ignored
+}
+
+/// A built-in reads `context_window` off a model row and ignores the rest of
+/// it. A row that states only a window is not a warning.
+fn row_sets_ignored_builtin_field(row: &ModelDef) -> bool {
+    let mut probe = row.clone();
+    probe.context_window = None;
+    !row_states_nothing(&probe)
 }
 
 pub fn resolve_protocol(slug: &str, def: Option<&ProviderDef>) -> Option<Protocol> {
@@ -1008,12 +1158,15 @@ tier = "{input}"
 
     const THINKING_MODEL: &str = r#"models = [{ id = "qwen", thinking_fields = { high = { reasoning_effort = "xhigh" } } }]"#;
     const RICH_MODEL: &str = r#"models = [{ id = "qwen", tier = "strong", context_window = 131072, supports_vision = true, pricing_input = 1.0 }]"#;
+    const WINDOW_MODEL: &str = r#"models = [{ id = "qwen", context_window = 131072 }]"#;
 
     /// A local slug reads the thinking keys and nothing else, so the half it
     /// drops still has to say so: exempting the whole table would leave a user
     /// wondering why their `tier` never took.
     #[test_case("ollama", THINKING_MODEL, Vec::new() ; "local_slug_reads_thinking_keys")]
     #[test_case("anthropic", THINKING_MODEL, vec!["models"] ; "other_builtins_keep_their_catalog")]
+    #[test_case("anthropic", WINDOW_MODEL, Vec::new() ; "builtin_reads_a_context_row")]
+    #[test_case("ollama", WINDOW_MODEL, vec!["models.context_window"] ; "local_slug_drops_a_context_row")]
     #[test_case("ollama", RICH_MODEL, vec!["models.tier", "models.context_window", "models.supports_vision", "models.pricing_*"] ; "local_slug_names_what_it_dropped")]
     fn ignored_builtin_fields_on_declared_models(slug: &str, entry: &str, expected: Vec<&str>) {
         let def: ProviderDef = toml::from_str(entry).unwrap();
@@ -1104,6 +1257,153 @@ tier = "{input}"
         assert_eq!(def.top_p, Some(1.0));
         let def2: ProviderDef = toml::from_str(&format!("top_p = {}", f64::MIN_POSITIVE)).unwrap();
         assert!(def2.top_p.unwrap() > 0.0);
+    }
+
+    /// One config dir per test process; nextest runs each test in its own.
+    fn with_config_dir(dir: &tempfile::TempDir) {
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        }
+    }
+
+    fn write_config(config: &ProvidersConfig) {
+        config.save().expect("save providers.toml");
+    }
+
+    /// A custom provider's rows declare its models, so clearing one window
+    /// must leave every other row, even an id-only one, in the picker.
+    #[test]
+    fn clearing_a_window_keeps_a_custom_providers_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_config_dir(&tmp);
+        write_config(&ProvidersConfig {
+            providers: HashMap::from([(
+                "my-proxy".to_string(),
+                ProviderDef {
+                    protocol: Some(Protocol::Openai),
+                    base_url: Some("https://gw.example.com/v1".into()),
+                    api_key_env: Some("MY_KEY".into()),
+                    models: vec![
+                        ModelDef {
+                            id: "fast".into(),
+                            ..ModelDef::default()
+                        },
+                        ModelDef {
+                            id: "smart".into(),
+                            context_window: Some(1_000),
+                            ..ModelDef::default()
+                        },
+                    ],
+                    ..ProviderDef::default()
+                },
+            )]),
+        });
+
+        set_model_context_window("my-proxy/smart", None).unwrap();
+
+        let config = ProvidersConfig::load();
+        let rows = &config.get("my-proxy").unwrap().models;
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["fast", "smart"]);
+        assert_eq!(rows[1].context_window, None);
+    }
+
+    /// The built-in rows come from `inventory` in the real binary, too late
+    /// for this test crate, so one is registered by hand.
+    static ANTHROPIC: BuiltInProvider = BuiltInProvider {
+        slug: "anthropic",
+        display_name: "Anthropic",
+        protocol: Protocol::Anthropic,
+        default_base_url: "https://api.anthropic.com",
+        default_api_key_env: "ANTHROPIC_API_KEY",
+        default_model: None,
+        plans: None,
+        login_url: None,
+        needs_url: false,
+    };
+
+    /// A built-in's rows only override its catalog, so a cleared row that
+    /// states nothing goes, and only that row.
+    #[test]
+    fn clearing_a_window_drops_only_the_edited_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_config_dir(&tmp);
+        set_registered_providers(vec![&ANTHROPIC]);
+        write_config(&ProvidersConfig {
+            providers: HashMap::from([(
+                "anthropic".to_string(),
+                ProviderDef {
+                    models: vec![
+                        ModelDef {
+                            id: "untouched".into(),
+                            ..ModelDef::default()
+                        },
+                        ModelDef {
+                            id: "edited".into(),
+                            context_window: Some(5_000),
+                            ..ModelDef::default()
+                        },
+                    ],
+                    ..ProviderDef::default()
+                },
+            )]),
+        });
+
+        set_model_context_window("anthropic/edited", None).unwrap();
+
+        let config = ProvidersConfig::load();
+        let ids: Vec<&str> = config
+            .get("anthropic")
+            .unwrap()
+            .models
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(ids, ["untouched"]);
+        set_registered_providers(Vec::new());
+    }
+
+    /// A file that does not parse is an error, never an empty config to save
+    /// over: the user's providers stay as they wrote them.
+    #[test]
+    fn an_unparsable_providers_file_is_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_config_dir(&tmp);
+        let path = providers_file_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let broken = "[anthropic\nbase_url = ";
+        fs::write(&path, broken).unwrap();
+
+        let err = set_model_context_window("anthropic/claude-x", Some(1_000)).unwrap_err();
+
+        assert!(err.contains("invalid"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    /// A save is an edit of the file, so comments and key order survive for
+    /// everything the change did not touch.
+    #[test]
+    fn save_keeps_comments_and_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_config_dir(&tmp);
+        let path = providers_file_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "# my providers\n[zai]\n# keep me\nplan = \"coding\"\n\n[my-proxy]\nbase_url = \"https://gw.example.com/v1\"\n\n# model list\n[[my-proxy.models]]\nid = \"fast\"\n\n[[my-proxy.models]]\nid = \"smart\"\ncontext_window = 1000\n",
+        )
+        .unwrap();
+
+        set_model_context_window("my-proxy/smart", Some(2_000)).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my providers"), "{text}");
+        assert!(text.contains("# keep me"), "{text}");
+        assert!(text.contains("# model list"), "{text}");
+        assert!(text.find("[zai]").unwrap() < text.find("[my-proxy]").unwrap());
+        assert!(text.contains("context_window = 2000"), "{text}");
+        assert!(!text.contains("context_window = 1000"), "{text}");
     }
 
     #[test_case("MyProvider", "myprovider"; "mixed_case")]

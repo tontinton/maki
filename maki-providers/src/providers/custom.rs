@@ -269,7 +269,7 @@ fn model_from_def(
         pricing_source
     };
     row.pricing = list_price.or(Some(pricing));
-    Model {
+    let mut model = Model {
         subsidised_by: subsidy_source.map(Arc::from),
         discovered_free: using_discovered_pricing
             && discovered_pricing.is_some_and(ModelPricing::is_zero),
@@ -281,7 +281,9 @@ fn model_from_def(
             vision: vision_source,
         },
         ..row.to_model(slug, base, model_id.to_string())
-    }
+    };
+    model.apply_configured_context();
+    model
 }
 
 /// A value the entry states is config. Otherwise discovery fills it, and a

@@ -264,6 +264,11 @@ mod tests {
 
         let update = told.changes_to(&now);
         assert!(!update.is_empty());
+        let stored = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FactsUpdate>(stored).unwrap(),
+            update
+        );
         let mut heard = told;
         heard.apply(&update);
         assert_eq!(heard, now);
