@@ -1336,7 +1336,7 @@ fn start_event_pump(
         let mut tool_inputs: HashMap<String, Value> = HashMap::new();
 
         while let Some(envelope) = events.next().await {
-            observer.fold(&envelope);
+            observer.observe(&envelope);
             let Envelope {
                 event, subagent, ..
             } = envelope;
