@@ -14,7 +14,7 @@ use maki_storage::sessions::StoredMode;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::api::session::{SessionSnapshotFn, not_live};
+use crate::api::session::{NOT_LIVE_ERR, SessionSnapshotFn, not_live};
 use crate::headless::SessionOpening;
 
 pub const MODE_BUILD: &str = "build";
@@ -292,11 +292,13 @@ impl HeadlessSessions {
                     .ok()
                     .and_then(|session| registered.get(&session))
                     .ok_or_else(|| not_live(want)),
-                None => registered
+                // One session ran here, so a task outliving it has nothing to
+                // pass. Only a driver with many has a session to name.
+                None if sole => registered
                     .values()
                     .next()
-                    .filter(|_| sole)
-                    .ok_or_else(|| NO_CALLING_SESSION_ERR.to_owned()),
+                    .ok_or_else(|| NOT_LIVE_ERR.to_owned()),
+                None => Err(NO_CALLING_SESSION_ERR.to_owned()),
             }?
             .clone();
             drop(registered);
@@ -646,6 +648,17 @@ mod tests {
         let focused = sessions.provider()(None).map(|read| read["focused"] == true);
 
         assert_eq!(focused, expected.map_err(str::to_owned));
+    }
+
+    /// A `-p` plugin task can outlive the session. It never had an id to
+    /// pass, so the answer is that the session is gone.
+    #[test]
+    fn a_sole_driver_with_no_session_left_reads_not_live() {
+        let sessions = HeadlessSessions::sole();
+
+        let read = sessions.provider()(None);
+
+        assert_eq!(read.unwrap_err(), NOT_LIVE_ERR);
     }
 
     #[test]
