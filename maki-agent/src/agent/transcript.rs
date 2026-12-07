@@ -3,9 +3,11 @@
 //! take from plugins. Every one of them goes through here, so a plugin and a
 //! server can never disagree on what a session is.
 //!
-//! It carries conversation, never authority: no system prompt, no tools, no
-//! rules. A fresh frame is built on the first run, and whatever the origin's
-//! prompt stated that no longer holds (cwd, date) is told then.
+//! The document carries conversation, never authority: no system prompt, no
+//! tools, no rules. A fresh frame is built on the first run, and whatever the
+//! origin's prompt stated that no longer holds (cwd, date) is told then. A
+//! live Lua export adds the prefix, wire and frame for a trusted seed; the
+//! document and `maki.session.new` still drop them.
 
 use std::collections::HashSet;
 use std::mem;
@@ -121,6 +123,17 @@ pub enum TranscriptError {
 }
 
 impl Transcript {
+    /// The messages a live seed starts from: the same validation and repair a
+    /// resume gives, minus stripping thinking. The caller may still reuse the
+    /// origin's prefix, and the thinking signatures stay until a frame fit
+    /// decides whether they can bind.
+    pub fn into_seeded_messages(self) -> Result<Vec<Message>, TranscriptError> {
+        validate(&self.messages)?;
+        let mut messages = self.messages;
+        sanitize_restored(&mut messages);
+        Ok(messages)
+    }
+
     /// Lays the document over `base`, the blank session its host would open
     /// (cwd, settings that outlive a turn), but does not store it. Whatever
     /// the document leaves out keeps the base's value. Spend comes from
@@ -175,6 +188,8 @@ pub struct SessionExport {
     pub header: SessionHeader,
     pub messages: Arc<Vec<Message>>,
     pub frame: Option<Arc<StoredFrame>>,
+    /// The wire the messages last went out with, live sessions only.
+    pub tools: Option<Arc<Value>>,
 }
 
 impl SessionExport {
@@ -183,16 +198,23 @@ impl SessionExport {
             header: SessionHeader::of(&session),
             frame: session.frame().cloned(),
             messages: Arc::new(session.take_messages()),
+            tools: None,
         }
     }
 
     /// A live session, whose transcript and frame run ahead of what its
     /// stored copy holds.
     pub fn live(header: SessionHeader, snapshot: &HistorySnapshot) -> Self {
+        let tools = snapshot
+            .tools
+            .as_ref()
+            .filter(|tools| tools.model == header.model)
+            .map(|tools| Arc::clone(&tools.wire));
         Self {
             header,
             messages: Arc::clone(&snapshot.messages),
             frame: snapshot.frame.clone(),
+            tools,
         }
     }
 
@@ -327,7 +349,7 @@ mod tests {
 
     use maki_providers::{ImageMediaType, ImageSource};
     use maki_storage::frame::FactsUpdate;
-    use maki_storage::sessions::{StoredEffect, StoredRule};
+    use maki_storage::sessions::{SessionTools, StoredEffect, StoredRule};
     use serde_json::json;
     use test_case::test_case;
 
@@ -337,6 +359,7 @@ mod tests {
     const CWD: &str = "/here";
     const ORIGIN_CWD: &str = "/origin";
     const MODEL: &str = "anthropic/claude-opus-5";
+    const OTHER_MODEL: &str = "anthropic/other-model";
     const UNKNOWN_MODEL: &str = "nowhere/model-from-2024";
     const TITLE: &str = "moved session";
     const MULTILINE_TITLE: &str = "moved\n  session";
@@ -550,6 +573,22 @@ mod tests {
         let mut expected = original;
         strip_thinking(&mut expected.messages);
         assert_eq!(reexported, expected);
+    }
+
+    /// A wire fitted for another model can 400, so the live export carries it
+    /// only while the session still runs that model.
+    #[test]
+    fn live_export_drops_tools_fitted_for_another_model() {
+        let mut snapshot = HistorySnapshot::new(vec![Message::user("hi".into())]);
+        snapshot.tools = Some(SessionTools {
+            model: MODEL.into(),
+            wire: Arc::new(json!([{ "name": TOOL_NAME }])),
+        });
+        let header = |()| SessionHeader::of(&StoredSession::new(MODEL, CWD));
+        assert!(SessionExport::live(header(()), &snapshot).tools.is_some());
+
+        snapshot.tools.as_mut().unwrap().model = OTHER_MODEL.into();
+        assert!(SessionExport::live(header(()), &snapshot).tools.is_none());
     }
 
     /// The CLI prints the shared form, so reading it back as a transcript

@@ -227,7 +227,7 @@ impl Permission {
                 "starting model turns: prompting a chat, or running its own sessions"
             }
             Permission::SessionRead => {
-                "reading conversation content: session history, the chat input draft, and the content fields of events"
+                "reading conversation content: session history, the system prompt and tool definitions it ran under, the chat input draft, and the content fields of events"
             }
             Permission::SessionWrite => {
                 "adding to, removing, or creating conversation content: new sessions, prompts, notices, and deleting sessions or task transcripts"

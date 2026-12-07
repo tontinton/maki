@@ -67,7 +67,7 @@ of the action leaves its permission out, see
 - `run`: starting processes
 - `env`: reading the process environment, where secrets live
 - `agent`: starting model turns: prompting a chat, or running its own sessions
-- `session_read`: reading conversation content: session history, the chat input draft, and the content fields of events
+- `session_read`: reading conversation content: session history, the system prompt and tool definitions it ran under, the chat input draft, and the content fields of events
 - `session_write`: adding to, removing, or creating conversation content: new sessions, prompts, notices, and deleting sessions or task transcripts
 - `session_settings`: changing how a session runs without touching its content: mode, title, model, thinking, fast mode, working directory, and workflow
 - `input`: changing the chat input, which is what your next Enter sends
@@ -1834,8 +1834,17 @@ session, so opening one fails with "session not live". The
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
   - `model_spec` (`string?`) model spec string to use instead of the parent model.
-  - `system` (`string?`) system prompt. Defaults to empty.
+  - `system` (`string?`) system prompt. Defaults to the seeded frame's
+    prefix, else empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
+  - `messages` (`table?`) history to start from, as `maki.session.export`
+    returns it, repaired like a resume. Pass that document's `system`,
+    `tools` and `thinking` too to reuse its cache prefix.
+  - `frame` (`table?`) that document's `frame`, with the same export's
+    `tools`. It keeps the prompt frame and its signed thinking. A stored
+    export has no `tools`, so it cannot keep the frame; without it a
+    fresh frame rebuilds and drops the signatures. Extra `local_tools` or
+    `mcp = true` add tools to the wire and drop the frame.
   - `local_tools` (`table?`) map of `name -> spec` for Lua-backed tools. Each spec
     requires `description` (string), `input_schema` (table), and
     `handler` (function). The handler receives the input table and must return
@@ -1936,9 +1945,11 @@ loop runs to completion, calling tools as needed. Conversation history is
 kept across calls, so you can have a multi-turn conversation.
 
 The returned table has fields: `text` (string), `duration_ms` (integer),
-`input_tokens` (integer), `output_tokens` (integer). `text` is an empty
-string when the subagent produced no text block (e.g. it only called
-tools).
+`input_tokens` (integer), `output_tokens` (integer),
+`cache_read_input_tokens` (integer) and `cache_creation_input_tokens`
+(integer). `input_tokens` counts every input token, cached ones included.
+`text` is an empty string when the subagent produced no text block (e.g.
+it only called tools).
 
 A tool call the user moves to the background (Ctrl+B in the session's tab)
 keeps the prompt waiting. When the call finishes, the subagent gets its
@@ -5575,18 +5586,23 @@ Reads a session as the document `maki session export` prints, the same
 table `maki.session.new` takes back:
 
 ```text
-{ format, model, mode, thinking, fast, title, facts, messages }
+{ format, model, mode, thinking, fast, title, facts, system?, tools?, frame?, messages }
 ```
 
 `messages` is what `maki.session.messages` returns. `facts` is the date,
 working directory, model, instructions and hints the model was last told,
-nil when the session never ran. A live session is read from memory,
+nil when the session never ran. `system` is the frame prefix, present
+once the session has run, live or stored. `tools` is the wire the messages
+last went out with, live sessions only and absent after a model switch,
+since it may 400 on another model. A live session is read from memory,
 unsaved messages included, any other from disk without claiming it, so a
 session another maki has open can be read too.
 
 JSON null comes back as `maki.NIL` and arrays are tagged, so
 `maki.session.export(...)` encodes to the same document as the CLI file.
-Copy it with `maki.deepcopy` before editing, which keeps both intact.
+A live session also adds `tools`; `system` and `frame` come from any
+session that has run, live or stored. `system` is the frame's prefix. Copy the document with `maki.deepcopy` before editing, which
+keeps both intact.
 
 Requires the `session_read` [plugin permission](#plugin-permissions).
 

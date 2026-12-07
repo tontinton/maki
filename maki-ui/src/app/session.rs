@@ -588,6 +588,7 @@ impl App {
                 header,
                 messages: Arc::clone(session.shared_messages()),
                 frame: session.frame().cloned(),
+                tools: None,
             },
         }
     }

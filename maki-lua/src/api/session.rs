@@ -51,6 +51,9 @@ const EMPTY_ARRAY_ERR: &str =
 /// shared Lua thread near its budget.
 const MESSAGES_PER_YIELD: usize = 256;
 const MESSAGES_KEY: &str = "messages";
+const SYSTEM_KEY: &str = "system";
+const TOOLS_KEY: &str = "tools";
+const FRAME_KEY: &str = "frame";
 const CONTENT_KEY: &str = "content";
 const SOURCE_KEY: &str = "source";
 const TYPE_KEY: &str = "type";
@@ -383,6 +386,16 @@ pub(crate) async fn newest_messages_table(
 async fn transcript_table(lua: &Lua, export: SessionExport) -> LuaResult<Table> {
     let envelope = serde_json::to_value(export.envelope()).map_err(mlua::Error::external)?;
     let table = lua.unpack::<Table>(json_to_lua_exact(lua, &envelope)?)?;
+    if let Some(system) = export.frame.as_deref().and_then(|f| f.prefix()) {
+        table.set(SYSTEM_KEY, system)?;
+    }
+    if let Some(tools) = &export.tools {
+        table.set(TOOLS_KEY, json_to_lua_exact(lua, tools)?)?;
+    }
+    if let Some(frame) = &export.frame {
+        let frame = serde_json::to_value(frame.as_ref()).map_err(mlua::Error::external)?;
+        table.set(FRAME_KEY, json_to_lua_exact(lua, &frame)?)?;
+    }
     table.set(MESSAGES_KEY, messages_table(lua, &export.messages).await?)?;
     Ok(table)
 }
@@ -391,18 +404,23 @@ async fn transcript_table(lua: &Lua, export: SessionExport) -> LuaResult<Table> 
 /// table `maki.session.new` takes back:
 ///
 /// ```text
-/// { format, model, mode, thinking, fast, title, facts, messages }
+/// { format, model, mode, thinking, fast, title, facts, system?, tools?, frame?, messages }
 /// ```
 ///
 /// `messages` is what `maki.session.messages` returns. `facts` is the date,
 /// working directory, model, instructions and hints the model was last told,
-/// nil when the session never ran. A live session is read from memory,
+/// nil when the session never ran. `system` is the frame prefix, present
+/// once the session has run, live or stored. `tools` is the wire the messages
+/// last went out with, live sessions only and absent after a model switch,
+/// since it may 400 on another model. A live session is read from memory,
 /// unsaved messages included, any other from disk without claiming it, so a
 /// session another maki has open can be read too.
 ///
 /// JSON null comes back as `maki.NIL` and arrays are tagged, so
 /// `maki.session.export(...)` encodes to the same document as the CLI file.
-/// Copy it with `maki.deepcopy` before editing, which keeps both intact.
+/// A live session also adds `tools`; `system` and `frame` come from any
+/// session that has run, live or stored. `system` is the frame's prefix. Copy the document with `maki.deepcopy` before editing, which
+/// keeps both intact.
 ///
 /// @param opts table? `session` (string?) Session id, live or stored. Defaults to the focused one.
 /// @return (table|nil, string|nil) The document, or nil and an error.
@@ -940,7 +958,10 @@ fn is_untagged_empty(lua: &Lua, table: &Table) -> bool {
 
 /// An untagged `{}` cannot say whether it was a list, and guessing one
 /// wrong reaches the model, so it is refused with its path.
-async fn messages_json(lua: &Lua, messages: &Table) -> LuaResult<Result<JsonValue, String>> {
+pub(crate) async fn messages_json(
+    lua: &Lua,
+    messages: &Table,
+) -> LuaResult<Result<JsonValue, String>> {
     if is_untagged_empty(lua, messages) {
         return Ok(Err(format!("{MESSAGES_KEY}: {EMPTY_ARRAY_ERR}")));
     }
@@ -1329,7 +1350,9 @@ mod tests {
     use maki_agent::session::{NOTHING_TO_STORE, SessionHeader};
     use maki_providers::{ImageMediaType, ImageSource, MessageKind, Role};
     use maki_storage::frame::{FactsUpdate, PromptFacts, StoredFrame};
-    use maki_storage::sessions::{SessionClaim, StoredMode, StoredSubagent, StoredThinking};
+    use maki_storage::sessions::{
+        SessionClaim, SessionTools, StoredMode, StoredSubagent, StoredThinking,
+    };
     use tempfile::TempDir;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1374,6 +1397,7 @@ mod tests {
     const THINKING: &str = "high";
     const PLUGIN: &str = "test";
     const FACTS_CWD: &str = "/origin";
+    const FRAME_POLICY: &str = "answer from the transcript";
     const ONE_MESSAGE: &str = "{ { role = 'user', content = { { type = 'text', text = 'hi' } } } }";
 
     fn lua_with_session(tx: Option<UnboundedSender<UiAction>>) -> Lua {
@@ -2690,6 +2714,12 @@ mod tests {
             let mut session = StoredSession::new(MODEL, FACTS_CWD);
             session.set_title(TITLE.into());
             session.replace_messages(vec![Message::user(TEXT.into())]);
+            session.set_frame(Some(Arc::new(StoredFrame::new(
+                FRAME_POLICY.into(),
+                String::new(),
+                None,
+                Vec::new(),
+            ))));
             let sent = reply_tx.send(Ok(SessionExport::stored(session)));
             assert!(sent.is_ok());
         });
@@ -2702,6 +2732,9 @@ mod tests {
 
         let doc = json_of(&lua, doc);
         assert_eq!(doc["title"], TITLE);
+        assert_eq!(doc["system"], FRAME_POLICY);
+        assert_eq!(doc["frame"]["system"], FRAME_POLICY);
+        assert!(doc["tools"].is_null());
         assert_eq!(doc[MESSAGES_KEY][0]["content"][0]["text"], TEXT);
     }
 
@@ -2716,6 +2749,36 @@ mod tests {
         let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
         publish_live_session(id, &mirror, &header);
         (History::new(messages).with_mirror(mirror), header)
+    }
+
+    #[tokio::test]
+    async fn export_of_a_live_session_carries_the_frame_prefix_and_tool_wire() {
+        let (lua, _dir) = headless();
+        let id = MakiId::generate();
+        let session = StoredSession::new(MODEL, FACTS_CWD);
+        let header: SharedHeader = Arc::new(ArcSwap::from_pointee(SessionHeader::of(&session)));
+        let mut snapshot = HistorySnapshot::new(vec![Message::user(TEXT.into())]);
+        snapshot.frame = Some(Arc::new(StoredFrame::new(
+            FRAME_POLICY.into(),
+            String::new(),
+            None,
+            Vec::new(),
+        )));
+        snapshot.tools = Some(SessionTools {
+            model: MODEL.into(),
+            wire: Arc::new(json!([{ "name": TOOL_NAME }])),
+        });
+        let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(snapshot));
+        publish_live_session(id, &mirror, &header);
+        lua.globals().set("id", id.to_string()).unwrap();
+
+        let doc: Value = eval(&lua, "return assert(session.export({ session = id }))").await;
+
+        let doc = json_of(&lua, doc);
+        assert_eq!(doc["system"], FRAME_POLICY);
+        assert_eq!(doc["tools"][0]["name"], TOOL_NAME);
+        assert_eq!(doc["frame"]["system"], FRAME_POLICY);
+        assert_eq!(doc["frame"]["fingerprint"], "");
     }
 
     #[tokio::test]
