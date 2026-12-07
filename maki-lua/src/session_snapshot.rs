@@ -12,6 +12,7 @@ use maki_providers::{TokenUsage, add_cost};
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::StoredMode;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::api::session::{SessionSnapshotFn, not_live};
 use crate::headless::SessionOpening;
@@ -259,7 +260,7 @@ impl HeadlessSnapshot {
     }
 }
 
-type Provider = Arc<dyn Fn() -> Result<serde_json::Value, String> + Send + Sync>;
+type Provider = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
 type Providers = Arc<Mutex<HashMap<MakiId, Provider>>>;
 
 /// Backs `maki.session.read` for the sessions a headless driver runs. Each
