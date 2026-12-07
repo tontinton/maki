@@ -1843,6 +1843,24 @@ the next `/reload`. Under `maki -p` and ACP there is no live chat
 session, so opening one fails with "session not live". The
 [maki.agent](#maki-agent) overview has a full monitor.
 
+`fork` opens a side agent that already knows a live chat. It starts from
+the chat's messages and system prompt, and sends the chat's own tool array
+with them, so it reads the chat's prompt cache instead of paying for the
+transcript again. The chat itself never changes.
+A fork of a chat in plan mode is in plan mode too.
+
+So a fork lists every tool of the chat, but it may run only those its
+`audience` can use, narrowed by `only`, and MCP tools only with
+`mcp = true`. Any other call is refused. Tell the fork in its prompt what
+it may use, so it does not waste a turn on the rest. The plugin pays only
+for what may run, so with `only = {}` the tools cost nothing.
+
+A chat that sent nothing since it was resumed has no cache to share, and
+`local_tools` or another `model_spec` miss it. The fork still works, but it
+pays full price for the transcript and lists only what it may run.
+Leave `thinking` out too: on Anthropic, a setting other than the chat's
+drops the cached messages.
+
 **Parameters:**
 
 - `{ctx}` (`LuaCtx|table`) Agent context, or `opts` when called without one.
@@ -1855,7 +1873,14 @@ session, so opening one fails with "session not live". The
   - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`
     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
     permissions still come from the new session.
+  - `fork` (`string?`) id of a live chat session to start from, see above.
+    Requires `session_read`. Cannot be combined with `checkpoint`, `tools`
+    or `system`, since the chat brings its own.
+  - `only` (`string[]?`) only with `fork`: names of the tools it may run.
+    `{}` means none. Default: every tool `audience` can use. MCP tools
+    follow `mcp` instead.
   - `model_spec` (`string?`) model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
+    A `fork` defaults to the model its chat last ran on.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
   - `local_tools` (`table?`) map of `name -> spec` for Lua-backed tools. Each spec
@@ -1868,7 +1893,8 @@ session, so opening one fails with "session not live". The
   - `audience` (`string?`) tool audience for capability gating. Default: `"general_sub"`.
   - `mcp` (`boolean?`) give the session MCP tools. Their definitions are
     injected each turn (deferred behind `tool_search`), so do not put MCP
-    definitions in `tools`. Default: `false`.
+    definitions in `tools`. A `fork` lists the chat's MCP tools either way,
+    and this lets it call them. Default: `false`.
   - `thinking` (`string|integer?`) thinking mode: `"off"`, `"adaptive"`, an
     effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
     `"max"`), or a budget integer (token count). Inherits the parent
@@ -1892,6 +1918,12 @@ if err then error(err) end
 local result, prompt_err = sess:prompt("Summarize this file.")
 sess:close()
 if prompt_err then error(prompt_err) end
+
+-- Ask about a live chat on its warm cache, with no tools to run.
+local side, fork_err = maki.agent.session(ctx, { fork = id, only = {} })
+if fork_err then error(fork_err) end
+local answer = side:prompt("Answer from this chat only: why sqlite?")
+side:close()
 ```
 
 ---
@@ -1988,12 +2020,15 @@ loop runs to completion, calling tools as needed. Conversation history is
 kept across calls, so you can have a multi-turn conversation.
 
 The returned table has fields: `text` (string), `duration_ms` (integer),
-`input_tokens` (integer), `output_tokens` (integer). `text` is an empty
-string when the subagent produced no text block (e.g. it only called
-tools). `stats` counts this session's own work since it opened, even
-without a view: `turns` (completed model responses), `tool_calls`
-(completed calls, including errors), and `failed_tool_calls`.
-A new session starts at zero, even when opened from a checkpoint.
+`input_tokens` (integer), `output_tokens` (integer),
+`cache_read_input_tokens` (integer), `cache_creation_input_tokens`
+(integer). `input_tokens` counts every input token, cached ones included.
+`text` is an empty string when the subagent produced no text block (e.g.
+it only called tools). `stats` counts this session's own work since it
+opened, even without a view: `turns` (completed model responses),
+`tool_calls` (completed calls, including errors), and
+`failed_tool_calls`. A new session starts at zero, even when opened from
+a checkpoint or a fork.
 
 A tool call the user moves to the background (Ctrl+B in the session's tab)
 keeps the prompt waiting. When the call finishes, the subagent gets its
