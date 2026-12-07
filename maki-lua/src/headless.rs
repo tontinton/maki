@@ -4,44 +4,99 @@
 //! session's behalf. Every driver feeds its sessions through here, so a
 //! capability added once reaches all of them.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use maki_agent::Envelope;
 use maki_agent::session::{Resumed, SessionHeader, StoredSession};
 use maki_providers::model::Model;
 use maki_providers::{TokenUsage, settle_session};
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 
 use crate::EventHandle;
 use crate::agent_autocmd;
 use crate::api::session::SessionSnapshotFn;
-use crate::session_snapshot::{HeadlessSessions, HeadlessSnapshot, RegisteredSession};
+use crate::api::session::{NOT_LIVE_ERR, not_live};
+use crate::session_snapshot::{HeadlessSnapshot, NO_CALLING_SESSION_ERR, Provider, lock};
 
-/// One per plugin host, installed as what `maki.session` answers from.
+type Providers = Arc<Mutex<HashMap<MakiId, Provider>>>;
+
+/// One per plugin host, installed as what `maki.session` answers from. Each
+/// session answers only for its own id, so none can stand in for another, and
+/// a closed one leaves nothing behind.
 #[derive(Clone)]
 pub struct HeadlessHost {
     handle: EventHandle,
-    sessions: HeadlessSessions,
+    providers: Providers,
+    /// The driver runs one session (`maki -p`, sdk mode), so an id-less ask
+    /// means it even outside its callbacks. ACP runs many and has no default.
+    sole: bool,
 }
 
 impl HeadlessHost {
     /// For a driver that runs one session (`maki -p`, sdk mode), so an id-less
     /// ask means it even outside its callbacks.
     pub fn sole(handle: EventHandle) -> Self {
-        Self::install(handle, HeadlessSessions::sole())
+        Self::install(handle, true)
     }
 
     /// For ACP, which runs many sessions on one host and has no default one.
     pub fn many(handle: EventHandle) -> Self {
-        Self::install(handle, HeadlessSessions::default())
+        Self::install(handle, false)
     }
 
-    fn install(handle: EventHandle, sessions: HeadlessSessions) -> Self {
-        handle.install_session_snapshot(sessions.provider());
-        Self { handle, sessions }
+    fn install(handle: EventHandle, sole: bool) -> Self {
+        let host = Self {
+            handle,
+            providers: Providers::default(),
+            sole,
+        };
+        host.handle.install_session_snapshot(host.provider());
+        host
     }
 
     /// Answers like the one `maki.session.read` asks.
     pub fn provider(&self) -> SessionSnapshotFn {
-        self.sessions.provider()
+        let providers = Arc::clone(&self.providers);
+        let sole = self.sole;
+        Box::new(move |id| {
+            let registered = lock(&providers);
+            let provider = match id {
+                Some(want) => want
+                    .parse::<MakiId>()
+                    .ok()
+                    .and_then(|session| registered.get(&session))
+                    .ok_or_else(|| not_live(want)),
+                // One session ran here, so a task outliving it has nothing to
+                // pass. Only a driver with many has a session to name.
+                None if sole => registered
+                    .values()
+                    .next()
+                    .ok_or_else(|| NOT_LIVE_ERR.to_owned()),
+                None => Err(NO_CALLING_SESSION_ERR.to_owned()),
+            }?
+            .clone();
+            drop(registered);
+            provider()
+        })
+    }
+
+    /// Answers for the opening's session until the returned guard drops.
+    #[must_use = "dropping the guard unregisters the session at once"]
+    pub(crate) fn register(
+        &self,
+        opening: &SessionOpening,
+        snapshot: &HeadlessSnapshot,
+        mode: impl Fn() -> &'static str + Send + Sync + 'static,
+    ) -> RegisteredSession {
+        let id = opening.id.id();
+        let provider = snapshot.provider(opening, self.sole, mode);
+        lock(&self.providers).insert(id, Arc::clone(&provider));
+        RegisteredSession {
+            providers: Arc::clone(&self.providers),
+            id,
+            provider,
+        }
     }
 
     /// Answers for the session until the returned value drops. `mode` is a
@@ -54,7 +109,7 @@ impl HeadlessHost {
         mode: impl Fn() -> &'static str + Send + Sync + 'static,
     ) -> HostedSession {
         let snapshot = HeadlessSnapshot::from(&opening);
-        let registered = self.sessions.register(&opening, &snapshot, mode);
+        let registered = self.register(&opening, &snapshot, mode);
         HostedSession {
             observer: SessionObserver {
                 handle: self.handle.clone(),
@@ -122,6 +177,26 @@ impl SessionOpening {
                 .stored
                 .clone()
                 .unwrap_or_else(|| SessionHeader::of(&StoredSession::new("", "")))
+        }
+    }
+}
+
+/// Unregisters on drop, so every way a session ends drops it. A reload that
+/// registered again first keeps its own entry.
+pub(crate) struct RegisteredSession {
+    providers: Providers,
+    id: MakiId,
+    provider: Provider,
+}
+
+impl Drop for RegisteredSession {
+    fn drop(&mut self) {
+        let mut providers = lock(&self.providers);
+        if providers
+            .get(&self.id)
+            .is_some_and(|live| Arc::ptr_eq(live, &self.provider))
+        {
+            providers.remove(&self.id);
         }
     }
 }

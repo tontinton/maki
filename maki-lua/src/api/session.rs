@@ -1350,17 +1350,17 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
+    use crate::EventHandle;
     use crate::api::base64::create_base64_table;
     use crate::api::image::create_image_table;
     use crate::api::json::create_json_table;
     use crate::api::top::add_top_methods;
     use crate::api::util::fake_picker::{DOWN, ESC, PAGE_DOWN, UP, load_picker};
-    use crate::headless::SessionOpening;
+    use crate::headless::{HeadlessHost, RegisteredSession, SessionOpening};
     use crate::plugin_permissions::denied_error;
     use crate::runtime::{TaskCell, TaskHandle};
     use crate::session_snapshot::{
-        HeadlessSessions, HeadlessSnapshot, MODE_BUILD, MODE_PLAN, NO_CALLING_SESSION_ERR,
-        RegisteredSession, STATUS_IDLE, STATUS_STORED,
+        HeadlessSnapshot, MODE_BUILD, MODE_PLAN, NO_CALLING_SESSION_ERR, STATUS_IDLE, STATUS_STORED,
     };
     use maki_providers::TokenUsage;
     use mlua::Value;
@@ -1486,15 +1486,15 @@ mod tests {
     }
 
     /// The slot ACP installs, empty until sessions register.
-    fn acp(lua: &Lua) -> HeadlessSessions {
-        let sessions = HeadlessSessions::default();
+    fn acp(lua: &Lua) -> HeadlessHost {
+        let sessions = HeadlessHost::many(EventHandle::disconnected_for_test());
         lua.set_app_data(SessionSnapshotSlot(sessions.provider()));
         sessions
     }
 
     /// Registered and published, the way an open ACP session is.
     fn register(
-        sessions: &HeadlessSessions,
+        sessions: &HeadlessHost,
         id: MakiId,
     ) -> (RegisteredSession, (History, SharedHeader)) {
         let live = live_unsaved(id, Vec::new());

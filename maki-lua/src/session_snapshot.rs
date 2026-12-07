@@ -2,7 +2,6 @@
 //! drivers all serialize this struct, so a plugin sees the same keys wherever
 //! it runs and a new field is one edit instead of three `json!` blobs.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use maki_agent::agent::live_header;
@@ -14,7 +13,6 @@ use maki_storage::sessions::StoredMode;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::api::session::{NOT_LIVE_ERR, SessionSnapshotFn, not_live};
 use crate::headless::SessionOpening;
 
 pub const MODE_BUILD: &str = "build";
@@ -148,7 +146,7 @@ impl Totals {
 /// A poisoned lock only means some other run panicked mid-update. The
 /// numbers are still whole, so read them instead of losing the session's
 /// whole accounting over it.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -227,7 +225,7 @@ impl HeadlessSnapshot {
     /// published one lags until the next turn. Until a header is published
     /// (a failed connect never does) `opening` answers, and `cwd` is always
     /// the driver's own, since a stored session keeps the one it started in.
-    fn provider(
+    pub(crate) fn provider(
         &self,
         opening: &SessionOpening,
         focused: bool,
@@ -261,90 +259,7 @@ impl HeadlessSnapshot {
     }
 }
 
-type Provider = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
-type Providers = Arc<Mutex<HashMap<MakiId, Provider>>>;
-
-/// Backs `maki.session.read` for the sessions a headless driver runs. Each
-/// answers only for its own id, so no session can stand in for another, and
-/// a closed one leaves nothing behind.
-#[derive(Clone, Default)]
-pub(crate) struct HeadlessSessions {
-    providers: Providers,
-    /// The driver runs one session (`maki -p`, sdk mode), so an id-less ask
-    /// means it even outside its callbacks. ACP runs many and has no default.
-    sole: bool,
-}
-
-impl HeadlessSessions {
-    pub(crate) fn sole() -> Self {
-        Self {
-            sole: true,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn provider(&self) -> SessionSnapshotFn {
-        let Self { providers, sole } = self.clone();
-        Box::new(move |id| {
-            let registered = lock(&providers);
-            let provider = match id {
-                Some(want) => want
-                    .parse::<MakiId>()
-                    .ok()
-                    .and_then(|session| registered.get(&session))
-                    .ok_or_else(|| not_live(want)),
-                // One session ran here, so a task outliving it has nothing to
-                // pass. Only a driver with many has a session to name.
-                None if sole => registered
-                    .values()
-                    .next()
-                    .ok_or_else(|| NOT_LIVE_ERR.to_owned()),
-                None => Err(NO_CALLING_SESSION_ERR.to_owned()),
-            }?
-            .clone();
-            drop(registered);
-            provider()
-        })
-    }
-
-    /// Answers for `session` until the returned guard drops.
-    #[must_use = "dropping the guard unregisters the session at once"]
-    pub(crate) fn register(
-        &self,
-        opening: &SessionOpening,
-        snapshot: &HeadlessSnapshot,
-        mode: impl Fn() -> &'static str + Send + Sync + 'static,
-    ) -> RegisteredSession {
-        let id = opening.id.id();
-        let provider = snapshot.provider(opening, self.sole, mode);
-        lock(&self.providers).insert(id, Arc::clone(&provider));
-        RegisteredSession {
-            providers: Arc::clone(&self.providers),
-            id,
-            provider,
-        }
-    }
-}
-
-/// Unregisters on drop, so every way a session ends drops it. A reload that
-/// registered again first keeps its own entry.
-pub(crate) struct RegisteredSession {
-    providers: Providers,
-    id: MakiId,
-    provider: Provider,
-}
-
-impl Drop for RegisteredSession {
-    fn drop(&mut self) {
-        let mut providers = lock(&self.providers);
-        if providers
-            .get(&self.id)
-            .is_some_and(|live| Arc::ptr_eq(live, &self.provider))
-        {
-            providers.remove(&self.id);
-        }
-    }
-}
+pub(crate) type Provider = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
 
 #[cfg(test)]
 mod tests {
@@ -356,6 +271,9 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::EventHandle;
+    use crate::api::session::{NOT_LIVE_ERR, not_live};
+    use crate::headless::{HeadlessHost, RegisteredSession};
 
     const FIRST_TURN_INPUT: u32 = 1_000;
     const SECOND_TURN_INPUT: u32 = 400;
@@ -480,8 +398,16 @@ mod tests {
         SessionHeader::of(&StoredSession::new("", ""))
     }
 
+    fn host() -> HeadlessHost {
+        HeadlessHost::many(EventHandle::disconnected_for_test())
+    }
+
+    fn sole_host() -> HeadlessHost {
+        HeadlessHost::sole(EventHandle::disconnected_for_test())
+    }
+
     fn register(
-        sessions: &HeadlessSessions,
+        sessions: &HeadlessHost,
         session: &SessionRef,
         snapshot: &HeadlessSnapshot,
     ) -> RegisteredSession {
@@ -492,7 +418,7 @@ mod tests {
     /// that late drop must not unregister the new run.
     #[test]
     fn a_stale_guard_leaves_the_reloaded_session_registered() {
-        let sessions = HeadlessSessions::default();
+        let sessions = host();
         let read = sessions.provider();
         let session = SessionRef::generate();
         let _live = publish(session.id(), blank_header());
@@ -526,7 +452,7 @@ mod tests {
         );
         let snapshot = HeadlessSnapshot::default();
         snapshot.observe(&done(FIRST_TURN_INPUT));
-        let sessions = HeadlessSessions::default();
+        let sessions = host();
         let _registered = register(&sessions, &session, &snapshot);
 
         let read = sessions.provider()(Some(session.as_str())).unwrap();
@@ -548,7 +474,7 @@ mod tests {
     fn a_read_before_the_first_turn_names_the_opening_model() {
         let session = SessionRef::generate();
         let _live = publish(session.id(), blank_header());
-        let sessions = HeadlessSessions::default();
+        let sessions = host();
         let _registered = register(&sessions, &session, &HeadlessSnapshot::default());
 
         let read = sessions.provider()(Some(session.as_str())).unwrap();
@@ -561,7 +487,7 @@ mod tests {
     #[test]
     fn a_read_before_any_header_answers_from_the_opening() {
         let session = SessionRef::generate();
-        let sessions = HeadlessSessions::default();
+        let sessions = host();
         let _registered = register(&sessions, &session, &HeadlessSnapshot::default());
 
         let read = sessions.provider()(Some(session.as_str())).unwrap();
@@ -578,7 +504,7 @@ mod tests {
         let mut stored = StoredSession::new(MODEL, "/stored");
         stored.set_title(TITLE.into());
         stored.meta.fast = true;
-        let sessions = HeadlessSessions::default();
+        let sessions = host();
         let opening = SessionOpening {
             stored: Some(SessionHeader::of(&stored)),
             ..opening(session.clone())
@@ -601,7 +527,7 @@ mod tests {
             session.id(),
             SessionHeader::of(&StoredSession::new(MODEL, "/stored")),
         );
-        let sessions = HeadlessSessions::default();
+        let sessions = host();
         let _registered = register(&sessions, &session, &HeadlessSnapshot::default());
 
         let read = sessions.provider()(Some(session.as_str())).unwrap();
@@ -624,7 +550,7 @@ mod tests {
             cost: Some(RESTORED_COST),
             ..opening(session.clone())
         });
-        let sessions = HeadlessSessions::default();
+        let sessions = host();
         let _registered = register(&sessions, &session, &snapshot);
         let read = || sessions.provider()(Some(session.as_str())).unwrap();
 
@@ -648,7 +574,7 @@ mod tests {
         let hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
         let session: SessionRef = hex.parse().unwrap();
         let _live = publish(id, blank_header());
-        let sessions = HeadlessSessions::default();
+        let sessions = host();
         let _registered = register(&sessions, &session, &HeadlessSnapshot::default());
         let read = sessions.provider();
 
@@ -659,9 +585,9 @@ mod tests {
 
     /// `maki -p` and sdk mode answer an id-less ask with their one session.
     /// ACP has no default, so outside a session's callbacks it fails.
-    #[test_case(HeadlessSessions::sole(), Ok(true) ; "sole_driver_answers_for_its_session")]
-    #[test_case(HeadlessSessions::default(), Err(NO_CALLING_SESSION_ERR) ; "many_sessions_have_no_default")]
-    fn an_id_less_read(sessions: HeadlessSessions, expected: Result<bool, &str>) {
+    #[test_case(sole_host(), Ok(true) ; "sole_driver_answers_for_its_session")]
+    #[test_case(host(), Err(NO_CALLING_SESSION_ERR) ; "many_sessions_have_no_default")]
+    fn an_id_less_read(sessions: HeadlessHost, expected: Result<bool, &str>) {
         let session = SessionRef::generate();
         let _live = publish(session.id(), blank_header());
         let _registered = register(&sessions, &session, &HeadlessSnapshot::default());
@@ -675,7 +601,7 @@ mod tests {
     /// pass, so the answer is that the session is gone.
     #[test]
     fn a_sole_driver_with_no_session_left_reads_not_live() {
-        let sessions = HeadlessSessions::sole();
+        let sessions = sole_host();
 
         let read = sessions.provider()(None);
 
