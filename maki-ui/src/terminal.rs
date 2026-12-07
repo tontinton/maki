@@ -328,8 +328,13 @@ impl ProgramStatusReporter {
         }) {
             return Ok(());
         }
-        let body = program_status_body(self.id.as_deref(), state, title, msg);
-        write_sequence(&self.mux.wrap_for_mux(program_status_osc(&body)))?;
+        write_sequence(&program_status_reports(
+            self.mux,
+            self.id.as_deref(),
+            state,
+            title,
+            msg,
+        ))?;
         self.last = Some(ProgramStatusReport {
             state,
             title: title.to_owned(),
@@ -340,8 +345,12 @@ impl ProgramStatusReporter {
 
     pub(crate) fn clear(&mut self) -> std::io::Result<()> {
         self.last = None;
-        let body = program_status_clear_body(self.id.as_deref());
-        write_sequence(&self.mux.wrap_for_mux(program_status_osc(&body)))
+        // A root clear removes every record beneath it, the pane's included.
+        write_sequence(
+            &self
+                .mux
+                .wrap_for_mux(program_status_osc(PROGRAM_STATUS_CLEAR)),
+        )
     }
 }
 
@@ -364,10 +373,24 @@ fn program_status_osc(body: &str) -> String {
     format!("\u{1b}]7501;{body}\u{7}")
 }
 
-fn program_status_clear_body(id: Option<&str>) -> String {
-    let mut body = PROGRAM_STATUS_CLEAR.to_owned();
-    push_program_status_id(&mut body, id);
-    body
+/// The root record is the summary a terminal draws on the tab, so it always
+/// goes out. A multiplexer pane adds its own record, keeping panes apart in a
+/// terminal that stores more than the root.
+fn program_status_reports(
+    mux: TerminalMux,
+    id: Option<&str>,
+    state: ProgramState,
+    title: &str,
+    msg: Option<&str>,
+) -> String {
+    let mut reports = mux.wrap_for_mux(program_status_osc(&program_status_body(
+        None, state, title, msg,
+    )));
+    if let Some(id) = id {
+        let pane = program_status_body(Some(id), state, title, msg);
+        reports.push_str(&mux.wrap_for_mux(program_status_osc(&pane)));
+    }
+    reports
 }
 
 fn program_status_body(
@@ -1030,10 +1053,13 @@ mod tests {
         assert_eq!(program_status_body(id, state, title, msg), expected);
     }
 
-    #[test_case(None, "state=clear" ; "root_clears_everything")]
-    #[test_case(Some("3"), "state=clear:id=3" ; "pane_clears_only_its_record")]
-    fn program_status_clear_body_cases(id: Option<&str>, expected: &str) {
-        assert_eq!(program_status_clear_body(id), expected);
+    #[test_case(None, "\u{1b}]7501;state=idle:app=maki\u{7}" ; "root_only_without_a_pane")]
+    #[test_case(Some("3"), "\u{1b}]7501;state=idle:app=maki\u{7}\u{1b}]7501;state=idle:id=3:app=maki\u{7}" ; "root_then_pane_record")]
+    fn program_status_reports_cases(id: Option<&str>, expected: &str) {
+        assert_eq!(
+            program_status_reports(TerminalMux::None, id, ProgramState::Idle, "", None),
+            expected
+        );
     }
 
     #[test_case(TerminalMux::Tmux, Some("%3"), Some("3") ; "tmux_pane_without_percent")]
