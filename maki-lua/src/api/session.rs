@@ -1355,12 +1355,14 @@ mod tests {
     use crate::api::json::create_json_table;
     use crate::api::top::add_top_methods;
     use crate::api::util::fake_picker::{DOWN, ESC, PAGE_DOWN, UP, load_picker};
+    use crate::headless::SessionOpening;
     use crate::plugin_permissions::denied_error;
     use crate::runtime::{TaskCell, TaskHandle};
     use crate::session_snapshot::{
         HeadlessSessions, HeadlessSnapshot, MODE_BUILD, MODE_PLAN, NO_CALLING_SESSION_ERR,
         RegisteredSession, STATUS_IDLE, STATUS_STORED,
     };
+    use maki_providers::TokenUsage;
     use mlua::Value;
     use serde_json::json;
     use test_case::test_case;
@@ -1496,13 +1498,16 @@ mod tests {
         id: MakiId,
     ) -> (RegisteredSession, (History, SharedHeader)) {
         let live = live_unsaved(id, Vec::new());
-        let registered = sessions.register(
-            SessionRef::from(id),
-            &HeadlessSnapshot::default(),
-            SessionHeader::of(&StoredSession::new("", "")),
-            "",
-            || MODE_BUILD,
-        );
+        let opening = SessionOpening {
+            id: SessionRef::from(id),
+            model: String::new(),
+            cwd: String::new(),
+            context_window: 0,
+            usage: TokenUsage::default(),
+            context_size: 0,
+            cost: None,
+        };
+        let registered = sessions.register(&opening, &HeadlessSnapshot::default(), || MODE_BUILD);
         (registered, live)
     }
 

@@ -9,7 +9,7 @@ use maki_agent::agent::live_header;
 use maki_agent::session::{SessionHeader, StoredSession};
 use maki_agent::{AgentEvent, Envelope};
 use maki_providers::{TokenUsage, add_cost};
-use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::id::MakiId;
 use maki_storage::sessions::StoredMode;
 use serde::Serialize;
 use serde_json::Value;
@@ -229,13 +229,14 @@ impl HeadlessSnapshot {
     /// the driver's own, since a stored session keeps the one it started in.
     fn provider(
         &self,
-        session: SessionRef,
-        opening: SessionHeader,
-        cwd: String,
+        opening: &SessionOpening,
         focused: bool,
         mode: impl Fn() -> &'static str + Send + Sync + 'static,
     ) -> Provider {
         let totals = Arc::clone(&self.0);
+        let session = opening.id.clone();
+        let cwd = opening.cwd.clone();
+        let opening = opening.header();
         Arc::new(move || {
             let id = session.id();
             let header = live_header(id).map_or_else(|| opening.clone(), Arc::unwrap_or_clone);
@@ -310,14 +311,12 @@ impl HeadlessSessions {
     #[must_use = "dropping the guard unregisters the session at once"]
     pub(crate) fn register(
         &self,
-        session: SessionRef,
+        opening: &SessionOpening,
         snapshot: &HeadlessSnapshot,
-        opening: SessionHeader,
-        cwd: &str,
         mode: impl Fn() -> &'static str + Send + Sync + 'static,
     ) -> RegisteredSession {
-        let id = session.id();
-        let provider = snapshot.provider(session, opening, cwd.to_owned(), self.sole, mode);
+        let id = opening.id.id();
+        let provider = snapshot.provider(opening, self.sole, mode);
         lock(&self.providers).insert(id, Arc::clone(&provider));
         RegisteredSession {
             providers: Arc::clone(&self.providers),
@@ -353,6 +352,7 @@ mod tests {
     use maki_agent::agent::{HistorySnapshot, SharedHeader, SharedMessages, publish_live_session};
     use maki_agent::{DoneReason, RunTotals, SubagentInfo, TurnCompleteEvent};
     use maki_providers::Message;
+    use maki_storage::id::SessionRef;
     use test_case::test_case;
 
     use super::*;
@@ -484,8 +484,7 @@ mod tests {
         session: &SessionRef,
         snapshot: &HeadlessSnapshot,
     ) -> RegisteredSession {
-        let header = opening(session.clone()).header();
-        sessions.register(session.clone(), snapshot, header, CWD, || MODE_PLAN)
+        sessions.register(&opening(session.clone()), snapshot, || MODE_PLAN)
     }
 
     /// A reload registers the same id before the old run's guard drops, and

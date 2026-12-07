@@ -54,13 +54,7 @@ impl HeadlessHost {
         mode: impl Fn() -> &'static str + Send + Sync + 'static,
     ) -> HostedSession {
         let snapshot = HeadlessSnapshot::from(&opening);
-        let registered = self.sessions.register(
-            opening.id.clone(),
-            &snapshot,
-            opening.header(),
-            &opening.cwd,
-            mode,
-        );
+        let registered = self.sessions.register(&opening, &snapshot, mode);
         HostedSession {
             observer: SessionObserver {
                 handle: self.handle.clone(),
