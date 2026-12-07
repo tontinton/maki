@@ -6,6 +6,7 @@ M.CAP_HINT_REWRITE = "rewrite the memory to fit under the cap"
 M.CAP_HINT_NARROW = "narrow tags or read files by path"
 M.CAP_HINT_FILTER = "filter `list` by `tags`"
 M.NO_MEMORIES_MSG = "No memories yet."
+M.TAGS_FROM_STEM = "none, indexed under the filename stem"
 
 local MAX_TAG_LEN = 64
 local MAX_REJECT_DISPLAY = 64
@@ -19,8 +20,19 @@ local UNREADABLE_PREFIX = "warning: unreadable memory files: "
 local EDIT_HINT = "Notes are plain files; to change one, use `edit` on "
 local NO_MATCH_MSG = "no memory files matched any of the given tags; use `list` to see available tags"
 local PRUNE_ADVISORY = "Consider removing or consolidating stale memories to stay under " .. M.MAX_TAGS .. " tags."
+local APPEND_TAGS_KEPT =
+  "kept the tags the memory already has: `tags` and any frontmatter in `content` only head a new memory, and `write` retags one"
+local function append_over_cap(path, size)
+  return "appending to "
+    .. path
+    .. " would make it "
+    .. size
+    .. " bytes, over the "
+    .. M.MAX_FILE_BYTES
+    .. " byte cap: condense it with `write` or start a new memory"
+end
 
-local COMMANDS = { "list", "read", "write", "delete" }
+local COMMANDS = { "list", "read", "write", "append", "delete" }
 local VALID_COMMANDS = {}
 for _, c in ipairs(COMMANDS) do
   VALID_COMMANDS[c] = true
@@ -50,7 +62,7 @@ function M.project_id(path)
   return base .. "-" .. M.fnv1a_64(path)
 end
 
-function M.safe_resolve(memories_dir, relative: string?)
+function M.safe_resolve(memories_dir, relative: string?): (string?, string?)
   if not relative or relative == "" then
     return nil, "path is required"
   end
@@ -65,7 +77,7 @@ function M.safe_resolve(memories_dir, relative: string?)
   if resolved:sub(1, #prefix) ~= prefix then
     return nil, "path traversal outside memories directory is not allowed"
   end
-  return resolved
+  return resolved, nil
 end
 
 local function file_entries(dir)
@@ -160,12 +172,12 @@ function M.validate_input(input, dir)
     if not has_path and not has_tags then
       return "'path' or 'tags' is required for read"
     end
-  elseif cmd == "write" then
+  elseif cmd == "write" or cmd == "append" then
     if not has_path then
-      return "'path' is required for write"
+      return "'path' is required for " .. cmd
     end
     if not input.content then
-      return "'content' is required for write"
+      return "'content' is required for " .. cmd
     end
   elseif cmd == "delete" then
     if not has_path then
@@ -218,6 +230,22 @@ local function combine_unreadable(warnings)
   return UNREADABLE_PREFIX .. table.concat(warnings, ", ")
 end
 
+-- Only a mapping is metadata. A bullet list between fences decodes to a table as
+-- well, and taking it for a header would swallow the list, so a header needs a
+-- key to carry tags in. Scalars, empty blocks and undecodable text stay visible
+-- as body instead of vanishing from a note the moment it is read back.
+local function is_mapping(value)
+  if type(value) ~= "table" then
+    return false
+  end
+  for key in pairs(value) do
+    if type(key) == "string" then
+      return true
+    end
+  end
+  return false
+end
+
 function M.parse_frontmatter(content)
   local rest = content:match("^%s*%-%-%-\n(.*)")
   if not rest then
@@ -227,10 +255,11 @@ function M.parse_frontmatter(content)
   if not end_pos then
     return {}, content
   end
-  local yaml_str = rest:sub(1, end_pos)
-  local body = rest:sub(end_pos + 4):match("^%s*(.-)%s*$")
-  local fm = maki.yaml.decode(yaml_str) or {}
-  return fm, body
+  local fm = maki.yaml.decode(rest:sub(1, end_pos))
+  if not is_mapping(fm) then
+    return {}, content
+  end
+  return fm, rest:sub(end_pos + 4):match("^%s*(.-)%s*$")
 end
 
 function M.extract_tags(frontmatter)
@@ -250,7 +279,7 @@ end
 
 function M.tags_for_file(path, content, read_err)
   if content then
-    local tags = M.extract_tags(M.parse_frontmatter(content))
+    local tags = M.take_frontmatter(content)
     if tags then
       return tags, nil
     end
@@ -391,10 +420,56 @@ function M.format_tag_line(dir, max_tags)
   return line
 end
 
--- maki.yaml.encode renders an empty list as an empty mapping; extract_tags treats both as empty.
+-- maki.yaml.encode renders an empty list as an empty mapping, so an untagged note
+-- gets no frontmatter at all: tags_for_file falls back to the stem either way.
 function M.encode_frontmatter(tags)
+  if #tags == 0 then
+    return ""
+  end
   local yaml, _ = maki.yaml.encode({ tags = tags })
   return "---\n" .. yaml .. "---\n"
+end
+
+-- The one header rule for every path: `write` peels before adding its own, and
+-- `read` plus the tag index peel what is already on disk, so a note written with
+-- two headers before is found by its real tags without being rewritten. Models
+-- often include a frontmatter block in `content` instead of passing `tags`, and
+-- appending ours on top buries theirs, because a header ends at the first fence.
+-- The note then lands indexed under its filename stem while its tags sit in the
+-- body as dead text, which reads as "the tool ignored my tags".
+function M.take_frontmatter(content)
+  local raw, body, stripped = {}, content, false
+  while true do
+    local fm, rest = M.parse_frontmatter(body)
+    if next(fm) == nil then
+      if #raw == 0 then
+        return nil, body, stripped
+      end
+      return M.normalize_tags(raw), body, stripped
+    end
+    stripped = true
+    for _, t in ipairs(M.extract_tags(fm) or {}) do
+      raw[#raw + 1] = t
+    end
+    body = rest
+  end
+end
+
+-- A frontmatter block in `content` is honoured but worth teaching around, so the
+-- result says where the tags went instead of leaving that to guesswork.
+function M.advisory_suffix(note, stripped, adopted)
+  local parts = {}
+  if note then
+    parts[#parts + 1] = note
+  end
+  if stripped then
+    if adopted then
+      parts[#parts + 1] = "used the tags from the frontmatter in `content`. Pass `tags` instead"
+    else
+      parts[#parts + 1] = "removed the frontmatter from `content`. The `tags` argument is what tags a note"
+    end
+  end
+  return #parts > 0 and (". " .. table.concat(parts, ". ")) or ""
 end
 
 function M.cap_read_output(s, hint, ctx)
@@ -424,11 +499,91 @@ function M.validate_write_size(content)
   return nil
 end
 
+-- A running note grows by delta: `append` keeps the model from re-sending what is
+-- already on disk, which is where a `write`-only update loop spends its tokens.
+-- An existing note keeps its own header, so `tags` only heads a note that does not
+-- exist yet, and the reply names the tags the note ends up with either way.
+function M.append_note(dir, path, content, tags)
+  local file_path, err = M.safe_resolve(dir, path)
+  if not file_path then
+    return nil, err
+  end
+  local inline_tags, body, stripped = M.take_frontmatter(content)
+  local size_err = M.validate_write_size(body)
+  if size_err then
+    return nil, size_err
+  end
+  local _, mkdir_err = maki.fs.mkdir(dir, { parents = true })
+  if mkdir_err then
+    return nil, "append error: " .. mkdir_err
+  end
+
+  -- Reading the note costs the model nothing, and it is the only way to land the
+  -- delta on a line of its own: `write` trims the body it stores, so a note can
+  -- well end without a newline.
+  local on_disk = maki.fs.read(file_path)
+  local explicit = tags and #tags > 0
+  local wanted = explicit and tags or inline_tags
+  local head = ""
+  local note
+  local tagstr
+  local chunk = body
+  if on_disk then
+    local kept = M.take_frontmatter(on_disk)
+    tagstr = kept and #kept > 0 and table.concat(kept, ", ") or M.TAGS_FROM_STEM
+    if wanted then
+      -- The header on disk stays, so the only thing worth saying is that this
+      -- call's tags went nowhere, whatever shape they arrived in.
+      note = APPEND_TAGS_KEPT
+      stripped = false
+    end
+    if not on_disk:find("\n$") then
+      chunk = "\n" .. chunk
+    end
+  else
+    local normalized, tag_err, tag_note = M.validate_write_tags(wanted or {})
+    if tag_err then
+      return nil, tag_err
+    end
+    head = M.encode_frontmatter(normalized)
+    note = tag_note
+    tagstr = #normalized > 0 and table.concat(normalized, ", ") or M.TAGS_FROM_STEM
+  end
+  if not chunk:find("\n$") then
+    chunk = chunk .. "\n"
+  end
+
+  -- `read` keeps the head and cuts the tail, so a note grown past the cap would
+  -- hide its newest appends from every later session. Refuse the delta instead
+  -- and leave the note as it is, the same way `write` refuses an over-cap body.
+  local size = (on_disk and #on_disk or 0) + #head + #chunk
+  if size > M.MAX_FILE_BYTES then
+    return nil, append_over_cap(path, size)
+  end
+
+  local ok, append_err = maki.fs.append(file_path, head .. chunk)
+  if not ok then
+    return nil, "append error: " .. tostring(append_err)
+  end
+
+  local out = "appended "
+    .. path
+    .. " ("
+    .. (on_disk and "now " or "created, ")
+    .. size
+    .. " bytes; tags: "
+    .. tagstr
+    .. ")"
+  return {
+    llm_output = out .. M.advisory_suffix(note, stripped, not explicit and inline_tags ~= nil),
+    body = body,
+  }
+end
+
 function M.format_read_entry(name, size, content)
-  local fm, body = M.parse_frontmatter(content)
-  local tags = M.extract_tags(fm) or {}
+  local tags, body = M.take_frontmatter(content)
   local header = name .. " (" .. size .. " bytes)"
-  if #tags > 0 then
+  if tags then
     header = header .. " [" .. table.concat(tags, ", ") .. "]"
   end
   return header .. "\n\n" .. body

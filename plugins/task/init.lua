@@ -4,6 +4,7 @@
 
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
+require("jobs")
 require("picker")
 require("stop")
 
@@ -15,9 +16,11 @@ if Runner.allow_background then
 end
 
 local DEFAULT_OUTPUT_LINES = 3
-local WAITING_FOR_SLOT = "waiting for a free subagent slot"
+-- A task waiting for a slot has no subagent yet, so this is the one frame the
+-- plugin draws on the card itself.
+local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
 local MOVED_RECEIPT = "Subagent %s"
-local FOREGROUND_NOTE = "Could not start in the background (%s). Ran in the foreground."
+local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
@@ -41,7 +44,7 @@ local examples = {
 }
 
 -- Standalone runs render markdown on the Rust side (format = "markdown").
--- This mirrors it for restore, batch children and a row that had to wait.
+-- This mirrors it for restore, batch children and a row that drew a card.
 local function result_body(output, is_error, ctx)
   local tol = ctx:tool_output_lines()
   return ToolView.restore_markdown(output, is_error, {
@@ -57,6 +60,10 @@ local function handler(input, ctx)
     return { llm_output = prepare_err, is_error = true }
   end
 
+  -- Scratch, so the host never picks this empty card as the row's body when it
+  -- looks for one on its own.
+  local card = maki.ui.buf({ scratch = true })
+
   -- Opened before the slot wait, so a moved task waiting for a slot can
   -- already take messages: they ride with its first prompt.
   local sess, sess_err = maki.agent.session(ctx, prepared.options)
@@ -70,7 +77,7 @@ local function handler(input, ctx)
   -- pcall so a raised error cannot leak the permit or the session: left to
   -- the garbage collector it keeps the subagent's event relay alive on an
   -- idle VM.
-  local foreground_note, waiting, permit
+  local foreground_note, permit
   local run_in_background = Runner.allow_background and input.background == true
   local ok, out = pcall(function()
     -- A background task moves before it waits for a slot, so a full house
@@ -86,21 +93,20 @@ local function handler(input, ctx)
       end
     end
 
-    -- Shown only while every slot is taken, moved subagents included. A live
-    -- body outlives the wait as a snapshot, so the final reply carries its own.
+    -- Shown only while every slot is taken, moved subagents included.
     permit = Runner.acquire_slot(function()
-      waiting = maki.ui.buf()
-      waiting:line({ { WAITING_FOR_SLOT, "dim" } })
-      ctx:live_buf(waiting)
+      card:set_lines(WAIT_FRAME, { head = #WAIT_FRAME })
+      ctx:live_buf(card)
     end)
-    if waiting then
-      waiting:set_lines({})
-    end
+    card:set_lines({})
 
     if not run_in_background then
       ctx:on_background(receipt)
     end
-    return Runner.run(sess, prepared)
+    if Runner.live then
+      ctx:live_buf(card)
+    end
+    return Runner.run(sess, prepared, card)
   end)
 
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
@@ -110,7 +116,10 @@ local function handler(input, ctx)
   if not ok then
     error(out, 0)
   end
-  if waiting then
+  -- A good run hands the row back empty, so it needs a body. A failed one
+  -- keeps its card, and the host writes the error under it, so a body would
+  -- show that error twice.
+  if not out.is_error then
     out.body = result_body(out.llm_output, out.is_error, ctx)
   end
   if foreground_note then

@@ -16,8 +16,10 @@ use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::split_layout::MIN_CHAT_ROWS;
+use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{
-    BackgroundOutcome, ExitRequest, NoticeDetail, buffer_text, key, test_model,
+    BackgroundOutcome, DisplayRole, ExitRequest, NoticeDetail, ToolStatus, buffer_text, key,
+    test_model,
 };
 use crate::decor_worker;
 use crate::highlight::TAB_SPACES;
@@ -48,11 +50,11 @@ use maki_lua::test_support::{
     probed_event_handle, runtime, set_mode,
 };
 use maki_lua::{
-    Border, BuiltinAction, Dimension, FloatConfig, HintEntry, HintReader, InputRequest,
-    InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo, LuaCommandReader,
-    Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport, Permission,
-    PlanActionOutcome, PluginHost, PluginPermissions, SessionEndReason, Split, TextEdit, UiAction,
-    WinCommand, WinEvent,
+    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
+    InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
+    LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
+    Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
+    Split, TextEdit, UiAction, WinCommand, WinEvent,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -135,6 +137,10 @@ const MODE_CHANGED_EVENT: &str = "ModeChanged";
 const NORMAL_MODE_TEXT: &str = "ab\\";
 const PASTED: &str = "pasted ";
 const PLAN_DRAFT_PATH: &str = "/tmp/plan.md";
+const PLAN_FILE_NAME: &str = "plan.md";
+const PLAN_V1: &str = "# Plan\n\n- step one";
+const PLAN_V2: &str = "# Plan\n\n- step two";
+const TURN_FAILED: &str = "the provider went away";
 /// The draft of the session a tab switch loads, which is not the one the
 /// abandoned pick was made against.
 const OTHER_PLAN_DRAFT_NAME: &str = "other-plan.md";
@@ -454,6 +460,7 @@ fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEven
         message: Default::default(),
         usage,
         model: model.into(),
+        provider: Default::default(),
         cost,
         subsidised_list_cost: None,
         context_size: None,
@@ -626,7 +633,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
             },
         })
         .collect();
-    let (restored, _) = crate::chat::history_to_display(
+    let restored = crate::chat::history_to_display(
         &history,
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
@@ -793,7 +800,7 @@ fn toggle_mode_state_machine() {
     assert_eq!(app.state.mode, Mode::Plan);
     assert_eq!(app.state.plan.path().unwrap(), first_path);
 
-    app.state.plan.mark_ready();
+    app.state.plan.offer(PLAN_V1);
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Build);
     assert!(app.state.plan.is_ready());
@@ -805,34 +812,6 @@ fn toggle_mode_state_machine() {
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Plan);
     assert_eq!(app.state.plan.path().unwrap(), first_path);
-}
-
-#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/plans/test.md".into()), Some("/tmp/plans/test.md".into()), true  ; "write_matching")]
-#[test_case(ToolOutput::Diff { path: "/tmp/plans/test.md".into(), before: String::new(), after: String::new(), summary: String::new() }, None, true  ; "edit_matching")]
-#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/other.rs".into()), Some("/tmp/other.rs".into()), false ; "write_non_matching")]
-fn tool_done_transitions_plan_to_ready(
-    output: ToolOutput,
-    written_path: Option<String>,
-    expect_ready: bool,
-) {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
-    app.status = Status::Streaming;
-    app.run_id = 1;
-
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: "write".into(),
-        output: Arc::new(output),
-        is_error: false,
-        annotation: None,
-        written_path,
-        backgrounded: false,
-    }))));
-
-    assert_eq!(app.state.plan.is_ready(), expect_ready);
 }
 
 #[test]
@@ -1196,7 +1175,7 @@ fn reset_session_clears_plan() {
     app.state.token_usage.input = 500;
     app.chats[0].context_size = 1000;
     app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.queue_and_notify(queued_msg("q"));
     app.queue.set_focus_at(0);
     app.help_modal.toggle();
@@ -1231,7 +1210,7 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     app.state.fast = true;
     app.state.workflow = true;
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.state.context_size = MEASURED_CONTEXT;
     app.input_box.set_input("half a thought");
     app.queue_and_notify(queued_msg("q"));
@@ -1439,37 +1418,54 @@ fn reset_session_clears_drafting_plan_in_build_mode() {
     assert_eq!(app.state.plan, PlanState::None);
 }
 
-/// A retried write hits the same transition again, and the plugin still gets
-/// one event with the draft path it needs to open.
+/// The model often writes the plan and keeps polishing it, so the end of one
+/// turn shows nothing while more work may be queued. Once the agent is done
+/// the plan is shown. A turn that leaves it alone shows nothing, so answering
+/// a question does not pop a closed form back, and a changed plan is shown
+/// again.
 #[test]
-fn plan_ready_fires_once_per_draft() {
+fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
     let mut app = test_app();
     let probe = probe_events(&mut app);
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    let path = app.state.plan.path().unwrap().display().to_string();
+    app.status = Status::Streaming;
+    app.run_id = 1;
 
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
-    app.transition_plan(PlanTrigger::WriteDone);
-    app.transition_plan(PlanTrigger::WriteDone);
+    end_turn(&mut app);
+    assert!(!app.plan_form.is_visible(), "more work may be queued");
 
-    let (event, data) = probe.try_recv_autocmd().expect("PlanReady fired");
-    assert_eq!(event, PLAN_READY_EVENT);
-    assert_eq!(data["path"], serde_json::json!(PLAN_DRAFT_PATH));
-    assert!(
-        probe.try_recv_autocmd().is_none(),
-        "second WriteDone must not re-emit"
-    );
+    app.on_queue_drained();
+    assert!(app.plan_form.is_visible());
+    assert_eq!(plan_ready_paths(&probe), [path.as_str()]);
+    app.update(Msg::Key(key(KeyCode::Esc)));
+
+    drain_turn(&mut app);
+    assert!(!app.plan_form.is_visible());
+    assert!(plan_ready_paths(&probe).is_empty());
+
+    rewrite_plan(&app, PLAN_V2);
+    drain_turn(&mut app);
+    assert!(app.plan_form.is_visible());
+    assert_eq!(plan_ready_paths(&probe), [path.as_str()]);
+    assert_eq!(plan_cards(&app), [PLAN_V1, PLAN_V2]);
 }
 
-#[test]
-fn plan_ready_does_not_fire_outside_plan_mode() {
+/// After an error the user has that to deal with first, and build mode has
+/// no plan to review.
+#[test_case(|app: &mut App| app.state.mode = Mode::Build ; "in_build_mode")]
+#[test_case(|app: &mut App| app.status = Status::error(TURN_FAILED.into()) ; "after_an_error")]
+fn no_plan_is_offered(setup: fn(&mut App)) {
     let mut app = test_app();
     let probe = probe_events(&mut app);
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    setup(&mut app);
 
-    app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
-    app.transition_plan(PlanTrigger::WriteDone);
+    app.on_queue_drained();
 
-    assert!(probe.try_recv_autocmd().is_none());
+    assert!(!app.plan_form.is_visible());
+    assert!(!app.state.plan.is_ready());
+    assert!(plan_ready_paths(&probe).is_empty());
 }
 
 /// With nothing layering the plan form there is nothing to ask, so a stock
@@ -1483,25 +1479,25 @@ fn an_unlayered_plan_form_opens_without_asking(hosted: bool) {
         app.lua_event_handle = handle;
         probe
     });
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
-    app.transition_plan(PlanTrigger::WriteDone);
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.offer_plan_revision();
 
     assert!(app.plan_form.is_visible());
     assert!(app.plan_answers.form.is_none(), "nothing to wait for");
 }
 
 /// With a layer on the slot the form waits for the chain instead of flashing
-/// open in front of whatever the plugin is about to draw.
+/// open in front of whatever the plugin is about to draw. That goes for a
+/// form still up for an older revision too.
 #[test]
 fn a_layered_plan_form_waits_for_the_slots() {
     let mut app = test_app();
     let (handle, _probe) = maki_lua::test_support::probed_event_handle_layering_plan_form();
     app.lua_event_handle = handle;
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.plan_form.on_plan_ready();
 
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
-    app.transition_plan(PlanTrigger::WriteDone);
+    app.offer_plan_revision();
 
     assert!(!app.plan_form.is_visible(), "the chains answer first");
     assert!(app.plan_answers.form.is_some());
@@ -1631,8 +1627,8 @@ fn awaiting_plan_action(
 #[test]
 fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.state.plan.offer(PLAN_V1);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Proceed).unwrap();
@@ -1652,7 +1648,7 @@ fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
 fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Vetoed).unwrap();
@@ -1673,7 +1669,7 @@ fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
 fn a_plugin_row_handler_that_failed_is_flashed() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Failed).unwrap();
@@ -1751,8 +1747,8 @@ fn plan_pick_action(pick: u64, answer: oneshot::Receiver<PlanActionOutcome>) -> 
 #[test]
 fn a_stale_pick_answer_cannot_fire_a_second_implement() {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.state.plan.offer(PLAN_V1);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
@@ -1780,6 +1776,31 @@ fn a_stale_pick_answer_cannot_fire_a_second_implement() {
     );
 }
 
+/// A row handler that starts its own run has taken the session over, so the
+/// Implement its row kept must not start a second run when the handler says
+/// yes. A menu the chain is still building is for the plan the run leaves
+/// alone, so it still shows once the run ends.
+#[test]
+fn a_new_run_drops_the_picked_row_outcome_but_not_the_menu() {
+    let mut app = test_app();
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    app.state.plan.offer(PLAN_V1);
+    let outcome_tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
+    let menu_tx = awaiting_plan_form(&mut app);
+
+    let SubmitOutcome::Started(_) = app.submit_prompt(queued_msg("go")) else {
+        panic!("a raw prompt must start a run");
+    };
+    let _ = outcome_tx.send(PlanActionOutcome::Proceed);
+    let _ = menu_tx.send(Some(plan_menu(vec![])));
+    let _ = app.tick();
+    app.status = Status::Idle;
+
+    assert_eq!(app.state.mode, Mode::Plan, "implemented a second time");
+    assert!(app.plan_form_active());
+    assert_eq!(app.status_bar.flash_text(), None);
+}
+
 /// A `/new` while a handler is parked: the draft the row was picked from is
 /// gone and the session it would implement in is not the one the user picked
 /// in, so the answer submits nothing.
@@ -1787,7 +1808,7 @@ fn a_stale_pick_answer_cannot_fire_a_second_implement() {
 fn a_pick_answered_after_a_session_reset_submits_nothing() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
@@ -1826,7 +1847,7 @@ fn a_pick_answered_after_a_session_reset_submits_nothing() {
 fn a_pick_answered_after_another_session_loaded_submits_nothing() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
@@ -1865,7 +1886,7 @@ fn a_pick_answered_after_another_session_loaded_submits_nothing() {
     );
     assert_eq!(
         app.state.plan,
-        PlanState::Ready(other_draft),
+        restored_plan(other_draft),
         "and keeps the draft it was loaded with"
     );
 }
@@ -1933,14 +1954,13 @@ fn the_plan_action_fallback_outlasts_the_handler_budget() {
 #[test]
 fn a_new_draft_flashes_the_pick_it_retires() {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from(PLAN_DRAFT_PATH));
+    let _dir = draft_plan(&mut app, PLAN_V1);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
     app.plan_answers.action = Some(plan_pick_action(pick, parked));
 
-    app.transition_plan(PlanTrigger::WriteDone);
+    app.offer_plan_revision();
 
     assert!(
         app.plan_answers.action.is_none(),
@@ -1970,7 +1990,7 @@ fn a_new_draft_flashes_the_pick_it_retires() {
 fn set_mode_build_then_prompt_reaches_build_mode() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
 
     app.set_mode(Mode::Build);
 
@@ -1990,7 +2010,7 @@ fn set_mode_build_then_prompt_reaches_build_mode() {
 fn prompting_without_set_mode_stays_in_plan_mode() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_DRAFT_PATH));
+    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
 
     let actions = app.handle_submit(Submission {
         text: "Implement the plan".to_owned(),
@@ -2012,7 +2032,7 @@ fn load_session_clears_plan() {
     app.state.session_mut().save(&claim, &app.storage).unwrap();
     let session = AppSession::load(app.state.session.id, &app.storage).unwrap();
     app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Ready(PathBuf::from("old-plan.md"));
+    app.state.plan = restored_plan("old-plan.md");
     app.apply_loaded_session(OpenSession { session, claim }, &test_model());
     assert_eq!(app.state.mode, Mode::Build);
     assert_eq!(app.state.plan.path(), None);
@@ -2217,7 +2237,7 @@ fn session_cost_sums_what_each_model_recorded() {
     let stored: f64 = app
         .state
         .session
-        .usage_by_model()
+        .usage_by_spec()
         .values()
         .filter_map(|u| u.cost)
         .sum();
@@ -2249,7 +2269,7 @@ fn reset_session_clears_the_bill_and_the_model_breakdown() {
     app.reset_session();
 
     assert_eq!(app.state.cost, None);
-    assert!(app.state.session.usage_by_model().is_empty());
+    assert!(app.state.session.usage_by_spec().is_empty());
 }
 
 /// `None` is what hides the cost, so an unpriced turn must leave the total
@@ -2275,7 +2295,11 @@ fn resumed_session_keeps_adding_to_the_restored_bill() {
     let mut app = test_app();
     let mut stored = AppSession::new("test-model", "/tmp");
     stored.token_usage = RESTORED_TOKENS;
-    stored.add_model_usage(RESTORED_MODEL, RESTORED_TOKENS.billed(Some(RESTORED_COST)));
+    stored.add_model_usage(
+        RESTORED_MODEL,
+        "anthropic",
+        RESTORED_TOKENS.billed(Some(RESTORED_COST)),
+    );
 
     app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
     assert_eq!(app.state.cost, Some(RESTORED_COST));
@@ -2378,7 +2402,7 @@ fn tool_inside_subagent_chat_gets_its_turn_usage() {
 }
 
 #[test]
-fn turn_complete_accumulates_usage_by_model() {
+fn turn_complete_accumulates_usage_by_spec() {
     let mut app = app_with_subagent();
 
     app.update(agent_msg(turn_complete(
@@ -2405,7 +2429,7 @@ fn turn_complete_accumulates_usage_by_model() {
         None,
     ));
 
-    let by_model = app.state.session.usage_by_model();
+    let by_model = app.state.session.usage_by_spec();
     assert_eq!(by_model.len(), 2);
     let main = &by_model["main-model"];
     assert_eq!(main.input, 100);
@@ -3279,7 +3303,10 @@ fn usage_quota_arriving_in_the_background_owes_a_frame() {
     let slot = Arc::clone(&app.usage_slot);
 
     assert_owes_one_frame(&mut app, || {
-        slot.store(Some(Arc::new(UsageFetchState::Loading)));
+        slot.store(Some(Arc::new(vec![ProviderQuota {
+            slug: "test".into(),
+            state: UsageFetchState::Loading,
+        }])));
     });
 }
 
@@ -3333,7 +3360,7 @@ fn tick_drains_live_bufs_of_background_chats() {
 #[test]
 fn status_hints_published_by_a_plugin_reach_the_screen() {
     let (mut app, plugin) = app_with_hints();
-    plugin.publish(vec![hint_for(None)]);
+    plugin.publish(vec![hint_for(None)], Vec::new());
 
     assert!(
         !rendered(&mut app).contains(HINT_TEXT),
@@ -3342,7 +3369,7 @@ fn status_hints_published_by_a_plugin_reach_the_screen() {
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     assert!(rendered(&mut app).contains(HINT_TEXT));
 
-    plugin.publish(vec![]);
+    plugin.publish(Vec::new(), Vec::new());
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     assert!(!rendered(&mut app).contains(HINT_TEXT));
 }
@@ -3364,11 +3391,39 @@ fn session_hint_shows_only_in_its_tab(own: bool) {
     } else {
         MakiId::generate()
     };
-    plugin.publish(vec![hint_for(Some(owner))]);
+    plugin.publish(vec![hint_for(Some(owner))], Vec::new());
 
     let _ = app.tick();
 
     assert_eq!(rendered(&mut app).contains(HINT_TEXT), own);
+}
+
+const SEGMENT_TEXT: &str = "2 running";
+
+fn segment_for(session: Option<MakiId>) -> SegmentEntry {
+    SegmentEntry {
+        plugin: Arc::from(HINT_PLUGIN),
+        id: "jobs".into(),
+        session,
+        text: SEGMENT_TEXT.into(),
+        style: "status_dim".into(),
+    }
+}
+
+#[test_case(true ; "own_session")]
+#[test_case(false ; "other_session")]
+fn session_segment_shows_only_in_its_tab(own: bool) {
+    let (mut app, plugin) = app_with_hints();
+    let owner = if own {
+        app.state.session.id
+    } else {
+        MakiId::generate()
+    };
+    plugin.publish(Vec::new(), vec![segment_for(Some(owner))]);
+
+    let _ = app.tick();
+
+    assert_eq!(rendered(&mut app).contains(SEGMENT_TEXT), own);
 }
 
 const RENDERED_WIDTH: u16 = 80;
@@ -5019,6 +5074,8 @@ fn checkpoint_keeps_pending_background(held: bool, expected: &[&str]) {
 #[test_case(|app| app.recoverable_queue = vec![RECOVERED_PROMPT.into()], false, false ; "recovery_text_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
 #[test_case(|app| app.chats[MAIN_CHAT].auth_parked = true, false, false ; "prompt_holds_the_wake")]
+#[test_case(open_plan_form, false, false ; "plan_form_holds_the_wake")]
+#[test_case(open_pack_review, false, false ; "pack_review_holds_the_wake")]
 fn a_pending_wake_is_work_only_while_it_may_run(
     hold: fn(&mut App),
     working: bool,
@@ -6051,9 +6108,9 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
     assert_eq!(app.input_box.buffer.value(), expected_input);
 }
 
-#[test_case(PlanState::None,                                       true  ; "no_plan")]
-#[test_case(PlanState::Drafting(PathBuf::from("/tmp/plan.md")),     false ; "plan_drafting")]
-#[test_case(PlanState::Ready(PathBuf::from("/tmp/plan.md")),       false ; "plan_ready")]
+#[test_case(PlanState::None,                                   true  ; "no_plan")]
+#[test_case(PlanState::Drafting(PathBuf::from("/tmp/plan.md")), false ; "plan_drafting")]
+#[test_case(restored_plan("/tmp/plan.md"),                      false ; "plan_ready")]
 fn open_editor(plan: PlanState, expect_flash: bool) {
     let mut app = test_app();
     let plan_path = plan.path().map(Path::to_path_buf);
@@ -6321,6 +6378,110 @@ fn reserved_shell_survives_parent_done_until_shell_done() {
     assert!(!app.shell.active_ids().contains(&id));
 }
 
+const PLUGIN_ITEM_ID: &str = "monitor:1";
+const PLUGIN_ITEM_LABEL: &str = "monitor";
+const PLUGIN_ITEM_TITLE: &str = "watch tests";
+const AGENT_TOOL_ID: &str = "agent-tool";
+
+fn running_plugin_item() -> ChatItem {
+    ChatItem {
+        id: PLUGIN_ITEM_ID.into(),
+        label: PLUGIN_ITEM_LABEL.into(),
+        title: PLUGIN_ITEM_TITLE.into(),
+        status: ChatItemStatus::Running,
+        detail: None,
+    }
+}
+
+fn tool_message<'a>(
+    chat: &'a crate::chat::Chat,
+    id: &str,
+) -> Option<&'a crate::components::DisplayMessage> {
+    (0..chat.message_count()).find_map(|index| {
+        let msg = chat.message_at(index)?;
+        match &msg.role {
+            DisplayRole::Tool(tool) if tool.id == id => Some(msg),
+            _ => None,
+        }
+    })
+}
+
+fn plugin_item(chat: &crate::chat::Chat) -> Option<&crate::components::DisplayMessage> {
+    (0..chat.message_count()).find_map(|index| {
+        let msg = chat.message_at(index)?;
+        match &msg.role {
+            DisplayRole::PluginItem(_) => Some(msg),
+            _ => None,
+        }
+    })
+}
+
+fn start_running_item_and_agent_tool(app: &mut App) {
+    app.handle_chat_item(&running_plugin_item());
+    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+        id: AGENT_TOOL_ID.into(),
+        tool: "read".into(),
+        summary: "reading".into(),
+        annotation: None,
+        input: None,
+        raw_input: None,
+        output: None,
+        render_header: None,
+    }))));
+}
+
+#[test]
+fn a_running_chat_item_survives_the_turn_that_started_it() {
+    let mut app = streaming_app_with_history();
+    start_running_item_and_agent_tool(&mut app);
+
+    app.update(done_event());
+
+    let item = plugin_item(&app.chats[0]).expect("the item stays");
+    let DisplayRole::PluginItem(role) = &item.role else {
+        panic!("a chat item is its own row");
+    };
+    assert_eq!(role.status, ChatItemStatus::Running);
+    assert_eq!(item.text, PLUGIN_ITEM_TITLE);
+    let agent = tool_message(&app.chats[0], AGENT_TOOL_ID).expect("the agent tool stays");
+    assert!(
+        agent.text.contains(MISSING_TOOL_COMPLETION),
+        "the agent's own tool is still settled"
+    );
+}
+
+#[test]
+fn a_running_chat_item_survives_esc() {
+    let mut app = streaming_app_with_history();
+    start_running_item_and_agent_tool(&mut app);
+
+    cancel_app(&mut app);
+
+    let item = plugin_item(&app.chats[0]).expect("the item stays");
+    let DisplayRole::PluginItem(role) = &item.role else {
+        panic!("a chat item is its own row");
+    };
+    assert_eq!(role.status, ChatItemStatus::Running);
+    assert_eq!(item.text, PLUGIN_ITEM_TITLE);
+    let agent = tool_message(&app.chats[0], AGENT_TOOL_ID).expect("the agent tool stays");
+    let DisplayRole::Tool(role) = &agent.role else {
+        panic!("the agent tool stays a tool row");
+    };
+    assert_eq!(role.status, ToolStatus::Error);
+}
+
+/// A plugin item is not a tool call, so it draws its own row: its label, its
+/// title, and a marker of its own.
+#[test]
+fn a_chat_item_draws_its_own_row() {
+    let mut app = streaming_app_with_history();
+    app.handle_chat_item(&running_plugin_item());
+
+    let text = rendered(&mut app);
+    assert!(text.contains(PLUGIN_ITEM_TITLE), "{text}");
+    assert!(text.contains(PLUGIN_ITEM_LABEL), "{text}");
+}
+
 #[test]
 fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
     let mut app = streaming_app_with_history();
@@ -6452,91 +6613,72 @@ fn flush_restored_queue_drops_recovery_snapshot() {
 
 // --- Plan form integration tests ---
 
-fn implement_msg(parallel: bool) -> String {
+fn implement_msg(app: &App, parallel: bool) -> String {
+    let path = app.state.plan.path().unwrap().display();
     if parallel {
-        format!("{IMPLEMENT_MSG_PREFIX} at `test-plan.md`. {IMPLEMENT_PARALLEL_HINT}")
+        format!("{IMPLEMENT_MSG_PREFIX} at `{path}`. {IMPLEMENT_PARALLEL_HINT}")
     } else {
-        format!("{IMPLEMENT_MSG_PREFIX} at `test-plan.md`.")
+        format!("{IMPLEMENT_MSG_PREFIX} at `{path}`.")
     }
 }
 
-fn plan_app() -> App {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
+/// Puts {app} in plan mode on a plan file holding {content}, which lives as
+/// long as the returned dir.
+fn draft_plan(app: &mut App, content: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PLAN_FILE_NAME);
+    fs::write(&path, content).unwrap();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: "write".into(),
-        output: Arc::new(ToolOutput::Plain("wrote 42 bytes to test-plan.md".into())),
-        is_error: false,
-        annotation: None,
-        written_path: Some("test-plan.md".into()),
-        backgrounded: false,
-    }))));
-    app
+    app.state.plan = PlanState::Drafting(path);
+    dir
 }
 
-#[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
-#[test_case(Mode::Build, false ; "build_mode_tooldone_no_form")]
-fn tool_done_write_opens_plan_form(mode: Mode, expect_form: bool) {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    app.state.mode = mode;
-    app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: "write".into(),
-        output: Arc::new(ToolOutput::Plain(
-            "wrote 42 bytes to /tmp/plans/test.md".into(),
-        )),
-        is_error: false,
-        annotation: None,
-        written_path: Some("/tmp/plans/test.md".into()),
-        backgrounded: false,
-    }))));
-    assert_eq!(app.plan_form.is_visible(), expect_form);
-    if expect_form {
-        assert!(app.state.plan.is_ready());
+fn rewrite_plan(app: &App, content: &str) {
+    fs::write(app.state.plan.path().unwrap(), content).unwrap();
+}
+
+/// What a resumed session brings back: ready, but never shown in this
+/// transcript.
+fn restored_plan(path: impl Into<PathBuf>) -> PlanState {
+    PlanState::Ready {
+        path: path.into(),
+        revision: None,
     }
 }
 
-#[test]
-fn done_event_does_not_open_plan_form() {
-    let mut app = test_app();
+/// The main turn ends and nothing is queued behind it.
+fn drain_turn(app: &mut App) {
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("test-plan.md"));
-    app.update(done_event());
-    assert!(!app.plan_form.is_visible());
+    end_turn(app);
+    app.on_queue_drained();
 }
 
-#[test]
-fn re_edit_keeps_plan_form_visible() {
-    let mut app = plan_app();
-    assert!(app.state.plan.is_ready());
-    assert!(app.plan_form.is_visible());
-
-    // Agent edits the plan again (second write to same path) — idempotent, stays Ready
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t2".into(),
-        tool: "write".into(),
-        output: Arc::new(ToolOutput::Plain("wrote 50 bytes to test-plan.md".into())),
-        is_error: false,
-        annotation: None,
-        written_path: Some("test-plan.md".into()),
-        backgrounded: false,
-    }))));
-    assert!(matches!(app.state.plan, PlanState::Ready(_)));
-    assert!(app.plan_form.is_visible());
+/// A plan offered at the end of its turn, with the form open on it.
+fn plan_app() -> (TempDir, App) {
+    let mut app = test_app();
+    let dir = draft_plan(&mut app, PLAN_V1);
+    drain_turn(&mut app);
+    (dir, app)
 }
 
+/// The paths of the `PlanReady` events fired since the last call.
+fn plan_ready_paths(probe: &RequestProbe) -> Vec<String> {
+    iter::from_fn(|| probe.try_recv_autocmd())
+        .filter(|(event, _)| event == PLAN_READY_EVENT)
+        .filter_map(|(_, data)| data["path"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The plan bodies the main transcript shows, oldest first.
+fn plan_cards(app: &App) -> Vec<&str> {
+    let chat = &app.chats[MAIN_CHAT];
+    (0..chat.message_count())
+        .filter_map(|index| chat.message_at(index))
+        .filter(|message| message.plan_path.is_some())
+        .map(|message| message.text.as_str())
+        .collect()
+}
 #[test_case(1, Mode::Build, true,  true  ; "clear_and_implement")]
 #[test_case(2, Mode::Build, false, true  ; "implement_keeps_context")]
 fn plan_form_menu_options(
@@ -6545,8 +6687,9 @@ fn plan_form_menu_options(
     has_new_session: bool,
     has_send_message: bool,
 ) {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     assert!(app.plan_form.is_visible());
+    let expected_msg = implement_msg(&app, PlanForm::new().parallel());
 
     for _ in 0..downs {
         app.update(Msg::Key(key(KeyCode::Down)));
@@ -6561,7 +6704,6 @@ fn plan_form_menu_options(
             .any(|a| matches!(a, Action::RestartAgent(h) if h.is_empty())),
         has_new_session
     );
-    let expected_msg = implement_msg(PlanForm::new().parallel());
     assert_eq!(
         actions
             .iter()
@@ -6572,12 +6714,12 @@ fn plan_form_menu_options(
 
 #[test]
 fn plan_form_implement_toggled_parallel() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
+    let expected_msg = implement_msg(&app, !PlanForm::new().parallel());
     app.update(Msg::Key(key(KeyCode::Char(' '))));
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    let expected_msg = implement_msg(!PlanForm::new().parallel());
     assert!(
         actions
             .iter()
@@ -6587,47 +6729,18 @@ fn plan_form_implement_toggled_parallel() {
 
 #[test]
 fn plan_form_open_editor() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
 
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
     assert!(app.plan_form.is_visible());
-    assert!(matches!(&actions[..], [Action::OpenEditor(p)] if p == Path::new("test-plan.md")));
-}
-
-fn rewrite_plan(app: &mut App) {
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "t2".into(),
-        tool: "write".into(),
-        output: Arc::new(ToolOutput::Plain("wrote 99 bytes to test-plan.md".into())),
-        is_error: false,
-        annotation: None,
-        written_path: Some("test-plan.md".into()),
-        backgrounded: false,
-    }))));
-}
-
-fn dismiss_plan_esc(app: &mut App) {
-    app.update(Msg::Key(key(KeyCode::Esc)));
-}
-
-#[test]
-fn rewrite_does_not_reopen_after_dismiss() {
-    let mut app = plan_app();
-    assert!(app.plan_form.is_visible());
-
-    dismiss_plan_esc(&mut app);
-    assert!(!app.plan_form.is_visible());
-    assert!(app.state.plan.is_ready());
-
-    rewrite_plan(&mut app);
-    assert!(!app.plan_form.is_visible());
-    assert!(app.state.plan.is_ready());
+    assert!(
+        matches!(&actions[..], [Action::OpenEditor(p)] if app.state.plan.path() == Some(p.as_path()))
+    );
 }
 
 #[test]
 fn ctrl_t_toggles_plan_form_in_plan_mode() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     assert!(app.plan_form.is_visible());
 
     app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
@@ -6637,15 +6750,111 @@ fn ctrl_t_toggles_plan_form_in_plan_mode() {
     assert!(app.plan_form.is_visible());
 }
 
-#[test]
-fn ctrl_t_noop_when_plan_not_ready() {
+/// Esc in the middle of a turn leaves a plan nobody has seen. `<C-t>` shows
+/// it without paying for another model turn, and says so when there is no
+/// plan file.
+#[test_case(true  ; "a_plan_left_by_a_cancelled_turn")]
+#[test_case(false ; "no_plan_file")]
+fn ctrl_t_offers_the_plan_on_disk(written: bool) {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
-    assert!(!app.plan_form.is_visible());
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    if !written {
+        fs::remove_file(app.state.plan.path().unwrap()).unwrap();
+    }
 
     app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
+
+    assert_eq!(app.plan_form.is_visible(), written);
+    assert_eq!(app.state.plan.is_ready(), written);
+    assert_eq!(
+        app.status_bar.flash_text(),
+        (!written).then_some(FLASH_NO_PLAN)
+    );
+}
+
+/// The plan may still change while a turn runs, so the form steps aside and
+/// the toggle does nothing until the turn ends.
+#[test]
+fn the_plan_form_waits_out_a_running_turn() {
+    let (_dir, mut app) = plan_app();
+    app.status = Status::Streaming;
+    assert!(!app.plan_form_active());
+
+    app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
+    app.status = Status::Idle;
+
+    assert!(app.plan_form_active());
+}
+
+/// With the context kept, the plan the user just read sits right above, so
+/// it is printed again only if it changed. A cleared session starts empty and
+/// gets its own copy.
+#[test_case(2, None,          &[PLAN_V1]          ; "implement_keeps_the_offered_copy")]
+#[test_case(2, Some(PLAN_V2), &[PLAN_V1, PLAN_V2] ; "an_edited_plan_is_shown_again")]
+#[test_case(1, None,          &[PLAN_V1]          ; "a_cleared_session_gets_its_own_copy")]
+fn implementing_shows_the_plan_it_builds(downs: usize, edit: Option<&str>, cards: &[&str]) {
+    let (_dir, mut app) = plan_app();
+    if let Some(content) = edit {
+        rewrite_plan(&app, content);
+    }
+
+    for _ in 0..downs {
+        app.update(Msg::Key(key(KeyCode::Down)));
+    }
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(app.state.mode, Mode::Build);
+    assert_eq!(plan_cards(&app), cards);
+}
+
+/// Picking a plugin row closes the form, but the user still saw the plan. So
+/// a kept Implement does not print it again, and a turn that leaves it alone
+/// does not show it again.
+#[test_case(maki_lua::PlanRowAction::Implement ; "implement")]
+#[test_case(maki_lua::PlanRowAction::Refine    ; "refine")]
+fn a_plugin_row_pick_keeps_the_offered_revision(then: maki_lua::PlanRowAction) {
+    let (_dir, mut app) = plan_app();
+    let probe = probe_events(&mut app);
+    app.handle_plan_form_action(PlanFormAction::Plugin {
+        row: 0,
+        generation: PLAN_MENU_GENERATION,
+        then: Some(then),
+    });
+    let (tx, rx) = oneshot::channel();
+    app.plan_answers
+        .action
+        .as_mut()
+        .expect("the pick waits on its handler")
+        .answer = rx;
+    tx.send(PlanActionOutcome::Proceed).unwrap();
+    let _ = app.tick();
+
+    drain_turn(&mut app);
+
+    assert_eq!(plan_cards(&app), [PLAN_V1]);
+    assert!(plan_ready_paths(&probe).is_empty());
     assert!(!app.plan_form.is_visible());
+}
+
+/// A plan deleted after it was shown must change nothing, above all not clear
+/// the session that wrote it.
+#[test_case(1 ; "clear_and_implement")]
+#[test_case(2 ; "implement")]
+fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
+    let (_dir, mut app) = plan_app();
+    let session = app.state.session.id;
+    fs::remove_file(app.state.plan.path().unwrap()).unwrap();
+
+    for _ in 0..downs {
+        app.update(Msg::Key(key(KeyCode::Down)));
+    }
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_PLAN));
+    assert_eq!(app.state.mode, Mode::Plan);
+    assert!(app.state.plan.is_ready());
+    assert_eq!(app.state.session.id, session);
 }
 
 const TAB_TOOK_THE_OWNER_BELOW: &str =
@@ -6981,6 +7190,17 @@ fn permission_request_reason_reaches_the_prompt() {
     assert!(rendered(&mut app).contains(ASK_REASON));
 }
 
+pub(crate) fn open_question_float(app: &mut App) {
+    let config = maki_lua::FloatConfig {
+        needs_input: true,
+        ..maki_lua::FloatConfig::default()
+    };
+    let (event_tx, _event_rx) = unbounded_channel::<maki_lua::WinEvent>();
+    let (_cmd_tx, cmd_rx) = unbounded_channel::<maki_lua::WinCommand>();
+    let buf = Arc::new(maki_agent::SharedBuf::new());
+    app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
+}
+
 fn open_plan_form(app: &mut App) {
     app.state.mode = Mode::Plan;
     app.plan_form.on_plan_ready();
@@ -7021,7 +7241,7 @@ fn held_keys_never_answer_a_prompt_that_opened_while_they_waited(
 /// same prompts up, yet it is not the form they were typed at.
 #[test]
 fn held_keys_never_reach_a_plan_form_opened_again() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     let probe = install_override(&mut app, KeyCode::Tab, KeyModifiers::NONE);
 
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
@@ -7653,14 +7873,167 @@ fn a_primary_paste_waits_behind_held_keys(paste_bound: bool) {
 }
 
 fn open_permission_prompt(app: &mut App) {
+    ask_tool_permission(app, "bash");
+}
+
+pub(crate) fn ask_tool_permission(app: &mut App, tool: &str) {
     app.permission_prompt.push(
         "perm-1".into(),
-        ToolKey::native("bash"),
+        ToolKey::native(tool),
         vec!["execute".into()],
         None,
         ProjectAnswers::Saved,
         None,
     );
+}
+
+#[test_case(true ; "focused")]
+#[test_case(false ; "unfocused")]
+fn permission_waits_for_a_focused_window(focused: bool) {
+    let mut app = test_app();
+    let (mut events, _cmd_tx) =
+        open_window(&mut app, &Arc::new(SharedBuf::new()), focused, WINDOW_Z);
+    open_permission_prompt(&mut app);
+
+    if focused {
+        assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
+        press(&mut app, KeyCode::Char('y'));
+        assert!(took_a_key(&mut events));
+        assert!(app.permission_prompt.is_open());
+        app.float_mgr.close_all();
+    }
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!app.permission_prompt.is_open());
+}
+
+/// A float whose plugin stopped reading keys must not leave the tool call
+/// hanging: `<C-c>` still denies the prompt under it, while other keys and
+/// `<C-c>` with no prompt open still go to the float.
+#[test]
+fn ctrl_c_denies_the_permission_prompt_under_a_focused_float() {
+    let mut app = test_app();
+    let mut answer_rx = answer_channel(&mut app);
+    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(took_a_key(&mut events));
+
+    open_permission_prompt(&mut app);
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
+    press(&mut app, KeyCode::Char('y'));
+    assert!(took_a_key(&mut events));
+    assert!(app.permission_prompt.is_open());
+
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(!took_a_key(&mut events));
+    assert!(!app.permission_prompt.is_open());
+    assert!(answer_rx.try_recv().is_ok());
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
+}
+
+#[test]
+fn permission_answers_before_the_plan_form_once_the_float_closes() {
+    let mut app = test_app();
+    let mut answer_rx = answer_channel(&mut app);
+    open_plan_form(&mut app);
+    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    open_permission_prompt(&mut app);
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(took_a_key(&mut events));
+    assert!(actions.is_empty());
+    assert!(app.plan_form.is_visible());
+    assert!(app.permission_prompt.is_open());
+
+    app.float_mgr.close_all();
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
+    let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
+    assert!(!app.permission_prompt.is_open());
+    assert!(answer_rx.try_recv().is_ok());
+    assert!(actions.is_empty());
+    assert!(app.plan_form.is_visible());
+    assert_eq!(app.state.mode, Mode::Plan);
+}
+
+/// A focused side split sits beside the prompt rather than over it, and a
+/// `below` split, like the question form, is taken out of the layout while the
+/// prompt is up (see `permission_prompt_takes_bottom_precedence_over_below_split`),
+/// so either way the prompt still answers `y`.
+#[test]
+fn a_focused_split_does_not_take_keys_from_the_permission_prompt() {
+    for split in [Split::Below, Split::Left] {
+        let mut app = test_app();
+        let mut answer_rx = answer_channel(&mut app);
+        open_split_window(&mut app, split);
+        open_permission_prompt(&mut app);
+
+        assert!(app.holds_keyboard(KeyboardOwner::FocusedSplit), "{split:?}");
+        assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission, "{split:?}");
+        press(&mut app, KeyCode::Char('y'));
+        assert!(!app.permission_prompt.is_open(), "{split:?}");
+        assert!(answer_rx.try_recv().is_ok(), "{split:?}");
+        assert_eq!(
+            app.keyboard_owner(),
+            KeyboardOwner::FocusedSplit,
+            "{split:?}"
+        );
+    }
+}
+
+/// `win:hide()` keeps the focus, but a float nobody can see must not eat the
+/// `y` meant for the prompt that is the only thing on screen.
+#[test]
+fn a_hidden_focused_float_gives_the_keys_back_to_the_permission_prompt() {
+    let mut app = test_app();
+    let mut answer_rx = answer_channel(&mut app);
+    let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    open_permission_prompt(&mut app);
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
+
+    cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+    let _ = app.float_mgr.drain_commands();
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
+    let _ = draw_to_buffer(&mut app);
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
+
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!took_a_key(&mut events));
+    assert!(!app.permission_prompt.is_open());
+    assert!(answer_rx.try_recv().is_ok());
+}
+
+/// A visible float sized to nothing paints nothing, so once a frame has gone
+/// by it is not on screen and the prompt keeps the keys.
+#[test]
+fn a_focused_float_sized_to_nothing_leaves_the_keys_to_the_permission_prompt() {
+    let mut app = test_app();
+    let mut answer_rx = answer_channel(&mut app);
+    let (event_tx, mut events) = unbounded_channel::<WinEvent>();
+    let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
+    let config = FloatConfig {
+        width: Dimension::Abs(0),
+        height: Dimension::Abs(0),
+        zindex: WINDOW_Z,
+        ..FloatConfig::default()
+    };
+    app.float_mgr
+        .open(Arc::new(SharedBuf::new()), config, true, event_tx, cmd_rx);
+    let _ = draw_to_buffer(&mut app);
+    open_permission_prompt(&mut app);
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
+    press(&mut app, KeyCode::Char('y'));
+    assert!(!took_a_key(&mut events));
+    assert!(!app.permission_prompt.is_open());
+    assert!(answer_rx.try_recv().is_ok());
+}
+
+pub(crate) fn answer_permission(app: &mut App) {
+    app.permission_prompt.handle_key(key(KeyCode::Char('y')));
 }
 
 fn open_alert(app: &mut App) {
@@ -9239,7 +9612,7 @@ fn builtin_runs_when_no_override() {
 
 #[test]
 fn plan_toggle_beats_override_when_open_and_after_dismiss() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     let probe = install_override(&mut app, kb::PLAN_TOGGLE.code, kb::PLAN_TOGGLE.modifiers);
     assert!(app.plan_form.is_visible());
 
@@ -9576,7 +9949,7 @@ fn the_keys_a_plugin_cannot_bind_are_the_keys_the_host_answers_itself() {
 
 #[test]
 fn reset_session_closes_plan_form() {
-    let mut app = plan_app();
+    let (_dir, mut app) = plan_app();
     assert!(app.plan_form.is_visible());
 
     app.reset_session();
@@ -10570,6 +10943,15 @@ fn open_split_window(app: &mut App, dir: maki_lua::Split) {
     app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
 }
 
+/// A plan form waits for the turn to end, but the review takes the keys as
+/// soon as it opens. So it waits on the user even while a turn streams.
+#[test]
+fn a_package_review_waits_on_the_user_while_a_turn_streams() {
+    let mut app = streaming_app();
+    open_pack_review(&mut app);
+    assert_eq!(app.attention(), Some(Attention::PackReview));
+}
+
 #[test]
 fn attention_float_marks_app_as_awaiting_input_until_close() {
     let mut app = test_app();
@@ -10583,7 +10965,7 @@ fn attention_float_marks_app_as_awaiting_input_until_close() {
 
     app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
     assert!(app.awaiting_input());
-    assert_eq!(app.attention(), Some(Notification::QuestionRequested));
+    assert_eq!(app.attention(), Some(Attention::Question));
 
     cmd_tx
         .send(maki_lua::WinCommand::SetVisible(false))
@@ -10594,7 +10976,7 @@ fn attention_float_marks_app_as_awaiting_input_until_close() {
 
     cmd_tx.send(maki_lua::WinCommand::SetVisible(true)).unwrap();
     let _ = app.float_mgr.tick();
-    assert_eq!(app.attention(), Some(Notification::QuestionRequested));
+    assert_eq!(app.attention(), Some(Attention::Question));
 
     cmd_tx.send(maki_lua::WinCommand::Close).unwrap();
     let _ = app.float_mgr.tick();
@@ -11159,11 +11541,12 @@ fn turn_response_stops_after_bounded_large_input() {
 
 #[test_case(Notification::TurnComplete { response: Some("answer".into()) }, "answer", false ; "turn_response")]
 #[test_case(Notification::TurnComplete { response: None }, "Agent turn complete", false ; "turn_fallback")]
-#[test_case(Notification::PermissionRequested { tool: Some("bash".into()) }, "Permission requested: bash", true ; "permission_tool")]
-#[test_case(Notification::PermissionRequested { tool: None }, "Permission requested", true ; "permission_fallback")]
-#[test_case(Notification::AuthenticationRequired, "Authentication required", true ; "authentication")]
-#[test_case(Notification::QuestionRequested, "Question requested", true ; "question")]
-#[test_case(Notification::PlanReady, "Plan ready", true ; "plan")]
+#[test_case(Notification::Attention(Attention::Permission { tool: Some("bash".into()) }), "Permission requested: bash", true ; "permission_tool")]
+#[test_case(Notification::Attention(Attention::Permission { tool: None }), "Permission requested", true ; "permission_fallback")]
+#[test_case(Notification::Attention(Attention::Authentication), "Authentication required", true ; "authentication")]
+#[test_case(Notification::Attention(Attention::Question), "Question requested", true ; "question")]
+#[test_case(Notification::Attention(Attention::PlanReady), "Plan ready", true ; "plan")]
+#[test_case(Notification::Attention(Attention::PackReview), "Package changes to review", true ; "pack_review")]
 #[test_case(Notification::error_completion(), "Agent stopped with an error", false ; "error_completion")]
 fn notification_message_and_urgency(
     notification: Notification,
@@ -11179,7 +11562,7 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
     let mut app = test_app();
     app.chats[MAIN_CHAT].auth_parked = true;
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.permission_prompt.push(
         "id".into(),
@@ -11191,7 +11574,7 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
     );
     assert_eq!(
         app.attention(),
-        Some(Notification::PermissionRequested {
+        Some(Attention::Permission {
             tool: Some("bash".into())
         })
     );
@@ -11205,34 +11588,27 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
         ProjectAnswers::Saved,
         None,
     );
-    assert_eq!(
-        app.attention(),
-        Some(Notification::PermissionRequested { tool: None })
-    );
+    assert_eq!(app.attention(), Some(Attention::Permission { tool: None }));
 }
 
 #[test]
 fn attention_classifies_auth_and_ready_plan() {
     let mut app = test_app();
     app.chats[MAIN_CHAT].auth_parked = true;
-    assert_eq!(app.attention(), Some(Notification::AuthenticationRequired));
+    assert_eq!(app.attention(), Some(Attention::Authentication));
 
     app.chats[MAIN_CHAT].auth_parked = false;
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.status = Status::Streaming;
     assert_eq!(app.attention(), None);
     app.status = Status::Idle;
-    assert_eq!(app.attention(), Some(Notification::PlanReady));
-    assert!(!app.awaiting_input());
+    assert_eq!(app.attention(), Some(Attention::PlanReady));
 
     app.plan_form.hide();
     assert_eq!(app.attention(), None);
     app.plan_form.on_plan_ready();
-    app.state.plan = PlanState::Drafting(PathBuf::from("plan.md"));
-    assert_eq!(app.attention(), None);
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
     app.state.mode = Mode::Build;
     assert_eq!(app.attention(), None);
 }
@@ -11249,7 +11625,7 @@ fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
     ));
     app.status = Status::Idle;
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
+    app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.run_builtin(BuiltinAction::NextChat);
     assert_eq!(app.active_chat, 1);
@@ -11257,7 +11633,7 @@ fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
     let parallel = app.plan_form.parallel();
     app.update(Msg::Key(key(KeyCode::Char(' '))));
     assert_eq!(app.plan_form.parallel(), parallel);
-    assert_eq!(app.attention(), Some(Notification::PlanReady));
+    assert_eq!(app.attention(), Some(Attention::PlanReady));
 }
 
 fn tool_use_msg(id: &str) -> Message {
@@ -11371,7 +11747,7 @@ fn reset_session_stamps_the_new_main_chat_with_the_new_session() {
     let previous = app.state.session.id;
     let probe = probe_events(&mut app);
     app.restore_event_tx = Some(maki_agent::EventSender::new(unbounded_channel().0, 0));
-    let (_, items) = crate::chat::history_to_display(
+    let display = crate::chat::history_to_display(
         &[
             tool_use_msg(SUB_TOOL_ID),
             tool_result_msg(SUB_TOOL_ID, &tool_text(SUB_TOOL_ID)),
@@ -11381,7 +11757,8 @@ fn reset_session_stamps_the_new_main_chat_with_the_new_session() {
     );
 
     app.reset_session();
-    app.chats[0].request_restores(items);
+    app.chats[0].load_messages(display);
+    app.chats[0].request_restores();
 
     let item = probe.try_recv_restore_item().expect("the call is restored");
     assert_ne!(app.state.session.id, previous);
@@ -12282,7 +12659,7 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
         .message_at(chat.message_count() - 1)
         .and_then(|row| row.detail.clone());
 
-    let (restored, _) = crate::chat::history_to_display(
+    let restored = crate::chat::history_to_display(
         &[notice],
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
@@ -13365,7 +13742,8 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::Help => open_help(app),
         KeyboardOwner::Usage => open_usage(app),
         KeyboardOwner::Btw => open_btw(app),
-        KeyboardOwner::FocusedWindow => open_cursor_float(app),
+        KeyboardOwner::FocusedFloat => open_cursor_float(app),
+        KeyboardOwner::FocusedSplit => open_split_window(app, Split::Below),
         KeyboardOwner::Search => open_search(app),
         KeyboardOwner::FilePicker => open_file_picker(app),
         KeyboardOwner::Queue => focus_queue(app),
@@ -13379,13 +13757,14 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 }
 
 #[test_case(KeyboardOwner::Alert ; "alert")]
+#[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
 #[test_case(KeyboardOwner::Permission ; "permission")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
 #[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Help ; "help")]
 #[test_case(KeyboardOwner::Usage ; "usage")]
 #[test_case(KeyboardOwner::Btw ; "btw")]
-#[test_case(KeyboardOwner::FocusedWindow ; "focused_window")]
+#[test_case(KeyboardOwner::FocusedSplit ; "focused_split")]
 #[test_case(KeyboardOwner::Search ; "search")]
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]
@@ -13419,14 +13798,15 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
     assert!(!app.any_overlay_open(), "{OWNER_NOT_CLOSED}: {owner:?}");
 }
 
-#[test_case(KeyboardOwner::Alert, KeyboardOwner::Permission ; "alert_over_permission")]
+#[test_case(KeyboardOwner::Alert, KeyboardOwner::FocusedFloat ; "alert_over_focused_float")]
+#[test_case(KeyboardOwner::FocusedFloat, KeyboardOwner::Permission ; "focused_float_over_permission")]
 #[test_case(KeyboardOwner::Permission, KeyboardOwner::PackReview ; "permission_over_pack_review")]
 #[test_case(KeyboardOwner::PackReview, KeyboardOwner::PlanForm ; "pack_review_over_plan_form")]
 #[test_case(KeyboardOwner::PlanForm, KeyboardOwner::Help ; "plan_form_over_help")]
 #[test_case(KeyboardOwner::Help, KeyboardOwner::Usage ; "help_over_usage")]
 #[test_case(KeyboardOwner::Usage, KeyboardOwner::Btw ; "usage_over_btw")]
-#[test_case(KeyboardOwner::Btw, KeyboardOwner::FocusedWindow ; "btw_over_focused_window")]
-#[test_case(KeyboardOwner::FocusedWindow, KeyboardOwner::Search ; "focused_window_over_search")]
+#[test_case(KeyboardOwner::Btw, KeyboardOwner::FocusedSplit ; "btw_over_focused_split")]
+#[test_case(KeyboardOwner::FocusedSplit, KeyboardOwner::Search ; "focused_split_over_search")]
 #[test_case(KeyboardOwner::Search, KeyboardOwner::FilePicker ; "search_over_file_picker")]
 #[test_case(KeyboardOwner::FilePicker, KeyboardOwner::Queue ; "file_picker_over_queue")]
 #[test_case(KeyboardOwner::Queue, KeyboardOwner::RewindPicker ; "queue_over_rewind_picker")]
@@ -13475,12 +13855,13 @@ const OWNER_LEAKED_A_KEY: &str = "a key the holder of the keyboard answers must 
 /// lets the help open. Left out is the help itself, which closes on `<C-h>`,
 /// so a leak would look the same.
 #[test_case(KeyboardOwner::Alert ; "alert")]
+#[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
 #[test_case(KeyboardOwner::Permission ; "permission")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
 #[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Usage ; "usage")]
 #[test_case(KeyboardOwner::Btw ; "btw")]
-#[test_case(KeyboardOwner::FocusedWindow ; "focused_window")]
+#[test_case(KeyboardOwner::FocusedSplit ; "focused_split")]
 #[test_case(KeyboardOwner::Search ; "search")]
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]

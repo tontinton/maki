@@ -558,6 +558,20 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// A job control shell gives each job its own process group. Left in the
+/// session leader's group, like when a terminal runs maki as its command,
+/// nobody is there to resume us, so the kernel just drops the stop.
+#[cfg(unix)]
+pub(crate) fn can_suspend() -> bool {
+    use rustix::process::{getpgrp, getsid};
+    getsid(None).is_ok_and(|session| session != getpgrp())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn can_suspend() -> bool {
+    true
+}
+
 pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal) {
     teardown();
     #[cfg(unix)]
@@ -568,7 +582,7 @@ pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal) {
     resume(terminal);
 }
 
-fn teardown() {
+pub(crate) fn teardown() {
     pop_terminal_modes();
     terminal::disable_raw_mode().ok();
     stdout().execute(LeaveAlternateScreen).ok();
@@ -612,7 +626,7 @@ fn pop_terminal_modes() {
     stdout().execute(DisableBracketedPaste).ok();
 }
 
-fn resume(terminal: &mut ratatui::DefaultTerminal) {
+pub(crate) fn resume(terminal: &mut ratatui::DefaultTerminal) {
     crate::terminal_image::invalidate();
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     stdout().execute(EnterAlternateScreen).ok();

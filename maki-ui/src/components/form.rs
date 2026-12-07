@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 
 pub(crate) const FORM_WRAP: Wrap = Wrap { trim: false };
 
@@ -16,8 +16,7 @@ pub(crate) fn render_form(
     lines: Vec<Line<'static>>,
     scroll: (u16, u16),
 ) -> Rect {
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(t.panel_border)
         .title_top(Line::from(title.to_string()).left_aligned())
@@ -39,5 +38,35 @@ pub(crate) fn selected_prefix(t: &Theme, is_selected: bool) -> (&'static str, St
         ("▸ ", t.active)
     } else {
         ("  ", Style::new().fg(t.foreground))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::theme;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn form_layout() {
+        let mut terminal = Terminal::new(TestBackend::new(30, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_form(
+                    &theme::current(),
+                    " Form ",
+                    frame,
+                    frame.area(),
+                    vec![
+                        Line::from("a line long enough that it has to wrap"),
+                        Line::from("second"),
+                    ],
+                    (0, 0),
+                );
+            })
+            .unwrap();
+        insta::assert_snapshot!(terminal.backend());
     }
 }

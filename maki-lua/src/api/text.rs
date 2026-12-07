@@ -1,7 +1,11 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
+use std::io;
+use std::iter::successors;
 
 use htmd::HtmlToMarkdown;
+use htmd::node::{Node, NodeType, Tree};
+use htmd::options::{BulletListMarker, Options};
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, LuaString, Result as LuaResult, Table};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -11,6 +15,16 @@ use tokio::task::spawn_blocking;
 use super::util::convert::TableExt;
 use super::util::pair::{Pair, pair};
 
+const PRE_TAG: &str = "pre";
+/// Elements that sit inside a line of text. Every other element starts and
+/// ends a line.
+const INLINE_TAGS: [&str; 32] = [
+    "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "data", "del", "dfn", "em", "font", "i",
+    "ins", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strike", "strong", "sub",
+    "sup", "time", "tt", "u", "var", "wbr",
+];
+const LIST_MARKER_SPACING: u8 = 1;
+
 thread_local! {
     /// `Matcher::new` allocates a score matrix of about 135KB, so building one
     /// per call would make the obvious loop over candidates allocate once per
@@ -19,12 +33,25 @@ thread_local! {
     static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
 }
 
+/// The first element with one of `root_tags`, or the whole document when the
+/// page has none.
+fn content_root<'a>(tree: &'a Tree, root_tags: &[String]) -> Node<'a> {
+    let document = tree.root();
+    document
+        .find(|node| {
+            node.tag_name()
+                .is_some_and(|tag| root_tags.iter().any(|root| root == tag))
+        })
+        .unwrap_or(document)
+}
+
 /// Convert an HTML string to Markdown.
 /// Useful for cleaning up web content fetched with `maki.webfetch`.
 /// Invalid UTF-8 becomes U+FFFD.
 ///
 /// @param html string HTML source text.
 /// @param opts table? `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+///   `root_tags` (string[]) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
 /// @return (string?, string?) Markdown text on success, or nil plus an error message.
 /// @example
 /// local md, err = maki.text.html_to_markdown("<h1>Hello</h1><p>world</p>")
@@ -40,19 +67,126 @@ async fn html_to_markdown(
 ) -> LuaResult<Pair<String>> {
     let html = html.to_string_lossy();
     let skip_tags: Vec<String> = opts.as_ref().opt("skip_tags")?.unwrap_or_default();
+    let root_tags: Vec<String> = opts.as_ref().opt("root_tags")?.unwrap_or_default();
     Ok(pair(
         spawn_blocking(move || {
-            let mut builder = HtmlToMarkdown::builder();
+            let mut builder = HtmlToMarkdown::builder().options(Options {
+                bullet_list_marker: BulletListMarker::Dash,
+                ul_bullet_spacing: LIST_MARKER_SPACING,
+                ol_number_spacing: LIST_MARKER_SPACING,
+                pad_table_cells: false,
+                ..Options::default()
+            });
             // htmd asserts on an empty tag list.
             if !skip_tags.is_empty() {
                 builder = builder.skip_tags(skip_tags.iter().map(String::as_str).collect());
             }
-            builder.build().convert(&html)
+            let converter = builder.build();
+            let tree = converter.html_to_tree(&html)?;
+            converter.convert(content_root(&tree, &root_tags))
         })
         .await
         .map_err(mlua::Error::external)?
         .map_err(|e| format!("html_to_markdown: {e}")),
     ))
+}
+
+/// Convert an HTML string to plain text.
+/// Entities are decoded and whitespace is collapsed outside `pre`. Inline elements such as
+/// `b` or `a` leave no trace, and every other element starts a new line.
+/// Invalid UTF-8 becomes U+FFFD.
+///
+/// @param html string HTML source text.
+/// @param opts table? `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+///   `root_tags` (string[]) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
+/// @return (string?, string?) Plain text on success, or nil plus an error message.
+/// @example
+/// local text, err = maki.text.html_to_text("<h1>Fish &amp; chips</h1><p>to <b>go</b></p>")
+/// if err then return end
+/// print(text) -- "Fish & chips\nto go"
+#[lua_fn]
+async fn html_to_text(_lua: Lua, html: LuaString, opts: Option<Table>) -> LuaResult<Pair<String>> {
+    let html = html.to_string_lossy();
+    let skip_tags: Vec<String> = opts.as_ref().opt("skip_tags")?.unwrap_or_default();
+    let root_tags: Vec<String> = opts.as_ref().opt("root_tags")?.unwrap_or_default();
+    Ok(pair(
+        spawn_blocking(move || visible_text(&html, &skip_tags, &root_tags))
+            .await
+            .map_err(mlua::Error::external)?
+            .map_err(|e| format!("html_to_text: {e}")),
+    ))
+}
+
+/// What separates the next visible character from the text before it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Gap {
+    None,
+    Space,
+    Line,
+}
+
+enum Step<'a> {
+    Visit(Node<'a>),
+    EndLine,
+    EndPre,
+}
+
+fn visible_text(html: &str, skip_tags: &[String], root_tags: &[String]) -> io::Result<String> {
+    let mut text = String::new();
+    let mut gap = Gap::None;
+    let mut pre_depth = 0usize;
+    let tree = HtmlToMarkdown::new().html_to_tree(html)?;
+    let mut steps = vec![Step::Visit(content_root(&tree, root_tags))];
+    while let Some(step) = steps.pop() {
+        let node = match step {
+            Step::Visit(node) => node,
+            Step::EndLine => {
+                gap = Gap::Line;
+                continue;
+            }
+            Step::EndPre => {
+                pre_depth -= 1;
+                text.truncate(text.trim_end_matches('\n').len());
+                continue;
+            }
+        };
+        if let Some(contents) = node.text() {
+            for c in contents.chars() {
+                if pre_depth == 0 && c.is_whitespace() {
+                    gap = gap.max(Gap::Space);
+                    continue;
+                }
+                match gap {
+                    _ if text.is_empty() => {}
+                    Gap::None => {}
+                    Gap::Space => text.push(' '),
+                    Gap::Line => text.push('\n'),
+                }
+                gap = Gap::None;
+                text.push(c);
+            }
+            continue;
+        }
+        match node.tag_name() {
+            Some(tag) if skip_tags.iter().any(|skipped| skipped == tag) => continue,
+            Some(tag) => {
+                if !INLINE_TAGS.contains(&tag) {
+                    gap = Gap::Line;
+                    steps.push(Step::EndLine);
+                }
+                if tag == PRE_TAG {
+                    pre_depth += 1;
+                    steps.push(Step::EndPre);
+                }
+            }
+            None if node.node_type() == NodeType::Document => {}
+            None => continue,
+        }
+        let first_child = steps.len();
+        steps.extend(successors(node.first_child(), Node::next_sibling).map(Step::Visit));
+        steps[first_child..].reverse();
+    }
+    Ok(text)
 }
 
 /// Return {s} as valid UTF-8, with every invalid byte sequence replaced by
@@ -246,11 +380,12 @@ lua_table! {
     ///
     /// ```lua
     /// local md = maki.text.html_to_markdown(html)
+    /// local plain = maki.text.html_to_text(html)
     /// local text = maki.text.to_utf8(bytes)
     /// local hits = maki.text.fuzzy_list("mrs", names, { limit = 10 })
     /// ```
     "maki.text" => pub(crate) fn create_text_table(), DOCS [
-        html_to_markdown, to_utf8, fuzzy, fuzzy_list,
+        html_to_markdown, html_to_text, to_utf8, fuzzy, fuzzy_list,
     ]
 }
 
@@ -266,6 +401,18 @@ mod tests {
     const LATIN1_TEXT: &[u8] = b"caf\xe9 cr\xe8me";
     const LOSSY_TEXT: &str = "caf\u{fffd} cr\u{fffd}me";
     const PAGE_BODY: &str = "body";
+    const TEXT_SKIP_TAGS: [&str; 3] = ["script", "style", "noscript"];
+    const SKIP_TAGS_OPTION: &str = "skip_tags";
+    const ROOT_TAGS_OPTION: &str = "root_tags";
+    const ROOT_TAGS: [&str; 1] = ["main"];
+    const LANDMARK_PAGE: &str = r#"<header><a href="/">Home</a></header><main><p>body</p></main><main><p>second</p></main><footer>legal</footer>"#;
+    const PADDED_TABLE: &[u8] = b"<table><tr><th>a</th><th>b</th></tr><tr><td>a much longer cell</td><td></td></tr><tr><td>x | y</td><td><code>a|b</code></td></tr><tr><td>-</td><td>-</td></tr></table>";
+    const UNPADDED_TABLE: &str =
+        "| a | b |\n| - | - |\n| a much longer cell |   |\n| x \\| y | `a\\|b` |\n| \\- | \\- |";
+    const CODE_IN_LAYOUT_TABLE: &[u8] = b"<table><tr><td>1</td><td><pre><code>| id  | name |\n| --- | ---- |\n| 1   | a    |</code></pre></td></tr></table>";
+    const ALIGNED_CODE: &str = "1\n\n```\n| id  | name |\n| --- | ---- |\n| 1   | a    |\n```";
+    const LISTS: &[u8] = b"<ul><li>one<ul><li>nested</li></ul></li></ul><ol><li>first</li></ol><pre>| kept    |</pre>";
+    const COMPACT_LISTS: &str = "- one\n  - nested\n\n1. first\n\n| kept    |";
     const CHROME_PAGE: &[u8] = br#"<nav><a href="/">Home</a></nav><script type="application/json">{"menu":1}</script><p>body</p>"#;
 
     fn best(needle: &str) -> Option<&'static str> {
@@ -330,14 +477,12 @@ mod tests {
         lua
     }
 
-    async fn to_markdown(html: &[u8], skip_tags: Option<&[&str]>) -> String {
+    async fn to_markdown(html: &[u8], tag_option: Option<(&str, &[&str])>) -> String {
         let lua = lua_with_text();
         let text: Table = lua.globals().get("text").unwrap();
         let convert: Function = text.get("html_to_markdown").unwrap();
-        let opts = skip_tags.map(|tags| {
-            lua.create_table_from([("skip_tags", tags.to_vec())])
-                .unwrap()
-        });
+        let opts =
+            tag_option.map(|(name, tags)| lua.create_table_from([(name, tags.to_vec())]).unwrap());
         let (markdown, error): (String, Option<String>) = convert
             .call_async((lua.create_string(html).unwrap(), opts))
             .await
@@ -353,6 +498,14 @@ mod tests {
         assert_eq!(to_markdown(input, None).await, expected);
     }
 
+    #[test_case(PADDED_TABLE, UNPADDED_TABLE ; "tables_are_not_padded")]
+    #[test_case(CODE_IN_LAYOUT_TABLE, ALIGNED_CODE ; "code_in_a_headerless_table_keeps_its_alignment")]
+    #[test_case(LISTS, COMPACT_LISTS ; "list_markers_take_one_space")]
+    #[tokio::test]
+    async fn markdown_spends_no_bytes_on_alignment(input: &[u8], expected: &str) {
+        assert_eq!(to_markdown(input, None).await, expected);
+    }
+
     #[test_case(CHROME_PAGE, &["script", "nav"], PAGE_BODY ; "listed_tags")]
     #[test_case(PAGE_BODY.as_bytes(), &[], PAGE_BODY ; "empty_list")]
     #[tokio::test]
@@ -361,7 +514,46 @@ mod tests {
         skip_tags: &[&str],
         expected: &str,
     ) {
-        assert_eq!(to_markdown(input, Some(skip_tags)).await, expected);
+        assert_eq!(
+            to_markdown(input, Some((SKIP_TAGS_OPTION, skip_tags))).await,
+            expected
+        );
+    }
+
+    #[test_case(LANDMARK_PAGE.as_bytes(), PAGE_BODY ; "first_match")]
+    #[test_case(PAGE_BODY.as_bytes(), PAGE_BODY ; "whole_page_without_a_match")]
+    #[tokio::test]
+    async fn root_tags_narrow_markdown_to_one_element(input: &[u8], expected: &str) {
+        assert_eq!(
+            to_markdown(input, Some((ROOT_TAGS_OPTION, &ROOT_TAGS))).await,
+            expected
+        );
+    }
+
+    #[test_case(LANDMARK_PAGE, PAGE_BODY ; "first_match")]
+    #[test_case(PAGE_BODY, PAGE_BODY ; "whole_page_without_a_match")]
+    fn root_tags_narrow_text_to_one_element(html: &str, expected: &str) {
+        let root_tags = ROOT_TAGS.map(str::to_owned);
+        assert_eq!(visible_text(html, &[], &root_tags).unwrap(), expected);
+    }
+
+    fn to_text(html: &str) -> String {
+        let skip_tags = TEXT_SKIP_TAGS.map(str::to_owned);
+        visible_text(html, &skip_tags, &[]).unwrap()
+    }
+
+    #[test_case("<div><p>Hello <b>wor</b>ld</p></div>", "Hello world" ; "inline_tags_leave_no_gap")]
+    #[test_case("   <p>  lots   of\n\n spaces  </p>   ", "lots of spaces" ; "whitespace_collapses")]
+    #[test_case("<h1>Title</h1><p>one</p>two<br>three", "Title\none\ntwo\nthree" ; "blocks_start_a_line")]
+    #[test_case("<table><tr><td>a</td><td>b</td></tr></table>", "a\nb" ; "cells_are_blocks")]
+    #[test_case("<p>fish &amp; chips &lt;3 &#233;</p>", "fish & chips <3 \u{e9}" ; "entities_decoded")]
+    #[test_case(r#"<p title="a > b">x<!-- c > d -->y</p>"#, "xy" ; "gt_in_attributes_and_comments")]
+    #[test_case("a<SCRIPT>var x = '<div>no</div>';</SCRIPT>b<style>p{}</style><noscript>js</noscript>", "ab" ; "skipped_tags_drop_their_content")]
+    #[test_case("<p>run:</p><pre><code>fn main() {\n    body();\n}\n</code></pre><p>done</p>", "run:\nfn main() {\n    body();\n}\ndone" ; "pre_keeps_its_whitespace")]
+    #[test_case("hello<div", "hello" ; "unclosed_tag")]
+    #[test_case("<div><span></span></div>", "" ; "no_text")]
+    fn html_to_text_keeps_what_a_reader_sees(html: &str, expected: &str) {
+        assert_eq!(to_text(html), expected);
     }
 
     #[test_case(b"caf\xc3\xa9", "caf\u{e9}" ; "valid_utf8_is_unchanged")]

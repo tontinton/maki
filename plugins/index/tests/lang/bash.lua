@@ -29,3 +29,8 @@ function process() {
     "process()",
   })
 end)
+
+case("bash_appended_and_empty_assignments", function()
+  local src = 'FLAGS+=("--verbose")\nEMPTY=\n'
+  th.eq(idx(src, "bash"), 'consts:\n  FLAGS += ("--verbose") [1]\n  EMPTY [2]\n')
+end)

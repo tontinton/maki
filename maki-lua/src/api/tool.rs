@@ -790,10 +790,20 @@ fn register_prompt(
 /// "full" when code such as `code_execution` made the call. Apply output limits
 /// only in compact mode.
 ///
+/// `ctx:context_usage()` returns `{ size, window }`: the tokens the calling agent's
+/// context holds and that agent's own window, snapshotted when its run built
+/// the call's context. A subagent sees its own numbers, never the parent
+/// session's. `(nil, err)` outside a handler ctx, as in `start` and restore.
+///
 /// @param spec table Tool specification:
 ///   name            (string)   Required. ASCII identifier, up to 64 chars ([a-zA-Z_][a-zA-Z0-9_]*).
 ///   description     (string)   Required. Non-empty description shown to the model.
 ///   schema          (table)    Required. JSON Schema object describing the tool's input parameters.
+///                              A property can also carry keys the model never sees:
+///                                alias         (string|string[]) Other names the model may send for this property, with the real name winning when both arrive.
+///                                hint          (string)  Appended to the error when this required property is missing or its enum value does not match.
+///                                value_alias   (table)   Enum values the model may send in place of a variant, e.g. `{ done = "completed" }`. Each target must be a variant.
+///                                accept_single (boolean) When this required array of objects is missing, accept its item's fields sent at the parent level and wrap them into a one-item array.
 ///   handler         (function) Required. Called with `(input, ctx)` when the tool is invoked.
 ///                              Must return a string or a table with any of these fields:
 ///                                llm_output  (string)  Result text for the model or the calling code.

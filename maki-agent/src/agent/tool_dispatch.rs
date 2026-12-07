@@ -15,6 +15,7 @@ use tracing::{debug, error, warn};
 use crate::agent::CallInstructions;
 use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
+use crate::mcp::transport::ToolReply;
 use crate::mcp::{
     McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
 };
@@ -37,6 +38,7 @@ use maki_storage::id::SessionRef;
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
+const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were not valid JSON";
 /// A frame never drops a tool, so a server that went away, or stopped
 /// publishing one, leaves its names listed. Saying so stops the model from
 /// retrying them.
@@ -496,10 +498,11 @@ impl<'a> Hook<'a> {
             receipt,
             ..self.call(HookStage::Output, &done.id, Some(input))
         };
-        let (rewritten, is_error) = match self
+        let verdict = self
             .fire(HookStage::Output, call, value, Verdict::Unchanged)
-            .await
-        {
+            .await;
+        let denied = matches!(verdict, Verdict::Denied(_));
+        let (rewritten, is_error) = match verdict {
             Verdict::Unchanged | Verdict::Ask { .. } => return,
             // Nothing left to stop, so the reason becomes what the model reads.
             Verdict::Denied(reason) => (reason, true),
@@ -523,6 +526,9 @@ impl<'a> Hook<'a> {
         };
         *text = rewritten;
         done.is_error = is_error;
+        if denied {
+            Arc::make_mut(&mut done.output).drop_images();
+        }
         debug!(tool = %self.tool, "output hook rewrote the output");
     }
 
@@ -1327,14 +1333,21 @@ async fn execute_mcp_tool(
 
     // Only a permitted call loads the tool.
     let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
-    let (text, is_error) = match mcp.call_tool(&tool, input).await {
-        Ok(text) => (text, false),
-        Err(e) => (e.to_string(), true),
+    let (reply, is_error) = match mcp.call_tool(&tool, input).await {
+        Ok(reply) => (reply, false),
+        Err(e) => (
+            ToolReply {
+                text: e.to_string(),
+                images: Vec::new(),
+            },
+            true,
+        ),
     };
     done(
         TextOutput {
             loaded_tools,
-            ..text.into()
+            images: reply.images,
+            ..reply.text.into()
         },
         is_error,
     )
@@ -1349,10 +1362,17 @@ pub(super) async fn process_tool_calls(
     event_tx: &crate::EventSender,
     ctx: &ToolContext,
 ) -> Result<bool, AgentError> {
-    let tool_uses: Vec<(String, String, Value)> = response
+    let tool_uses: Vec<(String, String, Value, Option<String>)> = response
         .message
-        .tool_uses()
-        .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
+        .tool_uses_with_input_errors()
+        .map(|(id, name, input, input_error)| {
+            (
+                id.to_owned(),
+                name.to_owned(),
+                input.clone(),
+                input_error.map(ToOwned::to_owned),
+            )
+        })
         .collect();
 
     history.push(response.message);
@@ -1360,17 +1380,28 @@ pub(super) async fn process_tool_calls(
     let mut immediate_errors: Vec<ToolDoneEvent> = Vec::new();
     let mut runnable: Vec<(String, String, Value)> = Vec::new();
 
-    for (id, name, input) in tool_uses {
-        debug!(
-            tool = %name,
-            id = %id,
-            input_preview = %crate::tools::schema::preview(&input.to_string()),
-            "parsing tool call"
-        );
+    for (id, name, input, input_error) in tool_uses {
         if recent_calls.is_doom_loop(&name, &input) {
             warn!(tool = %name, "doom loop detected, skipping execution");
             immediate_errors.push(ToolDoneEvent::error(id.clone(), DOOM_LOOP_MESSAGE));
+        } else if let Some(error) = input_error {
+            warn!(tool = %name, error = %error, "tool call arguments were not valid JSON");
+            let text = format!(
+                "{INVALID_ARGUMENTS_PREFIX} ({error}). Send the call again with complete JSON arguments."
+            );
+            immediate_errors.push(ToolDoneEvent::new(
+                id,
+                Arc::from(name.as_str()),
+                ToolOutput::Plain(text.into()),
+                true,
+            ));
         } else {
+            debug!(
+                tool = %name,
+                id = %id,
+                input_preview = %crate::tools::schema::preview(&input.to_string()),
+                "parsing tool call"
+            );
             runnable.push((id, name.clone(), input.clone()));
         }
         recent_calls.record(name, &input);
@@ -1511,7 +1542,9 @@ mod tests {
     use futures::FutureExt;
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, Permission, PermissionRule, PermissionsConfig, ToolKey};
-    use maki_providers::{ContentBlock, Message, Role, StreamResponse};
+    use maki_providers::{
+        ContentBlock, ImageMediaType, ImageSource, Message, Role, StreamResponse,
+    };
     use maki_storage::id::MakiId;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
@@ -1530,7 +1563,7 @@ mod tests {
     };
     use crate::template::Vars;
     use crate::tools::registry::{ToolRegistry, ToolSource};
-    use crate::tools::schema::{JsonPath, ToolInputErrorKind};
+    use crate::tools::schema::JsonPath;
     use crate::tools::test_support::{
         GUARDED_TOOL_NAME, GuardedMock, mock_tool, mock_tool_with_schema, stub_ctx, stub_ctx_with,
         stub_ctx_with_permissions, stub_seed,
@@ -1573,6 +1606,8 @@ mod tests {
     const HOOK_DIFF_COMMAND: &str = "apply";
     const HOOK_DIFF_PATH: &str = "/tmp/diffed.txt";
     const HOOK_DIFF_SUMMARY: &str = "1 file changed";
+    const HOOK_SHOT_COMMAND: &str = "screenshot";
+    const HOOK_SHOT_PIXELS: &str = "aGVsbG8=";
     const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
     const TEST_PLUGIN_SOURCE: &str = "lua:test";
     const START_PROBE_NAME: &str = "start_probe";
@@ -1598,6 +1633,7 @@ mod tests {
     const MOVED_RECEIPT: &str = "moved to the background";
     const MOVED_FINAL: &str = "the secret result";
     const MOVED_PANIC: &str = "the moved work blew up";
+    const PARSE_ERROR: &str = "expected value at line 1 column 12";
 
     fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
         let mut rc = RecentCalls::new();
@@ -1773,18 +1809,22 @@ mod tests {
                 summary: HOOK_DIFF_SUMMARY.to_owned(),
             };
         }
+        if command == HOOK_SHOT_COMMAND {
+            return ToolOutput::Plain(TextOutput {
+                images: vec![ImageSource::new(
+                    ImageMediaType::Png,
+                    HOOK_SHOT_PIXELS.into(),
+                )],
+                ..ran(command).into()
+            });
+        }
         ToolOutput::Plain(ran(command).into())
     }
 
     /// Shared by the mock and the assertion, so the test cannot pass against
     /// some other error.
     fn missing_command() -> ParseError {
-        ParseError {
-            path: JsonPath::default(),
-            kind: ToolInputErrorKind::Missing {
-                expected: HOOK_FIELD_TYPE,
-            },
-        }
+        ParseError::missing(&JsonPath::default(), HOOK_FIELD_TYPE, &[])
     }
 
     impl Tool for HookMock {
@@ -2268,6 +2308,20 @@ mod tests {
 
         assert_eq!(done.is_error, is_error);
         assert_eq!(done.output.as_text(), expected);
+    }
+
+    #[test_case(replace_the_output, 1 ; "a_replacement_keeps_them")]
+    #[test_case(deny_the_output,    0 ; "a_denial_drops_them")]
+    #[tokio::test]
+    async fn the_output_stage_runs_on_text_beside_images(
+        answer: fn(HookStage, &Value) -> Verdict,
+        images: usize,
+    ) {
+        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(answer));
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_SHOT_COMMAND)).await;
+
+        assert!(hook.at(HookStage::Output).is_some());
+        assert_eq!(done.output.images().len(), images);
     }
 
     /// An output the UI renders from fields carries no prose to lend, and
@@ -3594,6 +3648,93 @@ mod tests {
         .await
         .unwrap();
         std::mem::take(&mut *views.lock().unwrap())
+    }
+
+    fn malformed_response() -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::invalid_tool_use(
+                    "bad",
+                    PROBE_TOOL,
+                    PARSE_ERROR.to_owned(),
+                )],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_arguments_answer_with_an_error_and_never_run_the_tool() {
+        let (tx, mut rx) = unbounded_channel::<Envelope>();
+        let event_tx = EventSender::new(tx, 0);
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        let executed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&executed);
+        ctx.local_tools = Arc::new(HashMap::from([(
+            PROBE_TOOL.to_owned(),
+            local_tool(ToolAudience::all(), move |_input, _ctx| {
+                flag.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(String::new()) })
+            }),
+        )]));
+
+        process_tool_calls(
+            malformed_response(),
+            &mut RecentCalls::new(),
+            &mut History::new(Vec::new()),
+            &event_tx,
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert!(!executed.load(Ordering::SeqCst), "the tool must not run");
+        let done = iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|env| match env.event {
+                AgentEvent::ToolDone(done) => Some(done),
+                _ => None,
+            })
+            .expect("an error result");
+        assert!(done.is_error);
+        let text = done.output.as_text();
+        assert!(text.starts_with(INVALID_ARGUMENTS_PREFIX), "got: {text}");
+        assert!(text.contains(PARSE_ERROR), "got: {text}");
+    }
+
+    /// Malformed calls hash as `{}`, so an identical broken retry still counts
+    /// toward the doom loop.
+    #[tokio::test]
+    async fn repeated_malformed_arguments_trip_the_doom_loop() {
+        let (tx, mut rx) = unbounded_channel::<Envelope>();
+        let event_tx = EventSender::new(tx, 0);
+        let ctx = stub_ctx(&AgentMode::Build);
+        let mut recent_calls = RecentCalls::new();
+        let mut history = History::new(Vec::new());
+
+        for attempt in 1..=DOOM_LOOP_THRESHOLD {
+            process_tool_calls(
+                malformed_response(),
+                &mut recent_calls,
+                &mut history,
+                &event_tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+            let text = iter::from_fn(|| rx.try_recv().ok())
+                .find_map(|env| match env.event {
+                    AgentEvent::ToolDone(done) => Some(done.output.as_text()),
+                    _ => None,
+                })
+                .expect("a tool result");
+            if attempt == DOOM_LOOP_THRESHOLD {
+                assert_eq!(text, DOOM_LOOP_MESSAGE);
+            } else {
+                assert!(text.starts_with(INVALID_ARGUMENTS_PREFIX), "got: {text}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,27 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Show the rendered system prompt or tool definitions
+
+Usage: maki prompt [OPTIONS] [VARIANT]
+
+Arguments:
+  [VARIANT]
+          Prompt variant: system (default), research, general
+          
+          [default: system]
+          [possible values: system, research, general]
+
+Options:
+      --plan
+          Append the plan mode reminder to the system prompt
+
+      --tools
+          Show tool definitions (JSON) instead of prompt text
+
+      --names
+          With --tools: show only tool names, one per line
+
+  -h, --help
+          Print help

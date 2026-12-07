@@ -1,0 +1,8 @@
+---
+source: maki-ui/src/components/queue_panel.rs
+expression: terminal.backend()
+---
+"╭ Queue ───────────────────────────╮"
+"│first prompt - Ctrl+Q to delete   │"
+"│a second prompt that runs past ...│"
+"╰──────────────────────────────────╯"

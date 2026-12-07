@@ -319,6 +319,7 @@ mod tests {
                 ..Default::default()
             },
             model: String::new(),
+            provider: Default::default(),
             cost: None,
             subsidised_list_cost: None,
             context_size: None,
@@ -332,6 +333,7 @@ mod tests {
             name: TOOL.into(),
             input: Value::Null,
             thought_signature: None,
+            input_error: None,
         }])
     }
 

@@ -4,9 +4,9 @@ use crossterm::event::KeyEvent;
 use maki_agent::{BufWatch, SharedBuf, SnapshotLine, SpanStyle};
 use maki_lua::{Anchor, Axis, Border, FloatConfig, Key, Split, TitlePos, WinCommand, WinEvent};
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{HorizontalAlignment, Position, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -85,12 +85,13 @@ struct FloatWindow {
     /// Set by [`render_window`] while the frame paints this window into a
     /// rect with cells in it, and moved to `on_screen` when the frame ends.
     painting: bool,
-    /// Whether the last frame really put this window on screen. `visible` is
-    /// the plugin's own switch and says nothing about geometry: a
-    /// plugin-supplied width or height of zero paints nothing, and a claim on
-    /// a window nobody can see is a key taken from the user with no footer to
-    /// tell them where it went.
-    on_screen: bool,
+    /// Whether the last frame really put this window on screen, `None` until
+    /// a frame has ended since it opened or was last shown. `visible` is the
+    /// plugin's own switch and says nothing about geometry: a plugin-supplied
+    /// width or height of zero paints nothing, and a claim on a window nobody
+    /// can see is a key taken from the user with no footer to tell them where
+    /// it went.
+    on_screen: Option<bool>,
     event_tx: UnboundedSender<WinEvent>,
     cmd_rx: UnboundedReceiver<WinCommand>,
 }
@@ -285,7 +286,7 @@ impl FloatManager {
             visible,
             opened_focused: focus,
             painting: false,
-            on_screen: false,
+            on_screen: None,
             event_tx,
             cmd_rx,
         };
@@ -346,6 +347,9 @@ impl FloatManager {
                         win.set_cursor(row);
                     }
                     Ok(WinCommand::SetVisible(v)) => {
+                        if v && !win.visible {
+                            win.on_screen = None;
+                        }
                         win.visible = v;
                     }
                     Ok(WinCommand::Close) | Err(TryRecvError::Disconnected) => {
@@ -383,8 +387,11 @@ impl FloatManager {
         self.windows.iter().any(FloatWindow::needs_input)
     }
 
-    /// The focused window is handed every key, ahead of every overlay the host
-    /// owns: it is the thing the user is looking at and typing into.
+    /// The focused window is handed every key the app routes to it: it is the
+    /// thing the user is looking at and typing into. The app decides which
+    /// overlays answer first: an alert always does, the bottom panel prompts
+    /// do for a focused split, and a permission prompt keeps `<C-c>` even
+    /// under a focused float.
     ///
     /// A press no notation names, like `Super+Enter`, is still spent here with
     /// nothing sent. Letting it through would run a built-in binding on the
@@ -402,6 +409,15 @@ impl FloatManager {
     fn focused(&self) -> Option<&FloatWindow> {
         let fid = self.focused_id?;
         self.windows.iter().find(|w| w.id == fid)
+    }
+
+    /// Whether the focused window is visible and the last frame painted it,
+    /// or no frame has had the chance to yet. `win:hide()` and
+    /// `visible = false` keep the focus, so focus alone would let a window
+    /// nobody can see eat the keys meant for a prompt on screen.
+    pub fn focused_on_screen(&self) -> bool {
+        self.focused()
+            .is_some_and(|w| w.visible && w.on_screen != Some(false))
     }
 
     pub fn focused_buf(&self) -> Option<Arc<SharedBuf>> {
@@ -423,7 +439,7 @@ impl FloatManager {
         self.windows
             .iter()
             .rev()
-            .filter(|w| w.on_screen)
+            .filter(|w| w.on_screen == Some(true))
             .map(|w| (w.id, Arc::clone(w.buf.buf())))
             .collect()
     }
@@ -512,7 +528,7 @@ impl FloatManager {
         }
 
         for win in &mut self.windows {
-            win.on_screen = std::mem::take(&mut win.painting);
+            win.on_screen = Some(std::mem::take(&mut win.painting));
         }
         self.focused_caret = std::mem::take(&mut self.painting_caret);
 
@@ -582,17 +598,16 @@ impl FloatManager {
         };
 
         let block = if let Some(bt) = border_type {
-            let mut b = Block::default()
-                .borders(Borders::ALL)
+            let mut b = Block::bordered()
                 .border_type(bt)
                 .border_style(t.panel_border)
                 .style(ratatui::style::Style::new().bg(t.background));
 
             if !win.config.title.is_empty() {
                 let alignment = match win.config.title_pos {
-                    TitlePos::Left => ratatui::layout::Alignment::Left,
-                    TitlePos::Center => ratatui::layout::Alignment::Center,
-                    TitlePos::Right => ratatui::layout::Alignment::Right,
+                    TitlePos::Left => HorizontalAlignment::Left,
+                    TitlePos::Center => HorizontalAlignment::Center,
+                    TitlePos::Right => HorizontalAlignment::Right,
                 };
                 b = b
                     .title(win.config.title.as_str())
@@ -604,7 +619,7 @@ impl FloatManager {
             }
             b
         } else {
-            Block::default().style(ratatui::style::Style::new().bg(t.background))
+            Block::new().style(ratatui::style::Style::new().bg(t.background))
         };
 
         let inner = block.inner(popup);
@@ -2066,7 +2081,7 @@ mod tests {
     fn hiding_a_window_takes_it_off_the_screen_and_out_of_the_claim() {
         let mut mgr = FloatManager::new();
         let (mut events, cmd_tx) = open_claiming(&mut mgr, &["<Esc>"], 50);
-        assert!(mgr.windows[0].on_screen, "{EXPECT_PAINTED}");
+        assert_eq!(mgr.windows[0].on_screen, Some(true), "{EXPECT_PAINTED}");
 
         cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
         let _ = mgr.tick();
@@ -2079,7 +2094,11 @@ mod tests {
             );
         });
 
-        assert!(!mgr.windows[0].on_screen, "{EXPECT_HIDDEN_UNPAINTED}");
+        assert_eq!(
+            mgr.windows[0].on_screen,
+            Some(false),
+            "{EXPECT_HIDDEN_UNPAINTED}"
+        );
         assert!(!claimed(&mut mgr, press("<Esc>")));
         assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
     }
@@ -2669,7 +2688,7 @@ mod tests {
             visible: true,
             opened_focused: true,
             painting: false,
-            on_screen: false,
+            on_screen: None,
             event_tx,
             cmd_rx,
         }
@@ -3105,7 +3124,7 @@ mod tests {
         mgr.open(make_buf(&["x"]), config, false, event_tx, cmd_rx);
 
         assert_eq!(draw_one_frame(&mut mgr, area), 0, "{EXPECT_NO_ROOM}");
-        assert!(!mgr.windows[0].on_screen, "{EXPECT_NO_PAINT}");
+        assert_eq!(mgr.windows[0].on_screen, Some(false), "{EXPECT_NO_PAINT}");
         assert!(!claimed(&mut mgr, press("<Tab>")), "{EXPECT_NO_CLAIM}");
         assert!(!took_a_key(&mut events), "{EXPECT_NO_CLAIM}");
 
@@ -3117,7 +3136,11 @@ mod tests {
             split != Split::None,
             "showing it asks for room again, except a float which never does"
         );
-        assert!(mgr.windows[0].on_screen, "showing it paints it again");
+        assert_eq!(
+            mgr.windows[0].on_screen,
+            Some(true),
+            "showing it paints it again"
+        );
         assert!(claimed(&mut mgr, press("<Tab>")), "and its claim is back");
         assert!(took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
     }

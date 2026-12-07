@@ -223,6 +223,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prompt_facts_wire_format() {
+        let bare = PromptFacts {
+            instructions: String::new(),
+            hints: BTreeMap::new(),
+            ..prompt()
+        };
+        let facts = [prompt(), bare];
+        let stored = serde_json::to_value(&facts).unwrap();
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(stored);
+        });
+        assert_eq!(
+            serde_json::from_value::<[PromptFacts; 2]>(stored).unwrap(),
+            facts
+        );
+    }
+
     fn rendered() -> LiveFacts {
         LiveFacts {
             plan: None,

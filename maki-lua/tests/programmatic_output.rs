@@ -25,6 +25,7 @@ use maki_config::{
 };
 use maki_lua::test_support::runtime;
 use maki_lua::{PluginHost, set_allowed_private_hosts};
+use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -41,6 +42,10 @@ const TOOLS: &[&str] = &[
 const NO_OUTPUT: &str = "(no output)";
 const GREP_NOTE_TWO_LEFT: &str = "[limit of 1 reached, 2 more match groups from 2 files not shown]";
 const GREP_NOTE_ONE_LEFT: &str = "[limit of 1 reached, 1 more match group from 1 file not shown]";
+const GREP_NOTE_ONE_CUT: &str = "[1 line cut at 500 bytes, the `...` at the end is not in the file. Use read with limit=1 on a line for more of it]";
+const GREP_COUNT_TOTAL: &str = "2 matching lines in 1 file";
+const GREP_COUNT_FILE: &str = "a.rs: 2";
+const GREP_COUNT_EXCLUDED_TOTAL: &str = "1 matching line in 1 file";
 const GREP_FILES: &[&str] = &["a.rs", "b.toml", "c.md"];
 const MODEL_BYTES: usize = 1024;
 const MODEL_LINES: usize = 8;
@@ -57,6 +62,18 @@ const MARKDOWN_TYPE: &str = "text/markdown; charset=utf-8";
 const MARKDOWN_PAGE: &str = "# Title\n\n<b>kept as sent</b>";
 const ACCEPT_MARKDOWN_FIRST: &str = "accept: text/markdown,";
 const SCRIPTED_PAGE: &[u8] = br#"<style>p{}</style><noscript>enable js</noscript><script type="application/json">{"menu":1}</script><p>body</p>"#;
+const LANDMARK_PAGE: &[u8] =
+    br#"<nav><a href="/">Home</a></nav><main><p>body</p></main><footer>legal</footer>"#;
+const PLAIN_TYPE: &str = "text/plain; charset=utf-8";
+const ONE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const SAVED_PREFIX: &str = "Page saved to ";
+const LAST_HEADING: &str = "## End";
+const READ_LINE_BYTES: usize = 500;
+const OUTLINE_HEADINGS: usize = 100;
+const HEADING_ENTRY: &str = ": #";
+const TOP_HEADING_ENTRY: &str = ": # ";
+const GREP_HINT: &str = "Search it with grep";
+const LEFT_OUT_NOTE: &str = " more headings, grep for '^#' to list them]";
 const LATIN1_E_ACUTE: u8 = 0xe9;
 const BINARY_TYPE: &str = "application/pdf";
 const BINARY_PAYLOAD: &[u8] = b"%PDF-1.7\n\0\x01\x02";
@@ -251,6 +268,20 @@ fn python_grep_preserves_match_and_context_text() {
     assert!(!model_output.contains("needle-end"));
 }
 
+#[test]
+fn grep_tells_the_model_which_lines_it_cut() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grep.txt");
+    fs::write(
+        &path,
+        format!("needle\n{}needle\n", "m".repeat(MODEL_BYTES)),
+    )
+    .unwrap();
+    let model_output = run(&ctx, "grep", json!({ "pattern": "needle", "path": path })).unwrap();
+    assert!(model_output.ends_with(GREP_NOTE_ONE_CUT), "{model_output}");
+}
+
 #[test_case::test_case(3, 1, GREP_NOTE_TWO_LEFT ; "plural")]
 #[test_case::test_case(2, 1, GREP_NOTE_ONE_LEFT ; "singular")]
 #[test_case::test_case(3, 0, GREP_NOTE_TWO_LEFT ; "zero_limit_still_shows_one")]
@@ -264,6 +295,33 @@ fn grep_tells_the_model_what_the_limit_cut(files: usize, limit: i64, expected: &
         "include": "*.{rs,toml,md}", "limit": limit });
     let model_output = run(&ctx, "grep", input).unwrap();
     assert!(model_output.ends_with(expected), "{model_output}");
+}
+
+#[test_case::test_case(false, "needle one" ; "lines")]
+#[test_case::test_case(true, GREP_COUNT_EXCLUDED_TOTAL ; "count")]
+fn grep_exclude_drops_matching_lines(count: bool, expected: &str) {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "needle one\n// needle two\n").unwrap();
+    let input = json!({ "pattern": "needle", "path": dir.path(),
+        "exclude": r"^\s*//", "count": count });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    assert!(model_output.contains(expected), "{model_output}");
+    assert!(!model_output.contains("two"), "{model_output}");
+}
+
+#[test]
+fn grep_count_returns_counts_without_the_matching_lines() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "needle one\nhay\nneedle two\n").unwrap();
+    fs::write(dir.path().join("b.rs"), "hay\n").unwrap();
+    let input = json!({ "pattern": "needle", "path": dir.path(), "count": true });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    let (total, files) = model_output.split_once('\n').unwrap();
+    assert_eq!(total, GREP_COUNT_TOTAL);
+    assert!(files.ends_with(GREP_COUNT_FILE), "{model_output}");
+    assert!(!model_output.contains("needle"), "{model_output}");
 }
 
 #[test]
@@ -560,6 +618,97 @@ fn webfetch_markdown_drops_scripts_and_styles() {
     let output = run(&ctx, "webfetch", json!({ "url": url })).unwrap();
     server.join().unwrap();
     assert_eq!(output.trim(), PAGE_BODY);
+}
+
+#[test_case::test_case("markdown" ; "markdown")]
+#[test_case::test_case("text" ; "text")]
+fn webfetch_keeps_only_the_main_element(format: &str) {
+    let (_registry, _host, ctx) = setup();
+    let (url, server) = serve_once(HTML_TYPE, LANDMARK_PAGE);
+    let output = run(&ctx, "webfetch", json!({ "url": url, "format": format })).unwrap();
+    server.join().unwrap();
+    assert_eq!(output.trim(), PAGE_BODY);
+}
+
+#[test_case::test_case("word ", " " ; "wrapped_at_spaces")]
+#[test_case::test_case("\u{8a9e}", "" ; "cut_between_characters_without_spaces")]
+fn webfetch_saves_a_long_page_and_replies_with_its_outline(word: &str, joiner: &str) {
+    let (_registry, _host, mut ctx) = setup();
+    ctx.session_id = Some(SessionRef::generate());
+    let paragraph = word.repeat(MODEL_BYTES);
+    let page = format!("<h1>Title</h1><p>{paragraph}</p><h2>End</h2><p>{LAST_ITEM}</p>");
+    let (url, server) = serve_once(HTML_TYPE, page.as_bytes());
+    let output = run(&ctx, "webfetch", json!({ "url": url })).unwrap();
+    server.join().unwrap();
+
+    assert!(output.len() < MODEL_BYTES, "{output}");
+    let (path, _) = output
+        .strip_prefix(SAVED_PREFIX)
+        .and_then(|rest| rest.split_once(" ("))
+        .expect(&output);
+    let saved = fs::read_to_string(path).unwrap();
+    let lines: Vec<&str> = saved.lines().collect();
+    assert!(lines.iter().all(|line| line.len() <= READ_LINE_BYTES));
+    assert!(saved.replace('\n', joiner).contains(paragraph.trim()));
+    assert_eq!(lines.last(), Some(&LAST_ITEM));
+    let heading_line: usize = output
+        .lines()
+        .find_map(|line| line.strip_suffix(&format!(": {LAST_HEADING}")))
+        .expect(&output)
+        .parse()
+        .unwrap();
+    assert_eq!(lines[heading_line - 1], LAST_HEADING);
+}
+
+#[test_case::test_case(1, OUTLINE_HEADINGS - 1, 0, 0 => (OUTLINE_HEADINGS, 1, None) ; "every_heading_when_they_fit")]
+#[test_case::test_case(1, OUTLINE_HEADINGS + 5, 0, 0 => (OUTLINE_HEADINGS, 1, Some(6)) ; "a_level_that_overflows_fills_the_rest")]
+#[test_case::test_case(OUTLINE_HEADINGS, 0, 3, 0 => (OUTLINE_HEADINGS, OUTLINE_HEADINGS, Some(3)) ; "deeper_levels_dropped_once_full")]
+#[test_case::test_case(2, 0, 3, 5 => (10, 2, None) ; "a_skipped_level_does_not_stop_the_search")]
+#[test_case::test_case(OUTLINE_HEADINGS + 5, 0, 0, 0 => (OUTLINE_HEADINGS, OUTLINE_HEADINGS, Some(5)) ; "one_level_cut_at_the_cap")]
+fn webfetch_outline_keeps_the_levels_that_fit(
+    h1: usize,
+    h2: usize,
+    h3: usize,
+    h4: usize,
+) -> (usize, usize, Option<usize>) {
+    let (_registry, _host, mut ctx) = setup();
+    ctx.session_id = Some(SessionRef::generate());
+    // Deepest level first, so a cut in page order would lose the top headings.
+    let page: String = [(4, h4), (3, h3), (2, h2), (1, h1)]
+        .iter()
+        .flat_map(|&(level, count)| {
+            (0..count).map(move |n| {
+                format!(
+                    "<h{level}>Part {n}</h{level}><p>{}</p>",
+                    "word ".repeat(MODEL_BYTES)
+                )
+            })
+        })
+        .collect();
+    ctx.config.max_output_bytes = page.len();
+    ctx.config.max_output_lines = OUTLINE_HEADINGS * 2;
+    let (url, server) = serve_once(HTML_TYPE, page.as_bytes());
+    let output = run(&ctx, "webfetch", json!({ "url": url })).unwrap();
+    server.join().unwrap();
+
+    assert!(output.contains(GREP_HINT), "{output}");
+    let shown = |marker: &str| output.lines().filter(|line| line.contains(marker)).count();
+    let left_out = output
+        .lines()
+        .find_map(|line| line.strip_suffix(LEFT_OUT_NOTE))
+        .map(|line| line.trim_start_matches('[').parse().unwrap());
+    (shown(HEADING_ENTRY), shown(TOP_HEADING_ENTRY), left_out)
+}
+
+/// Copying the rest of the line after every cut took minutes at this size.
+#[test]
+fn webfetch_wraps_a_one_line_file_of_megabytes() {
+    let (_registry, _host, mut ctx) = setup();
+    ctx.session_id = Some(SessionRef::generate());
+    let (url, server) = serve_once(PLAIN_TYPE, &vec![b'x'; ONE_LINE_BYTES]);
+    let output = run(&ctx, "webfetch", json!({ "url": url })).unwrap();
+    server.join().unwrap();
+    assert!(output.starts_with(SAVED_PREFIX), "{output}");
 }
 
 #[test]

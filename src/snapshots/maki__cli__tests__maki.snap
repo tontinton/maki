@@ -1,0 +1,119 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+AI coding agent for the terminal
+
+Usage: maki [OPTIONS] [PROMPT] [COMMAND]
+
+Commands:
+  auth      Manage API authentication
+  models    List all available models
+  session   Manage sessions
+  index     Run the index tool on a file to see how it looks like
+  mcp       Manage MCP server authentication
+  update    Update maki to the latest version
+  rollback  Rollback to the previous version
+  acp       Run as an ACP (Agent Client Protocol) server over stdio
+  prompt    Show the rendered system prompt or tool definitions
+  migrate   Data migration utilities
+  trust     Manage projects that may load automatic shared project configuration
+  help      Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [PROMPT]
+          Initial prompt (reads stdin if piped)
+
+Options:
+  -p, --print
+          Non-interactive mode. Runs the prompt and exits. Compatible with Claude Code's --print flag
+
+      --image <PATH>
+          Attach an image to the prompt in --print mode as vision content (repeatable)
+
+  -m, --model <MODEL>
+          Model spec (provider/model-id). Defaults to last used model, then configured default_model, then auto-detected
+
+      --verbose
+          Include full turn-by-turn messages in --print output
+
+  -c, --continue
+          Resume the most recent session in this directory
+
+  -r, --resume <RESUME>
+          Resume a specific session by its ID
+          
+          [aliases: -s, --session]
+
+      --output-format <OUTPUT_FORMAT>
+          Output format for --print mode
+          
+          [default: text]
+          [possible values: text, json, stream-json]
+
+      --input-format <INPUT_FORMAT>
+          Input format (text or stream-json for SDK mode)
+          
+          [default: text]
+          [possible values: text, stream-json]
+
+      --no-commands
+          Skip loading custom commands from .maki/commands, .claude/commands, etc
+
+      --no-plugins
+          Skip user `init.lua` files (global and project) but keep the Lua host and every builtin plugin running, so tools and the default keymap still load. Use this to recover from a broken `init.lua` or keymap override. Only Lua `init.lua` files are affected; `permissions.toml`, custom commands, and env files load as usual
+
+      --no-jit
+          Run plugin Lua on the interpreter with full debug info (no native codegen)
+
+      --yolo
+          Skip all permission prompts (allow everything)
+
+      --trust
+          Load shared project `.maki` config for this run without asking and without recording an answer. For containers and CI, where the state directory is thrown away anyway. Only use it on a project you trust
+
+      --exit-on-done
+          Exit after the agent completes (for automation workflows)
+
+      --allowed-tools <ALLOWED_TOOLS>
+          Pre-approve tools (comma-separated). Accepts PascalCase (Claude Code) or snake_case
+          
+          [alias: --allowedTools]
+
+      --disallowed-tools <DISALLOWED_TOOLS>
+          Disallowed tools (comma-separated)
+          
+          [alias: --disallowedTools]
+
+      --session-id <SESSION_ID>
+          Write this run under a chosen session ID, unless one already exists there
+
+      --fork-session
+          Fork the loaded session under a new ID
+
+      --max-turns <MAX_TURNS>
+          Maximum number of agent turns
+
+      --max-budget-usd <USD>
+          Stop once the session has spent this many USD
+
+      --system-prompt <SYSTEM_PROMPT>
+          Replace the main agent's system prompt
+
+      --append-system-prompt <APPEND_SYSTEM_PROMPT>
+          Append text to the main agent's system prompt
+
+      --permission-mode <PERMISSION_MODE>
+          Permission mode for SDK
+
+      --include-partial-messages
+          Include partial streaming messages in SDK output
+
+      --background-timeout <SECS>
+          How long --print, SDK mode and --exit-on-done stay up for background tasks once their input ends. Each result that comes back in time wakes the model for another turn. Tasks still running after this are stopped. Unset: --print and SDK mode run with background tasks off, so every tool call blocks until it finishes and a result means the work is done, while --exit-on-done waits 600. 0 turns them off for ACP as well. At most a week
+
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version

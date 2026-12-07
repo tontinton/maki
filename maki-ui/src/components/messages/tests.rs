@@ -1048,6 +1048,70 @@ fn tool_start_upgrades_pending_in_place() {
     assert_eq!(panel.messages[0].annotation.as_deref(), Some("note"));
 }
 
+fn chat_item(
+    id: &str,
+    label: &str,
+    title: &str,
+    status: ChatItemStatus,
+    detail: Option<&str>,
+) -> ChatItem {
+    ChatItem {
+        id: id.into(),
+        label: label.into(),
+        title: title.into(),
+        status,
+        detail: detail.map(str::to_owned),
+    }
+}
+
+/// A closing call carries the label and, without a detail, the new title, so a
+/// finished row never keeps its stale progress text or its old label.
+#[test]
+fn a_closed_plugin_item_updates_label_and_text() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.plugin_item_start(&chat_item(
+        "job-1",
+        "monitor",
+        "cargo test",
+        ChatItemStatus::Running,
+        None,
+    ));
+    panel.plugin_item_finish(&chat_item(
+        "job-1",
+        "ci",
+        "cargo test done",
+        ChatItemStatus::Done,
+        None,
+    ));
+
+    assert_eq!(panel.messages.len(), 1);
+    let DisplayRole::PluginItem(role) = &panel.messages[0].role else {
+        panic!("expected a plugin item row");
+    };
+    assert_eq!(role.status, ChatItemStatus::Done);
+    assert_eq!(&*role.name, "ci", "the label follows the closing call");
+    assert_eq!(
+        panel.messages[0].text, "cargo test done",
+        "the title replaces the progress text without a detail"
+    );
+
+    panel.plugin_item_finish(&chat_item(
+        "job-1",
+        "ci",
+        "cargo test done",
+        ChatItemStatus::Failed,
+        Some("exit 1"),
+    ));
+    let DisplayRole::PluginItem(role) = &panel.messages[0].role else {
+        panic!("expected a plugin item row");
+    };
+    assert_eq!(role.status, ChatItemStatus::Failed);
+    assert_eq!(
+        panel.messages[0].text, "exit 1",
+        "a detail wins over the title"
+    );
+}
+
 #[test]
 fn stream_reset_clears_streaming_and_fails_tools() {
     let mut panel = panel_with_tools(&[("t1", "bash")]);
@@ -2095,6 +2159,57 @@ fn superseded_rebake_reply_is_dropped() {
 fn test_event_sender() -> maki_agent::EventSender {
     let (tx, _rx) = unbounded_channel();
     maki_agent::EventSender::new(tx, 0)
+}
+
+fn drain_restore_ids(probe: &maki_lua::test_support::RequestProbe) -> Vec<String> {
+    std::iter::from_fn(|| probe.try_recv_restore_item())
+        .map(|item| item.tool_use_id)
+        .collect()
+}
+
+/// A loaded transcript restores the screen it opens on, and every other call
+/// once it nears the viewport, so how long a load takes never depends on how
+/// many calls the session made.
+#[test]
+fn loaded_restores_wait_until_their_call_nears_the_viewport() {
+    const CALLS: usize = VIEW_HEIGHT as usize * 8;
+
+    let (eh, probe) = maki_lua::test_support::probed_event_handle();
+    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_restore_channel(Some(test_event_sender()));
+    let ids: Vec<String> = (0..CALLS).map(|i| format!("t{i}")).collect();
+    for id in &ids {
+        let mut ev = start(id, BASH_TOOL_NAME);
+        ev.raw_input = Some(serde_json::json!({ "command": "true" }));
+        panel.tool_start(ev);
+        panel.tool_done(done(id));
+    }
+    panel.load_messages(panel.messages.clone());
+    let (first, last) = (&ids[0], &ids[CALLS - 1]);
+
+    panel.request_restores();
+    let mut sent = drain_restore_ids(&probe);
+    assert!(
+        sent.contains(last),
+        "the screen a chat opens on goes at once"
+    );
+
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    sent.extend(drain_restore_ids(&probe));
+    assert!(!sent.contains(first), "the top is far off screen");
+
+    panel.scroll_to_top();
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    sent.extend(drain_restore_ids(&probe));
+    assert!(
+        sent.contains(first),
+        "scrolling up restores what comes into view"
+    );
+    assert_eq!(
+        sent.iter().collect::<HashSet<_>>().len(),
+        sent.len(),
+        "a call is restored once"
+    );
 }
 
 const RAW_INPUT_SET_MSG: &str = "tool_raw_input must be set from event payload";
@@ -3423,7 +3538,7 @@ fn scrollbar_sits_on_the_theme_window_background() {
     terminal
         .draw(|f| {
             ratatui::widgets::Widget::render(
-                ratatui::widgets::Block::default()
+                ratatui::widgets::Block::new()
                     .style(ratatui::style::Style::new().bg(crate::theme::current().background)),
                 f.area(),
                 f.buffer_mut(),

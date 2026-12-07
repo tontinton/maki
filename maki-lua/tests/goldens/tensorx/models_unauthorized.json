@@ -4,11 +4,11 @@
   },
   "script": [
     {
-      "status": 401,
+      "body": "{\"error\":{\"message\":\"Authentication Error, Invalid proxy server token passed.\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}",
       "headers": {
         "content-type": "application/json"
       },
-      "body": "{\"error\":{\"message\":\"Authentication Error, Invalid proxy server token passed.\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}"
+      "status": 401
     }
   ],
   "expected": {
@@ -27,7 +27,7 @@
           "user-agent": "<volatile>"
         },
         "method": "GET",
-        "path": "/v1/model/info"
+        "path": "/v1/models"
       }
     ]
   }

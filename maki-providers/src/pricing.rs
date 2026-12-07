@@ -182,7 +182,7 @@ pub fn settle_session(
     fast: bool,
 ) -> Option<f64> {
     if by_model.is_empty() && *total != TokenUsage::default() {
-        by_model.insert(current.id.clone(), total.billed(None));
+        by_model.insert(current.spec(), total.billed(None));
     }
     for (id, usage) in by_model.iter_mut() {
         usage.cost = model_cost(id, usage, current, fast);
@@ -194,19 +194,20 @@ pub fn settle_session(
 }
 
 /// One model's slice of [`settle_session`], as `/usage` breaks it down per row.
-/// Usage is keyed by bare model id, so resolving it needs the session's
-/// provider put back in front.
+/// Rows are keyed by the `provider/id` spec; rows written before spec keys
+/// were re-keyed at session load, so pricing never sees a bare id except one
+/// equal to the current model's.
 pub fn model_cost(id: &str, usage: &StoredTokenUsage, current: &Model, fast: bool) -> Option<f64> {
     if let Some(cost) = usage.cost {
         return Some(cost);
     }
-    if id == current.id {
+    // The row the session runs on now prices off the live model, so its tier
+    // overrides and `fast` flag apply; `from_spec` would miss both. A row
+    // under another provider resolves through the registry.
+    if id == current.spec() || id == current.id {
         return current.list_cost(&(*usage).into(), fast);
     }
-    Model::from_spec(id)
-        .or_else(|_| Model::from_spec(&format!("{}/{}", current.provider, id)))
-        .ok()?
-        .list_cost(&(*usage).into(), fast)
+    Model::from_spec(id).ok()?.list_cost(&(*usage).into(), fast)
 }
 
 #[cfg(test)]
@@ -442,9 +443,10 @@ mod tests {
     }
 
     /// The sibling is priced differently on purpose, so passing here cannot be
-    /// `current`'s rates leaking through.
+    /// `current`'s rates leaking through. A row under another spec resolves
+    /// through the registry, not the live model.
     #[test]
-    fn bare_ids_resolve_against_the_current_provider() {
+    fn other_specs_resolve_through_the_registry() {
         let current = Model::from_spec(CURATED_SPEC).unwrap();
         let sibling_id = ProviderRegistry::for_slug(&current.provider)
             .expect("a builtin provider")
@@ -455,10 +457,11 @@ mod tests {
                     .then_some(e.prefixes[0].as_str())
             })
             .expect("a sibling model the table prices differently");
-        let sibling = Model::from_spec(&format!("{}/{sibling_id}", current.provider)).unwrap();
+        let sibling_spec = format!("{}/{}", current.provider, sibling_id);
+        let sibling = Model::from_spec(&sibling_spec).unwrap();
         let usage = stored(None);
 
-        let cost = model_cost(sibling_id, &usage, &current, false);
+        let cost = model_cost(&sibling_spec, &usage, &current, false);
         assert_eq!(cost, sibling.list_cost(&usage.into(), false));
         assert_ne!(cost, current.list_cost(&usage.into(), false));
     }

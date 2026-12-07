@@ -268,7 +268,7 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// `"AutoCompacting"`, `"CompactionDone"`, `"PlanReady"`, `"SessionReset"`, `"SessionEnd"`,
 /// `"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionTitleChanged"`,
 /// `"SessionCwdChanged"`, `"TaskStatusChanged"`, `"TaskStopped"`, `"TaskFocusChanged"`, `"ModelChanged"`, `"InputChanged"`,
-/// `"ModeChanged"` and `"FileIndexReady"`. Plugins can also fire their own
+/// `"ModeChanged"`, `"FileIndexReady"`, `"JobStart"` and `"JobExit"`. Plugins can also fire their own
 /// events with `exec_autocmds`.
 ///
 /// Every host event carries `data.session_id` except `"FileIndexReady"`,
@@ -307,13 +307,18 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// - `"CompactionDone"`: `data.context_size_before`,
 ///   `data.context_size_after`, `data.context_window`, and `data.summary`,
 ///   the text that replaced the history.
-/// - `"PlanReady"`: `data.path`, the absolute path of the plan file the
-///   agent just wrote. Fires once per draft. Plan state is per session, so
-///   pass `data.session_id` to `maki.plan.read`.
+/// - `"PlanReady"`: `data.path`, the absolute path of the plan file shown
+///   for review. Fires each time a changed plan is shown, see
+///   `maki.plan.read`. Plan state is per session, so pass `data.session_id`
+///   to `maki.plan.read`.
 /// - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
 ///   first focus at startup.
 /// - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,
-///   or `"idle"`), `data.title`, and `data.focused` (boolean). A session
+///   or `"idle"`), `data.title` and `data.focused` (boolean). A
+///   `"needs_input"` session also has `data.attention`, as in
+///   `maki.session.live()`. It fires when `status` or `attention` changes.
+///   So a permission prompt for another tool fires again with the same
+///   `"needs_input"`, and a prompt that reads the same does not. A session
 ///   stays `"working"` while a background task it waits on still runs.
 /// - `"SessionTitleChanged"`: `data.title` and `data.focused` (boolean),
 ///   when the title changes (rename or auto-generation).
@@ -338,6 +343,12 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// - `"ModelChanged"`: `data.model` in the shape `maki.model.get` returns,
 ///   plus `data.previous_spec`. Picking the model already in use stays
 ///   quiet, and so does startup.
+/// - `"JobStart"`, `"JobExit"`: session-owned jobs (`scope = { session =
+///   ... }`) only. Both carry `data.id`, `data.plugin` and `data.shared`,
+///   true only for jobs other plugins may list. `"JobStart"` adds
+///   `data.name` and `data.command`; `"JobExit"` adds `data.exit_code` and
+///   fires when a job ends on its own as well as when it is killed.
+///   A killed job exits with `-1`, and an unnamed job has no `data.name`.
 /// - `"InputChanged"`: `data.text`, `data.cursor`, `data.anchor`,
 ///   `data.version` and `data.session_id`, as
 ///   [`maki.ui.input`](#maki-ui-input) reports them. `data.cursor_only` is

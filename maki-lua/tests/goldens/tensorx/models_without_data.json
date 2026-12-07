@@ -4,11 +4,11 @@
   },
   "script": [
     {
-      "status": 200,
+      "body": "{\"object\":\"list\"}",
       "headers": {
         "content-type": "application/json"
       },
-      "body": "{\"object\":\"list\"}"
+      "status": 200
     }
   ],
   "expected": {
@@ -26,7 +26,7 @@
           "user-agent": "<volatile>"
         },
         "method": "GET",
-        "path": "/v1/model/info"
+        "path": "/v1/models"
       }
     ]
   }

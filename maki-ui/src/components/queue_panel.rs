@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 
 const ELLIPSIS: &str = "...";
 const QUEUE_LABEL: &str = " Queue ";
@@ -50,8 +50,7 @@ pub fn view(frame: &mut Frame, area: Rect, entries: &[QueueEntry], focus: Option
         })
         .collect();
 
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(if focus.is_some() {
             theme::current().queue_delete
@@ -102,6 +101,8 @@ fn truncate_line(
 mod tests {
     use super::*;
 
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use test_case::test_case;
 
     #[test]
@@ -109,6 +110,21 @@ mod tests {
         assert_eq!(height(0), 0);
         assert_eq!(height(1), 3);
         assert_eq!(height(3), 5);
+    }
+
+    #[test_case(None,    "queue_panel"         ; "nothing_focused")]
+    #[test_case(Some(1), "queue_panel_focused" ; "second_entry_focused")]
+    fn panel_layout(focus: Option<usize>, snapshot: &str) {
+        let entries =
+            ["first prompt", "a second prompt that runs past the panel"].map(|text| QueueEntry {
+                text: Cow::Borrowed(text),
+                color: ratatui::style::Color::Blue,
+            });
+        let mut terminal = Terminal::new(TestBackend::new(36, height(entries.len()))).unwrap();
+        terminal
+            .draw(|frame| view(frame, frame.area(), &entries, focus))
+            .unwrap();
+        insta::assert_snapshot!(snapshot, terminal.backend());
     }
 
     const HINT: (&str, &str, &str) = (" - hint", "", "");

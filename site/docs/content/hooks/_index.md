@@ -144,7 +144,8 @@ from fields, like `read` or `edit`, are excluded, because prose edited underneat
 would disagree with the display. So are tools whose result carries structured
 state saved with the session, like `batch` or `question`. That state is what gets
 re-rendered on restore, so a value redacted in the text would come back after a
-restart.
+restart. A result with images beside its text, like an MCP screenshot, fires
+on the text. A denial drops the images, and a replacement keeps them.
 
 ### Asking the user
 
@@ -387,8 +388,9 @@ Before summarizing, maki replaces older tool results with a placeholder so the
 summarizer reads the recent ones in full. This slot picks which ones.
 
 `results` lists every tool result, oldest first, as
-`{ index, tool, input, bytes, text }`, with `text` cut to 4 KB. `index` is the
-position in `results`. `budget` is how many bytes of results maki keeps in full,
+`{ index, tool, input, bytes, text, is_error }`, with `text` cut to 4 KB. `index`
+is the position in `results`, and `is_error` is true when the tool call failed.
+`budget` is how many bytes of results maki keeps in full,
 and `collapse` holds the indexes it picked. Set `collapse` to replace that pick.
 This layer keeps every `todo_write` result:
 

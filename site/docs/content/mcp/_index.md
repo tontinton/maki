@@ -78,7 +78,7 @@ Maki checks certificates against the operating system's trust store, so a CA tha
 | `oauth` | table | | HTTP only: OAuth client (optional `client_id`, optional `client_secret`, optional `callback_port`, optional `callback_path`, optional `callback_hostname`, optional `callback_scheme`) |
 | `ca_file` | path | | HTTP only. PEM bundle that replaces the default CAs for this server and its OAuth |
 | `timeout` | u64 | 30000 | Milliseconds to wait per request (that is, for each tool call to complete). Not capped |
-| `startup_timeout` | u64 | 30000 | Milliseconds to wait at startup, both to connect and to list tools and prompts. Not capped |
+| `startup_timeout` | u64 | `timeout` | Milliseconds to wait at startup, both to connect and to list tools and prompts. Not capped |
 | `enabled` | bool | true | |
 | `always_load` | bool | false | Skip tool search, load all tools upfront |
 
@@ -156,6 +156,12 @@ always_load = true
 ```
 
 Good for small servers you rely on every turn. On a big server it defeats the point: every definition is back in your context on every request.
+
+## Tool results
+
+Text and embedded text resources reach the model as they are. An image in PNG, JPEG, GIF or WebP reaches it as an image, and the result text has an `[image]` line in its place. Other binary content, such as audio, leaves a line like `[audio/wav omitted]`.
+
+A call made from `code_execution` or `batch` returns the text alone, with a note that the image was left out. Call the tool directly to see it.
 
 ## Naming and namespacing
 

@@ -14,7 +14,7 @@ use crate::theme;
 use maki_providers::format_tokens;
 use notify::{Config, Error, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -73,6 +73,7 @@ pub struct StatusBarContext<'a> {
     /// with no `.maki` at all.
     pub restricted: bool,
     pub yolo: bool,
+    pub plugin_segments: Vec<(String, String)>,
 }
 
 pub struct StatusBar {
@@ -235,11 +236,12 @@ impl StatusBar {
         let mut right_spans = Vec::new();
 
         // A flash answers what the user just did, while the path and the
-        // model sit there all day. So they shrink to make room for it.
+        // model sit there all day. So they shrink to make room for it, one
+        // space away, or a cut path reads like the end of the message.
         let flash_span = self
             .flash
             .as_ref()
-            .map(|(msg, _)| Span::styled(format!(" {msg}"), theme::current().status_notice));
+            .map(|(msg, _)| Span::styled(format!(" {msg} "), theme::current().status_notice));
 
         // An error takes the whole bar over. The label saying the agent
         // approves everything has to survive that, so it is built out here
@@ -280,6 +282,12 @@ impl StatusBar {
                 }
                 if ctx.restricted {
                     rest_spans.push(Span::styled(RESTRICTED_LABEL, theme::current().status_dim));
+                }
+                for (text, style) in &ctx.plugin_segments {
+                    rest_spans.push(Span::styled(
+                        format!(" [{text}]"),
+                        theme::style_by_name(style),
+                    ));
                 }
                 rest_spans.extend(yolo_span);
 
@@ -341,7 +349,7 @@ impl StatusBar {
 
         frame.render_widget(Paragraph::new(Line::from(left_spans)), left_area);
         frame.render_widget(
-            Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+            Paragraph::new(Line::from(right_spans)).right_aligned(),
             right_area,
         );
     }
@@ -535,6 +543,7 @@ mod tests {
             workflow: false,
             restricted: false,
             yolo,
+            plugin_segments: Vec::new(),
         }
     }
 
@@ -548,6 +557,15 @@ mod tests {
         ctx.restricted = restricted;
 
         draw(&ctx).contains(RESTRICTED_LABEL.trim())
+    }
+
+    #[test]
+    fn plugin_segments_render_with_their_style() {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.plugin_segments = vec![("2 running".into(), "error".into())];
+
+        let text = draw(&ctx);
+        assert!(text.contains("[2 running]"), "{text}");
     }
 
     /// The sigma is the whole session's bill, and only the session can hand it
@@ -590,7 +608,7 @@ mod tests {
 
         let text = draw_bar(&bar, &context(&Status::Idle, None, false, false));
 
-        assert!(text.contains(LONG_FLASH), "{text}");
+        assert!(text.contains(&format!("{LONG_FLASH} ")), "{text}");
     }
 
     #[test]

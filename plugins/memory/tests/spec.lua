@@ -9,12 +9,15 @@ local extract_tags = h.extract_tags
 local tags_for_file = h.tags_for_file
 local format_tag_line = h.format_tag_line
 local encode_frontmatter = h.encode_frontmatter
+local take_frontmatter = h.take_frontmatter
 local format_list = h.format_list
 local format_read = h.format_read
+local format_read_entry = h.format_read_entry
 local cap_read_output = h.cap_read_output
 local validate_write_tags = h.validate_write_tags
 local validate_write_size = h.validate_write_size
 local validate_input = h.validate_input
+local append_note = h.append_note
 
 local NO_MATCH_MSG = "no memory files matched any of the given tags; use `list` to see available tags"
 local FULL_CTX = {
@@ -287,17 +290,20 @@ case("parse_frontmatter_falls_back_to_whole_content", function()
     "Just content",
     "---\ntags:\n  - a\nbody without close",
     "---\n---\nbody",
+    "---\n\n---\nbody",
+    "---\nhello world\n---\nbody",
+    "---\n- a\n- b\n---\nbody",
   }
   for _, input in ipairs(inputs) do
     local fm, body = parse_frontmatter(input)
-    eq(body, input, "invalid frontmatter keeps content intact: " .. ("%q"):format(input:sub(1, 24)))
+    eq(body, input, "a block that is not metadata keeps content intact: " .. ("%q"):format(input:sub(1, 24)))
     eq(next(fm), nil)
   end
 end)
 
 case("parse_frontmatter_malformed_yaml_keeps_body", function()
   local fm, body = parse_frontmatter("---\ntags: [unterminated\n---\nbody")
-  eq(body, "body", "body survives a YAML decode failure")
+  eq(body, "---\ntags: [unterminated\n---\nbody", "undecodable metadata stays visible instead of vanishing")
   eq(extract_tags(fm), nil)
 end)
 
@@ -327,6 +333,22 @@ case("tags_for_file_uses_frontmatter", function()
   eq(#tags, 2)
   eq(tags[1], "architecture")
   eq(tags[2], "rust")
+end)
+
+case("tags_for_file_finds_tags_behind_a_dead_header", function()
+  local tags = tags_for_file("a.md", "---\ntags: {}\n---\n---\ntags: [git]\n---\nbody")
+  eq(tags[1], "git", "a note written with two headers is indexed by its real tags")
+end)
+
+case("tags_for_file_does_not_index_a_leading_divider", function()
+  local tags = tags_for_file("n.md", "---\n# Section\n---\nbody")
+  eq(tags[1], "n", "a Markdown divider is body, so the note keeps its stem tag")
+end)
+
+case("read_keeps_a_divider_followed_by_a_bullet_list", function()
+  local note = "---\n- one\n- two\n---\nrest"
+  eq(tags_for_file("n.md", note)[1], "n", "a list between fences is not metadata")
+  assert(format_read_entry("n.md", 30, note):find("- one\n- two", 1, true), "the list survives read")
 end)
 
 case("tags_for_file_stem_fallbacks", function()
@@ -509,6 +531,56 @@ case("encode_frontmatter_round_trips", function()
   eq(extract_tags(parse_frontmatter(encode_frontmatter({}) .. "body")), nil, "empty tags round-trip to stem fallback")
 end)
 
+case("encode_frontmatter_is_absent_without_tags", function()
+  eq(encode_frontmatter({}), "", "no frontmatter beats an empty tags mapping")
+end)
+
+case("take_frontmatter_recovers_included_tags", function()
+  local tags, body, stripped = take_frontmatter("---\ntags: [gotchas, rust]\n---\n\n# Guard\n\nbody")
+  eq(stripped, true)
+  eq(tags[1], "gotchas")
+  eq(tags[2], "rust")
+  eq(body, "# Guard\n\nbody")
+end)
+
+case("take_frontmatter_heals_a_doubled_block", function()
+  local tags, body = take_frontmatter("---\ntags: {}\n---\n---\ntags: [Git]\n---\nbody")
+  eq(tags[1], "git", "the empty block hid the real one behind the first closing fence")
+  eq(body, "body")
+end)
+
+case("take_frontmatter_strips_tags_without_adopting_other_keys", function()
+  local tags, body, stripped = take_frontmatter("---\ntitle: x\n---\nbody")
+  eq(stripped, true, "tagless frontmatter would still bury the real block")
+  eq(tags, nil)
+  eq(body, "body")
+end)
+
+case("take_frontmatter_leaves_plain_bodies_alone", function()
+  local vectors = {
+    { "plain body", "plain body" },
+    { "---\nhello world\n---\nx", "---\nhello world\n---\nx" },
+    { "---\n\n---\nbody", "---\n\n---\nbody" },
+    { "---\n- one\n- two\n---\nrest", "---\n- one\n- two\n---\nrest" },
+    { "body\n---\ntags: [late]\n---", "body\n---\ntags: [late]\n---" },
+  }
+  for _, v in ipairs(vectors) do
+    local tags, body, stripped = take_frontmatter(v[1])
+    eq(stripped, false, v[1])
+    eq(tags, nil, v[1])
+    eq(body, v[2], v[1])
+  end
+end)
+
+case("format_read_entry_peels_a_dead_header_and_keeps_a_divider", function()
+  local doubled = format_read_entry("a.md", 60, "---\ntags: {}\n---\n---\ntags: [git]\n---\nbody")
+  assert(doubled:find("^a%.md %(60 bytes%) %[git%]"), "the real tags headline a legacy note")
+  eq(doubled:match("\n\n(.*)$"), "body", "both headers are gone from the body")
+
+  local divider = format_read_entry("n.md", 30, "---\n# Section\n---\nbody")
+  assert(divider:find("---\n# Section", 1, true), "read keeps the section a note opens with")
+end)
+
 case_tmp("format_read_union_headers_and_no_match", function(dir)
   write_mem(dir, "a.md", { "auth" }, "A body")
   write_mem(dir, "b.md", { "sessions" }, "B body")
@@ -602,6 +674,7 @@ case("validate_input", function()
     { command = "read", path = "a.md" },
     { command = "write", path = "a.md", content = "x" },
     { command = "write", path = "a.md", content = "x", tags = {} },
+    { command = "append", path = "a.md", content = "x" },
     { command = "delete", path = "a.md" },
   }
   for i, input in ipairs(ok_inputs) do
@@ -615,12 +688,73 @@ case("validate_input", function()
     { { command = "read", tags = "auth" }, "must be an array" },
     { { command = "write" }, "path" },
     { { command = "write", path = "a.md" }, "content" },
+    { { command = "append" }, "path" },
+    { { command = "append", path = "a.md" }, "content" },
     { { command = "delete" }, "path" },
   }
   for _, v in ipairs(bad) do
     local err = validate_input(v[1])
     assert(err and err:find(v[2]), "expected error matching '" .. v[2] .. "', got: " .. tostring(err))
   end
+end)
+
+local ONE_TAG = encode_frontmatter({ "auth" })
+
+case_tmp("append_note_creates_a_note_then_adds_to_it", function(dir)
+  local res, err = append_note(dir, "log.md", "## first\n", { "auth" })
+  eq(err, nil, "create")
+  assert(res.llm_output:find("^appended log%.md %(created, %d+ bytes; tags: auth%)"), res.llm_output)
+
+  res, err = append_note(dir, "log.md", "## second\n")
+  eq(err, nil, "append")
+  assert(res.llm_output:find("^appended log%.md %(now %d+ bytes; tags: auth%)"), res.llm_output)
+
+  eq(
+    maki.fs.read(maki.fs.joinpath(dir, "log.md")),
+    ONE_TAG .. "## first\n## second\n",
+    "one header, both bodies in order"
+  )
+end)
+
+case_tmp("append_note_keeps_the_header_of_an_existing_note", function(dir)
+  write_mem(dir, "log.md", { "auth" }, "one\n")
+  local res = append_note(dir, "log.md", "two\n", { "sessions" })
+  assert(res.llm_output:find("kept the tags", 1, true), res.llm_output)
+  eq(maki.fs.read(maki.fs.joinpath(dir, "log.md")), ONE_TAG .. "one\ntwo\n", "retagging is write's")
+end)
+
+case_tmp("append_note_peels_a_frontmatter_block_off_content", function(dir)
+  write_mem(dir, "log.md", { "auth" }, "one\n")
+  local res = append_note(dir, "log.md", "---\ntags:\n  - net\n---\ntwo\n")
+  assert(res.llm_output:find("kept the tags", 1, true), res.llm_output)
+  eq(maki.fs.read(maki.fs.joinpath(dir, "log.md")), ONE_TAG .. "one\ntwo\n", "the inline header never reaches the body")
+end)
+
+case_tmp("append_note_lands_the_delta_on_a_line_of_its_own", function(dir)
+  -- `write` trims the body it stores, so this note has no closing newline.
+  maki.fs.write(maki.fs.joinpath(dir, "log.md"), ONE_TAG .. "one")
+  append_note(dir, "log.md", "two")
+  eq(maki.fs.read(maki.fs.joinpath(dir, "log.md")), ONE_TAG .. "one\ntwo\n", "both newlines were added")
+end)
+
+case_tmp("append_note_refuses_deltas_that_would_outgrow_the_read_cap", function(dir)
+  local seed = string.rep("x", h.MAX_FILE_BYTES - 2)
+  maki.fs.write(maki.fs.joinpath(dir, "big.md"), seed)
+  local res, err = append_note(dir, "big.md", "more\n")
+  assert(res == nil, "an over-cap append must not report success")
+  assert(err:find("over the " .. h.MAX_FILE_BYTES .. " byte cap", 1, true), err)
+  assert(err:find("condense it with `write`", 1, true), err)
+  eq(maki.fs.read(maki.fs.joinpath(dir, "big.md")), seed, "the note is left unchanged")
+end)
+
+case_tmp("append_note_refuses_any_delta_on_a_note_already_over_the_cap", function(dir)
+  -- The unknown-command hint sends models to `edit`, so a note can end up over
+  -- the cap without ever going through `write`.
+  local seed = string.rep("x", h.MAX_FILE_BYTES + 100)
+  maki.fs.write(maki.fs.joinpath(dir, "fat.md"), seed)
+  local res, err = append_note(dir, "fat.md", "one")
+  assert(res == nil and err:find("byte cap", 1, true), "even one byte is refused: " .. tostring(err))
+  eq(maki.fs.read(maki.fs.joinpath(dir, "fat.md")), seed, "the note is left unchanged")
 end)
 
 case("unknown_command_points_at_the_edit_tool", function()

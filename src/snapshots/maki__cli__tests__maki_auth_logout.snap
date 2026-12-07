@@ -1,0 +1,15 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Remove stored credentials for a provider
+
+Usage: maki auth logout <PROVIDER>
+
+Arguments:
+  <PROVIDER>
+          Provider slug (e.g. openai, xai)
+
+Options:
+  -h, --help
+          Print help

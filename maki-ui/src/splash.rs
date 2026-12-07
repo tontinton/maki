@@ -409,7 +409,7 @@ impl Splash {
         let theme = theme::current();
         let bg = theme.background;
 
-        let logo_x = area.x + (area.width.saturating_sub(LOGO.len() as u16)) / 2;
+        let logo_x = centred_x(area, LOGO.len() as u16);
         let alpha =
             LOGO_ALPHA * ease_out_cubic(((t - LOGO_DELAY) / LOGO_RAMP).clamp(0.0, 1.0)) * fade;
         let lifted = match accent {
@@ -438,7 +438,7 @@ impl Splash {
         let bg = theme.background;
 
         let total_width: u16 = HELP_SEGMENTS.iter().map(|(s, _)| s.len() as u16).sum();
-        let x_start = area.x + area.width.saturating_sub(total_width) / 2;
+        let x_start = centred_x(area, total_width);
 
         let segments: Vec<_> = HELP_SEGMENTS
             .iter()
@@ -475,7 +475,7 @@ impl Splash {
         let tip_fg = theme.todo_in_progress.fg.unwrap_or(Color::Yellow);
 
         let total_width = (5 + label.len() + 1 + desc.len()) as u16;
-        let x_start = area.x + area.width.saturating_sub(total_width) / 2;
+        let x_start = centred_x(area, total_width);
 
         let segments: &[(&str, Style)] = &[
             (
@@ -489,6 +489,10 @@ impl Splash {
 
         render_segments(area, buf, tip_y, x_start, segments);
     }
+}
+
+fn centred_x(area: Rect, width: u16) -> u16 {
+    area.x + area.width.saturating_sub(width) / 2
 }
 
 fn pick_tip(seed: usize, lua_commands: &[LuaCommandInfo]) -> Option<&'static Tip> {
@@ -529,7 +533,7 @@ fn render_centered_faded(
     let theme = theme::current();
     let bg = theme.background;
     let style = faded_style(theme.foreground, bg, intensity * fade);
-    let x_start = area.x + area.width.saturating_sub(text.chars().count() as u16) / 2;
+    let x_start = centred_x(area, text.chars().count() as u16);
     render_segments(area, buf, y, x_start, &[(text, style)]);
 }
 
@@ -634,6 +638,24 @@ mod tests {
         let mut buf = Buffer::empty(area);
         splash.render(area, &mut buf, Color::Blue, &[]);
         buffer_text(&buf)
+    }
+
+    /// The top row is left out: it carries the crate version.
+    #[test_case(60, 15, "splash_even_margins" ; "even_margins")]
+    #[test_case(61, 16, "splash_odd_margins"  ; "odd_margins")]
+    fn still_splash_layout(width: u16, height: u16, snapshot: &str) {
+        let mut splash = Splash::new(false);
+        splash.tip_seed = 0;
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        splash.render(area, &mut buf, Color::Blue, &[]);
+
+        let rows: Vec<String> = area
+            .rows()
+            .skip(1)
+            .map(|row| row.positions().map(|p| buf[p].symbol()).collect())
+            .collect();
+        insta::assert_snapshot!(snapshot, rows.join("\n"));
     }
 
     #[test_case(false ; "hidden_while_its_plugin_is_disabled")]

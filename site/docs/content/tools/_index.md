@@ -47,7 +47,7 @@ Read a file. Returns contents with line numbers (1-indexed).
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
-| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the first line. Negative counts from the end: -20 starts at the 20th line from the end. |
+| `offset` | integer | no | Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end. |
 | `path` | string | yes | Absolute path to the file |
 
 ### `write` {#write}
@@ -89,13 +89,14 @@ Prefer this over edit when making multiple changes to the same file.
 
 ### `edit_lines` {#edit_lines}
 
-Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. Do not use with the batch tool.
+Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. `expect` is the current text of line `start`: line numbers from before your last edit of the file are stale, and a mismatch refuses the edit. Do not use with the batch tool.
 
 **Permission:** `fs_write`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `end` | integer | yes | Last line, inclusive |
+| `expect` | string | yes | Current text of line `start`, indentation optional |
 | `new_string` | string | yes | Replacement text |
 | `path` | string | yes | Absolute path to the file |
 | `start` | integer | yes | First line (1-indexed) |
@@ -133,7 +134,9 @@ Search file contents using regex.
 |-----------|------|----------|---------|-------------|
 | `context_after` | integer | no |  | Context lines after match |
 | `context_before` | integer | no |  | Context lines before match |
-| `include` | string | no |  | File glob filter (e.g. *.c) |
+| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
+| `exclude` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
+| `include` | string | no |  | File glob filter (e.g. *.c, or !**/tests/** to leave files out) |
 | `limit` | integer | no |  | Max match groups to return |
 | `path` | string | no | cwd | Directory to search in |
 | `pattern` | string | yes |  | Regex pattern |
@@ -254,10 +257,10 @@ Persistent, project-scoped scratchpad for learnings, patterns, decisions, and go
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create/overwrite `path` with `content`; optional `tags`.<br>- `delete`: `path`. |
-| `content` | string | no | Body for write (frontmatter added automatically). |
+| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create/overwrite `path` with `content`; optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.<br>- `delete`: `path`. |
+| `content` | string | no | Body for write or append. Tags go in `tags`. Never include frontmatter. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
-| `tags` | array | no | snake_case tags. Filter for list/read; assigned on write (defaults to filename stem). |
+| `tags` | array | no | snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem). |
 
 ### `skill` {#skill}
 

@@ -19,6 +19,7 @@ use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
 const BASH_SRC: &str = include_str!("../../plugins/bash/init.lua");
+const FILE_TOOL_NOTE: &str = "[Use dedicated tools for files, not bash: the read tool instead of cat. The command still ran.]";
 const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
 /// The bash restore cases all run `echo`, and their output `hi` does not contain it.
 const COMMAND_WORD: &str = "echo";
@@ -223,6 +224,8 @@ fn read_restore_keeps_nearby_comment_colors_with_large_context(ending: &str) {
 #[test_case(None, "cd src && echo hi", "in src" ; "undescribed_past_a_cd")]
 #[test_case(Some("print hi"), "cd src && echo hi", "print hi in src" ; "described_past_a_cd")]
 #[test_case(Some("echo hi"), "cd src && echo hi", "in src" ; "described_by_its_command_past_a_cd")]
+#[test_case(Some("print hi"), "cd src 2>/dev/null && echo hi", "print hi" ; "no_dir_for_a_refused_cd_hint")]
+#[test_case(Some("print hi"), r"cd C:\src && echo hi", "print hi in C:\\src" ; "windows_drive_cd_keeps_its_dir")]
 fn bash_restore_titles_a_call_and_shows_its_command(
     description: Option<&str>,
     command: &str,
@@ -239,6 +242,23 @@ fn bash_restore_titles_a_call_and_shows_its_command(
     );
     assert_eq!(r.header, header);
     assert!(r.body.contains(COMMAND_WORD), "{}", r.body);
+}
+
+#[test_case("hi", "hi" ; "with_output")]
+#[test_case("Exit code: 0", "No output" ; "without_output")]
+fn bash_restore_shows_the_file_tool_note_below_the_output(reply: &str, shown: &str) {
+    let host = load_host();
+    let r = restore(
+        &host,
+        "bash",
+        json!({ "command": "cat hi.txt" }),
+        &format!("{FILE_TOOL_NOTE}\n{reply}"),
+        None,
+        Vec::new(),
+    );
+    let (output, note) = r.body.split_once(FILE_TOOL_NOTE).expect(&r.body);
+    assert!(output.contains(shown), "{}", r.body);
+    assert_eq!(note.trim(), "", "{}", r.body);
 }
 
 /// The session's own directory tells the reader nothing.
@@ -442,8 +462,10 @@ fn exec_live(host: &PluginHost, reg: &ToolRegistry, tool: &str, input: Value) ->
 
 const SKILL_TOOL: &str = "skill";
 const SKILL_NAME: &str = "release";
-/// Outside any home or cwd, so `shorten_path` leaves it alone.
-const SKILL_LOCATION: &str = "/srv/skills/release/SKILL.md";
+/// Outside any home or cwd, so `shorten_path` leaves it alone. Not `.md`:
+/// compiling the markdown syntax costs ~5s of CPU in a debug build, and the
+/// assertions only read plain text.
+const SKILL_LOCATION: &str = "/srv/skills/release/SKILL.txt";
 const SKILL_BODY: &str = "1 # Release\n2 Tag it.";
 
 /// Restore (session reload, batch child) must draw the skill like the live

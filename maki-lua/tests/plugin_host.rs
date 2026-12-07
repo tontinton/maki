@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
+use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_seed;
 use maki_agent::tools::{
@@ -51,6 +52,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 
 const BUILTIN_COMMANDS: &[&str] = &["/sessions", "/rename", "/tasks"];
+const SNAPSHOT_ENVIRONMENT: &str =
+    "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01";
+const SNAPSHOT_INSTRUCTIONS: &str = "\n\nEXAMPLE_INSTRUCTIONS";
 const BASH_HIGHLIGHT_TIMEOUT_SECS: u64 = 10;
 const BASH_HIGHLIGHT_COMMAND: &str = "printf ready";
 const BASH_HIGHLIGHT_OUTPUT: &str = "ready";
@@ -132,6 +136,22 @@ fn builtins_host_with(config: &PluginsConfig) -> (Arc<ToolRegistry>, PluginHost)
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_builtins(config).unwrap();
     (reg, host)
+}
+
+/// What the model reads with every built-in plugin's hints filled in. The
+/// bare templates are pinned in `maki-agent/src/prompts/tests`, which also
+/// covers the plan prompt, since no plugin hints into it.
+#[test_case::test_case(PromptId::System, "system" ; "system")]
+#[test_case::test_case(PromptId::Research, "research" ; "research")]
+#[test_case::test_case(PromptId::General, "general" ; "general")]
+fn builtin_plugins_prompt(id: PromptId, name: &str) {
+    let (_reg, host) = builtins_host();
+    let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    let vars = Vars::new().set("{environment}", SNAPSHOT_ENVIRONMENT);
+    insta::assert_snapshot!(
+        format!("builtin_plugins_prompt_{name}"),
+        slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS)
+    );
 }
 
 /// A tool can be registered and still stay invisible to the model, so this
@@ -217,6 +237,8 @@ maki.api.register_tool({
 
 const MINIMAL_SCHEMA: &str =
     r#"{ type = "object", properties = {}, additionalProperties = false }"#;
+
+const SHORTHAND_VALUE: &str = "Red";
 
 const STRING_FIELD_SCHEMA: &str = r#"{
     type = "object",
@@ -976,10 +998,12 @@ fn handler_state_flows_to_tool_output_and_serde() {
     assert_eq!(parsed.state(), Some(&expected), "state must survive serde");
 }
 
-/// Restores `tool` from `src` and returns the snapshot's concatenated text.
+/// Restores `tool` from `src` and returns the text of its body and header
+/// snapshots, joined.
 fn restore_snapshot_text(
     src: &str,
     tool: &str,
+    input: Value,
     clicks: Vec<usize>,
     state: Option<serde_json::Value>,
 ) -> String {
@@ -993,7 +1017,7 @@ fn restore_snapshot_text(
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: "ok".to_owned(),
-            input: serde_json::json!({}),
+            input,
             is_error: false,
             tool_output_lines: ToolOutputLines::default(),
             theme_gen: None,
@@ -1009,7 +1033,9 @@ fn restore_snapshot_text(
 
     let mut text = String::new();
     for env in iter::from_fn(|| rx.try_recv().ok()) {
-        if let maki_agent::AgentEvent::ToolSnapshot { snapshot, .. } = env.event {
+        if let maki_agent::AgentEvent::ToolSnapshot { snapshot, .. }
+        | maki_agent::AgentEvent::ToolHeaderSnapshot { snapshot, .. } = env.event
+        {
             for line in snapshot.lines.iter() {
                 for span in &line.spans {
                     text.push_str(&span.text);
@@ -1042,8 +1068,51 @@ fn restore_reads_persisted_state(with_state: bool, expected: &str) {
             end
         }})"#,
     );
-    let text = restore_snapshot_text(&src, "state_restore", Vec::new(), state);
+    let text = restore_snapshot_text(&src, "state_restore", json!({}), Vec::new(), state);
     assert!(text.contains(expected), "expected {expected:?} in: {text}");
+}
+
+/// The stored call keeps the shorthand the model sent. Restore and header
+/// must still see the clean shape the live handler got.
+#[test_case::test_case(
+    r#"{ type = "object", required = { "target" },
+         properties = { target = { type = "string", alias = "file_path" } } }"#,
+    json!({ "file_path": SHORTHAND_VALUE }),
+    "input.target"
+    ; "alias"
+)]
+#[test_case::test_case(
+    r#"{ type = "object", required = { "items" }, properties = { items = {
+         type = "array", accept_single = true,
+         items = { type = "object", required = { "label" },
+                   properties = { label = { type = "string" } } } } } }"#,
+    json!({ "label": SHORTHAND_VALUE }),
+    "input.items[1].label"
+    ; "accept_single"
+)]
+fn restore_sees_canonical_input_from_shorthand(schema: &str, input: Value, probe: &str) {
+    let src = format!(
+        r#"local function probe(input) return {probe} end
+        maki.api.register_tool({{
+            name = "shorthand_restore",
+            description = "t",
+            schema = {schema},
+            handler = function() return "ok" end,
+            header = function(input) return "header=" .. probe(input) end,
+            restore = function(input)
+                local buf = maki.ui.buf()
+                buf:line("body=" .. probe(input))
+                return buf
+            end
+        }})"#,
+    );
+    let text = restore_snapshot_text(&src, "shorthand_restore", input, Vec::new(), None);
+    for expected in [
+        format!("header={SHORTHAND_VALUE}"),
+        format!("body={SHORTHAND_VALUE}"),
+    ] {
+        assert!(text.contains(&expected), "expected {expected:?} in: {text}");
+    }
 }
 
 #[test]
@@ -1075,6 +1144,7 @@ fn restore_ctx_is_userdata_with_gated_capabilities() {
     let text = restore_snapshot_text(
         &src,
         "ctx_restore",
+        json!({}),
         Vec::new(),
         Some(serde_json::json!({ "tag": "hi" })),
     );
@@ -1218,7 +1288,7 @@ fn restore_snapshot_contains_async_run_content(clicks: Vec<usize>, expected: &st
             end
         }})"#,
     );
-    let text = restore_snapshot_text(&src, "async_restore", clicks, None);
+    let text = restore_snapshot_text(&src, "async_restore", json!({}), clicks, None);
     assert!(text.contains("sync line"), "sync content missing: {text}");
     assert!(
         text.contains(expected),
@@ -3224,6 +3294,116 @@ maki.api.register_tool({{
 
 #[cfg(unix)]
 #[test]
+fn a_shared_session_job_is_listed_and_stopped_by_another_plugin() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let session = maki_storage::id::MakiId::generate();
+    let _mailbox = maki_agent::SessionMailbox::register(session);
+    let sid = session.to_string();
+    let other_sid = maki_storage::id::MakiId::generate().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("job.pid");
+    let owner = format!(
+        r#"
+local shared, private
+maki.api.register_tool({{
+    name = "start_session_jobs",
+    description = "starts a shared and a private session job",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        shared = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 30", {{
+            scope = {{ session = "{sid}" }},
+            shared = true,
+        }})
+        private = maki.fn.jobstart("exec sleep 30", {{
+            scope = {{ session = "{sid}" }},
+        }})
+        return shared .. " " .. private
+    end,
+}})
+"#,
+        pid = pid_path.display(),
+        sid = sid,
+    );
+    host.load_source("job_owner", &owner).unwrap();
+    let ids = exec_tool(&reg, "start_session_jobs", json!({})).unwrap();
+    let (shared, _private) = ids.split_once(' ').expect("two job ids");
+
+    let watcher = format!(
+        r#"
+maki.api.register_tool({{
+    name = "try_stop_shared_with_wrong_session",
+    description = "tries to stop a shared job from another session or with none",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        maki.fn.jobstop({shared}, "{other_sid}")
+        maki.fn.jobstop({shared})
+        return "tried"
+    end,
+}})
+maki.api.register_tool({{
+    name = "list_shared_jobs",
+    description = "lists and stops the session's shared jobs",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        local listed = {{}}
+        for _, row in ipairs(maki.fn.joblist("{sid}")) do
+            listed[#listed + 1] = tostring(row.id)
+            maki.fn.jobstop(row.id, "{sid}")
+        end
+        return table.concat(listed, ",")
+    end,
+}})
+"#,
+        shared = shared,
+        sid = sid,
+        other_sid = other_sid,
+    );
+    host.load_source("job_watcher", &watcher).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_path)
+            .unwrap_or_default()
+            .parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "shared job did not publish its process id"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let pid = Pid::from_raw(pid).unwrap();
+    assert!(test_kill_process_group(pid).is_ok());
+    exec_tool(&reg, "try_stop_shared_with_wrong_session", json!({})).unwrap();
+    assert!(
+        test_kill_process_group(pid).is_ok(),
+        "a shared job must survive a stop that names no session or the wrong one"
+    );
+
+    let listed = exec_tool(&reg, "list_shared_jobs", json!({})).unwrap();
+    assert_eq!(
+        listed, shared,
+        "only the shared job crosses the plugin boundary"
+    );
+    while test_kill_process_group(pid).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a shared job must stop for the plugin that listed it"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    end_session(&host, session, SessionEndReason::Shutdown);
+}
+
+#[cfg(unix)]
+#[test]
 fn jobattach_re_arms_session_jobs_a_reload_dropped() {
     const EXIT_CODE: i32 = 3;
     const ATTACHED: &str = "attached";
@@ -4291,8 +4471,8 @@ fn websearch_provider_option_selects_the_backend(provider: &str, expected: &str)
     assert!(description.contains(expected), "got: {description}");
 }
 
-/// Kagi answers a keyless request with a bodiless 401, which would leave the
-/// model guessing, so the missing key is named before anything goes out.
+/// Kagi has no keyless tier, so the missing key is named before anything goes
+/// out.
 #[test]
 fn websearch_kagi_without_key_names_the_env_var() {
     unsafe { std::env::remove_var(KAGI_KEY_ENV) };
@@ -5955,17 +6135,49 @@ fn restore_tool_async_ordering_and_delivery() {
     );
 }
 
+#[test]
+fn write_tool_append_reports_appended_bytes_and_file_size() {
+    const EXISTING: &str = "alpha\n";
+    const APPENDED: &str = "beta\n";
+
+    let (reg, _host) = builtins_host();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("notes.txt");
+    std::fs::write(&path, EXISTING).unwrap();
+
+    let output = exec_tool(
+        &reg,
+        "write",
+        serde_json::json!({"path": path, "content": APPENDED, "append": true}),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{EXISTING}{APPENDED}")
+    );
+    let appended = format!("appended {} bytes to ", APPENDED.len());
+    let total = format!("(file now {} bytes)", EXISTING.len() + APPENDED.len());
+    assert!(
+        output.starts_with(&appended) && output.ends_with(&total),
+        "got: {output}"
+    );
+}
+
+/// The paths are not `.md`: compiling the markdown syntax costs seconds of
+/// CPU in a debug build, which a loaded CI runner stretches past the 30s
+/// restore barrier, and the assertions only read plain text.
 #[test_case::test_case(
     "write",
-    serde_json::json!({"path": "/tmp/x.md", "content": "alpha\nbeta"}),
-    "wrote 10 bytes to /tmp/x.md",
+    serde_json::json!({"path": "/tmp/x.txt", "content": "alpha\nbeta"}),
+    "wrote 10 bytes to /tmp/x.txt",
     &["alpha", "beta"]
     ; "write_tool_restores_file_content"
 )]
 #[test_case::test_case(
     "memory",
-    serde_json::json!({"command": "write", "path": "n.md", "content": "gamma"}),
-    "wrote n.md (1 lines)",
+    serde_json::json!({"command": "write", "path": "n.txt", "content": "gamma"}),
+    "wrote n.txt (1 lines)",
     &["gamma"]
     ; "memory_write_restores_saved_content"
 )]
@@ -7191,24 +7403,26 @@ fn job_callbacks_fire_while_command_handler_parked() {
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "job:hi"));
 }
 
-/// read tool requires offset and limit; missing fields should fail schema validation.
-mod read_tool_required_params {
+/// The read tool requires limit. offset defaults to the first line.
+mod read_tool_params {
     use super::*;
 
-    const MISSING_OFFSET_ERR: &str = "invalid parameter 'offset': required";
     const MISSING_LIMIT_ERR: &str = "invalid parameter 'limit': required";
     const MAX_OUTPUT_LINES: i32 = 2000;
 
     #[test]
-    fn missing_offset_fails_parse() {
+    fn missing_offset_reads_from_the_first_line() {
         let (reg, _host) = builtins_host();
-        let entry = reg.get("read").expect("read registered");
-        let err = entry
-            .tool
-            .parse(&serde_json::json!({ "path": "/tmp/foo.txt", "limit": 10 }))
-            .err()
-            .expect("missing offset should fail");
-        assert!(err.to_string().contains(MISSING_OFFSET_ERR), "got: {err}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        std::fs::write(&path, "line 1\nline 2\n").unwrap();
+
+        let out = exec_tool(
+            &reg,
+            "read",
+            serde_json::json!({ "path": path.to_str().unwrap(), "limit": 2 }),
+        );
+        assert_eq!(out.as_deref(), Ok("1: line 1\n2: line 2"));
     }
 
     #[test]
@@ -7221,6 +7435,11 @@ mod read_tool_required_params {
             .err()
             .expect("missing limit should fail");
         assert!(err.to_string().contains(MISSING_LIMIT_ERR), "got: {err}");
+        assert!(
+            err.to_string()
+                .contains("Use limit=0 to read the whole file"),
+            "the hint must say how to read it all: {err}"
+        );
     }
 
     #[test]
@@ -7366,6 +7585,7 @@ mod read_tool_required_params {
         const HEAD: &str = "first\nsecond\n";
         const OVER_LUA_HEAP: u64 = 600 * 1024 * 1024;
         const DEFAULT_MAX_LINE_BYTES: usize = 500;
+        const DEFAULT_MAX_SINGLE_LINE_BYTES: usize = 8192;
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge.log");
@@ -7383,7 +7603,29 @@ mod read_tool_required_params {
             serde_json::json!({ "path": path.to_str().unwrap(), "offset": 2, "limit": 2 }),
         );
         let huge_line_cut = "\0".repeat(DEFAULT_MAX_LINE_BYTES);
-        assert_eq!(out, Ok(format!("2: second\n3: {huge_line_cut}...")));
+        let huge_line_bytes = OVER_LUA_HEAP - HEAD.len() as u64;
+        assert_eq!(
+            out,
+            Ok(format!(
+                "2: second\n3: {huge_line_cut}...\n\nLines cut at {DEFAULT_MAX_LINE_BYTES} bytes, the `...` at their end is not in the file: 3 ({huge_line_bytes} bytes). Read one alone (limit=1) for up to {DEFAULT_MAX_SINGLE_LINE_BYTES} bytes of it."
+            ))
+        );
+    }
+
+    #[test_case::test_case(2000, 2000, "" ; "comes_whole")]
+    #[test_case::test_case(9000, 8192, "...\n\nLines cut at 8192 bytes, the `...` at their end is not in the file: 2 (9000 bytes)." ; "is_cut_at_its_own_limit")]
+    fn a_line_read_alone(line_bytes: usize, kept_bytes: usize, tail: &str) {
+        let (reg, _host) = builtins_host();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.txt");
+        std::fs::write(&path, format!("short\n{}\n", "x".repeat(line_bytes))).unwrap();
+
+        let out = exec_tool(
+            &reg,
+            "read",
+            serde_json::json!({ "path": path.to_str().unwrap(), "offset": 2, "limit": 1 }),
+        );
+        assert_eq!(out, Ok(format!("2: {}{tail}", "x".repeat(kept_bytes))));
     }
 
     #[test]
@@ -9528,4 +9770,125 @@ maki.api.register_tool({
         exec_tool(&reg, "read_headless_usage", json!({})).unwrap(),
         "lite 5-hour 42"
     );
+}
+
+const FILE_TOOL_NOTE_HEAD: &str = "[Use dedicated tools for files, not bash: ";
+const FILE_TOOL_NOTE_TAIL: &str = ". The command still ran.]";
+const FILE_TOOL_NOTE_OPTION: &str = "file_tool_note";
+
+fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig)) -> String {
+    let mut bash = maki_config::PluginFileConfig::default();
+    bash.opts
+        .insert(FILE_TOOL_NOTE_OPTION.into(), Value::Bool(true));
+    let (reg, _host) = builtins_host_with(&PluginsConfig::from_plugins(HashMap::from([(
+        "bash".to_owned(),
+        bash,
+    )])));
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.config.rtk = false;
+    config(&mut ctx.config);
+    ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
+    ctx.registry = Arc::clone(&reg);
+    exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx).unwrap_or_else(|error| error)
+}
+
+fn file_tool_note(reply: &str) -> Option<&str> {
+    reply
+        .strip_prefix(FILE_TOOL_NOTE_HEAD)
+        .and_then(|rest| rest.split_once(FILE_TOOL_NOTE_TAIL))
+        .map(|(items, _)| items)
+}
+
+#[test_case::test_case("cat /dev/null", Some("the read tool instead of cat") ; "cat_file")]
+#[test_case::test_case("head -n 1 /dev/null && ls /dev", Some("the read tool instead of head, the list tool instead of ls") ; "chained_commands")]
+#[test_case::test_case("head -20 /dev/null", Some("the read tool instead of head") ; "line_count_as_a_flag")]
+#[test_case::test_case("sed -n 1p /dev/null; sed -n 2p /dev/null", Some("the read tool instead of sed") ; "same_command_named_once")]
+#[test_case::test_case("sed -n '2,4p' /dev/null", Some("the read tool instead of sed") ; "sed_line_range")]
+#[test_case::test_case("sed -n '/a/,/b/p' /dev/null", None ; "sed_pattern_range")]
+#[test_case::test_case("cat /dev/null | wc -l", None ; "pipe_source")]
+#[test_case::test_case("grep -rn a /dev/null | head -n 20", Some("the grep tool instead of grep") ; "search_cut_by_head")]
+#[test_case::test_case("cd /dev && cat null | head -5", Some("the read tool instead of cat") ; "read_cut_by_head")]
+#[test_case::test_case("ls /dev | head -3", None ; "listing_cut_by_head")]
+#[test_case::test_case("grep -n a /dev/null | head -c 5", None ; "head_counting_bytes")]
+#[test_case::test_case("grep -n a /dev/null | head -n 1 | wc -l", None ; "head_in_a_longer_pipe")]
+#[test_case::test_case("printf 'a\\n' | head -n 1", None ; "head_cutting_other_output")]
+#[test_case::test_case("grep -rn a /dev/null 2>&1", Some("the grep tool instead of grep") ; "stderr_merged_into_stdout")]
+#[test_case::test_case("cat /dev/null/missing 2>/dev/null", Some("the read tool instead of cat") ; "stderr_discarded")]
+#[test_case::test_case("find /dev/null -type f -name x", Some("the glob tool instead of find") ; "find_files_by_name")]
+#[test_case::test_case("find /dev/null -name x -delete", None ; "find_with_an_action")]
+#[test_case::test_case("find /dev/null -type d", None ; "find_directories")]
+#[test_case::test_case("grep -c a /dev/null", Some("the grep tool instead of grep") ; "counting_grep")]
+#[test_case::test_case("grep -rl a /dev/null", Some("the grep tool instead of grep") ; "grep_listing_the_matching_files")]
+#[test_case::test_case("grep -rvn a /dev/null", None ; "inverted_grep_among_short_flags")]
+#[test_case::test_case("rg -n zzz-no-match --type rust /dev/null", Some("the grep tool instead of rg") ; "rg_file_type")]
+#[test_case::test_case("rg zzz-no-match -t rust /dev/null", Some("the grep tool instead of rg") ; "rg_short_file_type")]
+#[test_case::test_case("rg zzz-no-match --type-not rust /dev/null", None ; "rg_excluded_file_type")]
+#[test_case::test_case("ls -l /dev/null", None ; "long_listing")]
+#[test_case::test_case("tail -n 1 /dev/null", Some("the read tool instead of tail") ; "lines_from_the_end")]
+#[test_case::test_case("tail -f /dev/null/missing", None ; "following_a_file")]
+#[test_case::test_case("sed s/a/b/ /dev/null", None ; "sed_substitution")]
+#[test_case::test_case("sed -i.bak s/a/b/ /dev/null/missing", None ; "sed_in_place")]
+#[test_case::test_case("cat /dev/null >> /dev/stdout", None ; "output_written_to_a_file")]
+#[test_case::test_case("printf 'a\\nb\\n' | tail -n 1", None ; "filtering_piped_output")]
+#[test_case::test_case("cat <<EOF\nhi\nEOF", None ; "here_document")]
+#[test_case::test_case("grep -c a <<< a", None ; "here_string")]
+#[test_case::test_case("echo \"$(cat /dev/null)\"", None ; "command_substitution")]
+#[test_case::test_case("for f in /dev/null; do cat \"$f\"; done", None ; "loop_body")]
+#[test_case::test_case("git grep -c zzz-no-match -- /dev/null", None ; "subcommand_named_grep")]
+#[test_case::test_case("V=/dev\ncd \"$V\"; cat null; echo ---; cat null", Some("the read tool instead of cat") ; "reads_held_together_by_glue")]
+#[test_case::test_case("ls /dev/null; stat /dev/null", None ; "beside_a_command_no_tool_covers")]
+#[test_case::test_case("ls /dev/null; for d in /dev/null; do rg zzz-no-match \"$d\"; done", None ; "beside_a_loop")]
+#[test_case::test_case("cat /dev/null && cat /dev/null | wc -l", None ; "beside_a_pipe")]
+fn bash_names_the_file_tool_a_command_stands_in_for(command: &str, expected: Option<&str>) {
+    let reply = bash_reply(command, |_| {});
+    assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
+}
+
+/// A redirect, glob, or other shell syntax glued to a leading `cd` is not
+/// part of the directory. The hint steps aside and bash runs the command,
+/// instead of the job starting in a directory named e.g. `/tmp/x 2>/dev/null`.
+#[test_case::test_case("cd {} 2>/dev/null && pwd" ; "trailing_redirect")]
+#[test_case::test_case("cd {}* && pwd" ; "glob")]
+#[test_case::test_case(r#"cd "{}" && pwd"# ; "quoted")]
+#[test_case::test_case("cd {} && pwd" ; "plain_hint_still_applies")]
+fn bash_cd_hint_steps_aside_for_arguments_that_are_not_plain_paths(template: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    // `pwd` prints the real path, and macOS keeps its tempdirs behind the `/var` symlink.
+    let real_dir = dir.path().canonicalize().unwrap();
+    let path = real_dir.to_str().unwrap();
+    let reply = bash_reply(&template.replace("{}", path), |_| {});
+    assert_eq!(
+        reply.lines().next().unwrap_or_default(),
+        path,
+        "got: {reply}"
+    );
+}
+
+#[test]
+fn bash_adds_no_file_tool_note_unless_the_option_is_on() {
+    let (reg, _host) = builtins_host();
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.config.rtk = false;
+    ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
+    ctx.registry = Arc::clone(&reg);
+    let reply = exec_with_ctx(&reg, "bash", json!({ "command": "cat /dev/null" }), &ctx)
+        .unwrap_or_else(|error| error);
+    assert_eq!(file_tool_note(&reply), None, "got: {reply}");
+}
+
+#[test_case::test_case(&["read"], &[], Some("the grep tool instead of grep") ; "one_disabled")]
+#[test_case::test_case(&["read", "grep"], &[], None ; "both_disabled")]
+#[test_case::test_case(&[], &["bash", "read"], Some("the read tool instead of cat") ; "one_allowed")]
+#[test_case::test_case(&[], &["bash"], None ; "none_allowed")]
+fn bash_note_names_only_tools_the_model_can_call(
+    disabled: &[&str],
+    allowed: &[&str],
+    expected: Option<&str>,
+) {
+    let owned = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    let reply = bash_reply("cat /dev/null; grep -n a /dev/null", |config| {
+        config.disabled_tools = owned(disabled);
+        config.allowed_tools = owned(allowed);
+    });
+    assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
 }

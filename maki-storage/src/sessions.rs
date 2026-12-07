@@ -410,6 +410,8 @@ pub struct SessionMeta {
     pub mode: Option<StoredMode>,
     #[serde(default)]
     pub plan_path: Option<String>,
+    /// The plan was shown for review. Older builds set it on the first write,
+    /// and the name stays so their session files still load.
     #[serde(default)]
     pub plan_written: bool,
     #[serde(default)]
@@ -513,8 +515,12 @@ pub struct Session<M, U, T> {
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subagents: Vec<StoredSubagent>,
+    /// Per-model usage, keyed by the model `provider/id` spec so one id served
+    /// by two providers stays two rows. Sessions written before spec keys kept
+    /// bare ids in the meta record's `usage_by_model`; those rows are re-keyed
+    /// when the session loads, so one key format is all anything ever reads.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    usage_by_model: HashMap<String, StoredTokenUsage>,
+    usage_by_spec: HashMap<String, StoredTokenUsage>,
     #[serde(flatten)]
     pub meta: SessionMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -813,6 +819,9 @@ fn title_from(text: Option<&str>) -> String {
 
 // -- JSONL record types --
 
+// `Meta` is the log's full-metadata record; boxing it would fight the
+// `#[serde(flatten)]` on `meta` and buys nothing on a deserialize-only type.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "t")]
 enum LogRecord<M, U, T> {
@@ -841,6 +850,8 @@ enum LogRecord<M, U, T> {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         subagents: Vec<StoredSubagent>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        usage_by_spec: HashMap<String, StoredTokenUsage>,
+        #[serde(default, skip_serializing)]
         usage_by_model: HashMap<String, StoredTokenUsage>,
         #[serde(flatten)]
         meta: SessionMeta,
@@ -1394,7 +1405,8 @@ where
             token_usage: &session.token_usage,
             updated_at: session.updated_at,
             subagents: session.subagents.clone(),
-            usage_by_model: session.usage_by_model.clone(),
+            usage_by_spec: session.usage_by_spec.clone(),
+            usage_by_model: HashMap::new(),
             meta: session.meta.clone(),
         },
     )?;
@@ -1486,6 +1498,26 @@ fn check_log_format(v: u32) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// Rows written before spec keys used to sit next to their `provider/id`
+/// twin and split one model's spend across two rows. The old field name is
+/// the format marker - every key in it predates spec keys, even when the
+/// model id itself contains a slash - so each one gains the session's own
+/// provider, the same assumption the per-model cost always made. A spec with
+/// no provider half keeps the rows verbatim rather than misattributing them.
+fn rekey_bare_usage(
+    model: &str,
+    spec_rows: &mut HashMap<String, StoredTokenUsage>,
+    bare_rows: HashMap<String, StoredTokenUsage>,
+) {
+    let Some((provider, _)) = model.split_once('/') else {
+        spec_rows.extend(bare_rows);
+        return;
+    };
+    for (id, usage) in bare_rows {
+        *spec_rows.entry(format!("{provider}/{id}")).or_default() += usage;
+    }
+}
+
 fn load_jsonl<M, U, T>(data: &[u8], display_path: &str) -> Result<Session<M, U, T>, SessionError>
 where
     M: DeserializeOwned,
@@ -1505,6 +1537,7 @@ where
     let mut token_usage = U::default();
     let mut updated_at = 0u64;
     let mut subagents = Vec::new();
+    let mut usage_by_spec = HashMap::new();
     let mut usage_by_model = HashMap::new();
     let mut meta = SessionMeta::default();
     let mut frame = None;
@@ -1565,6 +1598,7 @@ where
                 token_usage: m_usage,
                 updated_at: m_updated,
                 subagents: m_subagents,
+                usage_by_spec: m_usage_by_spec,
                 usage_by_model: m_usage_by_model,
                 meta: m_meta,
             } => {
@@ -1572,6 +1606,7 @@ where
                 token_usage = m_usage;
                 updated_at = m_updated;
                 subagents = m_subagents;
+                usage_by_spec = m_usage_by_spec;
                 usage_by_model = m_usage_by_model;
                 meta = m_meta;
             }
@@ -1584,6 +1619,8 @@ where
     let id = id.ok_or_else(|| SessionError::MissingHeader {
         path: display_path.to_string(),
     })?;
+
+    rekey_bare_usage(&model, &mut usage_by_spec, usage_by_model);
 
     Ok(Session {
         version: SESSION_VERSION,
@@ -1599,7 +1636,7 @@ where
             .map(|(id, msgs)| (id, Arc::new(msgs)))
             .collect(),
         subagents,
-        usage_by_model,
+        usage_by_spec,
         meta,
         frame,
         created_at,
@@ -1965,7 +2002,7 @@ where
             tool_outputs: HashMap::new(),
             subagent_messages: HashMap::new(),
             subagents: Vec::new(),
-            usage_by_model: HashMap::new(),
+            usage_by_spec: HashMap::new(),
             meta: SessionMeta {
                 mode: Some(StoredMode::Build),
                 ..Default::default()
@@ -2091,7 +2128,7 @@ where
         self.id = id;
         self.cwd = cwd.into();
         self.token_usage = U::default();
-        self.usage_by_model.clear();
+        self.usage_by_spec.clear();
         self.created_at = now_epoch();
         self.rewrite_messages();
         Ok(self)
@@ -2316,15 +2353,15 @@ where
         self.tool_outputs.retain(|id, _| !stale.contains(id));
     }
 
-    pub fn usage_by_model(&self) -> &HashMap<String, StoredTokenUsage> {
-        &self.usage_by_model
+    pub fn usage_by_spec(&self) -> &HashMap<String, StoredTokenUsage> {
+        &self.usage_by_spec
     }
 
     /// For settling costs on load; every other write goes through
     /// [`Self::add_model_usage`].
-    pub fn usage_by_model_mut(&mut self) -> &mut HashMap<String, StoredTokenUsage> {
+    pub fn usage_by_spec_mut(&mut self) -> &mut HashMap<String, StoredTokenUsage> {
         self.touch();
-        &mut self.usage_by_model
+        &mut self.usage_by_spec
     }
 
     pub fn set_title(&mut self, title: String) {
@@ -2354,8 +2391,13 @@ where
         self.rewrite();
     }
 
-    pub fn add_model_usage(&mut self, model: &str, usage: StoredTokenUsage) {
-        *self.usage_by_model.entry(model.to_owned()).or_default() += usage;
+    pub fn add_model_usage(&mut self, model: &str, provider: &str, usage: StoredTokenUsage) {
+        let key = if provider.is_empty() {
+            model.to_owned()
+        } else {
+            format!("{provider}/{model}")
+        };
+        *self.usage_by_spec.entry(key).or_default() += usage;
         self.touch();
     }
 
@@ -2900,12 +2942,13 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_usage_by_model() {
+    fn roundtrip_usage_by_spec() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
         session.add_model_usage(
             "claude-sonnet-4",
+            "anthropic",
             super::StoredTokenUsage {
                 input: 100,
                 output: 20,
@@ -2917,6 +2960,7 @@ mod tests {
         );
         session.add_model_usage(
             "claude-haiku-4",
+            "anthropic",
             super::StoredTokenUsage {
                 input: 30,
                 output: 10,
@@ -2927,16 +2971,37 @@ mod tests {
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
-        let sonnet = &loaded.usage_by_model()["claude-sonnet-4"];
+        let sonnet = &loaded.usage_by_spec()["anthropic/claude-sonnet-4"];
         assert_eq!(sonnet.input, 100);
         assert_eq!(sonnet.output, 20);
         assert_eq!(sonnet.cache_read, 40);
         assert_eq!(sonnet.total_input(), 145);
         assert_eq!(sonnet.cost, Some(SONNET_COST));
-        assert_eq!(loaded.usage_by_model()["claude-haiku-4"].total(), 40);
         assert_eq!(
-            loaded.usage_by_model()["claude-haiku-4"].cost,
+            loaded.usage_by_spec()["anthropic/claude-haiku-4"].total(),
+            40
+        );
+        assert_eq!(
+            loaded.usage_by_spec()["anthropic/claude-haiku-4"].cost,
             Some(HAIKU_COST)
+        );
+    }
+
+    /// Two providers serving one model id must stay two rows, so spend from one
+    /// never lands under the other - the whole reason rows are keyed by spec.
+    #[test]
+    fn same_model_on_two_providers_stays_two_rows() {
+        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+        session.add_model_usage("claude-sonnet-4", "anthropic", usage(100, None));
+        session.add_model_usage("claude-sonnet-4", "cliproxy", usage(30, None));
+        assert_eq!(session.usage_by_spec().len(), 2);
+        assert_eq!(
+            session.usage_by_spec()["anthropic/claude-sonnet-4"].input,
+            100
+        );
+        assert_eq!(
+            session.usage_by_spec()["cliproxy/claude-sonnet-4"].input,
+            30
         );
     }
 
@@ -2957,12 +3022,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(acc.total(), u32::MAX as u64 + 1_000);
-        session.add_model_usage("claude-sonnet-4", acc);
+        session.add_model_usage("claude-sonnet-4", "anthropic", acc);
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_eq!(
-            loaded.usage_by_model()["claude-sonnet-4"].total(),
+            loaded.usage_by_spec()["anthropic/claude-sonnet-4"].total(),
             u32::MAX as u64 + 1_000
         );
     }
@@ -2989,14 +3054,14 @@ mod tests {
         }
     }
 
-    fn saved_usage_by_model(dir: &Path, id: MakiId) -> Value {
+    fn saved_usage_by_spec(dir: &Path, id: MakiId) -> Value {
         let text = fs::read_to_string(jsonl_path(dir, id)).unwrap();
         let meta = text
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .find(|record| record["t"] == "meta")
             .expect("saved session has a meta record");
-        meta["usage_by_model"].clone()
+        meta["usage_by_spec"].clone()
     }
 
     /// Session files predate `cost`, so an entry without the key loads unpriced
@@ -3013,7 +3078,7 @@ mod tests {
         fs::write(tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl")), json).unwrap();
 
         let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
-        let entry = loaded.usage_by_model()["m"];
+        let entry = loaded.usage_by_spec()["m"];
         assert_eq!(entry.cost, None, "no key means unpriced, not free");
         assert_eq!((entry.input, entry.output), (7, 3));
 
@@ -3021,7 +3086,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         loaded.save_to(&claim_for(&dir, &loaded), &dir).unwrap();
         assert!(
-            saved_usage_by_model(&dir, id)["m"].get("cost").is_none(),
+            saved_usage_by_spec(&dir, id)["m"].get("cost").is_none(),
             "an unpriced entry writes no cost key"
         );
     }
@@ -3034,25 +3099,32 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
-        session.add_model_usage("claude-sonnet-4", usage(100, Some(SONNET_COST)));
-        session.add_model_usage("claude-haiku-4", usage(30, None));
+        session.add_model_usage(
+            "claude-sonnet-4",
+            "anthropic",
+            usage(100, Some(SONNET_COST)),
+        );
+        session.add_model_usage("claude-haiku-4", "anthropic", usage(30, None));
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
-        let on_disk = saved_usage_by_model(dir, session.id);
-        assert_eq!(on_disk["claude-sonnet-4"]["cost"], Value::from(SONNET_COST));
+        let on_disk = saved_usage_by_spec(dir, session.id);
+        assert_eq!(
+            on_disk["anthropic/claude-sonnet-4"]["cost"],
+            Value::from(SONNET_COST)
+        );
 
         let mut loaded = TestSession::load_from(session.id, dir).unwrap();
-        loaded.add_model_usage("claude-sonnet-4", usage(50, None));
-        loaded.add_model_usage("claude-haiku-4", usage(10, Some(HAIKU_COST)));
+        loaded.add_model_usage("claude-sonnet-4", "anthropic", usage(50, None));
+        loaded.add_model_usage("claude-haiku-4", "anthropic", usage(10, Some(HAIKU_COST)));
 
-        let sonnet = loaded.usage_by_model()["claude-sonnet-4"];
+        let sonnet = loaded.usage_by_spec()["anthropic/claude-sonnet-4"];
         assert_eq!((sonnet.input, sonnet.cost), (150, Some(SONNET_COST)));
-        let haiku = loaded.usage_by_model()["claude-haiku-4"];
+        let haiku = loaded.usage_by_spec()["anthropic/claude-haiku-4"];
         assert_eq!((haiku.input, haiku.cost), (40, Some(HAIKU_COST)));
     }
 
     #[test]
-    fn usage_by_model_absent_on_legacy_session() {
+    fn usage_by_spec_absent_on_legacy_session() {
         let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
         let json = format!(
             r#"{{"t":"header","v":2,"id":"{LEGACY_HEX_ID}","model":"m","cwd":"/","created_at":0}}
@@ -3062,7 +3134,47 @@ mod tests {
         let path = tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl"));
         fs::write(&path, json).unwrap();
         let loaded = TestSession::load_from(id, tmp.path()).unwrap();
-        assert!(loaded.usage_by_model().is_empty());
+        assert!(loaded.usage_by_spec().is_empty());
+    }
+
+    /// A pre-spec session resumed under a provider: its bare rows gain that
+    /// provider's prefix, even when the model id itself holds a slash - the
+    /// legacy field name is the marker that the whole key is a bare id.
+    #[test]
+    fn legacy_bare_rows_gain_the_session_provider_on_load() {
+        let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
+        let json = format!(
+            r#"{{"t":"header","v":2,"id":"{LEGACY_HEX_ID}","model":"nvidia/openai/gpt-oss-120b","cwd":"/","created_at":0}}
+{{"t":"meta","title":"t","token_usage":null,"updated_at":0,"usage_by_model":{{"openai/gpt-oss-120b":{{"input":7,"output":3}}}}}}"#
+        );
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl")), json).unwrap();
+
+        let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+        let usage = &loaded.usage_by_spec()["nvidia/openai/gpt-oss-120b"];
+        assert_eq!((usage.input, usage.output), (7, 3));
+        assert_eq!(loaded.usage_by_spec().len(), 1);
+    }
+
+    /// The resumed session keeps spending on the same model: the re-keyed
+    /// row and the new turns land in one row instead of splitting the
+    /// model's spend across two.
+    #[test]
+    fn resumed_spending_merges_into_the_rekeyed_row() {
+        let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
+        let json = format!(
+            r#"{{"t":"header","v":2,"id":"{LEGACY_HEX_ID}","model":"anthropic/claude-sonnet-4","cwd":"/","created_at":0}}
+{{"t":"meta","title":"t","token_usage":null,"updated_at":0,"usage_by_model":{{"claude-sonnet-4":{{"input":7,"output":3}}}}}}"#
+        );
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl")), json).unwrap();
+
+        let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
+        loaded.add_model_usage("claude-sonnet-4", "anthropic", usage(5, None));
+
+        let rows = loaded.usage_by_spec();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["anthropic/claude-sonnet-4"].input, 12);
     }
 
     /// `subagents` and `usage_by_model` moved off `SessionMeta` onto the
@@ -3085,7 +3197,7 @@ mod tests {
 
         let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
         assert_eq!(loaded.subagents()[0].name, "child");
-        assert_eq!(loaded.usage_by_model()["m"].total(), 10);
+        assert_eq!(loaded.usage_by_spec()["m"].total(), 10);
         assert!(loaded.meta.fast, "flattened meta still parses alongside");
 
         let dir = tmp.path().join("rewritten");
@@ -3094,7 +3206,7 @@ mod tests {
         let reloaded = TestSession::load_from(id, &dir).unwrap();
         assert_same_session(&reloaded, &loaded);
         assert_eq!(reloaded.subagents(), loaded.subagents());
-        assert_eq!(reloaded.usage_by_model(), loaded.usage_by_model());
+        assert_eq!(reloaded.usage_by_spec(), loaded.usage_by_spec());
     }
 
     /// A fork opens with the conversation it copied, in the directory that
@@ -3107,7 +3219,7 @@ mod tests {
         session.push_message(user_message("first"));
         session.insert_tool_output(TOOL_ID.into(), Arc::new(Value::from("out")));
         session.token_usage = Value::from(1_000);
-        session.add_model_usage("m", usage(1_000, Some(SONNET_COST)));
+        session.add_model_usage("m", "p", usage(1_000, Some(SONNET_COST)));
         let id = MakiId::generate();
         let tmp = TempDir::new().unwrap();
 
@@ -3120,7 +3232,7 @@ mod tests {
         assert_eq!(forked.messages().len(), 1);
         assert!(forked.tool_outputs().contains_key(TOOL_ID));
         assert_eq!(forked.token_usage, Value::default());
-        assert!(forked.usage_by_model().is_empty());
+        assert!(forked.usage_by_spec().is_empty());
     }
 
     /// A fork runs beside the original, so it leaves the queue to the original

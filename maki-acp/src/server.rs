@@ -562,7 +562,7 @@ async fn load_session(
     // Settling writes today's estimate into entries that never recorded a cost.
     // The run saves this session back, so we settle a copy and keep that
     // estimate off disk.
-    let mut by_model = restored.session.usage_by_model().clone();
+    let mut by_model = restored.session.usage_by_spec().clone();
     let restored_cost = settle_session(
         &restored.session.token_usage,
         &mut by_model,
@@ -2141,6 +2141,7 @@ mod tests {
             message: Message::user(String::new()),
             usage: TokenUsage::default(),
             model: SELECTED_SPEC.to_owned(),
+            provider: Default::default(),
             cost: Some(cost),
             subsidised_list_cost: None,
             context_size: None,
@@ -3674,6 +3675,7 @@ mod tests {
         };
         session.add_model_usage(
             RETIRED_MODEL_ID,
+            "anthropic",
             StoredTokenUsage {
                 input: 1_000_000,
                 output: 200_000,
@@ -3686,9 +3688,9 @@ mod tests {
             .unwrap();
 
         let restored = claim_history(&dir, session.id).await.unwrap().0;
-        let mut by_model = restored.session.usage_by_model().clone();
+        let mut by_model = restored.session.usage_by_spec().clone();
         assert_eq!(
-            by_model[RETIRED_MODEL_ID].cost,
+            by_model[&format!("anthropic/{RETIRED_MODEL_ID}")].cost,
             Some(RECORDED_COST),
             "the per-model breakdown survives the file"
         );

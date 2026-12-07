@@ -1,0 +1,80 @@
+---
+source: maki-providers/src/providers/openai_compat.rs
+expression: body
+---
+{
+  "max_tokens": 8192,
+  "messages": [
+    {
+      "content": "sys",
+      "role": "system"
+    },
+    {
+      "content": "go",
+      "role": "user"
+    },
+    {
+      "content": "",
+      "reasoning_content": "plan",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{}",
+            "name": "tool_search"
+          },
+          "id": "toolu_1",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "(empty)",
+      "role": "tool",
+      "tool_call_id": "toolu_1"
+    }
+  ],
+  "model": "test-model",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tools": [
+    {
+      "function": {
+        "description": "Read a file",
+        "name": "read",
+        "parameters": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Fetch a URL",
+        "name": "srv__fetch",
+        "parameters": {
+          "properties": {
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}

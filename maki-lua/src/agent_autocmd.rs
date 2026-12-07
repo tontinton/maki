@@ -96,6 +96,8 @@ pub enum HostEvent<'a> {
     SessionStatusChanged {
         title: &'a str,
         status: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attention: Option<String>,
         focused: bool,
     },
     SessionTitleChanged {
@@ -119,6 +121,20 @@ pub enum HostEvent<'a> {
     },
     TaskFocusChanged {
         id: &'a str,
+    },
+    JobStart {
+        id: u32,
+        plugin: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a str>,
+        command: &'a str,
+        shared: bool,
+    },
+    JobExit {
+        id: u32,
+        plugin: &'a str,
+        exit_code: i32,
+        shared: bool,
     },
     ModelChanged {
         model: Value,
@@ -225,12 +241,14 @@ impl HostEventKind {
             Self::SessionReset => (&[], &[]),
             Self::SessionEnd => (&[], &["reason", "deadline_ms"]),
             Self::SessionFocusChanged => (&[], &["previous_session_id"]),
-            Self::SessionStatusChanged => (&[], &["title", "status", "focused"]),
+            Self::SessionStatusChanged => (&[], &["title", "status", "attention", "focused"]),
             Self::SessionTitleChanged => (&[], &["title", "focused"]),
             Self::SessionCwdChanged => (&[], &["cwd"]),
             Self::TaskStatusChanged => (&[], &["id", "name", "status", "plugin"]),
             Self::TaskStopped => (&[], &["id", "plugin"]),
             Self::TaskFocusChanged => (&[], &["id"]),
+            Self::JobStart => (&["command"], &["id", "plugin", "name", "shared"]),
+            Self::JobExit => (&[], &["id", "plugin", "exit_code", "shared"]),
             Self::ModelChanged => (&[], &["model", "previous_spec"]),
             Self::InputChanged => (
                 &["text"],
@@ -395,6 +413,7 @@ mod tests {
             message,
             usage: TokenUsage::default(),
             model: "m".into(),
+            provider: Default::default(),
             cost: None,
             subsidised_list_cost: None,
             context_size,
@@ -575,6 +594,7 @@ mod tests {
             HostEventKind::SessionStatusChanged => HostEvent::SessionStatusChanged {
                 title: SAMPLE_TEXT,
                 status: SAMPLE_TEXT,
+                attention: Some(SAMPLE_TEXT.into()),
                 focused: true,
             },
             HostEventKind::SessionTitleChanged => HostEvent::SessionTitleChanged {
@@ -593,6 +613,19 @@ mod tests {
                 plugin: Some(SAMPLE_TEXT),
             },
             HostEventKind::TaskFocusChanged => HostEvent::TaskFocusChanged { id: SAMPLE_TEXT },
+            HostEventKind::JobStart => HostEvent::JobStart {
+                id: 0,
+                plugin: SAMPLE_TEXT,
+                name: Some(SAMPLE_TEXT),
+                command: SAMPLE_TEXT,
+                shared: true,
+            },
+            HostEventKind::JobExit => HostEvent::JobExit {
+                id: 0,
+                plugin: SAMPLE_TEXT,
+                exit_code: 0,
+                shared: true,
+            },
             HostEventKind::ModelChanged => HostEvent::ModelChanged {
                 model: json!({}),
                 previous_spec: SAMPLE_TEXT.into(),

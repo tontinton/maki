@@ -54,7 +54,7 @@ use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
-use crate::components::usage_modal::{UsageFetchState, UsageModal};
+use crate::components::usage_modal::{ProviderQuota, UsageModal};
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
@@ -72,10 +72,10 @@ use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
-    BuiltinAction, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,
-    InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key, KeymapReader,
-    LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission, PluginReach,
-    WinView, is_reserved,
+    BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
+    InputMarks, InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key,
+    KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
+    PluginReach, WinView, is_reserved,
 };
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
@@ -93,7 +93,7 @@ pub(crate) use crate::agent::QueuedMessage;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
-pub(crate) use mode::{Mode, PlanState, PlanTrigger};
+pub(crate) use mode::{Mode, PlanState};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 #[cfg(test)]
@@ -214,14 +214,23 @@ pub(crate) const UNKNOWN_WRITER: &str = "a plugin";
 /// drifted apart. So a new overlay goes in here, where it answers keys, and the
 /// compiler points at every `match` that has to place it.
 ///
-/// This is not the paint order: the permission prompt is drawn under every
-/// picker and float, yet answers first.
+/// This is not the paint order: the permission prompt, pack review and plan
+/// form sit in the bottom panel under every modal, picker and float, yet
+/// answer before the modals and pickers once no alert or focused floating Lua
+/// window holds the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
 enum KeyboardOwner {
     /// Drawn above everything else, so it answers keys before anything else.
     Alert,
-    /// A tool is blocked on it and it owns the bottom panel, so with the pack
-    /// review also up it goes first. The pack review waits on nothing.
+    /// A focused floating Lua window, drawn under only [`Self::Alert`], so it
+    /// answers before the permission prompt, pack review and plan form. The
+    /// one exception is `<C-c>`, which still denies a permission prompt under
+    /// it, so a plugin that stopped reading keys cannot hang the tool call.
+    /// An unfocused popup never holds the keyboard.
+    FocusedFloat,
+    /// A tool is blocked on it and it owns the bottom panel, hiding the pack
+    /// review and plan form, so after [`Self::FocusedFloat`] it goes before
+    /// both. The pack review waits on nothing.
     Permission,
     PackReview,
     /// Hands `<Tab>` on to the owner under it, see [`PlanFormAction::Passthrough`].
@@ -229,9 +238,11 @@ enum KeyboardOwner {
     Help,
     Usage,
     Btw,
-    /// The focused Lua window takes every key. An unfocused popup never holds
-    /// the keyboard.
-    FocusedWindow,
+    /// A focused Lua split. The prompts in the bottom panel answer first: a
+    /// side split sits beside the panel, not over it, and a `below` split is
+    /// taken out of the layout while the panel is up. An unfocused split
+    /// never holds the keyboard.
+    FocusedSplit,
     Search,
     FilePicker,
     Queue,
@@ -412,28 +423,57 @@ impl InputWriter {
     }
 }
 
+/// What a session waits on the user for. The one list of prompts: the
+/// `needs_input` status, the notifier, the OSC 7501 report and the `attention`
+/// plugins read all come from [`App::attention`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Attention {
+    Permission { tool: Option<String> },
+    Authentication,
+    PackReview,
+    PlanReady,
+    Question,
+}
+
+impl Attention {
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Permission { .. } => "Permission requested",
+            Self::Authentication => "Authentication required",
+            Self::PackReview => "Package review",
+            Self::PlanReady => "Plan ready",
+            Self::Question => "Question requested",
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Permission { tool: Some(tool) } => format!("Permission requested: {tool}"),
+            Self::Permission { tool: None } => "Permission requested".into(),
+            Self::Authentication => "Authentication required".into(),
+            Self::PackReview => "Package changes to review".into(),
+            Self::PlanReady => "Plan ready".into(),
+            Self::Question => "Question requested".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Notification {
     TurnComplete { response: Option<String> },
-    PermissionRequested { tool: Option<String> },
-    AuthenticationRequired,
-    QuestionRequested,
-    PlanReady,
+    Attention(Attention),
     AgentError { message: String },
 }
 impl Notification {
     /// Prompts blocking the agent outrank turn completions.
     pub(crate) fn is_urgent(&self) -> bool {
-        !matches!(self, Self::TurnComplete { .. } | Self::AgentError { .. })
+        matches!(self, Self::Attention(_))
     }
 
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::TurnComplete { .. } => "Turn complete",
-            Self::PermissionRequested { .. } => "Permission requested",
-            Self::AuthenticationRequired => "Authentication required",
-            Self::QuestionRequested => "Question requested",
-            Self::PlanReady => "Plan ready",
+            Self::Attention(attention) => attention.reason(),
             Self::AgentError { .. } => "Agent error",
         }
     }
@@ -443,13 +483,7 @@ impl Notification {
             Self::TurnComplete { response } => response
                 .clone()
                 .unwrap_or_else(|| "Agent turn complete".into()),
-            Self::PermissionRequested { tool: Some(tool) } => {
-                format!("Permission requested: {tool}")
-            }
-            Self::PermissionRequested { tool: None } => "Permission requested".into(),
-            Self::AuthenticationRequired => "Authentication required".into(),
-            Self::QuestionRequested => "Question requested".into(),
-            Self::PlanReady => "Plan ready".into(),
+            Self::Attention(attention) => attention.message(),
             Self::AgentError { message } => message.clone(),
         }
     }
@@ -573,7 +607,7 @@ pub struct App {
     /// purpose: a kind the project adds mid-session is not something the user
     /// was shown, so `/trust` must not cover it and the next start asks.
     pub(crate) trust: TrustState,
-    pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
+    pub(crate) usage_slot: Arc<ArcSwapOption<Vec<ProviderQuota>>>,
     /// The model picked for this tab while its provider is still building.
     /// Until it lands a run starts on the old one, so the status bar shows
     /// both.
@@ -791,6 +825,10 @@ impl App {
 
     fn holds_keyboard(&self, owner: KeyboardOwner) -> bool {
         match owner {
+            KeyboardOwner::FocusedFloat => {
+                self.float_mgr.focused_on_screen() && Overlay::is_modal(&self.float_mgr)
+            }
+            KeyboardOwner::FocusedSplit => self.float_mgr.focused_on_screen(),
             KeyboardOwner::PlanForm => self.plan_form_active(),
             KeyboardOwner::Queue => self.queue_focused(),
             KeyboardOwner::Chat => true,
@@ -890,7 +928,7 @@ impl App {
     }
 
     fn plan_form_open(&self) -> bool {
-        self.state.mode == Mode::Plan && self.plan_form.is_visible()
+        self.plan_toggle_ready() && self.plan_form.is_visible()
     }
 
     fn plan_form_active(&self) -> bool {
@@ -1218,6 +1256,10 @@ impl App {
         self.status_bar.queue_flash(msg);
     }
 
+    pub(crate) fn handle_chat_item(&mut self, item: &ChatItem) {
+        self.main_chat().apply_chat_item(item);
+    }
+
     pub(crate) fn fire_session_event(&self, event: HostEvent<'_>) {
         self.lua_event_handle
             .fire(Some(&self.state.session.id), event);
@@ -1434,9 +1476,9 @@ impl App {
 
     /// The first holder of the keyboard, in [`KeyboardOwner`] order, answers
     /// the key. The plan form passes `<Tab>` on to the next holder. The chat
-    /// answers `<C-t>` on a ready plan, and the keys its command palette takes
-    /// when no other owner holds the keyboard. For every other key this
-    /// returns `None`, leaving it to the rest of [`Self::handle_key`].
+    /// answers `<C-t>` in plan mode between turns, and the keys its command
+    /// palette takes when no other owner holds the keyboard. For every other
+    /// key this returns `None`, leaving it to the rest of [`Self::handle_key`].
     fn dispatch_overlay(
         &mut self,
         key: KeyEvent,
@@ -1501,7 +1543,12 @@ impl App {
                 self.btw_modal.handle_key(key);
                 Some(vec![])
             }
-            KeyboardOwner::FocusedWindow => {
+            KeyboardOwner::FocusedFloat
+                if key::QUIT.matches(key) && self.holds_keyboard(KeyboardOwner::Permission) =>
+            {
+                self.dispatch_to_owner(KeyboardOwner::Permission, key, sight, turn)
+            }
+            KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.dispatch_focused_window(&Pressed::Key(key, sight), turn);
                 Some(vec![])
             }
@@ -1708,8 +1755,10 @@ impl App {
         }
     }
 
+    /// While a turn runs the plan can still change under the form, and the
+    /// form would take the keys the user is typing for the agent.
     fn plan_toggle_ready(&self) -> bool {
-        self.state.mode == Mode::Plan && self.state.plan.is_ready()
+        self.state.mode == Mode::Plan && self.status != Status::Streaming
     }
 
     /// [`Self::run_action`] for a default key, which has no one to answer.
@@ -1770,8 +1819,14 @@ impl App {
                 let ready = self.plan_toggle_ready();
                 if ready && self.plan_form.is_visible() {
                     self.plan_form.hide();
-                } else if ready {
-                    self.open_prompt(|app| app.plan_form.toggle());
+                } else if ready && !self.offer_plan_revision() {
+                    // Nothing new on disk, so bring back the form for the plan
+                    // the user already saw.
+                    if self.state.plan.is_ready() {
+                        self.open_prompt(|app| app.plan_form.toggle());
+                    } else {
+                        self.flash(FLASH_NO_PLAN.into());
+                    }
                 }
                 ready
             }
@@ -1839,23 +1894,28 @@ impl App {
     ///    [`Self::update`]. `Ctrl+Z` suspends right here. `Ctrl+C` is not
     ///    answered here: no binding can take it and [`Self::reserved_by_host`]
     ///    skips the global bindings for it, but the modals and a focused
-    ///    window still see it.
+    ///    window still see it. A permission prompt takes it from a focused
+    ///    float over it, so the prompt can always be denied.
     /// 2. [`Self::dispatch_overlay`]: the holder of the keyboard, in
     ///    [`KeyboardOwner`] order, which includes the focused window,
     ///    [`Self::dispatch_focused_window`], and for the chat the `/` command
-    ///    list and `<C-t>` on a ready plan.
+    ///    list and `<C-t>` in plan mode between turns.
     /// 3. Windows on screen, front first, [`Self::dispatch_on_screen_windows`].
     /// 4. `<Esc>` while the agent runs, which [`Self::reserved_by_host`] keeps
     ///    from the global bindings, so it reaches the cancel in step 6.
     /// 5. Global bindings, [`Self::dispatch_binding`] without a buffer.
     /// 6. maki's built-in keys and the chat input, [`Self::handle_builtin_key`].
     ///
-    /// A focused window is above the overlays opened under it because it is
-    /// the window the user is in. An unfocused one is below them because it
-    /// is not: the popup is up while the user works underneath, so a modal
-    /// opened over it outranks it, and its keys come back the moment the
-    /// modal closes. The command palette is one of those overlays, so a
-    /// popup's `<Tab>` or `<CR>` leaves the `/` command being typed alone.
+    /// A focused float is above the overlays opened under it because it is
+    /// the window the user is in. A focused side split sits beside the
+    /// bottom panel and a `below` split leaves the layout while the panel is
+    /// up, so the prompts there answer first. A focused window that is hidden
+    /// or painted nothing holds no keys. An unfocused window is below the
+    /// overlays because it is not where the user is: the popup is up while
+    /// the user works underneath, so a modal opened over it outranks it, and
+    /// its keys come back the moment the modal closes. The command palette is
+    /// one of those overlays, so a popup's `<Tab>` or `<CR>` leaves the `/`
+    /// command being typed alone.
     ///
     /// Every step either answers the key or passes it on untouched, and no key
     /// is ever handed back after the fact, because a keystroke replayed into a
@@ -2494,7 +2554,9 @@ impl App {
     }
 
     /// `None` means the owner has no [`Overlay`] of its own, as for the plan
-    /// form, the queue focus and the chat.
+    /// form, the queue focus and the chat. A focused split shares the window
+    /// manager with [`KeyboardOwner::FocusedFloat`], which alone lists it so
+    /// it is closed and asked once.
     fn overlay(&self, owner: KeyboardOwner) -> Option<&dyn Overlay> {
         Some(match owner {
             KeyboardOwner::Alert => &self.alert_modal,
@@ -2503,7 +2565,7 @@ impl App {
             KeyboardOwner::Help => &self.help_modal,
             KeyboardOwner::Usage => &self.usage_modal,
             KeyboardOwner::Btw => &self.btw_modal,
-            KeyboardOwner::FocusedWindow => &self.float_mgr,
+            KeyboardOwner::FocusedFloat => &self.float_mgr,
             KeyboardOwner::Search => &self.search_modal,
             KeyboardOwner::FilePicker => &self.file_picker,
             KeyboardOwner::RewindPicker => &self.rewind_picker,
@@ -2511,7 +2573,10 @@ impl App {
             KeyboardOwner::ModelPicker => &self.model_picker,
             KeyboardOwner::LoginPicker => &self.login_picker,
             KeyboardOwner::McpPicker => &self.mcp_picker,
-            KeyboardOwner::PlanForm | KeyboardOwner::Queue | KeyboardOwner::Chat => return None,
+            KeyboardOwner::PlanForm
+            | KeyboardOwner::FocusedSplit
+            | KeyboardOwner::Queue
+            | KeyboardOwner::Chat => return None,
         })
     }
 
@@ -2523,7 +2588,7 @@ impl App {
             KeyboardOwner::Help => &mut self.help_modal,
             KeyboardOwner::Usage => &mut self.usage_modal,
             KeyboardOwner::Btw => &mut self.btw_modal,
-            KeyboardOwner::FocusedWindow => &mut self.float_mgr,
+            KeyboardOwner::FocusedFloat => &mut self.float_mgr,
             KeyboardOwner::Search => &mut self.search_modal,
             KeyboardOwner::FilePicker => &mut self.file_picker,
             KeyboardOwner::RewindPicker => &mut self.rewind_picker,
@@ -2531,7 +2596,10 @@ impl App {
             KeyboardOwner::ModelPicker => &mut self.model_picker,
             KeyboardOwner::LoginPicker => &mut self.login_picker,
             KeyboardOwner::McpPicker => &mut self.mcp_picker,
-            KeyboardOwner::PlanForm | KeyboardOwner::Queue | KeyboardOwner::Chat => return None,
+            KeyboardOwner::PlanForm
+            | KeyboardOwner::FocusedSplit
+            | KeyboardOwner::Queue
+            | KeyboardOwner::Chat => return None,
         })
     }
 
@@ -2543,28 +2611,30 @@ impl App {
         self.overlays().any(Overlay::is_open)
     }
 
-    /// True when the agent is parked on user input. Drives the `needs_input`
-    /// session status.
     pub(crate) fn awaiting_input(&self) -> bool {
-        self.permission_prompt.is_open() || self.turn_awaits_auth() || self.float_mgr.needs_input()
+        self.attention().is_some()
     }
 
-    pub(crate) fn attention(&self) -> Option<Notification> {
+    /// The most pressing prompt first. A permission prompt has a tool blocked
+    /// on it, and a plan form only waits once its turn is over, while the
+    /// package review takes the keys as soon as it opens.
+    pub(crate) fn attention(&self) -> Option<Attention> {
         if let Some(tool) = self.permission_prompt.tool() {
             let tool = (!matches!(tool, maki_config::ToolKey::Wildcard))
                 .then(|| normalize_preview(&tool.to_string()))
                 .flatten();
-            return Some(Notification::PermissionRequested { tool });
+            return Some(Attention::Permission { tool });
         }
         if self.turn_awaits_auth() {
-            return Some(Notification::AuthenticationRequired);
+            return Some(Attention::Authentication);
         }
-        if self.status != Status::Streaming && self.plan_form_open() {
-            return Some(Notification::PlanReady);
+        if self.pack_review.is_open() {
+            return Some(Attention::PackReview);
         }
-        self.float_mgr
-            .needs_input()
-            .then_some(Notification::QuestionRequested)
+        if self.plan_form_open() {
+            return Some(Attention::PlanReady);
+        }
+        self.float_mgr.needs_input().then_some(Attention::Question)
     }
 
     pub fn has_modal_overlay(&self) -> bool {
@@ -2745,7 +2815,7 @@ impl App {
             | KeyboardOwner::Btw
             | KeyboardOwner::Queue => {}
             KeyboardOwner::Permission => self.permission_prompt.handle_paste(text),
-            KeyboardOwner::FocusedWindow => {
+            KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.dispatch_focused_window(&Pressed::Paste(text.to_owned()), turn);
             }
             KeyboardOwner::Search => {

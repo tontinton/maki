@@ -30,35 +30,109 @@ local FALLBACK_TAIL_LINES = 2000
 local FALLBACK_TAIL_BYTES = 50 * 1024
 local LOG_MAX_BYTES = 32 * 1024 * 1024
 local LOG_MAX_BYTES_CEILING = 1024 * 1024 * 1024
-local FOREGROUND_NOTE = "Could not start in the background (%s). Ran in the foreground."
+local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 local EARLIER_IN_LOG = "[%d earlier lines are in the full output log]"
 local EARLIER_ROTATED = "[%d earlier lines are in the full output log or %s; the oldest may be gone]"
 local EARLIER_DROPPED = "[%d earlier lines dropped]"
 local FULL_OUTPUT_PATTERN = "^(.*)\nFull output: ([^\n]+)$"
 local FULL_OUTPUT_LINE = "Full output: %s"
 local EXPIRE_BACKGROUND = { expire = "background" }
+-- A shell command a file tool does the same job as: only with these flags,
+-- never past `reject`, and only with `require` when it has one. Anything
+-- else stays in bash without a note, since the tool could not do it.
+local FILE_TOOLS = {
+  cat = { tool = "read", flags = { ["-n"] = true } },
+  head = { tool = "read", flags = { ["-n"] = true } },
+  tail = { tool = "read", flags = { ["-n"] = true } },
+  sed = { tool = "read", flags = { ["-n"] = true }, require = "%s%-n%s+['\"]?%d+,?%d*p['\"]?%s" },
+  grep = {
+    tool = "grep",
+    flags = {
+      ["-n"] = true,
+      ["-i"] = true,
+      ["-r"] = true,
+      ["-R"] = true,
+      ["-E"] = true,
+      ["-H"] = true,
+      ["-e"] = true,
+      ["-A"] = true,
+      ["-B"] = true,
+      ["-C"] = true,
+      ["-c"] = true,
+      ["-l"] = true,
+      ["--include"] = true,
+    },
+  },
+  rg = {
+    tool = "grep",
+    flags = {
+      ["-n"] = true,
+      ["-i"] = true,
+      ["-e"] = true,
+      ["-A"] = true,
+      ["-B"] = true,
+      ["-C"] = true,
+      ["-c"] = true,
+      ["-l"] = true,
+      ["-g"] = true,
+      ["--glob"] = true,
+      ["-t"] = true,
+      ["--type"] = true,
+    },
+  },
+  find = {
+    tool = "glob",
+    flags = { ["-name"] = true, ["-iname"] = true, ["-path"] = true, ["-type"] = true },
+    reject = "%-type%s+[^f%s]",
+  },
+  ls = { tool = "list", flags = { ["-a"] = true, ["-A"] = true, ["-1"] = true } },
+}
+-- `rg x | head -20` is a search with a limit, which these tools take
+-- themselves.
+local TOOLS_WITH_LIMIT = { read = true, grep = true }
+-- What holds a few reads together without doing work of its own:
+-- `V=dir; cd "$V"; cat a; echo ---; cat b 2>/dev/null` is still two reads.
+local GLUE_COMMANDS = { echo = true, cd = true }
+local GLUE_TYPES = {
+  comment = true,
+  variable_assignment = true,
+  file_redirect = true,
+}
+local HEAD_SINK_PATTERNS = { "^head$", "^head%s+%-n%s*%d+$", "^head%s+%-%d+$" }
+local FLAG_PATTERN = "%s(%-%-?%w[%w%-]*)"
+local SHORT_FLAGS_PATTERN = "^%-(%w+)$"
+local WRITES_FILE_PATTERN = ">>?%s*[^&%s]"
+local DEV_NULL = "/dev/null"
+local FILE_TOOL_NOTE_HEAD = "[Use dedicated tools for files, not bash: "
+local FILE_TOOL_NOTE = FILE_TOOL_NOTE_HEAD .. "%s. The command still ran.]"
+local FILE_TOOL_ITEM = "the %s tool instead of %s"
 
 local rtk_available
 local fallback_log_seq = 0
 
-local function unquote(s)
-  local q = s:sub(1, 1)
-  if (q == '"' or q == "'") and s:sub(-1) == q then
-    return s:sub(2, -2)
-  end
-  return s
-end
+-- A leading `cd` names a workdir only when the argument is a plain word.
+-- Redirects (`cd x 2>/dev/null && y` used to yield a cwd of `x 2>/dev/null`),
+-- globs, quotes or substitution say more than "a path", so the hint steps
+-- aside and bash runs the raw command. A quoted path loses the hint, which
+-- costs only the title's directory. The command itself still runs correctly.
+local CD_PLAIN_DIR = "^cd%s+([^<>&|;$`()*?%[%]{}\\%s\"']+)%s+&&%s+(.+)$"
+
+-- A Windows drive path is the one argument whose unquoted backslashes are
+-- literal: the prompt shows the cwd as `C:\...` and models copy it verbatim,
+-- while git-bash eats the backslashes and cmd.exe's `cd` does not cross
+-- drives, so this form must stay a hint instead of reaching a shell.
+local CD_DRIVE_DIR = "^cd%s+([%a]:\\[^<>&|;$`()*?%[%]{}%s\"']*)%s+&&%s+(.+)$"
 
 local function parse_cd_hint(input)
   if input.workdir then
     return input.command, input.workdir
   end
-  local rest = input.command:match("^cd%s+(.+)$")
-  if rest then
-    local dir, tail = rest:match("^(.-)%s+&&%s+(.+)$")
-    if dir and dir ~= "" then
-      return tail, unquote(dir)
-    end
+  local dir, tail = input.command:match(CD_PLAIN_DIR)
+  if not dir then
+    dir, tail = input.command:match(CD_DRIVE_DIR)
+  end
+  if dir then
+    return tail, dir
   end
   return input.command, nil
 end
@@ -270,6 +344,151 @@ local function node_text(node, source)
   return maki.treesitter.get_node_text(node, source):match("^%s*(.-)%s*$")
 end
 
+local STDIN_REDIRECT_TYPES = {
+  heredoc_redirect = true,
+  herestring_redirect = true,
+}
+
+-- A command fed by a here-document filters text, and one whose output lands
+-- in a file writes it, so neither is a read a file tool could do.
+local function redirect_rules_out_file_tool(node, source)
+  for child in node:iter_children() do
+    local kind = child:type()
+    if STDIN_REDIRECT_TYPES[kind] then
+      return true
+    end
+    if kind == "file_redirect" then
+      local text = node_text(child, source)
+      if text:find(WRITES_FILE_PATTERN) and not text:find(DEV_NULL, 1, true) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+-- `-rn` and `-20` are short flags and a line count written together.
+local function flag_allowed(flags, flag)
+  if flags[flag] then
+    return true
+  end
+  local short = flag:match(SHORT_FLAGS_PATTERN)
+  if not short then
+    return false
+  end
+  for char in short:gmatch(".") do
+    if not char:match("%d") and not flags["-" .. char] then
+      return false
+    end
+  end
+  return true
+end
+
+local function file_tool_for(name, text)
+  local spec = FILE_TOOLS[name]
+  if not spec or (spec.reject and text:find(spec.reject)) or (spec.require and not text:find(spec.require)) then
+    return nil
+  end
+  for flag in text:gmatch(FLAG_PATTERN) do
+    if not flag_allowed(spec.flags, flag) then
+      return nil
+    end
+  end
+  return spec.tool
+end
+
+local function command_name(command, source)
+  local name_node = command:field("name")[1]
+  return name_node and node_text(name_node, source)
+end
+
+local function file_tool_use(command, source)
+  local name = command_name(command, source)
+  local tool = name and file_tool_for(name, node_text(command, source))
+  return tool and { tool = tool, command = name }
+end
+
+local function head_limited_command(pipeline, source)
+  local commands = {}
+  for child in pipeline:iter_children() do
+    if child:named() then
+      commands[#commands + 1] = child
+    end
+  end
+  if #commands ~= 2 or commands[1]:type() ~= "command" or commands[2]:type() ~= "command" then
+    return nil
+  end
+  local sink = node_text(commands[2], source)
+  for _, pattern in ipairs(HEAD_SINK_PATTERNS) do
+    if sink:match(pattern) then
+      return commands[1]
+    end
+  end
+  return nil
+end
+
+-- Only a plain command that reads files counts. In a pipe the other side
+-- does work no tool takes over (`cargo test | tail`, `cat f | jq .`), bar a
+-- `head` that only cuts the output. Block forms and substitutions are
+-- scripting. Returns false once the line holds such work: it needs bash
+-- anyway, so a note on the reads that ride along is noise.
+local function collect_file_tool_uses(node, source, uses)
+  if redirect_rules_out_file_tool(node, source) then
+    return false
+  end
+  local kind = node:type()
+  if GLUE_TYPES[kind] then
+    return true
+  end
+  if kind == "command" then
+    local use = file_tool_use(node, source)
+    uses[#uses + 1] = use
+    return use ~= nil or GLUE_COMMANDS[command_name(node, source)] == true
+  end
+  if kind == "pipeline" then
+    local limited = head_limited_command(node, source)
+    local use = limited and file_tool_use(limited, source)
+    if not (use and TOOLS_WITH_LIMIT[use.tool]) then
+      return false
+    end
+    uses[#uses + 1] = use
+    return true
+  end
+  if not WALK_THROUGH_TYPES[kind] then
+    return false
+  end
+  for child in node:iter_children() do
+    if child:named() and not collect_file_tool_uses(child, source, uses) then
+      return false
+    end
+  end
+  return true
+end
+
+local function file_tool_note(command, ctx)
+  local parser = maki.treesitter.get_parser(command, "bash")
+  if not parser then
+    return nil
+  end
+  local uses = {}
+  if not collect_file_tool_uses(parser:parse()[1]:root(), command, uses) then
+    return nil
+  end
+  local callable = {}
+  for _, tool in ipairs(maki.agent.callable_tools(ctx) or {}) do
+    callable[tool.name] = true
+  end
+  local items, seen = {}, {}
+  for _, use in ipairs(uses) do
+    local item = FILE_TOOL_ITEM:format(use.tool, use.command)
+    if callable[use.tool] and not seen[item] then
+      seen[item] = true
+      items[#items + 1] = item
+    end
+  end
+  return #items > 0 and FILE_TOOL_NOTE:format(table.concat(items, ", ")) or nil
+end
+
 -- Anything we don't walk through becomes one scope, its own text. That covers
 -- plain commands and the block forms (`if`, `while`, subshells) we deliberately
 -- keep whole, plus any node type we never thought of, which is what we want:
@@ -333,6 +552,10 @@ local opts = maki.api.register_options(output_limits.extend({
   background_on_timeout = {
     default = false,
     desc = "Move a command that hits its timeout to the background instead of killing it. Applies to the main agent while background tasks are on; elsewhere the command is killed.",
+  },
+  file_tool_note = {
+    default = false,
+    desc = "Start the reply with a note naming the file tool when a plain `cat`, `head`, `tail`, `sed -n`, `grep`, `rg`, `find` or `ls` did what that tool does, so the model stops using bash to read and search files. The command still runs. The note also shows under the command's output.",
   },
   background_log_bytes = {
     default = LOG_MAX_BYTES,
@@ -398,6 +621,10 @@ maki.api.register_tool({
   restore = function(input, output, is_error, ctx)
     local command = parse_cd_hint(input)
     local buf, view = create_bash_view(command, ctx)
+    local file_note
+    if output:sub(1, #FILE_TOOL_NOTE_HEAD) == FILE_TOOL_NOTE_HEAD then
+      file_note, output = output:match("^([^\n]*)\n?(.*)$")
+    end
     local timeout_secs = output:match("^tool bash timed out after (%d+)s$")
     local text, log_file = output:match(FULL_OUTPUT_PATTERN)
     text = text or output
@@ -422,6 +649,9 @@ maki.api.register_tool({
     if log_file then
       view:append({ { FULL_OUTPUT_LINE:format(tostring(log_file)), "dim" } })
     end
+    if file_note then
+      view:append({ { file_note, "dim" } })
+    end
     view:finish()
     return buf
   end,
@@ -438,6 +668,10 @@ maki.api.register_tool({
 
     ctx:set_deadline(timeout_secs, opts.background_on_timeout and EXPIRE_BACKGROUND or nil)
 
+    -- Code that calls bash parses the reply, so a note would corrupt it.
+    local file_note = opts.file_tool_note and ctx:output_mode() ~= "full" and file_tool_note(command, ctx) or nil
+    local notes = { file_note }
+
     local rewritten = rtk_rewrite(command, ctx)
     if rewritten then
       command = rewritten
@@ -453,7 +687,6 @@ maki.api.register_tool({
     local log_gate = maki.async.semaphore(1)
     local has_output = false
     local finishing, finished = false, false
-    local foreground_note
 
     -- The log opens right before the collector drops its first line, so it
     -- starts with everything printed so far. A failed open is remembered.
@@ -572,7 +805,11 @@ maki.api.register_tool({
         view:append({ { log_line, "dim" } })
         llm_output = llm_output .. "\n" .. log_line
       end
-      return foreground_note and (foreground_note .. "\n" .. llm_output) or llm_output
+      -- The model acts on the note, so the user gets to see what it was told.
+      if file_note then
+        view:append({ { file_note, "dim" } })
+      end
+      return table.concat(notes, "\n") .. (#notes > 0 and "\n" or "") .. llm_output
     end
 
     local function finish(exit_code)
@@ -671,7 +908,7 @@ maki.api.register_tool({
     if input.background == true then
       local moved, move_err = ctx:background()
       if not moved then
-        foreground_note = FOREGROUND_NOTE:format(tostring(move_err))
+        notes[#notes + 1] = FOREGROUND_NOTE:format(tostring(move_err))
       end
     end
 
