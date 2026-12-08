@@ -2,11 +2,75 @@ use maki_fs::JobStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use tracing::debug;
 
 use crate::error::SandboxError;
+
+const PROTOCOL_DEBUG_ENV: &str = "MAKI_PROTOCOL_DEBUG";
+const PROTOCOL_DEBUG_FD_ENV: &str = "MAKI_PROTOCOL_DEBUG_FD";
+static PROTOCOL_LOG: OnceLock<Option<std::sync::Mutex<std::fs::File>>> = OnceLock::new();
+
+/// Initialize protocol debug logging from `MAKI_PROTOCOL_DEBUG` or inherited `MAKI_PROTOCOL_DEBUG_FD`.
+/// When set to a filename, the process appends all IPC messages it sends/receives.
+pub fn init_protocol_log_from_env() {
+    let _ = PROTOCOL_LOG.get_or_init(|| {
+        if let Some(fd) = std::env::var(PROTOCOL_DEBUG_FD_ENV)
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            // Safety: fd is inherited from parent and refers to an open file.
+            let file = unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) };
+            // Prevent accidental close on later re-init logic; keep ownership here.
+            return Some(std::sync::Mutex::new(file));
+        }
+        let raw = PathBuf::from(std::env::var_os(PROTOCOL_DEBUG_ENV)?);
+        let abs = if raw.is_absolute() {
+            raw
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("/"))
+                .join(raw)
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(abs)
+            .ok()?;
+        Some(std::sync::Mutex::new(file))
+    });
+}
+
+/// Returns the protocol log file fd to inherit across exec, if enabled.
+pub fn protocol_log_fd() -> Option<i32> {
+    let file = PROTOCOL_LOG.get()?.as_ref()?;
+    let guard = file.lock().ok()?;
+    Some(AsRawFd::as_raw_fd(&*guard))
+}
+
+fn protocol_log(direction: &str, label: &str, payload: &str) {
+    let Some(Some(file)) = PROTOCOL_LOG.get() else {
+        return;
+    };
+    let Ok(mut file) = file.lock() else {
+        return;
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let _ = writeln!(
+        file,
+        "{{\"ts_ms\":{ts},\"pid\":{pid},\"dir\":\"{direction}\",\"kind\":\"{label}\",\"msg\":{payload}}}"
+    );
+    let _ = std::io::Write::flush(&mut *file);
+}
 
 pub const HANDSHAKE_VERSION: u32 = 2;
 pub const MAX_MSG_LEN: usize = 16 * 1024 * 1024;
@@ -330,6 +394,8 @@ pub fn send_child_msg(sock: &mut UnixStream, msg: &ChildMsg) -> Result<(), Sandb
     let label = child_msg_label(msg);
     let data = serde_json::to_vec(msg)
         .map_err(|e| SandboxError::Ipc(format!("serialize child msg: {e}")))?;
+    let payload = serde_json::to_string(msg).unwrap_or_else(|_| "\"<unserializable>\"".to_string());
+    protocol_log("send", label, &payload);
     let r = write_message(sock, &data);
     let pid = std::process::id();
     debug!(pid = %pid, msg = %label, ok = r.is_ok(), "ipc: child send");
@@ -346,6 +412,9 @@ pub fn recv_child_msg(sock: &mut UnixStream) -> Result<ChildMsg, SandboxError> {
     let data = read_message(sock)?;
     let msg: ChildMsg = serde_json::from_slice(&data)
         .map_err(|e| SandboxError::Ipc(format!("deserialize child msg: {e}")))?;
+    let payload =
+        serde_json::to_string(&msg).unwrap_or_else(|_| "\"<unserializable>\"".to_string());
+    protocol_log("recv", child_msg_label(&msg), &payload);
     debug!(pid = %std::process::id(), msg = ?msg, "ipc: child recv");
     Ok(msg)
 }
@@ -359,6 +428,8 @@ pub fn send_parent_msg(sock: &mut UnixStream, msg: &ParentMsg) -> Result<(), San
     let label = parent_msg_label(msg);
     let data = serde_json::to_vec(msg)
         .map_err(|e| SandboxError::Ipc(format!("serialize parent msg: {e}")))?;
+    let payload = serde_json::to_string(msg).unwrap_or_else(|_| "\"<unserializable>\"".to_string());
+    protocol_log("send", label, &payload);
     let r = write_message(sock, &data);
     debug!(pid = %std::process::id(), msg = %label, ok = r.is_ok(), "ipc: parent send");
     r
@@ -383,6 +454,9 @@ pub fn recv_parent_msg(sock: &mut UnixStream) -> Result<ParentMsg, SandboxError>
     let data = read_message(sock)?;
     let msg: ParentMsg = serde_json::from_slice(&data)
         .map_err(|e| SandboxError::Ipc(format!("deserialize parent msg: {e}")))?;
+    let payload =
+        serde_json::to_string(&msg).unwrap_or_else(|_| "\"<unserializable>\"".to_string());
+    protocol_log("recv", parent_msg_label(&msg), &payload);
     debug!(pid = %std::process::id(), msg = ?msg, "ipc: parent recv");
     Ok(msg)
 }

@@ -147,6 +147,13 @@ impl SandboxChild {
         unsafe {
             set_var(ENV_SANDBOX_FD, fd.to_string());
         }
+        if let Some(log_fd) = crate::ipc::protocol_log_fd() {
+            // keep log fd across exec
+            let _ = fcntl(log_fd, FcntlArg::F_SETFD(FdFlag::empty()));
+            unsafe {
+                set_var("MAKI_PROTOCOL_DEBUG_FD", log_fd.to_string());
+            }
+        }
         let child = Command::new("/proc/self/exe")
             .arg("--sandbox-inner")
             .spawn();
@@ -241,6 +248,7 @@ pub fn child_main(sock: UnixStream, ns_config: NamespaceConfig) -> ! {
 
 /// Second invocation (post-exec) entry point.
 pub fn child_inner_main() -> ! {
+    crate::ipc::init_protocol_log_from_env();
     SandboxChild::run_inner_static()
 }
 
@@ -249,6 +257,7 @@ pub fn child_inner_main() -> ! {
 /// bwrap has already created the namespaces and filesystem, so this only
 /// completes the socket handshake and enters the request loop.
 pub fn bwrap_inner_main() -> ! {
+    crate::ipc::init_protocol_log_from_env();
     let mut sock = socket_from_env();
     if let Err(e) = bwrap_handshake(&mut sock) {
         report_setup_error(&mut sock, e);
@@ -1018,7 +1027,9 @@ mod tests {
             .insert(A_RUN, Arc::new(Forwarding(lines)));
         let (waiting, exited) = channel();
         pending.lock().unwrap().insert(A_RUN, waiting);
-        let io = crate::parent_io_thread(parent_sock, requests, pending, streams).unwrap();
+        let io_error = Arc::new(Mutex::new(None));
+        let io =
+            crate::parent_io_thread(parent_sock, requests, pending, streams, io_error).unwrap();
 
         let child = thread::spawn(move || {
             handle_parent_msg(

@@ -43,6 +43,8 @@ struct SandboxInner {
     /// child's [`ExecLine`](crate::ipc::ChildMsg::ExecLine) messages.
     streams: Arc<Mutex<StreamMap>>,
     io_handle: Option<JoinHandle<()>>,
+    /// Why the IO thread stopped, if it did.
+    io_error: Arc<Mutex<Option<String>>>,
     /// Current namespace config, kept for host↔sandbox path translation.
     config: NamespaceConfig,
 }
@@ -65,18 +67,22 @@ impl Sandbox {
     }
 
     fn spawn_inner(config: NamespaceConfig) -> Result<Arc<SandboxInner>, SandboxError> {
+        crate::ipc::init_protocol_log_from_env();
         let (pid, sock) = crate::spawn_child(config.clone())?;
         debug!(pid = %pid.as_raw(), "sandbox: child spawned");
         let (tx, rx) = mpsc::channel::<ParentMsg>();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let streams = Arc::new(Mutex::new(HashMap::new()));
-        let io_handle = crate::parent_io_thread(sock, rx, pending.clone(), streams.clone())?;
+        let io_error = Arc::new(Mutex::new(None));
+        let io_handle =
+            crate::parent_io_thread(sock, rx, pending.clone(), streams.clone(), io_error.clone())?;
         Ok(Arc::new(SandboxInner {
             pid,
             tx,
             pending,
             streams,
             io_handle: Some(io_handle),
+            io_error,
             config,
         }))
     }
@@ -166,10 +172,15 @@ impl Sandbox {
     /// disconnected.
     pub fn exit(&self) -> Result<(), SandboxError> {
         let inner = self.inner()?;
-        inner
-            .tx
-            .send(ParentMsg::Exit)
-            .map_err(|_| SandboxError::Ipc("io thread disconnected".into()))
+        inner.tx.send(ParentMsg::Exit).map_err(|_| {
+            let detail = inner
+                .io_error
+                .lock()
+                .ok()
+                .and_then(|e| e.clone())
+                .unwrap_or_else(|| "io thread disconnected".into());
+            SandboxError::Ipc(detail)
+        })
     }
 
     /// List directory entries in the sandbox.
@@ -359,7 +370,13 @@ fn wait_for<T>(
     lock_or_poisoned(&inner.pending)?.insert(run, tx);
     if inner.tx.send(msg).is_err() {
         let _ = lock_or_poisoned(&inner.pending)?.remove(&run);
-        return Err(SandboxError::Ipc("io thread disconnected".into()));
+        let detail = inner
+            .io_error
+            .lock()
+            .ok()
+            .and_then(|e| e.clone())
+            .unwrap_or_else(|| "io thread disconnected".into());
+        return Err(SandboxError::Ipc(detail));
     }
     let received = match rx.recv_timeout(timeout) {
         Ok(Ok(response)) => Ok(response),
@@ -368,7 +385,13 @@ fn wait_for<T>(
             "sandbox call timed out after {timeout:?}"
         ))),
         Err(RecvTimeoutError::Disconnected) => {
-            Err(SandboxError::Ipc("sandbox io thread stopped".into()))
+            let detail = inner
+                .io_error
+                .lock()
+                .ok()
+                .and_then(|e| e.clone())
+                .unwrap_or_else(|| "sandbox io thread stopped".into());
+            Err(SandboxError::Ipc(detail))
         }
     };
     let _ = lock_or_poisoned(&inner.pending)?.remove(&run);

@@ -15,7 +15,8 @@ use crate::backend::Backend;
 use crate::error::SandboxError;
 use crate::ipc::{self, SYNC_GO, SYNC_READY};
 
-pub const DEFAULT_ALLOWED_ENV: &[&str] = &["LANG", "TERM", "TMPDIR", "RUST_LOG"];
+pub const DEFAULT_ALLOWED_ENV: &[&str] =
+    &["LANG", "TERM", "TMPDIR", "RUST_LOG", "MAKI_PROTOCOL_DEBUG"];
 
 /// Maki's per-project config directory. Hidden from the sandbox by default so
 /// code inside it cannot read permissions or plant init code.

@@ -241,6 +241,7 @@ struct ParentIo {
     inbound: Receiver<ParentMsg>,
     pending: Arc<Mutex<PendingMap>>,
     streams: Arc<Mutex<StreamMap>>,
+    io_error: Arc<Mutex<Option<String>>>,
 }
 
 /// Spawn the parent-side IO thread for a sandbox child socket.
@@ -249,12 +250,14 @@ pub(crate) fn parent_io_thread(
     inbound: Receiver<ParentMsg>,
     pending: Arc<Mutex<PendingMap>>,
     streams: Arc<Mutex<StreamMap>>,
+    io_error: Arc<Mutex<Option<String>>>,
 ) -> Result<std::thread::JoinHandle<()>, SandboxError> {
     let mut io = ParentIo {
         sock,
         inbound,
         pending,
         streams,
+        io_error,
     };
     std::thread::Builder::new()
         .name("sandbox-parent-io".into())
@@ -397,6 +400,11 @@ impl ParentIo {
     }
 
     fn fail_all(&self, message: &str) {
+        if let Ok(mut err) = self.io_error.lock()
+            && err.is_none()
+        {
+            *err = Some(message.to_string());
+        }
         if let Ok(mut streams) = self.streams.lock() {
             streams.clear();
         }
@@ -441,6 +449,7 @@ mod tests {
             inbound: rx,
             pending: Arc::new(Mutex::new(HashMap::new())),
             streams: Arc::new(Mutex::new(HashMap::new())),
+            io_error: Arc::new(Mutex::new(None)),
         }
     }
 
