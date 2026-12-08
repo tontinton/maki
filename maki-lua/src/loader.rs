@@ -1373,6 +1373,15 @@ impl EventHandle {
             .send(Request::RunKeybindCallback { ticket })
             .is_ok()
     }
+
+    /// Install the fs backend that routed tool calls run against, or clear it
+    /// back to the host filesystem with `None`. Mirrors
+    /// [`PluginHost::set_sandbox_backend`] for hosts the caller only holds an
+    /// [`EventHandle`] for.
+    pub fn set_sandbox_backend(&self, backend: Option<Arc<dyn FsBackend>>) -> bool {
+        let backend = backend.unwrap_or_else(crate::backend::host_backend);
+        self.tx.send(Request::SetSandboxBackend(backend)).is_ok()
+    }
 }
 
 #[cfg(test)]
