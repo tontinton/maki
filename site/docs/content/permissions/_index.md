@@ -66,6 +66,8 @@ File-write tools are pre-allowed inside the project working directory (cwd at se
 | `read` | `<state>/sessions/data/<session>/bash/**` | The calling session's [bash logs](/docs/background-tasks/#bash-logs). Subagents share their parent's session. Other sessions' logs prompt like any path outside cwd |
 | `read` | `<state>/sessions/data/<session>/webfetch/**` | The calling session's fetched pages, which `webfetch` saves when a page is too long to return whole. Same rules as the bash logs |
 
+The cwd allow stops short of Maki's own config: any `.maki` folder and the global config directory. Files there run at startup or decide which tools run without asking, so a write to them always prompts, even inside cwd. An explicit allow rule still covers them, and answering the prompt allows that one file rather than its whole folder.
+
 The memory plugin uses a plugin rule to pre-allow the file-write tools inside its notes directory (under maki's state dir), so the agent can edit memory notes directly without a prompt.
 
 These tools have no builtin allow rule, so they prompt (or follow your `default`) every time unless you add rules:

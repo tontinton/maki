@@ -130,16 +130,6 @@ impl ProjectConfig {
         self.trusted.then(|| self.project_file(file))
     }
 
-    /// Every gated file's path, trusted or not. The permission engine guards
-    /// these before trust enters the picture, so it cannot key off
-    /// [`Self::gated_path`].
-    pub fn gated_file_paths(&self) -> Vec<PathBuf> {
-        GatedFile::ALL
-            .iter()
-            .map(|file| self.project_file(*file))
-            .collect()
-    }
-
     /// Ungated, and private for that reason: `.maki/permissions.toml` is read
     /// at any trust level so a repository can narrow the agent inside it, and
     /// [`crate::load_permissions`] is the only place that exception belongs.
