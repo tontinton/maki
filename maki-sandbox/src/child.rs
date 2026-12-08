@@ -71,6 +71,7 @@ impl SandboxChild {
     }
 
     pub fn run(mut self) -> ! {
+        crate::ipc::init_protocol_log_from_env();
         match self.setup_namespaces() {
             Ok(()) => self.run_init(),
             Err(e) => {
@@ -146,6 +147,13 @@ impl SandboxChild {
         }
         unsafe {
             set_var(ENV_SANDBOX_FD, fd.to_string());
+        }
+        if let Some(log_fd) = crate::ipc::protocol_log_fd() {
+            // keep log fd across exec
+            let _ = fcntl(log_fd, FcntlArg::F_SETFD(FdFlag::empty()));
+            unsafe {
+                set_var("MAKI_PROTOCOL_DEBUG_FD", log_fd.to_string());
+            }
         }
         let child = Command::new("/proc/self/exe")
             .arg("--sandbox-inner")
@@ -236,11 +244,19 @@ fn reap_until_exit(inner: Pid) -> ! {
 /// instance starts with a clean process state inside the isolated filesystem.
 /// The original process stays behind as the supervisor.
 pub fn child_main(sock: UnixStream, ns_config: NamespaceConfig) -> ! {
+    // A broken IPC socket should surface as an I/O error, not kill the process.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     SandboxChild::new(sock, ns_config).run()
 }
 
 /// Second invocation (post-exec) entry point.
 pub fn child_inner_main() -> ! {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    crate::ipc::init_protocol_log_from_env();
     SandboxChild::run_inner_static()
 }
 
@@ -249,6 +265,10 @@ pub fn child_inner_main() -> ! {
 /// bwrap has already created the namespaces and filesystem, so this only
 /// completes the socket handshake and enters the request loop.
 pub fn bwrap_inner_main() -> ! {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    crate::ipc::init_protocol_log_from_env();
     let mut sock = socket_from_env();
     if let Err(e) = bwrap_handshake(&mut sock) {
         report_setup_error(&mut sock, e);
@@ -295,11 +315,18 @@ impl InnerChild {
                     Ok(_) => pollfds[0].revents().unwrap_or(PollFlags::empty()),
                     Err(e) => {
                         error!("sandbox-io: poll error: {e}");
+                        crate::ipc::protocol_log_event("child_poll_error", &e.to_string());
                         break;
                     }
                 }
             };
+            let hungup =
+                ready.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL);
             if !ready.contains(PollFlags::POLLIN) {
+                if hungup {
+                    crate::ipc::protocol_log_event("child_socket_hup", &format!("{ready:?}"));
+                    break;
+                }
                 continue;
             }
 
@@ -307,11 +334,13 @@ impl InnerChild {
                 Ok(msg) => msg,
                 Err(e) => {
                     error!("sandbox-io: recv error: {e}");
+                    crate::ipc::protocol_log_event("child_recv_error", &e.to_string());
                     break;
                 }
             };
             let reply = handle_parent_msg(&mut self.sock, msg);
             if !reply {
+                crate::ipc::protocol_log_event("child_exit", "request loop ended");
                 break;
             }
         }
@@ -379,7 +408,11 @@ fn exec_streaming(
 ) -> bool {
     let mut socket_lost = false;
     let exit_code = match sandbox_exec(command, workdir, timeout_secs, |stream, line| {
-        if ipc::send_child_msg(sock, &ChildMsg::ExecLine { run, stream, line }).is_err() {
+        if socket_lost {
+            return;
+        }
+        if let Err(e) = ipc::send_child_msg(sock, &ChildMsg::ExecLine { run, stream, line }) {
+            error!(run = %run, error = %e, "sandbox child: failed to send exec line");
             socket_lost = true;
         }
     }) {
@@ -399,7 +432,16 @@ fn exec_streaming(
             1
         }
     };
-    ipc::send_child_msg(sock, &ChildMsg::ExecResult { run, exit_code }).is_ok() && !socket_lost
+    if socket_lost {
+        return false;
+    }
+    match ipc::send_child_msg(sock, &ChildMsg::ExecResult { run, exit_code }) {
+        Ok(()) => true,
+        Err(e) => {
+            error!(run = %run, error = %e, "sandbox child: failed to send exec result");
+            false
+        }
+    }
 }
 
 /// Execute a filesystem operation inside the namespace.
@@ -1018,7 +1060,9 @@ mod tests {
             .insert(A_RUN, Arc::new(Forwarding(lines)));
         let (waiting, exited) = channel();
         pending.lock().unwrap().insert(A_RUN, waiting);
-        let io = crate::parent_io_thread(parent_sock, requests, pending, streams).unwrap();
+        let io_error = Arc::new(Mutex::new(None));
+        let io =
+            crate::parent_io_thread(parent_sock, requests, pending, streams, io_error).unwrap();
 
         let child = thread::spawn(move || {
             handle_parent_msg(
