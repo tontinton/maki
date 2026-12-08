@@ -197,8 +197,7 @@ impl StatusBar {
             ));
         }
 
-        let mode_span =
-            Span::styled(format!(" {}", ctx.mode_label), ctx.mode_style);
+        let mode_span = Span::styled(format!(" {}", ctx.mode_label), ctx.mode_style);
         push_builtin(&mut left_spans, ctx, BuiltinSegment::Mode, Some(mode_span));
 
         if let Some(name) = ctx.chat_name {
