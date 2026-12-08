@@ -76,6 +76,7 @@ mod sandbox_impl {
             .with_env_filter(EnvFilter::from_default_env())
             .with_target(false)
             .init();
+        maki_sandbox::ipc::init_protocol_log_from_env();
 
         let args: Vec<String> = args().skip(1).collect();
         let all_profiles = profiles::builtin_profiles();

@@ -168,6 +168,13 @@ fn build_args(config: &NamespaceConfig, exe: &Path) -> Result<Vec<OsString>, San
     for (key, value) in config.filtered_env()? {
         args.extend(["--setenv".into(), key.into(), value.into()]);
     }
+    if let Some(log) = crate::ipc::protocol_log_path() {
+        args.extend([
+            "--setenv".into(),
+            "MAKI_PROTOCOL_DEBUG".into(),
+            log.as_os_str().to_owned(),
+        ]);
+    }
     args.extend([
         "--setenv".into(),
         ENV_SANDBOX_FD.into(),
@@ -195,6 +202,42 @@ fn build_args(config: &NamespaceConfig, exe: &Path) -> Result<Vec<OsString>, San
     }
     for (target, link) in SYSTEM_SYMLINKS {
         args.extend(["--symlink".into(), (*target).into(), (*link).into()]);
+    }
+
+    if let Some(log) = crate::ipc::protocol_log_path() {
+        // The configured log lives on the host. /tmp is replaced by a tmpfs in
+        // the sandbox, so bind the log file back at the same path for protocol
+        // tracing. Create a placeholder dest file first (tmpfs is empty), then
+        // bind-mount the host file over it.
+        if log.exists() {
+            if let Some(parent) = log.parent() {
+                let mut cur = PathBuf::new();
+                for comp in parent.components() {
+                    use std::path::Component;
+                    match comp {
+                        Component::RootDir => cur.push("/"),
+                        Component::Normal(seg) => {
+                            cur.push(seg);
+                            if matches!(
+                                cur.as_os_str().to_str(),
+                                Some("/tmp" | "/proc" | "/dev" | "/etc" | "/home" | "/run")
+                            ) {
+                                continue;
+                            }
+                            args.extend(["--dir".into(), cur.as_os_str().to_owned()]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // stdin is /dev/null; --file reads it to create an empty dest.
+            args.extend(["--file".into(), "0".into(), log.as_os_str().to_owned()]);
+            args.extend([
+                "--bind".into(),
+                log.as_os_str().to_owned(),
+                log.as_os_str().to_owned(),
+            ]);
+        }
     }
 
     args.extend(["--dir".into(), SANDBOX_HOME.into()]);
