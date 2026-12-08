@@ -77,7 +77,7 @@ impl SessionActivity {
     pub(crate) fn of(event: &AgentEvent) -> Option<Self> {
         Some(match event {
             AgentEvent::TextDelta { text } => Self::Text(text.clone()),
-            // A whole note, so the reply streamed after it starts a line of its own.
+            // Whatever streams next is the reply, so the update ends its own line.
             AgentEvent::ProgressUpdate { text } => Self::Text(format!("{text}\n")),
             AgentEvent::ToolStart(start) => Self::ToolStart {
                 id: start.id.clone(),
