@@ -22,6 +22,17 @@ local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
 local MOVED_RECEIPT = "Subagent %s"
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 
+local failed = {}
+local CONTINUE = "Continue the original task from where you stopped."
+local RESUME_HINT = "\n\nAfter the problem clears, continue with task_resume using id %s."
+local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
+
+maki.api.create_autocmd("SessionEnd", {
+  callback = function(ev)
+    failed[ev.data.session_id] = nil
+  end,
+})
+
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
 Subagent types (set via `subagent_type`):
@@ -31,7 +42,7 @@ Subagent types (set via `subagent_type`):
 Notes:
 1. Launch multiple tasks concurrently when possible.
 2. The agent's result is not visible to the user. Summarize it in your response.
-3. Each invocation starts fresh - inline any needed context into the prompt.
+3. Each task starts fresh. To continue a failed task, use task_resume with the id in its error.
 4. Tell it to return concise summaries with file:line refs, not full file contents.
 ]]
 
@@ -54,7 +65,7 @@ local function result_body(output, is_error, ctx)
   })
 end
 
-local function handler(input, ctx)
+local function run(input, ctx, background, previous, message)
   local prepared, prepare_err = Runner.prepare(input, ctx)
   if prepare_err then
     return { llm_output = prepare_err, is_error = true }
@@ -66,9 +77,24 @@ local function handler(input, ctx)
 
   -- Opened before the slot wait, so a moved task waiting for a slot can
   -- already take messages: they ride with its first prompt.
+  if previous then
+    prepared.options.checkpoint = previous.checkpoint
+    prepared.message = message or CONTINUE
+    if prepared.capture then
+      prepared.capture.value = previous.value
+    end
+  end
   local sess, sess_err = maki.agent.session(ctx, prepared.options)
   if sess_err then
     return { llm_output = prepared.error_context .. sess_err, is_error = true }
+  end
+  local sid = ctx:session_id()
+  if previous then
+    if not failed[sid] or failed[sid][previous.id] ~= previous then
+      sess:close()
+      return { llm_output = NO_CHECKPOINT:format(previous.id), is_error = true }
+    end
+    failed[sid][previous.id] = nil
   end
   local function receipt()
     return string.format(MOVED_RECEIPT, prepared.options.name)
@@ -78,7 +104,7 @@ local function handler(input, ctx)
   -- the garbage collector it keeps the subagent's event relay alive on an
   -- idle VM.
   local foreground_note, permit
-  local run_in_background = Runner.allow_background and input.background == true
+  local run_in_background = Runner.allow_background and background == true
   local ok, out = pcall(function()
     -- A background task moves before it waits for a slot, so a full house
     -- never holds the model's turn. Once moved it still queues for a slot
@@ -109,6 +135,21 @@ local function handler(input, ctx)
     return Runner.run(sess, prepared, card)
   end)
 
+  if ok and out.is_error and sid and not ctx:cancelled() then
+    local checkpoint = sess:checkpoint()
+    if checkpoint then
+      local id = sess:id()
+      failed[sid] = failed[sid] or {}
+      failed[sid][id] = {
+        id = id,
+        owner = ctx:task_id(),
+        checkpoint = checkpoint,
+        input = input,
+        value = prepared.capture and prepared.capture.value,
+      }
+      out.llm_output = out.llm_output .. RESUME_HINT:format(id)
+    end
+  end
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
   if permit then
     permit:release()
@@ -143,7 +184,38 @@ maki.api.register_tool({
   audiences = { "main", "workflow" },
   examples = examples,
   schema = Runner.schema,
-  handler = handler,
+  handler = function(input, ctx)
+    return run(input, ctx, input.background)
+  end,
   header = header,
+  restore = restore,
+})
+
+maki.api.register_tool({
+  name = "task_resume",
+  description = "Continue a failed subagent with its original assignment, transcript and tool results. Use the id in its error after the problem clears.",
+  kind = "execute",
+  audiences = { "main", "workflow" },
+  schema = {
+    type = "object",
+    required = { "id" },
+    additionalProperties = false,
+    properties = {
+      id = { type = "string", description = "Task id from the failure message" },
+      message = { type = "string", description = "Optional new instructions" },
+      background = Runner.schema.properties.background,
+    },
+  },
+  handler = function(input, ctx)
+    local tasks = failed[ctx:session_id()]
+    local previous = tasks and tasks[input.id]
+    if not previous or previous.owner ~= ctx:task_id() then
+      return { llm_output = NO_CHECKPOINT:format(input.id), is_error = true }
+    end
+    return run(previous.input, ctx, input.background, previous, input.message)
+  end,
+  header = function(input)
+    return input.id
+  end,
   restore = restore,
 })

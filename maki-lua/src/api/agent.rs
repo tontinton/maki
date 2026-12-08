@@ -21,9 +21,10 @@ use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     Activity, Agent, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams, AgentSeed,
     CallScope, Delivery, DoneReason, EMPTY_RESPONSE_MARKER, EndReason, Envelope, EventSender,
-    EventStreamGuard, History, InputSource, McpSession, RunContext, RunContextBuilder, RunLedger,
-    RunTotals, SessionControl, SessionEvents, SessionMailbox, SessionStub, SubagentInfo, TaskHome,
-    ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream, run_turns,
+    EventStreamGuard, History, HistorySnapshot, InputSource, McpHandle, McpSession, RunContext,
+    RunContextBuilder, RunLedger, RunTotals, SessionControl, SessionEvents, SessionMailbox,
+    SessionStub, SubagentInfo, TaskHome, ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream,
+    run_turns,
 };
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
 use maki_providers::model::ModelTier;
@@ -37,8 +38,8 @@ use maki_storage::id::MakiId;
 use maki_storage::now_epoch;
 use maki_storage::sessions::StoredThinking;
 use mlua::{
-    Either as LuaEither, Function, IntoLuaMulti, Lua, Result as LuaResult, Table, UserDataRef,
-    Value as LuaValue,
+    Either as LuaEither, Function, IntoLuaMulti, Lua, Result as LuaResult, Table, UserData,
+    UserDataRef, Value as LuaValue,
 };
 use serde_json::Value as JsonValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -1019,6 +1020,8 @@ async fn dispatch_child(
 ///     session has ended.
 ///   `scope` (string?) - only without a ctx: `"task"` (default) or
 ///     `"session"`, see above.
+///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`.
+///     Requires `session_read`. Tools and permissions still come from the new session.
 ///   `model_spec` (string?) - model spec string to use instead of the parent model.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
@@ -1080,6 +1083,13 @@ async fn session(
             let (session, agent_ctx) = try_pair!(seed_ctx(&opts, token)?);
             (agent_ctx, opts, Some((session, task, cancel)))
         }
+    };
+    let history = match opts.opt::<UserDataRef<SessionCheckpoint>>("checkpoint")? {
+        Some(saved) => {
+            require(&lua, &perms, Permission::SessionRead)?;
+            History::restored(saved.0.messages.as_ref().clone()).with_frame(saved.0.frame.clone())
+        }
+        None => History::new(Vec::new()),
     };
     let model_spec: Option<String> = opts.opt("model_spec")?;
     let system: Option<String> = opts.opt("system")?;
@@ -1367,9 +1377,8 @@ async fn session(
             .mcp
             .as_ref()
             .filter(|_| mcp_enabled)
-            .map(McpSession::fresh),
-        history: History::new(Vec::new())
-            .with_mirror(Arc::clone(cancellation.control.transcript())),
+            .map(|mcp| McpSession::new(McpHandle::clone(mcp), history.as_slice())),
+        history: history.with_mirror(Arc::clone(cancellation.control.transcript())),
         gauge: ContextGauge::default(),
         loaded_instructions: LoadedInstructions::new(),
         instruction_files: Arc::clone(&agent_ctx.instruction_files),
@@ -2200,6 +2209,25 @@ fn send(
     ))
 }
 
+struct SessionCheckpoint(Arc<HistorySnapshot>);
+
+impl UserData for SessionCheckpoint {}
+
+/// Keep an in-memory copy of the conversation to continue after `:close()`.
+/// Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
+/// messages and their request prefix, not the running agent or its tools.
+///
+/// @return (userdata?) A checkpoint, or nil for an empty, active or ended session.
+#[lua_fn]
+fn checkpoint(_lua: &Lua, this: &LuaSession) -> LuaResult<Option<SessionCheckpoint>> {
+    let control = &this.cancellation.control;
+    let history = control.transcript().load_full();
+    Ok((control.ended().is_none()
+        && control.activity() == Activity::Idle
+        && !history.messages.is_empty())
+    .then_some(SessionCheckpoint(history)))
+}
+
 /// Close the session and flush its history back to the parent agent. Calling
 /// it more than once is safe.
 ///
@@ -2257,7 +2285,7 @@ lua_class! {
     /// Always call `:close()` when you are done, on error paths too. The
     /// garbage collector is a fallback that may never run while the VM sits
     /// idle, so a session you only drop can stay open for the rest of the run.
-    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, close, id]
+    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, checkpoint, close, id]
 }
 
 /// Weak Lua ref avoids a reference cycle when the session is stored in userdata.

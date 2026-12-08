@@ -1833,6 +1833,8 @@ session, so opening one fails with "session not live". The
     session has ended.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
+  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`.
+    Requires `session_read`. Tools and permissions still come from the new session.
   - `model_spec` (`string?`) model spec string to use instead of the parent model.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
@@ -2025,6 +2027,20 @@ if not ok then maki.log.warn(err) end
 -- Stop a subagent heading the wrong way, mid tool call.
 sess:send("Stop, the bug is in lexer.rs, not parser.rs.", { interrupt = true })
 ```
+
+---
+
+### `Session:checkpoint()` {#Session-checkpoint}
+
+```lua
+Session:checkpoint()
+```
+
+Keep an in-memory copy of the conversation to continue after `:close()`.
+Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
+messages and their request prefix, not the running agent or its tools.
+
+**Returns:** (`userdata?`) A checkpoint, or nil for an empty, active or ended session.
 
 ---
 
