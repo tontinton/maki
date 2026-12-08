@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use maki_config::{
-    DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionRule, PermissionTarget, PermissionsConfig,
-    ProjectConfig, ToolKey, append_permission_rule,
+    DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule, PermissionTarget,
+    PermissionsConfig, ProjectConfig, ToolKey, append_permission_rule,
 };
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
@@ -385,11 +385,6 @@ pub struct PermissionManager {
     tool_defaults: HashMap<ToolKey, DefaultEffect>,
     cwd: PathBuf,
     project_config: ProjectConfig,
-    /// The project's gated files, resolved the way [`scope_matches`] resolves
-    /// a scope. The builtin working-directory allow never covers them: text
-    /// the agent reads could otherwise make it rewrite the file that decides
-    /// which tools run without asking, with no prompt, in every later session.
-    gated_files: Vec<PathBuf>,
     plugin_rules: Arc<PluginRuleStore>,
     /// Canonical root of the per-session plugin data dirs. It usually does
     /// not exist yet, so a plain canonicalize would keep a symlinked state
@@ -406,11 +401,6 @@ impl PermissionManager {
     ) -> Self {
         let config_rules = config.rules;
         let builtin_rules = builtin_rules(&cwd);
-        let gated_files = project_config
-            .gated_file_paths()
-            .iter()
-            .map(normalize_scope_prefix)
-            .collect();
 
         // Warn if wildcard deny is present — it blocks ALL tools including builtins.
         let has_wildcard_deny = config_rules
@@ -446,7 +436,6 @@ impl PermissionManager {
             tool_defaults: config.tool_defaults,
             cwd,
             project_config,
-            gated_files,
             plugin_rules,
             plugin_data: maki_storage::paths::sessions_data_dir()
                 .ok()
@@ -469,7 +458,6 @@ impl PermissionManager {
             tool_defaults: self.tool_defaults.clone(),
             cwd: self.cwd.clone(),
             project_config: self.project_config.clone(),
-            gated_files: self.gated_files.clone(),
             plugin_rules: Arc::clone(&self.plugin_rules),
             plugin_data: self.plugin_data.clone(),
         }
@@ -540,13 +528,6 @@ impl PermissionManager {
 
         for scope in scopes {
             let mut has_allow = false;
-            // A gated file falls out of the builtin cwd allow, so writing it
-            // always asks. An explicit rule still covers it: the user keeps
-            // the last word, the model does not.
-            let gated = self
-                .gated_files
-                .iter()
-                .any(|path| path == &normalize_scope_prefix(scope));
             for (origin, r) in session
                 .iter()
                 .map(|r| (ORIGIN_SESSION, r))
@@ -570,8 +551,13 @@ impl PermissionManager {
                         info!(tool = %tool, scope = %scope, rule = ?r, "permission denied");
                         return PermissionCheck::Denied(deny_rule_reason(origin, r));
                     }
+                    // Only the builtin allow stops short of Maki's config. A
+                    // rule the user wrote or said yes to still covers it.
                     Effect::Allow => {
-                        has_allow |= gate.accepts(approval) && !(gated && origin == ORIGIN_BUILTIN)
+                        has_allow |= gate.accepts(approval)
+                            && !(origin == ORIGIN_BUILTIN
+                                && is_file_write(tool)
+                                && writes_maki_config(scope))
                     }
                 }
             }
@@ -603,11 +589,10 @@ impl PermissionManager {
         // file lexically but somewhere else once `link` is followed.
         if !force_prompt {
             let is_plan_write = plan_path.is_some_and(|pp| {
-                matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
-                    && {
-                        let plan = normalize_scope_prefix(pp);
-                        pending.iter().all(|s| normalize_scope_prefix(s) == plan)
-                    }
+                is_file_write(tool) && {
+                    let plan = normalize_scope_prefix(pp);
+                    pending.iter().all(|s| normalize_scope_prefix(s) == plan)
+                }
             });
             if is_plan_write {
                 return PermissionCheck::Allowed;
@@ -1099,6 +1084,23 @@ fn normalize_scope_prefix(path: impl AsRef<Path>) -> PathBuf {
     maki_storage::paths::canonical_key(path.as_ref())
 }
 
+fn is_file_write(tool: &ToolKey) -> bool {
+    matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
+}
+
+/// Any `.maki` folder (a nested project loads its own) and the global config
+/// dir. Files there run at startup or decide what runs without asking, so
+/// text the agent happens to read must never change them quietly. The path
+/// is checked as spelled too, because `.maki` itself can be a symlink.
+fn writes_maki_config(scope: &str) -> bool {
+    let landing = normalize_scope_prefix(scope);
+    let in_project_dir = |path: &Path| path.components().any(|c| c.as_os_str() == PROJECT_DIR);
+    in_project_dir(Path::new(scope))
+        || in_project_dir(&landing)
+        || maki_storage::paths::config_dir()
+            .is_ok_and(|dir| landing.starts_with(normalize_scope_prefix(dir)))
+}
+
 /// Whether a pattern might cover every scope, the question behind refusing a
 /// plugin allow. `*`, `**`, `/*` and `/**` do by their text. A `/**` prefix
 /// counts when either reading of it is the root: the canonical one
@@ -1209,7 +1211,9 @@ pub fn generalized_scopes(tool: &ToolKey, scopes: &[String]) -> Vec<String> {
 fn generalize_scope(tool: &ToolKey, scope: &str) -> String {
     match tool {
         ToolKey::Native(name) if name.as_ref() == BASH_TOOL => generalize_bash_segment(scope),
-        ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()) => {
+        // A yes to one config file stays on that file. Widened to `.maki/**`,
+        // allowing `mcp.toml` once would quietly allow `init.lua` as well.
+        _ if is_file_write(tool) && !writes_maki_config(scope) => {
             format!("{}/**", write_rule_dir(scope).display())
         }
         // MCP tool calls have a scope equal to the JSON-stringified input.
@@ -1245,7 +1249,7 @@ fn write_rule_dir(scope: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::Envelope;
-    use maki_config::project::{self, GatedFile, TrustMode};
+    use maki_config::project::{self, TrustMode};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -1263,7 +1267,6 @@ mod tests {
     const ALLOWED: &str = "allowed";
     const DENIED: &str = "denied";
     const PROMPTS: &str = "prompts";
-    const PROJECT_DIR: &str = ".maki";
     const PROJECT_PERMISSIONS: &str = ".maki/permissions.toml";
     const SESSIONS_DATA_DIR: &str = "sessions/data";
     const BASH_LOG: &str = "call.log";
@@ -1871,46 +1874,84 @@ mod tests {
         assert_eq!(matches!(check, PermissionCheck::Allowed), allowed);
         assert_eq!(matches!(check, PermissionCheck::Denied(_)), !allowed);
     }
-    /// The builtin cwd allow stops at the files that gate the project: a
-    /// write to one always asks, whatever the agent read. The rest of the
-    /// project, `.maki/` itself included, stays pre-allowed as before.
-    #[test_case(GatedFile::Env ; "env")]
-    #[test_case(GatedFile::Permissions ; "permissions")]
-    #[test_case(GatedFile::InitLua ; "init_lua")]
-    #[test_case(GatedFile::Mcp ; "mcp")]
-    fn gated_files_fall_out_of_the_builtin_cwd_allow(file: GatedFile) {
+
+    #[test_case(".maki/permissions.toml", PROMPTS ; "gated_file")]
+    #[test_case(".maki/lua/helpers.lua", PROMPTS ; "required_module")]
+    #[test_case("vendor/lib/.maki/init.lua", PROMPTS ; "nested_project")]
+    #[test_case(".maki-notes/todo.md", ALLOWED ; "lookalike_folder")]
+    fn builtin_cwd_allow_stops_at_maki_config(path: &str, expected: &str) {
         let project = tempfile::tempdir().unwrap();
         let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
-        let gated = project.path().join(PROJECT_DIR).join(file.file_name());
-        assert!(matches!(
-            mgr.check(&ToolKey::native("write"), &gated.to_string_lossy(), None),
-            PermissionCheck::NeedsPrompt { .. }
-        ));
-        for ordinary in ["src/main.rs", ".maki/notes.md"] {
-            let path = project.path().join(ordinary);
-            assert!(matches!(
-                mgr.check(&ToolKey::native("write"), &path.to_string_lossy(), None),
-                PermissionCheck::Allowed
-            ));
-        }
+        let scope = project.path().join(path);
+        let check = mgr.check(&ToolKey::native("write"), &scope.to_string_lossy(), None);
+        assert_eq!(outcome(check), expected);
     }
 
-    /// The guard only lifts the *builtin* pre-allow. A rule the user wrote
-    /// or confirmed still covers a gated file, so an explicit yes works.
+    #[cfg(unix)]
     #[test]
-    fn explicit_rule_still_allows_a_gated_file() {
+    fn builtin_cwd_allow_stops_at_maki_config_through_a_symlink() {
+        let project = tempfile::tempdir().unwrap();
+        let maki_dir = project.path().join(PROJECT_DIR);
+        std::fs::create_dir(&maki_dir).unwrap();
+        let link = project.path().join("config");
+        std::os::unix::fs::symlink(&maki_dir, &link).unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let check = mgr.check(
+            &ToolKey::native("write"),
+            &link.join("init.lua").to_string_lossy(),
+            None,
+        );
+        assert_eq!(outcome(check), PROMPTS);
+    }
+
+    /// A session started in `~` has the global config dir inside its cwd.
+    #[test]
+    fn builtin_cwd_allow_stops_at_the_global_config_dir() {
+        let config = maki_storage::paths::config_dir().unwrap();
+        let mgr = mgr_with(
+            PermissionsConfig::default(),
+            config.parent().unwrap().to_path_buf(),
+        );
+        let check = mgr.check(
+            &ToolKey::native("write"),
+            &config.join("init.lua").to_string_lossy(),
+            None,
+        );
+        assert_eq!(outcome(check), PROMPTS);
+    }
+
+    #[test]
+    fn explicit_rule_still_allows_maki_config() {
         let project = tempfile::tempdir().unwrap();
         let gated = project.path().join(PROJECT_PERMISSIONS);
         let rule = PermissionRule {
             tool: ToolKey::native("write"),
-            scope: Some(format!("{}", gated.display())),
+            scope: Some(gated.display().to_string()),
             effect: Effect::Allow,
         };
         let mgr = mgr_with(make_config(vec![rule]), project.path().to_path_buf());
-        assert!(matches!(
-            mgr.check(&ToolKey::native("write"), &gated.to_string_lossy(), None),
-            PermissionCheck::Allowed
-        ));
+        let check = mgr.check(&ToolKey::native("write"), &gated.to_string_lossy(), None);
+        assert_eq!(outcome(check), ALLOWED);
+    }
+
+    #[test]
+    fn answer_on_maki_config_covers_only_that_file() {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let write = ToolKey::native("write");
+        let maki_dir = project.path().join(PROJECT_DIR);
+        let mcp = maki_dir.join("mcp.toml").to_string_lossy().into_owned();
+        let saved = mgr
+            .apply_decision(
+                &write,
+                std::slice::from_ref(&mcp),
+                &PermissionAnswer::AllowAlwaysGlobal,
+            )
+            .expect("an always answer is saved");
+        assert_eq!(saved.scopes, std::slice::from_ref(&mcp));
+        let init = maki_dir.join("init.lua");
+        let check = mgr.check(&write, &init.to_string_lossy(), None);
+        assert_eq!(outcome(check), PROMPTS);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use strum::VariantArray;
 use thiserror::Error;
 use tracing::warn;
 
-const PROJECT_DIR: &str = ".maki";
+pub const PROJECT_DIR: &str = ".maki";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
 const OLD_MCP_PREFIX: &str = "mcp:";
