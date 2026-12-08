@@ -8817,7 +8817,7 @@ maki.ui.status_override({opts?})
 Hides or replaces one built-in status bar segment, in every tab or in one
 session's tab.
 
-The target names the segment: `thinking`, `fast`, `workflow`,
+The target names the segment: `mode`, `thinking`, `fast`, `workflow`,
 `restricted`, `yolo`, `context`, `cost`, `global_cost`, `cwd`, `model`.
 With `hide = true` the segment renders nowhere; with `text` it renders in
 place of the built-in one, verbatim, styled with `style` (default
