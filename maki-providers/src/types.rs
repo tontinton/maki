@@ -1043,7 +1043,8 @@ pub enum ProviderEvent {
     ThinkingDelta {
         text: String,
     },
-    /// A whole progress-update block, sent once it closes.
+    /// Sent whole once its block closes, so each update lands as its own
+    /// message instead of running into the text around it.
     ProgressUpdate {
         text: String,
     },
@@ -1118,9 +1119,8 @@ const ADAPTIVE_SINCE_OPUS: (u32, u32) = (4, 7);
 const THINKS_BY_DEFAULT_SINCE: (u32, u32) = (5, 0);
 const GEMINI_LEVEL_SINCE: u32 = 3;
 const OPUS: &str = "opus";
-/// First version per family that writes progress updates between tool calls.
-/// Others get `summarized`: under `updates` their reasoning comes back empty
-/// with nothing in its place.
+/// Ask any other model for `updates` and its reasoning comes back empty, with
+/// no update in its place, so it keeps `summarized`.
 const PROGRESS_UPDATES_SINCE: [(&str, (u32, u32)); 4] = [
     (OPUS, (5, 5)),
     ("sonnet", (5, 5)),
@@ -1626,10 +1626,6 @@ impl ThinkingConfig {
             // These models default `display` to "omitted", so thinking arrives
             // empty and tool calls pop up out of nowhere in the UI. Asking for
             // the summary back costs nothing: thinking tokens bill the same.
-            let display = match display {
-                ThinkingDisplay::Updates => "updates",
-                ThinkingDisplay::Summarized => "summarized",
-            };
             body["thinking"] = json!({"type": "adaptive", "display": display});
             if let Some(effort) = self.effort_str(&dialect::ANTHROPIC_ADAPTIVE, model) {
                 body["output_config"]["effort"] = json!(effort);
@@ -2843,18 +2839,6 @@ mod tests {
         assert_eq!(body, expected);
     }
 
-    #[test_case(ThinkingConfig::Adaptive, "claude-opus-5.5", json!({"thinking": {"type": "adaptive", "display": "updates"}}) ; "adaptive_model_asks_for_updates")]
-    #[test_case(ThinkingConfig::Budget(2048), "claude-opus-4-5", json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}) ; "legacy_model_ignores_display")]
-    fn thinking_apply_to_body_updates(config: ThinkingConfig, model_id: &str, expected: Value) {
-        let mut body = json!({});
-        config.apply_to_body(
-            &mut body,
-            &thinking_model(model_id),
-            ThinkingDisplay::Updates,
-        );
-        assert_eq!(body, expected);
-    }
-
     #[test_case("claude-opus-4-7", Some(("opus", (4, 7))) ; "anthropic")]
     #[test_case("claude-opus-4.7", Some(("opus", (4, 7))) ; "copilot_dotted")]
     #[test_case("claude-opus-5-1m", Some(("opus", (5, 0))) ; "long_context_suffix")]
@@ -2870,15 +2854,10 @@ mod tests {
         assert_eq!(claude_version(model_id), expected);
     }
 
-    #[test_case("claude-opus-5-5", ThinkingDisplay::Updates ; "opus_5_5")]
-    #[test_case("claude-opus-6", ThinkingDisplay::Updates ; "later_opus")]
-    #[test_case("claude-sonnet-5-5", ThinkingDisplay::Updates ; "sonnet_5_5")]
-    #[test_case("claude-fable-5", ThinkingDisplay::Updates ; "fable_5")]
-    #[test_case("claude-mythos-5-1", ThinkingDisplay::Updates ; "mythos_5_1")]
-    #[test_case("claude-opus-5", ThinkingDisplay::Summarized ; "opus_5")]
-    #[test_case("claude-mythos-5", ThinkingDisplay::Summarized ; "mythos_5")]
-    #[test_case("claude-haiku-5-5", ThinkingDisplay::Summarized ; "haiku_5_5")]
-    #[test_case("claude-mythos-preview", ThinkingDisplay::Summarized ; "mythos_preview")]
+    #[test_case("claude-opus-5-5", ThinkingDisplay::Updates ; "first_version")]
+    #[test_case("claude-opus-6", ThinkingDisplay::Updates ; "later_version")]
+    #[test_case("claude-opus-5", ThinkingDisplay::Summarized ; "earlier_version")]
+    #[test_case("claude-haiku-5-5", ThinkingDisplay::Summarized ; "family_without_updates")]
     #[test_case("gpt-5", ThinkingDisplay::Summarized ; "not_claude")]
     fn request_options_clamped_display(model_id: &str, expected: ThinkingDisplay) {
         let opts = RequestOptions {

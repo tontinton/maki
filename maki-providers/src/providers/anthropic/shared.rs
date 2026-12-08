@@ -193,9 +193,9 @@ pub(crate) struct WireContentBlock<'a> {
     pub cache_control: Option<CacheControl>,
 }
 
-/// Only a tool result that loaded tools is rebuilt: `loaded_tools` is not a
-/// wire field, and the loads become `tool_reference` parts. Thinking drops
-/// `progress_update`, which is local only.
+/// Two blocks hold fields the API does not know. A tool result that loaded
+/// tools turns its loads into `tool_reference` parts, and thinking goes out
+/// without its `progress_update` flag.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum WireBlock<'a> {

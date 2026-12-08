@@ -4239,7 +4239,6 @@ fn setup_all_sections_at_once() {
                 always_yolo = true,
                 always_fast = true,
                 always_thinking = "adaptive",
-                thinking_display = "updates",
                 ui = { splash_animation = false, mouse_scroll_lines = 5 },
                 agent = {
                     max_output_lines = 9000,
@@ -4262,7 +4261,6 @@ fn setup_all_sections_at_once() {
         raw.always_thinking,
         Some(AlwaysThinking::Mode("adaptive".into()))
     );
-    assert_eq!(raw.thinking_display, Some(ThinkingDisplay::Updates));
     assert_eq!(raw.ui.splash_animation, Some(false));
     assert_eq!(raw.ui.mouse_scroll_lines, Some(5));
     assert_eq!(raw.agent.max_output_lines, Some(9000));

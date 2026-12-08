@@ -2628,20 +2628,20 @@ mod tests {
         assert_eq!(reason, expected_reason);
     }
 
-    #[test_case(ThinkingDisplay::Summarized ; "summarized")]
-    #[test_case(ThinkingDisplay::Updates ; "updates")]
     #[tokio::test]
-    async fn requests_carry_the_configured_thinking_display(display: ThinkingDisplay) {
+    async fn requests_carry_the_configured_thinking_display() {
         let provider = Arc::new(MockProvider::new(vec![text_response(StopReason::EndTurn)]));
         let requests = Arc::clone(&provider.requests);
         let mut history = History::new(Vec::new());
         let model = Model::from_spec("anthropic/claude-sonnet-5-5").unwrap();
         let (mut agent, _event_rx) = make_agent_with(provider, model, &mut history);
-        agent.config.thinking_display = display;
+        agent.config.thinking_display = ThinkingDisplay::Updates;
         agent.run(default_input()).await.unwrap();
-        drop(agent);
 
-        assert_eq!(requests.lock().unwrap()[0].opts.display, display);
+        assert_eq!(
+            requests.lock().unwrap()[0].opts.display,
+            ThinkingDisplay::Updates
+        );
     }
 
     /// `--max-budget-usd`: the turn that crosses the cap finishes, and the

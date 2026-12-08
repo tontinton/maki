@@ -411,8 +411,8 @@ pub struct Anthropic {
     /// Where a codec caller sends requests when its auth carries no origin.
     /// Kept out of the auth cell, because an origin there outranks the user's.
     fallback_base_url: Option<String>,
-    /// Set once the endpoint refused `display: "updates"`, so later requests
-    /// ask for summaries without failing first, until restart.
+    /// A gateway that drops the beta header refuses `updates` on every request,
+    /// so after the first refusal we stop paying a failed round trip per turn.
     updates_refused: AtomicBool,
 }
 
@@ -629,18 +629,10 @@ impl Provider for Anthropic {
                 .await
             {
                 Err(error) if updates && error.is_display_updates_refused() => {
-                    warn!(%error, model = %model.id, "thinking display updates rejected, falling back to summarized");
+                    warn!(%error, model = %model.id, "thinking display updates refused, using summarized until restart");
                     self.updates_refused.store(true, Ordering::Relaxed);
-                    body["thinking"]["display"] = json!("summarized");
-                    betas.retain(|beta| *beta != DISPLAY_UPDATES_BETA);
-                    self.do_stream_request(
-                        &auth,
-                        &body,
-                        event_tx,
-                        &betas,
-                        ThinkingDisplay::Summarized,
-                    )
-                    .await
+                    self.stream_message(model, messages, system, tools, event_tx, opts, session_id)
+                        .await
                 }
                 result => result,
             }
