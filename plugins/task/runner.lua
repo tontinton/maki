@@ -61,16 +61,19 @@ local tier_when_omitted = opts.default_tier and string.format('the "%s" tier', o
 
 local schema = {
   type = "object",
-  required = { "description", "prompt" },
   additionalProperties = false,
   properties = {
     description = {
       type = "string",
-      description = "Short (3-5 words) description of the task",
+      description = "Short description (3-5 words). Required for a new task.",
     },
     prompt = {
       type = "string",
-      description = "Detailed task prompt for the agent",
+      description = "Assignment for a new task, or optional instructions on resume.",
+    },
+    resume = {
+      type = "string",
+      description = "Failed task id. Reuses the original assignment and tool results.",
     },
     subagent_type = {
       type = "string",

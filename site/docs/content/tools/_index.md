@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 24 built-in tools in this reference (23 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 23 built-in tools in this reference (22 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -209,24 +209,13 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `background` | boolean | no | Run in the background. The result arrives as a message. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle. |
-| `description` | string | yes | Short (3-5 words) description of the task |
+| `description` | string | no | Short description (3-5 words). Required for a new task. |
 | `model_tier` | string | no | Model tier (optional, omit to use current model, capped at current tier):<br>- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.<br>- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.<br>- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
-| `prompt` | string | yes | Detailed task prompt for the agent |
+| `prompt` | string | no | Assignment for a new task, or optional instructions on resume. |
+| `resume` | string | no | Failed task id. Reuses the original assignment and tool results. |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
 | `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
-
-### `task_resume` {#task_resume}
-
-Continue a failed subagent with its original assignment, transcript and tool results. Use the id in its error after the problem clears.
-
-**Permission:** undeclared
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `background` | boolean | no | Run in the background. The result arrives as a message. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle. |
-| `id` | string | yes | Task id from the failure message |
-| `message` | string | no | Optional new instructions |
 
 ### `task_stop` {#task_stop}
 

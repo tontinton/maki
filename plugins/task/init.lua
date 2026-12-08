@@ -24,7 +24,7 @@ local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the for
 
 local failed = {}
 local CONTINUE = "Continue the original task from where you stopped."
-local RESUME_HINT = "\n\nAfter the problem clears, continue with task_resume using id %s."
+local RESUME_HINT = '\n\nAfter the problem clears, call task with {"resume":%q}. Add a prompt for new instructions.'
 local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
 
 maki.api.create_autocmd("SessionEnd", {
@@ -42,7 +42,7 @@ Subagent types (set via `subagent_type`):
 Notes:
 1. Launch multiple tasks concurrently when possible.
 2. The agent's result is not visible to the user. Summarize it in your response.
-3. Each task starts fresh. To continue a failed task, use task_resume with the id in its error.
+3. New tasks start fresh. Include any context they need in the prompt.
 4. Tell it to return concise summaries with file:line refs, not full file contents.
 ]]
 
@@ -65,8 +65,24 @@ local function result_body(output, is_error, ctx)
   })
 end
 
-local function run(input, ctx, background, previous, message)
-  local prepared, prepare_err = Runner.prepare(input, ctx)
+local function handler(input, ctx)
+  local sid = ctx:session_id()
+  local previous
+  if input.resume then
+    previous = failed[sid] and failed[sid][input.resume]
+    if not previous or previous.owner ~= ctx:task_id() then
+      return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
+    end
+    for key in pairs(input) do
+      if key ~= "resume" and key ~= "prompt" and key ~= "background" then
+        return { llm_output = "A resumed task only accepts resume, prompt and background.", is_error = true }
+      end
+    end
+  elseif not input.description or not input.prompt then
+    return { llm_output = "A new task requires description and prompt.", is_error = true }
+  end
+  local assignment = previous and previous.input or input
+  local prepared, prepare_err = Runner.prepare(assignment, ctx)
   if prepare_err then
     return { llm_output = prepare_err, is_error = true }
   end
@@ -79,7 +95,7 @@ local function run(input, ctx, background, previous, message)
   -- already take messages: they ride with its first prompt.
   if previous then
     prepared.options.checkpoint = previous.checkpoint
-    prepared.message = message or CONTINUE
+    prepared.message = input.prompt or CONTINUE
     if prepared.capture then
       prepared.capture.value = previous.value
     end
@@ -88,13 +104,12 @@ local function run(input, ctx, background, previous, message)
   if sess_err then
     return { llm_output = prepared.error_context .. sess_err, is_error = true }
   end
-  local sid = ctx:session_id()
   if previous then
-    if not failed[sid] or failed[sid][previous.id] ~= previous then
+    if not failed[sid] or failed[sid][input.resume] ~= previous then
       sess:close()
-      return { llm_output = NO_CHECKPOINT:format(previous.id), is_error = true }
+      return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
     end
-    failed[sid][previous.id] = nil
+    failed[sid][input.resume] = nil
   end
   local function receipt()
     return string.format(MOVED_RECEIPT, prepared.options.name)
@@ -104,7 +119,7 @@ local function run(input, ctx, background, previous, message)
   -- the garbage collector it keeps the subagent's event relay alive on an
   -- idle VM.
   local foreground_note, permit
-  local run_in_background = Runner.allow_background and background == true
+  local run_in_background = Runner.allow_background and input.background == true
   local ok, out = pcall(function()
     -- A background task moves before it waits for a slot, so a full house
     -- never holds the model's turn. Once moved it still queues for a slot
@@ -141,10 +156,9 @@ local function run(input, ctx, background, previous, message)
       local id = sess:id()
       failed[sid] = failed[sid] or {}
       failed[sid][id] = {
-        id = id,
         owner = ctx:task_id(),
         checkpoint = checkpoint,
-        input = input,
+        input = assignment,
         value = prepared.capture and prepared.capture.value,
       }
       out.llm_output = out.llm_output .. RESUME_HINT:format(id)
@@ -170,7 +184,7 @@ local function run(input, ctx, background, previous, message)
 end
 
 local function header(input)
-  return input.description
+  return input.description or input.resume
 end
 
 local function restore(_input, output, is_error, ctx)
@@ -184,38 +198,7 @@ maki.api.register_tool({
   audiences = { "main", "workflow" },
   examples = examples,
   schema = Runner.schema,
-  handler = function(input, ctx)
-    return run(input, ctx, input.background)
-  end,
+  handler = handler,
   header = header,
-  restore = restore,
-})
-
-maki.api.register_tool({
-  name = "task_resume",
-  description = "Continue a failed subagent with its original assignment, transcript and tool results. Use the id in its error after the problem clears.",
-  kind = "execute",
-  audiences = { "main", "workflow" },
-  schema = {
-    type = "object",
-    required = { "id" },
-    additionalProperties = false,
-    properties = {
-      id = { type = "string", description = "Task id from the failure message" },
-      message = { type = "string", description = "Optional new instructions" },
-      background = Runner.schema.properties.background,
-    },
-  },
-  handler = function(input, ctx)
-    local tasks = failed[ctx:session_id()]
-    local previous = tasks and tasks[input.id]
-    if not previous or previous.owner ~= ctx:task_id() then
-      return { llm_output = NO_CHECKPOINT:format(input.id), is_error = true }
-    end
-    return run(previous.input, ctx, input.background, previous, input.message)
-  end,
-  header = function(input)
-    return input.id
-  end,
   restore = restore,
 })

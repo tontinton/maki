@@ -47,7 +47,6 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
         "Agent & Knowledge",
         &[
             "task",
-            "task_resume",
             "task_stop",
             "task_message",
             "todo_write",
