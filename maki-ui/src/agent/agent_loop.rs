@@ -1,6 +1,8 @@
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+use std::sync::atomic::Ordering;
 
 use maki_agent::agent::{self, AgentHooks};
 use maki_agent::mcp::McpHandle;
@@ -218,7 +220,7 @@ impl AgentLoop {
             self.prompt_vars(),
             self.instructions.text.clone(),
             Arc::clone(&prompt_slots),
-            self.seed.config.clone(),
+            self.seed.config_with_sandbox(),
             Arc::clone(&self.host_prompt),
         ));
         let context: RunContextBuilder = Arc::new(move |model, workflow| {
@@ -276,7 +278,7 @@ impl AgentLoop {
             self.seed.mcp.as_ref(),
             event_tx,
             &hooks,
-            &self.seed.config,
+            &self.seed.config_with_sandbox(),
             compaction.trigger,
             Some(&self.mailbox),
             self.seed.timeouts.retry,
@@ -316,7 +318,7 @@ impl AgentLoop {
             AgentParams {
                 provider: Arc::clone(&slot.provider),
                 model: slot.model.clone(),
-                config: self.seed.config.clone(),
+                config: self.seed.config_with_sandbox(),
                 tool_output_lines: self.seed.tool_output_lines,
                 permissions: Arc::clone(&self.seed.permissions),
                 session_id: Some(self.seed.session_id.clone()),
@@ -376,7 +378,7 @@ impl AgentLoop {
 
     #[cfg(all(feature = "sandbox", target_os = "linux"))]
     fn sandbox_cwd(&self) -> Option<String> {
-        if !self.seed.config.sandbox_enabled {
+        if !self.seed.sandbox_enabled.load(Ordering::Relaxed) {
             return None;
         }
         let host_cwd = self.vars.apply("{cwd}").into_owned();
