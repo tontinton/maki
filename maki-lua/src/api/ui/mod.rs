@@ -16,10 +16,10 @@ use crate::api::keymap::{
     CursorShape, CursorStyle, InputMode, accept_key, switch_cursor, switch_mode,
 };
 use crate::api::util::command::{
-    Anchor, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
-    HintEntry, HintWriter, InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit,
-    SegmentEntry, Split, TextEdit, TitlePos, UiAction, WinCommand, WinEvent, ui_json_roundtrip,
-    ui_roundtrip, ui_send,
+    Anchor, Border, BuiltinAction, BuiltinSegment, ChatItem, ChatItemStatus, Dimension,
+    FloatConfig, HintEntries, HintEntry, HintWriter, InputDecorate, InputEdit, InputMarks,
+    InputRequest, InputSubmit, OverrideEntry, SegmentEntry, Split, TextEdit, TitlePos, UiAction,
+    WinCommand, WinEvent, ui_json_roundtrip, ui_roundtrip, ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -45,6 +45,10 @@ const CHAT_ITEM_DEFAULT_LABEL: &str = "item";
 const STATUS_SEGMENT_ID_ERR: &str = "status_segment: id must be a non-blank string";
 const STATUS_SEGMENT_TEXT_ERR: &str = "status_segment: 'text' is required unless removing";
 const STATUS_SEGMENT_DEFAULT_STYLE: &str = "status_dim";
+const STATUS_OVERRIDE_TARGET_ERR: &str = "status_override: 'target' must be a non-blank string";
+const STATUS_OVERRIDE_UNKNOWN_TARGET_ERR: &str = "status_override: 'target' must be one of thinking, fast, workflow, restricted, yolo, context, cost, global_cost, cwd, model";
+const STATUS_OVERRIDE_TEXT_ERR: &str =
+    "status_override: 'text' is required unless 'hide' or 'remove'";
 use win::{WinHandle, WinSender};
 
 /// `fg`, `bg` and six modifiers.
@@ -102,6 +106,10 @@ pub(crate) struct HintStore {
     /// session so one id's update never touches another's and removal is
     /// exact.
     segments: BTreeMap<HintSlot, BTreeMap<String, (String, String)>>,
+    /// Plugin-keyed overrides of the built-in segments, target-keyed within
+    /// a plugin and a session so one target's update never touches another's
+    /// and removal is exact.
+    overrides: BTreeMap<HintSlot, BTreeMap<BuiltinSegment, OverrideEntry>>,
 }
 
 /// A `None` session shows in every tab.
@@ -112,6 +120,7 @@ impl HintStore {
         Self {
             hints: BTreeMap::new(),
             segments: BTreeMap::new(),
+            overrides: BTreeMap::new(),
         }
     }
 
@@ -172,15 +181,65 @@ impl HintStore {
             .retain(|(owner, _), _| owner.as_ref() != plugin);
     }
 
+    pub fn set_override(
+        &mut self,
+        plugin: Arc<str>,
+        session: Option<MakiId>,
+        target: BuiltinSegment,
+        entry: OverrideEntry,
+    ) {
+        self.overrides
+            .entry((plugin, session))
+            .or_default()
+            .insert(target, entry);
+    }
+
+    /// Removes one target from one slot: the copy of the session it names,
+    /// or the copy that applies in every tab. A tab's override is its own, so
+    /// clearing one leaves the other tabs alone.
+    pub fn remove_override(
+        &mut self,
+        plugin: &str,
+        session: Option<MakiId>,
+        target: BuiltinSegment,
+    ) {
+        let slots: Vec<HintSlot> = self
+            .overrides
+            .keys()
+            .filter(|(owner, owner_session)| owner.as_ref() == plugin && *owner_session == session)
+            .cloned()
+            .collect();
+        for slot in slots {
+            let empty = if let Some(by_target) = self.overrides.get_mut(&slot) {
+                by_target.remove(&target);
+                by_target.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.overrides.remove(&slot);
+            }
+        }
+    }
+
+    pub fn remove_overrides(&mut self, plugin: &str) {
+        self.overrides
+            .retain(|(owner, _), _| owner.as_ref() != plugin);
+    }
+
     pub fn clear_plugin(&mut self, plugin: &str) {
         self.hints.retain(|(owner, _), _| owner.as_ref() != plugin);
         self.segments
+            .retain(|(owner, _), _| owner.as_ref() != plugin);
+        self.overrides
             .retain(|(owner, _), _| owner.as_ref() != plugin);
     }
 
     pub fn clear_session(&mut self, session: MakiId) {
         self.hints.retain(|(_, owner), _| *owner != Some(session));
         self.segments
+            .retain(|(_, owner), _| *owner != Some(session));
+        self.overrides
             .retain(|(_, owner), _| *owner != Some(session));
     }
 
@@ -205,6 +264,22 @@ impl HintStore {
                     session: *session,
                     text: text.clone(),
                     style: style.clone(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn snapshot_overrides(&self) -> Vec<OverrideEntry> {
+        self.overrides
+            .iter()
+            .flat_map(|((plugin, session), by_target)| {
+                by_target.values().map(|entry| OverrideEntry {
+                    plugin: Arc::clone(plugin),
+                    target: entry.target,
+                    session: *session,
+                    hidden: entry.hidden,
+                    text: entry.text.clone(),
+                    style: entry.style.clone(),
                 })
             })
             .collect()
@@ -266,8 +341,9 @@ pub(crate) fn publish_hint_snapshot(lua: &Lua) {
     if let Some(store) = lua.app_data_ref::<HintStore>() {
         let entries = store.snapshot_entries();
         let segments = store.snapshot_segments();
+        let overrides = store.snapshot_overrides();
         if let Some(writer) = lua.app_data_ref::<HintWriter>() {
-            writer.publish(entries, segments);
+            writer.publish(entries, segments, overrides);
         }
     }
 }
@@ -765,6 +841,93 @@ fn status_segment(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> Lu
                 id,
                 text,
                 style.unwrap_or_else(|| STATUS_SEGMENT_DEFAULT_STYLE.to_string()),
+            );
+        }
+    }
+    publish_hint_snapshot(lua);
+    Ok(())
+}
+
+/// Hides or replaces one built-in status bar segment, in every tab or in one
+/// session's tab.
+///
+/// The target names the segment: `mode`, `thinking`, `fast`, `workflow`,
+/// `restricted`, `yolo`, `context`, `cost`, `global_cost`, `cwd`, `model`.
+/// With `hide = true` the segment renders nowhere; with `text` it renders in
+/// place of the built-in one, verbatim, styled with `style` (default
+/// `"status_dim"` on every set).
+///
+/// With `session` the override applies only to that session's tab; there it
+/// takes the place of the every-tab override of the same target, and removing
+/// it reveals the every-tab one again.
+///
+/// Pass `remove = true` to drop one target, or `status_override(nil)` to drop
+/// all of the plugin's overrides. Overrides go away when the plugin unloads.
+/// Without a UI there is no status bar, so the call does nothing in headless
+/// modes.
+///
+/// @param opts table|nil Options:
+///   `target` (string) one of the built-in segment names above.
+///   `text` (string) replacement text, rendered verbatim. Required unless `hide` or `remove`; empty is allowed.
+///   `style` (string) theme style name. Default `"status_dim"` on every set.
+///   `session` (string?) the session whose tab shows the override. Default: every tab.
+///   `hide` (boolean?) render the target nowhere instead. Default false.
+///   `remove` (boolean?) drop this target instead of setting it. Default false.
+/// @return
+/// @example
+/// maki.ui.status_override({ target = "cost", text = "~$0.12 today" })
+/// maki.ui.status_override({ target = "thinking", hide = true })
+/// maki.ui.status_override({ target = "model", text = "my-model", session = session_id })
+/// maki.ui.status_override({ target = "cost", remove = true })
+/// maki.ui.status_override(nil) -- remove all of this plugin's
+#[lua_fn]
+fn status_override(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> LuaResult<()> {
+    let Some(opts) = opts else {
+        if let Some(mut store) = lua.app_data_mut::<HintStore>() {
+            store.remove_overrides(&plugin);
+        }
+        publish_hint_snapshot(lua);
+        return Ok(());
+    };
+    let target: String = opts
+        .opt("target")?
+        .ok_or_else(|| mlua::Error::runtime(STATUS_OVERRIDE_TARGET_ERR))?;
+    if target.trim().is_empty() {
+        return Err(mlua::Error::runtime(STATUS_OVERRIDE_TARGET_ERR));
+    }
+    let Some(target) = BuiltinSegment::parse(&target) else {
+        return Err(mlua::Error::runtime(STATUS_OVERRIDE_UNKNOWN_TARGET_ERR));
+    };
+    let remove: bool = opts.opt_bool("remove").unwrap_or(false);
+    let hide: bool = opts.opt_bool("hide").unwrap_or(false);
+    let text = if remove || hide {
+        String::new()
+    } else {
+        opts.opt("text")?
+            .ok_or_else(|| mlua::Error::runtime(STATUS_OVERRIDE_TEXT_ERR))?
+    };
+    let style: Option<String> = if remove || hide {
+        None
+    } else {
+        opts.opt("style")?
+    };
+    let session = session_opt("status_override", &opts)?;
+    if let Some(mut store) = lua.app_data_mut::<HintStore>() {
+        if remove {
+            store.remove_override(&plugin, session, target);
+        } else {
+            store.set_override(
+                Arc::clone(&plugin),
+                session,
+                target,
+                OverrideEntry {
+                    plugin,
+                    target,
+                    session,
+                    hidden: hide,
+                    text,
+                    style: style.unwrap_or_else(|| STATUS_SEGMENT_DEFAULT_STYLE.to_string()),
+                },
             );
         }
     }
@@ -1658,6 +1821,7 @@ lua_table! {
         manual set_mode, manual set_cursor_shape, manual flash, manual action, manual open_editor, manual open_win, manual set_status_hint,
         manual set_window_title, manual input, manual input_rules, manual input_decorate,
         manual input_edit, manual input_submit, manual chat_item, manual status_segment,
+        manual status_override,
     ]
 }
 
@@ -1676,6 +1840,7 @@ pub(crate) fn create_ui_table(
     set_cursor_shape__register(&t, lua, Arc::clone(&plugin))?;
     chat_item__register(&t, lua, ui_action_tx.clone(), Arc::clone(&plugin))?;
     status_segment__register(&t, lua, Arc::clone(&plugin))?;
+    status_override__register(&t, lua, Arc::clone(&plugin))?;
     action__register(
         &t,
         lua,
@@ -2684,6 +2849,7 @@ mod tests {
         let snapshot = HintSnapshot {
             entries: Vec::new(),
             segments: store.snapshot_segments(),
+            overrides: Vec::new(),
         };
         let shown: Vec<&str> = snapshot
             .visible_segments(session)
@@ -2844,6 +3010,282 @@ mod tests {
                 .snapshot_segments()
                 .is_empty()
         );
+    }
+
+    fn override_texts(store: &HintStore) -> Vec<String> {
+        store
+            .snapshot_overrides()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect()
+    }
+
+    #[test]
+    fn override_updates_and_removes_by_exact_target() {
+        let mut store = HintStore::new();
+        store.set_override(
+            Arc::from("plug"),
+            None,
+            BuiltinSegment::Cost,
+            OverrideEntry {
+                plugin: Arc::from("plug"),
+                target: BuiltinSegment::Cost,
+                session: None,
+                hidden: true,
+                text: String::new(),
+                style: STATUS_SEGMENT_DEFAULT_STYLE.into(),
+            },
+        );
+        store.set_override(
+            Arc::from("plug"),
+            None,
+            BuiltinSegment::Context,
+            OverrideEntry {
+                plugin: Arc::from("plug"),
+                target: BuiltinSegment::Context,
+                session: None,
+                hidden: true,
+                text: String::new(),
+                style: STATUS_SEGMENT_DEFAULT_STYLE.into(),
+            },
+        );
+        assert_eq!(store.snapshot_overrides().len(), 2);
+
+        store.remove_override("plug", None, BuiltinSegment::Cost);
+        assert_eq!(
+            override_texts(&store),
+            vec![String::new()],
+            "the documented removal path drops exactly one target"
+        );
+    }
+
+    #[test]
+    fn an_override_belongs_to_one_session() {
+        let mut store = HintStore::new();
+        let session = MakiId::generate();
+        store.set_override(
+            Arc::from("plug"),
+            Some(session),
+            BuiltinSegment::Model,
+            OverrideEntry {
+                plugin: Arc::from("plug"),
+                target: BuiltinSegment::Model,
+                session: Some(session),
+                hidden: false,
+                text: "session".into(),
+                style: STATUS_SEGMENT_DEFAULT_STYLE.into(),
+            },
+        );
+        store.set_override(
+            Arc::from("plug"),
+            None,
+            BuiltinSegment::Model,
+            OverrideEntry {
+                plugin: Arc::from("plug"),
+                target: BuiltinSegment::Model,
+                session: None,
+                hidden: false,
+                text: "every tab".into(),
+                style: STATUS_SEGMENT_DEFAULT_STYLE.into(),
+            },
+        );
+        store.set_override(
+            Arc::from("plug"),
+            None,
+            BuiltinSegment::Cwd,
+            OverrideEntry {
+                plugin: Arc::from("plug"),
+                target: BuiltinSegment::Cwd,
+                session: None,
+                hidden: true,
+                text: String::new(),
+                style: STATUS_SEGMENT_DEFAULT_STYLE.into(),
+            },
+        );
+
+        let snapshot = HintSnapshot {
+            entries: Vec::new(),
+            segments: Vec::new(),
+            overrides: store.snapshot_overrides(),
+        };
+        let shown: Vec<&str> = snapshot
+            .visible_overrides(session)
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(
+            shown,
+            vec!["", "session"],
+            "the session's own override takes the place of the every-tab one of the same target"
+        );
+
+        let other = MakiId::generate();
+        let shown: Vec<&str> = snapshot
+            .visible_overrides(other)
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(
+            shown,
+            vec!["", "every tab"],
+            "another tab shows the every-tab override"
+        );
+
+        store.clear_session(session);
+        assert_eq!(
+            override_texts(&store),
+            vec![String::new(), "every tab".into()],
+            "an override leaves with its session"
+        );
+    }
+
+    #[test]
+    fn unloading_a_plugin_loses_its_overrides() {
+        let mut store = HintStore::new();
+        store.set_override(
+            Arc::from("plug"),
+            None,
+            BuiltinSegment::Cost,
+            OverrideEntry {
+                plugin: Arc::from("plug"),
+                target: BuiltinSegment::Cost,
+                session: None,
+                hidden: true,
+                text: String::new(),
+                style: STATUS_SEGMENT_DEFAULT_STYLE.into(),
+            },
+        );
+
+        store.clear_plugin("plug");
+        assert!(
+            store.snapshot_overrides().is_empty(),
+            "unloading a plugin drops its overrides from the published snapshot"
+        );
+    }
+
+    #[test]
+    fn status_override_requires_target_text_and_style_defaults() {
+        let lua = lua_with_ui(None);
+        lua.set_app_data(HintStore::new());
+
+        let missing_target = lua
+            .load("ui.status_override({ text = 'x' })")
+            .exec()
+            .unwrap_err();
+        assert!(
+            missing_target
+                .to_string()
+                .contains(STATUS_OVERRIDE_TARGET_ERR)
+        );
+
+        let unknown_target = lua
+            .load("ui.status_override({ target = 'nonexistent', text = 'x' })")
+            .exec()
+            .unwrap_err();
+        assert!(
+            unknown_target
+                .to_string()
+                .contains(STATUS_OVERRIDE_UNKNOWN_TARGET_ERR)
+        );
+
+        let missing_text = lua
+            .load("ui.status_override({ target = 'cost' })")
+            .exec()
+            .unwrap_err();
+        assert!(missing_text.to_string().contains(STATUS_OVERRIDE_TEXT_ERR));
+
+        lua.load("ui.status_override({ target = 'cost', text = '' })")
+            .exec()
+            .unwrap();
+        let entries = lua
+            .app_data_ref::<HintStore>()
+            .unwrap()
+            .snapshot_overrides();
+        assert_eq!(
+            entries.len(),
+            1,
+            "empty text is a valid override, rendered as an empty segment"
+        );
+        assert_eq!(entries[0].style, STATUS_SEGMENT_DEFAULT_STYLE);
+        assert!(!entries[0].hidden);
+    }
+
+    #[test]
+    fn status_override_hide_remove_and_nil_clear() {
+        let lua = lua_with_ui(None);
+        lua.set_app_data(HintStore::new());
+
+        lua.load("ui.status_override({ target = 'cost', hide = true })")
+            .exec()
+            .unwrap();
+        assert!(
+            lua.app_data_ref::<HintStore>()
+                .unwrap()
+                .snapshot_overrides()[0]
+                .hidden
+        );
+
+        lua.load("ui.status_override({ target = 'context', hide = true })")
+            .exec()
+            .unwrap();
+        lua.load("ui.status_override({ target = 'cost', remove = true })")
+            .exec()
+            .unwrap();
+        let targets: Vec<_> = lua
+            .app_data_ref::<HintStore>()
+            .unwrap()
+            .snapshot_overrides()
+            .into_iter()
+            .map(|entry| entry.target)
+            .collect();
+        assert_eq!(
+            targets,
+            vec![BuiltinSegment::Context],
+            "removing one override leaves the other"
+        );
+
+        lua.load("ui.status_override(nil)").exec().unwrap();
+        assert!(
+            lua.app_data_ref::<HintStore>()
+                .unwrap()
+                .snapshot_overrides()
+                .is_empty(),
+            "nil clears all of the plugin's overrides"
+        );
+    }
+
+    #[test]
+    fn status_override_session_scoping() {
+        let lua = lua_with_ui(None);
+        lua.set_app_data(HintStore::new());
+        let session = MakiId::generate();
+
+        lua.load("ui.status_override({ target = 'model', text = 'every tab' })")
+            .exec()
+            .unwrap();
+        lua.load(format!(
+            "ui.status_override({{ target = 'model', text = 'this tab', session = '{session}' }})"
+        ))
+        .exec()
+        .unwrap();
+
+        let snapshot = HintSnapshot {
+            entries: Vec::new(),
+            segments: Vec::new(),
+            overrides: lua
+                .app_data_ref::<HintStore>()
+                .unwrap()
+                .snapshot_overrides(),
+        };
+        let in_session: Vec<&str> = snapshot
+            .visible_overrides(session)
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(in_session, vec!["this tab"]);
+
+        let in_other: Vec<&str> = snapshot
+            .visible_overrides(MakiId::generate())
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(in_other, vec!["every tab"]);
     }
 
     const WIN_PLUGIN: &str = "plug";

@@ -13,6 +13,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Widget};
+use std::collections::BTreeMap;
 
 use super::{App, KeyboardOwner};
 
@@ -460,6 +461,11 @@ impl App {
             plugin_segments: self.hints.get().map_or_else(Vec::new, |snap| {
                 snap.visible_segments(self.state.session.id)
                     .map(|segment| (segment.text.clone(), segment.style.clone()))
+                    .collect()
+            }),
+            builtin_overrides: self.hints.get().map_or_else(BTreeMap::new, |snap| {
+                snap.visible_overrides(self.state.session.id)
+                    .map(|entry| (entry.target, entry.clone()))
                     .collect()
             }),
         };
