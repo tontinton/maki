@@ -399,7 +399,7 @@ impl SessionStore {
         StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, |m| {
             m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
         });
-        self.claim.persist(&self.session)
+        self.claim.persist(Arc::make_mut(&mut self.session))
     }
 }
 

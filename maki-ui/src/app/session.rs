@@ -273,7 +273,8 @@ impl App {
     /// where the meta is read, every checkpoint and a rewind, so no
     /// transition has to remember it.
     fn sync_subagents(&mut self) {
-        let subagents = self
+        let stored = self.state.session.subagents();
+        let mut subagents: Vec<StoredSubagent> = self
             .chats
             .iter()
             // A part only mirrors its call, so it has nothing of its own to keep.
@@ -289,9 +290,23 @@ impl App {
                     cost: chat.cost,
                     started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
                     ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
+                    sealed: false,
                 })
             })
             .collect();
+        // A sealed task has no transcript left to mirror, so its row is all the
+        // session keeps of it and nothing above can say it is sealed. A row
+        // absent from the handed list is a row storage drops: it rides along,
+        // flag and display metadata included, tab or no tab.
+        for sealed in stored.iter().filter(|sa| sa.sealed) {
+            match subagents
+                .iter_mut()
+                .find(|sa| sa.tool_use_id == sealed.tool_use_id)
+            {
+                Some(row) => row.sealed = true,
+                None => subagents.push(sealed.clone()),
+            }
+        }
         self.state.session_mut().set_subagents(subagents);
     }
 
@@ -381,17 +396,26 @@ impl App {
             // leftovers from a kill mid-turn. It has nothing to show, and
             // restoring it would park a task no agent backs at the top of the
             // picker, running forever. The next checkpoint drops it for good.
-            let Some(messages) = self.state.session.subagent_messages().get(&sa.tool_use_id) else {
+            // A sealed row is the other kind of row with no transcript: cold
+            // storage holds its payload for good, so the tab comes back empty and
+            // stays listed, which is all "shows in the task list with nothing to
+            // display" can mean. The ending bubble below is what keeps it from
+            // reading as a task still running, and what keeps the panel from
+            // drawing the main chat's splash in its place.
+            let messages = self.state.session.subagent_messages().get(&sa.tool_use_id);
+            if !sa.sealed && messages.is_none() {
                 continue;
-            };
+            }
             if self.chat_of_task(&sa.tool_use_id).is_ok() {
                 continue;
             }
-            let display = history_to_display(
-                messages,
-                self.state.session.tool_outputs(),
-                &self.ui_config.tool_output_lines,
-            );
+            let display = messages.map_or_else(Vec::new, |messages| {
+                history_to_display(
+                    messages,
+                    self.state.session.tool_outputs(),
+                    &self.ui_config.tool_output_lines,
+                )
+            });
             // Plugin tasks are never routed through `chat_index`.
             if sa.plugin.is_none() {
                 self.chat_index

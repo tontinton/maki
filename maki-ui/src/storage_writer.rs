@@ -195,7 +195,11 @@ impl Writer {
         for (id, entry) in batch {
             match entry {
                 Entry::Save(session, claim) => {
-                    let result = claim.persist(&*session);
+                    // A rewrite can park finished transcripts in cold storage, so
+                    // it wants the session as mutable. This Arc is a snapshot the
+                    // app no longer needs, so take it rather than clone it.
+                    let mut session = Arc::unwrap_or_clone(session);
+                    let result = claim.persist(&mut session);
                     if result.is_err() {
                         // `checkpoint` never resends an unchanged revision, so
                         // a dropped snapshot would miss disk for good.
@@ -204,7 +208,7 @@ impl Writer {
                         // the session stays locked while a write is owed.
                         lock(pending)
                             .entry(id)
-                            .or_insert(Entry::Save(session, claim));
+                            .or_insert(Entry::Save(Arc::new(session), claim));
                     }
                     self.report(id, result);
                 }

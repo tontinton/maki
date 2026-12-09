@@ -5745,12 +5745,25 @@ Each entry is:
             -- numbers and repeat across windows, so key on `id`
   name,     -- the task description that spawned it, or "subagent"
   messages, -- same shape as `maki.session.messages`
+  sealed,   -- true when cold storage holds the transcript for good, so
+            -- `messages` is empty and stays empty
 }
 ```
 
 Only the TUI stores subagent transcripts. Sessions run by `maki -p`, the
 SDK or ACP give an empty list. Transcripts come from disk, so a running
 subagent shows only the turns saved so far.
+
+An archived window answers with its rows and empty `messages`. A seal moved
+the finished transcripts of the tasks it dropped into `archive/<id>/subagents/`,
+which Maki treats as cold storage: nothing reads those files back. The rows
+survive to say which tasks the window ran, and
+`maki.session.messages({window})` still reads that window's turns from its own
+archived log.
+
+A live window answers the same way for a task its own seal retired: the row
+is there, `sealed` is true and `messages` is empty, which is how a task the
+session still lists differs from one that never got a transcript at all.
 
 Requires the `session_read` [plugin permission](#plugin-permissions).
 

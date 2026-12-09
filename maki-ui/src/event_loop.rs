@@ -1865,7 +1865,7 @@ impl<'t> EventLoop<'t> {
                     let reply = OpenSession::load(id, &storage)
                         .and_then(|OpenSession { mut session, claim }| {
                             session.set_title(title);
-                            claim.persist(&session)
+                            claim.persist(&mut session)
                         })
                         .map(|()| json!(true))
                         .map_err(|e| e.to_string());

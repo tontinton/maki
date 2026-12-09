@@ -12445,6 +12445,143 @@ fn a_subagents_tool_output_is_written_to_its_task_file() {
     );
 }
 
+const SEALED_TASK_ID: &str = "task-sealed";
+const SEALED_TASK_NAME: &str = "archived research";
+const LIVE_TASK_ID: &str = "task-live";
+const SEALED_TASK_COST: f64 = 0.25;
+const SEALED_TASK_START: u64 = 1_700_000_000;
+const SEALED_TASK_END: u64 = 1_700_000_060;
+
+fn subagent_row(id: &str, sealed: bool) -> StoredSubagent {
+    StoredSubagent {
+        tool_use_id: id.into(),
+        name: id.into(),
+        model: None,
+        thinking: None,
+        fast: false,
+        plugin: None,
+        cost: None,
+        started_at: None,
+        ended_at: None,
+        sealed,
+    }
+}
+
+/// A stored session whose seal retired [`SEALED_TASK_ID`]'s transcript to cold
+/// storage and left [`LIVE_TASK_ID`] holding its own: two rows, one file.
+fn stored_with_a_sealed_task(dir: &StateDir) -> MakiId {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.push_message(Message::user("go".into()));
+    session.push_message(tool_use_msg(LIVE_TASK_ID));
+    for id in [SEALED_TASK_ID, LIVE_TASK_ID] {
+        session.set_subagent_messages(id.into(), vec![Message::user(format!("{id} task"))]);
+    }
+    session.set_subagents(vec![
+        StoredSubagent {
+            name: SEALED_TASK_NAME.into(),
+            cost: Some(SEALED_TASK_COST),
+            started_at: Some(SEALED_TASK_START),
+            ended_at: Some(SEALED_TASK_END),
+            ..subagent_row(SEALED_TASK_ID, true)
+        },
+        subagent_row(LIVE_TASK_ID, false),
+    ]);
+    let id = session.id;
+    session
+        .save(&SessionClaim::acquire(id, dir).unwrap(), dir)
+        .unwrap();
+    assert!(
+        !sub_transcript_path(id, dir, SEALED_TASK_ID).exists(),
+        "a sealed task is a row with no transcript behind it"
+    );
+    id
+}
+
+/// Cold storage holds a finished task's payload and the session keeps its row,
+/// so a resume owes that task a tab: listed, done, and nothing to display. The
+/// row then outlives every checkpoint, tab or no tab, or the next resume has no
+/// task left to show at all.
+#[test]
+fn a_sealed_task_resumes_as_an_empty_tab_and_keeps_its_row() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    let id = stored_with_a_sealed_task(&dir);
+
+    load_session(&mut app, id, &test_model());
+
+    let listed = serde_json::to_value(app.tasks())
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == SEALED_TASK_ID)
+        .expect("a sealed task is still a task")
+        .clone();
+    assert_eq!(listed["name"], SEALED_TASK_NAME);
+    assert_eq!(listed["status"], "done", "a task cold storage took is over");
+    assert_eq!(
+        (
+            listed[STARTED_AT_KEY].as_u64(),
+            listed[ENDED_AT_KEY].as_u64(),
+            listed[COST_KEY].as_f64()
+        ),
+        (
+            Some(SEALED_TASK_START),
+            Some(SEALED_TASK_END),
+            Some(SEALED_TASK_COST)
+        ),
+        "the row is all the session keeps of it, so the tab shows all of it"
+    );
+    let idx = app.chat_of_task(SEALED_TASK_ID).unwrap();
+    assert_eq!(
+        app.chats[idx].message_count(),
+        1,
+        "the ending bubble and no transcript"
+    );
+    assert_eq!(app.chats[idx].last_message_text(), DONE_TEXT);
+
+    app.checkpoint();
+    assert!(
+        app.state
+            .session
+            .subagents()
+            .iter()
+            .any(|sa| sa.tool_use_id == SEALED_TASK_ID && sa.sealed),
+        "the tab mirrors its row back with the seal still on it"
+    );
+
+    // The row is not the tab's to carry: with no chat of its own to rebuild it
+    // from, it rides through the checkpoint as it is, or storage drops the row
+    // for want of it and the task is gone for good.
+    app.chats
+        .retain(|chat| chat.task_id().is_none_or(|task| &**task != SEALED_TASK_ID));
+    app.checkpoint();
+    drain_writer(app, writer);
+
+    let loaded = AppSession::load(id, &dir).unwrap();
+    let sealed = loaded
+        .subagents()
+        .iter()
+        .find(|sa| sa.tool_use_id == SEALED_TASK_ID)
+        .expect("the row outlived the tab that showed it");
+    assert!(sealed.sealed);
+    assert_eq!(sealed.name, SEALED_TASK_NAME);
+    assert_eq!(
+        (sealed.cost, sealed.started_at, sealed.ended_at),
+        (
+            Some(SEALED_TASK_COST),
+            Some(SEALED_TASK_START),
+            Some(SEALED_TASK_END)
+        )
+    );
+    assert!(
+        loaded
+            .subagents()
+            .iter()
+            .any(|sa| sa.tool_use_id == LIVE_TASK_ID && !sa.sealed),
+        "and the task cold storage never touched is untouched"
+    );
+}
+
 /// The `Done` path clears `chat_index` right after pruning it, so the meta
 /// has to be rebuilt from the chats: the child the turn end terminalized is
 /// still a tab, and a child a later turn spawns must not push the earlier
@@ -12993,6 +13130,7 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         cost: None,
         started_at: None,
         ended_at: None,
+        sealed: false,
     }]);
     session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![]);
 
