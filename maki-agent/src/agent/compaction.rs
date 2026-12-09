@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use maki_config::AgentConfig;
 use maki_providers::retry::RetryPolicy;
+use maki_providers::tokens::estimate_prompt_tokens;
 use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
     StreamResponse,
@@ -25,10 +26,17 @@ use crate::{
 };
 
 const CONTINUE_AFTER_COMPACT: &str = "You are resuming from a context checkpoint. Read the latest checkpoint and its Next action. Before acting, verify the current state with your tools and do not redo or revert completed work. Execute the Next action; if it is missing or ambiguous, stop and ask. If the checkpoint contains a todo list, restore it with todo_write and keep it updated. Save durable project context to memory if it would otherwise be lost.";
+/// Stable recognition prefix. The rest of the header may be reworded; sessions
+/// written by an older build are still recognized by this sentence.
+const CHECKPOINT_MARKER: &str = "Context checkpoint from a previous compaction.";
 /// The first message of a compacted transcript. It frames the summary as a
 /// checkpoint to resume from, not a past answer to a recap question, and marks
 /// the pair so the next compaction can carry it forward as an anchor.
 const CHECKPOINT_HEADER: &str = "Context checkpoint from a previous compaction. The summary below is the authoritative state of this session at the time of compaction. Build on it and do not redo completed work. Later instructions take precedence. If the task is unchanged, use the checkpoint's Next action to resume.";
+/// Section label for the previous checkpoint inside the summary prompt.
+const CURRENT_CHECKPOINT: &str = "Current checkpoint (authoritative; carry forward every accepted decision and the next action):";
+/// Appended to the summary prompt when the previous checkpoint is present.
+const UPDATE_CHECKPOINT: &str = "The conversation above contains the turns since the checkpoint. Update the checkpoint with them: carry forward accepted decisions, rejected alternatives, open questions, and the next action unless the new turns change them. Remove items that are complete, resolved, or superseded, but keep completed work where it prevents it from being redone. Output the complete updated checkpoint, not a summary of the previous checkpoint.";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
 /// How much of the newest tool output survives a compaction verbatim. This
 /// used to be a count, which kept three huge results and threw away thirty
@@ -183,7 +191,7 @@ fn normalize(text: Option<&str>) -> Option<&str> {
 
 /// Config instructions steer every compaction, `request` only the one the user
 /// asked for with `/compact <guidance>`, so both are kept and neither wins.
-fn summary_prompt(config: &AgentConfig, request: Option<&str>) -> String {
+fn summary_prompt(config: &AgentConfig, request: Option<&str>, checkpoint: Option<&str>) -> String {
     let extras = [
         normalize(config.compaction_instructions.as_deref()),
         normalize(request),
@@ -192,10 +200,61 @@ fn summary_prompt(config: &AgentConfig, request: Option<&str>) -> String {
     .flatten()
     .collect::<Vec<_>>()
     .join("\n");
-    if extras.is_empty() {
-        return COMPACTION_USER.to_string();
+    let mut prompt = if extras.is_empty() {
+        COMPACTION_USER.to_string()
+    } else {
+        format!("{COMPACTION_USER}\n\nAdditional instructions:\n{extras}")
+    };
+    if let Some(checkpoint) = checkpoint {
+        prompt.push_str("\n\n");
+        prompt.push_str(CURRENT_CHECKPOINT);
+        prompt.push('\n');
+        prompt.push_str(checkpoint);
+        prompt.push_str("\n\n");
+        prompt.push_str(UPDATE_CHECKPOINT);
     }
-    format!("{COMPACTION_USER}\n\nAdditional instructions:\n{extras}")
+    prompt
+}
+
+fn checkpoint_text(message: &Message) -> Option<String> {
+    let text = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+fn is_checkpoint_header(message: &Message) -> bool {
+    message.role == Role::User
+        && message.display_text.as_deref() == Some("")
+        && message
+            .first_text_content()
+            .is_some_and(|text| text.starts_with(CHECKPOINT_MARKER))
+}
+
+fn previous_checkpoint(messages: &[Message]) -> Option<String> {
+    if !messages.first().is_some_and(is_checkpoint_header) {
+        return None;
+    }
+    let summary = messages.get(1)?;
+    if !matches!(summary.role, Role::Assistant) {
+        return None;
+    }
+    checkpoint_text(summary)
+}
+
+/// Takes the pair a previous compaction left at the head of the transcript.
+/// The summary is returned so the next summarizer request can anchor on it
+/// instead of reading it as an ordinary assistant turn.
+fn take_previous_checkpoint(messages: &mut Vec<Message>) -> Option<String> {
+    let summary = previous_checkpoint(messages)?;
+    messages.drain(..2);
+    Some(summary)
 }
 
 pub(super) fn continue_message(added: Option<&str>) -> String {
@@ -237,13 +296,36 @@ pub(super) async fn compact_history(
     event_tx.send(AgentEvent::CompactionStarted)?;
     let summarized = history.len().saturating_sub(carry_len);
     let mut compaction_history: Vec<Message> = history.as_slice()[..summarized].to_vec();
+    let checkpoint = previous_checkpoint(&compaction_history);
+    let anchored_prompt = checkpoint
+        .as_deref()
+        .map(|checkpoint| summary_prompt(config, instructions, Some(checkpoint)));
+    let empty_tools = serde_json::json!([]);
+    let keep_anchor = anchored_prompt.as_ref().is_some_and(|prompt| {
+        let minimal = estimate_prompt_tokens(
+            &[Message::user(prompt.clone())],
+            crate::prompt::COMPACTION_SYSTEM,
+            &empty_tools,
+        );
+        minimal.saturating_add(min_output(model)) < usable(model, config)
+    });
+    if keep_anchor {
+        take_previous_checkpoint(&mut compaction_history);
+    } else if checkpoint.is_some() {
+        warn!(
+            model = %model.id,
+            "carried checkpoint does not fit the compaction model, summarizing without the anchor"
+        );
+    }
     remove_orphaned_tool_results(&mut compaction_history);
     strip_images(&mut compaction_history);
     strip_thinking(&mut compaction_history);
+    let prompt = match (keep_anchor, anchored_prompt) {
+        (true, Some(prompt)) => prompt,
+        _ => summary_prompt(config, instructions, None),
+    };
+    compaction_history.push(Message::user(prompt));
     prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
-    compaction_history.push(Message::user(summary_prompt(config, instructions)));
-
-    let empty_tools = serde_json::json!([]);
     let mut retried_empty = false;
     let mut attempt = 0;
 
@@ -374,7 +456,7 @@ fn finish_compact(
     hooks: &AgentHooks<'_>,
     config: &AgentConfig,
 ) -> Result<(String, usize), AgentError> {
-    let summary = response.message.first_text_content().map(str::to_owned);
+    let summary = checkpoint_text(&response.message);
     // An unusable summary leaves the session as it was, so it keeps its size.
     let context_size = if summary.is_some() {
         response.usage.output.min(u32::MAX as u64) as u32
@@ -782,6 +864,120 @@ mod tests {
     }
 
     #[test]
+    fn take_previous_checkpoint_removes_the_pair() {
+        let mut messages = vec![
+            Message::synthetic(CHECKPOINT_HEADER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "the summary".into(),
+                }],
+                ..Default::default()
+            },
+            Message::user("kept".into()),
+        ];
+
+        assert_eq!(
+            take_previous_checkpoint(&mut messages).as_deref(),
+            Some("the summary")
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].first_text_content(), Some("kept"));
+    }
+
+    #[test]
+    fn restored_checkpoint_pair_is_recognized() {
+        let pair = vec![
+            Message::synthetic(CHECKPOINT_HEADER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "the summary".into(),
+                }],
+                ..Default::default()
+            },
+        ];
+        let json = serde_json::to_string(&pair).unwrap();
+        let mut restored: Vec<Message> = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(
+            take_previous_checkpoint(&mut restored).as_deref(),
+            Some("the summary")
+        );
+        assert!(restored.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_text_joins_every_text_block() {
+        let message = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Text {
+                    text: "Goal: ship the migration".into(),
+                },
+                ContentBlock::Thinking {
+                    thinking: "not the checkpoint".into(),
+                    signature: None,
+                    reasoning_id: None,
+                    progress_update: false,
+                },
+                ContentBlock::Text {
+                    text: "Next action: run the gate".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            checkpoint_text(&message).as_deref(),
+            Some("Goal: ship the migration\nNext action: run the gate")
+        );
+    }
+
+    #[test]
+    fn take_previous_checkpoint_keeps_every_text_block() {
+        let mut messages = vec![
+            Message::synthetic(CHECKPOINT_HEADER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "Goal: ship the migration".into(),
+                    },
+                    ContentBlock::Text {
+                        text: "Next action: run the gate".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+            Message::user("kept".into()),
+        ];
+
+        assert_eq!(
+            take_previous_checkpoint(&mut messages).as_deref(),
+            Some("Goal: ship the migration\nNext action: run the gate")
+        );
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn take_previous_checkpoint_ignores_a_typed_header() {
+        let mut messages = vec![
+            Message::user(CHECKPOINT_HEADER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "the summary".into(),
+                }],
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(take_previous_checkpoint(&mut messages), None);
+        assert_eq!(messages.len(), 2);
+    }
+
+    #[test]
     fn rebuild_history_uses_a_checkpoint_header() {
         let history = vec![Message::user("kept".into())];
         let summary = Message {
@@ -962,18 +1158,23 @@ mod tests {
         AgentError::api(OVERFLOW_STATUS, OVERFLOW_MESSAGE)
     }
 
-    fn text_response(stop_reason: StopReason) -> StreamResponse {
+    fn text_response_with(text: &str) -> StreamResponse {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "response".into(),
-                }],
+                content: vec![ContentBlock::Text { text: text.into() }],
                 ..Default::default()
             },
             usage: TokenUsage::default(),
-            stop_reason: Some(stop_reason),
+            stop_reason: Some(StopReason::EndTurn),
             ..Default::default()
+        }
+    }
+
+    fn text_response(stop_reason: StopReason) -> StreamResponse {
+        StreamResponse {
+            stop_reason: Some(stop_reason),
+            ..text_response_with("response")
         }
     }
 
@@ -1773,7 +1974,7 @@ mod tests {
             compaction_instructions: config_extra.map(str::to_string),
             ..Default::default()
         };
-        let prompt = summary_prompt(&config, request);
+        let prompt = summary_prompt(&config, request, None);
 
         assert!(prompt.starts_with(COMPACTION_USER));
         assert_eq!(
@@ -1782,6 +1983,17 @@ mod tests {
         );
         assert_eq!(prompt.contains(CONFIG_EXTRA), has_config);
         assert_eq!(prompt.contains(REQUEST_EXTRA), has_request);
+    }
+
+    #[test]
+    fn summary_prompt_includes_the_checkpoint_and_update_when_anchored() {
+        let prompt = summary_prompt(&AgentConfig::default(), None, Some("the checkpoint"));
+
+        assert!(prompt.starts_with(COMPACTION_USER));
+        assert!(prompt.contains(CURRENT_CHECKPOINT));
+        assert!(prompt.contains("the checkpoint"));
+        assert!(prompt.ends_with(UPDATE_CHECKPOINT));
+        assert!(!summary_prompt(&AgentConfig::default(), None, None).contains(UPDATE_CHECKPOINT));
     }
 
     #[tokio::test]
@@ -2128,6 +2340,149 @@ mod tests {
             "{CARRY_UNSENT_MSG}"
         );
         assert!(carried(history.as_slice()), "{CARRY_KEPT_MSG}");
+    }
+
+    const PREVIOUS_CHECKPOINT: &str =
+        "Decision: keep the archive format. Next action: run the gate.";
+    const UPDATED_CHECKPOINT: &str =
+        "Decision: keep the archive format. Next action: run the gate. Tests pass.";
+
+    #[tokio::test]
+    async fn previous_checkpoint_is_anchored() {
+        let provider = MockProvider::new(vec![Ok(text_response_with(UPDATED_CHECKPOINT))]);
+        let mut history = History::new(vec![
+            Message::synthetic(CHECKPOINT_HEADER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: PREVIOUS_CHECKPOINT.into(),
+                }],
+                ..Default::default()
+            },
+            Message::user("new work".into()),
+        ]);
+
+        summarize_history(&provider, &mut history, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        let request = &requests[0];
+        let prompt = request
+            .last()
+            .expect("the summary prompt is the last message");
+        let prompt_text = prompt.first_text_content().expect("the prompt is text");
+        assert!(prompt_text.starts_with(COMPACTION_USER));
+        assert!(prompt_text.contains(CURRENT_CHECKPOINT));
+        assert!(prompt_text.contains(PREVIOUS_CHECKPOINT));
+        assert!(prompt_text.contains(UPDATE_CHECKPOINT));
+        assert_eq!(
+            request
+                .iter()
+                .filter(|m| m
+                    .first_text_content()
+                    .is_some_and(|text| { text.contains(PREVIOUS_CHECKPOINT) }))
+                .count(),
+            1,
+            "the previous checkpoint appears once, in the prompt"
+        );
+        assert!(
+            !request
+                .iter()
+                .any(|m| m.first_text_content() == Some(CHECKPOINT_HEADER)),
+            "the old header is not sent as a normal message"
+        );
+
+        let messages = history.as_slice();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.first_text_content() == Some(CHECKPOINT_HEADER))
+                .count(),
+            1,
+            "the rebuilt history has exactly one checkpoint"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.first_text_content() == Some(UPDATED_CHECKPOINT))
+        );
+    }
+
+    #[tokio::test]
+    async fn old_history_without_checkpoint_falls_back() {
+        let provider = MockProvider::new(vec![Ok(text_response_with("summary"))]);
+        let mut history = History::new(vec![
+            Message::user("first".into()),
+            Message::user("second".into()),
+        ]);
+
+        summarize_history(&provider, &mut history, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        let request = &requests[0];
+        assert!(
+            !request.iter().any(|m| m
+                .first_text_content()
+                .is_some_and(|text| text.starts_with(CURRENT_CHECKPOINT))),
+            "a history with no checkpoint must not grow an anchor"
+        );
+        assert!(!request.iter().any(|m| {
+            m.first_text_content()
+                .is_some_and(|text| text.contains(UPDATE_CHECKPOINT))
+        }));
+    }
+
+    #[tokio::test]
+    async fn overflow_retry_keeps_the_previous_checkpoint() {
+        let provider = MockProvider::new(vec![
+            Err(overflow_error()),
+            Ok(text_response_with(UPDATED_CHECKPOINT)),
+        ]);
+        let mut history = History::new(vec![
+            Message::synthetic(CHECKPOINT_HEADER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: PREVIOUS_CHECKPOINT.into(),
+                }],
+                ..Default::default()
+            },
+            Message::user("old work".into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "old reply".into(),
+                }],
+                ..Default::default()
+            },
+            Message::user("new work".into()),
+        ]);
+
+        summarize_history(&provider, &mut history, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert_eq!(
+                request
+                    .iter()
+                    .filter(|m| m
+                        .first_text_content()
+                        .is_some_and(|text| { text.contains(PREVIOUS_CHECKPOINT) }))
+                    .count(),
+                1,
+                "the previous checkpoint survives every attempt"
+            );
+            assert!(
+                request.iter().any(|m| m
+                    .first_text_content()
+                    .is_some_and(|text| { text.contains(UPDATE_CHECKPOINT) })),
+                "the update instruction survives every attempt"
+            );
+        }
+        assert!(
+            requests[1].len() < requests[0].len(),
+            "the retry drops an eligible round"
+        );
     }
 
     #[tokio::test]
