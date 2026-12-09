@@ -414,9 +414,21 @@ mod tests {
         drain(first).await;
 
         session.truncate_messages(2);
-        session.push_message(maki_providers::Message::user(RESUMED_MSG.into()));
+        // The resumed turn makes a call, which is what files its output in the
+        // log: a record no message names is nothing to render.
+        session.push_message(maki_providers::Message {
+            role: maki_providers::Role::Assistant,
+            content: vec![
+                maki_providers::ContentBlock::Text {
+                    text: RESUMED_MSG.into(),
+                },
+                maki_providers::ContentBlock::tool_use(TOOL_ID, "bash", serde_json::json!({})),
+            ],
+            ..Default::default()
+        });
         session.insert_tool_output(
             TOOL_ID.into(),
+            None,
             Arc::new(maki_agent::ToolOutput::Plain(TOOL_TEXT.to_string().into())),
         );
         session.set_title(TITLE.into());

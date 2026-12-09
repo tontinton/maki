@@ -198,7 +198,7 @@ impl App {
         self.chats[chat_idx].track_run(&event);
 
         if let AgentEvent::ToolDone(ref done) = event {
-            self.record_tool_done(chat_idx, done);
+            self.record_tool_done(chat_idx, done, subagent_id.as_deref());
         }
 
         if let AgentEvent::Retry {
@@ -249,22 +249,22 @@ impl App {
         if let AgentEvent::SubagentHistory {
             tool_use_id,
             messages,
+            done,
         } = envelope.event
         {
             // Workflow sessions use synthetic ids that no ToolDone will match,
-            // so we finish them here on SubagentHistory. This event only knows
-            // that the transcript closed, so say Unknown and leave the verdict
-            // to the ToolDone that follows elsewhere. A plugin task is never in
-            // `chat_index`, and rightly stays open here: it writes its
-            // transcript after every prompt, and its close is `StreamClosed`.
-            if let Some(&sub_idx) = self.chat_index.get(tool_use_id.as_str()) {
+            // so we finish them here on the close of their transcript. Only
+            // `done` is a close: a plugin task hands its history over after
+            // every prompt, and saying Unknown on one of those would close a
+            // chat that is still streaming. Leave the verdict to the ToolDone
+            // that follows elsewhere. A plugin task is never in `chat_index`,
+            // and rightly stays open here: its close is `StreamClosed`.
+            if done && let Some(&sub_idx) = self.chat_index.get(tool_use_id.as_str()) {
                 self.chats[sub_idx].mark_finished(TaskOutcome::Unknown, DONE_TEXT);
             }
             self.state
                 .session_mut()
-                .set_subagent_messages(tool_use_id, messages, |m| {
-                    m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-                });
+                .set_subagent_messages(tool_use_id, messages);
             return None;
         }
 
@@ -320,10 +320,16 @@ impl App {
         }
     }
 
-    fn record_tool_done(&mut self, chat_idx: usize, done: &ToolDoneEvent) {
+    /// `owner` is the task whose transcript holds this call, which is what
+    /// decides the file its output is stored in. The envelope stamps every
+    /// event of a subagent run with the call that started it, and the receipt of
+    /// that very call is the one output the run does not own: it belongs to the
+    /// transcript that made the call.
+    fn record_tool_done(&mut self, chat_idx: usize, done: &ToolDoneEvent, owner: Option<&str>) {
+        let owner = owner.filter(|id| *id != done.id);
         self.state
             .session_mut()
-            .insert_tool_output(done.id.clone(), done.output.clone());
+            .insert_tool_output(done.id.clone(), owner, done.output.clone());
         // A receipt does not end the subagent behind it: the call goes
         // on, and adopting its chat takes it off the turn first.
         if done.backgrounded {

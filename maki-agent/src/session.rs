@@ -441,6 +441,10 @@ mod tests {
     const APPENDED: &str =
         "a later turn must append to the file the first one wrote, not replace it";
     const LINKED_LOG: &str = "linked.jsonl";
+    /// What the storage layer names a session's meta snapshot.
+    const META_EXT: &str = "meta.json";
+    const UNCHANGED_LOG: &str = "a turn that paid for nothing new has nothing to append";
+    const META_SAVED: &str = "but its usage still has to reach the meta file";
     const ORPHAN_TOOL_ID: &str = "tool-nobody-called";
     const ORPHAN_RESULT: &str = "ok";
     const FRAME_SYSTEM: &str = "system the session was sent under";
@@ -670,31 +674,35 @@ mod tests {
         );
     }
 
-    /// Compaction lands on the store as a shorter list, and the tool state
-    /// of the turns it dropped has to go with them: otherwise it rides every
-    /// later rewrite and lands in each archive again.
+    /// An assistant turn whose only content is a `bash` call.
+    fn call_message(id: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(id, "bash", serde_json::json!({}))],
+            ..Default::default()
+        }
+    }
+
+    /// Compaction lands on the store as a shorter list, and the transcripts of
+    /// the calls its summary replaced go with the turns themselves. Their
+    /// outputs stay in the map, so the UI can still render what they did, and
+    /// leave the log: an output record is the render copy of a call some message
+    /// still names.
     #[test]
     fn record_turn_drops_tool_state_the_summary_dropped() {
-        fn call(id: &str) -> Message {
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::tool_use(id, "bash", serde_json::json!({}))],
-                ..Default::default()
-            }
-        }
         fn output() -> Arc<ToolOutput> {
             Arc::new(ToolOutput::Plain("output".into()))
         }
         let tmp = TempDir::new().unwrap();
         let mut track = track_on(&tmp);
         let session = Arc::make_mut(&mut track.store.session);
-        session.insert_tool_output("gone".into(), output());
-        session.insert_tool_output("kept".into(), output());
+        session.insert_tool_output("gone".into(), None, output());
+        session.insert_tool_output("kept".into(), None, output());
 
         track
             .store
             .record_turn(
-                &HistorySnapshot::new(vec![call("gone"), call("kept")]),
+                &HistorySnapshot::new(vec![call_message("gone"), call_message("kept")]),
                 CONTEXT_SIZE,
                 TokenUsage::default(),
             )
@@ -704,7 +712,7 @@ mod tests {
         track
             .store
             .record_turn(
-                &HistorySnapshot::new(vec![Message::user("summary".into()), call("kept")]),
+                &HistorySnapshot::new(vec![Message::user("summary".into()), call_message("kept")]),
                 CONTEXT_SIZE,
                 TokenUsage::default(),
             )
@@ -712,17 +720,25 @@ mod tests {
         let compacted = load(&tmp);
         assert!(!compacted.tool_outputs().contains_key("gone"));
         assert!(compacted.tool_outputs().contains_key("kept"));
+        assert!(
+            track.store.session.tool_outputs().contains_key("gone"),
+            "mid-run the dropped turn still renders"
+        );
     }
 
-    /// A task moved to the background saves its transcript only when the
-    /// prompt ends, so a plain appended turn must not prune the state it
-    /// holds under ids the log has never seen.
+    /// A task moved to the background saves its transcript only when the prompt
+    /// ends, so an appended turn must not prune the state it holds under ids the
+    /// log has never seen. Those ids reach the log on their own terms: an output
+    /// is filed beside the message that names its call.
     #[test]
     fn record_turn_keeps_state_of_runs_beside_the_chat() {
         let tmp = TempDir::new().unwrap();
         let mut track = track_on(&tmp);
-        Arc::make_mut(&mut track.store.session)
-            .insert_tool_output("live".into(), Arc::new(ToolOutput::Plain("x".into())));
+        Arc::make_mut(&mut track.store.session).insert_tool_output(
+            "live".into(),
+            None,
+            Arc::new(ToolOutput::Plain("x".into())),
+        );
 
         track
             .store
@@ -732,7 +748,26 @@ mod tests {
                 TokenUsage::default(),
             )
             .unwrap();
+        assert!(
+            track.store.session.tool_outputs().contains_key("live"),
+            "a run beside the chat keeps its state through its parent's turns"
+        );
+        assert!(
+            !load(&tmp).tool_outputs().contains_key("live"),
+            "no message has named that call yet"
+        );
 
+        track
+            .store
+            .record_turn(
+                &HistorySnapshot::new(vec![
+                    Message::user("next turn".into()),
+                    call_message("live"),
+                ]),
+                CONTEXT_SIZE,
+                TokenUsage::default(),
+            )
+            .unwrap();
         assert!(load(&tmp).tool_outputs().contains_key("live"));
     }
 
@@ -783,6 +818,8 @@ mod tests {
         let linked = tmp.path().join(LINKED_LOG);
         std::fs::hard_link(log_path(&tmp), &linked).unwrap();
         let first = std::fs::read(&linked).unwrap();
+        let meta_file = log_path(&tmp).with_extension(META_EXT);
+        let meta_first = std::fs::read(&meta_file).unwrap();
 
         let mut turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
         turn.ledger().add(tokens(TURN_INPUT_TOKENS), None, None);
@@ -794,11 +831,19 @@ mod tests {
         drop(turn);
 
         let second = std::fs::read(&linked).unwrap();
-        assert!(
-            second.len() > first.len() && second.starts_with(&first),
-            "{APPENDED}"
-        );
         assert_eq!(second, std::fs::read(log_path(&tmp)).unwrap(), "{APPENDED}");
+        if grows {
+            assert!(
+                second.len() > first.len() && second.starts_with(&first),
+                "{APPENDED}"
+            );
+        } else {
+            // Usage is meta, and meta no longer rides the log: a turn with no
+            // new message has nothing to append and overwrites the snapshot.
+            assert_eq!(second, first, "{UNCHANGED_LOG}");
+            let meta_after = std::fs::read(&meta_file).unwrap();
+            assert_ne!(meta_after, meta_first, "{META_SAVED}");
+        }
     }
 
     /// The next process continues the transcript instead of starting one

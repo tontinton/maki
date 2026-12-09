@@ -17,7 +17,7 @@ use maki_providers::{ContentBlock, Message, Role};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::paths::session_data_dir;
-use maki_storage::sessions::ArchiveWindow;
+use maki_storage::sessions::{ArchiveWindow, FALLBACK_SUBAGENT_NAME};
 use mlua::{IntoLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use serde_json::{Map, Value as JsonValue};
 use tokio::sync::mpsc::UnboundedSender;
@@ -62,7 +62,6 @@ const KIND_KEY: &str = "kind";
 const CREATED_AT_KEY: &str = "created_at";
 const NR_KEY: &str = "nr";
 const NAME_KEY: &str = "name";
-const FALLBACK_SUBAGENT_NAME: &str = "subagent";
 const CWD_KEY: &str = "cwd";
 const PROMPT_KEY: &str = "prompt";
 const FOCUS_KEY: &str = "focus";
@@ -2041,11 +2040,7 @@ mod tests {
     }
 
     fn with_subagent(mut session: StoredSession, id: &str, name: &str) -> StoredSession {
-        session.set_subagent_messages(
-            id.into(),
-            vec![Message::user(format!("{name} task"))],
-            |_| Vec::new(),
-        );
+        session.set_subagent_messages(id.into(), vec![Message::user(format!("{name} task"))]);
         session.set_subagents(vec![subagent_meta(id, name)]);
         session
     }
@@ -2067,7 +2062,7 @@ mod tests {
             .map(|messages| messages.as_ref().clone())
             .unwrap_or_default();
         messages.push(Message::user(said.into()));
-        session.set_subagent_messages(PLUGIN_ID.into(), messages, |_| Vec::new());
+        session.set_subagent_messages(PLUGIN_ID.into(), messages);
         session.set_subagents(vec![StoredSubagent {
             plugin: Some(PLUGIN.into()),
             ..subagent_meta(PLUGIN_ID, "beside")

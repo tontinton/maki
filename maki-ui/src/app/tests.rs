@@ -67,8 +67,8 @@ use maki_providers::{
 use maki_storage::id::MakiId;
 use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
-    SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking, StoredTokenUsage,
-    StoredWriters, THINKING_ADAPTIVE, ThinkingParseError,
+    SESSIONS_DIR, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
+    StoredTokenUsage, StoredWriters, THINKING_ADAPTIVE, ThinkingParseError, sub_transcript_path,
 };
 use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use ratatui::Terminal;
@@ -2490,6 +2490,7 @@ fn monitor_history(messages: Vec<Message>) -> AgentEvent {
     AgentEvent::SubagentHistory {
         tool_use_id: MONITOR_ID.into(),
         messages,
+        done: false,
     }
 }
 
@@ -2851,6 +2852,7 @@ pub(crate) fn close_subagent_transcript(app: &mut App, id: &str) {
     app.update(agent_msg(AgentEvent::SubagentHistory {
         tool_use_id: id.into(),
         messages: vec![],
+        done: true,
     }));
 }
 
@@ -5629,6 +5631,7 @@ fn seed_rewind_session(session: &mut AppSession) {
     ]);
     session.insert_tool_output(
         "tool-1".into(),
+        None,
         Arc::new(ToolOutput::Plain("output".into())),
     );
 }
@@ -5734,7 +5737,10 @@ fn rewind_to_first_turn_clears_everything() {
     let actions = app.rewind_to(entry);
 
     assert!(app.state.session.messages().is_empty());
-    assert!(!app.state.session.tool_outputs().contains_key("tool-1"));
+    assert!(
+        app.state.session.tool_outputs().contains_key("tool-1"),
+        "the render copy of a rewound call stays for the session, and leaves the log"
+    );
     assert_eq!(app.state.token_usage.input, 500);
     assert_eq!(app.state.token_usage.output, 200);
     assert_eq!(app.state.context_size, 0);
@@ -10257,10 +10263,16 @@ fn workflow_toggle_flows_into_agent_input() {
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_OFF_MSG));
 }
 
-/// Workflow sessions have synthetic ids that no ToolDone matches, so
-/// SubagentHistory is what finishes their chat.
+/// Workflow sessions have synthetic ids that no ToolDone matches, so the close
+/// of their transcript finishes their chat. A plugin task hands the same
+/// history over after every prompt, and that has to store without closing.
 #[test]
-fn subagent_history_finishes_workflow_chat() {
+fn subagent_history_closes_a_workflow_chat_only_when_done() {
+    let transcript = |done| AgentEvent::SubagentHistory {
+        tool_use_id: "session-abc".into(),
+        messages: vec![Message::user("step".into())],
+        done,
+    };
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
@@ -10272,13 +10284,18 @@ fn subagent_history_finishes_workflow_chat() {
     assert_eq!(app.chats.len(), 2);
     assert!(!app.chats[1].is_finished());
 
-    app.update(agent_msg_with_run_id(
-        AgentEvent::SubagentHistory {
-            tool_use_id: "session-abc".into(),
-            messages: vec![],
-        },
+    app.update(agent_msg_with_run_id(transcript(false), 1));
+    assert!(
+        !app.chats[1].is_finished(),
+        "a per-prompt snapshot is not a close"
+    );
+    assert_eq!(
+        app.state.session.subagent_messages()["session-abc"].len(),
         1,
-    ));
+        "but the snapshot is stored all the same"
+    );
+
+    app.update(agent_msg_with_run_id(transcript(true), 1));
     assert!(app.chats[1].is_finished());
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
@@ -12338,6 +12355,15 @@ fn two_tool_results_checkpointed_separately_both_reach_disk() {
     app.run_id = 1;
 
     for tool_id in TOOL_IDS {
+        app.state.session_mut().push_message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                tool_id,
+                "bash",
+                serde_json::json!({}),
+            )],
+            ..Default::default()
+        });
         app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
             call: None,
             id: tool_id.into(),
@@ -12360,6 +12386,63 @@ fn two_tool_results_checkpointed_separately_both_reach_disk() {
             other => panic!("missing plain output for {tool_id}: {other:?}"),
         }
     }
+}
+
+/// Where a subagent's tool output goes: the transcript file of the task that
+/// made the call, never the main log. The output reaches the app before the
+/// transcript that names it does, so the owning task comes from the event's
+/// envelope, and the canonical write routes the record by it.
+#[test]
+fn a_subagents_tool_output_is_written_to_its_task_file() {
+    const SUB_CALL_ID: &str = "sub-call";
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.state
+        .session_mut()
+        .push_message(Message::user("go".into()));
+
+    app.update(subagent_msg(
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            call: None,
+            id: SUB_CALL_ID.into(),
+            tool: "read".into(),
+            output: Arc::new(ToolOutput::Plain(tool_text(SUB_CALL_ID).into())),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            backgrounded: false,
+        })),
+        FINISHED_TASK_ID,
+        Some("child"),
+    ));
+    app.update(agent_msg(AgentEvent::SubagentHistory {
+        tool_use_id: FINISHED_TASK_ID.into(),
+        messages: vec![tool_use_msg(SUB_CALL_ID)],
+        done: true,
+    }));
+    app.checkpoint();
+
+    let id = app.state.session.id;
+    drain_writer(app, writer);
+
+    let outputs = |path: PathBuf| -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| record["t"] == "out")
+            .map(|record| record["id"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        outputs(sub_transcript_path(id, &dir, FINISHED_TASK_ID)),
+        [SUB_CALL_ID],
+    );
+    assert!(
+        outputs(dir.path().join(SESSIONS_DIR).join(format!("{id}.jsonl"))).is_empty(),
+        "a call of another transcript leaves no output record in the main log"
+    );
 }
 
 /// The `Done` path clears `chat_index` right after pruning it, so the meta
@@ -12911,7 +12994,7 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         started_at: None,
         ended_at: None,
     }]);
-    session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
+    session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![]);
 
     app.restore_resumed_session();
 

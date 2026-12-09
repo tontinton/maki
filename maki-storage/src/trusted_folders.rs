@@ -620,7 +620,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::sessions::{Session, SessionClaim, TitleSource};
+    use crate::sessions::{Session, SessionClaim, TitleSource, ToolUseSource};
 
     const SESSION_MODEL: &str = "test-model";
     const INIT_LUA: &str = "init.lua";
@@ -670,6 +670,12 @@ mod tests {
     impl TitleSource for StoredMessage {
         fn first_user_text(&self) -> Option<&str> {
             None
+        }
+    }
+
+    impl ToolUseSource for StoredMessage {
+        fn tool_use_ids(&self) -> Vec<String> {
+            Vec::new()
         }
     }
 

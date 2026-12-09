@@ -15,7 +15,9 @@ use maki_config::ThinkingDisplay;
 use maki_storage::frame::FactsUpdate;
 use maki_storage::intern;
 pub use maki_storage::sessions::Effort;
-use maki_storage::sessions::{MIN_THINKING_BUDGET, StoredThinking, THINKING_ADAPTIVE, TitleSource};
+use maki_storage::sessions::{
+    MIN_THINKING_BUDGET, StoredThinking, THINKING_ADAPTIVE, TitleSource, ToolUseSource,
+};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -1032,6 +1034,12 @@ impl TitleSource for Message {
             return None;
         }
         self.user_text()
+    }
+}
+
+impl ToolUseSource for Message {
+    fn tool_use_ids(&self) -> Vec<String> {
+        self.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
     }
 }
 

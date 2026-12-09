@@ -211,8 +211,12 @@ An archive is a complete session file, so `jq` or an editor reads it as it is. T
 cd ~/.local/state/maki/sessions
 mv <session-id>.jsonl <session-id>.jsonl.bak
 cp archive/<session-id>/<n>.jsonl <session-id>.jsonl
+rm <session-id>.meta.json
+rm -r data/<session-id>/subagents
 maki -r <session-id>
 ```
+
+The title, the draft and the usage live in `<session-id>.meta.json` beside the log, and that file wins over the log's own copy of those fields whenever it is the newer of the two. Without removing it the restored turns come back with the state of the session you replaced. Every subagent transcript also has a file of its own under `data/<session-id>/subagents/`, named after the tool call that started it, and those files win over the copy inside the log too. The `subagents` name is reserved for those transcripts, so the plugin data a plugin keeps under `data/<session-id>/<plugin>/` cannot land in the same directory.
 
 `MAKI_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
 
