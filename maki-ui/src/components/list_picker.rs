@@ -54,6 +54,11 @@ pub trait PickerItem {
     fn is_section_row(&self) -> bool {
         false
     }
+    /// A state line rather than a choice, such as "no rules here". Drawn in
+    /// the inactive color so it never reads as selectable content.
+    fn is_placeholder(&self) -> bool {
+        false
+    }
     /// Left out of the list until a search reaches for it.
     fn is_hidden(&self) -> bool {
         false
@@ -774,6 +779,7 @@ fn render_list<T: PickerItem>(
             (false, false) if item.is_section_row() => {
                 (t.keybind_section, theme::dim_style(t.keybind_section, 0.4))
             }
+            (false, false) if item.is_placeholder() => (t.item_desc, t.item_desc),
             (false, false) => (t.item, t.item_desc),
         };
         let checkbox = enabled.map(|en| {

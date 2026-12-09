@@ -13,6 +13,7 @@ use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
 use crate::components::permission_prompt::ProjectAnswers;
+use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::split_layout::MIN_CHAT_ROWS;
@@ -202,7 +203,7 @@ fn build_app_with_lua(
     build_app_with_session(dir, writer, lua_commands, tab, test_permissions(false))
 }
 
-fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
+pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
     Arc::new(PermissionManager::new(
         PermissionsConfig {
             yolo,
@@ -8098,6 +8099,139 @@ fn open_mcp(app: &mut App) {
     app.execute_command(cmd("/mcp"), 0);
 }
 
+fn open_permissions(app: &mut App) {
+    app.permissions.load_session_rules(vec![session_rule()]);
+    app.execute_command(cmd("/permissions"), 0);
+}
+
+/// An empty scope list is a reason to open the picker, not to flash past it.
+#[test]
+fn permissions_opens_even_without_any_rule() {
+    let mut app = test_app();
+
+    app.execute_command(cmd("/permissions"), 0);
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permissions);
+}
+
+#[test]
+fn deleting_a_session_rule_persists_without_it() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    app.state
+        .session_mut()
+        .push_message(Message::user("hello".into()));
+    let rule = session_rule();
+    app.permissions.load_session_rules(vec![rule.clone()]);
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        rule,
+        RuleLayer::Session,
+    )));
+
+    let id = app.state.session.id;
+    drain_writer(app, writer);
+    let loaded = AppSession::load(id, &dir).unwrap();
+    assert!(loaded.meta.session_rules.is_empty());
+}
+
+/// An "always" answer saves the rule in the file *and* for the session, and a
+/// reload hands the session over with its rules, so a viewer that removed only
+/// the file entry would leave the rule in force. Other tabs carry their own
+/// copy, which the event loop drops from them on the way to the reload.
+fn saved_rule_leaves_nothing_behind(
+    file: &str,
+    from_file: PermissionRule,
+    from_answer: PermissionRule,
+    needle: &str,
+) {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let config = maki_storage::paths::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join(PERMISSIONS_TOML), file).unwrap();
+    let mut app = test_app();
+    app.permissions.load_session_rules(vec![from_answer]);
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        from_file.clone(),
+        RuleLayer::Global,
+    )));
+
+    assert_eq!(
+        app.saved_rule_removals,
+        vec![from_file],
+        "the event loop never hears that the rule was removed"
+    );
+
+    assert!(
+        app.permissions.session_rules_snapshot().is_empty(),
+        "the reload would have brought the session copy back"
+    );
+    assert!(
+        !std::fs::read_to_string(config.join(PERMISSIONS_TOML))
+            .unwrap()
+            .contains(needle)
+    );
+}
+
+fn saved_tool_rule(tool: &str, scope: Option<&str>, effect: Effect) -> PermissionRule {
+    PermissionRule {
+        tool: ToolKey::parse(tool).unwrap(),
+        scope: scope.map(str::to_string),
+        effect,
+    }
+}
+
+#[test]
+fn removing_a_saved_rule_drops_its_session_copy() {
+    let rule = saved_tool_rule("bash", Some("git *"), Effect::Allow);
+    saved_rule_leaves_nothing_behind("[bash]\nallow = [\"git *\"]\n", rule.clone(), rule, "git *");
+}
+
+/// The session copy of an MCP answer carries the `*` scope, while the rule read
+/// back from the file carries none.
+#[test]
+fn removing_a_saved_mcp_rule_drops_its_wildcard_session_copy() {
+    saved_rule_leaves_nothing_behind(
+        "[mcp.deepwiki]\ndeny = [\"search\"]\n",
+        saved_tool_rule("deepwiki.search", None, Effect::Deny),
+        saved_tool_rule("deepwiki.search", Some("*"), Effect::Deny),
+        "search",
+    );
+}
+
+/// A background task must not be named twice in the confirm line, once as a
+/// task and once as a run the reload interrupts.
+#[test]
+fn a_background_task_alone_is_not_also_a_running_turn() {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let config = maki_storage::paths::config_dir().unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join(PERMISSIONS_TOML),
+        "[bash]\nallow = [\"git *\"]\n",
+    )
+    .unwrap();
+    let mut app = streaming_app();
+    start_subagent(&mut app, TASK_ID, RESEARCH_NAME);
+    app.chats[1].plugin = Some(Arc::from(MONITOR_PLUGIN));
+    app.status = Status::Idle;
+    assert!(!app.runs_turn());
+    assert_eq!(app.background_everywhere(), 1);
+
+    app.execute_command(cmd("/permissions"), 0);
+    for _ in 0..2 {
+        app.permissions_picker
+            .handle_key(KeyEvent::from(KeyCode::Down));
+    }
+    app.permissions_picker.handle_key(kb::DELETE.to_key_event());
+
+    let alert = app.permissions_picker.alert_text().unwrap();
+    assert!(alert.contains("1 background task"), "{alert}");
+    assert!(!alert.contains("current run"), "the chat is idle: {alert}");
+}
+
 /// A paste lands in the field the keys reach, and in nothing under it.
 #[test_case(open_search as fn(&mut App)         ; "search")]
 #[test_case(open_painted_file_picker            ; "file_picker")]
@@ -13757,6 +13891,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::ModelPicker => open_model_picker(app),
         KeyboardOwner::LoginPicker => open_login_provider_list(app),
         KeyboardOwner::McpPicker => open_mcp(app),
+        KeyboardOwner::Permissions => open_permissions(app),
         KeyboardOwner::Chat => {}
     }
 }
@@ -13778,6 +13913,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::ModelPicker ; "model_picker")]
 #[test_case(KeyboardOwner::LoginPicker ; "login_picker")]
 #[test_case(KeyboardOwner::McpPicker ; "mcp_picker")]
+#[test_case(KeyboardOwner::Permissions ; "permissions")]
 #[test_case(KeyboardOwner::Chat ; "chat")]
 fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
     let mut app = test_app();

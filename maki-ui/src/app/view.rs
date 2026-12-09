@@ -64,7 +64,8 @@ impl App {
             | KeyboardOwner::ThemePicker
             | KeyboardOwner::ModelPicker
             | KeyboardOwner::LoginPicker
-            | KeyboardOwner::McpPicker => picker,
+            | KeyboardOwner::McpPicker
+            | KeyboardOwner::Permissions => picker,
             KeyboardOwner::Alert
             | KeyboardOwner::PackReview
             | KeyboardOwner::PlanForm
@@ -369,6 +370,12 @@ impl App {
         }
         if self.mcp_picker.is_open() {
             record(KeyboardOwner::McpPicker, self.mcp_picker.view(frame, full));
+        }
+        if self.permissions_picker.is_open() {
+            record(
+                KeyboardOwner::Permissions,
+                self.permissions_picker.view(frame, full),
+            );
         }
 
         (overlay_rect, picker_caret)

@@ -703,8 +703,27 @@ impl PermissionManager {
         self.session_rules().clone()
     }
 
+    /// Removes every session rule that answers to {rule}. An MCP scope is
+    /// always `*`, but the rule read back from a permissions file carries none,
+    /// so scope only tells rules apart for other tools.
+    pub fn remove_session_rule(&self, rule: &PermissionRule) -> bool {
+        let answers = |r: &PermissionRule| {
+            r.tool == rule.tool
+                && r.effect == rule.effect
+                && (rule.tool.is_mcp() || r.scope == rule.scope)
+        };
+        let mut rules = self.session_rules();
+        let before = rules.len();
+        rules.retain(|r| !answers(r));
+        rules.len() != before
+    }
+
     pub fn load_session_rules(&self, rules: Vec<PermissionRule>) {
         *self.session_rules() = rules;
+    }
+
+    pub fn project_config(&self) -> &ProjectConfig {
+        &self.project_config
     }
 
     pub fn project_is_trusted(&self) -> bool {
@@ -2468,6 +2487,50 @@ mod tests {
         mgr.add_session_rule(rule.clone());
         mgr.add_session_rule(rule);
         assert_eq!(mgr.session_rules_snapshot().len(), 1);
+    }
+
+    #[test]
+    fn remove_session_rule_removes_only_the_match() {
+        let mgr = default_mgr();
+        let allow = allow_rule("cargo *");
+        let deny = deny_rule("rm -rf *");
+        mgr.add_session_rule(allow.clone());
+        mgr.add_session_rule(deny.clone());
+
+        assert!(mgr.remove_session_rule(&allow));
+        assert_eq!(mgr.session_rules_snapshot(), vec![deny.clone()]);
+        assert!(!mgr.remove_session_rule(&allow));
+    }
+
+    /// `/permissions` removes the copy of a saved rule by the rule it read back
+    /// from the file. An MCP answer stores the `*` scope while the file carries
+    /// none, so an exact match would leave the session rule in force.
+    #[test]
+    fn remove_session_rule_drops_the_wildcard_copy_of_an_mcp_answer() {
+        let mgr = default_mgr();
+        let tool = ToolKey::parse("deepwiki.search").unwrap();
+        mgr.apply_decision(
+            &tool,
+            &["{\"url\":\"https://a\"}".into()],
+            &PermissionAnswer::DenyAlwaysGlobal,
+        );
+        assert_eq!(
+            mgr.session_rules_snapshot(),
+            vec![PermissionRule {
+                tool: tool.clone(),
+                scope: Some("*".into()),
+                effect: Effect::Deny,
+            }]
+        );
+
+        let removed = mgr.remove_session_rule(&PermissionRule {
+            tool,
+            scope: None,
+            effect: Effect::Deny,
+        });
+
+        assert!(removed);
+        assert!(mgr.session_rules_snapshot().is_empty());
     }
 
     #[test_case(PermissionAnswer::AllowOnce ; "allow_once")]

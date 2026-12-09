@@ -16,12 +16,16 @@ answered once per folder. See [folder trust](/docs/folder-trust/).
 
 Rules come from four layers, combined for resolution:
 
-1. **Session rules**, set during the current session (in-memory only)
+1. **Session rules**, set during the current session and stored with the session, so a resume keeps them
 2. **Config rules**, loaded from TOML permission files
 3. **Builtin rules**, the hardcoded defaults
 4. **Plugin rules**, declared by plugins via [`maki.api.register_permission_rule`](/docs/lua-api/#maki-api-register_permission_rule)
 
 Any matching deny blocks the tool. No exceptions, so a config deny always beats a plugin allow.
+
+## Viewing and Removing Rules
+
+`/permissions` lists the session, project, and global rules, in that order. A scope with no rules is shown too, with a `[no permission rules]` line under it, so an empty scope looks empty instead of missing. `Ctrl+D` removes the selected rule, and needs a second press on the same rule to prove you meant it. A session rule goes at once and is written to the session. A saved project or global rule rewrites its `permissions.toml` and reloads, the same way `/trust` does, so the first press names what the reload would stop, be it background tasks or the run in flight. An "always" answer saves a rule twice, in the file and for the session, so removing the saved copy takes the session copy with it, in every open tab. Builtin and plugin rules are not listed. In an untrusted folder the project file contributes only its deny rules, so only those appear, and they stay read-only until you trust the folder.
 
 A [`tool.<name>.input` hook](/docs/hooks/) runs before any of this. Rules are
 resolved against the call as the hook left it, so what the prompt shows you is
@@ -206,7 +210,7 @@ When you pick "always allow" (or always deny for MCP), the saved scope is genera
 - **MCP tools**: always `*` (per-tool, so allowing `deepwiki.search` will not cover `deepwiki.fetch`)
 - **webfetch / websearch** (and anything else gated): the exact URL or query string is stored as-is
 
-For MCP tools, both allow and deny decisions generalize to `*` (the entire tool). MCP inputs are opaque JSON with no meaningful scope pattern. Denying a single MCP invocation denies that tool until you revoke the rule.
+For MCP tools, both allow and deny decisions generalize to `*` (the entire tool). MCP inputs are opaque JSON with no meaningful scope pattern. Denying a single MCP invocation denies that tool until you revoke the rule with `/permissions`.
 
 ## YOLO Mode
 
