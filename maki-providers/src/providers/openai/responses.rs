@@ -154,8 +154,12 @@ pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Val
                             reasoning.push_str(thinking);
                             reasoning_id = reasoning_id.or_else(|| id.clone());
                         }
-                        ContentBlock::RedactedThinking { data } => {
+                        ContentBlock::RedactedThinking {
+                            data,
+                            reasoning_id: id,
+                        } => {
                             encrypted_reasoning = Some(data.as_str());
+                            reasoning_id = reasoning_id.or_else(|| id.clone());
                         }
                         ContentBlock::Text { text } => text_parts.push(text.as_str()),
                         ContentBlock::ToolUse {
@@ -359,7 +363,7 @@ pub(crate) async fn parse_sse(
     let mut tool_accumulators: Vec<ToolAccumulator> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
-    let mut encrypted_reasoning: Option<String> = None;
+    let mut encrypted_reasoning: Option<(Option<String>, String)> = None;
 
     while let Some(event) = events.try_next().await? {
         let Some(data) = event.data.as_deref().map(str::trim) else {
@@ -462,8 +466,13 @@ pub(crate) async fn parse_sse(
                 let item = &parsed["item"];
                 if item["type"].as_str() == Some("reasoning")
                     && let Some(encrypted) = item["encrypted_content"].as_str()
+                    && !encrypted.is_empty()
                 {
-                    encrypted_reasoning = Some(encrypted.to_owned());
+                    let id = item["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    encrypted_reasoning = Some((id, encrypted.to_owned()));
                 }
                 if item["type"].as_str() == Some("function_call") {
                     let call_id = item["call_id"].as_str().unwrap_or_default().to_string();
@@ -569,8 +578,8 @@ pub(crate) async fn parse_sse(
     }
 
     let mut content_blocks = streamed.into_blocks();
-    if let Some(data) = encrypted_reasoning {
-        content_blocks.insert(0, ContentBlock::RedactedThinking { data });
+    if let Some((reasoning_id, data)) = encrypted_reasoning {
+        content_blocks.insert(0, ContentBlock::RedactedThinking { data, reasoning_id });
     }
 
     for acc in tool_accumulators {
@@ -938,6 +947,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             content: vec![
                 ContentBlock::RedactedThinking {
                     data: ENCRYPTED.to_string(),
+                    reasoning_id: Some("rs_1".to_string()),
                 },
                 ContentBlock::ToolUse {
                     id: "call_1".to_string(),
@@ -957,6 +967,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         assert_eq!(items[1]["type"], "reasoning");
         assert_eq!(items[1]["summary"], json!([]));
         assert_eq!(items[1]["encrypted_content"], ENCRYPTED);
+        assert_eq!(items[1]["id"], "rs_1");
         assert!(items[1].get("content").is_none());
         assert_eq!(items[2]["type"], "function_call");
 
@@ -984,11 +995,46 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
         let resp = resp.unwrap();
 
         assert!(
-            matches!(&resp.message.content[0], ContentBlock::RedactedThinking { data } if data == ENCRYPTED),
+            matches!(&resp.message.content[0], ContentBlock::RedactedThinking { data, reasoning_id } if data == ENCRYPTED && reasoning_id.as_deref() == Some("rs_1")),
             "{:?}",
             resp.message.content
         );
         assert!(matches!(&resp.message.content[1], ContentBlock::Text { text } if text == "pong"));
+    }
+
+    #[tokio::test]
+    async fn parse_sse_ignores_empty_encrypted_reasoning() {
+        let sse = "\
+event: response.output_item.added\n\
+data: {\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"status\":\"in_progress\"}}\n\
+\n\
+event: response.reasoning_text.delta\n\
+data: {\"delta\":\"plain\"}\n\
+\n\
+event: response.output_item.done\n\
+data: {\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"\",\"status\":\"completed\"}}\n\
+\n\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\
+\n";
+
+        let (resp, _) = run_sse(sse).await;
+        let resp = resp.unwrap();
+
+        assert!(
+            matches!(&resp.message.content[0], ContentBlock::Thinking { thinking, reasoning_id, .. } if thinking == "plain" && reasoning_id.as_deref() == Some("rs_1")),
+            "{:?}",
+            resp.message.content
+        );
+        assert!(
+            !resp
+                .message
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::RedactedThinking { .. })),
+            "an empty encrypted_content is a placeholder, not encrypted reasoning: {:?}",
+            resp.message.content
+        );
     }
 
     #[test]

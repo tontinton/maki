@@ -461,8 +461,10 @@ impl EventParser {
                             });
                         }
                         SseContentBlock::RedactedThinking { data } => {
-                            self.content_blocks
-                                .push(ContentBlock::RedactedThinking { data });
+                            self.content_blocks.push(ContentBlock::RedactedThinking {
+                                data,
+                                reasoning_id: None,
+                            });
                         }
                         SseContentBlock::ToolUse { id, name } => {
                             self.current_tool_json.clear();

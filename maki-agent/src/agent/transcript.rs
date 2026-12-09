@@ -456,6 +456,7 @@ mod tests {
             assistant(vec![
                 ContentBlock::RedactedThinking {
                     data: SIGNATURE.into(),
+                    reasoning_id: None,
                 },
                 text(ANSWER),
                 unknown_block(),

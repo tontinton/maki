@@ -470,6 +470,10 @@ pub enum ContentBlock {
     },
     RedactedThinking {
         data: String,
+        /// The provider's id for the redacted item, replayed with it where the
+        /// provider expects one. Anthropic's redacted_thinking carries none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_id: Option<String>,
     },
     ToolUse {
         id: String,
@@ -2192,6 +2196,7 @@ mod tests {
                     },
                     ContentBlock::RedactedThinking {
                         data: OTHER_DATA.into(),
+                        reasoning_id: None,
                     },
                     ContentBlock::tool_use(TASK_ID, STORED_TOOL, json!({"command": "ls"})),
                     ContentBlock::ToolUse {
