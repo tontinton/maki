@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use maki_config::AgentConfig;
 use maki_providers::retry::RetryPolicy;
-use maki_providers::tokens::estimate_prompt_tokens;
+use maki_providers::tokens::{CHARS_PER_TOKEN, estimate_prompt_tokens};
 use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
     StreamResponse,
@@ -47,6 +47,10 @@ const RECENT_TOOL_RESULT_BUDGET: usize = 64 * 1024;
 /// budget would reserve tens of thousands it cannot use, on the one request
 /// already sent under the most context pressure a session ever sees.
 const SUMMARY_OUTPUT_BUDGET: u32 = 16_384;
+/// Share of the compaction model's usable window the summarizer may spend on
+/// its own answer and on the newest tool output it reads. The output floor can
+/// override the share on small windows.
+const COMPACTION_BUDGET_PERCENT: u32 = 10;
 /// Ceiling on everything [`reserved`] holds back, as a share of the window.
 ///
 /// The floor under a reservation is a fixed token count and the buffer can be
@@ -325,7 +329,18 @@ pub(super) async fn compact_history(
         _ => summary_prompt(config, instructions, None),
     };
     compaction_history.push(Message::user(prompt));
-    prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
+    let output_budget = summary_output_budget(model);
+    let prompt_tokens = estimate_prompt_tokens(
+        &compaction_history,
+        crate::prompt::COMPACTION_SYSTEM,
+        &empty_tools,
+    );
+    let tool_budget = if prompt_tokens.saturating_add(output_budget) < usable(model, config) {
+        RECENT_TOOL_RESULT_BUDGET
+    } else {
+        recent_tool_result_budget(model, config)
+    };
+    prepare_collapse(hooks, &mut compaction_history, tool_budget).await;
     let mut retried_empty = false;
     let mut attempt = 0;
 
@@ -339,7 +354,7 @@ pub(super) async fn compact_history(
                 system: crate::prompt::COMPACTION_SYSTEM,
                 tools: &empty_tools,
                 opts: RequestOptions::default(),
-                output_budget: SUMMARY_OUTPUT_BUDGET,
+                output_budget,
                 session_id: hooks.session_id,
                 retry,
             },
@@ -643,6 +658,21 @@ pub(super) fn usable(model: &Model, config: &AgentConfig) -> u32 {
 
 pub(super) fn is_overflow(context_tokens: u64, model: &Model, config: &AgentConfig) -> bool {
     context_tokens >= u64::from(usable(model, config))
+}
+
+/// Cap the summary by the model that writes it, not by the session model.
+fn summary_output_budget(model: &Model) -> u32 {
+    let cap = model.max_output_tokens.unwrap_or(SUMMARY_OUTPUT_BUDGET);
+    SUMMARY_OUTPUT_BUDGET.min(cap).max(min_output(model))
+}
+
+/// How much of the newest tool output the summarizer reads verbatim. Fixed
+/// bytes were too much for a small window and too little for a large one.
+fn recent_tool_result_budget(model: &Model, config: &AgentConfig) -> usize {
+    let tokens = usable(model, config) / COMPACTION_BUDGET_PERCENT;
+    (tokens as usize)
+        .saturating_mul(CHARS_PER_TOKEN)
+        .min(RECENT_TOOL_RESULT_BUDGET)
 }
 
 fn strip_images(messages: &mut [Message]) {
@@ -1230,16 +1260,26 @@ mod tests {
         carry_len: usize,
         session_id: Option<&SessionRef>,
     ) {
+        summarize_history_with_model(provider, history, &default_model(), carry_len, session_id)
+            .await;
+    }
+
+    async fn summarize_history_with_model(
+        provider: &MockProvider,
+        history: &mut History,
+        model: &Model,
+        carry_len: usize,
+        session_id: Option<&SessionRef>,
+    ) {
         let (raw_tx, _rx) = unbounded_channel();
         let registry = ToolRegistry::new();
-        let model = default_model();
         let cancel = CancelToken::none();
         compact_history(
             provider,
-            &model,
+            model,
             history,
             &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, session_id, &model, &cancel),
+            &test_hooks(&registry, session_id, model, &cancel),
             &AgentConfig::default(),
             None,
             carry_len,
@@ -1996,6 +2036,251 @@ mod tests {
         assert!(!summary_prompt(&AgentConfig::default(), None, None).contains(UPDATE_CHECKPOINT));
     }
 
+    #[test]
+    fn summary_output_budget_is_capped_by_the_compaction_model() {
+        let mut model = default_model();
+        model.max_output_tokens = Some(4_096);
+
+        assert_eq!(summary_output_budget(&model), 4_096);
+    }
+
+    #[test]
+    fn summary_output_budget_keeps_the_cap_on_a_large_window() {
+        let mut model = small_context_model(1_000_000);
+        model.max_output_tokens = Some(32_768);
+
+        assert_eq!(summary_output_budget(&model), SUMMARY_OUTPUT_BUDGET);
+    }
+
+    #[test]
+    fn summary_output_budget_keeps_the_cap_on_a_mid_size_window() {
+        let model = small_context_model(128_000);
+
+        assert_eq!(summary_output_budget(&model), SUMMARY_OUTPUT_BUDGET);
+    }
+
+    /// 32k window, default 20% buffer, 10% share, four bytes per token.
+    const SMALL_WINDOW_TOOL_BUDGET: usize = 10_240;
+
+    #[test]
+    fn recent_tool_result_budget_shrinks_on_a_small_window() {
+        let model = small_context_model(32_000);
+
+        assert_eq!(
+            recent_tool_result_budget(&model, &AgentConfig::default()),
+            SMALL_WINDOW_TOOL_BUDGET
+        );
+    }
+
+    #[test]
+    fn recent_tool_result_budget_keeps_the_cap_on_a_large_window() {
+        let model = small_context_model(1_000_000);
+
+        assert_eq!(
+            recent_tool_result_budget(&model, &AgentConfig::default()),
+            RECENT_TOOL_RESULT_BUDGET
+        );
+    }
+
+    const SMALL_WINDOW: u32 = 32_000;
+    const LARGE_WINDOW: u32 = 1_000_000;
+    const LARGE_TOOL_RESULT_BYTES: usize = 11 * 1024;
+    const KEPT_TOOL_RESULT_BYTES: usize = 1024;
+    const OVERFLOWING_TOOL_RESULT_BYTES: usize = 110 * 1024;
+    const OVERSIZED_CHECKPOINT_BYTES: usize = 256 * 1024;
+    const DIAGNOSTIC: &str = "archive_header_checksum";
+    const OLD_DIAGNOSTIC: &str = "obsolete_header_checksum";
+
+    #[tokio::test]
+    async fn small_window_keeps_a_large_tool_result_when_the_request_fits() {
+        let provider = MockProvider::new(vec![Ok(text_response_with("summary"))]);
+        let mut history = History::new(vec![
+            Message::user("run the failing test".into()),
+            tool_use("t1"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    "t1",
+                    format!("{}\n{DIAGNOSTIC}", "x".repeat(LARGE_TOOL_RESULT_BYTES)),
+                    true,
+                )],
+                ..Default::default()
+            },
+        ]);
+        let model = small_context_model(SMALL_WINDOW);
+
+        summarize_history_with_model(&provider, &mut history, &model, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            requests[0]
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| matches!(block, ContentBlock::ToolResult { content, .. } if content.contains(DIAGNOSTIC))),
+            "the diagnostic survives when the summary request has room"
+        );
+    }
+
+    #[tokio::test]
+    async fn small_window_collapses_results_when_the_request_does_not_fit() {
+        let provider = MockProvider::new(vec![Ok(text_response_with("summary"))]);
+        let mut history = History::new(vec![
+            Message::user("run the failing tests".into()),
+            tool_use("t1"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    "t1",
+                    format!(
+                        "{}\n{OLD_DIAGNOSTIC}",
+                        "o".repeat(OVERFLOWING_TOOL_RESULT_BYTES)
+                    ),
+                    true,
+                )],
+                ..Default::default()
+            },
+            tool_use("t2"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    "t2",
+                    format!("{}\n{DIAGNOSTIC}", "n".repeat(KEPT_TOOL_RESULT_BYTES)),
+                    true,
+                )],
+                ..Default::default()
+            },
+        ]);
+        let model = small_context_model(SMALL_WINDOW);
+
+        summarize_history_with_model(&provider, &mut history, &model, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(
+            requested_tool_result(&requests[0], "t1"),
+            TOOL_RESULT_PLACEHOLDER
+        );
+        assert!(requested_tool_result(&requests[0], "t2").contains(DIAGNOSTIC));
+    }
+
+    #[tokio::test]
+    async fn large_window_collapses_results_above_the_ceiling() {
+        let provider = MockProvider::new(vec![Ok(text_response_with("summary"))]);
+        let mut history = History::new(vec![
+            Message::user("run the failing tests".into()),
+            tool_use("t1"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    "t1",
+                    format!(
+                        "{}\n{OLD_DIAGNOSTIC}",
+                        "o".repeat(RECENT_TOOL_RESULT_BUDGET + KEPT_TOOL_RESULT_BYTES)
+                    ),
+                    true,
+                )],
+                ..Default::default()
+            },
+            tool_use("t2"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    "t2",
+                    format!("{}\n{DIAGNOSTIC}", "n".repeat(KEPT_TOOL_RESULT_BYTES)),
+                    true,
+                )],
+                ..Default::default()
+            },
+        ]);
+        let model = small_context_model(LARGE_WINDOW);
+
+        summarize_history_with_model(&provider, &mut history, &model, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(
+            requested_tool_result(&requests[0], "t1"),
+            TOOL_RESULT_PLACEHOLDER
+        );
+        assert!(requested_tool_result(&requests[0], "t2").contains(DIAGNOSTIC));
+    }
+
+    #[tokio::test]
+    async fn oversized_checkpoint_is_summarized_without_the_anchor() {
+        const SENTINEL: &str = "stale_checkpoint_sentinel";
+        let provider = MockProvider::new(vec![
+            Err(overflow_error()),
+            Ok(text_response_with("summary")),
+        ]);
+        let mut history = History::new(vec![
+            Message::synthetic(CHECKPOINT_HEADER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: format!("{SENTINEL}{}", "x".repeat(OVERSIZED_CHECKPOINT_BYTES)),
+                }],
+                ..Default::default()
+            },
+            Message::user("carry on".into()),
+        ]);
+        let model = small_context_model(SMALL_WINDOW);
+
+        summarize_history_with_model(&provider, &mut history, &model, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            !requests[0].iter().any(|message| message
+                .first_text_content()
+                .is_some_and(|text| text.contains(CURRENT_CHECKPOINT))),
+            "the oversized checkpoint must not be anchored"
+        );
+        assert!(
+            requests[0].iter().any(|message| message
+                .first_text_content()
+                .is_some_and(|text| text.contains(SENTINEL))),
+            "the checkpoint stays in the transcript for the retry to prune"
+        );
+        assert!(
+            !requests[1].iter().any(|message| message
+                .first_text_content()
+                .is_some_and(|text| text.contains(SENTINEL))),
+            "the retry prunes the checkpoint from the front"
+        );
+    }
+
+    #[tokio::test]
+    async fn small_checkpoint_is_anchored() {
+        const SUMMARY: &str = "Goal: ship the migration";
+        let provider = MockProvider::new(vec![Ok(text_response_with("summary"))]);
+        let mut history = History::new(vec![
+            Message::synthetic(CHECKPOINT_HEADER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: SUMMARY.into(),
+                }],
+                ..Default::default()
+            },
+            Message::user("carry on".into()),
+        ]);
+        let model = small_context_model(SMALL_WINDOW);
+
+        summarize_history_with_model(&provider, &mut history, &model, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            requests[0].iter().any(|message| message
+                .first_text_content()
+                .is_some_and(|text| text.contains(CURRENT_CHECKPOINT) && text.contains(SUMMARY))),
+            "the checkpoint is carried as the anchor"
+        );
+        assert!(
+            !requests[0]
+                .iter()
+                .any(|message| message.first_text_content() == Some(SUMMARY)),
+            "the pair is removed from the transcript"
+        );
+    }
+
     #[tokio::test]
     async fn compact_preparation_removes_orphan_result_and_tool_image() {
         use std::sync::Arc;
@@ -2224,6 +2509,21 @@ mod tests {
 
     fn tool_result(id: &str) -> ContentBlock {
         ContentBlock::tool_result(id, "output", false)
+    }
+
+    fn requested_tool_result<'a>(messages: &'a [Message], id: &str) -> &'a str {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id.as_str() == id => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap()
     }
 
     #[track_caller]
