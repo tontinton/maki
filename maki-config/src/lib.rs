@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::ErrorKind;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -152,6 +153,7 @@ pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"]
 pub const FILE_WRITE_TOOLS: &[&str] = &["write", "edit", "multiedit", "edit_lines", "insert_lines"];
 
 const WILDCARD_LABEL: &str = "*.";
+const WILDCARD_TABLE: &str = "*";
 const LABEL_SEPARATOR: char = '.';
 const WILDCARD: char = '*';
 const PORT_SEPARATOR: char = ':';
@@ -1186,11 +1188,24 @@ pub enum ToolKeyParseError {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionRule {
     pub tool: ToolKey,
     pub scope: Option<String>,
     pub effect: Effect,
+}
+
+/// The file a saved rule lives in, so a viewer edits the one it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleOrigin {
+    Global,
+    Project,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigRuleView {
+    pub rule: PermissionRule,
+    pub origin: RuleOrigin,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2527,36 +2542,117 @@ pub fn load_permissions(project_config: &ProjectConfig) -> PermissionsConfig {
     load_permissions_inner(paths::config_dir().ok().as_deref(), project_config)
 }
 
-fn load_permissions_inner(
+/// Both permissions files as they will be enforced. The only reader of them,
+/// so anything that lists rules cannot drift from what the manager applies.
+#[derive(Default)]
+struct PermissionLayers {
+    global: PermissionsFileConfig,
+    project: PermissionsFileConfig,
+    errors: Vec<String>,
+}
+
+fn read_permission_layers(
     global_dir: Option<&Path>,
     project_config: &ProjectConfig,
-) -> PermissionsConfig {
-    let global_perms = global_dir
-        .and_then(|dir| read_permissions_file(&dir.join(PERMISSIONS_FILE)))
-        .unwrap_or_default();
+) -> PermissionLayers {
+    let mut layers = PermissionLayers::default();
+
+    if let Some(dir) = global_dir {
+        match read_permissions_strict(&dir.join(PERMISSIONS_FILE)) {
+            Ok(global) => layers.global = global,
+            Err(e) => layers.errors.push(e),
+        }
+    }
 
     // The one deliberate exception to the gate: read at any trust level so a
     // repository can narrow the agent inside it, then stripped down to its deny
     // scopes when nobody vouched for the folder.
-    let mut project_perms =
-        read_permissions_file(&project_config.project_file(GatedFile::Permissions))
-            .unwrap_or_default();
-    if !project_config.is_trusted() {
-        project_perms.restrict_to_deny_scopes();
+    match read_permissions_strict(&project_config.project_file(GatedFile::Permissions)) {
+        Ok(mut project) => {
+            if !project_config.is_trusted() {
+                project.restrict_to_deny_scopes();
+            }
+            layers.project = project;
+        }
+        Err(e) => layers.errors.push(e),
     }
-
-    build_permissions(global_perms, project_perms)
+    layers
 }
 
-fn read_permissions_file(path: &Path) -> Option<PermissionsFileConfig> {
-    let content = fs::read_to_string(path).ok()?;
-    match toml::from_str(&content) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "failed to parse permissions");
-            None
-        }
+fn load_permissions_inner(
+    global_dir: Option<&Path>,
+    project_config: &ProjectConfig,
+) -> PermissionsConfig {
+    let layers = read_permission_layers(global_dir, project_config);
+    for error in layers.errors {
+        warn!(error = %error, "failed to load permissions");
     }
+    build_permissions(layers.global, layers.project)
+}
+
+/// Every saved rule, tagged with the file it came from, for a viewer that
+/// removes the one it shows. An untrusted project contributes only its denies,
+/// exactly as [`load_permissions`] enforces them.
+pub fn config_rule_views(project_config: &ProjectConfig) -> Result<Vec<ConfigRuleView>, String> {
+    config_rule_views_inner(paths::config_dir().ok().as_deref(), project_config)
+}
+
+fn config_rule_views_inner(
+    global_dir: Option<&Path>,
+    project_config: &ProjectConfig,
+) -> Result<Vec<ConfigRuleView>, String> {
+    let layers = read_permission_layers(global_dir, project_config);
+    if let Some(error) = layers.errors.first() {
+        return Err(error.clone());
+    }
+
+    let mut views = Vec::new();
+    push_file_views(&mut views, RuleOrigin::Global, &layers.global);
+    push_file_views(&mut views, RuleOrigin::Project, &layers.project);
+    Ok(views)
+}
+
+fn push_file_views(
+    views: &mut Vec<ConfigRuleView>,
+    origin: RuleOrigin,
+    perms: &PermissionsFileConfig,
+) {
+    let mut rules = perms.mcp_rules.clone();
+    for (tool, default) in &perms.mcp_defaults {
+        let effect = match default {
+            DefaultEffect::Allow => Effect::Allow,
+            DefaultEffect::Deny => Effect::Deny,
+            DefaultEffect::Prompt => continue,
+        };
+        // A project may not widen a default, so `build_permissions` ignores a
+        // project `default = "allow"` and the viewer must not promise it.
+        if origin == RuleOrigin::Project && effect == Effect::Allow {
+            continue;
+        }
+        rules.push(PermissionRule {
+            tool: tool.clone(),
+            scope: None,
+            effect,
+        });
+    }
+    push_rules(&mut rules, &perms.tools, Effect::Deny);
+    push_rules(&mut rules, &perms.tools, Effect::Allow);
+    views.extend(
+        rules
+            .into_iter()
+            .map(|rule| ConfigRuleView { rule, origin }),
+    );
+}
+
+fn read_permissions_strict(path: &Path) -> Result<PermissionsFileConfig, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(PermissionsFileConfig::default());
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))
 }
 
 pub fn global_config_dir() -> Option<PathBuf> {
@@ -2652,10 +2748,7 @@ fn insert_permission_entry(
     scope: Option<&str>,
     effect: Effect,
 ) -> Result<(), String> {
-    let key = match effect {
-        Effect::Allow => "allow",
-        Effect::Deny => "deny",
-    };
+    let key = effect_key(effect);
 
     match tool_key {
         // MCP scopes are always wildcarded, so `scope` is ignored for MCP keys.
@@ -2682,6 +2775,163 @@ fn insert_permission_entry(
         }
     }
     Ok(())
+}
+
+fn effect_key(effect: Effect) -> &'static str {
+    match effect {
+        Effect::Allow => "allow",
+        Effect::Deny => "deny",
+    }
+}
+
+/// Removes one saved rule from its permissions file. `Ok(false)` means nothing
+/// matched, so a stale view does not rewrite the file for nothing.
+pub fn remove_permission_rule(
+    tool: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+    target: &PermissionTarget,
+) -> Result<bool, String> {
+    remove_permission_rule_with_global(tool, scope, effect, target, paths::config_dir().ok())
+}
+
+fn remove_permission_rule_with_global(
+    tool: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+    target: &PermissionTarget,
+    global: Option<PathBuf>,
+) -> Result<bool, String> {
+    let _write = PERMISSION_WRITE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let path = match target {
+        PermissionTarget::Global => global
+            .ok_or_else(|| "cannot determine config directory".to_string())?
+            .join(PERMISSIONS_FILE),
+        PermissionTarget::Project(project_config) => {
+            let Some(path) = project_config.gated_path(GatedFile::Permissions) else {
+                return Err(UNTRUSTED_PROJECT_WRITE.to_string());
+            };
+            path
+        }
+    };
+    remove_permission_rule_from_file(&path, tool, scope, effect)
+}
+
+fn remove_permission_rule_from_file(
+    path: &Path,
+    tool: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+) -> Result<bool, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    if !remove_permission_entry(&mut doc, tool, scope, effect)? {
+        return Ok(false);
+    }
+    maki_storage::atomic_write(path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn remove_permission_entry(
+    doc: &mut toml_edit::DocumentMut,
+    tool_key: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+) -> Result<bool, String> {
+    let key = effect_key(effect);
+    match tool_key {
+        ToolKey::McpTool { server, tool } => {
+            let Some(server_table) = mcp_server_table(doc, server) else {
+                return Ok(false);
+            };
+            remove_scope_entry(server_table, key, tool)
+        }
+        // Saved server rules use the `default` key, while a hand-written file
+        // may spell one as `allow = ["*"]`; clear both spellings.
+        ToolKey::McpServer { server } => {
+            let Some(server_table) = mcp_server_table(doc, server) else {
+                return Ok(false);
+            };
+            let mut removed = false;
+            if server_table
+                .get("default")
+                .and_then(toml_edit::Item::as_str)
+                == Some(key)
+            {
+                server_table.remove("default");
+                removed = true;
+            }
+            removed |= remove_scope_entry(server_table, key, WILDCARD_TABLE)?;
+            Ok(removed)
+        }
+        // A wildcard rule is never written by the runtime, but a hand-written
+        // `["*"]` table holds scope rules like any other tool.
+        ToolKey::Wildcard => remove_tool_entry(doc, WILDCARD_TABLE, scope, key),
+        ToolKey::Native(name) => remove_tool_entry(doc, name, scope, key),
+    }
+}
+
+fn remove_tool_entry(
+    doc: &mut toml_edit::DocumentMut,
+    name: &str,
+    scope: Option<&str>,
+    key: &str,
+) -> Result<bool, String> {
+    let Some(tool_table) = doc
+        .as_table_mut()
+        .get_mut(name)
+        .and_then(toml_edit::Item::as_table_mut)
+    else {
+        return Ok(false);
+    };
+    match scope {
+        Some(scope) => remove_scope_entry(tool_table, key, scope),
+        None => Ok(tool_table.remove(key).is_some()),
+    }
+}
+
+fn mcp_server_table<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    server: &str,
+) -> Option<&'a mut toml_edit::Table> {
+    doc.as_table_mut()
+        .get_mut("mcp")?
+        .as_table_mut()?
+        .get_mut(server)?
+        .as_table_mut()
+}
+
+fn remove_scope_entry(
+    table: &mut toml_edit::Table,
+    key: &str,
+    value: &str,
+) -> Result<bool, String> {
+    let mut removed = false;
+    let mut empty = false;
+    if let Some(item) = table.get_mut(key) {
+        if let Some(array) = item.as_array_mut() {
+            let before = array.len();
+            array.retain(|entry| entry.as_str() != Some(value));
+            removed = array.len() != before;
+            empty = array.is_empty();
+        } else if item.as_str() == Some(value) {
+            removed = true;
+            empty = true;
+        }
+    }
+    if empty {
+        table.remove(key);
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -3942,6 +4192,221 @@ mod tests {
 
         let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
         assert_eq!(content.matches("cargo *").count(), 1);
+    }
+
+    #[test]
+    fn remove_permission_rule_keeps_other_entries_and_comments() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(
+            dir.path(),
+            "# keep me\n[bash]\nallow = [\n    \"cargo *\",\n    \"git *\",\n]\ndeny = [\"rm -rf *\"]\n",
+        );
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::native("bash"),
+            Some("cargo *"),
+            Effect::Allow,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(removed);
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(content.contains("# keep me"));
+        assert!(content.contains("git *"));
+        assert!(!content.contains("cargo *"));
+        assert!(content.contains("rm -rf *"));
+        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
+        assert_eq!(perms.rules.len(), 2);
+    }
+
+    #[test]
+    fn removing_a_missing_rule_leaves_the_file_alone() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::native("bash"),
+            Some("nope"),
+            Effect::Allow,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(!removed);
+        assert!(!global.join(PERMISSIONS_FILE).exists());
+    }
+
+    #[test]
+    fn remove_mcp_server_rule_clears_default_and_star() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(
+            dir.path(),
+            "[mcp.deepwiki]\ndefault = \"deny\"\nallow = [\"search\", \"*\"]\n",
+        );
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::parse("deepwiki.*").unwrap(),
+            None,
+            Effect::Deny,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(removed);
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(!content.contains("default"));
+        assert!(content.contains("search"));
+        assert!(content.contains("\"*\""));
+    }
+
+    #[test]
+    fn remove_permission_rule_clears_a_hand_written_wildcard() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(
+            dir.path(),
+            "[\"*\"]\nallow = [\"cargo *\", \"git *\"]\ndeny = true\n",
+        );
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::Wildcard,
+            Some("cargo *"),
+            Effect::Allow,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(removed);
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(!content.contains("cargo *"));
+        assert!(content.contains("git *"));
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::Wildcard,
+            None,
+            Effect::Deny,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        assert!(removed);
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(!content.contains("deny"));
+        assert!(content.contains("git *"));
+    }
+
+    #[test]
+    fn removing_a_project_rule_requires_trust() {
+        let dir = TempDir::new().unwrap();
+        write_project_permissions(dir.path(), "[bash]\ndeny = [\"rm -rf *\"]\n");
+        let project = untrusted_project(dir.path());
+
+        let result = remove_permission_rule_with_global(
+            &ToolKey::native("bash"),
+            Some("rm -rf *"),
+            Effect::Deny,
+            &PermissionTarget::Project(project),
+            None,
+        );
+
+        assert_eq!(result, Err(UNTRUSTED_PROJECT_WRITE.to_string()));
+    }
+
+    #[test]
+    fn config_rule_views_tag_the_file_they_came_from() {
+        const ALLOW_SCOPE: &str = "git *";
+        const DENY_SCOPE: &str = "rm -rf *";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(
+            dir.path(),
+            &format!("[bash]\nallow = [\"{ALLOW_SCOPE}\"]\n"),
+        );
+        write_project_permissions(dir.path(), &format!("[bash]\ndeny = [\"{DENY_SCOPE}\"]\n"));
+
+        let views = config_rule_views_inner(Some(&global), &session_trusted(dir.path())).unwrap();
+
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().any(|v| v.origin == RuleOrigin::Global
+            && v.rule.effect == Effect::Allow
+            && v.rule.scope.as_deref() == Some(ALLOW_SCOPE)));
+        assert!(views.iter().any(|v| v.origin == RuleOrigin::Project
+            && v.rule.effect == Effect::Deny
+            && v.rule.scope.as_deref() == Some(DENY_SCOPE)));
+    }
+
+    #[test]
+    fn untrusted_project_views_hide_allow_rules() {
+        const ALLOW_SCOPE: &str = "git *";
+        const DENY_SCOPE: &str = "rm -rf *";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_project_permissions(
+            dir.path(),
+            &format!("[bash]\nallow = [\"{ALLOW_SCOPE}\"]\ndeny = [\"{DENY_SCOPE}\"]\n"),
+        );
+
+        let views = config_rule_views_inner(Some(&global), &untrusted_project(dir.path())).unwrap();
+
+        assert!(
+            views
+                .iter()
+                .all(|v| v.origin != RuleOrigin::Project || v.rule.effect == Effect::Deny)
+        );
+        assert!(
+            views
+                .iter()
+                .any(|v| v.rule.scope.as_deref() == Some(DENY_SCOPE))
+        );
+    }
+
+    /// A project may not widen a default, so `build_permissions` drops a
+    /// project `default = "allow"` and the viewer must not promise it either.
+    #[test]
+    fn views_leave_out_rules_maki_does_not_enforce() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "[mcp.deepwiki]\ndefault = \"allow\"\n");
+        write_project_permissions(dir.path(), "[mcp.github]\ndefault = \"allow\"\n");
+        let project = session_trusted(dir.path());
+
+        let views = config_rule_views_inner(Some(&global), &project).unwrap();
+        let enforced = build_permissions(
+            read_permissions_strict(&global.join(PERMISSIONS_FILE)).unwrap(),
+            read_permissions_strict(&project.project_file(GatedFile::Permissions)).unwrap(),
+        );
+
+        assert!(views.iter().any(|v| v.origin == RuleOrigin::Global));
+        assert!(!views.iter().any(|v| v.origin == RuleOrigin::Project));
+        assert!(
+            enforced
+                .tool_defaults
+                .contains_key(&ToolKey::parse("deepwiki.*").unwrap())
+        );
+        assert!(
+            !enforced
+                .tool_defaults
+                .contains_key(&ToolKey::parse("github.*").unwrap())
+        );
+    }
+
+    #[test]
+    fn config_rule_views_report_a_broken_file() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "[bash\nallow = [\"git *\"]\n");
+
+        let result = config_rule_views_inner(Some(&global), &session_trusted(dir.path()));
+
+        assert!(result.is_err());
     }
 
     #[test]

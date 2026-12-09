@@ -32,7 +32,7 @@ use maki_agent::{
     McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
 };
 use maki_config::project::TrustState;
-use maki_config::{ModelPolicy, ProjectConfig, UiConfig};
+use maki_config::{ModelPolicy, PermissionRule, ProjectConfig, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::session_snapshot::{
     MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
@@ -2762,6 +2762,20 @@ impl<'t> EventLoop<'t> {
             .persist(move |dir| model_registry::persist_overrides(dir, &overrides));
     }
 
+    /// An "always" answer saved a session copy into every tab, while a
+    /// removal from the permissions file happens in one tab. The reload hands
+    /// the other tabs over with their copies unless they go now.
+    fn drop_reloaded_rules(
+        managers: impl IntoIterator<Item = impl AsRef<PermissionManager>>,
+        rules: &[PermissionRule],
+    ) {
+        for manager in managers {
+            for rule in rules {
+                manager.as_ref().remove_session_rule(rule);
+            }
+        }
+    }
+
     async fn shutdown(mut self) -> ShutdownReport {
         let started = Instant::now();
         let mut phase_start = started;
@@ -2771,6 +2785,13 @@ impl<'t> EventLoop<'t> {
             elapsed
         };
         let exit = self.sessions[self.focused].app.exit_request.clone();
+        if matches!(exit, ExitRequest::Reload) {
+            let removals = std::mem::take(&mut self.sessions[self.focused].app.saved_rule_removals);
+            Self::drop_reloaded_rules(
+                self.sessions.iter().map(|rt| &rt.app.permissions),
+                &removals,
+            );
+        }
         if !self.sessions[self.focused].app.exits_on_done() {
             self.clear_program_status();
         }
@@ -2870,8 +2891,9 @@ mod tests {
     use crate::agent::model_slots::tests::{OTHER_SPEC, STARTUP_SPEC, slots, strict_policy};
     use crate::app::tests::{
         MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_turn,
-        open_question_float, streaming_app, test_app,
+        open_question_float, streaming_app, test_app, test_permissions,
     };
+    use maki_config::{Effect, ToolKey};
 
     use crate::components::BackgroundOutcome;
     use maki_agent::DoneReason;
@@ -2984,6 +3006,35 @@ mod tests {
             .unwrap();
         assert_eq!(reply["plan"], json!("lite"));
         assert_eq!(reply["limits"][0]["label"], json!("rotated key"));
+    }
+
+    /// A background tab that never saw the `/permissions` removal must not
+    /// carry its session copy through the reload.
+    #[test]
+    fn drop_reloaded_rules_clears_the_copy_in_every_tab() {
+        let managers = [test_permissions(false), test_permissions(false)];
+        let tool = ToolKey::parse("deepwiki.search").unwrap();
+        let copy = PermissionRule {
+            tool: tool.clone(),
+            scope: Some("*".into()),
+            effect: Effect::Deny,
+        };
+        for manager in &managers {
+            manager.load_session_rules(vec![copy.clone()]);
+        }
+
+        EventLoop::drop_reloaded_rules(
+            managers.iter(),
+            &[PermissionRule {
+                tool,
+                scope: None,
+                effect: Effect::Deny,
+            }],
+        );
+
+        for manager in &managers {
+            assert!(manager.session_rules_snapshot().is_empty());
+        }
     }
 
     #[test]
