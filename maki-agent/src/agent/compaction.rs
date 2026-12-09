@@ -25,6 +25,10 @@ use crate::{
 };
 
 const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+/// The first message of a compacted transcript. It frames the summary as a
+/// checkpoint to resume from, not a past answer to a recap question, and marks
+/// the pair so the next compaction can carry it forward as an anchor.
+const CHECKPOINT_HEADER: &str = "Context checkpoint from a previous compaction. The summary below is the authoritative state of this session at the time of compaction. Build on it and do not redo completed work. Later instructions take precedence. If the task is unchanged, use the checkpoint's Next action to resume.";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
 /// How much of the newest tool output survives a compaction verbatim. This
 /// used to be a count, which kept three huge results and threw away thirty
@@ -347,7 +351,7 @@ fn rebuild_history(
         })
     };
     let mut new_history = vec![
-        stamp(Message::user("What did we do so far?".into())),
+        stamp(Message::synthetic(CHECKPOINT_HEADER.into())),
         stamp(summary),
     ];
     // Part of the summary block and not the carried input, so the next
@@ -766,6 +770,50 @@ mod tests {
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
+
+    #[test]
+    fn rebuild_history_uses_a_checkpoint_header() {
+        let history = vec![Message::user("kept".into())];
+        let summary = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "the summary".into(),
+            }],
+            ..Default::default()
+        };
+
+        let (rebuilt, _) = rebuild_history(summary, &history, 0, None);
+
+        assert_eq!(rebuilt[0].first_text_content(), Some(CHECKPOINT_HEADER));
+        assert_eq!(rebuilt[0].display_text.as_deref(), Some(""));
+        assert!(matches!(rebuilt[0].role, Role::User));
+        assert_eq!(rebuilt[1].first_text_content(), Some("the summary"));
+        assert!(matches!(rebuilt[1].role, Role::Assistant));
+    }
+
+    #[test]
+    fn rebuild_history_puts_carried_instructions_after_the_checkpoint() {
+        let history = vec![
+            Message::user("old".into()),
+            Message::user("Stop. Only explain.".into()),
+        ];
+        let summary = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "Apply the migration".into(),
+            }],
+            ..Default::default()
+        };
+
+        let (rebuilt, _) = rebuild_history(summary, &history, 1, None);
+
+        assert_eq!(rebuilt[0].first_text_content(), Some(CHECKPOINT_HEADER));
+        assert_eq!(rebuilt[1].first_text_content(), Some("Apply the migration"));
+        assert_eq!(
+            rebuilt.last().unwrap().first_text_content(),
+            Some("Stop. Only explain.")
+        );
+    }
 
     #[test]
     fn rebuild_history_keeps_timestamps_monotonic_at_the_join() {

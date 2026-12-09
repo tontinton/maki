@@ -1,24 +1,35 @@
-Provide a detailed summary for continuing our conversation above.
-Focus on information that would be helpful for continuing the conversation, including what we did, what we're doing, which files we're working on, and what we're going to do next.
+Write a handoff checkpoint for the next model that will resume this work. Use
+this template:
 
-Stick to this template:
----
 ## Goal
-[What goal(s) is the user trying to accomplish?]
+[What the user is trying to accomplish]
 
-## Instructions
-- [Important instructions the user gave that are relevant]
-- [If there is a plan or spec, include information about it]
+## Current task and mode
+[What the model is doing now and how, e.g. implementing, reviewing, or investigating]
+
+## Instructions and constraints
+- [Important instructions, constraints, or preferences that must survive]
+
+## Decisions and rejected alternatives
+- [Accepted decisions, with why]
+- [Rejected alternatives, with why]
 
 ## Discoveries
-[Notable things learned during this conversation]
+[Notable things learned]
 
-## Accomplished
-[What work has been completed, what is still in progress, what is left?]
+## Current progress
+[What is done, what is in progress, what is left]
 
-## Relevant files / directories
-[Structured list of relevant files that have been read, edited, or created]
+## Next action
+[One concrete next step, not a new plan]
+
+## Open questions / blockers
+[Anything unresolved]
+
+## Relevant files and artifacts
+[Paths read, edited, or created]
 
 ## Todo list
-[If a todo list was in use, repeat it here verbatim with each item's current status; it must be kept up to date with todo_write after continuing. Otherwise omit this section]
----
+[If a todo list was in use, repeat it with each item's status; otherwise omit]
+
+Omit empty sections. Do not invent decisions or next actions.
