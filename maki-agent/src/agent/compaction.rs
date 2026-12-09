@@ -24,7 +24,7 @@ use crate::{
     AgentError, AgentEvent, DoneReason, EventSender, RunLedger, SteerKind, TurnCompleteEvent,
 };
 
-const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+const CONTINUE_AFTER_COMPACT: &str = "You are resuming from a context checkpoint. Read the latest checkpoint and its Next action. Before acting, verify the current state with your tools and do not redo or revert completed work. Execute the Next action; if it is missing or ambiguous, stop and ask. If the checkpoint contains a todo list, restore it with todo_write and keep it updated. Save durable project context to memory if it would otherwise be lost.";
 /// The first message of a compacted transcript. It frames the summary as a
 /// checkpoint to resume from, not a past answer to a recap question, and marks
 /// the pair so the next compaction can carry it forward as an anchor.
@@ -770,6 +770,16 @@ mod tests {
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
+
+    #[test]
+    fn continue_message_appends_layer_text_after_the_contract() {
+        let extra = "layer words";
+        let message = continue_message(Some(extra));
+
+        assert!(message.starts_with(CONTINUE_AFTER_COMPACT));
+        assert!(message.ends_with(extra));
+        assert_eq!(continue_message(None), CONTINUE_AFTER_COMPACT);
+    }
 
     #[test]
     fn rebuild_history_uses_a_checkpoint_header() {
