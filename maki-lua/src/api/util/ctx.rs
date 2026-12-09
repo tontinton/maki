@@ -353,12 +353,10 @@ impl UserData for LuaCtx {
             Ok((Some(audience.name().unwrap_or("main").to_string()), None))
         });
 
-        // The session that called this tool, or whose transcript a restore
-        // re-renders, which under concurrent sessions is not always the
-        // focused one `maki.session.current()` reports. Nil when the run has
-        // no session, as in the `maki index` one-shot.
+        // Session the tool call serves, not always the focused one. Stored spelling, as
+        // `current()`. Nil without a session, as in `maki index`.
         methods.add_method("session_id", |_, this, ()| {
-            Ok(this.session_id.as_ref().map(|id| id.id().to_string()))
+            Ok(this.session_id.as_ref().map(|id| id.as_str().to_owned()))
         });
 
         methods.add_method("task_id", |_, this, ()| Ok(this.task_id().to_owned()));
@@ -686,6 +684,7 @@ mod tests {
     use maki_agent::tools::test_support::stub_ctx_with;
     use maki_agent::tools::{LocalTool, ToolAudience};
     use maki_agent::{AgentMode, InstructionBlock};
+    use maki_storage::id::MakiId;
     use mlua::Lua;
     use test_case::test_case;
 
@@ -862,6 +861,27 @@ mod tests {
                 lua_ctx.kind()
             );
         }
+    }
+
+    /// A legacy hex session keeps its stored spelling, same as `current()`.
+    #[test]
+    fn session_id_keeps_the_stored_spelling_of_a_legacy_hex_session() {
+        let hex: String = MakiId::generate()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut ctx = populated_ctx();
+        ctx.session_id = Some(hex.parse().unwrap());
+        let lua = Lua::new();
+        let handler = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+
+        let got: String = lua
+            .load("local ctx = ... return ctx:session_id()")
+            .call(handler)
+            .unwrap();
+
+        assert_eq!(got, hex);
     }
 
     #[test_case(None, MAIN_TASK_ID ; "session_owner")]
