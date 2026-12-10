@@ -50,7 +50,7 @@ use maki_config::{
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
-    probed_event_handle, runtime, set_mode,
+    probed_event_handle, runtime, set_mode, wait_reply,
 };
 use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
@@ -67,7 +67,7 @@ use maki_providers::{
 use maki_storage::id::MakiId;
 use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
-    SESSIONS_DIR, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
+    SESSIONS_DIR, SealedBy, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
     StoredTokenUsage, StoredWriters, THINKING_ADAPTIVE, ThinkingParseError, sub_transcript_path,
 };
 use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
@@ -5004,6 +5004,17 @@ fn drain_writer(app: App, writer: Arc<StorageWriter>) {
     assert!(unsaved.is_empty(), "{ALL_LANDED}");
 }
 
+/// Runs the writer down to here without ending it: its queue is FIFO, so a probe
+/// posted now lands after every write queued before it. What a test of a rewind
+/// needs, since a rewind now queues its disk work instead of paying for it.
+fn writer_caught_up(writer: &StorageWriter) {
+    let (done_tx, done_rx) = oneshot::channel();
+    writer.persist(move |_| {
+        let _ = done_tx.send(());
+    });
+    wait_reply(done_rx, WRITER_DRAIN_TIMEOUT).expect("the writer never reached the probe");
+}
+
 #[test]
 fn reload_persists_session_with_content_to_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
@@ -5637,6 +5648,8 @@ fn seed_rewind_session(session: &mut AppSession) {
 }
 
 const RESTART_EXPECTED: &str = "a rewind must respawn the agent on the truncated history";
+/// What a rewind to [`rewind_to_second_turn`] leaves behind: the first turn's pair.
+const REWOUND_MESSAGES: usize = 2;
 
 fn rewind_to_second_turn() -> RewindEntry {
     rewind_to_prompt("second prompt")
@@ -11945,6 +11958,43 @@ fn checkpoint_after_rewind_persists_the_truncated_history() {
     let id = app.state.session.id;
     drain_writer(app, writer);
     assert_eq!(AppSession::load(id, &dir).unwrap().messages().len(), 1);
+}
+
+/// A rewind of a session that is on disk is the whole rewind still: the transcript
+/// moves on the UI thread so the screen answers at once, and the writer takes the
+/// log down to the same place, parking the window the cut dropped.
+#[test]
+fn a_rewind_of_a_flushed_session_parks_the_window_on_the_writer() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    seed_rewind_session(app.state.session_mut());
+    app.checkpoint();
+    writer_caught_up(&writer);
+    let id = app.state.session.id;
+
+    app.rewind_to(rewind_to_second_turn());
+    app.checkpoint();
+    assert_eq!(
+        app.state.session.messages().len(),
+        REWOUND_MESSAGES,
+        "the cut does not wait for the disk"
+    );
+    drain_writer(app, writer);
+
+    assert_eq!(
+        AppSession::load(id, &dir).unwrap().messages().len(),
+        REWOUND_MESSAGES
+    );
+    let windows = AppSession::archive_windows(id, &dir);
+    assert_eq!(
+        windows.len(),
+        1,
+        "the turns the cut dropped went to cold storage"
+    );
+    assert_eq!(
+        windows[0].sealed_by,
+        SealedBy::Rewind,
+        "and say a rewind sealed them"
+    );
 }
 
 #[test]

@@ -21,7 +21,6 @@ use maki_storage::id::MakiId;
 use maki_storage::sessions::{
     SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredWriters,
 };
-use tracing::warn;
 
 use crate::{AppSession, OpenSession};
 
@@ -92,37 +91,19 @@ pub(crate) fn session_has_content(session: &AppSession) -> bool {
 
 /// Cuts the transcript right before `turn_index` and returns what is left of
 /// `context_size`. Rewind and fork both go through here so they never disagree
-/// about what a cut leaves behind. A rewind also passes the claim it writes under,
-/// which cuts the log at that same place instead of starting the file over; a
-/// fork is a new id with no file of its own yet, so it passes nothing and only
-/// the copy in memory moves.
-fn truncate_to_turn(
-    session: &mut AppSession,
-    turn_index: usize,
-    context_size: u32,
-    claim: Option<&SessionClaim>,
-) -> u32 {
+/// about what a cut leaves behind, and both of them cut only what is in memory:
+/// a rewind hands the log to the storage writer, which is where a whole-file copy
+/// and an fsync belong, and a fork is a new id with no log of its own yet.
+fn truncate_to_turn(session: &mut AppSession, turn_index: usize, context_size: u32) -> u32 {
     // The live size came from the provider, so it also counts the system
     // prompt and the tool schemas, a baseline the estimator cannot see.
     // Subtract only what we drop, or the gauge collapses until the next
     // turn measures it again. An emptied history is a fresh session though,
     // baseline included.
     let baseline = context_size.saturating_sub(estimate_message_tokens(session.messages()));
-    match claim {
-        // The transcript is cut and its orphaned subagent state pruned either
-        // way; where the log cannot follow by truncation, the checkpoint that
-        // ends this frame writes the whole file, as it always did.
-        Some(claim) => {
-            if let Err(e) = claim.rewind(session, turn_index) {
-                warn!(error = %e, turn_index, "rewinding the log took the rewrite");
-            }
-        }
-        None => {
-            session.cut_to(turn_index, |m| {
-                m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-            });
-        }
-    }
+    session.cut_to(turn_index, |m| {
+        m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
+    });
     let kept = estimate_message_tokens(session.messages());
     if kept == 0 { 0 } else { baseline + kept }
 }
@@ -688,8 +669,7 @@ impl App {
             // The agent restores its gauge from this, and the full size on a
             // short copy would auto compact it on its first prompt.
             let context_size = forked.meta.context_size;
-            forked.meta.context_size =
-                truncate_to_turn(forked, entry.turn_index, context_size, None);
+            forked.meta.context_size = truncate_to_turn(forked, entry.turn_index, context_size);
             forked.meta.input_draft_writers = turn_writers(&entry.prompt_text);
             forked.meta.input_draft = Some(entry.prompt_text);
         })
@@ -772,11 +752,18 @@ impl App {
         // The prune and the rebuild below read the meta.
         self.sync_subagents();
         let measured = self.state.context_size;
-        let claim = self.state.claim.clone();
         let session = self.state.session_mut();
-        let context_size = truncate_to_turn(session, entry.turn_index, measured, Some(&claim));
+        let context_size = truncate_to_turn(session, entry.turn_index, measured);
         session.update_title_if_default(None);
         self.state.context_size = context_size;
+        // The transcript is cut so the screen answers this frame; the log is taken
+        // down to the same place on the writer thread, riding the write that ends
+        // it, under the claim this tab writes with. A claim the session outgrew
+        // fails there exactly as it failed here, and a log that cannot follow the
+        // cut by truncation is written whole by that same save.
+        let snapshot = Arc::clone(&self.state.session);
+        self.storage_writer
+            .rewind(snapshot, self.state.claim.clone(), entry.turn_index);
 
         // A tool task still running belongs to a turn that is over.
         self.reset_ui_chrome_keeping(|chat| {

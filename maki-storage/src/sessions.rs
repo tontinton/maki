@@ -362,10 +362,12 @@ impl SessionClaim {
 
     /// Cuts the session down to its first `keep` messages, taking the log down
     /// with it by truncation rather than by rewriting it (see
-    /// [`SessionLog::rewind_to`]). The transcript is cut and pruned whether or not
-    /// the file could follow, so a caller that only logs the failure is left with a
-    /// session whose next write starts the file over: exactly what a rewind cost
-    /// before truncation existed, and never a session the log disagrees with.
+    /// [`SessionLog::rewind_to`]). [`SessionClaim::rewind_log`] is the same landing
+    /// for a caller that cut the transcript itself. The transcript is cut and
+    /// pruned whether or not the file could follow, so a caller that only logs the
+    /// failure is left with a session whose next write starts the file over:
+    /// exactly what a rewind cost before truncation existed, and never a session
+    /// the log disagrees with.
     pub fn rewind<M, U, T>(
         &self,
         session: &mut Session<M, U, T>,
@@ -379,13 +381,42 @@ impl SessionClaim {
         self.allows(session.id)?;
         let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         match cursor.as_mut() {
-            Some(log) => log.rewind_to(&self.0.dir, session, keep),
+            Some(log) => log.rewind_to(&self.0.dir, session, keep, Cut::Now),
             None => {
                 cut_transcript(session, keep);
                 Err(SessionError::LogDiverged {
                     reason: NO_LOG_CURSOR,
                 })
             }
+        }
+    }
+
+    /// The log half of a rewind for a transcript the caller already cut in memory
+    /// with [`Session::cut_to`]: the TUI cuts on its own thread so the screen
+    /// answers at once and lets its writer take the file down afterwards, off the
+    /// UI thread. `keep` says where the cut was made, which the transcript no
+    /// longer says once later turns have been added to it.
+    ///
+    /// [`Self::rewind`] and this land the same session, so a caller that only logs
+    /// a failure here is left with a session whose next write starts the file over
+    /// rather than one its log disagrees with.
+    pub fn rewind_log<M, U, T>(
+        &self,
+        session: &mut Session<M, U, T>,
+        keep: usize,
+    ) -> Result<(), SessionError>
+    where
+        M: Serialize + DeserializeOwned + Clone + TitleSource + ToolUseSource,
+        U: Serialize + DeserializeOwned + Default,
+        T: Serialize + DeserializeOwned,
+    {
+        self.allows(session.id)?;
+        let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        match cursor.as_mut() {
+            Some(log) => log.rewind_to(&self.0.dir, session, keep, Cut::LogOnly),
+            None => Err(SessionError::LogDiverged {
+                reason: NO_LOG_CURSOR,
+            }),
         }
     }
 
@@ -1097,6 +1128,18 @@ struct LogCut {
     /// A `msg` line that is not the bytes this build writes for the session's
     /// message in that place.
     foreign: bool,
+}
+
+/// How much of a rewind is left to do. The two halves land the same session on
+/// disk and differ only in what the cursors are allowed to disagree about, so
+/// [`Self::LogOnly`] takes the file down to a transcript its caller already cut
+/// in memory, epoch and all.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// Cut the transcript in the caller's copy along with the log.
+    Now,
+    /// [`Session::cut_to`] already cut it, so only the log is behind.
+    LogOnly,
 }
 
 /// One walk of the log up to the record `keep` messages end at, which is all a
@@ -2058,21 +2101,27 @@ impl SessionLog {
         dir: &Path,
         session: &mut Session<M, U, T>,
         keep: usize,
+        scope: Cut,
     ) -> Result<(), SessionError>
     where
         M: Serialize + DeserializeOwned + Clone + TitleSource + ToolUseSource,
         U: Serialize + DeserializeOwned + Default,
         T: Serialize + DeserializeOwned,
     {
+        let cuts_transcript = matches!(scope, Cut::Now);
         self.stamp_sealed(session);
-        let cut = match self.scan_for_rewind(dir, session, keep) {
+        let cut = match self.scan_for_rewind(dir, session, keep, scope) {
             Ok(cut) => cut,
             Err(e) => {
-                cut_transcript(session, keep);
+                if cuts_transcript {
+                    cut_transcript(session, keep);
+                }
                 return Err(e);
             }
         };
-        cut_transcript(session, keep);
+        if cuts_transcript {
+            cut_transcript(session, keep);
+        }
         let offset = cut.offset.unwrap_or_default();
         let path = jsonl_path(dir, session.id);
         // Before the cut, so a failure here costs the cold window and not the
@@ -2136,22 +2185,40 @@ impl SessionLog {
         Ok(())
     }
 
-    /// Everything a truncating rewind decides before it touches the file: the
-    /// cursors still describe it, the writer already holds every message the
-    /// session has, the log's own message lines are this build's, its transcripts
-    /// are in files a cut can prune, and there is a place to cut.
+    /// Everything a truncating rewind decides before it touches the file: that
+    /// the log's own message lines are this build's, its transcripts are in files
+    /// a cut can prune, and there is a place to cut. For [`Cut::Now`] also that the
+    /// cursors still describe the transcript and the writer already holds every
+    /// message the session has; for [`Cut::LogOnly`] those two moved on purpose.
     fn scan_for_rewind<M, U, T>(
         &self,
         dir: &Path,
         session: &Session<M, U, T>,
         keep: usize,
+        scope: Cut,
     ) -> Result<LogCut, SessionError>
     where
         M: Serialize + DeserializeOwned,
     {
-        self.ensure_appendable(session)?;
-        if self.saved_msg_count != session.messages.len() {
-            return Err(SessionError::LogDiverged { reason: LOG_BEHIND });
+        match scope {
+            Cut::Now => {
+                self.ensure_appendable(session)?;
+                if self.saved_msg_count != session.messages.len() {
+                    return Err(SessionError::LogDiverged { reason: LOG_BEHIND });
+                }
+            }
+            // The cut in hand minted the epoch, counted a rewrite and shortened the
+            // transcript on purpose, so none of that may stop the file from
+            // following it. What still has to hold is that the cursors describe the
+            // file under them, and that the log holds messages the cut dropped,
+            // which is what there is to cut. The byte-for-byte look at every line
+            // the cut keeps is what says the transcript in hand is that prefix.
+            Cut::LogOnly => {
+                self.ensure_underneath()?;
+                if self.saved_msg_count <= keep {
+                    return Err(SessionError::LogDiverged { reason: LOG_BEHIND });
+                }
+            }
         }
         let cut = scan_log_cut(&jsonl_path(dir, session.id), keep, &session.messages)?;
         if cut.foreign {
@@ -2239,20 +2306,35 @@ impl SessionLog {
     /// `saved_len` the file length and the rest of the cursors its content, and
     /// while appending is still cheaper than starting the file over.
     fn ensure_appendable<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError> {
-        let reason = if session.epoch != self.saved_epoch || session.rewrites != self.saved_rewrites
-        {
-            EPOCH_CHANGED
-        } else if self.file.metadata().map_err(StorageError::from)?.len() != self.saved_len {
+        if session.epoch != self.saved_epoch || session.rewrites != self.saved_rewrites {
+            return Err(SessionError::LogDiverged {
+                reason: EPOCH_CHANGED,
+            });
+        }
+        self.ensure_underneath()?;
+        // Nothing shrinks a session without minting a new epoch, so this should
+        // never fire. It stays because the slices in `append` would panic instead
+        // of corrupting if it ever does.
+        if self.cursor_ahead(session) {
+            return Err(SessionError::LogDiverged {
+                reason: CURSOR_AHEAD,
+            });
+        }
+        Ok(())
+    }
+
+    /// Ok while the file under the cursors is still the one they describe and
+    /// starting it over is not yet cheaper than appending to it. Says nothing
+    /// about the transcript in hand: a rewind of a cut the caller already made
+    /// asks this question and no more.
+    fn ensure_underneath(&self) -> Result<(), SessionError> {
+        let len = self.file.metadata().map_err(StorageError::from)?.len();
+        let reason = if len != self.saved_len {
             FILE_CHANGED_UNDERNEATH
         } else if self.sub_files_changed() {
             SUBFILES_CHANGED_UNDERNEATH
         } else if self.appends >= MAX_APPENDS {
             LOG_BLOATED
-        } else if self.cursor_ahead(session) {
-            // Nothing shrinks a session without minting a new epoch, so this
-            // should never fire. It stays because the slices in `append` would
-            // panic instead of corrupting if it ever does.
-            CURSOR_AHEAD
         } else {
             return Ok(());
         };
@@ -5526,6 +5608,8 @@ mod tests {
     }
 
     const REWIND_KEEP: usize = 3;
+    /// The task rows a rewind to [`REWIND_KEEP`] leaves behind.
+    const CUT_ROWS: [&str; 1] = ["task-kept"];
 
     /// A session mid-flight, written through one claim so that claim's cursor is
     /// what a rewind has to retarget: three turns flushed with a task of their own
@@ -5659,7 +5743,7 @@ mod tests {
                 .iter()
                 .map(|sa| sa.tool_use_id.as_str())
                 .collect::<Vec<_>>(),
-            ["task-kept"],
+            [CUT_ROWS[0]],
             "the dropped task's row left the sidecar too"
         );
 
@@ -5684,6 +5768,107 @@ mod tests {
         let loaded = TestSession::load_from(case.session.id, &case.dir).unwrap();
         assert_eq!(loaded.messages().len(), REWIND_KEEP + 1);
         assert_same_session(&loaded, &case.session);
+    }
+
+    /// The two halves of a rewind made on two threads land where the one call
+    /// makes them land: `cut_to` cuts the transcript on the caller's thread,
+    /// `rewind_log` takes the file down to it, and the file, the sealed window,
+    /// the parked transcripts and the cursors afterwards are the same ones.
+    #[test]
+    fn a_transcript_cut_then_a_log_cut_lands_where_one_rewind_lands() {
+        let mut whole = rewind_case();
+        whole.claim.rewind(&mut whole.session, REWIND_KEEP).unwrap();
+
+        let mut split = rewind_case();
+        split.session.cut_to(REWIND_KEEP, tool_ids);
+        split
+            .claim
+            .rewind_log(&mut split.session, REWIND_KEEP)
+            .unwrap();
+
+        let split_log = jsonl_path(&split.dir, split.session.id);
+        let after = fs::read(&split_log).unwrap();
+        assert_eq!(
+            &after[..split.cut as usize],
+            &split.before[..split.cut as usize],
+            "the retained part is untouched bytes"
+        );
+        let tail = String::from_utf8(after[split.cut as usize..].to_vec()).unwrap();
+        assert_eq!(
+            tail.lines().count(),
+            1,
+            "the frame is all of it that came back: {tail}"
+        );
+        assert!(
+            tail.as_bytes().starts_with(FRAME_PREFIX) && tail.contains(NEXT_FRAME_SYSTEM),
+            "the frame the cut took: {tail}"
+        );
+
+        let sealed = archive_dir_for(&split.dir, split.session.id).join("1.jsonl");
+        assert_eq!(fs::read(&sealed).unwrap(), split.before);
+        assert_eq!(read_archive_meta(&sealed).sealed_by, SealedBy::Rewind);
+
+        let whole_log = jsonl_path(&whole.dir, whole.session.id);
+        assert_eq!(
+            msg_line_count(&split_log),
+            msg_line_count(&whole_log),
+            "the same messages survive the cut"
+        );
+        assert_eq!(
+            out_ids(&split_log),
+            out_ids(&whole_log),
+            "the same outputs the cut dropped stay cut"
+        );
+
+        let loaded = TestSession::load_from(split.session.id, &split.dir).unwrap();
+        assert_same_session(&loaded, &split.session);
+        fn rows(session: &TestSession) -> Vec<&str> {
+            session
+                .subagents()
+                .iter()
+                .map(|sa| sa.tool_use_id.as_str())
+                .collect()
+        }
+        assert_eq!(
+            rows(&loaded),
+            rows(&TestSession::load_from(whole.session.id, &whole.dir).unwrap()),
+            "{CUT_ROWS:?}: the same task row survives either way"
+        );
+        assert!(
+            !sub_file_in(&sub_dir_in(&split.dir, split.session.id), "task-dropped").exists(),
+            "the dropped task's file leaves the live set"
+        );
+        assert!(
+            sub_archive_dir(
+                &archive_dir_for(&split.dir, split.session.id),
+                "task-dropped"
+            )
+            .join("1.jsonl")
+            .is_file(),
+            "and joins the archive the cut parked the log in"
+        );
+
+        // The retargeted cursors describe the cut file, so the next save is an
+        // append of the turns added after the cut and not a rewrite of it.
+        let (meta_records, sub_records) = (
+            count_records(&split_log, META_TAG),
+            count_records(&split_log, SUB_TAG),
+        );
+        split.session.push_message(user_message("after the cut"));
+        split.claim.persist(&mut split.session).unwrap();
+        assert_eq!(
+            count_records(&split_log, META_TAG),
+            meta_records,
+            "the save after a split rewind is an append"
+        );
+        assert_eq!(count_records(&split_log, SUB_TAG), sub_records);
+        assert_eq!(
+            TestSession::load_from(split.session.id, &split.dir)
+                .unwrap()
+                .messages()
+                .len(),
+            REWIND_KEEP + 1
+        );
     }
 
     /// A resumed session rewinds the same way: the claim that took the log over

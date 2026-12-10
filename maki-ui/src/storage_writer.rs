@@ -49,7 +49,17 @@ enum Wake {
 /// drain a save enqueued after it, so the delete unlinked a session the app
 /// had just saved.
 enum Entry {
-    Save(Arc<AppSession>, SessionClaim),
+    /// The newest snapshot of a session and the claim it is written under.
+    /// `rewind` is a cut the session's owner already made in memory, which this
+    /// save takes the log down to before it writes: the copy and fsync a rewind
+    /// costs are too big a bill for a UI thread. It rides a save rather than
+    /// travelling on its own, so no flush can drain one without the write that
+    /// follows it, and a save that cannot cut its way there starts the file over.
+    Save {
+        session: Arc<AppSession>,
+        claim: SessionClaim,
+        rewind: Option<usize>,
+    },
     /// The claim when the caller holds one. Acquiring it again here would
     /// conflict with that holder, since a lock is per open file.
     Delete(Option<SessionClaim>, DeleteCallback),
@@ -101,7 +111,30 @@ impl StorageWriter {
     }
 
     pub fn send(&self, session: Arc<AppSession>, claim: SessionClaim) {
-        self.enqueue(session.id, Entry::Save(session, claim));
+        self.enqueue(
+            session.id,
+            Entry::Save {
+                session,
+                claim,
+                rewind: None,
+            },
+        );
+    }
+
+    /// Take a session's log down to a cut its owner already made in memory, before
+    /// the next write of it: what a rewind of an open session owes, queued here so
+    /// the whole-file copy into the archive and the fsync never run between two
+    /// frames. The cut is kept until a write of this session carries it, so the
+    /// snapshot posted after it is the one that lands, cut and all.
+    pub fn rewind(&self, session: Arc<AppSession>, claim: SessionClaim, keep: usize) {
+        self.enqueue(
+            session.id,
+            Entry::Save {
+                session,
+                claim,
+                rewind: Some(keep),
+            },
+        );
     }
 
     /// Delete a session's files on the writer task; `done` fires there, so
@@ -124,7 +157,17 @@ impl StorageWriter {
         let _ = self.wake.send(Wake::Run(Box::new(job)));
     }
 
-    fn enqueue(&self, id: MakiId, entry: Entry) {
+    fn enqueue(&self, id: MakiId, mut entry: Entry) {
+        // A rewind rides the next write of its session, and the frame that cut it
+        // posts a plain snapshot straight after: that snapshot is the write meant
+        // to carry the cut, so it inherits the mark instead of erasing it.
+        if let Some(keep) = match lock(&self.pending).get(&id) {
+            Some(Entry::Save { rewind, .. }) => *rewind,
+            _ => None,
+        } && let Entry::Save { rewind, .. } = &mut entry
+        {
+            rewind.get_or_insert(keep);
+        }
         lock(&self.pending).insert(id, entry);
         if self.wake.send(Wake::Flush).is_err()
             && let Some(Entry::Delete(_, done)) = lock(&self.pending).remove(&id)
@@ -194,21 +237,40 @@ impl Writer {
         let batch = mem::take(&mut *lock(pending));
         for (id, entry) in batch {
             match entry {
-                Entry::Save(session, claim) => {
+                Entry::Save {
+                    session,
+                    claim,
+                    rewind,
+                } => {
                     // A rewrite can park finished transcripts in cold storage, so
                     // it wants the session as mutable. This Arc is a snapshot the
                     // app no longer needs, so take it rather than clone it.
                     let mut session = Arc::unwrap_or_clone(session);
+                    // The cut moved the transcript on the UI thread; the file
+                    // follows it from here. Where it cannot follow by truncation,
+                    // the write below starts the file over, as it always did for a
+                    // refused rewind.
+                    if let Some(keep) = rewind
+                        && let Err(e) = claim.rewind_log(&mut session, keep)
+                    {
+                        warn!(error = %e, %id, keep, "rewinding the log took the rewrite");
+                    }
                     let result = claim.persist(&mut session);
                     if result.is_err() {
                         // `checkpoint` never resends an unchanged revision, so
                         // a dropped snapshot would miss disk for good.
                         // `or_insert` lets a newer op win; the shutdown flush
                         // is the last retry. The claim stays queued with it, so
-                        // the session stays locked while a write is owed.
-                        lock(pending)
-                            .entry(id)
-                            .or_insert(Entry::Save(Arc::new(session), claim));
+                        // the session stays locked while a write is owed. The cut
+                        // does not ride the retry: it either landed, in which case
+                        // the cursors say so, or it did not, in which case this
+                        // write already took the rewrite. Either way the retry
+                        // writes the truncated session.
+                        lock(pending).entry(id).or_insert(Entry::Save {
+                            session: Arc::new(session),
+                            claim,
+                            rewind: None,
+                        });
                     }
                     self.report(id, result);
                 }
@@ -250,10 +312,12 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::fs;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
 
     use maki_storage::model::{persist_model, push_recent, read_model, read_recents};
-    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_storage::sessions::{SESSIONS_DIR, SealedBy};
     use tempfile::TempDir;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
@@ -278,6 +342,17 @@ mod tests {
     const WRITER_GONE: &str = "the writer task ended without warning";
     const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
     const REPORTED_UNSAVED: &str = "a transcript that never landed must be named on the way out";
+    /// The log's message record tag, which is all a test outside the writer of it
+    /// can go on when it counts what a cut left behind.
+    const MSG_LINE: &[u8] = br#"{"t":"msg""#;
+    /// Cold storage, named the way `maki-storage` names it under `sessions/`.
+    const ARCHIVE_DIR: &str = "archive";
+    /// Turns a rewound session keeps, out of [`FLUSHED_TURNS`].
+    const KEPT: usize = 2;
+    const FLUSHED_TURNS: usize = 4;
+    /// The turn typed after a rewind, so its text says the append followed the cut.
+    const LATER_TURN: usize = 9;
+    const STRAY_LINE: &[u8] = b"{}\n";
 
     fn state_dir() -> (TempDir, StateDir) {
         let tmp = TempDir::new().unwrap();
@@ -339,6 +414,81 @@ mod tests {
         let blocker = sessions_dir(dir).join(format!("{id}.jsonl.tmp"));
         std::fs::create_dir_all(&blocker).unwrap();
         blocker
+    }
+
+    fn log_path(dir: &StateDir, id: MakiId) -> PathBuf {
+        sessions_dir(dir).join(format!("{id}.jsonl"))
+    }
+
+    /// The file cold storage holds a session's dropped window in, named by the
+    /// sequence number the writer gave it.
+    fn archive_window(dir: &StateDir, id: MakiId, seq: u64) -> PathBuf {
+        sessions_dir(dir)
+            .join(ARCHIVE_DIR)
+            .join(id.to_string())
+            .join(format!("{seq}.jsonl"))
+    }
+
+    /// The message records a log holds.
+    fn msg_lines(path: &Path) -> usize {
+        String::from_utf8_lossy(&fs::read(path).unwrap())
+            .lines()
+            .filter(|line| line.as_bytes().starts_with(MSG_LINE))
+            .count()
+    }
+
+    /// The byte the message past `keep` starts at, which is where a rewind cuts.
+    fn cut_offset(path: &Path, keep: usize) -> usize {
+        let data = fs::read(path).unwrap();
+        let mut at = 0usize;
+        let mut seen = 0usize;
+        for line in data.split_inclusive(|&b| b == b'\n') {
+            if line.starts_with(MSG_LINE) {
+                if seen == keep {
+                    return at;
+                }
+                seen += 1;
+            }
+            at += line.len();
+        }
+        panic!("the log holds no message past {keep}");
+    }
+
+    /// A transcript whose turns hold no calls, so a cut has no tool state to take.
+    fn no_calls(_: &maki_providers::Message) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Runs the writer down to here. Its queue is FIFO and one job at a time, so a
+    /// probe posted now lands after every save queued before it: the only clock a
+    /// test of a write-behind cache needs, and no sleep in sight.
+    async fn landed(writer: &StorageWriter) {
+        let (done_tx, done_rx) = oneshot::channel();
+        writer.persist(move |_| {
+            let _ = done_tx.send(());
+        });
+        timeout(DRAIN_TIMEOUT, done_rx)
+            .await
+            .expect("the writer never reached the probe")
+            .expect("the probe's receiver was dropped");
+    }
+
+    /// Plays the app's half of a rewind: the transcript is cut in memory and the
+    /// cut is handed to the writer, which is what the UI thread is left doing.
+    fn cut_in_memory(session: &mut AppSession, claim: &SessionClaim, writer: &StorageWriter) {
+        session.cut_to(KEPT, no_calls);
+        writer.rewind(Arc::new(session.clone()), claim.clone(), KEPT);
+    }
+
+    /// A session whose log holds [`FLUSHED_TURNS`] turns, on disk and caught up.
+    async fn flushed(dir: &StateDir, writer: &StorageWriter) -> (AppSession, SessionClaim) {
+        let (mut session, claim) = fresh(dir);
+        for i in 0..FLUSHED_TURNS {
+            session.push_message(user_message(i));
+        }
+        writer.send(Arc::new(session.clone()), claim.clone());
+        landed(writer).await;
+        (session, claim)
     }
 
     #[tokio::test]
@@ -616,5 +766,149 @@ mod tests {
             [msg_text(0), RESUMED_MSG.to_string()]
         );
         assert!(warn_rx.is_empty());
+    }
+
+    /// A rewind of an open session is the writer's disk work: the caller comes back
+    /// with a cut transcript and a log that has not been touched yet, and when the
+    /// writer does run, the file is cut where the dropped turns started, with the
+    /// window the cut dropped parked under `archive/`.
+    #[tokio::test]
+    async fn a_rewind_reaches_disk_only_when_the_writer_runs() {
+        let (_tmp, dir) = state_dir();
+        let (writer, warn_rx) = writer(&dir);
+        let (mut session, claim) = flushed(&dir, &writer).await;
+        let id = session.id;
+        let path = log_path(&dir, id);
+        let before = fs::read(&path).unwrap();
+        let cut = cut_offset(&path, KEPT);
+
+        cut_in_memory(&mut session, &claim, &writer);
+        assert_eq!(
+            session.messages().len(),
+            KEPT,
+            "the transcript moves at once, whatever the disk does"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "the copy and fsync a rewind costs are not the caller's bill"
+        );
+
+        landed(&writer).await;
+
+        let after = fs::read(&path).unwrap();
+        assert_eq!(
+            &after[..cut],
+            &before[..cut],
+            "the retained part is untouched bytes"
+        );
+        assert_eq!(msg_lines(&path), KEPT, "the dropped turns left the log");
+        assert_eq!(
+            message_texts(&AppSession::load(id, &dir).unwrap()),
+            [msg_text(0), msg_text(1)]
+        );
+        assert_eq!(
+            fs::read(archive_window(&dir, id, 1)).unwrap(),
+            before,
+            "the whole log the cut replaced is parked whole"
+        );
+        assert_eq!(
+            AppSession::archive_windows(id, &dir)[0].sealed_by,
+            SealedBy::Rewind,
+            "and says a rewind sealed it"
+        );
+        assert!(warn_rx.is_empty());
+    }
+
+    /// The cut has to reach the file before the turns written after it, or the log
+    /// holds the dropped turns again. A plain save posted after the rewind is the
+    /// save the cut rides, so it writes the truncation and then its own turns.
+    #[tokio::test]
+    async fn turns_written_after_a_rewind_land_after_the_cut() {
+        let (_tmp, dir) = state_dir();
+        let (writer, warn_rx) = writer(&dir);
+        let (mut session, claim) = flushed(&dir, &writer).await;
+        let id = session.id;
+        let path = log_path(&dir, id);
+        let before = fs::read(&path).unwrap();
+        let cut = cut_offset(&path, KEPT);
+
+        session.cut_to(KEPT, no_calls);
+        writer.rewind(Arc::new(session.clone()), claim.clone(), KEPT);
+        session.push_message(user_message(LATER_TURN));
+        writer.send(Arc::new(session), claim);
+        drain(writer).await;
+
+        let after = fs::read(&path).unwrap();
+        assert_eq!(
+            &after[..cut],
+            &before[..cut],
+            "the cut took the tail out, byte for byte"
+        );
+        assert_eq!(
+            message_texts(&AppSession::load(id, &dir).unwrap()),
+            [msg_text(0), msg_text(1), msg_text(LATER_TURN)],
+            "the turn written after the rewind follows the cut instead of the turns it dropped"
+        );
+        assert_eq!(fs::read(archive_window(&dir, id, 1)).unwrap(), before);
+        assert!(warn_rx.is_empty());
+    }
+
+    /// A rewind to the first prompt empties a session, and the write that ends the
+    /// frame then asks for its files. The delete supersedes the cut, since there is
+    /// no log left to take down and no archive to park it in.
+    #[tokio::test]
+    async fn a_delete_after_a_rewind_supersedes_the_cut() {
+        let (_tmp, dir) = state_dir();
+        let (writer, warn_rx) = writer(&dir);
+        let (mut session, claim) = flushed(&dir, &writer).await;
+        let id = session.id;
+
+        session.cut_to(0, no_calls);
+        writer.rewind(Arc::new(session), claim.clone(), 0);
+        let (done_tx, done_rx) = oneshot::channel();
+        writer.delete(id, Some(claim), move |res| {
+            let _ = done_tx.send(res);
+        });
+        drain(writer).await;
+
+        assert!(done_rx.await.unwrap().is_ok());
+        assert!(AppSession::load(id, &dir).is_err());
+        assert!(warn_rx.is_empty());
+    }
+
+    /// A cut the disk refuses is not a lost truncation: the save carrying it starts
+    /// the file over, which is what a rewind cost before truncation existed. The
+    /// retry does not re-run the cut, nothing is poisoned, and the only thing the
+    /// app hears is the writer's ordinary warning for a write that failed.
+    #[tokio::test]
+    async fn a_rewind_the_disk_refuses_still_lands_the_truncation() {
+        let (_tmp, dir) = state_dir();
+        let (writer, mut warn_rx) = writer(&dir);
+        let (mut session, claim) = flushed(&dir, &writer).await;
+        let id = session.id;
+        let blocker = block_log(&dir, id);
+        // Reach under the cursors: a record nobody wrote leaves them all stale, so
+        // neither the cut nor the append that follows it can use the file as it is.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(log_path(&dir, id))
+            .unwrap()
+            .write_all(STRAY_LINE)
+            .unwrap();
+
+        cut_in_memory(&mut session, &claim, &writer);
+        let warning = next_warning(&mut warn_rx).await;
+        assert!(warning.starts_with(SAVE_FAILED_PREFIX), "{warning}");
+
+        fs::remove_dir(blocker).unwrap();
+        drain(writer).await;
+
+        assert_eq!(
+            message_texts(&AppSession::load(id, &dir).unwrap()),
+            [msg_text(0), msg_text(1)],
+            "the refused cut still reached disk as a whole rewrite"
+        );
+        assert_eq!(next_warning(&mut warn_rx).await, SAVE_RECOVERED);
     }
 }
