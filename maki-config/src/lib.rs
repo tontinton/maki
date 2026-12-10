@@ -60,6 +60,7 @@ pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percen
 /// An answer allowance, not a ceiling on the request: a turn asks for more
 /// where an effort level needs the room.
 pub const DEFAULT_MAX_TURN_OUTPUT: u32 = 32_768;
+pub const DEFAULT_SANDBOX_ENABLED: bool = false;
 
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_LOW_SPEED_TIMEOUT_SECS: u64 = 120;
@@ -820,6 +821,12 @@ pub struct AgentFileConfig {
     pub rtk: Option<bool>,
     pub shell: Option<ShellPreference>,
     pub thinking_display: Option<ThinkingDisplay>,
+    pub sandbox_enabled: Option<bool>,
+    pub sandbox_backend: Option<SandboxBackend>,
+    pub sandbox_allowed_env: Option<Vec<String>>,
+    pub sandbox_allowed_paths: Option<Vec<String>>,
+    pub sandbox_extra_dirs: Option<Vec<String>>,
+    pub sandbox_profiles: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -1403,6 +1410,51 @@ pub enum ShellPreference {
     Program(PathBuf),
 }
 
+/// Which implementation isolates the sandbox child.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SandboxBackend {
+    /// Native namespaces, falling back to bubblewrap when the host refuses
+    /// them and bwrap is installed.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Create the user, mount, and pid namespaces with `unshare`.
+    #[serde(rename = "native")]
+    Native,
+    /// Let bubblewrap create the namespaces and filesystem.
+    #[serde(rename = "bwrap")]
+    Bwrap,
+}
+
+impl SandboxBackend {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Native, Self::Bwrap];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::Bwrap => "bwrap",
+        }
+    }
+
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|backend| backend.label() == label)
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Native,
+            Self::Native => Self::Bwrap,
+            Self::Bwrap => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, ConfigSection, Serialize)]
 #[config(section = "agent")]
 pub struct AgentConfig {
@@ -1463,6 +1515,41 @@ pub struct AgentConfig {
     )]
     pub thinking_display: ThinkingDisplay,
 
+    #[config(
+        default = false,
+        desc = "Run code execution in a sandboxed child process with namespace isolation"
+    )]
+    pub sandbox_enabled: bool,
+
+    #[config(
+        default = SandboxBackend::Auto,
+        ty = "string",
+        default_doc = "auto",
+        desc = "Sandbox isolation backend: `auto` (native, then bubblewrap), `native`, or `bwrap`"
+    )]
+    pub sandbox_backend: SandboxBackend,
+
+    #[config(skip, default = "Vec::new()")]
+    pub sandbox_allowed_env: Vec<String>,
+
+    #[config(skip, default = "Vec::new()")]
+    pub sandbox_allowed_paths: Vec<String>,
+
+    /// Extra host directories to bind-mount into the sandbox workspace.
+    /// Each entry is a host path (e.g. "~/src/secrets/my-project"); the
+    /// leaf directory name is used inside the workspace.
+    #[config(skip, default = "Vec::new()")]
+    pub sandbox_extra_dirs: Vec<String>,
+
+    /// Enabled sandbox profiles (e.g. ["rust", "go"]). Only listed built-in
+    /// profiles contribute mounts and PATH entries.
+    #[config(
+        ty = "string[]",
+        default = "Vec::new()",
+        desc = "Enabled sandbox profiles; only listed profiles contribute mounts and PATH entries"
+    )]
+    pub sandbox_profiles: Vec<String>,
+
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
 
@@ -1503,6 +1590,12 @@ impl AgentConfig {
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
             thinking_display: file.thinking_display.unwrap_or_default(),
+            sandbox_enabled: file.sandbox_enabled.unwrap_or(DEFAULT_SANDBOX_ENABLED),
+            sandbox_backend: file.sandbox_backend.unwrap_or_default(),
+            sandbox_allowed_env: file.sandbox_allowed_env.unwrap_or_default(),
+            sandbox_allowed_paths: file.sandbox_allowed_paths.unwrap_or_default(),
+            sandbox_extra_dirs: file.sandbox_extra_dirs.unwrap_or_default(),
+            sandbox_profiles: file.sandbox_profiles.unwrap_or_default(),
             max_turns: None,
             max_budget_usd: None,
             allowed_tools: Vec::new(),
@@ -2684,6 +2777,126 @@ fn insert_permission_entry(
     Ok(())
 }
 
+/// Persist `agent.sandbox_enabled` to the project's `.maki/config.toml`.
+///
+/// Creates the file and `[agent]` section if they don't exist.
+/// Preserves all other settings in the file.
+pub fn save_sandbox_enabled(cwd: &Path, enabled: bool) -> Result<(), String> {
+    let maki_dir = cwd.join(PROJECT_DIR);
+    let path = maki_dir.join("config.toml");
+    let content = if path.exists() {
+        std::fs::read_to_string(&path).map_err(|e| format!("cannot read .maki/config.toml: {e}"))?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| format!("failed to parse .maki/config.toml: {e}"))?;
+
+    let agent = doc
+        .entry("agent")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    let agent_table = agent
+        .as_table_mut()
+        .ok_or_else(|| "agent section is not a table".to_string())?;
+    agent_table.insert("sandbox_enabled", toml_edit::value(enabled));
+
+    std::fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
+    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write .maki/config.toml: {e}"))?;
+    Ok(())
+}
+
+/// Persist `agent.sandbox_backend` to the project's `.maki/config.toml`.
+pub fn save_sandbox_backend(cwd: &Path, backend: SandboxBackend) -> Result<(), String> {
+    let maki_dir = cwd.join(PROJECT_DIR);
+    let path = maki_dir.join("config.toml");
+    let content = if path.exists() {
+        std::fs::read_to_string(&path).map_err(|e| format!("cannot read .maki/config.toml: {e}"))?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| format!("failed to parse .maki/config.toml: {e}"))?;
+
+    let agent = doc
+        .entry("agent")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    let agent_table = agent
+        .as_table_mut()
+        .ok_or_else(|| "agent section is not a table".to_string())?;
+    agent_table.insert("sandbox_backend", toml_edit::value(backend.label()));
+
+    std::fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
+    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write .maki/config.toml: {e}"))?;
+    Ok(())
+}
+
+/// Persist the enabled sandbox profiles under `agent.sandbox_profiles`.
+pub fn save_sandbox_profiles(cwd: &Path, names: &[String]) -> Result<(), String> {
+    let maki_dir = cwd.join(PROJECT_DIR);
+    let path = maki_dir.join("config.toml");
+    let content = if path.exists() {
+        std::fs::read_to_string(&path).map_err(|e| format!("cannot read .maki/config.toml: {e}"))?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| format!("failed to parse .maki/config.toml: {e}"))?;
+
+    let agent = doc
+        .entry("agent")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    let agent_table = agent
+        .as_table_mut()
+        .ok_or_else(|| "agent section is not a table".to_string())?;
+    let mut profiles = toml_edit::Array::new();
+    for name in names {
+        profiles.push(name.as_str());
+    }
+    agent_table.insert("sandbox_profiles", toml_edit::value(profiles));
+
+    std::fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
+    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write .maki/config.toml: {e}"))?;
+    Ok(())
+}
+
+/// Persist the extra host directories bind-mounted into the sandbox workspace
+/// under `agent.sandbox_extra_dirs`.
+pub fn save_sandbox_extra_dirs(cwd: &Path, dirs: &[String]) -> Result<(), String> {
+    let maki_dir = cwd.join(PROJECT_DIR);
+    let path = maki_dir.join("config.toml");
+    let content = if path.exists() {
+        std::fs::read_to_string(&path).map_err(|e| format!("cannot read .maki/config.toml: {e}"))?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| format!("failed to parse .maki/config.toml: {e}"))?;
+
+    let agent = doc
+        .entry("agent")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    let agent_table = agent
+        .as_table_mut()
+        .ok_or_else(|| "agent section is not a table".to_string())?;
+    let mut dirs_array = toml_edit::Array::new();
+    for d in dirs {
+        dirs_array.push(d.as_str());
+    }
+    agent_table.insert("sandbox_extra_dirs", toml_edit::value(dirs_array));
+
+    std::fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
+    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write .maki/config.toml: {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2879,6 +3092,60 @@ mod tests {
     #[test_case("theme = { light = \"a\", dark = \"b\", auto = \"c\" }" ; "unknown_key")]
     fn theme_rejects_bad_pair(line: &str) {
         assert!(toml::from_str::<RawConfig>(&format!("[ui]\n{line}\n")).is_err());
+    }
+
+    #[test_case(SandboxBackend::Auto, "auto" ; "auto")]
+    #[test_case(SandboxBackend::Native, "native" ; "native")]
+    #[test_case(SandboxBackend::Bwrap, "bwrap" ; "bwrap")]
+    fn sandbox_backend_deserializes(backend: SandboxBackend, label: &str) {
+        let raw: RawConfig =
+            toml::from_str(&format!("[agent]\nsandbox_backend = \"{label}\"\n")).unwrap();
+        assert_eq!(raw.agent.sandbox_backend, Some(backend));
+    }
+
+    #[test]
+    fn save_sandbox_backend_writes_and_replaces() {
+        let dir = TempDir::new().unwrap();
+        save_sandbox_backend(dir.path(), SandboxBackend::Bwrap).unwrap();
+        let raw: RawConfig =
+            toml::from_str(&fs::read_to_string(dir.path().join(".maki/config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(raw.agent.sandbox_backend, Some(SandboxBackend::Bwrap));
+
+        save_sandbox_backend(dir.path(), SandboxBackend::Native).unwrap();
+        let raw: RawConfig =
+            toml::from_str(&fs::read_to_string(dir.path().join(".maki/config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(raw.agent.sandbox_backend, Some(SandboxBackend::Native));
+    }
+
+    #[test]
+    fn sandbox_backend_defaults_to_auto() {
+        let raw: RawConfig = toml::from_str("[agent]\n").unwrap();
+        let config = raw.into_config(&[]).unwrap();
+        assert_eq!(config.agent.sandbox_backend, SandboxBackend::Auto);
+    }
+
+    #[test]
+    fn save_sandbox_extra_dirs_writes_and_replaces() {
+        const FIRST: &str = "/home/user/src/something/whatever";
+        const SECOND: &str = "/home/user/data";
+
+        let dir = TempDir::new().unwrap();
+        save_sandbox_extra_dirs(dir.path(), &[FIRST.into(), SECOND.into()]).unwrap();
+        let raw: RawConfig =
+            toml::from_str(&fs::read_to_string(dir.path().join(".maki/config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            raw.agent.sandbox_extra_dirs,
+            Some(vec![FIRST.into(), SECOND.into()])
+        );
+
+        save_sandbox_extra_dirs(dir.path(), &[SECOND.into()]).unwrap();
+        let raw: RawConfig =
+            toml::from_str(&fs::read_to_string(dir.path().join(".maki/config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(raw.agent.sandbox_extra_dirs, Some(vec![SECOND.into()]));
     }
 
     #[test]

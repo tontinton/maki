@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use arc_swap::ArcSwap;
@@ -322,6 +323,10 @@ pub struct AgentSeed {
     pub session_id: SessionRef,
     pub model_slot: Arc<ArcSwap<ModelSlot>>,
     pub config: AgentConfig,
+    /// The sandbox setting as the user has it right now. The config snapshot
+    /// above is what the run was started with; toggling the sandbox in the UI
+    /// flips this without rebuilding the loop, so every run picks it up.
+    pub sandbox_enabled: Arc<AtomicBool>,
     pub tool_output_lines: ToolOutputLines,
     pub permissions: Arc<PermissionManager>,
     /// The instruction file list background sessions resolve against. Starts
@@ -719,10 +724,12 @@ impl AgentSeed {
         timeouts: Timeouts,
         model_policy: Arc<ModelPolicy>,
     ) -> Self {
+        let sandbox_enabled = Arc::new(AtomicBool::new(config.sandbox_enabled));
         Self {
             session_id,
             model_slot,
             config,
+            sandbox_enabled: Arc::clone(&sandbox_enabled),
             tool_output_lines,
             permissions,
             mcp,
@@ -747,6 +754,15 @@ impl AgentSeed {
 
     pub fn chat_opts(&self) -> RequestOptions {
         lock(&self.chat_settings).0
+    }
+
+    /// The config snapshot with the live sandbox setting written over it, so
+    /// a background session reads the toggle the user has now, not the one
+    /// the seed was built with.
+    pub fn config_with_sandbox(&self) -> AgentConfig {
+        let mut config = self.config.clone();
+        config.sandbox_enabled = self.sandbox_enabled.load(Ordering::Relaxed);
+        config
     }
 
     /// Why background work for `chat` may not change a file right now.
@@ -775,7 +791,7 @@ impl AgentSeed {
             session_id: Some(self.session_id.clone()),
             background_for: BackgroundFor::Chat(self.session_id.id()),
             mcp: self.mcp.clone(),
-            config: self.config.clone(),
+            config: self.config_with_sandbox(),
             tool_output_lines: self.tool_output_lines,
             timeouts: self.timeouts,
             opts: self.chat_opts(),

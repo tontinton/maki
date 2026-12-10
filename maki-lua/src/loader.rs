@@ -14,6 +14,7 @@ use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
+use maki_fs::FsBackend;
 use maki_providers::plugin::{DeclAuthority, keep_granted};
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -1054,6 +1055,16 @@ impl PluginHost {
     pub fn ui_waker(&self) -> UiWaker {
         self.inner.ui_waker.clone()
     }
+
+    /// Install the fs backend that routed tool calls run against.
+    pub fn set_sandbox_backend(&self, backend: Arc<dyn FsBackend>) -> Result<(), PluginError> {
+        if let Err(e) = self.inner.tx.send(Request::SetSandboxBackend(backend)) {
+            tracing::warn!("failed to send sandbox backend to lua runtime: {e}");
+            Err(PluginError::HostDead)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1361,6 +1372,15 @@ impl EventHandle {
         self.prio_tx
             .send(Request::RunKeybindCallback { ticket })
             .is_ok()
+    }
+
+    /// Install the fs backend that routed tool calls run against, or clear it
+    /// back to the host filesystem with `None`. Mirrors
+    /// [`PluginHost::set_sandbox_backend`] for hosts the caller only holds an
+    /// [`EventHandle`] for.
+    pub fn set_sandbox_backend(&self, backend: Option<Arc<dyn FsBackend>>) -> bool {
+        let backend = backend.unwrap_or_else(crate::backend::host_backend);
+        self.tx.send(Request::SetSandboxBackend(backend)).is_ok()
     }
 }
 

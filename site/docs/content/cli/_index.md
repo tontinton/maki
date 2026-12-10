@@ -32,6 +32,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--system-prompt`, `--append-system-prompt` | yes | yes | yes |
 | `--session-id`, `--fork-session` | yes | yes | yes |
 | `--max-turns`, `--max-budget-usd` | error | yes | yes |
+| `--sandbox` | yes | error | error |
 | `--permission-mode` | error | error | yes |
 | `--include-partial-messages` | no | no | yes |
 
@@ -62,6 +63,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--fork-session` | Copy the resumed session's history under a new id, leaving the original untouched. See [Sessions](/docs/headless/#sessions) |
 | `--max-turns <N>` | Cap agent turns (`--print` and SDK) |
 | `--max-budget-usd <USD>` | Stop the session once its spend, subagents included, reaches this many dollars (`--print` and SDK). The request that crosses the cap finishes; the next one does not start, and the SDK result is `error_max_budget_usd`. A model Maki has no price for never counts toward the cap, and Maki warns once when that happens |
+| `--sandbox` | Run tool handlers and code execution in a namespace-isolated sandbox (TUI only) |
 | `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, so project instructions are dropped too. Subagents keep their own |
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
