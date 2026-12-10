@@ -385,7 +385,10 @@ impl OsHost<'_> {
             | OsFunctionCall::AsyncSystemSleep(delay) => self.sleep(delay),
             OsFunctionCall::ReadBytes(_)
             | OsFunctionCall::WriteBytes(_)
-            | OsFunctionCall::AppendBytes(_) => Err(runtime_error(BINARY_FILES_UNSUPPORTED).into()),
+            | OsFunctionCall::AppendBytes(_)
+            | OsFunctionCall::WriteBytesAt(_) => {
+                Err(runtime_error(BINARY_FILES_UNSUPPORTED).into())
+            }
             OsFunctionCall::CreateExclusive(_) => {
                 Err(runtime_error(EXCLUSIVE_CREATE_UNSUPPORTED).into())
             }

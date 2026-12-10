@@ -1,0 +1,56 @@
+---
+source: maki-acp/src/translate.rs
+expression: updates_json(&messages)
+---
+[
+  {
+    "content": {
+      "text": "hello",
+      "type": "text"
+    },
+    "sessionUpdate": "user_message_chunk"
+  },
+  {
+    "content": {
+      "text": "hmm",
+      "type": "text"
+    },
+    "sessionUpdate": "agent_thought_chunk"
+  },
+  {
+    "content": {
+      "text": "let me check",
+      "type": "text"
+    },
+    "sessionUpdate": "agent_message_chunk"
+  },
+  {
+    "rawInput": {
+      "command": "ls"
+    },
+    "sessionUpdate": "tool_call",
+    "title": "bash",
+    "toolCallId": "tu-1"
+  },
+  {
+    "content": [
+      {
+        "content": {
+          "text": "```\nfile.rs\n```",
+          "type": "text"
+        },
+        "type": "content"
+      }
+    ],
+    "sessionUpdate": "tool_call_update",
+    "status": "completed",
+    "toolCallId": "tu-1"
+  },
+  {
+    "content": {
+      "text": "done",
+      "type": "text"
+    },
+    "sessionUpdate": "agent_message_chunk"
+  }
+]

@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use jiff::Timestamp;
+use maki_config::ThinkingDisplay;
 use maki_storage::frame::FactsUpdate;
 use maki_storage::intern;
 pub use maki_storage::sessions::Effort;
@@ -467,6 +468,10 @@ pub enum ContentBlock {
         /// own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_id: Option<String>,
+        /// A note to the user between tool calls rather than reasoning, so it
+        /// renders as assistant text. The wire still sends it back as thinking.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        progress_update: bool,
     },
     RedactedThinking {
         data: String,
@@ -1038,6 +1043,11 @@ pub enum ProviderEvent {
     ThinkingDelta {
         text: String,
     },
+    /// Sent whole once its block closes, so each update lands as its own
+    /// message instead of running into the text around it.
+    ProgressUpdate {
+        text: String,
+    },
     ToolUseStart {
         id: String,
         name: String,
@@ -1109,6 +1119,14 @@ const ADAPTIVE_SINCE_OPUS: (u32, u32) = (4, 7);
 const THINKS_BY_DEFAULT_SINCE: (u32, u32) = (5, 0);
 const GEMINI_LEVEL_SINCE: u32 = 3;
 const OPUS: &str = "opus";
+/// Ask any other model for `updates` and its reasoning comes back empty, with
+/// no update in its place, so it keeps `summarized`.
+const PROGRESS_UPDATES_SINCE: [(&str, (u32, u32)); 4] = [
+    (OPUS, (5, 5)),
+    ("sonnet", (5, 5)),
+    ("fable", (5, 0)),
+    ("mythos", (5, 1)),
+];
 const CLAUDE: &str = "claude";
 const GEMINI: &str = "gemini";
 const LATEST: &str = "latest";
@@ -1153,6 +1171,14 @@ fn requires_adaptive(model_id: &str) -> bool {
             ADAPTIVE_SINCE
         };
         version >= since
+    })
+}
+
+fn writes_progress_updates(model_id: &str) -> bool {
+    claude_version(model_id).is_some_and(|(family, version)| {
+        PROGRESS_UPDATES_SINCE
+            .iter()
+            .any(|(since_family, since)| family == *since_family && version >= *since)
     })
 }
 
@@ -1592,7 +1618,7 @@ impl ThinkingConfig {
     /// Anthropic messages API body. Adaptive-thinking models get the native
     /// adaptive knob plus `output_config.effort`; legacy models get a plain
     /// token budget.
-    pub fn apply_to_body(self, body: &mut Value, model: &Model) {
+    pub fn apply_to_body(self, body: &mut Value, model: &Model, display: ThinkingDisplay) {
         if requires_adaptive(&model.id) {
             if matches!(self, Self::Off) {
                 return;
@@ -1600,7 +1626,7 @@ impl ThinkingConfig {
             // These models default `display` to "omitted", so thinking arrives
             // empty and tool calls pop up out of nowhere in the UI. Asking for
             // the summary back costs nothing: thinking tokens bill the same.
-            body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+            body["thinking"] = json!({"type": "adaptive", "display": display});
             if let Some(effort) = self.effort_str(&dialect::ANTHROPIC_ADAPTIVE, model) {
                 body["output_config"]["effort"] = json!(effort);
             }
@@ -1838,6 +1864,8 @@ pub struct RequestOptions {
     pub thinking: ThinkingConfig,
     /// Raw user preference, reconciled by [`RequestOptions::clamped`] before use.
     pub fast: bool,
+    /// Raw user preference like `fast`. Only the Anthropic codec reads it.
+    pub display: ThinkingDisplay,
 }
 
 impl RequestOptions {
@@ -1848,6 +1876,11 @@ impl RequestOptions {
         Self {
             thinking: self.thinking.clamped(model),
             fast: self.fast && model.supports_fast(),
+            display: if writes_progress_updates(&model.id) {
+                self.display
+            } else {
+                ThinkingDisplay::Summarized
+            },
         }
     }
 }
@@ -1988,6 +2021,24 @@ mod tests {
     const UPDATE_HINT_SLOT: &str = "memory/tags";
     const GONE_HINT_SLOT: &str = "todo/after_instructions";
     const UPDATE_HINT: &str = "rust, cache";
+
+    const STORED_DISPLAY_TEXT: &str = "fix the test [image]";
+    const STORED_AT: u64 = 1_793_600_000_123;
+    const STORED_THINKING: &str = "the test waits on a timer";
+    const STORED_SIGNATURE: &str = "sig";
+    const STORED_REASONING_ID: &str = "rs_1";
+    const STORED_TOOL: &str = "bash";
+    const STORED_SIGNED_CALL: &str = "toolu_signed";
+    const STORED_INPUT_ERROR: &str = "invalid JSON arguments";
+    const STORED_NEWER_BLOCK: &str = "from_a_newer_build";
+    const STORED_RECEIPT: &str = "moved to the background";
+    const STORED_LOADED_TOOL: &str = "srv__fetch";
+    const STORED_NOTICE: &str = "task finished";
+    const STORED_MODEL: &str = "anthropic/claude-opus-5-5";
+    const STORED_CWD: &str = "/project";
+    const STORED_INSTRUCTIONS: &str = "be brief";
+    /// Where [`stored_transcript`] keeps its assistant turn.
+    const STORED_ASSISTANT_INDEX: usize = 2;
     const UNKNOWN_BLOCK_TYPE: &str = "server_tool_use";
     const NEWER_MEDIA_TYPE: &str = "image/heic";
     const UNKNOWN_VARIANT_NAME: &str = "unknown";
@@ -2131,6 +2182,124 @@ mod tests {
         };
         assert_eq!(serde_json::to_value(&message).unwrap(), stored);
         assert_eq!(serde_json::from_value::<Message>(stored).unwrap(), message);
+    }
+
+    /// Every block, field and kind a session file can hold, next to a bare
+    /// message that shows what is left out when unset.
+    fn stored_transcript() -> Vec<Message> {
+        let settled = |end| TaskSettled {
+            task: TASK_ID.into(),
+            end,
+        };
+        let context_update = |update| Message {
+            kind: MessageKind::ContextUpdate(Arc::new(update)),
+            ..Message::user(UPDATE_TEXT.into())
+        };
+        vec![
+            Message::user(PROMPT.into()),
+            Message {
+                display_text: Some(STORED_DISPLAY_TEXT.into()),
+                created_at: Some(STORED_AT),
+                content: vec![
+                    ContentBlock::Text {
+                        text: PROMPT.into(),
+                    },
+                    ContentBlock::Image {
+                        source: ImageSource::new(ImageMediaType::Png, INTERNED_DATA.into()),
+                    },
+                ],
+                ..Default::default()
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: STORED_THINKING.into(),
+                        signature: None,
+                        reasoning_id: None,
+                        progress_update: false,
+                    },
+                    ContentBlock::Thinking {
+                        thinking: STORED_THINKING.into(),
+                        signature: Some(STORED_SIGNATURE.into()),
+                        reasoning_id: Some(STORED_REASONING_ID.into()),
+                        progress_update: false,
+                    },
+                    ContentBlock::RedactedThinking {
+                        data: OTHER_DATA.into(),
+                    },
+                    ContentBlock::tool_use(TASK_ID, STORED_TOOL, json!({"command": "ls"})),
+                    ContentBlock::ToolUse {
+                        id: STORED_SIGNED_CALL.into(),
+                        name: STORED_TOOL.into(),
+                        input: json!({}),
+                        thought_signature: Some(STORED_SIGNATURE.into()),
+                        input_error: Some(STORED_INPUT_ERROR.into()),
+                    },
+                    ContentBlock::Unknown(json!({"type": STORED_NEWER_BLOCK, "payload": [1, 2]})),
+                ],
+                ..Default::default()
+            },
+            Message {
+                receipts: vec![TASK_ID.into()],
+                content: vec![
+                    ContentBlock::tool_result(TASK_ID, STORED_RECEIPT, false),
+                    ContentBlock::ToolResult {
+                        tool_use_id: STORED_SIGNED_CALL.into(),
+                        content: STORED_INPUT_ERROR.into(),
+                        is_error: true,
+                        loaded_tools: vec![STORED_LOADED_TOOL.into()],
+                    },
+                ],
+                ..Default::default()
+            },
+            Message {
+                kind: MessageKind::Observation,
+                answers: Some(TaskAnswer::Part(settled(TaskEnd::Failed))),
+                ..Message::user(STORED_NOTICE.into())
+            },
+            Message {
+                kind: MessageKind::Observation,
+                answers: Some(TaskAnswer::Settles(settled(TaskEnd::Finished))),
+                markdown: true,
+                ..Message::user(STORED_NOTICE.into())
+            },
+            context_update(FactsUpdate {
+                date: Some(UPDATE_DATE.into()),
+                model: Some(STORED_MODEL.into()),
+                cwd: Some(STORED_CWD.into()),
+                instructions: Some(STORED_INSTRUCTIONS.into()),
+                plan: Some(PlanChange::Entered(UPDATE_PLAN.into())),
+                hints: BTreeMap::from([
+                    (UPDATE_HINT_SLOT.into(), Some(UPDATE_HINT.into())),
+                    (GONE_HINT_SLOT.into(), None),
+                ]),
+            }),
+            context_update(FactsUpdate {
+                plan: Some(PlanChange::Ended),
+                ..FactsUpdate::default()
+            }),
+        ]
+    }
+
+    #[test]
+    fn stored_messages_wire_format() {
+        let transcript = stored_transcript();
+        let stored = serde_json::to_value(&transcript).unwrap();
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(stored);
+        });
+
+        let mut read_back = transcript;
+        for block in &mut read_back[STORED_ASSISTANT_INDEX].content {
+            if let ContentBlock::ToolUse { input_error, .. } = block {
+                *input_error = None;
+            }
+        }
+        assert_eq!(
+            serde_json::from_value::<Vec<Message>>(stored).unwrap(),
+            read_back
+        );
     }
 
     /// `created_at` is a frozen session-format field: written only when set, read
@@ -2662,7 +2831,11 @@ mod tests {
     #[test_case(ThinkingConfig::Effort(Max), "claude-opus-5.5", json!({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "max"}}) ; "effort_max_passthrough")]
     fn thinking_apply_to_body(config: ThinkingConfig, model_id: &str, expected: Value) {
         let mut body = json!({});
-        config.apply_to_body(&mut body, &thinking_model(model_id));
+        config.apply_to_body(
+            &mut body,
+            &thinking_model(model_id),
+            ThinkingDisplay::Summarized,
+        );
         assert_eq!(body, expected);
     }
 
@@ -2679,6 +2852,19 @@ mod tests {
     #[test_case("gpt-5", None ; "not_claude")]
     fn claude_version_parses(model_id: &str, expected: Option<(&str, (u32, u32))>) {
         assert_eq!(claude_version(model_id), expected);
+    }
+
+    #[test_case("claude-opus-5-5", ThinkingDisplay::Updates ; "first_version")]
+    #[test_case("claude-opus-6", ThinkingDisplay::Updates ; "later_version")]
+    #[test_case("claude-opus-5", ThinkingDisplay::Summarized ; "earlier_version")]
+    #[test_case("claude-haiku-5-5", ThinkingDisplay::Summarized ; "family_without_updates")]
+    #[test_case("gpt-5", ThinkingDisplay::Summarized ; "not_claude")]
+    fn request_options_clamped_display(model_id: &str, expected: ThinkingDisplay) {
+        let opts = RequestOptions {
+            display: ThinkingDisplay::Updates,
+            ..Default::default()
+        };
+        assert_eq!(opts.clamped(&thinking_model(model_id)).display, expected);
     }
 
     const TRIMMED_TURN: u32 = 8_192;
@@ -2985,7 +3171,7 @@ mod tests {
         model.thinking_override = Some(Support::Required);
         let thinking = RequestOptions {
             thinking: ThinkingConfig::Off,
-            fast: false,
+            ..Default::default()
         }
         .clamped(&model)
         .thinking;
@@ -3141,7 +3327,7 @@ mod tests {
         model.thinking_override = thinking_override;
         let opts = RequestOptions {
             thinking,
-            fast: false,
+            ..Default::default()
         };
         assert_eq!(opts.clamped(&model).thinking, expected);
     }
@@ -3223,6 +3409,7 @@ mod tests {
         let opts = RequestOptions {
             thinking: ThinkingConfig::Off,
             fast: true,
+            ..Default::default()
         };
         assert!(!opts.clamped(&model).fast);
     }
@@ -3257,6 +3444,7 @@ mod tests {
             thinking: "x".into(),
             signature: None,
             reasoning_id: None,
+            progress_update: false,
         };
         let json = serde_json::to_value(&block).unwrap();
         assert!(json.get("signature").is_none());

@@ -13,7 +13,11 @@ use super::{
     WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::components::command::ParsedCommand;
+use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::{Action, ExitRequest, Status};
+use maki_config::{PermissionRule, PermissionTarget, RuleOrigin};
+
+const PERMISSION_RULE_GONE_MSG: &str = "Permission rule not found";
 
 impl App {
     /// Entry point for `maki.api.run_command`: splits a command line into the
@@ -102,6 +106,7 @@ impl App {
                 self.flash(msg.into());
                 vec![]
             }
+            "/permissions" => self.open_permissions(),
             "/fast" => {
                 match self.set_fast(!self.state.fast_intent()) {
                     Ok(()) => self.flash(
@@ -266,5 +271,107 @@ impl App {
             Err(e) => self.flash(format!("cd: {e}")),
         }
         vec![]
+    }
+
+    fn open_permissions(&mut self) -> Vec<Action> {
+        let (entries, error) = self.permission_entries();
+        let project_read_only = !self.permissions.project_config().is_trusted();
+        self.permissions_picker.open(
+            entries,
+            error,
+            self.background_everywhere(),
+            self.runs_turn(),
+            project_read_only,
+        );
+        vec![]
+    }
+
+    pub(super) fn handle_permissions_action(
+        &mut self,
+        action: PermissionsPickerAction,
+    ) -> Vec<Action> {
+        match action {
+            PermissionsPickerAction::Delete(entry) => self.delete_permission_rule(entry),
+            PermissionsPickerAction::Consumed | PermissionsPickerAction::Close => vec![],
+        }
+    }
+
+    fn delete_permission_rule(&mut self, entry: PermissionEntry) -> Vec<Action> {
+        match entry.layer {
+            RuleLayer::Session => {
+                if self.permissions.remove_session_rule(&entry.rule) {
+                    self.checkpoint_now();
+                    self.refresh_permissions_picker();
+                } else {
+                    self.flash(PERMISSION_RULE_GONE_MSG.into());
+                }
+                vec![]
+            }
+            RuleLayer::Global => {
+                self.remove_saved_permission(&entry.rule, PermissionTarget::Global)
+            }
+            RuleLayer::Project => {
+                let target = PermissionTarget::Project(self.permissions.project_config().clone());
+                self.remove_saved_permission(&entry.rule, target)
+            }
+        }
+    }
+
+    fn remove_saved_permission(
+        &mut self,
+        rule: &PermissionRule,
+        target: PermissionTarget,
+    ) -> Vec<Action> {
+        match maki_config::remove_permission_rule(
+            &rule.tool,
+            rule.scope.as_deref(),
+            rule.effect,
+            &target,
+        ) {
+            Ok(true) => {
+                // An "always" answer saved the rule here *and* for this
+                // session, and the reload hands the session over with its
+                // rules, so the copy has to go with the file entry.
+                self.permissions.remove_session_rule(rule);
+                self.saved_rule_removals.push(rule.clone());
+                self.quit_with(ExitRequest::Reload)
+            }
+            Ok(false) => {
+                self.flash(PERMISSION_RULE_GONE_MSG.into());
+                vec![]
+            }
+            Err(e) => {
+                self.flash(e);
+                vec![]
+            }
+        }
+    }
+
+    fn permission_entries(&self) -> (Vec<PermissionEntry>, Option<String>) {
+        let mut entries: Vec<PermissionEntry> = self
+            .permissions
+            .session_rules_snapshot()
+            .into_iter()
+            .map(|rule| PermissionEntry::new(rule, RuleLayer::Session))
+            .collect();
+        let error = match maki_config::config_rule_views(self.permissions.project_config()) {
+            Ok(views) => {
+                entries.extend(views.into_iter().map(|view| {
+                    let layer = match view.origin {
+                        RuleOrigin::Global => RuleLayer::Global,
+                        RuleOrigin::Project => RuleLayer::Project,
+                    };
+                    PermissionEntry::new(view.rule, layer)
+                }));
+                None
+            }
+            Err(e) => Some(e),
+        };
+        (entries, error)
+    }
+
+    fn refresh_permissions_picker(&mut self) {
+        let (entries, _) = self.permission_entries();
+        self.permissions_picker.replace(entries);
     }
 }

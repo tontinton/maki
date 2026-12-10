@@ -390,6 +390,7 @@ impl App {
             chat.opts = sa.thinking.map(|thinking| RequestOptions {
                 thinking: thinking.into(),
                 fast: sa.fast,
+                ..Default::default()
             });
             chat.load_messages(display);
             // The session file keeps the transcript but never how it ended,

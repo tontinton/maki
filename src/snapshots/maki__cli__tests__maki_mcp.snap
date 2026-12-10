@@ -1,0 +1,16 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Manage MCP server authentication
+
+Usage: maki mcp <COMMAND>
+
+Commands:
+  auth    Authenticate with an MCP server
+  logout  Remove stored OAuth credentials for an MCP server
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help

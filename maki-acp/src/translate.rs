@@ -446,6 +446,11 @@ fn replay_assistant(
     for block in &msg.content {
         match block {
             MsgBlock::Text { text } => updates.push(text_delta(text)),
+            MsgBlock::Thinking {
+                thinking,
+                progress_update: true,
+                ..
+            } => updates.push(text_delta(thinking)),
             MsgBlock::Thinking { thinking, .. } => updates.push(thinking_delta(thinking)),
             MsgBlock::ToolUse {
                 id, name, input, ..
@@ -558,6 +563,21 @@ mod tests {
             .collect()
     }
 
+    #[test_case(false, "agent_thought_chunk" ; "reasoning")]
+    #[test_case(true, "agent_message_chunk" ; "progress_update")]
+    fn replay_thinking_by_kind(progress_update: bool, expected: &str) {
+        let messages = vec![assistant(vec![MsgBlock::Thinking {
+            thinking: "hmm".into(),
+            signature: None,
+            reasoning_id: None,
+            progress_update,
+        }])];
+        let json = updates_json(&messages);
+        assert_eq!(json.len(), 1);
+        assert_eq!(json[0]["sessionUpdate"], expected);
+        assert_eq!(json[0]["content"]["text"], "hmm");
+    }
+
     #[test]
     fn replay_full_conversation_in_order() {
         let messages = vec![
@@ -567,6 +587,7 @@ mod tests {
                     thinking: "hmm".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 MsgBlock::Text {
                     text: "let me check".into(),
@@ -584,27 +605,9 @@ mod tests {
             }]),
         ];
 
-        let json = updates_json(&messages);
-        assert_eq!(json.len(), 6);
-        assert_eq!(json[0]["sessionUpdate"], "user_message_chunk");
-        assert_eq!(json[0]["content"]["text"], "hello");
-        assert_eq!(json[1]["sessionUpdate"], "agent_thought_chunk");
-        assert_eq!(json[1]["content"]["text"], "hmm");
-        assert_eq!(json[2]["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(json[2]["content"]["text"], "let me check");
-        assert_eq!(json[3]["sessionUpdate"], "tool_call");
-        assert_eq!(json[3]["toolCallId"], "tu-1");
-        assert!(json[3]["kind"].is_null());
-        assert_eq!(json[3]["rawInput"]["command"], "ls");
-        assert_eq!(json[4]["sessionUpdate"], "tool_call_update");
-        assert_eq!(json[4]["toolCallId"], "tu-1");
-        assert_eq!(json[4]["status"], "completed");
-        assert_eq!(
-            json[4]["content"][0]["content"]["text"],
-            "```\nfile.rs\n```"
-        );
-        assert_eq!(json[5]["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(json[5]["content"]["text"], "done");
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(updates_json(&messages));
+        });
     }
 
     #[test]

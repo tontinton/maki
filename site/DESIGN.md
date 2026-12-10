@@ -8,7 +8,7 @@ The landing, `/plugins/` and the docs are one site. `docs/DESIGN.md` covers the 
 ## Type
 
 - Nunito (`--font-body`, self-hosted variable latin woff2, 39KB, preloaded) carries wordmark, tagline, headings, body. Nothing is fetched from Google.
-- Mono is the machine voice only: nav breadcrumb, install command, labels, code. Mono body copy is on every AI-slop checklist.
+- Mono is the machine voice only: nav breadcrumb, install command, code, and labels that are identifiers (a tool's name, a file, a command). A prose label (`Full visibility`), a provider name, the footer and the DOOM line are Nunito. Mono prose is on every AI-slop checklist.
 - The wordmark is plain `maki` in Nunito 800: no caret, no accent block, no dot on the `i`. Metrics are load-bearing (`clamp(2.5rem, 5vw, 3.5rem)`, `-0.03em`, `line-height: 1.05`); 4rem reads heavy with the same face. Mono (squat `m`) and Fraunces were both tried and rejected.
 
 ## Theme
@@ -44,7 +44,7 @@ Nothing sits beside the command, so it wraps instead of cropping; the old flex r
 
 ## The two item sections
 
-`Where tokens go` and `What you get` share one component: a two-column grid of items, each a mono label over one or two short paragraphs (`.features` / `.feature`). Labels that point somewhere carry an arrow, down for this page and up-right for the docs. The label needs `0.6rem` under it, a clear step above the `0.5rem` between prose groups; at `0.3rem` it landed on the same step and the bold mono read as glued to its first line. Neither section has a footer; the 2x claim is the hero's job.
+`Where tokens go` and `What you get` share one component: a two-column grid of items, each a label over one or two short paragraphs (`.features` / `.feature`). A label that is a tool's name carries `.tool` and is mono; the rest are Nunito 800. Labels that point somewhere carry an arrow, down for this page and up-right for the docs. The label needs `0.6rem` under it, a clear step above the `0.5rem` between prose groups; at `0.3rem` it landed on the same step and the bold mono read as glued to its first line. Neither section has a footer; the 2x claim is the hero's job.
 
 - Every token entry names a mechanism and a number in the same breath ("Costs 59 tok/turn, saves 224 on reads"), and the numbers stay in the sentences. A right-hand column of figures cannot be set: align on a shared right edge and the units run ragged, align the value flush right and the figures stop lining up, stack the unit under the figure and it becomes a dim 0.78rem caption.
 - Two earlier forms are dead. A two-column table of keys and notes: a `max-width` on the note cell shortens its `border-top` with it, so every row rule stopped 130px short and the block read as shoved left although it was centred to the pixel; even fixed, a table of prose beside a grid of prose is two components doing one job. Before that, two `<h2>`s side by side with ten equal paragraphs and coloured pips that encoded nothing.
@@ -52,7 +52,11 @@ Nothing sits beside the command, so it wraps instead of cropping; the old flex r
 
 ## Voice
 
-The copy is Tony's: first person, telegraphic, blunt ("so this one is big", "Most agents only see `git`"). When a section is restructured the sentences get cut, not rewritten. A pass that smoothed them came back with em-dash pivots, negative parallelism ("cheaper is not X, it is Y") and evenly weighted triplets, which is what people mean by AI-written. Colons and periods do that work.
+The copy is Tony's: first person, telegraphic, blunt ("so this one is big", "Most agents only see `git`"). When a section is restructured the sentences get cut, not rewritten.
+
+Headings and labels say what the thing is or does (`index: skeletons instead of whole files`, `Bash-aware permissions`). Slogans are out: "read less, know more" is balanced antithesis, "think inside the sandbox" is a pun, "hackable all the way down" is stock, and "Sensible" grades itself. Link text names the target (`report.zip`), never "click here".
+
+Nothing animates as if it were running when it is not. The `code_execution` output used to fade in line by line behind a blinking caret, which performs a run that never happens; it is static now. The `index` dissolve stays, because it shows which lines the skeleton keeps. A pass that smoothed them came back with em-dash pivots, negative parallelism ("cheaper is not X, it is Y") and evenly weighted triplets, which is what people mean by AI-written. Colons and periods do that work.
 
 Prose runs in groups of one or two sentences with 0.5rem between them, tighter than a paragraph break and looser than a line break, so a block still reads as one item. Four sentences run together is a wall at this measure.
 

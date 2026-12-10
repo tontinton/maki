@@ -165,13 +165,7 @@ pub(crate) async fn refreshed_tokens(
     let fresh = match refresh(&current).await {
         Ok(fresh) => fresh,
         Err(e) => {
-            let cleared = matches!(
-                e,
-                AgentError::Api {
-                    status: BAD_REQUEST_STATUS | UNAUTHORIZED_STATUS,
-                    ..
-                }
-            );
+            let cleared = grant_refused(&e);
             warn!(provider, cleared, error = %e, "OAuth refresh failed");
             if cleared {
                 let (dir, owned) = (dir.clone(), provider.to_owned());
@@ -194,6 +188,16 @@ pub(crate) async fn refreshed_tokens(
         warn!(provider, error = %e, "could not persist refreshed OAuth tokens");
     }
     Ok(fresh)
+}
+
+pub(crate) fn grant_refused(error: &AgentError) -> bool {
+    matches!(
+        error,
+        AgentError::Api {
+            status: BAD_REQUEST_STATUS | UNAUTHORIZED_STATUS,
+            ..
+        }
+    )
 }
 
 /// Whether `held` must give way to the stored tokens: it expired, or a peer

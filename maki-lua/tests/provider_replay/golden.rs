@@ -422,7 +422,7 @@ impl Replay {
             &tx,
             RequestOptions {
                 thinking: turn.thinking.into(),
-                fast: false,
+                ..Default::default()
             },
             turn.session.as_ref(),
         ));
@@ -495,10 +495,10 @@ fn normalise_clock(observed: &mut Value, samples: &[Timestamp]) {
 /// The UTC date `at` falls on, as `YYYY-MM-DD`, and the epoch milliseconds of
 /// the midnight that ends it.
 fn utc_day(at: Timestamp) -> (String, u64) {
-    let day = at.to_zoned(TimeZone::UTC).date();
+    let day = at.to_zoned_datetime(TimeZone::UTC).date();
     let midnight = day
         .tomorrow()
-        .and_then(|next| next.to_zoned(TimeZone::UTC))
+        .and_then(|next| next.to_zoned_datetime(TimeZone::UTC))
         .expect(NO_MIDNIGHT);
     (
         day.to_string(),

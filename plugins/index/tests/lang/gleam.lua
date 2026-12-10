@@ -179,3 +179,23 @@ type Alias(a) = Result(a, Nil)
     "type Alias(a)",
   })
 end)
+
+case("gleam_import_names_and_aliases", function()
+  local src = [==[
+import gleam/option.{
+  type Option,
+  Some,
+  None as Nothing,
+} as opt
+import gleam/list as l
+import gleam/io.{}
+
+pub type Handle
+]==]
+  local out = idx(src, "gleam")
+  has(out, { "gleam/{io, list/as l, option/Option, Some, None as Nothing as opt}", "type Handle [9]" })
+end)
+
+case("gleam_import_without_a_module", function()
+  has(idx("import .{a}\n", "gleam"), { "imports: [1]", "  a" })
+end)

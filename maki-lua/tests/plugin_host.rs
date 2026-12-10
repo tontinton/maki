@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
+use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_seed;
 use maki_agent::tools::{
@@ -27,7 +28,7 @@ use maki_agent::{
 };
 use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
-    ThinkingLines, ToolKey, ToolOutputLines,
+    ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
 };
 use maki_lua::test_support::{fire_autocmd, runtime};
 use maki_lua::{
@@ -51,6 +52,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 
 const BUILTIN_COMMANDS: &[&str] = &["/sessions", "/rename", "/tasks"];
+const SNAPSHOT_ENVIRONMENT: &str =
+    "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01";
+const SNAPSHOT_INSTRUCTIONS: &str = "\n\nEXAMPLE_INSTRUCTIONS";
 const BASH_HIGHLIGHT_TIMEOUT_SECS: u64 = 10;
 const BASH_HIGHLIGHT_COMMAND: &str = "printf ready";
 const BASH_HIGHLIGHT_OUTPUT: &str = "ready";
@@ -132,6 +136,22 @@ fn builtins_host_with(config: &PluginsConfig) -> (Arc<ToolRegistry>, PluginHost)
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_builtins(config).unwrap();
     (reg, host)
+}
+
+/// What the model reads with every built-in plugin's hints filled in. The
+/// bare templates are pinned in `maki-agent/src/prompts/tests`, which also
+/// covers the plan prompt, since no plugin hints into it.
+#[test_case::test_case(PromptId::System, "system" ; "system")]
+#[test_case::test_case(PromptId::Research, "research" ; "research")]
+#[test_case::test_case(PromptId::General, "general" ; "general")]
+fn builtin_plugins_prompt(id: PromptId, name: &str) {
+    let (_reg, host) = builtins_host();
+    let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    let vars = Vars::new().set("{environment}", SNAPSHOT_ENVIRONMENT);
+    insta::assert_snapshot!(
+        format!("builtin_plugins_prompt_{name}"),
+        slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS)
+    );
 }
 
 /// A tool can be registered and still stay invisible to the model, so this
@@ -6115,6 +6135,35 @@ fn restore_tool_async_ordering_and_delivery() {
     );
 }
 
+#[test]
+fn write_tool_append_reports_appended_bytes_and_file_size() {
+    const EXISTING: &str = "alpha\n";
+    const APPENDED: &str = "beta\n";
+
+    let (reg, _host) = builtins_host();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("notes.txt");
+    std::fs::write(&path, EXISTING).unwrap();
+
+    let output = exec_tool(
+        &reg,
+        "write",
+        serde_json::json!({"path": path, "content": APPENDED, "append": true}),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{EXISTING}{APPENDED}")
+    );
+    let appended = format!("appended {} bytes to ", APPENDED.len());
+    let total = format!("(file now {} bytes)", EXISTING.len() + APPENDED.len());
+    assert!(
+        output.starts_with(&appended) && output.ends_with(&total),
+        "got: {output}"
+    );
+}
+
 /// The paths are not `.md`: compiling the markdown syntax costs seconds of
 /// CPU in a debug build, which a loaded CI runner stretches past the 30s
 /// restore barrier, and the assertions only read plain text.
@@ -8837,10 +8886,12 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
     const OPENED_UNDER: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Adaptive,
         fast: false,
+        display: ThinkingDisplay::Summarized,
     };
     const LOWERED_TO: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Off,
         fast: false,
+        display: ThinkingDisplay::Summarized,
     };
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();

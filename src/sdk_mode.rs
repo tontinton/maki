@@ -413,6 +413,31 @@ fn maki_to_claude_tool_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+fn init_payload(
+    cwd: &str,
+    tool_names: &[String],
+    model_id: &str,
+    permission_mode: PermissionMode,
+) -> SystemPayload {
+    let tools: Vec<&str> = tool_names
+        .iter()
+        .map(|name| maki_to_claude_tool_name(name))
+        .collect();
+    SystemPayload {
+        subtype: "init",
+        extra: serde_json::json!({
+            "cwd": cwd,
+            "tools": tools,
+            "model": model_id,
+            "permissionMode": permission_mode.as_str(),
+            "apiKeySource": "none",
+            "mcp_servers": [],
+            "slash_commands": [],
+            "output_style": "default",
+        }),
+    }
+}
+
 #[derive(Clone)]
 struct SdkWriter {
     session_id: SessionRef,
@@ -621,24 +646,12 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         session_id: handle.session_id.clone(),
         out_tx,
     };
-    let tools: Vec<&str> = handle
-        .tool_names
-        .iter()
-        .map(|t| maki_to_claude_tool_name(t))
-        .collect();
-    writer.emit_system(
-        "init",
-        serde_json::json!({
-            "cwd": working_dir,
-            "tools": tools,
-            "model": startup_model.id,
-            "permissionMode": permission_mode.as_str(),
-            "apiKeySource": "none",
-            "mcp_servers": [],
-            "slash_commands": [],
-            "output_style": "default",
-        }),
-    )?;
+    writer.emit(WireInner::System(init_payload(
+        &working_dir,
+        &handle.tool_names,
+        &startup_model.id,
+        permission_mode,
+    )))?;
 
     let shared = Arc::new(Mutex::new(Shared {
         model: startup_model.clone(),
@@ -1093,7 +1106,7 @@ impl EventPump {
                     self.emit_stream(events)?;
                 }
             }
-            AgentEvent::ThinkingDelta { text } => {
+            AgentEvent::ThinkingDelta { text } | AgentEvent::ProgressUpdate { text } => {
                 if self.include_partial_messages {
                     let model = self.model_id();
                     let events = self.synth.thinking_delta(&model, text);
@@ -1351,6 +1364,7 @@ mod tests {
     }
 
     const MODEL: &str = "test-model";
+    const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
 
     fn types(events: &[Value]) -> Vec<&str> {
         events.iter().map(|e| e["type"].as_str().unwrap()).collect()
@@ -1533,10 +1547,39 @@ mod tests {
         assert!(content_images(&bad).is_empty());
     }
 
+    /// Every message kind an SDK client reads off stdout.
     #[test]
-    fn wire_result_serializes_correctly() {
-        let msg = WireMessage {
-            inner: WireInner::Result(ResultPayload {
+    fn wire_messages() {
+        let payloads = [
+            WireInner::System(init_payload(
+                "/tmp",
+                &["read".to_owned(), "mcp__docs__search".to_owned()],
+                "test",
+                PermissionMode::Default,
+            )),
+            WireInner::Assistant(AssistantPayload {
+                message: AssistantMessage {
+                    id: "msg_1".into(),
+                    model: "test".into(),
+                    role: "assistant",
+                    content: serde_json::json!([{"type": "text", "text": "done"}]),
+                    stop_reason: Some(StopReason::EndTurn),
+                    usage: TokenUsage::default(),
+                },
+                parent_tool_use_id: Some("tool_123".into()),
+            }),
+            WireInner::User(UserPayload {
+                message: UserMessage {
+                    role: "user",
+                    content: serde_json::json!([{
+                        "type": "tool_result",
+                        "tool_use_id": "tool_123",
+                        "content": "ok",
+                    }]),
+                },
+                parent_tool_use_id: None,
+            }),
+            WireInner::Result(ResultPayload {
                 subtype: "success",
                 is_error: false,
                 duration_ms: 1000,
@@ -1547,41 +1590,10 @@ mod tests {
                 usage: TokenUsage::default(),
                 permission_denials: Vec::new(),
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "result");
-        assert_eq!(json["subtype"], "success");
-        assert_eq!(json["num_turns"], 1);
-        assert!(json.get("session_id").is_some());
-    }
-
-    #[test]
-    fn wire_init_serializes_correctly() {
-        let msg = WireMessage {
-            inner: WireInner::System(SystemPayload {
-                subtype: "init",
-                extra: serde_json::json!({
-                    "cwd": "/tmp",
-                    "tools": ["Read"],
-                    "model": "test",
-                    "permissionMode": "default",
-                }),
+            WireInner::StreamEvent(StreamEventPayload {
+                event: serde_json::json!({"type": "message_stop"}),
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "system");
-        assert_eq!(json["subtype"], "init");
-        assert_eq!(json["cwd"], "/tmp");
-    }
-
-    #[test]
-    fn wire_control_response_serializes() {
-        let msg = WireMessage {
-            inner: WireInner::ControlResponse(ControlResponsePayload {
+            WireInner::ControlResponse(ControlResponsePayload {
                 response: ControlResponseInner {
                     subtype: "success",
                     request_id: "req_1".into(),
@@ -1589,18 +1601,7 @@ mod tests {
                     error: None,
                 },
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "control_response");
-        assert_eq!(json["response"]["request_id"], "req_1");
-    }
-
-    #[test]
-    fn wire_control_request_serializes() {
-        let msg = WireMessage {
-            inner: WireInner::ControlRequest(ControlRequestPayload {
+            WireInner::ControlRequest(ControlRequestPayload {
                 request_id: "req_5".into(),
                 request: ControlRequestInner {
                     subtype: "can_use_tool",
@@ -1609,13 +1610,15 @@ mod tests {
                     tool_use_id: Some("tool_123".into()),
                 },
             }),
-            session_id: SessionRef::generate(),
+        ];
+        let messages = payloads.map(|inner| WireMessage {
+            inner,
+            session_id: SESSION_ID.parse().unwrap(),
             uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "control_request");
-        assert_eq!(json["request"]["subtype"], "can_use_tool");
-        assert_eq!(json["request"]["tool_name"], "Read");
+        });
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(messages);
+        });
     }
 
     #[test_case("claude-opus-4-6", "anthropic/claude-opus-4-6"; "claude_prefix")]

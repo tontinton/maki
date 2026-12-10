@@ -64,7 +64,8 @@ impl App {
             | KeyboardOwner::ThemePicker
             | KeyboardOwner::ModelPicker
             | KeyboardOwner::LoginPicker
-            | KeyboardOwner::McpPicker => picker,
+            | KeyboardOwner::McpPicker
+            | KeyboardOwner::Permissions => picker,
             KeyboardOwner::Alert
             | KeyboardOwner::PackReview
             | KeyboardOwner::PlanForm
@@ -370,6 +371,12 @@ impl App {
         if self.mcp_picker.is_open() {
             record(KeyboardOwner::McpPicker, self.mcp_picker.view(frame, full));
         }
+        if self.permissions_picker.is_open() {
+            record(
+                KeyboardOwner::Permissions,
+                self.permissions_picker.view(frame, full),
+            );
+        }
 
         (overlay_rect, picker_caret)
     }
@@ -425,6 +432,7 @@ impl App {
         let opts = chat.opts.unwrap_or(RequestOptions {
             thinking: self.state.thinking.shown(&self.state.model),
             fast: self.state.fast,
+            ..Default::default()
         });
         let (mode_label, mode_style) = self.mode_label();
         let picking = self

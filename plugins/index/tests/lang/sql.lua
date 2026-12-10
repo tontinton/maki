@@ -217,3 +217,13 @@ CREATE TABLE also_good (name TEXT);
   has(out, { "TABLE good", "TABLE also_good", "name TEXT" })
   lacks(out, { "missing_name" })
 end)
+
+case("sql_lowercase_statements_keep_uppercase_labels", function()
+  local src = [==[
+create table if not exists t (a int);
+create index concurrently i1 on only t using gin (a, lower(b));
+create trigger trg after insert on s.t for each row execute function s.f();
+]==]
+  local out = idx(src, "sql")
+  has(out, { "TABLE t [1]", "INDEX i1 ON t(a, lower(b)) [2]", "TRIGGER trg ON s.t [3]" })
+end)

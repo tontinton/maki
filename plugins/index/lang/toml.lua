@@ -2,7 +2,7 @@
 --
 -- TOML files are nested tables of key/value pairs rather than functions or
 -- classes, so this uses the custom `extract` style (like lang/nix.lua)
--- instead of the shared extract_nodes/default_extract loop: each top-level
+-- instead of a query: each top-level
 -- `[table]` / `[[table_array_element]]` becomes a Constant entry labeled
 -- with its dotted path, with its direct `pair` children flattened into lines.
 -- The first FIELD_TRUNCATE_THRESHOLD pairs render as `key = value` (value

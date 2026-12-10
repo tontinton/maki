@@ -43,6 +43,7 @@ libc = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+insta = { workspace = true }
 test-case = { workspace = true }
 
 [workspace]
@@ -73,7 +74,39 @@ license = "MIT"
 repository = "https://github.com/tontinton/maki"
 rust-version = "1.99"
 
+[workspace.lints.rust]
+ambiguous_negative_literals = "warn"
+
 [workspace.lints.clippy]
+case_sensitive_file_extension_comparisons = "warn"
+checked_conversions = "warn"
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+debug_assert_with_mut_call = "warn"
+empty_drop = "warn"
+enum_glob_use = "warn"
+explicit_into_iter_loop = "warn"
+fallible_impl_from = "warn"
+filter_map_next = "warn"
+flat_map_option = "warn"
+ignore_without_reason = "warn"
+iter_filter_is_ok = "warn"
+iter_filter_is_some = "warn"
+large_stack_arrays = "warn"
+manual_instant_elapsed = "warn"
+mem_forget = "warn"
+mutex_integer = "warn"
+non_std_lazy_statics = "warn"
+option_as_ref_cloned = "warn"
+rc_mutex = "warn"
+read_zero_byte_vec = "warn"
+redundant_else = "warn"
+same_functions_in_if_condition = "warn"
+should_panic_without_expect = "warn"
+todo = "warn"
+unnecessary_join = "warn"
+unnecessary_self_imports = "warn"
+wildcard_imports = "warn"
 
 [workspace.dependencies]
 maki-agent = { path = "maki-agent" }
@@ -124,8 +157,8 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 similar = { version = "3", features = ["inline", "unicode"] }
 jsonrepair = { version = "0.1", default-features = false, features = ["serde"] }
-jsonschema = { version = "0.60", default-features = false }
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
+jsonschema = { version = "0.64", default-features = false }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
 keyring = "4"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -162,7 +195,7 @@ rustls-platform-verifier = { version = "0.7", default-features = false }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
-windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.101", features = ["Win32_Globalization"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
 webbrowser = "1.2"
@@ -174,7 +207,7 @@ include_dir = "0.7"
 mlua = { version = "0.12", features = ["luau", "luau-jit", "async", "send", "serde"] }
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
-tree-sitter-c-sharp = "0.23"
+tree-sitter-c-sharp = "0.24"
 tree-sitter-clojure-orchard = "0.2"
 tree-sitter-cpp = "0.23"
 tree-sitter-elixir = "0.3"
@@ -208,7 +241,7 @@ tree-sitter-json = "0.24"
 tree-sitter-make = "1"
 monty = "1"
 monty-types = "1"
-notify = { version = "9.0.0-rc.8", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 notify-rust = "4"
 serde-saphyr = { version = "2", default-features = false }
 serde-value = "0.7"

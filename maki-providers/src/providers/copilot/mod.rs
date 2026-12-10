@@ -24,6 +24,7 @@ use crate::{
     AgentError, Effort, EffortDialect, Message, ProviderEvent, RequestOptions, StreamResponse,
     ThinkingConfig, dialect,
 };
+use maki_config::ThinkingDisplay;
 use maki_config::providers::Protocol;
 
 pub mod auth;
@@ -349,7 +350,7 @@ impl Copilot {
             &[("anthropic-version", super::anthropic::API_VERSION)],
         )?;
         super::ok_sse(&self.client, request, self.stream_timeout, |body| {
-            super::anthropic::parse_sse(body, event_tx)
+            super::anthropic::parse_sse(body, event_tx, ThinkingDisplay::Summarized)
         })
         .await
     }
@@ -788,8 +789,15 @@ fn messages_body(
         text: system,
         cache_control: Some(shared::EPHEMERAL),
     }];
-    let mut body =
-        shared::build_request_body_with_system(model, messages, &system, tools, thinking, None);
+    let mut body = shared::build_request_body_with_system(
+        model,
+        messages,
+        &system,
+        tools,
+        thinking,
+        ThinkingDisplay::Summarized,
+        None,
+    );
     body["model"] = json!(model.id);
     body["stream"] = json!(true);
     body
@@ -1302,6 +1310,7 @@ mod tests {
                     thinking: "gpt reasoning summary".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 ContentBlock::Text { text: REPLY.into() },
             ],

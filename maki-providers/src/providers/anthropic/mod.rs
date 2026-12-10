@@ -5,6 +5,7 @@ pub(crate) mod bedrock;
 pub(crate) mod shared;
 
 use std::str::from_utf8;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,9 +17,10 @@ use reqwest::{Client, Method, Request, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::debug;
+use tracing::{debug, warn};
 use url::Url;
 
+use maki_config::ThinkingDisplay;
 use maki_config::providers::Protocol;
 
 use crate::headers::header_value;
@@ -45,6 +47,7 @@ const USAGE_PATH: &str = "/api/oauth/usage";
 const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+const DISPLAY_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
 const BETA_HEADER: &str = "anthropic-beta";
 const BETA_SEPARATOR: &str = ",";
 const MONEY_EXPONENT: u32 = 2;
@@ -408,6 +411,9 @@ pub struct Anthropic {
     /// Where a codec caller sends requests when its auth carries no origin.
     /// Kept out of the auth cell, because an origin there outranks the user's.
     fallback_base_url: Option<String>,
+    /// A gateway that drops the beta header refuses `updates` on every request,
+    /// so after the first refusal we stop paying a failed round trip per turn.
+    updates_refused: AtomicBool,
 }
 
 impl Anthropic {
@@ -425,6 +431,7 @@ impl Anthropic {
             stream_timeout: timeouts.stream,
             resolved_base_url,
             fallback_base_url: None,
+            updates_refused: AtomicBool::new(false),
         })
     }
 
@@ -444,6 +451,7 @@ impl Anthropic {
             // first party and poll `/api/oauth/usage` against it.
             resolved_base_url: None,
             fallback_base_url: None,
+            updates_refused: AtomicBool::new(false),
         }
     }
 
@@ -495,6 +503,7 @@ impl Anthropic {
         body: &Value,
         event_tx: &UnboundedSender<ProviderEvent>,
         betas: &[&str],
+        display: ThinkingDisplay,
     ) -> Result<StreamResponse, AgentError> {
         let json_body = serde_json::to_vec(body)?;
         let request = finish(
@@ -505,7 +514,7 @@ impl Anthropic {
             betas,
         )?;
         super::ok_sse(&self.client, request, self.stream_timeout, |body| {
-            parse_sse(body, event_tx)
+            parse_sse(body, event_tx, display)
         })
         .await
     }
@@ -576,12 +585,18 @@ impl Provider for Anthropic {
 
             let mut auth = self.auth.lock().unwrap().clone();
             let anthropic_api = is_anthropic_api(self.base_url(&auth));
+            let display = if self.updates_refused.load(Ordering::Relaxed) {
+                ThinkingDisplay::Summarized
+            } else {
+                opts.display
+            };
             let mut body = shared::build_request_body_with_system(
                 model,
                 messages,
                 &system_blocks,
                 tools,
                 opts.thinking,
+                display,
                 auth.top_p,
             );
             body["model"] = json!(shared::strip_long_context(&model.id));
@@ -603,8 +618,24 @@ impl Provider for Anthropic {
                 self.session_id.apply(session, &mut body, &mut auth)?;
             }
 
+            let updates = display == ThinkingDisplay::Updates;
+            if updates {
+                betas.push(DISPLAY_UPDATES_BETA);
+            }
+
             debug!(model = %model.id, num_messages = messages.len(), thinking = ?opts.thinking, ?betas, "sending API request");
-            self.do_stream_request(&auth, &body, event_tx, &betas).await
+            match self
+                .do_stream_request(&auth, &body, event_tx, &betas, display)
+                .await
+            {
+                Err(error) if updates && error.is_display_updates_refused() => {
+                    warn!(%error, model = %model.id, "thinking display updates refused, using summarized until restart");
+                    self.updates_refused.store(true, Ordering::Relaxed);
+                    self.stream_message(model, messages, system, tools, event_tx, opts, session_id)
+                        .await
+                }
+                result => result,
+            }
         })
     }
 
@@ -703,8 +734,9 @@ struct ModelsPage {
 pub(crate) async fn parse_sse(
     mut events: SseBody,
     event_tx: &UnboundedSender<ProviderEvent>,
+    display: ThinkingDisplay,
 ) -> Result<StreamResponse, AgentError> {
-    let mut parser = shared::EventParser::new();
+    let mut parser = shared::EventParser::new(display);
 
     while let Some(event) = events.try_next().await? {
         let Some(data) = event.data else {
@@ -728,7 +760,7 @@ mod tests {
     use crate::test_support::{Canned, isolated_home, serve, sse_body, sse_event};
     use crate::{
         ContentBlock, EMPTY_RESPONSE_MARKER, InputTransformation, ProviderEvent, Role, StopReason,
-        TokenUsage,
+        ThinkingConfig, TokenUsage,
     };
     use maki_storage::StateDir;
     use maki_storage::auth::{ProviderCredentials, save_provider_credentials};
@@ -737,6 +769,56 @@ mod tests {
     use std::iter;
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
+
+    const END_TURN: Canned = Canned::sse(
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+    );
+    const DISPLAY_REJECTED: Canned = Canned::json(
+        400,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.display: Input should be 'summarized' or 'omitted'"}}"#,
+    );
+    const REFUSED_THEN_LATER: &[Canned] = &[DISPLAY_REJECTED, END_TURN, END_TURN];
+
+    #[tokio::test]
+    async fn rejected_updates_fall_back_to_summarized_for_good() {
+        let (base_url, requests) = serve(REFUSED_THEN_LATER);
+        let auth = ResolvedAuth::for_test(Some(base_url), Vec::new());
+        let provider = Anthropic::with_auth(Arc::new(Mutex::new(auth)), Timeouts::default());
+        let model = Model::from_spec("anthropic/claude-sonnet-5-5").unwrap();
+        let opts = RequestOptions {
+            thinking: ThinkingConfig::Adaptive,
+            display: ThinkingDisplay::Updates,
+            ..Default::default()
+        };
+        let (tx, _rx) = unbounded_channel();
+        let messages = [Message::user("hi".to_owned())];
+        for _ in 0..2 {
+            provider
+                .stream_message(&model, &messages, "", &json!([]), &tx, opts, None)
+                .await
+                .unwrap();
+        }
+
+        let requests = requests.lock().unwrap();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let betas = request.headers.values(BETA_HEADER).join(BETA_SEPARATOR);
+                (
+                    request.json()["thinking"]["display"].clone(),
+                    betas.contains(DISPLAY_UPDATES_BETA),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (json!("updates"), true),
+                (json!("summarized"), false),
+                (json!("summarized"), false),
+            ]
+        );
+    }
 
     const THIRD_PARTY_BASE_URL: &str = "https://proxy.example.com/v1/messages";
     const FIRST_SAVED_KEY: &str = "sk-saved-before";
@@ -989,7 +1071,9 @@ event: message_stop\n\
 data: {\"type\":\"message_stop\"}\n\n";
 
         let (tx, mut rx) = unbounded_channel();
-        let resp = parse_sse(sse_body(sse_data), &tx).await.unwrap();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
         assert_eq!(
             resp.usage,
@@ -1037,7 +1121,9 @@ data: {{\"type\":\"message_stop\"}}\n"
         );
 
         let (tx, _rx) = unbounded_channel();
-        let resp = parse_sse(sse_body(sse_data), &tx).await.unwrap();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
         assert_eq!(
             resp.usage,
@@ -1080,7 +1166,9 @@ data: {{\"type\":\"message_stop\"}}\n"
         .concat();
 
         let (tx, _rx) = unbounded_channel();
-        let resp = parse_sse(sse_body(sse_data), &tx).await.unwrap();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
         assert_eq!(
             resp.usage,
@@ -1133,7 +1221,9 @@ event: message_stop\n\
 data: {{\"type\":\"message_stop\"}}\n"
         );
         let (tx, _rx) = unbounded_channel();
-        parse_sse(sse_body(sse_data), &tx).await.unwrap()
+        parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap()
     }
 
     #[test_case(None, true ; "from_message_start")]
@@ -1186,7 +1276,9 @@ event:message_stop\n\
 data:{\"type\":\"message_stop\"}\n\n";
 
         let (tx, _rx) = unbounded_channel();
-        let resp = parse_sse(sse_body(sse_data), &tx).await.unwrap();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
         assert!(matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "OK"));
         assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
@@ -1216,7 +1308,13 @@ event: message_delta\n\
 data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
 
         let (tx, mut rx) = unbounded_channel();
-        let resp = parse_sse(sse_body(sse_data.as_bytes()), &tx).await.unwrap();
+        let resp = parse_sse(
+            sse_body(sse_data.as_bytes()),
+            &tx,
+            ThinkingDisplay::Summarized,
+        )
+        .await
+        .unwrap();
 
         let tools: Vec<_> = resp.message.tool_uses().collect();
         assert_eq!(tools.len(), 1);
@@ -1241,6 +1339,16 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             thinking: thinking.into(),
             signature: Some(THINKING_SIGNATURE.into()),
             reasoning_id: None,
+            progress_update: false,
+        }
+    }
+
+    fn progress_update_block(thinking: &str) -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: thinking.into(),
+            signature: Some(THINKING_SIGNATURE.into()),
+            reasoning_id: None,
+            progress_update: true,
         }
     }
 
@@ -1249,6 +1357,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             thinking: thinking.into(),
             signature: None,
             reasoning_id: None,
+            progress_update: false,
         }
     }
 
@@ -1333,6 +1442,14 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             {"type": "text", "text": "reply"},
         ])
         ; "signed_thinking_kept"
+    )]
+    #[test_case(
+        vec![progress_update_block("update"), text_block("reply")],
+        json!([
+            {"type": "thinking", "thinking": "update", "signature": THINKING_SIGNATURE},
+            {"type": "text", "text": "reply"},
+        ])
+        ; "progress_update_flag_stays_local"
     )]
     #[test_case(
         vec![unsigned_thinking_block("summary")],
@@ -1760,7 +1877,9 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
     async fn parse_sse_overloaded_error() {
         let input = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
         let (tx, _rx) = unbounded_channel();
-        let err = parse_sse(sse_body(input), &tx).await.unwrap_err();
+        let err = parse_sse(sse_body(input), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap_err();
         match err {
             AgentError::Api {
                 status, message, ..
@@ -1776,7 +1895,9 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
     async fn parse_sse_unparseable_error() {
         let input = b"event: error\ndata: not-json\n\n";
         let (tx, _rx) = unbounded_channel();
-        let err = parse_sse(sse_body(input), &tx).await.unwrap_err();
+        let err = parse_sse(sse_body(input), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap_err();
         match err {
             AgentError::Api {
                 status, message, ..
@@ -1807,7 +1928,13 @@ event: message_delta\n\
 data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
 
         let (tx, _rx) = unbounded_channel();
-        let resp = parse_sse(sse_body(sse_data.as_bytes()), &tx).await.unwrap();
+        let resp = parse_sse(
+            sse_body(sse_data.as_bytes()),
+            &tx,
+            ThinkingDisplay::Summarized,
+        )
+        .await
+        .unwrap();
 
         let tools: Vec<_> = resp.message.tool_uses_with_input_errors().collect();
         assert_eq!(tools.len(), 1);
@@ -1854,7 +1981,9 @@ event: message_delta\n\
 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n";
 
         let (tx, mut rx) = unbounded_channel();
-        let resp = parse_sse(sse_body(sse_data), &tx).await.unwrap();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
         assert!(
             matches!(&resp.message.content[0], ContentBlock::Thinking { thinking, signature, .. }
@@ -1869,6 +1998,69 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             })
             .collect();
         assert_eq!(thinking_deltas, vec!["Let me", " think"]);
+    }
+
+    const PROGRESS_UPDATE: &str = "Found the bug. Fixing it next.";
+
+    #[test_case(ThinkingDisplay::Updates, true ; "updates_tags_the_block")]
+    #[test_case(ThinkingDisplay::Summarized, false ; "summarized_keeps_it_thinking")]
+    #[tokio::test]
+    async fn parse_sse_progress_update(display: ThinkingDisplay, tagged: bool) {
+        let sse_data = format!(
+            "\
+event: content_block_start\n\
+data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}\n\
+\n\
+event: content_block_delta\n\
+data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"reasoning\"}}}}\n\
+\n\
+event: content_block_stop\n\
+data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\
+\n\
+event: content_block_start\n\
+data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}\n\
+\n\
+event: content_block_delta\n\
+data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"{PROGRESS_UPDATE}\"}}}}\n\
+\n\
+event: content_block_delta\n\
+data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"update\"}}}}\n\
+\n\
+event: content_block_stop\n\
+data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\
+\n\
+event: message_delta\n\
+data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":3}}}}\n\n"
+        );
+
+        let (tx, mut rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse_data.as_bytes()), &tx, display)
+            .await
+            .unwrap();
+
+        let flags: Vec<_> = resp
+            .message
+            .content
+            .iter()
+            .map(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking {
+                        progress_update: true,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(flags, [false, tagged]);
+        let events: Vec<_> = iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| match event {
+                ProviderEvent::ProgressUpdate { text } => (true, text),
+                ProviderEvent::ThinkingDelta { text } => (false, text),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(events, [(tagged, PROGRESS_UPDATE.to_owned())]);
     }
 
     #[tokio::test]
@@ -1896,7 +2088,9 @@ event: message_delta\n\
 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n";
 
         let (tx, _rx) = unbounded_channel();
-        let resp = parse_sse(sse_body(sse_data), &tx).await.unwrap();
+        let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
+            .await
+            .unwrap();
 
         assert!(
             matches!(&resp.message.content[0], ContentBlock::RedactedThinking { data } if data == "opaque_data")

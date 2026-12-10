@@ -1,0 +1,18 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Delete a session
+
+Usage: maki session delete [OPTIONS] <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>
+          Session ID (see `maki session list`)
+
+Options:
+  -f, --force
+          Skip the confirmation prompt
+
+  -h, --help
+          Print help

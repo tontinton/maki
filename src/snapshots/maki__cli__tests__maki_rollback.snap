@@ -1,0 +1,11 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Rollback to the previous version
+
+Usage: maki rollback
+
+Options:
+  -h, --help
+          Print help

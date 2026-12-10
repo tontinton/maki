@@ -32,7 +32,9 @@ use crate::{
 use super::catalog;
 use super::codec::{self, BodyHook, CodecOptions, RequestCtx};
 pub use super::codec::{EffortField, OpenAiWire, SessionCarrier, ThinkingWire};
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts};
+use super::{
+    KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, UNAUTHORIZED_STATUS, grant_refused,
+};
 
 mod spec;
 
@@ -1035,7 +1037,8 @@ impl AuthState {
     ) -> Result<(), AgentError> {
         let mut fresh = hook
             .call(purpose)
-            .await?
+            .await
+            .map_err(login_required)?
             .into_resolved(slug, &self.hosts())?;
         let stamp = match StateDir::resolve() {
             Ok(dir) => plugin_auth_stamp_async(&dir, slug).await,
@@ -1054,6 +1057,17 @@ impl AuthState {
         *current = fresh;
         *self.store_seen.lock().unwrap() = stamp;
         Ok(())
+    }
+}
+
+/// The agent reads a 400 as a refused body, so a token endpoint's dead grant
+/// goes up as the 401 that asks the user to log in again.
+fn login_required(error: AgentError) -> AgentError {
+    match error {
+        AgentError::Api { message, .. } if grant_refused(&error) => {
+            AgentError::api(UNAUTHORIZED_STATUS, message)
+        }
+        error => error,
     }
 }
 
@@ -1725,6 +1739,8 @@ mod tests {
     const FOREIGN_ROTATION_REFRESHED: &str =
         "a refresh must adopt another process's rotation before spending a token";
     const RESOLVE_SKIPPED: &str = "a reload before the first request stood in for resolve";
+    const TOKEN_ENDPOINT_ERROR: &str = r#"{"error": "invalid_grant"}"#;
+    const NOT_AN_API_ERROR: &str = "an auth hook's HTTP error must stay an API error";
     const INNER_UNUSED: &str = "the inner provider is not exercised here";
 
     const DISPLAY_NAME: &str = "Plugin";
@@ -1887,6 +1903,14 @@ mod tests {
                     headers: HashMap::from([(AUTH_HEADER.to_string(), FIRST_TOKEN.to_string())]),
                 })
             })
+        }
+    }
+
+    struct FailingAuth(u16);
+
+    impl Hook<AuthPurpose, PluginAuth> for FailingAuth {
+        fn call(&self, _purpose: AuthPurpose) -> BoxFuture<'_, Result<PluginAuth, AgentError>> {
+            Box::pin(async move { Err(AgentError::api(self.0, TOKEN_ENDPOINT_ERROR)) })
         }
     }
 
@@ -2074,6 +2098,27 @@ mod tests {
             [AuthPurpose::Reload, AuthPurpose::Resolve],
             "{RESOLVE_SKIPPED}"
         );
+    }
+
+    #[test_case(400, 401 ; "refused_grant_asks_for_login")]
+    #[test_case(401, 401 ; "refused_client_asks_for_login")]
+    #[test_case(503, 503 ; "endpoint_outage_keeps_its_status")]
+    #[tokio::test]
+    async fn failed_auth_hook_reaches_the_agent_as(endpoint_status: u16, expected: u16) {
+        let _home = isolated_home();
+        let entry = entry_with(ProviderHooks {
+            auth: Some(Arc::new(FailingAuth(endpoint_status))),
+            ..ProviderHooks::default()
+        });
+
+        let AgentError::Api {
+            status, message, ..
+        } = entry.ensure_auth().await.unwrap_err()
+        else {
+            panic!("{NOT_AN_API_ERROR}");
+        };
+
+        assert_eq!((status, message.as_str()), (expected, TOKEN_ENDPOINT_ERROR));
     }
 
     /// One package's token must not survive being replaced by another. The
@@ -2796,7 +2841,7 @@ mod tests {
             model: &model,
             opts: RequestOptions {
                 thinking: requested,
-                fast: false,
+                ..Default::default()
             }
             .clamped(&model),
             discovered: None,
@@ -2841,7 +2886,7 @@ mod tests {
             model: &model,
             opts: RequestOptions {
                 thinking,
-                fast: false,
+                ..Default::default()
             },
             discovered: None,
         };

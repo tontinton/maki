@@ -1928,7 +1928,7 @@ idle, so a session you only drop can stay open for the rest of the run.
 ### `Session:prompt()` {#Session-prompt}
 
 ```lua
-Session:prompt({message})
+Session:prompt({message}, {opts?})
 ```
 
 Send a message to the subagent and wait for its full response. The agent
@@ -1945,9 +1945,22 @@ keeps the prompt waiting. When the call finishes, the subagent gets its
 result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
+With `view`, the host paints a live card of the run into that buffer: a
+status line, the latest calls and how they ended, and the last line the
+subagent wrote. Show it on the call's row with `ctx:live_buf()`. Make the
+buffer with `maki.ui.buf({ scratch = true })`, so it does not take the
+call's row before the card has anything to show. Handing the same buffer
+to the next prompt keeps the counts going. A run that ends well empties the
+buffer, so the call's reply can take the row. One that fails or is
+cancelled leaves its last frame there.
+
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
+- `{opts?}` (`table?`) Optional fields:
+  - `view` (`Buf?`) buffer from `maki.ui.buf` to paint the live card into.
+  - `lines` (`integer?`) lines under the status line, shared by the calls and
+    the streamed text. 1 to 12. Default: 4.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the
@@ -5190,7 +5203,8 @@ it does for a built-in provider.
   `"resolve"` before the first request, `"refresh"` after a 401
   on the newest credentials, or `"reload"` to re-read stored
   credentials after a login or another maki process changed them.
-  Spend a refresh token only on `"refresh"`.
+  Spend a refresh token only on `"refresh"`. Failing with a 400
+  or 401 asks the user to log in again.
   Omitting `base_url` keeps the current one. A returned header
   replaces one maki or `openai.headers` sets.
 - `list_models` (`function`) `function(ctx)` returning model rows for a
@@ -6903,7 +6917,7 @@ end
 ### `Query:iter_captures()` {#Query-iter_captures}
 
 ```lua
-Query:iter_captures({node}, {source}, {start_row?}, {stop_row?})
+Query:iter_captures({node}, {source}, {start_row?}, {stop_row?}, {opts?})
 ```
 
 Iterates over every capture matched by this query. Each call to the returned iterator yields `(capture_index, node, metadata, match, active)`. Use this when you care about individual captures rather than whole pattern matches.
@@ -6914,6 +6928,7 @@ Iterates over every capture matched by this query. Each call to the returned ite
 - `{source}` (`string`) Source text the tree was parsed from.
 - `{start_row?}` (`integer`) Only match rows >= this value (0-based).
 - `{stop_row?}` (`integer`) Only match rows < this value (0-based).
+- `{opts?}` (`table`) `max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.
 
 **Returns:** (`function`) Iterator yielding (integer, Node, table, table, integer).
 
@@ -6931,7 +6946,7 @@ end
 ### `Query:iter_matches()` {#Query-iter_matches}
 
 ```lua
-Query:iter_matches({node}, {source}, {start_row?}, {stop_row?})
+Query:iter_matches({node}, {source}, {start_row?}, {stop_row?}, {opts?})
 ```
 
 Iterates over every full pattern match in this query. Each call to the returned iterator yields `(pattern_index, captures, metadata, active)` where captures is a table keyed by capture index. Use this when you need all captures for a pattern together.
@@ -6942,6 +6957,7 @@ Iterates over every full pattern match in this query. Each call to the returned 
 - `{source}` (`string`) Source text the tree was parsed from.
 - `{start_row?}` (`integer`) Only match rows >= this value (0-based).
 - `{stop_row?}` (`integer`) Only match rows < this value (0-based).
+- `{opts?}` (`table`) `max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.
 
 **Returns:** (`function`) Iterator yielding (integer, table, table, integer).
 

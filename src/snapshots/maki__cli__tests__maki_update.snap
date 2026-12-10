@@ -1,0 +1,17 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Update maki to the latest version
+
+Usage: maki update [OPTIONS]
+
+Options:
+  -y, --yes
+          Skip confirmation prompt
+
+      --no-color
+          Disable syntax highlighting
+
+  -h, --help
+          Print help

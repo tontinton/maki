@@ -172,7 +172,9 @@ impl BtwRequest {
                         let _ = btw_tx.send(BtwEvent::Error(reached_for_tool(&name))).await;
                         return false;
                     }
-                    ProviderEvent::PromptProgress { .. } => continue,
+                    ProviderEvent::ProgressUpdate { .. } | ProviderEvent::PromptProgress { .. } => {
+                        continue;
+                    }
                 };
                 if btw_tx.send(event).await.is_err() {
                     return false;
@@ -290,6 +292,7 @@ mod tests {
             thinking: THOUGHT.into(),
             signature: signature.map(Into::into),
             reasoning_id: None,
+            progress_update: false,
         }
     }
 

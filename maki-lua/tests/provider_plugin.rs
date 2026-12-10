@@ -305,7 +305,7 @@ fn stream(
         &tx,
         RequestOptions {
             thinking,
-            fast: false,
+            ..Default::default()
         },
         None,
     ));
