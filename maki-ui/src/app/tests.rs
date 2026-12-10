@@ -7805,6 +7805,22 @@ fn fallback_is_dropped_once_the_keyboard_moved() {
     assert_eq!(app.input_box.buffer.value(), "");
 }
 
+/// `win:hide()` keeps the focus, like the question form hidden to read the
+/// chat. A binding that falls back there must still type into the input.
+#[test]
+fn a_fallback_skips_a_hidden_focused_window() {
+    let (mut app, probe) = app_binding(KeyCode::Char('a'));
+    let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+    let _ = app.float_mgr.drain_commands();
+
+    let pressed = press_bound(&mut app, &probe, KeyCode::Char('a'));
+    app.keybind_fallback(pressed.id());
+
+    assert!(!took_a_key(&mut events));
+    assert_eq!(app.input_box.buffer.value(), "a");
+}
+
 #[test]
 fn a_paste_binding_gets_the_text_and_its_fallback_pastes_it() {
     const MULTILINE: &str = "line one\nline two";

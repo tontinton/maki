@@ -702,6 +702,113 @@ case("open_requests_bottom_split", function()
   eq(captured.needs_input, true, "form must mark the session as needing input")
 end)
 
+-- Runs QuestionForm.open against fake windows that are fed {events} in order.
+-- A function among them is run in place, standing for whatever the host does
+-- between two events.
+local function run_form(questions, events)
+  local original = {
+    open_win = maki.ui.open_win,
+    buf = maki.ui.buf,
+    markdown = maki.ui.markdown,
+    terminal_size = maki.ui.terminal_size,
+    keymap_set = maki.keymap.set,
+  }
+  local wins, bindings = {}, {}
+  maki.ui.buf = function()
+    local buf = {}
+    buf.set_lines = function(_, lines)
+      buf.lines = lines
+    end
+    return buf
+  end
+  maki.ui.markdown = function(text)
+    return { { { text, "" } } }
+  end
+  maki.ui.terminal_size = function()
+    return { rows = 40, cols = 100 }
+  end
+  maki.keymap.set = function(_modes, lhs, rhs, opts)
+    bindings[#bindings + 1] = { lhs = lhs, run = rhs, buffer = opts.buffer }
+  end
+  maki.ui.open_win = function(buf, opts)
+    local win = { buf = buf, opts = opts, config = {}, visible = true, closed = false, width = 80 }
+    win.set_config = function(_, config)
+      win.config = config
+    end
+    win.set_cursor = function() end
+    win.hide = function()
+      win.visible = false
+    end
+    win.show = function()
+      win.visible = true
+    end
+    win.close = function()
+      win.closed = true
+    end
+    win.recv = function()
+      local ev = table.remove(events, 1)
+      while type(ev) == "function" do
+        ev(wins, bindings)
+        ev = table.remove(events, 1)
+      end
+      return ev
+    end
+    wins[#wins + 1] = win
+    return win
+  end
+  local ok, result = pcall(QuestionForm.open, questions)
+  maki.ui.open_win = original.open_win
+  maki.ui.buf = original.buf
+  maki.ui.markdown = original.markdown
+  maki.ui.terminal_size = original.terminal_size
+  maki.keymap.set = original.keymap_set
+  assert(ok, tostring(result))
+  return result, wins
+end
+
+local function key_event(key)
+  return { type = "key", key = key }
+end
+
+local BORDER_ROWS = 2
+
+case("form_is_sized_to_its_content_and_borders", function()
+  local function fits(wins)
+    local form = wins[1]
+    eq(form.config.height, #form.buf.lines + BORDER_ROWS, "height")
+    assert(#form.buf.lines[#form.buf.lines] > 0, "the last row must not be blank")
+    eq(form.opts.reserved_bottom, nil, "pinned bottom rows")
+  end
+  run_form(single_question(), { fits })
+  run_form(multi_questions(), { key_event("<CR>"), key_event("<CR>"), fits })
+end)
+
+case("toggle_key_hides_the_form_behind_a_notice_that_brings_it_back", function()
+  local result = run_form(single_question(), {
+    key_event("<M-q>"),
+    function(wins, bindings)
+      local form, notice = wins[1], wins[2]
+      eq(form.visible, false, "form hidden")
+      eq(notice.opts.split, "panel")
+      eq(notice.opts.focus, false)
+      eq(notice.opts.needs_input, true, "a hidden question still waits on the user")
+      eq(bindings[1].lhs, "<M-q>")
+      eq(bindings[1].buffer, notice.buf, "the key lives only while the notice is on screen")
+      bindings[1].run()
+      eq(form.visible, true, "form shown again")
+      eq(notice.closed, true, "notice closed")
+    end,
+    key_event("<CR>"),
+  })
+  eq(result.answers[1][1], "Yes", "the form keeps working after a round trip")
+end)
+
+case("a_hidden_form_that_gets_closed_takes_its_notice_along", function()
+  local result, wins = run_form(single_question(), { key_event("<M-q>"), { type = "close" } })
+  eq(result.type, "dismiss")
+  eq(wins[2].closed, true, "notice closed")
+end)
+
 local function find_span_containing(lines, text)
   for _, line in ipairs(lines) do
     for _, span in ipairs(line) do
