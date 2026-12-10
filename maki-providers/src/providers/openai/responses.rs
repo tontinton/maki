@@ -564,15 +564,43 @@ fn parse_usage(event: &Value) -> Option<TokenUsage> {
     let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
     let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
 
-    let cached = u["input_tokens_details"]["cached_tokens"]
+    let details = &u["input_tokens_details"];
+    let details_cached = details["cached_tokens"].as_u64().unwrap_or(0);
+    let details_write = details["cache_write_tokens"]
         .as_u64()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(details["cache_creation_tokens"].as_u64().unwrap_or(0))
+        .max(details["cache_creation_input_tokens"].as_u64().unwrap_or(0));
+
+    let opencode = &u["opencode"]["tokens"];
+    let opencode_write = opencode["cache_write_5m"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(opencode["cache_write_1h"].as_u64().unwrap_or(0));
+
+    let breakdown = u["cache_creation"]["ephemeral_5m_input_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(
+            u["cache_creation"]["ephemeral_1h_input_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+        );
+
+    let cache_creation = details_write
+        .max(opencode_write)
+        .max(u["cache_creation_input_tokens"].as_u64().unwrap_or(0))
+        .max(u["cache_write_tokens"].as_u64().unwrap_or(0))
+        .max(breakdown);
+    let cached = details_cached.max(u["cache_read_input_tokens"].as_u64().unwrap_or(0));
 
     Some(TokenUsage {
-        input: input_tokens.saturating_sub(cached),
+        input: input_tokens
+            .saturating_sub(cached)
+            .saturating_sub(cache_creation),
         output: output_tokens,
         cache_read: cached,
-        cache_creation: 0,
+        cache_creation,
         cost: copilot_usd(&event["copilot_usage"]),
     })
 }
@@ -762,6 +790,70 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
             })
             .collect();
         assert_eq!(deltas, vec!["Hello", " world"]);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_cache_writes_are_not_fresh_input() {
+        let sse = "\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":292765,\"output_tokens\":6080,\"input_tokens_details\":{\"cached_tokens\":250368,\"cache_write_tokens\":42304}}}}\n\
+\n";
+
+        let (resp, _events) = run_sse(sse).await;
+        let resp = resp.unwrap();
+
+        assert_eq!(resp.usage.input, 93);
+        assert_eq!(resp.usage.cache_read, 250368);
+        assert_eq!(resp.usage.cache_creation, 42304);
+        assert_eq!(resp.usage.output, 6080);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_opencode_cache_writes_from_sibling_tokens() {
+        let sse = "\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":41054,\"output_tokens\":22,\"input_tokens_details\":{\"cached_tokens\":40970},\"opencode\":{\"tokens\":{\"cache_write_5m\":81,\"cache_write_1h\":0}}}}}\n\
+\n";
+
+        let (resp, _events) = run_sse(sse).await;
+        let resp = resp.unwrap();
+
+        assert_eq!(resp.usage.input, 3);
+        assert_eq!(resp.usage.cache_read, 40970);
+        assert_eq!(resp.usage.cache_creation, 81);
+        assert_eq!(resp.usage.output, 22);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_top_level_claude_cache_fields() {
+        let sse = "\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":200,\"output_tokens\":5,\"cache_read_input_tokens\":120,\"cache_creation_input_tokens\":50}}}\n\
+\n";
+
+        let (resp, _events) = run_sse(sse).await;
+        let resp = resp.unwrap();
+
+        assert_eq!(resp.usage.input, 30);
+        assert_eq!(resp.usage.cache_read, 120);
+        assert_eq!(resp.usage.cache_creation, 50);
+        assert_eq!(resp.usage.output, 5);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_top_level_cache_creation_breakdown() {
+        let sse = "\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":200,\"output_tokens\":5,\"cache_read_input_tokens\":100,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":20}}}}\n\
+\n";
+
+        let (resp, _events) = run_sse(sse).await;
+        let resp = resp.unwrap();
+
+        assert_eq!(resp.usage.input, 50);
+        assert_eq!(resp.usage.cache_read, 100);
+        assert_eq!(resp.usage.cache_creation, 50);
+        assert_eq!(resp.usage.output, 5);
     }
 
     #[tokio::test]

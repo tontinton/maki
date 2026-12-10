@@ -557,25 +557,130 @@ struct ChunkChoice {
     finish_reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct PromptTokensDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     cached_tokens: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cache_write_tokens: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cache_creation_tokens: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cache_creation_input_tokens: u64,
+}
+
+impl PromptTokensDetails {
+    fn cache_write(&self) -> u64 {
+        self.cache_write_tokens
+            .max(self.cache_creation_tokens)
+            .max(self.cache_creation_input_tokens)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct CacheCreationBreakdown {
+    #[serde(default, deserialize_with = "null_as_default")]
+    ephemeral_5m_input_tokens: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    ephemeral_1h_input_tokens: u64,
+}
+
+impl CacheCreationBreakdown {
+    fn total(&self) -> u64 {
+        self.ephemeral_5m_input_tokens
+            .saturating_add(self.ephemeral_1h_input_tokens)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct OpenCodeTokens {
+    #[serde(default, deserialize_with = "null_as_default")]
+    cache_write_5m: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cache_write_1h: u64,
+}
+
+impl OpenCodeTokens {
+    fn cache_write(&self) -> u64 {
+        self.cache_write_5m.saturating_add(self.cache_write_1h)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct OpenCodeUsage {
+    #[serde(default)]
+    tokens: Option<OpenCodeTokens>,
 }
 
 #[derive(Deserialize)]
 struct ChunkUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     prompt_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     completion_tokens: u64,
+    #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     /// DeepSeek reports cache hits here instead of `prompt_tokens_details`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     prompt_cache_hit_tokens: u64,
+    /// Claude-style proxies put reads/writes on `usage` itself.
+    #[serde(default, deserialize_with = "null_as_default")]
+    cache_read_input_tokens: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cache_creation_input_tokens: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    cache_write_tokens: u64,
+    #[serde(default)]
+    cache_creation: Option<CacheCreationBreakdown>,
+    /// OpenCode Go/Zen reports writes under `opencode.tokens`.
+    #[serde(default)]
+    opencode: Option<OpenCodeUsage>,
     /// What the request billed, which routers like OpenRouter attach to usage.
     #[serde(default, deserialize_with = "lenient_cost")]
     cost: Option<f64>,
+}
+
+impl ChunkUsage {
+    fn cache_read(&self) -> u64 {
+        let details = self
+            .prompt_tokens_details
+            .as_ref()
+            .map_or(0, |d| d.cached_tokens);
+        details
+            .max(self.prompt_cache_hit_tokens)
+            .max(self.cache_read_input_tokens)
+    }
+
+    fn cache_creation(&self) -> u64 {
+        let details = self
+            .prompt_tokens_details
+            .as_ref()
+            .map_or(0, PromptTokensDetails::cache_write);
+        let opencode = self
+            .opencode
+            .as_ref()
+            .and_then(|o| o.tokens.as_ref())
+            .map_or(0, OpenCodeTokens::cache_write);
+        let breakdown = self
+            .cache_creation
+            .as_ref()
+            .map_or(0, CacheCreationBreakdown::total);
+        details
+            .max(opencode)
+            .max(self.cache_creation_input_tokens)
+            .max(self.cache_write_tokens)
+            .max(breakdown)
+    }
+}
+
+/// Gateways sometimes send `null` for a token count. `#[serde(default)]` alone
+/// only covers a missing key; a present null would otherwise drop the chunk.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// No standard covers `cost`, so a gateway may quote it as a string or in a
@@ -739,15 +844,16 @@ pub async fn parse_sse(
         };
 
         if let Some(u) = chunk.usage {
-            let cached = u
-                .prompt_tokens_details
-                .map_or(0, |d| d.cached_tokens)
-                .max(u.prompt_cache_hit_tokens);
+            let cached = u.cache_read();
+            let cache_creation = u.cache_creation();
             usage = TokenUsage {
-                input: u.prompt_tokens.saturating_sub(cached),
+                input: u
+                    .prompt_tokens
+                    .saturating_sub(cached)
+                    .saturating_sub(cache_creation),
                 output: u.completion_tokens,
                 cache_read: cached,
-                cache_creation: 0,
+                cache_creation,
                 cost: u
                     .cost
                     .filter(|_| usage_cost)
@@ -995,6 +1101,132 @@ data: [DONE]\n\n";
         assert_eq!(resp.usage.input, 20);
         assert_eq!(resp.usage.cache_read, 80);
         assert_eq!(resp.usage.output, 10);
+    }
+
+    #[test_case("cache_write_tokens" ; "canonical")]
+    #[test_case("cache_creation_tokens" ; "cache_creation_tokens")]
+    #[test_case("cache_creation_input_tokens" ; "cache_creation_input_tokens")]
+    #[tokio::test]
+    async fn parse_sse_cache_writes_are_not_fresh_input(write_field: &str) {
+        let sse = format!(
+            "data: {{\"choices\":[{{\"finish_reason\":\"stop\",\"delta\":{{}}}}],\"usage\":{{\"prompt_tokens\":292765,\"completion_tokens\":6080,\"prompt_tokens_details\":{{\"cached_tokens\":250368,\"{write_field}\":42304}}}}}}\n\ndata: [DONE]\n\n"
+        );
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 93);
+        assert_eq!(resp.usage.cache_read, 250368);
+        assert_eq!(resp.usage.cache_creation, 42304);
+        assert_eq!(resp.usage.output, 6080);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_opencode_cache_writes_from_sibling_tokens() {
+        let sse = "\
+data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":41054,\"completion_tokens\":22,\"prompt_tokens_details\":{\"cached_tokens\":40970},\"opencode\":{\"tokens\":{\"cache_write_5m\":81,\"cache_write_1h\":0}}}}\n\
+\n\
+data: [DONE]\n\n";
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 3);
+        assert_eq!(resp.usage.cache_read, 40970);
+        assert_eq!(resp.usage.cache_creation, 81);
+        assert_eq!(resp.usage.output, 22);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_opencode_and_details_writes_take_max() {
+        let sse = "\
+data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":100,\"cache_write_tokens\":50},\"opencode\":{\"tokens\":{\"cache_write_5m\":40,\"cache_write_1h\":0}}}}\n\
+\n\
+data: [DONE]\n\n";
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 50);
+        assert_eq!(resp.usage.cache_read, 100);
+        assert_eq!(resp.usage.cache_creation, 50);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_duplicate_write_spellings_take_max() {
+        let sse = "\
+data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":100,\"cache_write_tokens\":50,\"cache_creation_input_tokens\":40}}}\n\
+\n\
+data: [DONE]\n\n";
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 50);
+        assert_eq!(resp.usage.cache_read, 100);
+        assert_eq!(resp.usage.cache_creation, 50);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_null_token_fields_do_not_drop_usage() {
+        let sse = "\
+data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":null,\"cache_write_tokens\":null},\"prompt_cache_hit_tokens\":80}}\n\
+\n\
+data: [DONE]\n\n";
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 20);
+        assert_eq!(resp.usage.cache_read, 80);
+        assert_eq!(resp.usage.cache_creation, 0);
+        assert_eq!(resp.usage.output, 10);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_top_level_claude_cache_fields() {
+        let sse = "\
+data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":5,\"cache_read_input_tokens\":120,\"cache_creation_input_tokens\":50}}\n\
+\n\
+data: [DONE]\n\n";
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 30);
+        assert_eq!(resp.usage.cache_read, 120);
+        assert_eq!(resp.usage.cache_creation, 50);
+        assert_eq!(resp.usage.output, 5);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_top_level_cache_creation_breakdown() {
+        let sse = "\
+data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":5,\"cache_read_input_tokens\":100,\"cache_creation\":{\"ephemeral_5m_input_tokens\":30,\"ephemeral_1h_input_tokens\":20}}}\n\
+\n\
+data: [DONE]\n\n";
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+
+        assert_eq!(resp.usage.input, 50);
+        assert_eq!(resp.usage.cache_read, 100);
+        assert_eq!(resp.usage.cache_creation, 50);
+        assert_eq!(resp.usage.output, 5);
     }
 
     /// OpenRouter quotes the bill on the same chunk as the token counts, so the
