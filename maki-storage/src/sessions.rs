@@ -1167,18 +1167,14 @@ fn quoted_after(line: &[u8], prefix: &[u8]) -> Option<String> {
     serde_json::from_slice(&quoted[..end]).ok()
 }
 
-/// The in-memory half of a rewind: cut the transcript and drop the subagent state
-/// of the calls it no longer references, so the session can be told the same thing
-/// whichever way its file follows. The outputs stay, since they are the UI's copy
-/// of what a task did and each one leaves with the file that rendered it.
+/// The in-memory half of a rewind, through [`Session::cut_to`].
 fn cut_transcript<M, U, T>(session: &mut Session<M, U, T>, keep: usize)
 where
     M: Serialize + DeserializeOwned + Clone + TitleSource + ToolUseSource,
     U: Serialize + DeserializeOwned + Default,
     T: Serialize + DeserializeOwned,
 {
-    session.truncate_messages(keep);
-    session.prune_orphans(|m| m.tool_use_ids());
+    session.cut_to(keep, |m| m.tool_use_ids());
 }
 
 /// Gives `from` a second name under `archive_dir` as the next `<seq>.jsonl` and
@@ -1245,10 +1241,20 @@ fn seal_window(
 /// nested task of a live one, so it stays too, and the walk repeats until the set
 /// stops growing.
 fn live_sub_ids<M: ToolUseSource, U, T>(session: &Session<M, U, T>) -> HashSet<String> {
+    live_tool_ids(session, &|m| m.tool_use_ids())
+}
+
+/// [`live_sub_ids`] with the caller's own way of reading the calls a message
+/// names, for a reader that has no `ToolUseSource` to lean on: the same walk a
+/// seal agrees with, whoever asks.
+fn live_tool_ids<M, U, T>(
+    session: &Session<M, U, T>,
+    tool_ids: &impl Fn(&M) -> Vec<String>,
+) -> HashSet<String> {
     let mut live: HashSet<String> = session
         .messages
         .iter()
-        .flat_map(|m| m.tool_use_ids())
+        .flat_map(tool_ids)
         .chain(session.meta.pending_background.iter().cloned())
         .chain(
             session
@@ -1263,7 +1269,7 @@ fn live_sub_ids<M: ToolUseSource, U, T>(session: &Session<M, U, T>) -> HashSet<S
             .subagent_messages
             .iter()
             .filter(|(id, _)| live.contains(id.as_str()))
-            .flat_map(|(_, msgs)| msgs.iter().flat_map(|m| m.tool_use_ids()))
+            .flat_map(|(_, msgs)| msgs.iter().flat_map(tool_ids))
             .filter(|id| !live.contains(id.as_str()))
             .collect();
         if grown.is_empty() {
@@ -1757,18 +1763,36 @@ impl SessionLog {
             new_msg_count += 1;
         }
 
-        for (id, output) in &session.tool_outputs {
-            if session.tool_owners.contains_key(id) || self.saved_outs.contains(id) {
-                continue;
+        // An output record is the render copy of a call the main log names, so
+        // one no message of it names is a byte nothing can point at: the same
+        // filter a canonical write applies, applied here so a dropped output
+        // that outlived its drop cannot be written back into the log the drop
+        // just took it out of. Built only when an output could be written,
+        // which a steady-state append never has one of.
+        let mut unsaved: Vec<(&String, &Arc<T>)> = session
+            .tool_outputs
+            .iter()
+            .filter(|(id, _)| {
+                !session.tool_owners.contains_key(*id) && !self.saved_outs.contains(*id)
+            })
+            .collect();
+        if !unsaved.is_empty() {
+            let named: HashSet<String> = session
+                .messages
+                .iter()
+                .flat_map(|msg| msg.tool_use_ids())
+                .collect();
+            unsaved.retain(|(id, _)| named.contains(id.as_str()));
+            for (id, output) in unsaved {
+                append_record(
+                    &mut buf,
+                    &LogRecord::<&M, &U, &T>::Out {
+                        id: id.clone(),
+                        d: output,
+                    },
+                )?;
+                new_outs.push(id.clone());
             }
-            append_record(
-                &mut buf,
-                &LogRecord::<&M, &U, &T>::Out {
-                    id: id.clone(),
-                    d: output,
-                },
-            )?;
-            new_outs.push(id.clone());
         }
 
         // Subagent transcripts ride their own files, so this runs even when
@@ -3566,6 +3590,22 @@ where
         self.rewrite_messages();
     }
 
+    /// Cuts the transcript to its first `keep` messages and drops everything
+    /// that cut orphaned: the outputs of the calls the dropped turns named, and
+    /// the transcripts, rows and outputs of the tasks those turns held. The
+    /// session is told the same thing whichever way its log follows, so a rewind
+    /// through [`SessionLog::rewind_to`] and one a caller makes by hand agree.
+    ///
+    /// The outputs go with their calls because nothing can point at them any
+    /// more: a rewind that left them in the map would have the next append find
+    /// them unsaved and write them back into the file the cut just shrank.
+    pub fn cut_to(&mut self, keep: usize, tool_ids: impl Fn(&M) -> Vec<String>) {
+        let dropped = self.dropped_tool_ids(&self.messages[..keep], &tool_ids);
+        self.truncate_messages(keep);
+        self.drop_tool_state_of(&dropped, &tool_ids);
+        self.prune_orphans(tool_ids);
+    }
+
     /// Adopting a producer's snapshot inherits its run token, so the log's
     /// cursors survive exactly when the snapshot was an append.
     fn set_history(&mut self, snapshot: &HistorySnapshot<M>)
@@ -3620,7 +3660,7 @@ where
             // archive stays at the session stretch it belongs to. Only those
             // ids are pruned: a run beside the chat is not in the transcript
             // yet and must survive the appends its parent keeps making.
-            session.drop_tool_state_of(&dropped);
+            session.drop_tool_state_of(&dropped, &tool_ids);
             // The title comes from the messages, so it goes stale exactly when
             // they move.
             session.update_title_if_default(snapshot.title_source.as_deref());
@@ -3750,31 +3790,69 @@ where
     }
 
     /// Drops the state the given calls held the way [`Self::remove_subagent`]
-    /// does for one: their transcripts and their rows. Only ids that left the
-    /// log are in scope, so runs living beside the chat (a task moved to the
+    /// does for one: their transcripts, their rows, and the outputs that were
+    /// the render copy of those calls, of a call their transcript named, or of
+    /// a call that filed itself under one of them. Only ids that left the log
+    /// are in scope, so runs living beside the chat (a task moved to the
     /// background, a plugin run whose transcript arrives when its prompt ends)
     /// keep their state while they are live. A backgrounded run is live for as
     /// long as the receipt is owed, which is what
     /// [`live_sub_ids`] counts it by and what the seal of the same save agrees
     /// with: a transcript this drops and that seal skips would leave its file
     /// behind with no row and no payload to say so, and the next prune would
-    /// delete the only copy of it. Their outputs stay in the map, so
-    /// the UI can still render what they did: the rewrite that drops a
-    /// transcript drops the file its outputs lived in, and one the main log
-    /// held is left out of the next write and reaped by [`load_jsonl`]. Does
-    /// not touch the cursors; the caller's log replacement already voided them
-    /// when it matters.
-    fn drop_tool_state_of(&mut self, dropped: &HashSet<String>) {
-        let mut dropped: HashSet<&String> = dropped.iter().collect();
-        for id in &self.meta.pending_background {
-            dropped.remove(id);
-        }
-        if dropped.is_empty() {
+    /// delete the only copy of it.
+    ///
+    /// The outputs go because nothing can point at them any more: an output
+    /// record is the render copy of a call some message names, so one the map
+    /// still holds is left out of the next canonical write and the append after
+    /// it finds it unsaved and pays for it into the main log again. That is the
+    /// bloat a compaction or a rewind was meant to buy once, written every save
+    /// after, and a scan of every output the session ever held in between.
+    ///
+    /// Does not touch the cursors; the caller's log replacement already voided
+    /// them when it matters.
+    fn drop_tool_state_of(
+        &mut self,
+        dropped: &HashSet<String>,
+        tool_ids: impl Fn(&M) -> Vec<String>,
+    ) {
+        let pending = &self.meta.pending_background;
+        let gone: HashSet<String> = dropped
+            .iter()
+            .filter(|id| !pending.contains(*id))
+            .cloned()
+            .collect();
+        if gone.is_empty() {
             return;
         }
-        self.subagent_messages.retain(|id, _| !dropped.contains(id));
-        self.subagents
-            .retain(|sa| !dropped.contains(&sa.tool_use_id));
+        let mut stale: HashSet<String> = gone.clone();
+        for id in &gone {
+            if let Some(msgs) = self.subagent_messages.remove(id) {
+                stale.extend(msgs.iter().flat_map(&tool_ids));
+            }
+        }
+        self.subagents.retain(|sa| !gone.contains(&sa.tool_use_id));
+        stale.extend(
+            self.tool_owners
+                .iter()
+                .filter(|(_, owner)| gone.contains(owner.as_str()))
+                .map(|(out_id, _)| out_id.clone()),
+        );
+        // What still has a file to be written into: the calls the log names, the
+        // runs still owed a receipt, a plugin's own run, and everything a
+        // surviving transcript names or nests. A call a surviving task filed
+        // counts too: its output lands before the line that names it does.
+        let mut live = live_tool_ids(self, &tool_ids);
+        live.extend(
+            self.tool_owners
+                .iter()
+                .filter(|(_, owner)| !gone.contains(owner.as_str()))
+                .map(|(out_id, _)| out_id.clone()),
+        );
+        self.tool_outputs
+            .retain(|id, _| live.contains(id) || !stale.contains(id));
+        self.tool_owners
+            .retain(|id, _| self.tool_outputs.contains_key(id));
     }
 
     pub fn usage_by_spec(&self) -> &HashMap<String, StoredTokenUsage> {
@@ -3831,12 +3909,19 @@ where
     /// again, so this drops every transcript and row not reachable from
     /// `messages`. A plugin task is never reachable from them: its plugin runs
     /// it beside the chat, so a rewind leaves it alone, and so does a run the
-    /// model is still waiting a receipt for (see
-    /// [`live_sub_ids`], which the seal of the same save reads the same way).
+    /// model is still waiting a receipt for.
     ///
-    /// Tool outputs are left alone: they live in the file of whoever references
-    /// them, so dropping a transcript drops its own, and one the main log held
-    /// is left out of the next write and reaped by [`load_jsonl`].
+    /// The outputs of what goes leave with it, through the same drop a
+    /// compaction routes its ids through: a rewind that left them in the map
+    /// would have its next append write them back into the main log, which the
+    /// canonical cut just took out of it. A call of a task that survives the cut
+    /// keeps its output, transcript named or not.
+    ///
+    /// The set a transcript is kept by is one hop from `messages`, not the walk
+    /// [`live_sub_ids`] takes: a nested task of a surviving one has never been
+    /// reachable from a cut transcript, and a rewind has always taken it. Only
+    /// the output check below walks that far, because a render copy needs a file
+    /// to live in and not a name in the chat.
     ///
     /// If you add another field keyed by tool_use_id, prune it here too.
     pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
@@ -3848,8 +3933,14 @@ where
                 .map(|sa| sa.tool_use_id.clone()),
         );
         kept.extend(self.meta.pending_background.iter().cloned());
-        self.subagent_messages.retain(|id, _| kept.contains(id));
-        self.subagents.retain(|sa| kept.contains(&sa.tool_use_id));
+        let dropped: HashSet<String> = self
+            .subagent_messages
+            .keys()
+            .chain(self.subagents.iter().map(|sa| &sa.tool_use_id))
+            .filter(|id| !kept.contains(*id))
+            .cloned()
+            .collect();
+        self.drop_tool_state_of(&dropped, tool_ids);
         self.rewrite();
     }
 
@@ -4253,9 +4344,10 @@ mod tests {
 
     /// Compaction reaches the UI's writer as a smaller snapshot through
     /// `checkpoint`. The transcripts of the calls its dropped turns held go with
-    /// them, while their outputs stay in the map so the UI can still render what
-    /// they did and simply leave the next rewrite: an output record is the
-    /// render copy of a call some message of the same file still names.
+    /// them, and so do their outputs: an output record is the render copy of a
+    /// call some message of the same file names, so holding one whose call left
+    /// would only let a later append write it back into the log that just
+    /// dropped it.
     #[test]
     fn checkpoint_adoption_leaves_dropped_state_out_of_the_rewrite() {
         fn ids(m: &Value) -> Vec<String> {
@@ -4277,8 +4369,15 @@ mod tests {
         Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, ids);
 
         assert!(session.subagent_messages.is_empty(), "the task went");
-        assert!(session.tool_outputs().contains_key("gone"));
-        assert!(session.tool_outputs().contains_key("sub-tool"));
+        assert!(
+            !session.tool_outputs().contains_key("gone"),
+            "the dropped call's render copy leaves the map with its transcript"
+        );
+        assert!(
+            !session.tool_outputs().contains_key("sub-tool"),
+            "and so does the one its transcript named"
+        );
+        assert!(session.tool_outputs().contains_key("kept"));
 
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
@@ -4320,11 +4419,15 @@ mod tests {
     }
 
     /// The repair a rewind or a restore needs: a transcript whose task left the
-    /// log would come back as a ghost tab and ride every later rewrite. Outputs
-    /// are not its business: they live in the file of whoever names them, and
-    /// the ones the main log held leave with the next write.
+    /// log would come back as a ghost tab and ride every later rewrite. Its own
+    /// outputs and the ones its transcript named leave with it, since nothing
+    /// can point at them any more and an append would otherwise put them back
+    /// into the log. The calls of a task that survives the cut keep theirs, and
+    /// so does an output no message has named yet: that is a call still running,
+    /// and the append's own check is what keeps it out of the file until it is
+    /// named.
     #[test]
-    fn prune_orphans_drops_unreachable_transcripts_and_leaves_outputs_alone() {
+    fn prune_orphans_drops_the_outputs_of_the_transcripts_it_drops() {
         fn ids(m: &Value) -> Vec<String> {
             vec![m.as_str().unwrap().to_owned()]
         }
@@ -4384,14 +4487,8 @@ mod tests {
         outputs.sort();
         assert_eq!(
             outputs,
-            [
-                "monitor-tool",
-                "orphan",
-                "stale-sub-tool",
-                "sub-tool",
-                "task-live"
-            ],
-            "the UI still renders what a rewind hid"
+            ["monitor-tool", "orphan", "sub-tool", "task-live"],
+            "only the orphaned task's own call followed its transcript out"
         );
     }
 
@@ -5581,8 +5678,8 @@ mod tests {
         assert_eq!(count_records(&path, SUB_TAG), sub_records);
         assert_eq!(
             out_ids(&path),
-            ["main-1", "main-3"],
-            "a retained output is not written twice"
+            ["main-1"],
+            "a retained output is not written twice, and the one the cut dropped stays cut"
         );
         let loaded = TestSession::load_from(case.session.id, &case.dir).unwrap();
         assert_eq!(loaded.messages().len(), REWIND_KEEP + 1);
@@ -6759,7 +6856,8 @@ mod tests {
     }
 
     /// The rewind half of the same rule: the orphan pass of a cut leaves a run
-    /// the model is still waiting for alone, and drops one nobody is waiting for.
+    /// the model is still waiting for alone (see [`Session::cut_to`]), and drops
+    /// one nobody is waiting for.
     #[test]
     fn prune_orphans_leaves_only_a_task_that_is_still_running() {
         let mut waiting = session_with_two_scopes();
@@ -6776,6 +6874,160 @@ mod tests {
             !finished.subagent_messages().contains_key("task-1"),
             "nothing names it and nobody awaits it"
         );
+    }
+
+    /// The write amplification the split was meant to stop, end to end: a
+    /// compaction drops a turn, the rewrite its new epoch mints leaves that
+    /// turn's output out of the file, and the run goes on living on the same
+    /// cursor. Holding the output in the map made the next append find it
+    /// unsaved and pay for it into the main log again, save after save, and scan
+    /// every output the session ever held to do it.
+    #[test]
+    fn a_compactions_dropped_output_is_not_written_back_by_the_next_append() {
+        const GONE: &str = "call-dropped";
+        const KEPT: &str = "call-kept";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut plain: TestSession = Session::new("m", "/project");
+        plain.push_message(user_message("one"));
+        plain.push_message(tool_message(GONE));
+        plain.push_message(tool_message(KEPT));
+        plain.insert_tool_output(GONE.into(), None, Arc::new(Value::from("out-a")));
+        plain.insert_tool_output(KEPT.into(), None, Arc::new(Value::from("out-b")));
+        let mut session = Arc::new(plain);
+        let claim = claim_id(dir, session.id);
+        claim.persist(Arc::make_mut(&mut session)).unwrap();
+        let path = jsonl_path(dir, session.id);
+        assert_eq!(out_ids(&path), [GONE, KEPT], "both calls had a turn");
+
+        let meta = session.meta.clone();
+        let snapshot = HistorySnapshot::new(vec![user_message("summary"), tool_message(KEPT)]);
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, tool_ids);
+        assert!(
+            !session.tool_outputs().contains_key(GONE),
+            "the summary's cut took the render copy with it"
+        );
+        claim.persist(Arc::make_mut(&mut session)).unwrap();
+        assert_eq!(
+            out_ids(&path),
+            [KEPT],
+            "the rewrite the new epoch forced left it out"
+        );
+
+        Arc::make_mut(&mut session).push_message(user_message("after the compaction"));
+        claim.persist(Arc::make_mut(&mut session)).unwrap();
+
+        assert_eq!(
+            out_ids(&path),
+            [KEPT],
+            "and the append of a later turn did not write it back"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(loaded.tool_outputs().contains_key(KEPT));
+        assert!(!loaded.tool_outputs().contains_key(GONE));
+    }
+
+    /// The rewind half of the same rule: the cut drops the state of the turns it
+    /// cut, so the append that a rewind leaves the session owing writes only the
+    /// outputs the kept window still names.
+    #[test]
+    fn a_rewinds_dropped_output_is_not_written_back_by_the_next_append() {
+        const GONE: &str = "call-dropped";
+        const KEPT: &str = "call-kept";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message(KEPT));
+        session.push_message(tool_message(GONE));
+        session.insert_tool_output(GONE.into(), None, Arc::new(Value::from("out-a")));
+        session.insert_tool_output(KEPT.into(), None, Arc::new(Value::from("out-b")));
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        let path = jsonl_path(dir, session.id);
+        assert_eq!(out_ids(&path), [GONE, KEPT], "both calls had a turn");
+
+        claim.rewind(&mut session, 2).unwrap();
+        assert!(
+            !session.tool_outputs().contains_key(GONE),
+            "the cut took the dropped call's render copy with it"
+        );
+        assert!(session.tool_outputs().contains_key(KEPT));
+
+        session.push_message(user_message("after the rewind"));
+        claim.persist(&mut session).unwrap();
+
+        let mut ids = out_ids(&path);
+        ids.sort();
+        assert_eq!(
+            ids,
+            [KEPT],
+            "the append after the rewind names only the kept call"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages().len(), 3);
+        assert!(!loaded.tool_outputs().contains_key(GONE));
+    }
+
+    /// The belt the drops are not trusted to have caught: a canonical write
+    /// names an output's call or skips it, and an append has to agree. A render
+    /// copy that outlived its drop another way (a call whose output landed and
+    /// whose message never did) must stay out of the log all the same.
+    #[test]
+    fn an_append_skips_an_output_no_message_of_the_log_names() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        session.insert_tool_output("ghost".into(), None, Arc::new(Value::from("dead")));
+        session.push_message(user_message("a later turn"));
+        claim.persist(&mut session).unwrap();
+
+        assert_eq!(
+            out_ids(&jsonl_path(dir, session.id)),
+            ["main-1"],
+            "the append wrote the turn and not the output no message names"
+        );
+        assert!(
+            session.tool_outputs().contains_key("ghost"),
+            "the map may still hold it: only a message can put it in the log"
+        );
+    }
+
+    /// A backgrounded run outlives the turn that called it, so the compaction
+    /// that swept its turn out of the window leaves its state alone: the seal of
+    /// the same save keeps the file for exactly as long as this does, and the UI
+    /// still has a tab to hand the receipt back to.
+    #[test]
+    fn a_backgrounded_call_dropped_from_the_window_keeps_its_output_live() {
+        const BG: &str = "task-background";
+        let mut plain: TestSession = Session::new("model", "/p");
+        plain.push_message(user_message("one"));
+        plain.push_message(tool_message(BG));
+        plain.set_subagent_messages(BG.into(), vec![tool_message("bg-tool")]);
+        plain.set_subagents(vec![subagent_row(BG, "bg")]);
+        plain.insert_tool_output(BG.into(), None, Arc::new(Value::Null));
+        plain.insert_tool_output("bg-tool".into(), Some(BG), Arc::new(Value::Null));
+        plain.meta.pending_background = vec![BG.into()];
+        let mut session = Arc::new(plain);
+
+        // The window the summary keeps names neither the task nor its call.
+        let meta = session.meta.clone();
+        let snapshot = HistorySnapshot::new(vec![user_message("summary")]);
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, tool_ids);
+
+        assert!(
+            session.subagent_messages().contains_key(BG),
+            "a receipt is still owed for it"
+        );
+        assert!(
+            session.tool_outputs().contains_key(BG),
+            "so the map keeps what the UI renders for it"
+        );
+        assert!(session.tool_outputs().contains_key("bg-tool"));
+        assert!(session.subagents().iter().any(|sa| sa.tool_use_id == BG));
     }
 
     const SEALED_TASK: &str = "task-sealed";
@@ -7429,8 +7681,9 @@ mod tests {
         assert_eq!(loaded.subagent_messages["task-1"].len(), 1, "no msg lost");
     }
 
-    /// A rewind leaves outputs behind in the map on purpose, so the log a
-    /// rewrite writes names only the calls it still holds.
+    /// A render copy no message names is nothing to render, so a canonical write
+    /// leaves it out of the file whoever's map still holds it for (an output
+    /// whose call is still running has no message naming it yet).
     #[test]
     fn a_canonical_write_omits_an_unreferenced_main_output() {
         let tmp = TempDir::new().unwrap();

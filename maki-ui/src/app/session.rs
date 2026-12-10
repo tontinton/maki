@@ -118,8 +118,9 @@ fn truncate_to_turn(
             }
         }
         None => {
-            session.truncate_messages(turn_index);
-            session.prune_orphans(|m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect());
+            session.cut_to(turn_index, |m| {
+                m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
+            });
         }
     }
     let kept = estimate_message_tokens(session.messages());

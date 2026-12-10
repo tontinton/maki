@@ -684,10 +684,10 @@ mod tests {
     }
 
     /// Compaction lands on the store as a shorter list, and the transcripts of
-    /// the calls its summary replaced go with the turns themselves. Their
-    /// outputs stay in the map, so the UI can still render what they did, and
-    /// leave the log: an output record is the render copy of a call some message
-    /// still names.
+    /// the calls its summary replaced go with the turns themselves, their outputs
+    /// too: an output record is the render copy of a call some message still
+    /// names, so holding one whose call the summary replaced would only let a
+    /// later append write it back into the log that just dropped it.
     #[test]
     fn record_turn_drops_tool_state_the_summary_dropped() {
         fn output() -> Arc<ToolOutput> {
@@ -721,8 +721,8 @@ mod tests {
         assert!(!compacted.tool_outputs().contains_key("gone"));
         assert!(compacted.tool_outputs().contains_key("kept"));
         assert!(
-            track.store.session.tool_outputs().contains_key("gone"),
-            "mid-run the dropped turn still renders"
+            !track.store.session.tool_outputs().contains_key("gone"),
+            "the dropped call's render copy leaves the map with the turn that held it"
         );
     }
 

@@ -5738,8 +5738,8 @@ fn rewind_to_first_turn_clears_everything() {
 
     assert!(app.state.session.messages().is_empty());
     assert!(
-        app.state.session.tool_outputs().contains_key("tool-1"),
-        "the render copy of a rewound call stays for the session, and leaves the log"
+        !app.state.session.tool_outputs().contains_key("tool-1"),
+        "the call the rewind cut left the map with it, so no later append writes it back"
     );
     assert_eq!(app.state.token_usage.input, 500);
     assert_eq!(app.state.token_usage.output, 200);
