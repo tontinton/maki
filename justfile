@@ -72,5 +72,9 @@ gen-docs-check:
 machete:
     cargo machete
 
+# Rebuild the committed Wasm grammar fixtures in `maki-lua/tests/fixtures/wasm`. Needs node and network.
+wasm-fixtures:
+    maki-lua/tests/fixtures/grammar/build.sh
+
 # Full CI check
 ci: fmt-check lint pylint test gen-docs-check machete

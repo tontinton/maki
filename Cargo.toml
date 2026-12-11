@@ -202,7 +202,10 @@ webbrowser = "1.2"
 criterion = { version = "0.8", features = ["html_reports"] }
 etcetera = "0.11"
 dotenvy = "0.15"
-tree-sitter = "0.27"
+tree-sitter = { version = "0.27", features = ["wasm"] }
+tree-sitter-language = "0.1"
+wasmtime = { version = "48.0.11", default-features = false, features = ["cache", "parallel-compilation"] }
+wasmparser = { version = "0.254.2", default-features = false }
 include_dir = "0.7"
 mlua = { version = "0.12", features = ["luau", "luau-jit", "async", "send", "serde"] }
 tree-sitter-bash = "0.25"
