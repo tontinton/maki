@@ -2093,7 +2093,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             .unwrap();
 
         assert!(
-            matches!(&resp.message.content[0], ContentBlock::RedactedThinking { data } if data == "opaque_data")
+            matches!(&resp.message.content[0], ContentBlock::RedactedThinking { data, .. } if data == "opaque_data")
         );
         assert!(matches!(&resp.message.content[1], ContentBlock::Text { text } if text == "Hi"));
     }

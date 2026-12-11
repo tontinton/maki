@@ -995,6 +995,7 @@ mod tests {
                 thinking(Some(SIGNATURE)),
                 ContentBlock::RedactedThinking {
                     data: SIGNATURE.into(),
+                    reasoning_id: None,
                 },
                 tool_use(Some(SIGNATURE)),
             ],

@@ -1941,6 +1941,7 @@ mod tests {
                 },
                 ContentBlock::RedactedThinking {
                     data: SIGNATURE.into(),
+                    reasoning_id: None,
                 },
                 ContentBlock::ToolUse {
                     id: TOOL_ID.into(),

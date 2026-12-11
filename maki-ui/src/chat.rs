@@ -1531,7 +1531,10 @@ mod tests {
                 ContentBlock::Text {
                     text: "answer".into(),
                 },
-                ContentBlock::RedactedThinking { data: "x".into() },
+                ContentBlock::RedactedThinking {
+                    data: "x".into(),
+                    reasoning_id: None,
+                },
             ],
             ..Default::default()
         }];

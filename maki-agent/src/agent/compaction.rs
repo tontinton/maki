@@ -1853,6 +1853,7 @@ mod tests {
                 },
                 ContentBlock::RedactedThinking {
                     data: "opaque".into(),
+                    reasoning_id: None,
                 },
             ],
             ..Default::default()
