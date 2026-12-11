@@ -89,6 +89,17 @@ fn first_paragraph(desc: &str) -> &str {
     desc.split("\n\n").next().unwrap_or(desc)
 }
 
+/// Table-cell text: pipes and angle brackets go to their safe forms while
+/// newlines become <br>, so Zola shows literal `<...>` in a description
+/// instead of swallowing it as an HTML tag. The `<br>` is inserted after
+/// escaping so it survives as a real tag.
+fn cell_text(desc: &str) -> String {
+    desc.replace('|', "\\|")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br>")
+}
+
 fn extract_params(schema: &Value) -> Vec<Param> {
     let properties = match schema.get("properties").and_then(|p| p.as_object()) {
         Some(p) => p,
@@ -129,7 +140,7 @@ fn write_param_table(out: &mut String, params: &[Param]) {
     };
     writeln!(out, "{header}").unwrap();
     for p in params {
-        let desc = p.description.replace('|', "\\|").replace('\n', "<br>");
+        let desc = cell_text(&p.description);
         let required = if p.required { "yes" } else { "no" };
         if has_defaults {
             writeln!(
@@ -431,6 +442,12 @@ mod tests {
         let (default, cleaned) = extract_default(input);
         assert_eq!(default, expected_default);
         assert!(cleaned.starts_with(remaining_prefix), "cleaned: {cleaned}");
+    }
+
+    #[test]
+    fn cell_text_escapes_angles_keeps_br_and_pipes() {
+        let got = cell_text("the <id> of '(task <id>)'\nnext | row");
+        assert_eq!(got, r"the &lt;id&gt; of '(task &lt;id&gt;)'<br>next \| row");
     }
 
     #[test]
