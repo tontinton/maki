@@ -66,8 +66,8 @@ use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
-    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf,
-    SharedMessages, ToolPart,
+    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
+    SharedBuf, SharedMessages, ToolPart,
 };
 use maki_config::PermissionRule;
 use maki_config::UiConfig;
@@ -586,6 +586,9 @@ pub struct App {
     /// [`Self::prompts`].
     prompts_opened: u64,
     pub(crate) run_id: u64,
+    /// The origin of the run the agent says it is in, which decides the turn
+    /// events plugins hear.
+    pub(super) runs: RunTracker,
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
@@ -743,6 +746,7 @@ impl App {
             answer_tx: None,
             prompts_opened: 0,
             run_id: 0,
+            runs: RunTracker::default(),
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,

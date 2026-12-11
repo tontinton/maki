@@ -247,15 +247,20 @@ impl LiveFrame {
 
     /// Any model that reuses this frame defers the same way, because the
     /// fingerprint covers `deferral`. So taking it from the current model is
-    /// safe.
+    /// safe. The wire is replaced only when it grew, so its identity tells a
+    /// reader whether it is still the array a request went out with.
     pub(crate) fn append_late_tools(
         &mut self,
         mcp: &McpSession,
         deferral: ToolDeferral,
     ) -> &[Value] {
         let before = self.wire.as_array().map_or(0, Vec::len);
-        mcp.append_late_tools(Arc::make_mut(&mut self.wire), deferral);
-        self.wire.as_array().map_or(&[], |wire| &wire[before..])
+        let mut grown = Value::clone(&self.wire);
+        mcp.append_late_tools(&mut grown, deferral);
+        if grown.as_array().map_or(0, Vec::len) > before {
+            self.wire = Arc::new(grown);
+        }
+        self.wire.as_array().map_or(&[][..], |wire| &wire[before..])
     }
 }
 
@@ -434,8 +439,10 @@ pub(crate) fn context_update(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Instant;
 
     use maki_providers::test_support::isolated_home;
+    use maki_providers::{ContentBlock, RequestOptions, Role};
 
     use super::super::history::{HistorySnapshot, SharedMessages};
     use super::*;
@@ -456,6 +463,9 @@ mod tests {
     const APPENDED: &str = "\nYou review the auth module only.";
     const OTHER_APPEND: &str = "You review the billing module only.";
     const REPLACE: &str = "You are a reviewer.";
+    const OUTPUT_BUDGET: u32 = 32_000;
+    const REPLY: &str = "done";
+    const SIGNATURE: &str = "sig";
 
     fn facts() -> LiveFacts {
         LiveFacts {
@@ -550,6 +560,74 @@ mod tests {
 
         history.restart(Vec::new(), new_frame(context("b", ""), None, &native));
         in_sync(&history, NATIVE_MODEL);
+    }
+
+    fn thinking_reply() -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: REPLY.into(),
+                    signature: Some(SIGNATURE.into()),
+                    reasoning_id: None,
+                    progress_update: false,
+                },
+                ContentBlock::Text { text: REPLY.into() },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn late_tools(history: &mut History) -> &'static str {
+        let late = stub_session(&[("stub.alpha", "late tool")]);
+        history.append_late_tools(&late, ToolDeferral::for_model(&model(NATIVE_MODEL)));
+        NATIVE_MODEL
+    }
+
+    fn model_switch(history: &mut History) -> &'static str {
+        let switched = model(OTHER_NATIVE_MODEL);
+        let fit = fit_frame(
+            history,
+            context("a", ""),
+            Some(&stub_session(&[])),
+            &switched,
+        );
+        assert_eq!(fit, FrameFit::Kept);
+        OTHER_NATIVE_MODEL
+    }
+
+    fn restart(history: &mut History) -> &'static str {
+        let messages = history.as_slice().to_vec();
+        let frame = new_frame(context("a", ""), None, &model(NATIVE_MODEL));
+        history.restart(messages, frame);
+        NATIVE_MODEL
+    }
+
+    /// What was sent is checked where it is read, against the frame, wire,
+    /// model and epoch it went out with, so no edit has to forget it.
+    #[test_case(|_: &mut History| NATIVE_MODEL, true ; "untouched")]
+    #[test_case(|h: &mut History| { h.push(Message::user(REPLY.into())); NATIVE_MODEL }, true ; "appended")]
+    #[test_case(late_tools, false ; "late_tools")]
+    #[test_case(model_switch, false ; "model_switch")]
+    #[test_case(|h: &mut History| { h.strip_thinking(); NATIVE_MODEL }, false ; "strip_thinking")]
+    #[test_case(|h: &mut History| { h.truncate(1); NATIVE_MODEL }, false ; "truncate")]
+    #[test_case(restart, false ; "restart")]
+    fn sent_prefix_needs_no_reset(change: fn(&mut History) -> &'static str, still_sent: bool) {
+        let native = model(NATIVE_MODEL);
+        let mut history = History::new(Vec::new());
+        fit_frame(
+            &mut history,
+            context("a", ""),
+            Some(&stub_session(&[])),
+            &native,
+        );
+        history.push(Message::user(REPLY.into()));
+        history.push(thinking_reply());
+        history.note_sent(RequestOptions::default(), OUTPUT_BUDGET, Instant::now());
+
+        let now = change(&mut history);
+
+        assert_eq!(history.sent_prefix(&model(now)).is_some(), still_sent);
     }
 
     #[test]

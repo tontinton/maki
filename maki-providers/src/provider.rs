@@ -87,6 +87,14 @@ pub trait Provider: Send + Sync {
     }
 
     fn adjust_model(&self, _model: &mut Model) {}
+
+    /// How long a prompt this provider served stays cached for the next
+    /// request on the same prefix. A compaction forks the session's last
+    /// request only within it, so `None`, a cache maki knows nothing about,
+    /// never forks.
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub fn provider_for_slug(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {

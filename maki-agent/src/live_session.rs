@@ -73,9 +73,13 @@ struct Mailbox {
 }
 
 /// A compaction a plugin queued through `maki.session.request_compact`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CompactRequest {
     pub instructions: Option<String>,
+    /// Already deferred once, so the next gate compacts. It rides the request
+    /// and not the gauge, so another compaction landing in between cannot
+    /// leave a stale bit behind.
+    pub deferred: bool,
 }
 
 /// How a notice names a task: its tool, plus the call's summary when that
@@ -422,13 +426,16 @@ impl SessionMailbox {
     }
 
     /// Queues a compaction for `session_id`. A running agent applies it
-    /// between turns, an idle one at the start of its next run. While one
-    /// sits unclaimed, a repeat request fails.
+    /// before its next model request, an idle one right away. While one sits
+    /// unclaimed, a repeat request fails.
     pub fn request_compact(
         session_id: MakiId,
         instructions: Option<String>,
     ) -> Result<(), MailboxError> {
-        Self::open(session_id)?.queue_compact(CompactRequest { instructions })
+        Self::open(session_id)?.queue_compact(CompactRequest {
+            instructions,
+            deferred: false,
+        })
     }
 
     /// [`Self::request_compact`] for a live subagent of `session_id`, whose
@@ -443,25 +450,64 @@ impl SessionMailbox {
             .get(task_id)
             .filter(|entry| entry.parent == session_id)
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry.mailbox.queue_compact(CompactRequest { instructions })
+        entry.mailbox.queue_compact(CompactRequest {
+            instructions,
+            deferred: false,
+        })
     }
 
     fn queue_compact(&self, request: CompactRequest) -> Result<(), MailboxError> {
-        let mut mailbox = lock(&self.live.mailbox);
-        if mailbox.closed {
-            return Err(MailboxError::Session(self.session_id));
-        }
-        if mailbox.compact.is_some() {
-            return Err(MailboxError::AlreadyPending);
-        }
-        mailbox.compact = Some(request);
-        Ok(())
+        self.change(|mailbox| {
+            if mailbox.closed {
+                return Err(MailboxError::Session(self.session_id));
+            }
+            if mailbox.compact.is_some() {
+                return Err(MailboxError::AlreadyPending);
+            }
+            mailbox.compact = Some(request);
+            Ok(())
+        })
     }
 
     /// Takes the pending compaction request. One taker wins, so a host and
     /// a run cannot compact twice.
     pub fn take_compact(&self) -> Option<CompactRequest> {
         lock(&self.live.mailbox).compact.take()
+    }
+
+    /// The last thing a session asks before it ends: under one lock, takes the
+    /// queued request or closes the mailbox, so a request made after this
+    /// fails with [`MailboxError::Session`] instead of vanishing.
+    pub fn take_compact_or_close(&self) -> Option<CompactRequest> {
+        let mut mailbox = lock(&self.live.mailbox);
+        let request = mailbox.compact.take();
+        mailbox.closed |= request.is_none();
+        request
+    }
+
+    /// Drops the queued request. Called when a compaction lands, because that
+    /// compaction answers the request, whatever asked for it.
+    pub fn settle_compact(&self) {
+        lock(&self.live.mailbox).compact = None;
+    }
+
+    /// Puts a taken request back, unless a newer one arrived meanwhile.
+    pub fn requeue_compact(&self, request: CompactRequest) {
+        self.change(|mailbox| {
+            mailbox.compact.get_or_insert(request);
+        });
+    }
+
+    /// Waits for a queued compaction and takes it. Cancel safe: the take and
+    /// the return happen in one poll.
+    pub async fn next_compact(&self) -> CompactRequest {
+        loop {
+            let notified = self.live.changed.notified();
+            if let Some(request) = self.take_compact() {
+                return request;
+            }
+            notified.await;
+        }
     }
 
     /// The mailbox of a live session, never a new one.
@@ -1528,6 +1574,32 @@ mod tests {
     }
 
     #[test]
+    fn take_compact_or_close_refuses_later_requests() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::request_compact(id, Some(COMPACT_INSTRUCTIONS.to_owned())).unwrap();
+
+        assert_eq!(
+            mailbox
+                .take_compact_or_close()
+                .unwrap()
+                .instructions
+                .as_deref(),
+            Some(COMPACT_INSTRUCTIONS)
+        );
+        assert!(
+            SessionMailbox::request_compact(id, None).is_ok(),
+            "a taken request leaves the mailbox open"
+        );
+        mailbox.take_compact_or_close().unwrap();
+        assert!(mailbox.take_compact_or_close().is_none());
+        assert!(matches!(
+            SessionMailbox::request_compact(id, None),
+            Err(MailboxError::Session(closed)) if closed == id
+        ));
+    }
+
+    #[test]
     fn request_compact_task_reaches_the_subagent_mailbox() {
         let parent = MakiId::generate();
         let parent_mailbox = SessionMailbox::register(parent);
@@ -1545,5 +1617,42 @@ mod tests {
                 Err(MailboxError::Task(t)) if t == "untracked")
         );
         parent_mailbox.close();
+    }
+
+    #[tokio::test]
+    async fn queuing_a_compaction_wakes_next_compact() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let mut next = Box::pin(mailbox.next_compact());
+        assert!(next.as_mut().now_or_never().is_none());
+
+        SessionMailbox::request_compact(id, Some(COMPACT_INSTRUCTIONS.to_owned())).unwrap();
+
+        assert_eq!(
+            next.await.instructions.as_deref(),
+            Some(COMPACT_INSTRUCTIONS)
+        );
+        assert!(mailbox.take_compact().is_none());
+    }
+
+    #[test]
+    fn requeue_keeps_a_newer_request() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::request_compact(id, None).unwrap();
+        let taken = mailbox.take_compact().unwrap();
+        SessionMailbox::request_compact(id, Some(COMPACT_INSTRUCTIONS.to_owned())).unwrap();
+
+        mailbox.requeue_compact(taken);
+
+        assert_eq!(
+            mailbox.take_compact().unwrap().instructions.as_deref(),
+            Some(COMPACT_INSTRUCTIONS)
+        );
+        mailbox.requeue_compact(CompactRequest {
+            instructions: None,
+            deferred: false,
+        });
+        assert!(mailbox.take_compact().unwrap().instructions.is_none());
     }
 }

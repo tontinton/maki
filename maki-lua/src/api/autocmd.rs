@@ -384,13 +384,18 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// under its own names arrive as fired.
 ///
 /// A subagent's run fires only `"TurnComplete"`, never tool or other turn
-/// events. `"TurnEnd"` fires once per turn of the main session. A manual
-/// `/compact` fires no `"TurnEnd"`.
+/// events. `"TurnEnd"` fires once per turn of the main session. A
+/// compaction, a `/compact` or one `maki.session.request_compact` asked for,
+/// is no turn: it fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`, and
+/// `"CompactionDone"` reports one that landed.
 ///
-/// Drivers are not all caught up. `"TurnStart"` and `"PlanReady"` come from
-/// `maki-ui` only. `maki-acp` runs the agent on its own loop and does not
-/// call the dispatcher yet, so plugins loaded under ACP receive no turn
-/// events. Everything else fires under `maki -p` and sdk mode as well.
+/// `"TurnStart"` fires as each turn of the main session starts, after the
+/// `"TurnEnd"` of the turn before. A turn woken by background work has an
+/// empty `data.text`.
+///
+/// Drivers are not all caught up. `"PlanReady"` is TUI only, and
+/// `maki-acp` fires no turn events: it runs the agent on its own loop and
+/// does not call the dispatcher yet.
 ///
 /// `"SessionEnd"` is the teardown signal: it fires first so handlers can
 /// still inspect or stop the session's jobs, then session-owned jobs are

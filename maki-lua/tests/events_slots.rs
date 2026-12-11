@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use maki_agent::AgentMode;
 use maki_agent::agent::{
     AgentCall, AgentSlot, CompactAnswer, CompactJob, CompactLink, CompactReason, CompactResult,
-    Given, Served, SummaryCall, SummaryInputs,
+    Given, Served, SummaryCall, SummaryInputs, SummaryMode,
 };
 use maki_agent::cancel::CancelToken;
 use maki_agent::permissions::{LayerAnswer, LayerVerdict};
@@ -25,7 +25,10 @@ use maki_lua::{
     Permission, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRowAction, PluginHost,
     PluginPermissions, SessionEndReason, UiAction,
 };
-use maki_providers::{CompactionMark, ContentBlock, ImageMediaType, ImageSource, Message, Role};
+use maki_providers::{
+    CompactionMark, ContentBlock, ImageMediaType, ImageSource, Message, Role,
+    estimate_message_tokens,
+};
 use maki_storage::id::MakiId;
 use test_case::test_case;
 use tokio::time::timeout;
@@ -2306,6 +2309,7 @@ const LAYER_INSTRUCTIONS: &str = "layer instructions";
 const LAYER_INPUT: &str = "layer input";
 const OTHER_PLUGIN: &str = "other_plugin";
 const BAD_INPUT_AT: &str = "input: messages[0].content[0]";
+const ESTIMATED_TEXT: &str = "a text long enough to weigh a few tokens";
 /// A trailing call would be closed like on resume, so a later message is what
 /// leaves this one unanswered.
 const ORPHAN_TOOL_USE: &str = r#"{
@@ -2319,6 +2323,8 @@ const EDITED: &str = "edited";
 const THINKING: &str = "thinking it over";
 const SIGNATURE: &str = "signature";
 const IMAGE_DATA: &str = "aGk=";
+const STALE_REQ_PROBE: &str = "probe_stale_compact_req";
+const COMPACTION_OVER: &str = "the compaction is over";
 
 fn text_message(role: Role, text: &str) -> Message {
     Message {
@@ -2410,6 +2416,7 @@ fn fire_compact_job(
             Ok(SummaryCall { inputs, reply }) = calls => {
                 let _ = reply.send(Ok(Served {
                     result: served_result(),
+                    mode: SummaryMode::Summary,
                     input_tokens: 0,
                 }));
                 (answer.await, Some(inputs))
@@ -2518,11 +2525,6 @@ fn req_describes_the_compaction() {
     assert_eq!(served.prompt.as_deref(), Some(LAYER_PROMPT));
     assert_eq!(served.instructions.as_deref(), Some(LAYER_INSTRUCTIONS));
     assert_eq!(
-        served.placed_instructions.as_deref(),
-        Some(COMPACT_INSTRUCTIONS),
-        "the layer read them and set the prompt, which places only what it read"
-    );
-    assert_eq!(
         served.input,
         Some(vec![Given::New(text_message(Role::User, LAYER_INPUT))])
     );
@@ -2548,7 +2550,7 @@ fn a_bad_input_makes_prev_throw_with_its_location() {
 /// The outer layer's bad write or bad `prev` throws where it made it, its
 /// `pcall` catches it, and its retry reaches an inner layer that sees none
 /// of it. Each layer marks the summary, so a skipped one shows.
-#[test_case("req.system = 1" ; "wrong_type")]
+#[test_case(r#"req.mode = "warp""# ; "mode_typo")]
 #[test_case(&format!("req.input = {ORPHAN_TOOL_USE} prev(req, ctx)") ; "orphan_tool_use_in_input")]
 #[test_case(r#"req.reason = "auto""# ; "read_only_write")]
 #[test_case("req.colour = 1" ; "unknown_field")]
@@ -2556,7 +2558,7 @@ fn a_bad_input_makes_prev_throw_with_its_location() {
 fn a_bad_argument_throws_in_the_layer_that_wrote_it(bad: &str) {
     let (reg, host) = host();
     let inner = format!(
-        r#"assert(req.input == nil and req.reason == "manual")
+        r#"assert(req.mode == "summary" and req.input == nil and req.reason == "manual")
     assert(#req:messages() == {SUMMARIZED})
     local res = prev(req, ctx)
     res.summary = "{INNER_SAW_CLEAN}"
@@ -2713,6 +2715,40 @@ fn blank_summary_inputs_read_as_nil() {
     );
 }
 
+#[test_case("", SummaryMode::Summary ; "unset")]
+#[test_case(r#"req.mode = "fork""#, SummaryMode::Fork ; "fork")]
+#[test_case(r#"req.mode = "fork" req.mode = nil assert(req.mode == "summary", req.mode)"#, SummaryMode::Summary ; "nil_resets")]
+fn mode_reaches_the_summarizer(set_mode: &str, expected: SummaryMode) {
+    let (reg, host) = host();
+    let body = format!(
+        r#"assert(req.mode == "summary", req.mode)
+    {set_mode}
+    return prev(req, ctx)"#
+    );
+    load(&host, LAYER_PLUGIN, &compact_layer(&body));
+
+    let (_, served) = fire_compact(&reg);
+
+    assert_eq!(served.expect("the layer called prev").mode, expected);
+}
+
+/// The layer reports the estimate as its summary, so no summary is paid for.
+#[test_case(&format!("{ESTIMATED_TEXT:?}"), || vec![text_message(Role::User, ESTIMATED_TEXT)] ; "text")]
+#[test_case("req:messages()", || transcript()[..SUMMARIZED].to_vec() ; "messages")]
+#[test_case("{}", Vec::new ; "empty_table")]
+fn estimate_counts_text_and_messages(subject: &str, counted: fn() -> Vec<Message>) {
+    let (reg, host) = host();
+    let body = format!(
+        r#"return {{ messages = {{ text("user", "q") }}, summary = tostring(req:estimate({subject})) }}"#
+    );
+    load(&host, LAYER_PLUGIN, &compact_layer(&body));
+
+    let (answer, _) = fire_compact(&reg);
+
+    let summary = answer.expect("the layer answered").result.summary;
+    assert_eq!(summary, estimate_message_tokens(&counted()).to_string());
+}
+
 /// `input` can only be a list, so `{}` is one.
 #[test]
 fn an_empty_input_table_is_an_empty_list() {
@@ -2731,26 +2767,62 @@ fn an_empty_input_table_is_an_empty_list() {
     );
 }
 
-/// A stashed `req` reads nothing once the compaction is over.
-#[test]
-fn req_is_unusable_after_the_compaction() {
-    const PROBE: &str = "probe_stale_compact_req";
-    const COMPACTION_OVER: &str = "the compaction is over";
-    let (reg, host) = host();
+/// A layer that stashes its `req` before calling `prev`, and a tool that
+/// answers with what listing the stashed req's messages throws.
+fn load_stashing_layer(host: &PluginHost) {
     let layer = compact_layer("stashed = req return prev(req, ctx)");
     let probe = probe_tool(
-        PROBE,
+        STALE_REQ_PROBE,
         "local _, err = pcall(stashed.messages, stashed) return tostring(err)",
     );
     load(
-        &host,
+        host,
         LAYER_PLUGIN,
         &format!("local stashed\n{layer}\n{probe}"),
     );
+}
+
+/// A stashed `req` can no longer list messages once the compaction is over.
+#[test]
+fn req_is_unusable_after_the_compaction() {
+    let (reg, host) = host();
+    load_stashing_layer(&host);
 
     fire_compact(&reg);
 
-    let err = exec_tool(&reg, PROBE);
+    let err = exec_tool(&reg, STALE_REQ_PROBE);
+    assert!(err.contains(COMPACTION_OVER), "{err}");
+}
+
+/// The agent drops its trigger with the `compact` future, the way
+/// `AgentHooks::compact` does, and that cancel is the only thing that ends a
+/// chain fired without a deadline. A layer parked in `prev` runs no Lua to
+/// interrupt, so the host abandons it after its cancel grace, which drops the
+/// summary request it waits on and closes the run.
+#[test]
+fn dropping_the_compaction_ends_a_parked_layer() {
+    let (reg, host) = host();
+    load_stashing_layer(&host);
+    let hook = reg
+        .agent_hook()
+        .expect("the plugin host installs one at boot");
+    let (link, calls) = CompactLink::new();
+    let (trigger, cancel) = CancelToken::new();
+    let call = agent_call(&cancel);
+
+    let mut summary = within(async {
+        let mut answer = hook.compact(manual_job(link), &call);
+        let SummaryCall { reply, .. } = select! {
+            _ = &mut answer => panic!("the chain answered before the layer parked"),
+            summary = calls => summary.expect("the layer called prev"),
+        };
+        drop(answer);
+        drop(trigger);
+        reply
+    });
+    within(summary.closed());
+
+    let err = exec_tool(&reg, STALE_REQ_PROBE);
     assert!(err.contains(COMPACTION_OVER), "{err}");
 }
 

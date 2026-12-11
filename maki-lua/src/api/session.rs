@@ -1290,10 +1290,11 @@ async fn set_mode(
 /// Asks a live session to compact its history, like `/compact`.
 ///
 /// Returns once the request is queued. A running agent compacts before its
-/// next model request. The TUI compacts an idle session right away, and
-/// other hosts wait for its next run. A second request fails until the
-/// first is taken. `agent.compact.before` sees it with reason `requested`
-/// and can still steer or skip it. `"CompactionDone"` reports the result.
+/// next model request, and an idle session compacts right away while its
+/// host still takes input. A second request fails until the first is taken.
+/// `agent.compact.before` sees it with reason `requested` and can still steer
+/// or skip it, and may defer it when it lands in a run. `"CompactionDone"`
+/// reports the result.
 ///
 /// @param opts table Options:
 ///   session (string) id of a live session.

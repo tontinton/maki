@@ -20,12 +20,14 @@ use maki_agent::mcp;
 use maki_agent::permissions::{PermissionAnswer, PluginRuleStore, TaggedAnswer};
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
-use maki_agent::tools::QUESTION_TOOL_NAME;
+use maki_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use maki_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, InputSource,
-    PermissionsConfig, RunTotals, SessionEndReason, SessionEvents, SteerKind,
+    AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, InputId, InputSource,
+    PermissionsConfig, RunOrigin, RunTotals, RunTracker, SessionEndReason, SessionEvents,
+    SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
+use maki_lua::EventHandle;
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
@@ -36,6 +38,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, stdout};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -495,7 +498,7 @@ pub struct SdkParams {
     pub plugin_rules: Arc<PluginRuleStore>,
     /// Plugins loaded here still want turn events, and this is what fires
     /// them the way `maki-ui` does.
-    pub lua_handle: maki_lua::EventHandle,
+    pub lua_handle: EventHandle,
     pub project_config: ProjectConfig,
 }
 
@@ -609,6 +612,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     let startup_model = model.clone();
     let (handle, events) = headless::spawn_interactive(InteractiveParams {
         model,
+        registry: Arc::clone(ToolRegistry::global_arc()),
         config,
         permissions_config,
         timeouts,
@@ -676,6 +680,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         },
     );
 
+    let (answered_tx, mut answered_rx) = watch::channel(0);
     let pump = EventPump {
         writer: writer.clone(),
         shared: Arc::clone(&shared),
@@ -685,11 +690,13 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         tasks: SubagentTasks::new(maki_to_claude_tool_name),
         result_text: String::new(),
         reported: RunTotals::default(),
-        run_id: None,
+        carried: RunTotals::default(),
+        runs: RunTracker::default(),
         request_counter: 0,
         lua_handle: lua_handle.clone(),
         session_id: handle.session_id.to_string(),
         snapshot,
+        answered: answered_tx,
     }
     .spawn(events);
 
@@ -730,7 +737,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                     defaults,
                     InputSource::Headless,
                 );
-                if handle.input_tx.send(input.into()).is_err() {
+                if handle.input_tx.send(input).is_err() {
                     break;
                 }
             }
@@ -792,6 +799,17 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         spend,
         ..
     } = handle;
+    // The input ends only after the last input's run ended and its `TurnEnd`
+    // handlers ran, so a compaction one of them requests still runs. A pump
+    // that stopped answers nothing more, which ends the wait too.
+    let last_sent = input_tx.last_sent();
+    if answered_rx
+        .wait_for(|answered| *answered >= last_sent)
+        .await
+        .is_ok()
+    {
+        lua_handle.dispatched().await;
+    }
     drop(input_tx);
     // Unbounded: the pump ends at the stream marker, which the session
     // emits once it has answered every prompt stdin queued.
@@ -896,7 +914,7 @@ async fn handle_control_request(
             )
         }
         "interrupt" => {
-            let _ = handle.cancel_tx.send(());
+            handle.canceller.cancel();
             writer.emit_control_response(&cr.request_id, ok, None)
         }
         "set_permission_mode" => {
@@ -991,12 +1009,16 @@ struct EventPump {
     result_text: String,
     /// What every result so far reported.
     reported: RunTotals,
-    /// The run the last event belonged to. A new one starts a turn.
-    run_id: Option<u64>,
+    /// What plugins' compactions spent since the last result. They answer no
+    /// prompt, so the next result carries their bill.
+    carried: RunTotals,
+    runs: RunTracker,
     request_counter: u64,
-    lua_handle: maki_lua::EventHandle,
+    lua_handle: EventHandle,
     session_id: String,
     snapshot: HeadlessSnapshot,
+    /// The newest input whose run ended, published once its ending fired.
+    answered: watch::Sender<InputId>,
 }
 
 impl EventPump {
@@ -1004,10 +1026,6 @@ impl EventPump {
     fn spawn(mut self, mut events: SessionEvents) -> JoinHandle<RunTotals> {
         tokio::spawn(async move {
             while let Some(envelope) = events.next().await {
-                // Folded in first, so a plugin handling `TurnEnd` finds the
-                // finished totals when it calls `maki.session.read()`.
-                self.snapshot.observe(&envelope);
-                maki_lua::agent_autocmd::dispatch(&self.lua_handle, &self.session_id, &envelope);
                 if let Err(e) = self.handle(envelope) {
                     warn!(error = %e, "sdk event pump stopped");
                     break;
@@ -1043,7 +1061,7 @@ impl EventPump {
         subtype: &'static str,
         result: String,
         num_turns: u32,
-        totals: RunTotals,
+        mut totals: RunTotals,
     ) -> Result<()> {
         let duration_ms = self
             .shared
@@ -1052,6 +1070,7 @@ impl EventPump {
             .turn_start
             .take()
             .map_or(0, |start| start.elapsed().as_millis());
+        totals += mem::take(&mut self.carried);
         self.reported += totals;
         // Zero on an unpriced model, which is what its turns reported too.
         let total_cost_usd = totals.cost.unwrap_or_default();
@@ -1071,10 +1090,49 @@ impl EventPump {
     }
 
     fn handle(&mut self, envelope: Envelope) -> Result<()> {
+        // Folded in first, so a plugin handling `TurnEnd` finds the finished
+        // totals when it calls `maki.session.read()`.
+        self.snapshot.observe(&envelope);
+        let origin = self.runs.observe(&envelope);
+        maki_lua::agent_autocmd::dispatch(&self.lua_handle, &self.session_id, &envelope, origin);
+        if let Some(input) = envelope.answered_input(origin) {
+            self.answered.send_replace(input);
+        }
+        if matches!(origin, Some(RunOrigin::Requested)) {
+            return self.handle_requested(&envelope.event);
+        }
         let task_messages = self.tasks.observe(&envelope);
         self.emit_tasks(task_messages.before)?;
         self.handle_event(&envelope)?;
         self.emit_tasks(task_messages.after)
+    }
+
+    /// A plugin's compaction answers no prompt, so it times none and sends
+    /// no reply or result. A failure is a notice.
+    fn handle_requested(&mut self, event: &AgentEvent) -> Result<()> {
+        match event {
+            AgentEvent::Done {
+                usage,
+                cost,
+                list_cost,
+                ..
+            } => {
+                self.carried += RunTotals {
+                    usage: *usage,
+                    cost: *cost,
+                    list_cost: *list_cost,
+                };
+            }
+            AgentEvent::Error {
+                message, totals, ..
+            } => {
+                self.carried += *totals;
+                self.writer
+                    .emit_system(NOTICE_SUBTYPE, serde_json::json!({ "text": message }))?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn emit_tasks(&self, tasks: Vec<TaskMessage>) -> Result<()> {
@@ -1085,14 +1143,6 @@ impl EventPump {
     }
 
     fn handle_event(&mut self, envelope: &Envelope) -> Result<()> {
-        // A woken turn has no prompt to time it from.
-        if self.run_id.replace(envelope.run_id) != Some(envelope.run_id) {
-            self.shared
-                .lock()
-                .unwrap()
-                .turn_start
-                .get_or_insert_with(Instant::now);
-        }
         let parent_tool_use_id = envelope
             .subagent
             .as_ref()
@@ -1128,6 +1178,14 @@ impl EventPump {
                     self.emit_stream(events)?;
                 }
                 self.tool_inputs.insert(ts.id.clone(), (name, input));
+            }
+            // A woken turn has no prompt to time it from.
+            AgentEvent::RunStarted { .. } => {
+                self.shared
+                    .lock()
+                    .unwrap()
+                    .turn_start
+                    .get_or_insert_with(Instant::now);
             }
             AgentEvent::ToolPending { .. }
             | AgentEvent::ToolOutput { .. }
@@ -1322,8 +1380,9 @@ mod tests {
     use std::iter;
     use std::time::Duration;
 
-    use maki_agent::SubagentInfo;
+    use maki_agent::{SubagentInfo, TurnCompleteEvent};
     use maki_config::ToolKey;
+    use maki_providers::Message;
     use test_case::test_case;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -1705,6 +1764,9 @@ mod tests {
     const TEST_MODEL_SPEC: &str = "anthropic/claude-test";
     const PUMP_ERROR: &str = "boom";
     const PUMP_FORWARDED: &str = "the pump must forward what was queued before the close";
+    const COMPACTION_SUMMARY: &str = "the compaction's summary";
+    const COMPACTION_UNANSWERED: &str = "a plugin's compaction must not answer as the assistant";
+    const COMPACTION_UNTIMED: &str = "a plugin's compaction must not start the next result's clock";
     const TEST_TOOL: &str = "bash";
     const TEST_TOOL_WIRE_NAME: &str = "Bash";
     const TEST_TOOL_USE_ID: &str = "toolu_1";
@@ -1737,6 +1799,14 @@ mod tests {
         "only spend that no result carried may be reported after the last one";
     const LATE_REQ: &str = "req_2";
     const RESULT_BILLED: &str = "a result must carry its run's bill, also when the run failed";
+    const COMPACTION_INPUT_TOKENS: u64 = 700;
+    const COMPACTION_COST: f64 = 0.125;
+    const COMPACTION_FAILED: &str = "the summary request failed";
+    const COMPACTION_BILLED: &str = "the next result must carry what a plugin's compaction spent";
+    const COMPACTION_BILLED_ONCE: &str =
+        "a compaction a result carried must not be reported again at exit";
+    const PROMPT_TEXT: &str = "fix the build";
+    const ANSWERED_INPUT: InputId = 3;
 
     /// Every answer in these tests belongs to the one ask `permission_request`
     /// makes, and the agent only takes an answer naming it.
@@ -1767,11 +1837,13 @@ mod tests {
             tasks: SubagentTasks::new(maki_to_claude_tool_name),
             result_text: String::new(),
             reported: RunTotals::default(),
-            run_id: None,
+            carried: RunTotals::default(),
+            runs: RunTracker::default(),
             request_counter: 0,
-            lua_handle: maki_lua::EventHandle::disconnected_for_test(),
+            lua_handle: EventHandle::disconnected_for_test(),
             session_id: session_id.to_string(),
             snapshot: HeadlessSnapshot::default(),
+            answered: watch::channel(0).0,
         };
         (pump, out_rx)
     }
@@ -1811,6 +1883,133 @@ mod tests {
 
         let line = out_rx.try_recv().expect(PUMP_FORWARDED);
         assert!(line.contains(PUMP_ERROR), "got: {line}");
+    }
+
+    fn run_of(run_id: u64, event: AgentEvent) -> Envelope {
+        Envelope {
+            event,
+            subagent: None,
+            run_id,
+        }
+    }
+
+    fn input_tokens(input: u64) -> TokenUsage {
+        TokenUsage {
+            input,
+            ..Default::default()
+        }
+    }
+
+    /// Stdin's end waits on this, so only a run that answers host input
+    /// publishes it, and only once it ended.
+    #[test_case(RunOrigin::Prompt { input: ANSWERED_INPUT, text: String::new() }, ANSWERED_INPUT ; "prompt")]
+    #[test_case(RunOrigin::Compact { input: ANSWERED_INPUT }, ANSWERED_INPUT ; "host_compact")]
+    #[test_case(RunOrigin::Woken { text: String::new() }, 0 ; "woken")]
+    #[test_case(RunOrigin::Requested, 0 ; "requested")]
+    fn a_run_ending_publishes_the_input_it_answered(origin: RunOrigin, expected: InputId) {
+        let (mut pump, _out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let answered = pump.answered.subscribe();
+
+        pump.handle(run_of(0, AgentEvent::RunStarted { origin }))
+            .unwrap();
+        assert_eq!(*answered.borrow(), 0);
+        pump.handle(run_of(0, run_done(RunTotals::default())))
+            .unwrap();
+
+        assert_eq!(*answered.borrow(), expected);
+    }
+
+    /// A plugin's compaction answers no prompt: its summary is no reply, its
+    /// ending no result, and it times nothing. The next result carries its
+    /// bill, and a failure reaches the client as a notice.
+    #[test_case(false ; "landed")]
+    #[test_case(true ; "failed")]
+    fn a_requested_compaction_answers_no_prompt(failed: bool) {
+        const COMPACTION_RUN: u64 = 0;
+        const PROMPT_RUN: u64 = 1;
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let spent = RunTotals {
+            usage: input_tokens(COMPACTION_INPUT_TOKENS),
+            cost: Some(COMPACTION_COST),
+            list_cost: None,
+        };
+        let ending = if failed {
+            AgentEvent::Error {
+                message: COMPACTION_FAILED.into(),
+                auth: false,
+                totals: spent,
+            }
+        } else {
+            run_done(spent)
+        };
+        for event in [
+            AgentEvent::RunStarted {
+                origin: RunOrigin::Requested,
+            },
+            AgentEvent::CompactionStarted,
+            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+                message: Message::user(COMPACTION_SUMMARY.into()),
+                usage: TokenUsage::default(),
+                model: TEST_MODEL_SPEC.into(),
+                provider: Default::default(),
+                cost: None,
+                subsidised_list_cost: None,
+                context_size: None,
+                context_window: 0,
+            })),
+            ending,
+        ] {
+            pump.handle(run_of(COMPACTION_RUN, event)).unwrap();
+        }
+
+        let shown: Vec<Value> = iter::from_fn(|| out_rx.try_recv().ok())
+            .map(|line| {
+                let line: Value = serde_json::from_str(&line).unwrap();
+                serde_json::json!([line["subtype"], line["text"]])
+            })
+            .collect();
+        let notice = failed.then(|| serde_json::json!([NOTICE_SUBTYPE, COMPACTION_FAILED]));
+        assert_eq!(shown, Vec::from_iter(notice), "{COMPACTION_UNANSWERED}");
+        assert!(
+            pump.shared.lock().unwrap().turn_start.is_none(),
+            "{COMPACTION_UNTIMED}"
+        );
+
+        let answered = RunTotals {
+            usage: input_tokens(RESULT_INPUT_TOKENS),
+            cost: Some(RESULT_COST),
+            list_cost: None,
+        };
+        for event in [
+            AgentEvent::RunStarted {
+                origin: RunOrigin::Prompt {
+                    input: PROMPT_RUN,
+                    text: PROMPT_TEXT.into(),
+                },
+            },
+            run_done(answered),
+        ] {
+            pump.handle(run_of(PROMPT_RUN, event)).unwrap();
+        }
+        let result: Value = serde_json::from_str(&out_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(result["type"], RESULT_TYPE);
+        assert_eq!(
+            result["usage"]["input_tokens"].as_u64(),
+            Some(RESULT_INPUT_TOKENS + COMPACTION_INPUT_TOKENS),
+            "{COMPACTION_BILLED}"
+        );
+        assert_eq!(
+            result["total_cost_usd"].as_f64(),
+            Some(RESULT_COST + COMPACTION_COST),
+            "{COMPACTION_BILLED}"
+        );
+        let mut session_spent = spent;
+        session_spent += answered;
+        assert_eq!(
+            session_spent.since(&pump.reported).usage,
+            TokenUsage::default(),
+            "{COMPACTION_BILLED_ONCE}"
+        );
     }
 
     /// Stdin is the only answerer, so once it is gone every request has to be
@@ -2158,7 +2357,7 @@ mod tests {
     }
 
     /// A turn woken once stdin closed has no prompt, so it is timed from its
-    /// own first event.
+    /// own start.
     #[test]
     fn a_woken_turn_is_timed_from_its_own_start() {
         let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
@@ -2166,12 +2365,16 @@ mod tests {
 
         pump.handle(top_level(run_done(RunTotals::default())))
             .unwrap();
-        pump.handle(Envelope {
-            event: run_done(RunTotals::default()),
-            subagent: None,
-            run_id: WOKEN_RUN,
-        })
-        .unwrap();
+        for event in [
+            AgentEvent::RunStarted {
+                origin: RunOrigin::Woken {
+                    text: String::new(),
+                },
+            },
+            run_done(RunTotals::default()),
+        ] {
+            pump.handle(run_of(WOKEN_RUN, event)).unwrap();
+        }
 
         let durations: Vec<u128> = iter::from_fn(|| out_rx.try_recv().ok())
             .map(|line| {
