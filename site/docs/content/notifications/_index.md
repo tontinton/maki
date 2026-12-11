@@ -53,7 +53,7 @@ maki.setup({
 | `off` | Do not send notifications. |
 
 `auto` sends OSC 777 with a title and a message to Ghostty, Kitty, Rio, Warp,
-and WezTerm. It sends OSC 9 to iTerm2, which reads no title. An unknown terminal
+and WezTerm. It sends OSC 9 to iTerm2, since that sequence carries no title. An unknown terminal
 uses BEL. Your terminal settings decide whether BEL makes a sound or shows a
 visual alert.
 
@@ -112,11 +112,11 @@ Add the settings to `~/.tmux.conf`, then reload the file or restart tmux.
 
 ## Other terminal multiplexers
 
-Maki wraps OSC 9 and OSC 7501 for GNU screen. GNU screen does not pass terminal
+Maki wraps OSC 777, OSC 9 and OSC 7501 for GNU screen. GNU screen does not pass terminal
 focus events to Maki, so Maki does not suppress notifications there. A notification
 can appear while the GNU screen window has focus.
 
-Maki sends OSC 9 and OSC 7501 directly through Zellij.
+Maki sends OSC 777, OSC 9 and OSC 7501 directly through Zellij.
 
 ## Herdr
 
