@@ -397,8 +397,8 @@ print(maki.json.encode(t)) -- {"a":null}
 
 Declare global packages and inspect package state.
 
-`add` is available only in the global `init.lua`. `get` is read-only
-and is available in project config and packages.
+`add` is available only in the global `init.lua`. `get` and `path` are
+read-only and are available in project config and packages.
 
 ---
 
@@ -444,6 +444,31 @@ not yield, like a `table.sort` comparator or a metamethod.
 
 **Returns:** (`table?`, `string?`) Package records with `spec`, `path`, `rev`, and
   `active`, or nil plus an error when the pack lockfile cannot be read.
+
+---
+
+### `maki.pack.path()` {#maki-pack-path}
+
+```lua
+maki.pack.path({rel})
+```
+
+Resolves {rel} against the directory this plugin was loaded from, so a
+package can name its own files, like a grammar for
+`maki.treesitter.language.add`. The file does not have to exist.
+
+**Parameters:**
+
+- `{rel}` (`string`) Path inside the package, e.g. `"grammars/haskell.wasm"`.
+
+**Returns:** (`string|nil`, `string|nil`) Absolute path, or nil and an error when
+  this plugin has no directory or {rel} is absolute or contains `..`.
+
+**Example:**
+
+```lua
+local grammar = assert(maki.pack.path("grammars/haskell.wasm"))
+```
 
 
 ## maki.api {#maki-api}
@@ -6525,7 +6550,7 @@ the `query` sub-module to extract information from the syntax tree.
 
 ```lua
 local parser, err = maki.treesitter.get_parser(source, "lua")
-local trees = parser:parse()
+local trees = assert(parser:parse())
 local root = trees[1]:root()
 ```
 
@@ -6734,21 +6759,44 @@ maki.treesitter.language.register("lua", "luau")
 maki.treesitter.language.add({lang}, {opts?})
 ```
 
-Registers {lang} for use with tree-sitter.
-Call this to confirm a language grammar is available. Like
-`vim.treesitter.language.add`. Custom grammar paths are not yet supported.
+Registers {lang} for use with tree-sitter, like `vim.treesitter.language.add`.
+
+Without `path` it only checks that {lang} is available. With `path` it
+loads a Wasm grammar (built with `tree-sitter build --wasm`) under {lang},
+so `get_parser` and queries can use it. The first add compiles the grammar
+and yields while it does, so call it where Lua can wait. Parsing with a
+Wasm grammar yields too.
+
+A grammar inside this plugin's own directory (see `maki.pack.path`) needs
+no permission. Anywhere else, including through a symlink that leads out
+of the directory, it needs `fs_read`. Without it, a missing file is
+denied too.
+
+A compiled-in language cannot be replaced. A name stays bound to the first
+file it was loaded from, and the outcome of that load, success or failure,
+stands until restart.
 
 **Parameters:**
 
 - `{lang}` (`string`) Language name, e.g. `"rust"`.
-- `{opts?}` (`table?`) Options table (the `path` key is not yet supported).
+- `{opts?}` (`table?`) `path` (string?) - the grammar's `.wasm` file.
+  - `symbol_name` (`string?`) the name the grammar was generated with, when
 
-**Returns:** (`boolean?`, `string?`) `true`, or nil plus an error if {lang} is unknown.
+  it differs from {lang}. Default: {lang}. Both names may only use ASCII
+  letters, digits and `_`.
+
+
+**Returns:** (`boolean?`, `string?`) `true`, or nil plus an error if {lang} is
+  unknown or its grammar fails to load. Raises when the grammar needs
+  `fs_read` and the plugin lacks it.
 
 **Example:**
 
 ```lua
 if not maki.treesitter.language.add("lua") then return end
+local ok, err = maki.treesitter.language.add("haskell", {
+  path = assert(maki.pack.path("grammars/haskell.wasm")),
+})
 ```
 
 ---
@@ -6984,7 +7032,7 @@ Obtained from `LanguageTree:parse()` or `LanguageTree:trees()`.
 Call `:root()` to get the root node and start traversing.
 
 ```lua
-local trees = parser:parse()
+local trees = assert(parser:parse())
 local root = trees[1]:root()
 ```
 
@@ -7504,7 +7552,7 @@ Call `:parse()` to get the syntax tree, then use `:root()` on the tree to start 
 ```lua
 local parser, err = maki.treesitter.get_parser(source, "lua")
 if not err then
-  local trees = parser:parse()
+  local trees = assert(parser:parse())
   local root = trees[1]:root()
 end
 ```
@@ -7517,20 +7565,21 @@ end
 LanguageTree:parse({range?})
 ```
 
-Parses the source and returns a table containing the resulting Tree.
-The tree is cached, so calling this again is cheap.
+Parses the source. The tree is cached, so calling this again is cheap.
+
+A Wasm grammar's parse yields, so call it where Lua can wait.
 
 **Parameters:**
 
 - `{range?}` (`table`) Unused. Accepted for API compatibility.
 
-**Returns:** (`table`) Array with one Tree element.
+**Returns:** (`table|nil`, `string|nil`) Array with one Tree element, or nil and an
+  error when the grammar fails to parse.
 
 **Example:**
 
 ```lua
-local trees = parser:parse()
-local root = trees[1]:root()
+local root = assert(parser:parse())[1]:root()
 ```
 
 ---
@@ -7609,8 +7658,8 @@ Not yet implemented, always returns true.
 LanguageTree:for_each_tree({fn})
 ```
 
-Calls {fn} with `(tree, nil)` for the parsed tree.
-Triggers a parse if the tree has not been parsed yet.
+Calls {fn} with `(tree, nil)` for each tree already parsed. Like Neovim,
+it never parses, so call `parse()` first.
 
 **Parameters:**
 
@@ -7619,6 +7668,7 @@ Triggers a parse if the tree has not been parsed yet.
 **Example:**
 
 ```lua
+assert(parser:parse())
 parser:for_each_tree(function(tree, _)
   print(tree:root():type())
 end)

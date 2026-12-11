@@ -51,6 +51,7 @@ use maki_providers::Message;
 use maki_providers::plugin::DeclAuthority;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::now_epoch;
+use maki_storage::paths::canonicalize_clean;
 
 use crate::agent_autocmd::HostEvent;
 use crate::api::action::{ActionStore, clear_plugin_actions};
@@ -4291,6 +4292,11 @@ impl LuaRuntime {
             Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
             None => RequireRoot::sandboxed(dir),
         });
+        // Resolved once here, because `language.add` compares it against a
+        // grammar's resolved path.
+        let pack_dir: Option<Arc<Path>> = plugin_dir
+            .as_deref()
+            .map(|dir| Arc::from(canonicalize_clean(dir)));
         let maki = create_maki_global(
             &self.lua,
             Arc::clone(&self.pending),
@@ -4299,6 +4305,7 @@ impl LuaRuntime {
                 name: Arc::clone(&name),
                 authority,
                 granted_providers,
+                dir: pack_dir.clone(),
             },
             self.ui_action_tx.clone(),
             &PluginReach::new(permissions.clone()),
@@ -4313,8 +4320,8 @@ impl LuaRuntime {
             maki.set("setup", setup_fn).map_err(map_err)?;
 
             let pack = match config.scope {
-                ConfigScope::Global => crate::api::pack::create_pack_table(&self.lua),
-                _ => crate::api::pack::create_pack_read_table(&self.lua),
+                ConfigScope::Global => crate::api::pack::create_pack_table(&self.lua, pack_dir),
+                _ => crate::api::pack::create_pack_read_table(&self.lua, pack_dir),
             }
             .map_err(map_err)?;
             maki.set("pack", pack).map_err(map_err)?;

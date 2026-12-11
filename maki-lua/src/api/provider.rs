@@ -916,6 +916,7 @@ fn register(
         name: plugin,
         authority,
         granted_providers: granted,
+        ..
     } = owner;
     let (hook_keys, mut decl) = declaration(lua, &spec)?;
     if decl.api_key_env.is_some() && !grants.now(lua).is_allowed(Permission::Env) {
@@ -1705,6 +1706,7 @@ mod tests {
             crate::api::Owner {
                 name: Arc::from(PLUGIN),
                 authority: DeclAuthority::ThirdParty,
+                dir: None,
                 granted_providers: Arc::from(vec![SLUG_NAME.to_owned()]),
             },
             NetEgress::default(),
