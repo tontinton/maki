@@ -116,6 +116,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/thinking"),
     },
     BundledPlugin {
+        name: "compaction",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/compaction"),
+    },
+    BundledPlugin {
         name: "index",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/index"),
     },
@@ -3180,7 +3184,8 @@ mod bundled_manifests {
     use crate::agent_autocmd::HostEventKind;
     use crate::api::util::command::BuiltinAction;
     use crate::docs::{DocKind, api_docs};
-    use crate::plugin_permissions::{Permission, SENDS_PROMPT};
+    use crate::hook::AGENT_SLOT_COST;
+    use crate::plugin_permissions::{Permission, PluginPermissions, SENDS_PROMPT};
 
     const TEST_DIR: &str = "tests";
     const READS_FILES: Option<ToolReach> = Some(ToolReach::Capability {
@@ -3204,6 +3209,8 @@ mod bundled_manifests {
     /// Slots a bundled plugin declares with a capability, mirroring their
     /// `maki.api.declare_slot` call.
     const PRICED_PLUGIN_SLOTS: &[(&str, Permission)] = &[("index.languages", Permission::FsRead)];
+    const AGENT_SLOT_PREFIX: &str = "agent.";
+    const AGENT_SLOT_LAYER: &str = "a layer on an agent slot";
     const LUA_QUOTES: [char; 2] = ['"', '\''];
 
     /// Every guarded `maki.*` function under the dotted name lua calls it by.
@@ -3379,6 +3386,7 @@ mod bundled_manifests {
 
     #[test_case(r#"maki.api.set_slot("index.languages", f)"#, Some("index.languages") ; "double_quotes")]
     #[test_case("maki.api.set_slot( 'plan_form', f)", Some("plan_form") ; "single_quotes")]
+    #[test_case(r#"maki.api.set_slot("agent.compact", f)"#, Some("agent.compact") ; "agent_slot")]
     #[test_case("maki.api.get_slot(\"index.languages\")", None ; "not_a_layer")]
     fn a_slot_layer_is_spotted(source: &str, slot: Option<&str>) {
         assert_eq!(layered_slots(source).next(), slot);
@@ -3484,6 +3492,15 @@ mod bundled_manifests {
                         needed
                             .entry(*permission)
                             .or_insert_with(|| format!("a layer on {slot}"));
+                    }
+                }
+                // An agent slot is priced when its chain fires, so the API
+                // metadata has no guard for it.
+                if layered_slots(source).any(|name| name.starts_with(AGENT_SLOT_PREFIX)) {
+                    for permission in AGENT_SLOT_COST.missing(&PluginPermissions::denied()) {
+                        needed
+                            .entry(permission)
+                            .or_insert_with(|| AGENT_SLOT_LAYER.to_owned());
                     }
                 }
                 // Events are never refused, they arrive without their content

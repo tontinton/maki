@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::mem;
+use std::slice;
 use std::sync::Arc;
 
 use maki_providers::{ContentBlock, Message, Role, TokenUsage};
@@ -19,6 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::history::{HistorySnapshot, facts_told, sanitize_restored, strip_thinking};
+use super::hook::Given;
 use crate::session::{SessionHeader, StoredSession};
 
 /// Versions the envelope only. Messages inside it grow additively forever,
@@ -33,6 +35,7 @@ const DUPLICATE_TOOL_ID: &str = "duplicate tool id";
 const MALFORMED_CONTEXT_UPDATE: &str =
     "a context_update must be a user message with one text block and no display_text";
 const INVALID_THINKING: &str = "invalid thinking setting";
+const PAST_TRANSCRIPT: &str = "is past the end of the transcript";
 
 /// A session as a document. Unknown top-level fields are ignored, which
 /// means dropped: an importer keeps nothing it does not know. Everything but
@@ -118,6 +121,8 @@ pub enum TranscriptError {
     UnreadableBlock { at: String, detail: String },
     #[error("{INVALID_THINKING}: {0}")]
     Thinking(#[from] ThinkingParseError),
+    #[error("{at}: transcript message {index} {PAST_TRANSCRIPT}")]
+    PastTranscript { at: String, index: usize },
 }
 
 impl Transcript {
@@ -138,10 +143,7 @@ impl Transcript {
             .as_deref()
             .map(StoredThinking::parse_setting)
             .transpose()?;
-        validate(&self.messages)?;
-        let mut messages = self.messages;
-        sanitize_restored(&mut messages);
-        strip_thinking(&mut messages);
+        let messages = check_messages(self.messages)?;
 
         if !messages.is_empty() {
             base.meta.yolo = None;
@@ -228,6 +230,47 @@ impl Serialize for SessionExport {
         }
         .serialize(serializer)
     }
+}
+
+/// What [`Transcript::into_session`] repairs and refuses, for any message
+/// list a plugin hands over.
+pub fn check_messages(mut messages: Vec<Message>) -> Result<Vec<Message>, TranscriptError> {
+    validate(&messages)?;
+    sanitize_restored(&mut messages);
+    strip_thinking(&mut messages);
+    Ok(messages)
+}
+
+/// Turns a list a layer handed back into messages: `Transcript(i)` is
+/// `transcript[i]` verbatim, thinking and signatures kept, a `New` one is
+/// stripped of thinking like [`check_messages`], and the whole list is
+/// validated as one. Nothing is repaired, so a kept original stays as sent.
+/// An index past `transcript` is an error, not a skip.
+pub fn resolve_given(
+    transcript: &[Message],
+    given: Vec<Given>,
+) -> Result<Vec<Message>, TranscriptError> {
+    let messages = given
+        .into_iter()
+        .enumerate()
+        .map(|(at, given)| match given {
+            Given::Transcript(index) => {
+                transcript
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| TranscriptError::PastTranscript {
+                        at: location(at, None),
+                        index,
+                    })
+            }
+            Given::New(mut message) => {
+                strip_thinking(slice::from_mut(&mut message));
+                Ok(message)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    validate(&messages)?;
+    Ok(messages)
 }
 
 fn validate(messages: &[Message]) -> Result<(), TranscriptError> {
@@ -774,5 +817,37 @@ mod tests {
             ..messages_only(vec![user(PROMPT)])
         };
         assert_eq!(read, expected);
+    }
+
+    /// An original keeps what a trip by value would lose, its thinking and
+    /// signatures. A message the layer built is checked like an import.
+    #[test]
+    fn given_originals_come_back_verbatim() {
+        let transcript = conversation();
+        let new = assistant(vec![thinking(), text(ANSWER)]);
+
+        let resolved = resolve_given(
+            &transcript,
+            vec![
+                Given::Transcript(0),
+                Given::Transcript(1),
+                Given::Transcript(2),
+                Given::New(new),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(resolved[..3], transcript[..3]);
+        assert_eq!(resolved[3], assistant(vec![text(ANSWER)]));
+    }
+
+    #[test_case(vec![Given::Transcript(usize::MAX)], "messages[0]", PAST_TRANSCRIPT ; "index_past_the_end")]
+    #[test_case(vec![Given::New(call(TOOL_ID)), Given::New(user(PROMPT))], "messages[0].content[0]", NO_TOOL_RESULT ; "orphan_call")]
+    fn a_bad_given_list_is_refused_where_it_breaks(given: Vec<Given>, at: &str, problem: &str) {
+        assert_refused_at(
+            resolve_given(&conversation(), given).unwrap_err(),
+            at,
+            problem,
+        );
     }
 }

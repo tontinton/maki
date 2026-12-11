@@ -5712,6 +5712,7 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
         context_window: 0,
         summary: String::new(),
         duration_ms: 0,
+        plugin: None,
     }));
     app.checkpoint();
 
