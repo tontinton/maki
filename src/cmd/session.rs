@@ -11,7 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use maki_agent::Transcript;
 use maki_agent::agent::SessionExport;
-use maki_agent::session::store_new;
+use maki_agent::session::{read_pruned, store_new};
 use maki_storage::id::MakiId;
 use maki_storage::paths;
 use maki_storage::sessions::{SessionClaim, SessionSummary};
@@ -126,7 +126,7 @@ fn parse_id(session_id: &str) -> Result<MakiId> {
 /// holds, and without resolving the model, so it works for one this machine
 /// cannot run. The flag says whether that session is held right now.
 fn export_json(id: MakiId, storage: &StateDir) -> Result<(String, bool)> {
-    let session = AppSession::read_only(id, storage).map_err(|e| {
+    let session = read_pruned(id, storage).map_err(|e| {
         if e.is_not_found() {
             eyre!("session {id} {NOT_FOUND}")
         } else {

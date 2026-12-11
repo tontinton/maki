@@ -26,7 +26,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::session::Resumed;
+use maki_agent::session::{Resumed, read_pruned};
 use maki_agent::{
     AgentConfig, AgentEvent, CancelToken, CompactReason, Envelope, HostPrompt, McpCommand,
     McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
@@ -2059,7 +2059,7 @@ impl<'t> EventLoop<'t> {
     ) {
         let storage = self.ctx.storage.clone();
         spawn_blocking(move || {
-            let reply = AppSession::read_only(id, &storage)
+            let reply = read_pruned(id, &storage)
                 .map_err(|e| e.to_string())
                 .and_then(answer);
             let _ = reply_tx.send(reply);

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use maki_agent::agent::{SessionExport, live_header, live_history, live_snapshot};
-use maki_agent::session::{StoredSession, store_new};
+use maki_agent::session::{StoredSession, read_pruned, store_new};
 use maki_agent::{SessionMailbox, Transcript};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::{ContentBlock, Message, Role};
@@ -123,15 +123,16 @@ fn state_dir(lua: &Lua) -> Result<StateDir, String> {
 }
 
 /// Reads a stored session off the Lua thread without claiming it, so one
-/// another maki has open still answers. `answer` runs off the thread too, so
-/// a long transcript is never dropped on it.
+/// another maki has open still answers, and without the records its transcript
+/// no longer reaches. `answer` runs off the thread too, so a long transcript is
+/// never dropped on it.
 async fn from_disk<T: Send + 'static>(
     lua: &Lua,
     id: MakiId,
     answer: impl FnOnce(StoredSession) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let dir = state_dir(lua)?;
-    spawn_blocking(move || answer(StoredSession::read_only(id, &dir).map_err(|e| e.to_string())?))
+    spawn_blocking(move || answer(read_pruned(id, &dir).map_err(|e| e.to_string())?))
         .await
         .map_err(|e| e.to_string())
         .flatten()
@@ -572,8 +573,9 @@ async fn data_dir(
 }
 
 /// Lists a session's transcript windows, newest first. `[1]` is the current
-/// window. The rest are archives, each sealed by the compaction or rewind
-/// that replaced its turns. Listing reads no transcript, so it stays cheap.
+/// window. The rest are archives, each sealed by the compaction, rewind or
+/// pruning that replaced its turns. Listing reads no transcript, so it stays
+/// cheap.
 ///
 /// Each window is:
 /// ```text
@@ -581,7 +583,7 @@ async fn data_dir(
 ///   id = "current" | "<seq>",  -- pass to `messages` or `subagents`
 ///   created_at,                -- when the window began, in Unix seconds,
 ///                              -- or nil if unknown
-///   kind = "current" | "compaction" | "rewind" | "unknown",
+///   kind = "current" | "compaction" | "rewind" | "pruning" | "unknown",
 /// }
 /// ```
 ///
@@ -736,7 +738,7 @@ fn load_window(
             session: Some(session),
         });
     }
-    let session = match StoredSession::read_only(id, dir) {
+    let session = match read_pruned(id, dir) {
         Ok(session) => Some(session),
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(e.to_string()),

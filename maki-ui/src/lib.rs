@@ -46,7 +46,7 @@ use std::time::Instant;
 
 use color_eyre::Result;
 use maki_agent::SessionMailbox;
-use maki_agent::session::{StoreError, save_new};
+use maki_agent::session::{StoreError, message_tool_ids, save_new};
 use maki_lua::PackPlan;
 use maki_storage::StateDir;
 use maki_storage::blocking;
@@ -73,8 +73,13 @@ impl OpenSession {
         Self { session, claim }
     }
 
+    /// A tab opening a stored session starts fresh on top of it: records its
+    /// transcript no longer reaches are parked in an archive window and dropped
+    /// from the log, so a session that survived many compactions stops carrying
+    /// all of them through every read and rewrite. See [`AppSession::prune_at_open`].
     pub fn load(id: MakiId, storage: &StateDir) -> Result<Self, SessionError> {
-        let (session, claim) = AppSession::claim_and_load(id, storage)?;
+        let (mut session, claim) = AppSession::claim_and_load(id, storage)?;
+        session.prune_at_open(&claim, storage, message_tool_ids);
         Ok(Self { session, claim })
     }
 
@@ -83,7 +88,8 @@ impl OpenSession {
     pub(crate) async fn load_async(id: MakiId, storage: StateDir) -> Result<Self, SessionError> {
         let claim = SessionClaim::acquire_async(id, &storage).await?;
         blocking(move || {
-            let session = AppSession::load_claimed(&claim, &storage)?;
+            let mut session = AppSession::load_claimed(&claim, &storage)?;
+            session.prune_at_open(&claim, &storage, message_tool_ids);
             Ok(Self { session, claim })
         })
         .await
@@ -182,4 +188,119 @@ pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Res
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
+    use maki_agent::ToolOutput;
+    use maki_providers::{ContentBlock, Message, Role};
+    use maki_storage::sessions::{SESSIONS_DIR, SealedBy};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const MODEL: &str = "test/model";
+    const CWD: &str = "/tmp/tab";
+    const DEAD_TASK: &str = "task-no-message-names";
+    const LIVE_TASK: &str = "task-a-message-names";
+
+    fn storage(tmp: &TempDir) -> StateDir {
+        StateDir::from_path(tmp.path().to_path_buf())
+    }
+
+    fn log_state(tmp: &TempDir, id: MakiId) -> (Vec<u8>, SystemTime) {
+        let path = tmp.path().join(SESSIONS_DIR).join(format!("{id}.jsonl"));
+        (
+            fs::read(&path).unwrap(),
+            fs::metadata(&path).unwrap().modified().unwrap(),
+        )
+    }
+
+    /// A turn that called `task`, which is what keeps its transcript reachable.
+    fn call(task: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(task, "task", serde_json::json!({}))],
+            ..Default::default()
+        }
+    }
+
+    /// A stored session whose log holds a transcript no message names any more,
+    /// which is what a summary leaves behind, beside one a message still names.
+    fn stored_with_a_dead_task(tmp: &TempDir, named: &str) -> MakiId {
+        let mut session = AppSession::new(MODEL, CWD);
+        for task in [DEAD_TASK, LIVE_TASK] {
+            session.set_subagent_messages(
+                task.into(),
+                vec![Message::user("working".into())],
+                message_tool_ids,
+            );
+            session.insert_tool_output(task.into(), Arc::new(ToolOutput::Plain("out".into())));
+        }
+        session.push_message(call(named));
+        let id = session.id;
+        let claim = SessionClaim::acquire(id, &storage(tmp)).expect("a session no test holds");
+        session.save(&claim, &storage(tmp)).unwrap();
+        id
+    }
+
+    /// A tab opening a session starts fresh on top of it: the log gets its
+    /// archive name first, so what is dropped stays readable as an archived
+    /// window, and the live log comes back holding only what still renders.
+    #[test]
+    fn opening_a_tab_prunes_the_log_and_parks_what_it_drops() {
+        let tmp = TempDir::new().unwrap();
+        let storage = storage(&tmp);
+        let id = stored_with_a_dead_task(&tmp, LIVE_TASK);
+
+        let tab = OpenSession::load(id, &storage).expect("the session opens");
+
+        assert!(tab.session.subagent_messages().contains_key(LIVE_TASK));
+        assert!(!tab.session.subagent_messages().contains_key(DEAD_TASK));
+        let windows = AppSession::archive_windows(id, &storage);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].sealed_by, SealedBy::Pruning);
+        let parked = AppSession::archive(id, windows[0].seq, &storage)
+            .unwrap()
+            .expect("the window is parked");
+        assert!(
+            parked.subagent_messages().contains_key(DEAD_TASK),
+            "the dropped transcript still answers through its window"
+        );
+        let stored = AppSession::load(id, &storage).unwrap();
+        assert!(
+            stored.subagent_messages().contains_key(LIVE_TASK)
+                && !stored.subagent_messages().contains_key(DEAD_TASK),
+            "the live log keeps the messages and only the records they reach"
+        );
+    }
+
+    /// The usual case is a session with nothing to prune. Opening it then writes
+    /// no bytes at all, so a long resume of a big log costs one parse.
+    #[test]
+    fn opening_a_clean_tab_touches_no_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let storage = storage(&tmp);
+        let id = stored_with_a_dead_task(&tmp, LIVE_TASK);
+        drop(OpenSession::load(id, &storage).expect("the pruning open"));
+        let before = log_state(&tmp, id);
+
+        let tab = OpenSession::load(id, &storage).expect("the clean open");
+
+        assert_eq!(
+            log_state(&tmp, id),
+            before,
+            "opening a session that holds nothing unreachable writes nothing"
+        );
+        drop(tab);
+        assert_eq!(
+            AppSession::archive_windows(id, &storage).len(),
+            1,
+            "and parks no second window while it is at it"
+        );
+    }
 }

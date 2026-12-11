@@ -205,6 +205,8 @@ Long sessions eventually approach the model's context limit. Maki reserves a sli
 
 Compaction replaces the older turns in the session's on-disk log with the summary. The dropped turns are not lost: before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout). It holds the dropped turns with their subagent transcripts and tool output, which the live session no longer keeps. Archives stay until you delete the session. The highest number is the newest.
 
+A summary drops turns, and the subagent transcripts and tool output those turns named can stay in the log with nothing left to read them. The next fresh start clears that weight: resuming with `-r` or `-c`, or opening the session in a tab, parks the log under `archive/` again, marked `pruning`, and rewrites it with only what the transcript still reaches. A session with nothing to drop opens without writing a byte. The archived window keeps answering for what the live log left out, so `maki.session.subagents` still finds an old transcript under the window that held it.
+
 An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki you have to put it back in place of the live log, which drops the session's current state, so move that out of the way first:
 
 ```sh
