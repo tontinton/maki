@@ -101,6 +101,7 @@ struct TmuxClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolvedNotifier {
     Osc9,
+    Osc777,
     Bell,
     Notify,
 }
@@ -112,7 +113,7 @@ pub(crate) struct TerminalNotifier {
 
 impl TerminalNotifier {
     pub(crate) async fn new(configured: NotificationMethod) -> Option<Self> {
-        let notifier = resolve_notifier(configured, detect_osc9_support).await?;
+        let notifier = resolve_notifier(configured, detect_osc).await?;
         Some(Self {
             notifier,
             mux: caps().mux,
@@ -128,11 +129,16 @@ impl TerminalNotifier {
             desktop_notification(message, reason);
             return Ok(());
         }
-        write_sequence(&notification_sequence(self.notifier, self.mux, message))
+        write_sequence(&notification_sequence(
+            self.notifier,
+            self.mux,
+            message,
+            reason,
+        ))
     }
 }
 
-async fn detect_osc9_support() -> bool {
+async fn detect_osc() -> Option<ResolvedNotifier> {
     let term_program = env::var("TERM_PROGRAM").ok();
     let term = env::var("TERM").ok();
     let env = TerminalEnvironment {
@@ -148,7 +154,7 @@ async fn detect_osc9_support() -> bool {
         Some(value) if normalize_terminal_id(value) == "tmux" => query_tmux_client().await,
         _ => None,
     };
-    auto_supports_osc9(&env, tmux.as_ref())
+    auto_osc(&env, tmux.as_ref())
 }
 
 fn normalize_terminal_id(value: &str) -> String {
@@ -160,54 +166,52 @@ fn normalize_terminal_id(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn supports_osc9(value: &str) -> bool {
-    matches!(
-        normalize_terminal_id(value).as_str(),
-        "ghostty"
-            | "iterm"
-            | "iterm2"
-            | "itermapp"
-            | "kitty"
-            | "warp"
-            | "warpterminal"
-            | "wezterm"
-            | "xtermghostty"
-            | "xtermkitty"
-    )
+/// Which OSC a terminal reads, by how it names itself. OSC 777 carries a
+/// title and a body, OSC 9 only a body, and iTerm2 is the one that reads
+/// just the latter. An unlisted terminal gets nothing here.
+fn osc_for(value: &str) -> Option<ResolvedNotifier> {
+    match normalize_terminal_id(value).as_str() {
+        "ghostty" | "kitty" | "warp" | "warpterminal" | "wezterm" | "xtermghostty"
+        | "xtermkitty" => Some(ResolvedNotifier::Osc777),
+        "iterm" | "iterm2" | "itermapp" => Some(ResolvedNotifier::Osc9),
+        _ => None,
+    }
 }
 
 async fn resolve_notifier(
     configured: NotificationMethod,
-    auto_supports_osc9: impl AsyncFnOnce() -> bool,
+    detect: impl AsyncFnOnce() -> Option<ResolvedNotifier>,
 ) -> Option<ResolvedNotifier> {
     match configured {
         NotificationMethod::Off => None,
         NotificationMethod::Osc9 => Some(ResolvedNotifier::Osc9),
         NotificationMethod::Bell => Some(ResolvedNotifier::Bell),
-        NotificationMethod::Auto => Some(if auto_supports_osc9().await {
-            ResolvedNotifier::Osc9
-        } else {
-            ResolvedNotifier::Bell
-        }),
+        NotificationMethod::Auto => Some(detect().await.unwrap_or(ResolvedNotifier::Bell)),
         NotificationMethod::Notify => Some(ResolvedNotifier::Notify),
     }
 }
 
-fn auto_supports_osc9(env: &TerminalEnvironment<'_>, tmux: Option<&TmuxClient>) -> bool {
+fn auto_osc(env: &TerminalEnvironment<'_>, tmux: Option<&TmuxClient>) -> Option<ResolvedNotifier> {
     if let Some(term_program) = env.term_program.filter(|value| !value.trim().is_empty()) {
         if normalize_terminal_id(term_program) == "tmux" {
-            return tmux.is_some_and(|client| {
+            return tmux.and_then(|client| {
                 client
                     .term_type
                     .split_whitespace()
                     .next()
-                    .is_some_and(supports_osc9)
-                    || supports_osc9(&client.term_name)
+                    .and_then(osc_for)
+                    .or_else(|| osc_for(&client.term_name))
             });
         }
-        return supports_osc9(term_program);
+        return osc_for(term_program);
     }
-    env.wezterm || env.iterm || env.kitty || env.term.is_some_and(supports_osc9)
+    if env.wezterm || env.kitty {
+        Some(ResolvedNotifier::Osc777)
+    } else if env.iterm {
+        Some(ResolvedNotifier::Osc9)
+    } else {
+        env.term.and_then(osc_for)
+    }
 }
 
 async fn query_tmux_client() -> Option<TmuxClient> {
@@ -239,11 +243,20 @@ async fn query_tmux_client() -> Option<TmuxClient> {
 }
 
 fn sanitize_notification_message(message: &str) -> String {
-    let sanitized = visible_text(message);
-    if sanitized.is_empty() {
+    sanitized_or_fallback(visible_text(message))
+}
+
+/// OSC 777 splits title and body on `;`, so a semicolon inside either would
+/// shift the fields.
+fn sanitize_osc777_field(text: &str) -> String {
+    sanitized_or_fallback(visible_text(&text.replace(';', " ")))
+}
+
+fn sanitized_or_fallback(text: String) -> String {
+    if text.is_empty() {
         FALLBACK_NOTIFICATION_MESSAGE.into()
     } else {
-        sanitized
+        text
     }
 }
 
@@ -417,11 +430,21 @@ fn write_sequence(sequence: &str) -> std::io::Result<()> {
         .and_then(|()| stdout.flush())
 }
 
-fn notification_sequence(notifier: ResolvedNotifier, mux: TerminalMux, message: &str) -> String {
+fn notification_sequence(
+    notifier: ResolvedNotifier,
+    mux: TerminalMux,
+    message: &str,
+    reason: &str,
+) -> String {
     match notifier {
         ResolvedNotifier::Osc9 => {
             let message = sanitize_notification_message(message);
             mux.wrap_for_mux(format!("\u{1b}]9;{message}\u{7}"))
+        }
+        ResolvedNotifier::Osc777 => {
+            let reason = sanitize_osc777_field(reason);
+            let message = sanitize_osc777_field(message);
+            mux.wrap_for_mux(format!("\u{1b}]777;notify;{reason};{message}\u{7}"))
         }
         ResolvedNotifier::Bell => BELL_SEQUENCE.to_string(),
         ResolvedNotifier::Notify => {
@@ -893,11 +916,14 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_notifier(NotificationMethod::Auto, async || true).await,
-            Some(ResolvedNotifier::Osc9)
+            resolve_notifier(NotificationMethod::Auto, async || Some(
+                ResolvedNotifier::Osc777
+            ))
+            .await,
+            Some(ResolvedNotifier::Osc777)
         );
         assert_eq!(
-            resolve_notifier(NotificationMethod::Auto, async || false).await,
+            resolve_notifier(NotificationMethod::Auto, async || None).await,
             Some(ResolvedNotifier::Bell)
         );
     }
@@ -939,23 +965,23 @@ mod tests {
     }
 
     #[test]
-    fn auto_rings_inside_herdr_since_it_drops_osc9() {
+    fn auto_rings_inside_herdr_since_it_drops_osc() {
         let herdr = TerminalEnvironment {
             term_program: Some(HERDR_TERM_PROGRAM),
             wezterm: true,
             ..TerminalEnvironment::default()
         };
-        assert!(!auto_supports_osc9(&herdr, None));
+        assert_eq!(auto_osc(&herdr, None), None);
     }
 
-    #[test]
-    fn auto_supports_known_osc9_terminals() {
-        for value in ["Ghostty", "iTerm.app", "kitty", "WarpTerminal", "WezTerm"] {
-            assert!(
-                auto_supports_osc9(&env(Some(value)), None),
-                "terminal: {value}"
-            );
-        }
+    #[test_case("Ghostty", Some(ResolvedNotifier::Osc777) ; "ghostty_reads_osc777")]
+    #[test_case("WezTerm", Some(ResolvedNotifier::Osc777) ; "wezterm_reads_osc777")]
+    #[test_case("kitty", Some(ResolvedNotifier::Osc777) ; "kitty_reads_osc777")]
+    #[test_case("WarpTerminal", Some(ResolvedNotifier::Osc777) ; "warp_reads_osc777")]
+    #[test_case("iTerm.app", Some(ResolvedNotifier::Osc9) ; "iterm_reads_only_osc9")]
+    #[test_case("Alacritty", None ; "unknown_terminal")]
+    fn auto_picks_osc_by_terminal(value: &str, expected: Option<ResolvedNotifier>) {
+        assert_eq!(auto_osc(&env(Some(value)), None), expected);
     }
 
     #[test]
@@ -965,40 +991,20 @@ mod tests {
             wezterm: true,
             ..TerminalEnvironment::default()
         };
-        assert!(!auto_supports_osc9(&terminal, None));
+        assert_eq!(auto_osc(&terminal, None), None);
     }
 
-    #[test]
-    fn auto_uses_specific_variables_and_term_fallbacks() {
-        for terminal in [
-            TerminalEnvironment {
-                wezterm: true,
-                ..TerminalEnvironment::default()
-            },
-            TerminalEnvironment {
-                iterm: true,
-                ..TerminalEnvironment::default()
-            },
-            TerminalEnvironment {
-                kitty: true,
-                ..TerminalEnvironment::default()
-            },
-            TerminalEnvironment {
-                term: Some("xterm-kitty"),
-                ..TerminalEnvironment::default()
-            },
-            TerminalEnvironment {
-                term: Some("xterm-ghostty"),
-                ..TerminalEnvironment::default()
-            },
-        ] {
-            assert!(auto_supports_osc9(&terminal, None));
-        }
-        let terminal = TerminalEnvironment {
-            term: Some("xterm-256color"),
-            ..TerminalEnvironment::default()
-        };
-        assert!(!auto_supports_osc9(&terminal, None));
+    #[test_case(TerminalEnvironment { wezterm: true, ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc777) ; "wezterm_variable")]
+    #[test_case(TerminalEnvironment { kitty: true, ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc777) ; "kitty_variable")]
+    #[test_case(TerminalEnvironment { iterm: true, ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc9) ; "iterm_variable")]
+    #[test_case(TerminalEnvironment { term: Some("xterm-kitty"), ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc777) ; "kitty_term")]
+    #[test_case(TerminalEnvironment { term: Some("xterm-ghostty"), ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc777) ; "ghostty_term")]
+    #[test_case(TerminalEnvironment { term: Some("xterm-256color"), ..TerminalEnvironment::default() }, None ; "unknown_term")]
+    fn auto_uses_specific_variables_and_term_fallbacks(
+        terminal: TerminalEnvironment<'_>,
+        expected: Option<ResolvedNotifier>,
+    ) {
+        assert_eq!(auto_osc(&terminal, None), expected);
     }
 
     #[test]
@@ -1008,13 +1014,16 @@ mod tests {
             term_type: "ghostty 1.2.3".into(),
             term_name: "xterm-256color".into(),
         };
-        assert!(auto_supports_osc9(&terminal, Some(&ghostty)));
-        let ghostty_name = TmuxClient {
+        assert_eq!(
+            auto_osc(&terminal, Some(&ghostty)),
+            Some(ResolvedNotifier::Osc777)
+        );
+        let iterm = TmuxClient {
             term_type: "xterm-256color".into(),
-            term_name: "xterm-ghostty".into(),
+            term_name: "xterm-256color".into(),
         };
-        assert!(auto_supports_osc9(&terminal, Some(&ghostty_name)));
-        assert!(!auto_supports_osc9(&terminal, None));
+        assert_eq!(auto_osc(&terminal, Some(&iterm)), None);
+        assert_eq!(auto_osc(&terminal, None), None);
     }
 
     #[test_case(None, ProgramState::Working, "", None, "state=working:app=maki" ; "empty_title_omitted")]
@@ -1070,15 +1079,29 @@ mod tests {
     #[test]
     fn notification_sequences_encode_message_and_keep_bell_raw() {
         const MESSAGE: &str = "Task complete";
+        const REASON: &str = "Turn complete";
         const OSC9_SEQUENCE: &str = "\u{1b}]9;Task complete\u{7}";
+        const OSC777_SEQUENCE: &str = "\u{1b}]777;notify;Turn complete;Task complete\u{7}";
 
         assert_eq!(
-            notification_sequence(ResolvedNotifier::Osc9, TerminalMux::None, MESSAGE),
+            notification_sequence(ResolvedNotifier::Osc9, TerminalMux::None, MESSAGE, REASON),
             OSC9_SEQUENCE
         );
         assert_eq!(
-            notification_sequence(ResolvedNotifier::Bell, TerminalMux::Tmux, MESSAGE),
+            notification_sequence(ResolvedNotifier::Osc777, TerminalMux::None, MESSAGE, REASON),
+            OSC777_SEQUENCE
+        );
+        assert_eq!(
+            notification_sequence(ResolvedNotifier::Bell, TerminalMux::Tmux, MESSAGE, REASON),
             BELL_SEQUENCE
+        );
+    }
+
+    #[test]
+    fn osc777_semicolons_cannot_shift_fields() {
+        assert_eq!(
+            notification_sequence(ResolvedNotifier::Osc777, TerminalMux::None, "a;b", "c;d",),
+            "\u{1b}]777;notify;c d;a b\u{7}"
         );
     }
 
@@ -1086,6 +1109,12 @@ mod tests {
     #[test_case("\0\t\u{7f}\u{85}\n\u{2003}", FALLBACK_NOTIFICATION_MESSAGE ; "all_control_input_falls_back")]
     fn sanitize_notification_message_cases(message: &str, expected: &str) {
         assert_eq!(sanitize_notification_message(message), expected);
+    }
+
+    #[test_case("\0\t", FALLBACK_NOTIFICATION_MESSAGE ; "empty_field_falls_back")]
+    #[test_case("a;b", "a b" ; "semicolon_becomes_space")]
+    fn sanitize_osc777_field_cases(field: &str, expected: &str) {
+        assert_eq!(sanitize_osc777_field(field), expected);
     }
 
     #[test]
@@ -1121,14 +1150,21 @@ mod tests {
     }
 
     #[test]
-    fn osc9_roundtrips_mux_passthrough() {
+    fn osc_sequences_roundtrip_mux_passthrough() {
         const MESSAGE: &str = "Task complete";
+        const REASON: &str = "Turn complete";
         const OSC9_SEQUENCE: &str = "\u{1b}]9;Task complete\u{7}";
+        const OSC777_SEQUENCE: &str = "\u{1b}]777;notify;Turn complete;Task complete\u{7}";
 
-        let tmux = notification_sequence(ResolvedNotifier::Osc9, TerminalMux::Tmux, MESSAGE);
-        let screen = notification_sequence(ResolvedNotifier::Osc9, TerminalMux::Screen, MESSAGE);
-        assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), OSC9_SEQUENCE);
-        assert_eq!(parse_dcs_passthrough(&screen, "\u{1b}P"), OSC9_SEQUENCE);
+        for (notifier, expected) in [
+            (ResolvedNotifier::Osc9, OSC9_SEQUENCE),
+            (ResolvedNotifier::Osc777, OSC777_SEQUENCE),
+        ] {
+            let tmux = notification_sequence(notifier, TerminalMux::Tmux, MESSAGE, REASON);
+            let screen = notification_sequence(notifier, TerminalMux::Screen, MESSAGE, REASON);
+            assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), expected);
+            assert_eq!(parse_dcs_passthrough(&screen, "\u{1b}P"), expected);
+        }
     }
 
     #[test_case(TerminalMux::None ; "none")]

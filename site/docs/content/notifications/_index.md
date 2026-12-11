@@ -46,18 +46,19 @@ maki.setup({
 
 | Value | Behavior |
 | --- | --- |
-| `auto` | Use OSC 9 in a supported terminal. Use BEL otherwise. |
+| `auto` | Use OSC 777 or OSC 9 in a supported terminal. Use BEL otherwise. |
 | `osc9` | Always send an OSC 9 notification. |
 | `bell` | Always send the terminal bell. |
 | `notify` | Show a desktop notification. |
 | `off` | Do not send notifications. |
 
-`auto` supports Ghostty, iTerm2, Kitty, Warp, and WezTerm. An unknown terminal
+`auto` sends OSC 777 with a title and a message to Ghostty, Kitty, Warp, and
+WezTerm. It sends OSC 9 to iTerm2, which reads no title. An unknown terminal
 uses BEL. Your terminal settings decide whether BEL makes a sound or shows a
 visual alert.
 
 Maki also recognizes `xterm-ghostty` and `xterm-kitty` from `TERM`. This lets
-OSC 9 work when an SSH connection does not preserve `TERM_PROGRAM`.
+OSC 777 work when an SSH connection does not preserve `TERM_PROGRAM`.
 
 `notify` works on Linux, macOS, BSD, and Windows. On Linux it needs a D-Bus
 session bus. The notification appears on the machine that runs Maki, so it
@@ -85,7 +86,7 @@ Set `ui.program_status = false` to turn it off.
 
 ## tmux
 
-OSC 9 and OSC 7501 need passthrough:
+OSC 777, OSC 9 and OSC 7501 need passthrough:
 
 ```tmux
 set -g allow-passthrough all
