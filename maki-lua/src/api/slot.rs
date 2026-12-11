@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use maki_agent::tools::HookStage;
 use maki_agent::tools::hook::Authority;
+use maki_agent::tools::registry::BoxFuture;
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 
@@ -303,10 +304,23 @@ fn identity_default(lua: &Lua) -> LuaResult<Function> {
     lua.create_function(|_, args: MultiValue| Ok(args))
 }
 
-/// Told which plugin answered with which values, at every hop of a chain, so
-/// the host can attribute parts of a produced value to the layer that put
-/// them there.
-pub(crate) type ChainObserver = Arc<dyn Fn(&Arc<str>, &MultiValue) + Send + Sync>;
+/// Sees each layer's answer as the chain unwinds, innermost first, and says
+/// whether to keep it. `false` makes the chain fall back as if that layer had
+/// thrown. It is also the one place that knows which plugin produced which
+/// value, so hosts use it to give credit.
+pub(crate) type ChainCheck =
+    Arc<dyn for<'a> Fn(&'a Lua, &'a Arc<str>, &'a MultiValue) -> BoxFuture<'a, bool> + Send + Sync>;
+
+/// A closure only coerces to a [`ChainCheck`] once a bound like this one
+/// spells out its lifetimes.
+pub(crate) fn chain_check(
+    check: impl for<'a> Fn(&'a Lua, &'a Arc<str>, &'a MultiValue) -> BoxFuture<'a, bool>
+    + Send
+    + Sync
+    + 'static,
+) -> ChainCheck {
+    Arc::new(check)
+}
 
 /// Everything a chain needs except its position in it. Bundled because
 /// `create_async_function` wants an owned copy per call, and the alternative is
@@ -317,7 +331,7 @@ struct Chain {
     name: Arc<str>,
     default: Function,
     layers: Arc<[SlotLayer]>,
-    observe: Option<ChainObserver>,
+    check: Option<ChainCheck>,
 }
 
 fn make_prev(chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function> {
@@ -360,7 +374,8 @@ fn make_prev(chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function
 /// decides. They run in the caller's task ([`call_swallowing`]), so the
 /// caller's cancellation and deadline reach the layers producing its answer.
 ///
-/// When a layer errors, its `prev` state tells us how far it got:
+/// When a layer errors, or the chain's [`ChainCheck`] rejects its answer, its
+/// `prev` state tells us how far it got:
 /// - never called `prev`: skip the broken layer, run the rest with the
 ///   layer's own input
 /// - called `prev`: the rest already ran, so return the stored outcome
@@ -384,13 +399,15 @@ fn invoke_chain(
         let result =
             call_swallowing::<MultiValue>(&layer.func, layer_args, &chain.name, &layer.plugin)
                 .await;
-        match (result, take_state(&state, PrevState::Expired)) {
-            (Some(r), _) => {
-                if let Some(observe) = &chain.observe {
-                    observe(&layer.plugin, &r);
-                }
-                Ok(r)
-            }
+        // Expired before the check yields, so a `prev` the layer stashed
+        // cannot run the rest of the chain meanwhile.
+        let reached = take_state(&state, PrevState::Expired);
+        let result = match (result, &chain.check) {
+            (Some(r), Some(check)) => check(&chain.lua, &layer.plugin, &r).await.then_some(r),
+            (result, _) => result,
+        };
+        match (result, reached) {
+            (Some(r), _) => Ok(r),
             (None, PrevState::Done(r)) => r,
             (None, PrevState::Armed) => invoke_chain(chain, idx - 1, args).await,
             (None, PrevState::Running | PrevState::Expired) => Err(mlua::Error::runtime(format!(
@@ -427,7 +444,7 @@ async fn run_chain(
     default: Function,
     layers: Arc<[SlotLayer]>,
     args: MultiValue,
-    observe: Option<ChainObserver>,
+    check: Option<ChainCheck>,
 ) -> LuaResult<MultiValue> {
     let _guard = DepthGuard::enter(lua, SEAM, &name, Reentry::Task).map_err(|_| {
         mlua::Error::runtime(format!(
@@ -440,7 +457,7 @@ async fn run_chain(
         name,
         default,
         layers,
-        observe,
+        check,
     };
     invoke_chain(chain, depth, args).await
 }
@@ -481,16 +498,14 @@ pub(crate) async fn run_host_chain(
 
 /// [`run_host_chain`] with a default of the host's choosing, for a slot whose
 /// contract is "produce a value" instead of "rewrite the one it was passed",
-/// and an optional {observe} called with each layer's answer as the chain
-/// unwinds, innermost first. That is the only place a value can still be told
-/// apart from the layer that produced it.
+/// and an optional {check} weighing each layer's answer.
 pub(crate) async fn run_host_chain_with(
     lua: &Lua,
     names: &[&str],
     default: Function,
     args: MultiValue,
     allow_layer: &dyn Fn(&SlotLayer, &str) -> bool,
-    observe: Option<ChainObserver>,
+    check: Option<ChainCheck>,
 ) -> LuaResult<Option<MultiValue>> {
     let [inner, ..] = names else {
         return Ok(None);
@@ -510,7 +525,7 @@ pub(crate) async fn run_host_chain_with(
     if layers.is_empty() {
         return Ok(None);
     }
-    run_chain(lua, Arc::from(*inner), default, layers, args, observe)
+    run_chain(lua, Arc::from(*inner), default, layers, args, check)
         .await
         .map(Some)
 }
@@ -705,8 +720,9 @@ pub(crate) fn parse_capability(
 ///
 /// The agent loop fires `agent.user_message`, `agent.stop`,
 /// `agent.compact.before`, and `agent.compact.prepare`, with the same
-/// contract. Wrapping one needs `session_read`, because each slot hands the
-/// layer text the user or the model wrote. It also needs `agent` and
+/// contract, and `agent.compact`, which produces the compaction itself and
+/// has no deadline. Wrapping one needs `session_read`, because each slot hands
+/// the layer text the user or the model wrote. It also needs `agent` and
 /// `session_write`, what sending a prompt needs, because the layer steers the
 /// agent. See [Hooks](/docs/hooks/).
 ///
@@ -792,9 +808,13 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+
     use test_case::test_case;
 
     use super::*;
+
+    const REJECTED: &str = "outer";
 
     fn noop(lua: &Lua) -> Function {
         lua.create_function(|_, ()| Ok(())).unwrap()
@@ -962,6 +982,34 @@ mod tests {
             ["owner", "full", "netonly", "denied"],
             "an empty price is free for everyone"
         );
+    }
+
+    fn lua_layer(lua: &Lua, plugin: &str, source: &str) -> SlotLayer {
+        SlotLayer {
+            plugin: Arc::from(plugin),
+            func: lua.load(source).eval().unwrap(),
+            ceiling: None,
+        }
+    }
+
+    /// The inner layer echoes its input, so the answer tells whether the rest
+    /// of the chain ran once with what the outer layer passed on, or again.
+    #[test_case("function(prev, x) prev('passed') return 'own' end", "inner:passed" ; "called_prev")]
+    #[test_case("function(prev, x) return 'own' end", "inner:input" ; "never_called_prev")]
+    #[tokio::test]
+    async fn a_rejected_answer_falls_back_like_a_throw(outer: &str, expected: &str) {
+        let lua = Lua::new();
+        let layers: Arc<[SlotLayer]> = Arc::from([
+            lua_layer(&lua, "inner", "function(prev, x) return 'inner:' .. x end"),
+            lua_layer(&lua, REJECTED, outer),
+        ]);
+        let check = chain_check(|_, plugin, _| Box::pin(ready(plugin.as_ref() != REJECTED)));
+        let args = MultiValue::from_vec(vec![Value::String(lua.create_string("input").unwrap())]);
+        let answered = run_chain(&lua, Arc::from("s"), noop(&lua), layers, args, Some(check))
+            .await
+            .unwrap();
+        let first: String = lua.unpack(answered.into_iter().next().unwrap()).unwrap();
+        assert_eq!(first, expected);
     }
 
     /// The published index is derived, never written to directly, so an unload

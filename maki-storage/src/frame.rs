@@ -156,6 +156,16 @@ pub struct StoredFrame {
     /// resumed process cannot reproduce.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_tools: Vec<Value>,
+    /// How many messages at the head of the transcript the last compaction
+    /// wrote, so the next one can hand its plugin the previous summary. A
+    /// rebuild that keeps the transcript keeps this too, and a rewind into
+    /// those messages resets it to 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compaction_lead: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl StoredFrame {
@@ -171,6 +181,7 @@ impl StoredFrame {
             facts,
             inherited: FactsUpdate::default(),
             mcp_tools,
+            compaction_lead: 0,
         }
     }
 
@@ -183,6 +194,7 @@ impl StoredFrame {
             facts: Some(facts),
             inherited: FactsUpdate::default(),
             mcp_tools: Vec::new(),
+            compaction_lead: 0,
         }
     }
 

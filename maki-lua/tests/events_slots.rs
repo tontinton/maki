@@ -2,12 +2,16 @@ use maki_lua::test_support::wait_next;
 use std::cell::Cell;
 use std::future::Future;
 use std::iter;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use maki_agent::AgentMode;
-use maki_agent::agent::{AgentCall, AgentSlot};
+use maki_agent::agent::{
+    AgentCall, AgentSlot, CompactAnswer, CompactJob, CompactReason, CompactResult, SummaryCall,
+    SummaryDoor, SummaryInputs,
+};
 use maki_agent::cancel::CancelToken;
 use maki_agent::permissions::{LayerAnswer, LayerVerdict};
 use maki_agent::tools::hook::{self, Authority, HookCall, HookStage, Verdict};
@@ -24,8 +28,8 @@ use maki_lua::{
 use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
 use maki_storage::id::MakiId;
 use test_case::test_case;
-use tokio::join;
 use tokio::time::timeout;
+use tokio::{join, select};
 
 const PROBE_SCHEMA: &str = r#"{ type = "object", properties = {}, additionalProperties = false }"#;
 /// Generous on purpose. A bound a slow machine can trip is a bound that fails
@@ -2250,27 +2254,296 @@ fn agent_slot_layers_pay_the_prompt_price(
         AgentSlot::Stop,
         AgentSlot::CompactBefore,
         AgentSlot::CompactPrepare,
+        AgentSlot::Compact,
     ];
     assert!(slots.iter().all(|&s| !hook.wraps(s)));
     load_granted(&host, LAYER_PLUGIN, &agent_layer(slot.name()), granted());
     assert!(slots.iter().all(|&s| hook.wraps(s) == (s == slot)));
 
     let cancel = CancelToken::none();
-    let call = AgentCall {
-        session_id: None,
-        task_id: None,
-        model: AGENT_MODEL,
-        context_size: 0,
-        context_window: 0,
-        cancel: &cancel,
-        deadline: Instant::now() + DISPATCH_TIMEOUT,
-    };
-    let verdict = within(hook.run(slot, serde_json::json!({}), &call));
+    let call = agent_call(&cancel);
+    let deadline = Instant::now() + DISPATCH_TIMEOUT;
+    let verdict = within(hook.run(slot, serde_json::json!({}), &call, deadline));
     let kept_going = serde_json::json!({ CONTINUE_FIELD: KEEP_GOING });
     assert_eq!(
         matches!(verdict, Verdict::Replaced(value) if value == kept_going),
         runs
     );
+}
+
+fn agent_call(cancel: &CancelToken) -> AgentCall<'_> {
+    AgentCall {
+        session_id: None,
+        task_id: None,
+        model: AGENT_MODEL,
+        context_size: 0,
+        context_window: 0,
+        cancel,
+    }
+}
+
+// ---------------------------------------------------------- agent.compact
+
+const COMPACT_MODEL: &str = "anthropic/claude-haiku-4-5";
+const COMPACT_INSTRUCTIONS: &str = "keep the file names";
+const USABLE: u32 = 150_000;
+const WINDOW: u32 = 200_000;
+/// The last compaction's pair, then a turn, then what is carried past it.
+const TRANSCRIPT: [(Role, &str); 5] = [
+    (Role::User, "What did we do so far?"),
+    (Role::Assistant, "an earlier summary"),
+    (Role::User, "fix the tests"),
+    (Role::Assistant, "fixed"),
+    (Role::User, "carried"),
+];
+const PREVIOUS: usize = 2;
+const SUMMARIZED: usize = 4;
+const SERVED_SUMMARY: &str = "served summary";
+const LAYER_SUMMARY: &str = "layer summary";
+const LAYER_SYSTEM: &str = "layer system";
+const LAYER_PROMPT: &str = "layer prompt";
+const LAYER_INSTRUCTIONS: &str = "layer instructions";
+const LAYER_INPUT: &str = "layer input";
+const BAD_INPUT_AT: &str = "input: messages[0].content[0]";
+const DANGLING_TOOL_USE: &str = r#"{ messages = {
+        { role = "assistant", content = { { type = "tool_use", id = "t1", name = "bash", input = { command = "ls" } } } },
+        text("user", "next"),
+    } }"#;
+
+fn text_message(role: Role, text: &str) -> Message {
+    Message {
+        role,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        ..Default::default()
+    }
+}
+
+/// The shape the bottom default answers with: the question, then the reply.
+fn served_result() -> CompactResult {
+    CompactResult {
+        messages: vec![
+            text_message(Role::User, TRANSCRIPT[0].1),
+            text_message(Role::Assistant, SERVED_SUMMARY),
+        ],
+        summary: SERVED_SUMMARY.into(),
+        resume: None,
+    }
+}
+
+/// Defines `text(role, body)` for the layer that follows.
+fn compact_layer(body: &str) -> String {
+    format!(
+        r#"local function text(role, body)
+    return {{ role = role, content = {{ {{ type = "text", text = body }} }} }}
+end
+maki.api.set_slot("{}", function(prev, req, ctx)
+    {body}
+end)"#,
+        AgentSlot::Compact.name()
+    )
+}
+
+fn own_result(summary: &str) -> String {
+    format!(
+        r#"{{ messages = {{ text("user", "q"), text("assistant", "{summary}") }}, summary = "{summary}" }}"#
+    )
+}
+
+/// Fires `agent.compact` the way the agent does and serves the door with
+/// [`served_result`]. The second half is what the chain asked the agent for,
+/// `None` when it never asked.
+fn fire_compact(reg: &ToolRegistry) -> (Option<CompactAnswer>, Option<SummaryInputs>) {
+    let hook = reg
+        .agent_hook()
+        .expect("the plugin host installs one at boot");
+    let (door, calls) = SummaryDoor::new();
+    let req = CompactJob {
+        reason: CompactReason::Manual,
+        instructions: Some(COMPACT_INSTRUCTIONS.into()),
+        model: COMPACT_MODEL.into(),
+        usable: USABLE,
+        window: WINDOW,
+        transcript: Arc::new(
+            TRANSCRIPT
+                .iter()
+                .map(|(role, text)| text_message(role.clone(), text))
+                .collect(),
+        ),
+        summarized: SUMMARIZED,
+        previous: PREVIOUS,
+        door,
+    };
+    let cancel = CancelToken::none();
+    let call = agent_call(&cancel);
+    within(async {
+        let mut answer = pin!(hook.compact(req, &call));
+        select! {
+            answer = &mut answer => (answer, None),
+            Ok(SummaryCall { inputs, reply }) = calls => {
+                let _ = reply.send(Ok(served_result()));
+                (answer.await, Some(inputs))
+            }
+        }
+    })
+}
+
+fn summary_of(answer: &Option<CompactAnswer>) -> Option<(&str, &str)> {
+    answer
+        .as_ref()
+        .map(|a| (a.plugin.as_ref(), a.result.summary.as_str()))
+}
+
+/// A layer that never calls `prev` owns the compaction, and nobody pays for
+/// a summary.
+#[test_case(PluginPermissions::trusted, true ; "trusted_layer_owns_the_compaction")]
+#[test_case(all_but_session_read, false ; "all_but_session_read_skipped")]
+fn compact_layer_pays_the_agent_slot_price(granted: fn() -> PluginPermissions, runs: bool) {
+    let (reg, host) = host();
+    let layer = compact_layer(&format!("return {}", own_result(LAYER_SUMMARY)));
+    load_granted(&host, LAYER_PLUGIN, &layer, granted());
+
+    let (answer, served) = fire_compact(&reg);
+
+    assert_eq!(
+        summary_of(&answer),
+        runs.then_some((LAYER_PLUGIN, LAYER_SUMMARY))
+    );
+    assert!(served.is_none());
+}
+
+/// The summary is paid for once: a layer failing after `prev` leaves the
+/// agent the one it served, or the inner layer's answer built on it.
+#[test_case(None, None ; "one_layer")]
+#[test_case(Some("return prev(req, ctx)"), Some(INNER_LAYER) ; "inner_valid_outer_throws")]
+fn a_throw_after_prev_keeps_the_summary(inner: Option<&str>, decider: Option<&str>) {
+    let (reg, host) = host();
+    if let Some(inner) = inner {
+        load(&host, INNER_LAYER, &compact_layer(inner));
+    }
+    load(
+        &host,
+        OUTER_LAYER,
+        &compact_layer(r#"prev(req, ctx) error("boom")"#),
+    );
+
+    let (answer, served) = fire_compact(&reg);
+
+    assert!(served.is_some(), "the summary was asked for once");
+    assert_eq!(
+        summary_of(&answer),
+        decider.map(|plugin| (plugin, SERVED_SUMMARY))
+    );
+}
+
+/// The outer layer gets the inner answer as `res`. Passing it up unchanged
+/// leaves the credit below, and an answer off contract counts as a throw
+/// after `prev`, so the inner answer wins either way.
+#[test_case("res" ; "pass_through")]
+#[test_case("nil" ; "nil")]
+#[test_case(r#"{ summary = "s" }"# ; "no_messages")]
+#[test_case(DANGLING_TOOL_USE ; "tool_use_without_its_result")]
+fn the_inner_layer_keeps_the_credit(outer_returns: &str) {
+    let (reg, host) = host();
+    let inner = format!("return {}", own_result(LAYER_SUMMARY));
+    load(&host, INNER_LAYER, &compact_layer(&inner));
+    let outer = format!("local res = prev(req, ctx) return {outer_returns}");
+    load(&host, OUTER_LAYER, &compact_layer(&outer));
+
+    let (answer, served) = fire_compact(&reg);
+
+    assert!(served.is_none());
+    assert_eq!(summary_of(&answer), Some((INNER_LAYER, LAYER_SUMMARY)));
+}
+
+#[test]
+fn req_describes_the_compaction() {
+    let (reg, host) = host();
+    let body = format!(
+        r#"assert(req.reason == "manual", req.reason)
+    assert(req.instructions == "{COMPACT_INSTRUCTIONS}", req.instructions)
+    assert(req.model == "{COMPACT_MODEL}", req.model)
+    assert(req.usable == {USABLE} and req.window == {WINDOW})
+    assert(#req:messages() == {SUMMARIZED}, #req:messages())
+    assert(req.carried == {carried}, req.carried)
+    assert(#req.previous == {PREVIOUS}, #req.previous)
+    assert(req.previous[2].content[1].text == "{previous}")
+    assert(ctx.model == "{AGENT_MODEL}", ctx.model)
+    req.system = "{LAYER_SYSTEM}"
+    req.prompt = "{LAYER_PROMPT}"
+    req.instructions = "{LAYER_INSTRUCTIONS}"
+    req.input = {{ text("user", "{LAYER_INPUT}") }}
+    return prev(req, ctx)"#,
+        carried = TRANSCRIPT.len() - SUMMARIZED,
+        previous = TRANSCRIPT[PREVIOUS - 1].1,
+    );
+    load(&host, LAYER_PLUGIN, &compact_layer(&body));
+
+    let (answer, served) = fire_compact(&reg);
+
+    let served = served.expect("the layer called prev");
+    assert_eq!(served.system.as_deref(), Some(LAYER_SYSTEM));
+    assert_eq!(served.prompt.as_deref(), Some(LAYER_PROMPT));
+    assert_eq!(served.instructions.as_deref(), Some(LAYER_INSTRUCTIONS));
+    assert_eq!(
+        served.input,
+        Some(vec![text_message(Role::User, LAYER_INPUT)])
+    );
+    assert_eq!(summary_of(&answer), Some((LAYER_PLUGIN, SERVED_SUMMARY)));
+}
+
+#[test]
+fn a_bad_input_makes_prev_throw_with_its_location() {
+    let (reg, host) = host();
+    let body = r#"req.input = { { role = "user", content = { { type = "text" } } } }
+    local ok, err = pcall(prev, req, ctx)
+    assert(not ok)
+    return { messages = { text("user", "q") }, summary = tostring(err) }"#;
+    load(&host, LAYER_PLUGIN, &compact_layer(body));
+
+    let (answer, served) = fire_compact(&reg);
+
+    assert!(served.is_none());
+    let summary = answer.expect("the layer answered").result.summary;
+    assert!(summary.contains(BAD_INPUT_AT), "{summary}");
+}
+
+#[test]
+fn blank_summary_inputs_read_as_nil() {
+    let (reg, host) = host();
+    let body = r#"req.system, req.prompt, req.instructions = "", " ", "\n"
+    return prev(req, ctx)"#;
+    load(&host, LAYER_PLUGIN, &compact_layer(body));
+
+    let (_, served) = fire_compact(&reg);
+
+    let served = served.expect("the layer called prev");
+    assert_eq!(
+        (served.system, served.prompt, served.instructions),
+        (None, None, None)
+    );
+}
+
+/// A stashed `req` must not pin the old transcript past the compaction.
+#[test]
+fn req_messages_ends_with_the_compaction() {
+    const PROBE: &str = "probe_stale_compact_req";
+    const COMPACTION_OVER: &str = "the compaction is over";
+    let (reg, host) = host();
+    let layer = compact_layer("stashed = req return prev(req, ctx)");
+    let probe = probe_tool(
+        PROBE,
+        "local _, err = pcall(stashed.messages, stashed) return tostring(err)",
+    );
+    load(
+        &host,
+        LAYER_PLUGIN,
+        &format!("local stashed\n{layer}\n{probe}"),
+    );
+
+    fire_compact(&reg);
+
+    let err = exec_tool(&reg, PROBE);
+    assert!(err.contains(COMPACTION_OVER), "{err}");
 }
 
 /// Entitlement is per layer, not per slot. The plugin holding the tool's

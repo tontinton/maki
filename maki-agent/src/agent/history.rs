@@ -192,6 +192,10 @@ impl History {
         self.publish();
     }
 
+    pub(crate) fn compaction_lead(&self) -> usize {
+        self.frame().map_or(0, |frame| frame.compaction_lead)
+    }
+
     pub(crate) fn request_prefix(&self) -> Option<(&str, &Value)> {
         Some((
             self.snapshot.frame.as_ref()?.prefix()?,

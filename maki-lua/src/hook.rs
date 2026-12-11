@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use maki_agent::agent::{AgentCall, AgentHook, AgentSlot};
+use maki_agent::agent::{AgentCall, AgentHook, AgentSlot, CompactAnswer, CompactJob};
 use maki_agent::permissions::LayerAnswer;
 use maki_agent::tools::ToolContext;
 use maki_agent::tools::hook::{Authority, HookCall, HookStage, ToolHook, Verdict};
@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 
 use crate::api::slot::{ANY_TOOL, LayerCost, LayeredTools, PERMISSION_PROMPT_SLOT, host_slot_name};
 use crate::api::util::ctx::LuaCtx;
+use crate::compact::CompactRun;
 use crate::plugin_permissions::Permission;
 use crate::runtime::{HookRun, KILL_GRACE, PromptRun, Request, SLICE_KILL, WATCHDOG_POLL_INTERVAL};
 
@@ -25,7 +26,7 @@ use crate::runtime::{HookRun, KILL_GRACE, PromptRun, Request, SLICE_KILL, WATCHD
 /// `agent.compact.before`, `last_message` on `agent.stop`), and steering the
 /// agent costs what sending a prompt does (`SENDS_PROMPT`) plus
 /// `session_read`. No tool call is steered, so the authority is `Inert`.
-const AGENT_SLOT_COST: LayerCost<'static> = LayerCost::Host {
+pub(crate) const AGENT_SLOT_COST: LayerCost<'static> = LayerCost::Host {
     authority: Authority::Inert,
     content: &[
         Permission::Agent,
@@ -173,22 +174,48 @@ impl AgentHook for SlotHook {
         slot: AgentSlot,
         value: Value,
         call: &'a AgentCall<'a>,
+        deadline: Instant,
     ) -> BoxFuture<'a, Verdict> {
+        let mut ctx = agent_ctx(call);
+        ctx["deadline_ms"] = deadline_ms(deadline).into();
         self.send(HookRun {
             slots: vec![slot.name().to_owned()],
             cost: AGENT_SLOT_COST,
             cancel: call.cancel.clone(),
-            deadline: call.deadline,
+            deadline,
             value,
-            call: json!({
-                "session_id": call.session_id,
-                "task_id": call.task_id,
-                "model": call.model,
-                "context_size": call.context_size,
-                "context_window": call.context_window,
-                "deadline_ms": deadline_ms(call.deadline),
-            }),
+            call: ctx,
             may_ask: false,
         })
     }
+
+    /// A runtime that is gone, or drops the request, answers `None`, and the
+    /// agent compacts on its own.
+    fn compact<'a>(
+        &'a self,
+        req: CompactJob,
+        call: &'a AgentCall<'a>,
+    ) -> BoxFuture<'a, Option<CompactAnswer>> {
+        Box::pin(async move {
+            let (reply, answer) = oneshot::channel();
+            let run = CompactRun {
+                req,
+                cancel: call.cancel.clone(),
+                call: agent_ctx(call),
+            };
+            self.tx.send(Request::RunCompact { run, reply }).ok()?;
+            answer.await.ok().flatten()
+        })
+    }
+}
+
+/// The `ctx` table a layer on an agent slot receives.
+fn agent_ctx(call: &AgentCall<'_>) -> Value {
+    json!({
+        "session_id": call.session_id,
+        "task_id": call.task_id,
+        "model": call.model,
+        "context_size": call.context_size,
+        "context_window": call.context_window,
+    })
 }

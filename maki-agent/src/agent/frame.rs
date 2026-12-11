@@ -288,11 +288,15 @@ pub(crate) enum FrameFit {
 /// cache is gone anyway, so the signatures go here and the text stays for the
 /// transcript. Only lenient accounts lose anything: the old reasoning they
 /// still showed the model.
+///
+/// A compaction passes the length of its result as `lead`, for the frame it
+/// always builds. `None` keeps the lead the transcript already has.
 pub(crate) fn fit_frame(
     history: &mut History,
     context: RunContext,
     mcp: Option<&McpSession>,
     model: &Model,
+    lead: Option<usize>,
 ) -> FrameFit {
     let fingerprint = fingerprint(&context, mcp, model);
     match history
@@ -321,6 +325,7 @@ pub(crate) fn fit_frame(
                 live.mcp_tools().to_vec(),
             );
             frame.inherited = inherited;
+            frame.compaction_lead = lead.unwrap_or_else(|| history.compaction_lead());
             history.unbind_thinking();
             history.set_frame(frame, live);
             if stored.is_some() {
@@ -430,6 +435,7 @@ mod tests {
     const APPENDED: &str = "\nYou review the auth module only.";
     const OTHER_APPEND: &str = "You review the billing module only.";
     const REPLACE: &str = "You are a reviewer.";
+    const COMPACTION_LEAD: usize = 2;
 
     fn facts() -> LiveFacts {
         LiveFacts {
@@ -506,6 +512,7 @@ mod tests {
             context("a", ""),
             Some(&stub_session(&[])),
             &native,
+            None,
         );
         in_sync(&history, NATIVE_MODEL);
 
@@ -517,13 +524,37 @@ mod tests {
 
         let switched = model(OTHER_NATIVE_MODEL);
         assert_eq!(
-            fit_frame(&mut history, context("a", ""), Some(&late), &switched),
+            fit_frame(&mut history, context("a", ""), Some(&late), &switched, None),
             FrameFit::Kept
         );
         in_sync(&history, OTHER_NATIVE_MODEL);
 
         history.restart(Vec::new());
         assert!(mirror.load().tools.is_none());
+    }
+
+    /// The transcript stays, so the next compaction can still find the last
+    /// one's result in it.
+    #[test]
+    fn a_rebuilt_frame_keeps_the_compaction_lead() {
+        let native = model(NATIVE_MODEL);
+        let mut history = History::new(Vec::new());
+        assert_eq!(
+            fit_frame(
+                &mut history,
+                context("a", ""),
+                None,
+                &native,
+                Some(COMPACTION_LEAD)
+            ),
+            FrameFit::Built
+        );
+
+        assert_eq!(
+            fit_frame(&mut history, context("b", ""), None, &native, None),
+            FrameFit::Rebuilt
+        );
+        assert_eq!(history.compaction_lead(), COMPACTION_LEAD);
     }
 
     #[test]

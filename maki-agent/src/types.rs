@@ -800,6 +800,9 @@ pub enum AgentEvent {
         /// So a plugin can check the summary kept what matters.
         summary: String,
         duration_ms: u64,
+        /// The plugin whose `agent.compact` layer returned the result, `None` for maki's own.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
     },
     Retry {
         attempt: u32,

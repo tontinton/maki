@@ -578,7 +578,14 @@ impl<'h> Agent<'h> {
             .await
             .map_err(|_| AgentError::Cancelled)?;
         self.prompt_facts.clone_from(&candidate.facts);
-        if fit_frame(self.history, candidate, self.mcp.as_ref(), &self.model) == FrameFit::Rebuilt {
+        if fit_frame(
+            self.history,
+            candidate,
+            self.mcp.as_ref(),
+            &self.model,
+            None,
+        ) == FrameFit::Rebuilt
+        {
             info!(session = ?self.session_id, model = %self.model.id, "frame fingerprint changed, rebuilt the frame");
             self.event_tx.send(AgentEvent::Notice {
                 text: FRAME_REBUILT.into(),
@@ -1293,8 +1300,10 @@ impl<'h> Agent<'h> {
         };
         let Compacted {
             summary,
+            resume,
+            plugin,
+            lead,
             duration,
-            carried,
         } = compaction::compact_history(
             &*compact_provider,
             &compact_model,
@@ -1302,28 +1311,34 @@ impl<'h> Agent<'h> {
             &self.event_tx,
             &hooks,
             &self.config,
-            steer.instructions.as_deref(),
+            &steer,
             carry_len,
             self.timeouts.retry,
             &self.ledger,
         )
         .await?;
-        let carry_from = self.history.len() - carried;
-        self.rollback_len = carry_from;
-        self.carry_from = carry_from;
+        self.rollback_len = lead;
+        self.carry_from = lead;
         self.defer_pins = false;
         // The old prefix has nothing worth keeping now, so the new prompt picks
         // up every fact told since.
         self.prompt_facts.clone_from(&next.facts);
-        fit_frame(self.history, next, self.mcp.as_ref(), &self.model);
+        fit_frame(
+            self.history,
+            next,
+            self.mcp.as_ref(),
+            &self.model,
+            Some(lead),
+        );
         // An unanswered prompt says what to do next better than the generic
         // nudge, so it stands in for it. A layer's own words still go in.
         if let Some(text) = &steer.continue_text {
             self.steer(SteerKind::CompactContinued, text.clone())?;
         }
-        if carried == 0 {
+        if self.history.len() == lead {
             self.history
                 .push(Message::synthetic(compaction::continue_message(
+                    resume.as_deref().unwrap_or(compaction::FALLBACK_RESUME),
                     steer.continue_text.as_deref(),
                 )));
         } else if let Some(text) = steer.continue_text {
@@ -1341,6 +1356,7 @@ impl<'h> Agent<'h> {
             context_window: self.model.context_window,
             summary,
             duration_ms: duration.as_millis() as u64,
+            plugin,
         })
     }
 
@@ -1482,7 +1498,7 @@ pub(crate) mod testing {
 mod tests {
     use std::borrow::Cow;
     use std::collections::{BTreeMap, VecDeque};
-    use std::future::pending;
+    use std::future::{pending, ready};
     use std::iter;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1511,7 +1527,8 @@ mod tests {
     use crate::agent::Transcript;
     use crate::agent::frame::RunContext;
     use crate::agent::history::USER_CANCEL_MARKER;
-    use crate::agent::hook::testing::{Seen, script};
+    use crate::agent::hook::testing::{Seen, script, script_compact};
+    use crate::agent::hook::{CompactAnswer, CompactResult};
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -1896,7 +1913,7 @@ mod tests {
         let context =
             RunContext::render(&Vars::new(), "", &prompts, &model, RequestTools::default());
         let mut history = History::new(Vec::new());
-        fit_frame(&mut history, context, None, &model);
+        fit_frame(&mut history, context, None, &model, None);
         let mut stored = history.frame().unwrap().as_ref().clone();
         stored.facts.as_mut().unwrap().hints.clear();
         let mut history = History::restored(Vec::new()).with_frame(Some(Arc::new(stored)));
@@ -3664,7 +3681,7 @@ mod tests {
         })
         .await;
 
-        let continue_text = compaction::continue_message(None);
+        let continue_text = compaction::continue_message(compaction::FALLBACK_RESUME, None);
         let messages = h.history.as_slice();
         assert!(
             messages
@@ -3930,7 +3947,7 @@ mod tests {
         agent.opts.fast = true;
         agent.carry_from = agent.history.len();
 
-        let _ = agent.do_compact(CompactSteer::default()).await;
+        let _ = agent.do_compact(CompactSteer::manual()).await;
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), attempts as usize);
@@ -4202,7 +4219,7 @@ mod tests {
     #[tokio::test]
     async fn unbound_thinking_recovery(always: bool, expected: bool, message: &str) {
         let mut history = History::new(vec![Message::user("go".into())]);
-        fit_frame(&mut history, fixed_context(), None, &default_model());
+        fit_frame(&mut history, fixed_context(), None, &default_model(), None);
         history.push(Message {
             role: Role::Assistant,
             content: vec![
@@ -4327,7 +4344,7 @@ mod tests {
         notices: bool,
     ) {
         let mut history = History::new(Vec::new());
-        fit_frame(&mut history, fixed_context(), None, &default_model());
+        fit_frame(&mut history, fixed_context(), None, &default_model(), None);
         let provider = ImageRefusingProvider {
             status,
             always,
@@ -4374,7 +4391,7 @@ mod tests {
             ..default_model()
         };
         let mut history = History::new(Vec::new());
-        fit_frame(&mut history, fixed_context(), None, &switched);
+        fit_frame(&mut history, fixed_context(), None, &switched, None);
         for (model, input) in [
             (&switched, image_input(GOOD_PNG)),
             (&text_only, image_input(BAD_PNG)),
@@ -5493,7 +5510,7 @@ mod tests {
             0,
             "nothing pins the nudge past the save turn"
         );
-        let continue_text = compaction::continue_message(None);
+        let continue_text = compaction::continue_message(compaction::FALLBACK_RESUME, None);
         assert!(
             agent
                 .history
@@ -5558,7 +5575,7 @@ mod tests {
                 .any(|m| m.first_text_content() == Some(PENDING_PROMPT)),
             "the skip releases the pin, so the prompt is summarized"
         );
-        let continue_text = compaction::continue_message(None);
+        let continue_text = compaction::continue_message(compaction::FALLBACK_RESUME, None);
         assert!(
             agent
                 .history
@@ -5728,7 +5745,10 @@ mod tests {
             history.as_slice()[2].first_text_content(),
             Some(POST_COMPACTION)
         );
-        assert_eq!(last, compaction::continue_message(Some(KEEP_GOING)));
+        assert_eq!(
+            last,
+            compaction::continue_message(compaction::FALLBACK_RESUME, Some(KEEP_GOING))
+        );
     }
 
     const CARRIED: &str = "answer this next";
@@ -5784,7 +5804,7 @@ mod tests {
         agent
             .do_compact(CompactSteer {
                 continue_text: Some(KEEP_GOING.into()),
-                ..Default::default()
+                ..CompactSteer::manual()
             })
             .await
             .unwrap();
@@ -5805,6 +5825,44 @@ mod tests {
             })
             .collect();
         assert_eq!(completions, [(SUMMARY.into(), expected_gauge.size())]);
+    }
+
+    const LAYER_PLUGIN: &str = "condenser";
+    const LAYER_RESUME: &str = "Pick up the failing test first.";
+
+    /// The mock holds no responses, so a summary request would fail the run.
+    #[test_case(Some(LAYER_RESUME), LAYER_RESUME ; "layer_resume")]
+    #[test_case(None, compaction::FALLBACK_RESUME ; "fallback_resume")]
+    #[tokio::test]
+    async fn resume_follows_the_result(resume: Option<&'static str>, expected: &str) {
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        agent.carry_from = agent.history.len();
+        let result = CompactResult {
+            messages: vec![Message::user(SUMMARY.into())],
+            summary: SUMMARY.into(),
+            resume: resume.map(str::to_owned),
+        };
+        let lead = result.messages.len();
+        script_compact(&agent.registry, move |_| {
+            Box::pin(ready(Some(CompactAnswer {
+                result: result.clone(),
+                plugin: LAYER_PLUGIN.into(),
+            })))
+        });
+
+        agent.do_compact(CompactSteer::manual()).await.unwrap();
+
+        assert_eq!(agent.history.compaction_lead(), lead);
+        assert_eq!(
+            agent
+                .history
+                .as_slice()
+                .last()
+                .unwrap()
+                .first_text_content(),
+            Some(compaction::continue_message(expected, None).as_str())
+        );
     }
 
     /// Messages are compared by content and order here; the append paths stamp
@@ -5847,7 +5905,7 @@ mod tests {
         agent.carry_from = 1;
 
         for _ in 0..compactions {
-            agent.do_compact(CompactSteer::default()).await.unwrap();
+            agent.do_compact(CompactSteer::manual()).await.unwrap();
         }
 
         let messages = agent.history.as_slice();
@@ -5859,7 +5917,10 @@ mod tests {
             ])
         );
         let expected_tail = if carried.is_empty() {
-            vec![Message::synthetic(compaction::continue_message(None))]
+            vec![Message::synthetic(compaction::continue_message(
+                compaction::FALLBACK_RESUME,
+                None,
+            ))]
         } else {
             carried
         };

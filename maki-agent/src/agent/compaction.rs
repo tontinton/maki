@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::env;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,21 +11,29 @@ use maki_providers::{
     StreamResponse,
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use super::frame::{RunContextBuilder, fit_frame};
 use super::history::{History, remove_orphaned_tool_results, stamp_new, strip_thinking};
-use super::hook::{AgentHooks, AgentSlot};
+use super::hook::{
+    AgentHooks, AgentSlot, CompactJob, CompactResult, SummaryCall, SummaryDoor, SummaryInputs,
+};
 use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
 use crate::mcp::McpSession;
-use crate::prompt::COMPACTION_USER;
 use crate::tools::hook::Verdict;
 use crate::tools::truncate_bytes;
 use crate::{
     AgentError, AgentEvent, DoneReason, EventSender, RunLedger, SteerKind, TurnCompleteEvent,
 };
 
-const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+/// Used only when no `agent.compact` layer brings its own words, so they stay
+/// short and name no tool a user may have turned off.
+const FALLBACK_SYSTEM: &str = "You summarize a conversation between a user and an AI coding agent, so the agent can carry on from the summary alone.";
+const FALLBACK_PROMPT: &str = "Summarize the conversation so far: the goal, what was done, the current state, and the next steps. Keep file paths, names, and decisions exact.";
+pub(super) const FALLBACK_RESUME: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.";
+const SUMMARY_QUESTION: &str = "What did we do so far?";
+const ADDITIONAL_INSTRUCTIONS: &str = "\n\nAdditional instructions:\n";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
 /// How much of the newest tool output survives a compaction verbatim. This
 /// used to be a count, which kept three huge results and threw away thirty
@@ -72,7 +81,7 @@ pub enum CompactReason {
 }
 
 impl CompactReason {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Overflow => "overflow",
@@ -84,12 +93,23 @@ impl CompactReason {
 
 /// Both strings go on top of the configured ones and never replace them, so a
 /// plugin cannot quietly drop what the user put in config.
-#[derive(Default)]
 pub(super) struct CompactSteer {
-    /// Already holds the `/compact` request's own words, with the layer's
-    /// after them.
+    pub reason: CompactReason,
+    /// The configured instructions, then the `/compact` request's own words,
+    /// then the layer's.
     pub instructions: Option<String>,
     pub continue_text: Option<String>,
+}
+
+#[cfg(test)]
+impl CompactSteer {
+    pub(super) fn manual() -> Self {
+        Self {
+            reason: CompactReason::Manual,
+            instructions: None,
+            continue_text: None,
+        }
+    }
 }
 
 fn join_lines<'a>(parts: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
@@ -164,7 +184,8 @@ pub(super) async fn steer_compaction(
         return CompactionPlan::Skipped;
     }
     CompactionPlan::Proceed(CompactSteer {
-        instructions: join_lines([request, added]),
+        reason,
+        instructions: join_lines([config.compaction_instructions.as_deref(), request, added]),
         continue_text: continue_with.map(str::to_owned),
     })
 }
@@ -177,40 +198,34 @@ fn normalize(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|t| !t.is_empty())
 }
 
-/// Config instructions steer every compaction, `request` only the one the user
-/// asked for with `/compact <guidance>`, so both are kept and neither wins.
-fn summary_prompt(config: &AgentConfig, request: Option<&str>) -> String {
-    let extras = [
-        normalize(config.compaction_instructions.as_deref()),
-        normalize(request),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("\n");
-    if extras.is_empty() {
-        return COMPACTION_USER.to_string();
+fn summary_prompt(prompt: Option<&str>, instructions: Option<&str>) -> String {
+    let prompt = prompt.unwrap_or(FALLBACK_PROMPT);
+    match normalize(instructions) {
+        Some(extra) => format!("{prompt}{ADDITIONAL_INSTRUCTIONS}{extra}"),
+        None => prompt.to_owned(),
     }
-    format!("{COMPACTION_USER}\n\nAdditional instructions:\n{extras}")
 }
 
-pub(super) fn continue_message(added: Option<&str>) -> String {
+pub(super) fn continue_message(resume: &str, added: Option<&str>) -> String {
     match added {
-        Some(extra) => format!("{CONTINUE_AFTER_COMPACT}\n\n{extra}"),
-        None => CONTINUE_AFTER_COMPACT.to_string(),
+        Some(extra) => format!("{resume}\n\n{extra}"),
+        None => resume.to_owned(),
     }
 }
 
 pub(super) struct Compacted {
     pub summary: String,
+    pub resume: Option<String>,
+    /// The plugin whose layer wrote the result, `None` for the host's own.
+    pub plugin: Option<String>,
+    /// How many messages the result put at the head of the transcript.
+    /// Everything after them was carried.
+    pub lead: usize,
     pub duration: Duration,
-    /// How many unanswered messages follow the summary. Context updates are
-    /// never among them, see [`History::restart`].
-    pub carried: usize,
 }
 
-/// Replaces `history` with a summary of itself, retrying on overflow by
-/// pruning what it sends, and once on an empty summary.
+/// Replaces the head of `history` with what the `agent.compact` chain, or the
+/// host's own summary, made of it.
 ///
 /// The last `carry_len` messages are held out of the summary and re-appended
 /// after it, so input no turn has answered yet survives verbatim without ever
@@ -224,7 +239,7 @@ pub(super) async fn compact_history(
     event_tx: &EventSender,
     hooks: &AgentHooks<'_>,
     config: &AgentConfig,
-    instructions: Option<&str>,
+    steer: &CompactSteer,
     carry_len: usize,
     retry: RetryPolicy,
     ledger: &RunLedger,
@@ -232,109 +247,223 @@ pub(super) async fn compact_history(
     let compact_start = Instant::now();
     event_tx.send(AgentEvent::CompactionStarted)?;
     let summarized = history.len().saturating_sub(carry_len);
-    let mut compaction_history: Vec<Message> = history.as_slice()[..summarized].to_vec();
-    remove_orphaned_tool_results(&mut compaction_history);
-    strip_images(&mut compaction_history);
-    strip_thinking(&mut compaction_history);
-    prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
-    compaction_history.push(Message::user(summary_prompt(config, instructions)));
+    let previous = history.compaction_lead();
+    let (door, calls) = SummaryDoor::new();
+    let req = CompactJob {
+        reason: steer.reason,
+        instructions: steer.instructions.clone(),
+        model: model.spec(),
+        usable: usable(hooks.model, config),
+        window: hooks.model.context_window,
+        transcript: Arc::clone(&history.snapshot().messages),
+        summarized,
+        previous: if previous <= summarized { previous } else { 0 },
+        door,
+    };
+    let summarizer = Summarizer {
+        provider,
+        model,
+        event_tx,
+        hooks,
+        retry,
+        ledger,
+    };
+    let (result, plugin) = summarizer.produce(req, calls).await?;
+    let (new_history, lead) = rebuild_history(
+        result.messages,
+        history.as_slice(),
+        summarized,
+        config.post_compaction_instructions.as_deref(),
+    );
+    history.restart(new_history);
+    let duration = compact_start.elapsed();
+    info!(
+        model = %model.id,
+        duration_ms = duration.as_millis() as u64,
+        plugin = plugin.as_deref(),
+        lead,
+        "compaction completed"
+    );
+    Ok(Compacted {
+        summary: result.summary,
+        resume: result.resume,
+        plugin,
+        lead,
+        duration,
+    })
+}
 
-    let empty_tools = serde_json::json!([]);
-    let mut retried_empty = false;
-    let mut attempt = 0;
+/// What the host's own summary needs, borrowed for the length of one compaction.
+struct Summarizer<'a> {
+    provider: &'a dyn maki_providers::provider::Provider,
+    model: &'a Model,
+    event_tx: &'a EventSender,
+    hooks: &'a AgentHooks<'a>,
+    retry: RetryPolicy,
+    ledger: &'a RunLedger,
+}
 
-    loop {
-        let can_retry = attempt + 1 < MAX_SUMMARY_ATTEMPTS;
-        match stream_with_retry(
-            StreamRequest {
-                provider,
-                model,
-                messages: &compaction_history,
-                system: crate::prompt::COMPACTION_SYSTEM,
-                tools: &empty_tools,
-                opts: RequestOptions::default(),
-                output_budget: SUMMARY_OUTPUT_BUDGET,
-                session_id: hooks.session_id,
-                retry,
-            },
-            // A stripped, collapsed rewrite of the transcript, far smaller than
-            // it. Sizing this request as the session would trim the
-            // summariser's budget by the weight of the messages it is deleting,
-            // and its measurement describes a prompt the session never had.
-            None,
-            event_tx,
-            hooks.cancel,
-        )
-        .await
-        {
-            Ok(response) => {
-                // The summary request never asks for fast mode, so it costs the
-                // standard rate. It is banked before the text is checked,
-                // because an unusable summary was still paid for.
-                ledger.add(
-                    response.usage,
-                    model.billed_cost(&response.usage, false),
-                    model.list_cost(&response.usage, false),
+impl Summarizer<'_> {
+    /// Runs the chain and serves its bottom layer the host's summary, once.
+    /// Whatever the chain does after that, a summary already paid for is never
+    /// paid for again: a chain that ends with nothing keeps it, and a summary
+    /// that failed fails the compaction.
+    async fn produce(
+        &self,
+        req: CompactJob,
+        mut calls: oneshot::Receiver<SummaryCall>,
+    ) -> Result<(CompactResult, Option<String>), AgentError> {
+        let instructions = req.instructions.clone();
+        let transcript = Arc::clone(&req.transcript);
+        let replaced = &transcript[..req.summarized];
+        let mut chain = pin!(self.hooks.compact(req));
+        let mut door_open = true;
+        let mut served = None;
+        let answer = loop {
+            tokio::select! {
+                biased;
+                () = self.hooks.cancel.cancelled() => return Err(AgentError::Cancelled),
+                answer = &mut chain => break answer,
+                call = &mut calls, if door_open => {
+                    door_open = false;
+                    let Ok(call) = call else { continue };
+                    let result = self.summarize(replaced, call.inputs).await;
+                    let reply = result.as_ref().map(CompactResult::clone);
+                    let _ = call.reply.send(reply.map_err(ToString::to_string));
+                    served = Some(result);
+                }
+            }
+        };
+        match (answer, served) {
+            (Some(answer), _) => Ok((answer.result, Some(answer.plugin.to_string()))),
+            (None, Some(served)) => served.map(|result| (result, None)),
+            (None, None) => {
+                // The bottom layer may have asked right before the chain fell
+                // over, and then its ask still counts.
+                let inputs = calls.try_recv().map_or_else(
+                    |_| SummaryInputs {
+                        instructions,
+                        ..Default::default()
+                    },
+                    |call| call.inputs,
                 );
-                let stop_reason = response.stop_reason;
-                match finish_compact(
-                    response, history, summarized, event_tx, model, hooks, config,
-                ) {
-                    // Just once. This is the biggest request a session sends,
-                    // and a model that comes back empty twice, say because its
-                    // thinking eats the whole budget, will keep doing it.
-                    Err(AgentError::EmptySummary) if can_retry && !retried_empty => {
-                        retried_empty = true;
-                        warn!(
-                            attempt,
-                            model = %model.id,
-                            ?stop_reason,
-                            "compaction returned no summary text, retrying"
-                        );
-                    }
-                    result => {
-                        let (summary, carried) = result?;
-                        let duration = compact_start.elapsed();
-                        info!(
-                            model = %model.id,
-                            duration_ms = duration.as_millis() as u64,
-                            attempt,
-                            "compaction completed"
-                        );
-                        return Ok(Compacted {
-                            summary,
-                            duration,
-                            carried,
-                        });
-                    }
-                }
+                Ok((self.summarize(replaced, inputs).await?, None))
             }
-            Err(StreamError::Other(e)) if can_retry && e.is_context_overflow() => {
-                // Truncation eats from the front, so it can never shrink an
-                // oversized result sitting in the protected tail. Collapse that
-                // first, and once there is nothing left to collapse, drop the
-                // oldest round rather than resend the same request.
-                if !collapse_tool_results(&mut compaction_history, 0) {
-                    truncate_oldest_round(&mut compaction_history);
-                }
-            }
-            Err(e) => return Err(e.into()),
         }
-        attempt += 1;
+    }
+
+    /// The host's own summary of `transcript`, retrying on overflow by pruning
+    /// what it sends, and once on an empty summary.
+    async fn summarize(
+        &self,
+        transcript: &[Message],
+        inputs: SummaryInputs,
+    ) -> Result<CompactResult, AgentError> {
+        let Self {
+            provider,
+            model,
+            event_tx,
+            hooks,
+            retry,
+            ledger,
+        } = *self;
+        let mut messages = inputs.input.unwrap_or_else(|| transcript.to_vec());
+        remove_orphaned_tool_results(&mut messages);
+        strip_images(&mut messages);
+        strip_thinking(&mut messages);
+        prepare_collapse(hooks, &mut messages, RECENT_TOOL_RESULT_BUDGET).await;
+        messages.push(Message::user(summary_prompt(
+            inputs.prompt.as_deref(),
+            inputs.instructions.as_deref(),
+        )));
+        let system = inputs.system.as_deref().unwrap_or(FALLBACK_SYSTEM);
+
+        let empty_tools = json!([]);
+        let mut retried_empty = false;
+        let mut attempt = 0;
+
+        loop {
+            let can_retry = attempt + 1 < MAX_SUMMARY_ATTEMPTS;
+            match stream_with_retry(
+                StreamRequest {
+                    provider,
+                    model,
+                    messages: &messages,
+                    system,
+                    tools: &empty_tools,
+                    opts: RequestOptions::default(),
+                    output_budget: SUMMARY_OUTPUT_BUDGET,
+                    session_id: hooks.session_id,
+                    retry,
+                },
+                // A stripped, collapsed rewrite of the transcript, far smaller than
+                // it. Sizing this request as the session would trim the
+                // summariser's budget by the weight of the messages it is deleting,
+                // and its measurement describes a prompt the session never had.
+                None,
+                event_tx,
+                hooks.cancel,
+            )
+            .await
+            {
+                Ok(response) => {
+                    // The summary request never asks for fast mode, so it costs the
+                    // standard rate. It is banked before the text is checked,
+                    // because an unusable summary was still paid for.
+                    ledger.add(
+                        response.usage,
+                        model.billed_cost(&response.usage, false),
+                        model.list_cost(&response.usage, false),
+                    );
+                    let stop_reason = response.stop_reason;
+                    match finish_compact(response, event_tx, model, hooks) {
+                        // Just once. This is the biggest request a session sends,
+                        // and a model that comes back empty twice, say because its
+                        // thinking eats the whole budget, will keep doing it.
+                        Err(AgentError::EmptySummary) if can_retry && !retried_empty => {
+                            retried_empty = true;
+                            warn!(
+                                attempt,
+                                model = %model.id,
+                                ?stop_reason,
+                                "compaction returned no summary text, retrying"
+                            );
+                        }
+                        result => {
+                            return result.inspect(
+                                |_| info!(attempt, model = %model.id, "compaction summary written"),
+                            );
+                        }
+                    }
+                }
+                Err(StreamError::Other(e)) if can_retry && e.is_context_overflow() => {
+                    // Truncation eats from the front, so it can never shrink an
+                    // oversized result sitting in the protected tail. Collapse that
+                    // first, and once there is nothing left to collapse, drop the
+                    // oldest round rather than resend the same request.
+                    if !collapse_tool_results(&mut messages, 0) {
+                        truncate_oldest_round(&mut messages);
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+            attempt += 1;
+        }
     }
 }
 
-/// Rebuild the transcript after a compaction: a summary pair, then the tail that
-/// was not summarized. Returns the new list and the length of the summary pair,
-/// so the caller can report how many messages carried over.
+/// Rebuild the transcript after a compaction: the result, then the tail that
+/// was not summarized. Returns the new list and the length of its head, so the
+/// caller can report how many messages carried over. Context updates in the
+/// result are dropped here, as [`History::restart`] would, so the count holds.
 ///
-/// The summary pair carries the first kept message's stamp, not "now". The pair
-/// is followed by the carried tail, whose stamps predate the summary call that
-/// just returned; stamping the pair now would run the transcript's clock backwards
+/// The head carries the first kept message's stamp, not "now". It is followed
+/// by the carried tail, whose stamps predate the summary call that just
+/// returned. Stamping the head now would run the transcript's clock backwards
 /// at the join, and a timing reader would see a negative gap. The compaction
 /// call's own wall time then falls to the first carried message instead.
 fn rebuild_history(
-    summary: Message,
+    result: Vec<Message>,
     history: &[Message],
     summarized: usize,
     post_compaction_instructions: Option<&str>,
@@ -346,30 +475,29 @@ fn rebuild_history(
             ..msg
         })
     };
-    let mut new_history = vec![
-        stamp(Message::user("What did we do so far?".into())),
-        stamp(summary),
-    ];
-    // Part of the summary block and not the carried input, so the next
-    // compaction summarizes this copy away instead of carrying a duplicate.
+    let mut new_history: Vec<Message> = result
+        .into_iter()
+        .filter(|m| !m.is_context_update())
+        .map(stamp)
+        .collect();
+    // Part of the result and not the carried input, so the next compaction
+    // summarizes this copy away instead of carrying a duplicate.
     new_history.extend(
         normalize(post_compaction_instructions)
             .map(|text| stamp(Message::synthetic(text.to_owned()))),
     );
-    let summary_len = new_history.len();
+    let lead = new_history.len();
     new_history.extend_from_slice(&history[summarized..]);
-    (new_history, summary_len)
+    (new_history, lead)
 }
 
+/// Reports the summary turn and pairs the question with its answer.
 fn finish_compact(
     response: StreamResponse,
-    history: &mut History,
-    summarized: usize,
     event_tx: &EventSender,
     model: &Model,
     hooks: &AgentHooks<'_>,
-    config: &AgentConfig,
-) -> Result<(String, usize), AgentError> {
+) -> Result<CompactResult, AgentError> {
     let summary = response.message.first_text_content().map(str::to_owned);
     // An unusable summary leaves the session as it was, so it keeps its size.
     let context_size = if summary.is_some() {
@@ -393,16 +521,11 @@ fn finish_compact(
     let Some(summary) = summary else {
         return Err(AgentError::EmptySummary);
     };
-
-    let (new_history, summary_len) = rebuild_history(
-        response.message,
-        history.as_slice(),
-        summarized,
-        config.post_compaction_instructions.as_deref(),
-    );
-    history.restart(new_history);
-
-    Ok((summary, history.len() - summary_len))
+    Ok(CompactResult {
+        messages: vec![Message::user(SUMMARY_QUESTION.into()), response.message],
+        summary,
+        resume: None,
+    })
 }
 
 /// `context` builds what the session would start with now. The summary goes
@@ -476,24 +599,20 @@ pub async fn compact(
         return end(DoneReason::Cancelled, false, size_before);
     };
     let Compacted {
-        summary, duration, ..
+        summary,
+        plugin,
+        lead,
+        duration,
+        ..
     } = match compact_history(
-        provider,
-        model,
-        history,
-        event_tx,
-        hooks,
-        config,
-        steer.instructions.as_deref(),
-        0,
-        retry,
-        ledger,
+        provider, model, history, event_tx, hooks, config, &steer, 0, retry, ledger,
     )
     .await
     {
         Ok(compacted) => compacted,
-        // `finish_compact` is the only writer in here, so a cancel leaves the
-        // transcript and the gauge untouched and the session carries on.
+        // `compact_history` writes only once the result is in, so a cancel
+        // leaves the transcript and the gauge untouched and the session
+        // carries on.
         Err(AgentError::Cancelled) => return end(DoneReason::Cancelled, false, size_before),
         Err(e) => return Err(e),
     };
@@ -504,7 +623,7 @@ pub async fn compact(
         })?;
         history.push(Message::synthetic(text));
     }
-    fit_frame(history, next, mcp, hooks.model);
+    fit_frame(history, next, mcp, hooks.model, Some(lead));
     if let Some((system, tools)) = history.request_prefix() {
         gauge.reset(history.as_slice(), system, tools);
     }
@@ -522,6 +641,7 @@ pub async fn compact(
         context_window: hooks.model.context_window,
         summary,
         duration_ms: duration.as_millis() as u64,
+        plugin,
     })?;
     end(DoneReason::Compact, true, context_size_after)
 }
@@ -761,7 +881,8 @@ mod tests {
 
     use super::*;
     use crate::agent::frame::RunContext;
-    use crate::agent::hook::testing::script;
+    use crate::agent::hook::CompactAnswer;
+    use crate::agent::hook::testing::{script, script_compact};
     use crate::cancel::CancelToken;
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
@@ -803,7 +924,8 @@ mod tests {
             ..Default::default()
         };
 
-        let (rebuilt, summary_len) = rebuild_history(summary, &history, 1, None);
+        let result = vec![Message::user(SUMMARY_QUESTION.into()), summary];
+        let (rebuilt, summary_len) = rebuild_history(result, &history, 1, None);
         assert_eq!(
             summary_len, 2,
             "a prompt and its summary head the transcript"
@@ -849,6 +971,7 @@ mod tests {
     struct MockProvider {
         responses: Mutex<Vec<Result<StreamResponse, AgentError>>>,
         requests: Mutex<Vec<Vec<Message>>>,
+        systems: Mutex<Vec<String>>,
         sessions: Mutex<Vec<Option<String>>>,
     }
 
@@ -857,6 +980,7 @@ mod tests {
             Self {
                 responses: Mutex::new(responses),
                 requests: Mutex::new(Vec::new()),
+                systems: Mutex::new(Vec::new()),
                 sessions: Mutex::new(Vec::new()),
             }
         }
@@ -867,7 +991,7 @@ mod tests {
             &'a self,
             _: &'a Model,
             messages: &'a [Message],
-            _: &'a str,
+            system: &'a str,
             _: &'a Value,
             _: &'a UnboundedSender<ProviderEvent>,
             _: RequestOptions,
@@ -875,6 +999,7 @@ mod tests {
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
                 self.requests.lock().unwrap().push(messages.to_vec());
+                self.systems.lock().unwrap().push(system.to_owned());
                 self.sessions
                     .lock()
                     .unwrap()
@@ -982,7 +1107,7 @@ mod tests {
             &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, session_id, &model, &cancel),
             &AgentConfig::default(),
-            None,
+            &CompactSteer::manual(),
             carry_len,
             RetryPolicy::default(),
             &RunLedger::default(),
@@ -1280,9 +1405,9 @@ mod tests {
         ledger: &RunLedger,
         cancel: &CancelToken,
         context: &RunContextBuilder,
+        registry: &ToolRegistry,
     ) -> (Result<DoneReason, AgentError>, Vec<AgentEvent>) {
         let (raw_tx, mut rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
         let model = default_model();
         let result = compact(
             provider,
@@ -1293,7 +1418,7 @@ mod tests {
             false,
             None,
             &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, None, &model, cancel),
+            &test_hooks(registry, None, &model, cancel),
             &AgentConfig::default(),
             None,
             RetryPolicy::default(),
@@ -1333,6 +1458,7 @@ mod tests {
             &RunLedger::default(),
             &cancel,
             &bare_context(),
+            &ToolRegistry::new(),
         )
         .await;
 
@@ -1370,6 +1496,7 @@ mod tests {
             &RunLedger::default(),
             &cancel,
             &stuck,
+            &ToolRegistry::new(),
         )
         .await;
 
@@ -1411,6 +1538,7 @@ mod tests {
             &ledger,
             &CancelToken::none(),
             &bare_context(),
+            &ToolRegistry::new(),
         )
         .await;
 
@@ -1428,7 +1556,7 @@ mod tests {
         assert_eq!(sizes_before, [SUMMARISED_INPUT]);
     }
 
-    /// `summary_prompt_merges_instructions` covers the merge, this one the
+    /// `summary_prompt_appends_instructions` covers the merge, this one the
     /// wiring around it.
     #[tokio::test]
     async fn compact_sends_instructions_and_appends_post() {
@@ -1705,25 +1833,293 @@ mod tests {
     #[test_case(Some(CONFIG_EXTRA), Some(REQUEST_EXTRA), true, true ; "both_kept")]
     #[test_case(Some(CONFIG_EXTRA), Some("   "), true, false ; "blank_request_ignored")]
     #[test_case(Some(" \n "), Some(REQUEST_EXTRA), false, true ; "blank_config_ignored")]
-    fn summary_prompt_merges_instructions(
+    fn summary_prompt_appends_instructions(
         config_extra: Option<&str>,
         request: Option<&str>,
         has_config: bool,
         has_request: bool,
     ) {
-        let config = AgentConfig {
-            compaction_instructions: config_extra.map(str::to_string),
-            ..Default::default()
-        };
-        let prompt = summary_prompt(&config, request);
+        let prompt = summary_prompt(None, join_lines([config_extra, request]).as_deref());
 
-        assert!(prompt.starts_with(COMPACTION_USER));
+        assert!(prompt.starts_with(FALLBACK_PROMPT));
         assert_eq!(
-            prompt.len() > COMPACTION_USER.len(),
+            prompt.len() > FALLBACK_PROMPT.len(),
             has_config || has_request
         );
         assert_eq!(prompt.contains(CONFIG_EXTRA), has_config);
         assert_eq!(prompt.contains(REQUEST_EXTRA), has_request);
+    }
+
+    const LAYER_PLUGIN: &str = "condenser";
+    const LAYER_TEXT: &str = "Written by the layer";
+    const SUMMARY_FAILURE: &str = "model not found";
+    const NOT_FOUND_STATUS: u16 = 404;
+    const LAYER_INPUT_MSG: &str = "the layer's input replaces the transcript";
+    const SUMMARY_PAIR_LEN: usize = 2;
+
+    fn layer_answer() -> CompactAnswer {
+        CompactAnswer {
+            result: CompactResult {
+                messages: vec![Message::user(LAYER_TEXT.into())],
+                summary: LAYER_TEXT.into(),
+                resume: None,
+            },
+            plugin: LAYER_PLUGIN.into(),
+        }
+    }
+
+    /// A layer that hands the bottom of the chain `inputs`, waits for the
+    /// summary, then answers nothing, as a layer failing after `prev` does.
+    fn serve_then_fail(
+        inputs: impl Fn() -> SummaryInputs + Send + Sync + 'static,
+    ) -> impl Fn(CompactJob) -> BoxFuture<'static, Option<CompactAnswer>> + Send + Sync + 'static
+    {
+        move |req: CompactJob| -> BoxFuture<'static, Option<CompactAnswer>> {
+            let reply = req.door.open(inputs());
+            Box::pin(async move {
+                if let Some(reply) = reply {
+                    let _ = reply.await;
+                }
+                None
+            })
+        }
+    }
+
+    async fn compact_with_layer(
+        provider: &MockProvider,
+        history: &mut History,
+        carry_len: usize,
+        layer: impl Fn(CompactJob) -> BoxFuture<'static, Option<CompactAnswer>> + Send + Sync + 'static,
+    ) -> Result<Compacted, AgentError> {
+        let (raw_tx, _rx) = unbounded_channel();
+        let registry = ToolRegistry::new();
+        script_compact(&registry, layer);
+        let model = default_model();
+        let cancel = CancelToken::none();
+        let config = AgentConfig {
+            post_compaction_instructions: Some(POST.into()),
+            ..Default::default()
+        };
+        compact_history(
+            provider,
+            &model,
+            history,
+            &EventSender::new(raw_tx, 0),
+            &test_hooks(&registry, None, &model, &cancel),
+            &config,
+            &CompactSteer::manual(),
+            carry_len,
+            RetryPolicy::default(),
+            &RunLedger::default(),
+        )
+        .await
+    }
+
+    fn texts(history: &History) -> Vec<Option<&str>> {
+        history
+            .as_slice()
+            .iter()
+            .map(Message::first_text_content)
+            .collect()
+    }
+
+    /// The mock holds no responses, so a summary request would panic.
+    #[tokio::test]
+    async fn a_layer_result_replaces_the_summarized_part() {
+        let provider = MockProvider::new(Vec::new());
+        let mut history = History::new(vec![
+            Message::user(KEPT_TEXT.into()),
+            Message::user(CARRIED.into()),
+        ]);
+
+        let compacted = compact_with_layer(&provider, &mut history, 1, |_| {
+            Box::pin(ready(Some(layer_answer())))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(compacted.plugin.as_deref(), Some(LAYER_PLUGIN));
+        assert_eq!(
+            compacted.lead,
+            layer_answer().result.messages.len() + 1,
+            "the result, then POST"
+        );
+        assert_eq!(
+            texts(&history),
+            [Some(LAYER_TEXT), Some(POST), Some(CARRIED)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_chain_reuses_the_served_summary() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let compacted = compact_with_layer(
+            &provider,
+            &mut history,
+            0,
+            serve_then_fail(SummaryInputs::default),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert_eq!(compacted.plugin, None);
+        assert_eq!(
+            texts(&history),
+            [Some(SUMMARY_QUESTION), Some("response"), Some(POST)]
+        );
+    }
+
+    /// The mock holds one response, so a second request would panic.
+    #[tokio::test]
+    async fn a_failed_summary_is_not_requested_twice() {
+        let provider = MockProvider::new(vec![Err(AgentError::api(
+            NOT_FOUND_STATUS,
+            SUMMARY_FAILURE,
+        ))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let result = compact_with_layer(
+            &provider,
+            &mut history,
+            0,
+            serve_then_fail(SummaryInputs::default),
+        )
+        .await;
+
+        let err = result.err().unwrap().to_string();
+        assert!(err.contains(SUMMARY_FAILURE), "{err}");
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert_eq!(texts(&history), [Some(KEPT_TEXT)]);
+    }
+
+    #[test_case(
+        || SummaryInputs { system: Some(LAYER_TEXT.into()), ..Default::default() },
+        |_, system| assert_eq!(system, LAYER_TEXT)
+        ; "system"
+    )]
+    #[test_case(
+        || SummaryInputs {
+            prompt: Some(LAYER_TEXT.into()),
+            instructions: Some(LAYER_EXTRA.into()),
+            ..Default::default()
+        },
+        |sent, _| assert_eq!(
+            sent.last().unwrap().first_text_content(),
+            Some(format!("{LAYER_TEXT}{ADDITIONAL_INSTRUCTIONS}{LAYER_EXTRA}").as_str())
+        )
+        ; "instructions_follow_the_prompt"
+    )]
+    #[test_case(
+        || SummaryInputs { input: Some(vec![Message::user(LAYER_TEXT.into())]), ..Default::default() },
+        |sent, _| {
+            assert_eq!(sent[0].first_text_content(), Some(LAYER_TEXT));
+            assert_eq!(sent.len(), 2, "{LAYER_INPUT_MSG}");
+        }
+        ; "input"
+    )]
+    #[tokio::test]
+    async fn layer_inputs_reach_the_summarizer(
+        inputs: fn() -> SummaryInputs,
+        check: fn(&[Message], &str),
+    ) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        compact_with_layer(&provider, &mut history, 0, serve_then_fail(inputs))
+            .await
+            .unwrap();
+
+        check(
+            &provider.requests.lock().unwrap()[0],
+            &provider.systems.lock().unwrap()[0],
+        );
+    }
+
+    /// The layer answers nothing at once, as one failing before or right after
+    /// `prev` does. The host summarizes with whatever the layer asked for.
+    #[test_case(false, FALLBACK_SYSTEM ; "door_left_shut")]
+    #[test_case(true, LAYER_TEXT ; "door_opened_then_torn")]
+    #[tokio::test]
+    async fn an_unserved_chain_falls_back_to_the_host_summary(open: bool, system: &str) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let compacted = compact_with_layer(&provider, &mut history, 0, move |req| {
+            if open {
+                let _ = req.door.open(SummaryInputs {
+                    system: Some(LAYER_TEXT.into()),
+                    ..Default::default()
+                });
+            }
+            Box::pin(ready(None))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(compacted.plugin, None);
+        assert_eq!(*provider.systems.lock().unwrap(), [system]);
+    }
+
+    /// The mock holds no responses, so a summary request would panic.
+    #[tokio::test]
+    async fn esc_during_the_chain_cancels() {
+        let provider = MockProvider::new(Vec::new());
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+        let (trigger, cancel) = CancelToken::new();
+        let fire = trigger.handle();
+        let registry = ToolRegistry::new();
+        script_compact(&registry, move |_| {
+            fire.fire();
+            Box::pin(pending())
+        });
+
+        let (result, _) = compact_events(
+            &provider,
+            &mut history,
+            &RunLedger::default(),
+            &cancel,
+            &bare_context(),
+            &registry,
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), DoneReason::Cancelled);
+        assert_eq!(texts(&history), [Some(KEPT_TEXT)]);
+    }
+
+    #[test_case(None, SUMMARY_PAIR_LEN ; "after_compaction")]
+    #[test_case(Some(1), 0 ; "clamped_to_the_summarized_part")]
+    #[tokio::test]
+    async fn previous_spans_the_last_result(rewind_to: Option<usize>, expected: usize) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+        summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &AgentConfig::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+        if let Some(len) = rewind_to {
+            history.truncate(len);
+        }
+        let seen = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&seen);
+
+        compact_with_layer(&provider, &mut history, 0, move |req| {
+            *captured.lock().unwrap() = Some(req.previous);
+            Box::pin(ready(Some(layer_answer())))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(expected));
     }
 
     #[tokio::test]

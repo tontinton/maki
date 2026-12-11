@@ -138,10 +138,7 @@ impl Transcript {
             .as_deref()
             .map(StoredThinking::parse_setting)
             .transpose()?;
-        validate(&self.messages)?;
-        let mut messages = self.messages;
-        sanitize_restored(&mut messages);
-        strip_thinking(&mut messages);
+        let messages = check_messages(self.messages)?;
 
         if !messages.is_empty() {
             base.meta.yolo = None;
@@ -228,6 +225,15 @@ impl Serialize for SessionExport {
         }
         .serialize(serializer)
     }
+}
+
+/// What [`Transcript::into_session`] repairs and refuses, for any message
+/// list a plugin hands over.
+pub fn check_messages(mut messages: Vec<Message>) -> Result<Vec<Message>, TranscriptError> {
+    validate(&messages)?;
+    sanitize_restored(&mut messages);
+    strip_thinking(&mut messages);
+    Ok(messages)
 }
 
 fn validate(messages: &[Message]) -> Result<(), TranscriptError> {

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use maki_agent::agent::{SessionExport, live_header, live_history, live_snapshot};
+use maki_agent::agent::{SessionExport, check_messages, live_header, live_history, live_snapshot};
 use maki_agent::session::{StoredSession, store_new};
 use maki_agent::{SessionMailbox, Transcript};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -19,7 +19,7 @@ use maki_storage::id::MakiId;
 use maki_storage::paths::session_data_dir;
 use maki_storage::sessions::ArchiveWindow;
 use mlua::{IntoLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
-use serde_json::{Map, Value as JsonValue};
+use serde_json::{Map, Value as JsonValue, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::{spawn_blocking, yield_now};
 
@@ -50,7 +50,7 @@ const EMPTY_ARRAY_ERR: &str =
 /// Tables built between two yields, so a long history never holds the
 /// shared Lua thread near its budget.
 const MESSAGES_PER_YIELD: usize = 256;
-const MESSAGES_KEY: &str = "messages";
+pub(crate) const MESSAGES_KEY: &str = "messages";
 const CONTENT_KEY: &str = "content";
 const SOURCE_KEY: &str = "source";
 const TYPE_KEY: &str = "type";
@@ -358,7 +358,7 @@ fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
 }
 
 /// Tagged as an array, so an empty history still encodes as `[]`.
-async fn messages_table(lua: &Lua, messages: &[Message]) -> LuaResult<Table> {
+pub(crate) async fn messages_table(lua: &Lua, messages: &[Message]) -> LuaResult<Table> {
     let out = lua.create_table_with_capacity(messages.len(), 0)?;
     for (index, message) in messages.iter().enumerate() {
         if index > 0 && index % MESSAGES_PER_YIELD == 0 {
@@ -967,6 +967,25 @@ async fn messages_json(lua: &Lua, messages: &Table) -> LuaResult<Result<JsonValu
         out.push(lua_to_json(lua, &message)?);
     }
     Ok(Ok(JsonValue::Array(out)))
+}
+
+/// {messages} as `maki.session.new` takes them: read, repaired and refused
+/// the same way, errors located like `messages[3].content[0]: ...`.
+pub(crate) async fn checked_messages(
+    lua: &Lua,
+    messages: &Table,
+) -> LuaResult<Result<Vec<Message>, String>> {
+    let json = match messages_json(lua, messages).await? {
+        Ok(json) => json,
+        Err(e) => return Ok(Err(e)),
+    };
+    spawn_blocking(move || {
+        let doc = json!({ MESSAGES_KEY: json });
+        let transcript = serde_json::from_value::<Transcript>(doc).map_err(|e| e.to_string())?;
+        check_messages(transcript.messages).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(mlua::Error::external)
 }
 
 /// Exactly the export document's fields. The run options stay behind.

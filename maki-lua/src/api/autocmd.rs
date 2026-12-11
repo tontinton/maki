@@ -303,7 +303,8 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 ///   trigger time.
 /// - `"CompactionDone"`: `data.context_size_before`,
 ///   `data.context_size_after`, `data.context_window`, and `data.summary`,
-///   the text that replaced the history.
+///   the text that replaced the history. `data.plugin` names the plugin
+///   whose `agent.compact` layer wrote the result, absent for maki's own.
 /// - `"PlanReady"`: `data.path`, the absolute path of the plan file shown
 ///   for review. Fires each time a changed plan is shown, see
 ///   `maki.plan.read`. Plan state is per session, so pass `data.session_id`

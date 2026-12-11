@@ -2156,6 +2156,11 @@ where
         }
         Arc::make_mut(&mut self.messages).truncate(len);
         self.sealed_by = SealedBy::Rewind;
+        if let Some(frame) = self.frame.as_ref().filter(|f| f.compaction_lead > len) {
+            let mut frame = StoredFrame::clone(frame);
+            frame.compaction_lead = 0;
+            self.set_frame(Some(Arc::new(frame)));
+        }
         self.rewrite_messages();
     }
 
@@ -2709,6 +2714,7 @@ mod tests {
     const FRAME_TAG: &str = r#""t":"frame""#;
     const FRAME_SYSTEM: &str = "system";
     const NEXT_FRAME_SYSTEM: &str = "system after compaction";
+    const COMPACTION_LEAD: usize = 2;
     const LATE_MCP_TOOLS: [&str; 3] = ["github__search", "linear__issue", "sentry__events"];
     const TYPED_PROMPT: &str = "fix the login bug";
     const REWRITTEN_PROMPT: &str = "memories: the login uses OAuth. fix the login bug";
@@ -3442,6 +3448,41 @@ mod tests {
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_eq!(loaded.frame(), next.as_ref());
+        assert_same_session(&loaded, &session);
+    }
+
+    fn compacted_session() -> TestSession {
+        let mut session: TestSession = Session::new("m", "/project");
+        for i in 0..=COMPACTION_LEAD {
+            session.push_message(user_message(&format!("msg-{i}")));
+        }
+        let mut frame = frame_with_system(FRAME_SYSTEM);
+        frame.compaction_lead = COMPACTION_LEAD;
+        session.set_frame(Some(Arc::new(frame)));
+        session
+    }
+
+    /// A rewind into the last compaction's result leaves no whole summary to
+    /// hand the next one.
+    #[test_case(COMPACTION_LEAD - 1, 0               ; "below_clears_it")]
+    #[test_case(COMPACTION_LEAD, COMPACTION_LEAD     ; "at_keeps_it")]
+    fn truncating_below_the_compaction_lead_clears_it(len: usize, expected: usize) {
+        let mut session = compacted_session();
+        session.truncate_messages(len);
+        assert_eq!(session.frame().unwrap().compaction_lead, expected);
+    }
+
+    #[test]
+    fn compaction_lead_survives_a_reload() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = compacted_session();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        session.push_message(assistant_message("reply"));
+        write_through(&mut log, dir, &session);
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.frame().unwrap().compaction_lead, COMPACTION_LEAD);
         assert_same_session(&loaded, &session);
     }
 

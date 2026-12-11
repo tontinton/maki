@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_int};
 use std::fmt::Display;
-use std::future::{Future, pending, poll_fn};
+use std::future::{Future, pending, poll_fn, ready};
 use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
@@ -65,8 +66,8 @@ use crate::api::plan::{
     install_row_handlers, row_handler_opts, rows_from_table, rows_to_table,
 };
 use crate::api::slot::{
-    ChainObserver, LayerCost, LayeredTools, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
-    PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
+    LayerCost, LayeredTools, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT,
+    SlotLayer, SlotStore, chain_check, layer_plugins, run_host_chain, run_host_chain_with,
 };
 use crate::api::tool::{
     DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply, resolve_rules,
@@ -85,8 +86,10 @@ use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::setup::ConfigStore;
 use crate::api::{Owner, create_maki_global};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind, MovedEnd};
+use crate::compact::{CompactRun, run_compact};
 use crate::docs_render;
 use crate::error::PluginError;
+use crate::hook::AGENT_SLOT_COST;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
 use crate::key_lint::KeyLint;
 use crate::loader::{EventHandle, bundled_source};
@@ -546,6 +549,12 @@ pub enum Request {
     RunPrompt {
         run: PromptRun,
         reply: oneshot::Sender<Option<LayerAnswer>>,
+    },
+    /// The `agent.compact` chain, sent only when it has layers. Holds no
+    /// drain slot, so a reload never waits out a summary.
+    RunCompact {
+        run: CompactRun,
+        reply: oneshot::Sender<Option<CompactAnswer>>,
     },
     ClearPlugin {
         plugin: Arc<str>,
@@ -5316,10 +5325,11 @@ async fn plan_form_rows(
     // table cannot say on its own.
     let owners: Arc<Mutex<RowOwners>> = Arc::default();
     let observer = Arc::clone(&owners);
-    let observe: ChainObserver = Arc::new(move |plugin: &Arc<str>, values: &MultiValue| {
+    let observe = chain_check(move |_, plugin, values| {
         if let Some(LuaValue::Table(table)) = values.iter().next() {
             observer.lock().expect("row owners").observe(plugin, table);
         }
+        Box::pin(ready(true))
     });
     let answered =
         match lua.create_function(move |lua, _: MultiValue| rows_to_table(lua, &host_rows)) {
@@ -5538,14 +5548,14 @@ async fn run_prompt(
     // return a given table is the one that decided.
     let decided = Arc::new(Mutex::new(None::<(Table, Arc<str>)>));
     let observer = Arc::clone(&decided);
-    let observe: ChainObserver = Arc::new(move |plugin: &Arc<str>, values: &MultiValue| {
-        let Some(LuaValue::Table(table)) = values.iter().next() else {
-            return;
-        };
-        let mut decided = observer.lock().expect("prompt decider");
-        if decided.as_ref().is_none_or(|(seen, _)| seen != table) {
-            *decided = Some((table.clone(), Arc::clone(plugin)));
+    let observe = chain_check(move |_, plugin, values| {
+        if let Some(LuaValue::Table(table)) = values.iter().next() {
+            let mut decided = observer.lock().expect("prompt decider");
+            if decided.as_ref().is_none_or(|(seen, _)| seen != table) {
+                *decided = Some((table.clone(), Arc::clone(plugin)));
+            }
         }
+        Box::pin(ready(true))
     });
     let allow_layer = layer_delegation(lua, plugins, cost);
     let names = [slot];
@@ -6235,6 +6245,22 @@ pub fn spawn(
                                 let _ = reply.send(answer);
                             });
                         }
+                        Request::RunCompact { run, reply } => {
+                            let lua = rt.lua.clone();
+                            let plugins = Rc::clone(&rt.plugins);
+                            let gate = Rc::clone(&gate);
+                            spawn_local(async move {
+                                let _paced = GateGuard::new(&gate, None, None);
+                                let allow_layer =
+                                    layer_delegation(&lua, &plugins, AGENT_SLOT_COST);
+                                let chain = run_compact(&lua, &allow_layer, run.req, run.call);
+                                let answer = run_abandonable(&lua, run.cancel, None, chain)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let _ = reply.send(answer);
+                            });
+                        }
                         Request::RunInitLua {
                             source,
                             scope,
@@ -6426,6 +6452,7 @@ mod tests {
     use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
     use futures::FutureExt;
+    use maki_agent::agent::SummaryDoor;
     use maki_agent::cancel::CancelTrigger;
     use std::future::poll_fn;
     use std::iter;
@@ -6550,6 +6577,7 @@ mod tests {
         Waiting,
         HighlightWait,
         Painter,
+        SummaryDoor,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6576,6 +6604,7 @@ mod tests {
     #[test_case(LuaOwned::Waiting ; "waiting")]
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
     #[test_case(LuaOwned::Painter ; "painter")]
+    #[test_case(LuaOwned::SummaryDoor ; "summary_door")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6691,6 +6720,16 @@ mod tests {
                 assert!(
                     lock_cell(&handle).live_deadline().is_some(),
                     "the deadline must run again"
+                );
+            }
+            LuaOwned::SummaryDoor => {
+                let (door, mut calls) = SummaryDoor::new();
+
+                drop_in_collector(&lua, door);
+
+                assert!(
+                    matches!(calls.try_recv(), Err(TryRecvError::Closed)),
+                    "the agent's wait must end"
                 );
             }
         }
