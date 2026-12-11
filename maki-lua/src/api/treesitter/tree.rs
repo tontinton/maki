@@ -43,7 +43,7 @@ lua_class! {
     /// Call `:root()` to get the root node and start traversing.
     ///
     /// ```lua
-    /// local trees = parser:parse()
+    /// local trees = assert(parser:parse())
     /// local root = trees[1]:root()
     /// ```
     "maki.treesitter.Tree" => LuaTree, DOCS [root, copy]

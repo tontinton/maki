@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -66,10 +67,14 @@ fn normalize_abs_path(abs: &Path) -> PathBuf {
 /// it to Win32 filesystem APIs if the path exceeds 260 characters (the
 /// `\\?\` prefix is what bypasses that limit).
 pub fn canonicalize_clean(path: &Path) -> PathBuf {
-    match fs::canonicalize(path) {
-        Ok(canon) => strip_windows_extended_prefix(&canon),
-        Err(_) => normalize_path(path),
-    }
+    canonicalize_strict(path).unwrap_or_else(|_| normalize_path(path))
+}
+
+/// Like [`canonicalize_clean`], for a path that must exist: a path that
+/// doesn't resolve is an error instead of a lexical guess. Both strip `\\?\`
+/// the same way, so their outputs compare equal.
+pub fn canonicalize_strict(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(|canon| strip_windows_extended_prefix(&canon))
 }
 
 /// Canonicalize a path by resolving each component left-to-right through

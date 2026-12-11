@@ -1,7 +1,7 @@
 //! Global package declarations and read-only package state.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use maki_lua_macro::{lua_fn, lua_table};
@@ -22,6 +22,8 @@ const AFTER_LOAD: &str = "packages have already been loaded";
 /// not a preference to resolve silently.
 const ALREADY_DECLARED: &str = "is already declared";
 const LOCKFILE_UNREADABLE_ERR: &str = "pack.get: pack lockfile is unreadable";
+pub const NO_PACK_DIR_ERR: &str = "this plugin was not loaded from a directory";
+pub const PACK_PATH_ESCAPE_ERR: &str = "pack paths must be relative and stay inside the pack";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadMode {
@@ -407,8 +409,33 @@ pub(crate) fn spec_to_lua(
     Ok(table)
 }
 
-pub(crate) fn create_pack_read_table(lua: &Lua) -> LuaResult<Table> {
+/// Resolves {rel} against the directory this plugin was loaded from, so a
+/// package can name its own files, like a grammar for
+/// `maki.treesitter.language.add`. The file does not have to exist.
+///
+/// @param rel string Path inside the package, e.g. `"grammars/haskell.wasm"`.
+/// @return (string|nil, string|nil) Absolute path, or nil and an error when
+///   this plugin has no directory or {rel} is absolute or contains `..`.
+/// @example
+/// local grammar = assert(maki.pack.path("grammars/haskell.wasm"))
+#[lua_fn]
+fn path(_lua: &Lua, #[ctx] pack_dir: Option<Arc<Path>>, rel: String) -> LuaResult<Pair<String>> {
+    let Some(dir) = pack_dir else {
+        return Ok(err_pair(NO_PACK_DIR_ERR));
+    };
+    let rel = Path::new(&rel);
+    let stays_inside = rel
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !stays_inside {
+        return Ok(err_pair(PACK_PATH_ESCAPE_ERR));
+    }
+    Ok((Some(dir.join(rel).display().to_string()), None))
+}
+
+pub(crate) fn create_pack_read_table(lua: &Lua, pack_dir: Option<Arc<Path>>) -> LuaResult<Table> {
     let table = lua.create_table()?;
+    path__register(&table, lua, pack_dir)?;
     table.set(
         "add",
         lua.create_function(|_, _: MultiValue| -> LuaResult<()> {
@@ -429,10 +456,10 @@ pub(crate) fn create_pack_read_table(lua: &Lua) -> LuaResult<Table> {
 lua_table! {
     /// Declare global packages and inspect package state.
     ///
-    /// `add` is available only in the global `init.lua`. `get` is read-only
-    /// and is available in project config and packages.
-    "maki.pack" => pub(crate) fn create_pack_table(), DOCS [
-        add, get,
+    /// `add` is available only in the global `init.lua`. `get` and `path` are
+    /// read-only and are available in project config and packages.
+    "maki.pack" => pub(crate) fn create_pack_table(pack_dir: Option<Arc<Path>>), DOCS [
+        add, get, path(pack_dir),
     ]
 }
 
@@ -455,7 +482,7 @@ mod tests {
     }
 
     fn add_fn(lua: &Lua) -> mlua::Function {
-        create_pack_table(lua).unwrap().get("add").unwrap()
+        create_pack_table(lua, None).unwrap().get("add").unwrap()
     }
 
     #[test]
@@ -593,7 +620,7 @@ mod tests {
     #[test]
     fn package_mutation_is_not_exposed_as_a_startup_lua_api() {
         let lua = Lua::new();
-        let pack = create_pack_table(&lua).unwrap();
+        let pack = create_pack_table(&lua, None).unwrap();
 
         assert!(pack.get::<Option<LuaValue>>("update").unwrap().is_none());
         assert!(pack.get::<Option<LuaValue>>("del").unwrap().is_none());

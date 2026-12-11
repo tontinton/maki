@@ -93,7 +93,10 @@ jobs:
             zig_target: x86_64-netbsd.10.1
             toolchain: stable
             std: precompiled
-            best_effort: false
+            # tree-sitter 0.27's `wasm` feature pins wasmtime 48, which does not
+            # build on NetBSD (bytecodealliance/wasmtime#14991). Back to false
+            # once tree-sitter moves to wasmtime 51+, which has the fix.
+            best_effort: true
           - target: aarch64-unknown-netbsd
             zig_target: aarch64-netbsd.10.1
             toolchain: nightly

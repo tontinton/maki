@@ -47,6 +47,8 @@ const MARKDOWN_INLINE_SPOTS: &str = r#"([(inline) (pipe_table_cell)] @injection.
 /// deep.
 const MAX_INJECTION_DEPTH: usize = 4;
 const WILDCARD_PARENT: &str = "(_ ";
+const MARKDOWN: &str = "markdown";
+const MARKDOWN_INLINE: &str = "markdown_inline";
 
 pub(crate) const UNKNOWN_LANG_ERR: &str = "unknown language";
 pub(crate) const BAD_QUERY_ERR: &str = "bad query";
@@ -238,7 +240,7 @@ pub(crate) fn parse_syntax(tbl: &Table) -> LuaResult<Result<SyntaxRule, String>>
 }
 
 fn language(name: &str) -> Result<Language, String> {
-    Language::from_name(name).ok_or_else(|| format!("{UNKNOWN_LANG_ERR} {name:?}"))
+    Language::built_in(name).ok_or_else(|| format!("{UNKNOWN_LANG_ERR} {name:?}"))
 }
 
 impl SyntaxRule {
@@ -267,11 +269,11 @@ impl SyntaxRule {
         if let Some(name) = templates.keys().find(|name| !used.contains(name)) {
             return Err(format!("captures.{name} {NO_CAPTURE_ERR}"));
         }
-        let inline_spots = (root == Language::Markdown
-            && built.iter().any(|q| q.lang == Language::MarkdownInline))
+        let inline_spots = (root.name() == MARKDOWN
+            && built.iter().any(|q| q.lang.name() == MARKDOWN_INLINE))
         .then(|| {
             RuleQuery::new(
-                root,
+                root.clone(),
                 MARKDOWN_INLINE_SPOTS,
                 0,
                 &HashMap::new(),
@@ -319,7 +321,7 @@ impl SyntaxRule {
         });
         let mut parser = Parser::new();
         let parsed = parser
-            .set_language(&self.lang.ts_language())
+            .set_language(self.lang.ts())
             .ok()
             .and_then(|()| parser.parse(text, last.as_ref().map(|(_, _, edited)| edited)));
         let Some(parsed) = parsed else {
@@ -362,8 +364,10 @@ impl SyntaxRule {
         changed
     }
 
-    fn query_for(&self, lang: Language) -> Option<&RuleQuery> {
-        self.queries.iter().find(|query| query.lang == lang)
+    fn query_for(&self, lang: &Language) -> Option<&RuleQuery> {
+        self.queries
+            .iter()
+            .find(|query| query.lang.ts() == lang.ts())
     }
 }
 
@@ -376,7 +380,7 @@ impl RuleQuery {
         used: &mut Vec<String>,
     ) -> Result<Self, String> {
         let compile = |source: &str| {
-            Query::new(&lang.ts_language(), source).map_err(|e| format!("{BAD_QUERY_ERR}: {e}"))
+            Query::new(lang.ts(), source).map_err(|e| format!("{BAD_QUERY_ERR}: {e}"))
         };
         let mut query = compile(source)?;
         let rooted = rooted_source(&query, source);
@@ -528,12 +532,13 @@ impl Run<'_> {
         users: isize,
     ) -> Vec<SyntaxMark> {
         let mut found = Found::default();
-        self.find(root, text, self.rule.lang, 0, dirty, &mut found);
+        let rule = self.rule;
+        self.find(root, text, &rule.lang, 0, dirty, &mut found);
         let mut marks = found.marks;
         for (lang, ranges) in found.injections {
-            let key = region_key(text, lang, &ranges);
+            let key = region_key(text, &lang, &ranges);
             if !self.regions.contains_key(&key) {
-                let marks = self.region(text, lang, &ranges, 0).into();
+                let marks = self.region(text, &lang, &ranges, 0).into();
                 self.regions.insert(key, Region { marks, users: 0 });
             }
             let region = self.regions.get_mut(&key).expect("inserted above");
@@ -556,7 +561,7 @@ impl Run<'_> {
         &mut self,
         root: Node,
         text: &str,
-        lang: Language,
+        lang: &Language,
         depth: usize,
         dirty: Option<&RangeInclusive<usize>>,
         found: &mut Found,
@@ -580,7 +585,7 @@ impl Run<'_> {
         &mut self,
         node: Node,
         text: &str,
-        lang: Language,
+        lang: &Language,
         depth: usize,
         only_here: bool,
         found: &mut Found,
@@ -589,7 +594,7 @@ impl Run<'_> {
         let spots = rule
             .inline_spots
             .as_ref()
-            .filter(|_| lang == Language::Markdown);
+            .filter(|_| lang.name() == MARKDOWN);
         let mut cursor = QueryCursor::new();
         cursor.set_max_start_depth(only_here.then_some(0));
         for query in rule.query_for(lang).into_iter().chain(spots) {
@@ -632,8 +637,8 @@ impl Run<'_> {
                     let Some(name) = query.content_lang(m, text) else {
                         continue;
                     };
-                    let parsed = Language::from_name(name)
-                        .filter(|lang| self.rule.query_for(*lang).is_some())
+                    let parsed = Language::built_in(name)
+                        .filter(|lang| self.rule.query_for(lang).is_some())
                         .filter(|_| depth < MAX_INJECTION_DEPTH);
                     let decoration = match parsed {
                         Some(lang) => {
@@ -667,11 +672,11 @@ impl Run<'_> {
     fn region(
         &mut self,
         text: &str,
-        lang: Language,
+        lang: &Language,
         ranges: &[TsRange],
         depth: usize,
     ) -> Vec<SyntaxMark> {
-        let ready = self.parser.set_language(&lang.ts_language()).is_ok()
+        let ready = self.parser.set_language(lang.ts()).is_ok()
             && self.parser.set_included_ranges(ranges).is_ok();
         let tree = ready.then(|| self.parser.parse(text, None)).flatten();
         let _ = self.parser.set_included_ranges(&[]);
@@ -682,7 +687,7 @@ impl Run<'_> {
         let mut marks = found.marks;
         for (lang, ranges) in found.injections {
             let start = ranges[0].start_byte;
-            let nested = self.region(text, lang, &ranges, depth + 1);
+            let nested = self.region(text, &lang, &ranges, depth + 1);
             marks.extend(nested.iter().map(|mark| moved(mark, start)));
         }
         let start = ranges[0].start_byte;
@@ -868,10 +873,10 @@ fn content_ranges(node: Node) -> Vec<TsRange> {
 
 /// Everything the marks of an injected region depend on: its language and
 /// its text with the holes the outer tree cut into it.
-fn region_key(text: &str, lang: Language, ranges: &[TsRange]) -> u64 {
+fn region_key(text: &str, lang: &Language, ranges: &[TsRange]) -> u64 {
     let start = ranges[0].start_byte;
     let mut hasher = DefaultHasher::new();
-    (lang as usize).hash(&mut hasher);
+    lang.hash(&mut hasher);
     for range in ranges {
         (
             range.start_byte - start,
