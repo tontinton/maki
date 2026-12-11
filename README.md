@@ -47,7 +47,7 @@ The whole conversation is re-sent to the model on every turn, so anything that l
 * Fuzzy search with Ctrl-F.
 * Attach images in prompts, rendered inline in terminals that support it.
 * 33 themes, plus a `system` one that uses your terminal's own colors. Give it a light and a dark theme and it picks by your terminal's background.
-* Notifications when a turn ends or maki needs your answer (OSC 9, terminal bell, or a desktop notification).
+* Notifications when a turn ends or maki needs your answer (OSC 777, OSC 9, terminal bell, or a desktop notification).
 * Skills & MCPs (stdio or HTTP, with OAuth).
 * `/cd` to change dir.
 * `maki update` to get the latest release, `maki rollback` if it broke something.
