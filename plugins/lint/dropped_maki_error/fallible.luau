@@ -49,7 +49,6 @@ return {
   ["maki.net.listen_unix"] = true,
   ["maki.net.request"] = true,
   ["maki.pack.get"] = true,
-  ["maki.pack.path"] = true,
   ["maki.plan.read"] = true,
   ["maki.provider.auth.clear"] = true,
   ["maki.provider.auth.get"] = true,

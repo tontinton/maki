@@ -46,6 +46,14 @@
       datasourceTemplate: 'custom.copilot-api-version',
       versioningTemplate: 'regex:^(?<major>\\d{4})-(?<minor>\\d{2})-(?<patch>\\d{2})$',
     },
+    {
+      customType: 'regex',
+      description: 'The CLI that builds the Wasm grammars, pinned to the tree-sitter crate version',
+      managerFilePatterns: ['/^plugins/languages/build\\.sh$/', '/^maki-lua/tests/fixtures/grammar/build\\.sh$/'],
+      matchStrings: ['tree-sitter-cli@(?<currentValue>\\d+\\.\\d+\\.\\d+)'],
+      depNameTemplate: 'tree-sitter-cli',
+      datasourceTemplate: 'npm',
+    },
   ],
   customDatasources: {
     'copilot-api-version': {
@@ -76,6 +84,11 @@
       matchManagers: ['cargo'],
       matchPackageNames: ['tree-sitter-*'],
       groupName: 'tree-sitter grammars',
+    },
+    {
+      description: 'tree-sitter links its own wasmtime and the CLI builds the grammars for its ABI, so they move together',
+      matchPackageNames: ['tree-sitter', 'wasmtime', 'wasmparser', 'tree-sitter-cli'],
+      groupName: 'tree-sitter and wasmtime',
     },
     {
       matchManagers: ['github-actions'],

@@ -108,7 +108,12 @@ main() {
             Linux)   os="unknown-linux-musl" ;;
             Darwin)  os="apple-darwin" ;;
             FreeBSD) os="unknown-freebsd" ;;
-            NetBSD)  os="unknown-netbsd" ;;
+            # release.yml builds NetBSD best effort, and that build fails until
+            # tree-sitter moves to wasmtime 51+. Older tags still ship it.
+            NetBSD)
+                os="unknown-netbsd"
+                [ -n "${1:-}" ] || err "no NetBSD build in the latest release, because wasmtime 48 does not build there (bytecodealliance/wasmtime#14991). Pass an older release tag to install that one."
+                ;;
             *) err "unsupported OS: $(uname -s)" ;;
         esac
 

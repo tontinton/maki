@@ -1,7 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::api::util::pair::{Pair, try_pair};
-use crate::grammar;
 use crate::language::Language;
 use maki_lua_macro::{lua_class, lua_fn};
 use mlua::{Function, Lua, Result as LuaResult, Table, UserDataRef, Value as LuaValue};
@@ -39,7 +38,7 @@ async fn parsed(this: UserDataRef<LuaLanguageTree>) -> Result<Arc<Tree>, String>
     let lang = this.lang.clone();
     let source = Arc::clone(&this.source);
     drop(this);
-    let tree = Arc::new(grammar::parse(&lang, source).await?);
+    let tree = Arc::new(lang.parse(source).await?);
     Ok(Arc::clone(cell.get_or_init(|| tree)))
 }
 

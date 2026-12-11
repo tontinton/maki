@@ -196,13 +196,8 @@ Return a compact overview of a source file: imports, type definitions, function 
       }
     end
 
-    local specs, resolve_err = indexer.resolve(languages, path)
-    if not specs then
-      return { llm_output = resolve_err, is_error = true }
-    end
-
     local max_file_size = opts.max_file_size_mb * 1024 * 1024
-    if meta and meta.size > max_file_size then
+    if meta.size > max_file_size then
       return {
         llm_output = "error: File too large ("
           .. meta.size
@@ -211,6 +206,11 @@ Return a compact overview of a source file: imports, type definitions, function 
           .. "). Use read with offset/limit instead.",
         is_error = true,
       }
+    end
+
+    local specs, resolve_err = indexer.resolve(languages, path)
+    if not specs then
+      return { llm_output = resolve_err, is_error = true }
     end
 
     local source, err = maki.fs.read(path)

@@ -15,7 +15,6 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use maki_providers::plugin::{DeclAuthority, keep_granted};
-use mlua::Lua;
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -32,7 +31,6 @@ use crate::api::util::command::{
 };
 use crate::background::BackgroundTasks;
 use crate::error::PluginError;
-use crate::grammar::grammar_file_name;
 use crate::pack::{DiscoveredPackage, Interaction};
 use crate::plugin_permissions::{
     MANIFEST_FILE, PluginPermissions, Requested, check_plugin_compatibility,
@@ -66,6 +64,7 @@ fn enter_test_runtime() -> Option<EnterGuard<'static>> {
 
 const PACK_STATE_UNAVAILABLE: &str = "could not read package state: plugin host stopped";
 const USER_PLUGIN: &str = "user";
+const LIB_PLUGIN: &str = "lib";
 pub const SKIPPED_PLUGIN_WARNING: &str = "skipping plugin lua";
 /// Tests assert on this exact text, so a wording tweak here updates them too.
 pub const PERMISSION_NAME_WARNING: &str = "inherits maki's permission rules for the builtin \
@@ -195,7 +194,7 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/view_image"),
     },
     BundledPlugin {
-        name: "lib",
+        name: LIB_PLUGIN,
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/lib"),
     },
     BundledPlugin {
@@ -261,61 +260,22 @@ fn bundled_permissions(plugin: &BundledPlugin) -> Result<PluginPermissions, Plug
         .map_err(|e| fail(e.to_string()))
 }
 
+pub(crate) fn lib_plugin() -> &'static BundledPlugin {
+    bundled_plugin(LIB_PLUGIN).expect("lib plugin bundled")
+}
+
 pub(crate) fn lib_dir() -> &'static Dir<'static> {
-    &bundled_plugin("lib").expect("lib plugin bundled").dir
+    &lib_plugin().dir
 }
 
 pub(crate) fn bundled_plugin(name: &str) -> Option<&'static BundledPlugin> {
     BUNDLED_PLUGINS.iter().find(|p| p.name == name)
 }
 
-/// The bundled plugins this host's config turned off, as `load_builtins` last
-/// saw them. Until it runs, as while `init.lua` loads, the config is not
-/// settled yet, so every bundled plugin counts as enabled.
-pub(crate) struct DisabledBuiltins(pub(crate) Vec<&'static str>);
-
-/// A grammar file and the bundled plugin it ships in.
-pub(crate) type ShippedGrammar = (&'static BundledPlugin, &'static File<'static>);
-
-/// The enabled bundled plugin that ships a grammar for `lang`, as a
-/// `<lang>.wasm` or `<lang>.wasm.zst` anywhere in its files, and that file.
-/// Such a name is that plugin's alone, the way a compiled-in one is maki's,
-/// so the winner never depends on what a session happened to parse first.
-/// A disabled plugin gives its names back, so a user pack can ship them.
-pub(crate) fn shipped_grammar(lua: &Lua, lang: &str) -> Option<ShippedGrammar> {
-    static OWNERS: LazyLock<HashMap<&'static str, ShippedGrammar>> = LazyLock::new(|| {
-        let mut owners = HashMap::new();
-        for plugin in BUNDLED_PLUGINS {
-            collect_grammar_owners(&plugin.dir, plugin, &mut owners);
-        }
-        owners
-    });
-    let (plugin, file) = OWNERS.get(lang).copied()?;
-    let disabled = lua
-        .app_data_ref::<DisabledBuiltins>()
-        .is_some_and(|disabled| disabled.0.contains(&plugin.name));
-    (!disabled).then_some((plugin, file))
-}
-
-fn collect_grammar_owners(
-    dir: &'static Dir<'static>,
-    plugin: &'static BundledPlugin,
-    owners: &mut HashMap<&'static str, ShippedGrammar>,
-) {
-    for file in dir.files() {
-        if let Some((lang, _)) = grammar_file_name(file.path()) {
-            owners.insert(lang, (plugin, file));
-        }
+impl BundledPlugin {
+    pub(crate) fn source(&self, rel_path: &str) -> Option<&'static str> {
+        self.dir.get_file(rel_path).and_then(File::contents_utf8)
     }
-    for sub in dir.dirs() {
-        collect_grammar_owners(sub, plugin, owners);
-    }
-}
-
-pub(crate) fn bundled_source(rel_path: &str) -> Option<&'static str> {
-    BUNDLED_PLUGINS
-        .iter()
-        .find_map(|p| p.dir.get_file(rel_path).and_then(File::contents_utf8))
 }
 
 /// A package's entrypoints: every `plugin/*.lua`, sorted by filename so load
@@ -584,14 +544,6 @@ impl PluginHost {
                 plugin: unknown.clone(),
             });
         }
-        let disabled = BUNDLED_PLUGINS
-            .iter()
-            .map(|p| p.name)
-            .filter(|name| !config.names.iter().any(|n| n == name))
-            .collect();
-        // Sent ahead of the loads on the same channel, so a package that loads
-        // later already sees which grammar names a disabled builtin gave back.
-        let _ = self.inner.tx.send(Request::DisableBuiltins(disabled));
         // `BUNDLED_PLUGINS` order, not `config.names` order, because a rule can
         // only name a registered tool, so whoever owns a tool loads before
         // whoever pre-approves it. `DEFAULT_BUILTINS` stays alphabetical for
@@ -805,6 +757,7 @@ impl PluginHost {
                 revision_guard: package.revision_guard.clone(),
                 package: true,
                 authority: DeclAuthority::ThirdParty,
+                also_requires: Vec::new(),
             },
             reply,
         })?
@@ -882,6 +835,7 @@ impl PluginHost {
                 revision_guard,
                 package: true,
                 authority: DeclAuthority::ThirdParty,
+                also_requires: Vec::new(),
             },
         )
     }
