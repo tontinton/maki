@@ -446,7 +446,9 @@ impl App {
     /// under it, and a new tab forks the prototype the process started with, so
     /// whoever takes a session has to state its answer in full, rules and yolo
     /// both, or it runs on what the last one was granted. A session that stored
-    /// no yolo falls back to `--yolo` and `always_yolo`.
+    /// no yolo falls back to `--yolo` and `always_yolo`. Which file those two
+    /// fields came from is storage's question: a session with its own
+    /// `<id>.perm.json` answers from it alone, and this funnel sees the result.
     pub(super) fn apply_stored_permissions(&self, meta: &SessionMeta) {
         self.permissions
             .load_session_rules(stored_to_rules(&meta.session_rules));

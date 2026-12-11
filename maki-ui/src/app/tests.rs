@@ -1,5 +1,6 @@
 use super::mouse::FLASH_COPIED;
 use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX};
+use super::session_state::rules_to_stored;
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
@@ -8151,6 +8152,28 @@ fn deleting_a_session_rule_persists_without_it() {
     drain_writer(app, writer);
     let loaded = AppSession::load(id, &dir).unwrap();
     assert!(loaded.meta.session_rules.is_empty());
+}
+
+/// The other direction of that round trip. An answer the user gave has to be
+/// where the next load looks for it, which is the session's own grant file: the
+/// snapshot the writer was handed no longer carries either field.
+#[test]
+fn a_granted_session_rule_persists_with_it() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    app.state
+        .session_mut()
+        .push_message(Message::user("hello".into()));
+    let rule = session_rule();
+    app.permissions.load_session_rules(vec![rule.clone()]);
+    app.permissions.set_session_yolo(Some(true));
+    let id = app.state.session.id;
+    app.checkpoint_now();
+    drain_writer(app, writer);
+
+    let loaded = AppSession::load(id, &dir).unwrap();
+
+    assert_eq!(loaded.meta.session_rules, rules_to_stored(&[rule]));
+    assert_eq!(loaded.meta.yolo, Some(true));
 }
 
 /// An "always" answer saves the rule in the file *and* for the session, and a

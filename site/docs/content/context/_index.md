@@ -208,11 +208,14 @@ A session's live files sit under `sessions/` in the [state directory](/docs/conf
 ```text
 sessions/<session-id>.jsonl                 the turns, one record per line
 sessions/<session-id>.meta.json             title, draft, usage, and the task list
+sessions/<session-id>.perm.json             what this session may do without asking
 sessions/data/<session-id>/subagents/<tool-call>.jsonl
                                             one task's transcript and its tool output
 ```
 
 A task's transcript lives only in its own file, so a long task never grows the main log. The `subagents` name is reserved for those transcripts, so the plugin data a plugin keeps under `data/<session-id>/<plugin>/` cannot land in the same directory. The meta file is what a resume reads for the first three, and it wins over the log's own copy of those fields whenever it is the newer of the two.
+
+The grant file is separate so that you can protect policy without protecting the transcript beside it. Once a session has one, its allow answers come from that file alone, and older copies of them inside the log or the meta file are ignored. Deleting it leaves the session back at asking, and a grant file that does not parse grants nothing. A session that predates the file gets one at its first save. So does a session imported from a [transcript](/docs/cli/#export-and-import), which carries conversation and no permissions.
 
 Compaction replaces the older turns with the summary, and a rewind cuts the turns after the one you picked. What they drop is not lost. Before the rewrite Maki parks the log it is replacing at `sessions/archive/<session-id>/<n>.jsonl`, next to a `<n>.meta` that says whether a compaction or a rewind sealed it. The highest number is the newest, and archives stay until you delete the session.
 

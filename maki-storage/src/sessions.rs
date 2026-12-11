@@ -46,6 +46,11 @@ const NEWER_LOG_FORMAT: &str = "written by a newer maki, log format";
 pub const SESSIONS_DIR: &str = "sessions";
 /// What a session's meta snapshot is called: `<id>.meta.json`, beside the log.
 const META_EXT: &str = "meta.json";
+/// What a session's standing grants are called: `<id>.perm.json`, beside the
+/// log. Its *existence* is the rule: a session that has it takes its grants
+/// from it and from no other file, so a sandbox can protect policy without
+/// protecting the transcript beside it. See [`SessionPerms`].
+const PERM_EXT: &str = "perm.json";
 /// Its staging name, so `with_extension` on `<id>.meta.json` yields
 /// `<id>.meta.json.tmp`.
 const TMP_EXT: &str = "json.tmp";
@@ -326,6 +331,11 @@ impl SessionClaim {
         meta_file_of(&jsonl_path(&self.0.dir, self.0.id))
     }
 
+    /// The grant file belonging to the log this claim writes.
+    fn perm_file(&self) -> PathBuf {
+        perm_file_of(&jsonl_path(&self.0.dir, self.0.id))
+    }
+
     /// Writes `session` the cheapest sound way: an append while the cursor this
     /// claim keeps still describes the file, a full rewrite otherwise. A rewrite
     /// that drops turns parks finished transcripts in cold storage, which is why
@@ -536,7 +546,12 @@ pub struct SessionMeta {
     /// and the name stays so their session files still load.
     #[serde(default)]
     pub plan_written: bool,
-    #[serde(default)]
+    /// Legacy carrier of a per-session rule list. Every save writes it to
+    /// `<id>.perm.json` and reads it back from there, so this only ever holds
+    /// what a meta written before that split left behind, which is what lets a
+    /// session that has no perm file yet keep its grants to its first save.
+    /// Never written into a meta again: see [`SessionPerms`].
+    #[serde(default, skip_serializing)]
     pub session_rules: Vec<StoredRule>,
     #[serde(default)]
     pub context_size: u32,
@@ -554,15 +569,41 @@ pub struct SessionMeta {
     pub fast: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workflow: bool,
-    /// `None` when the user never set yolo for this session, which is what
-    /// makes `--yolo` a property of the invocation rather than of the log.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy carrier of the session's yolo answer, read-only like
+    /// `session_rules` above: `None` here when the session has a perm file, and
+    /// what a pre-split meta held until the first save moved it. `None` also
+    /// when the user never set yolo, which is what makes `--yolo` a property of
+    /// the invocation rather than of the log.
+    #[serde(default, skip_serializing)]
     pub yolo: Option<bool>,
     /// Background tasks the model holds a receipt for and has not read the
     /// result of. Whatever is left here on resume died with the process that
     /// ran it, and the model is told so instead of waiting forever.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_background: Vec<String>,
+}
+
+/// What a session may do without asking: the per-session "allow" answers from
+/// the permission prompt and the yolo switch. `<id>.perm.json` beside the log
+/// is the one owner of both.
+///
+/// The ownership rule is the existence of that file, not its content: a session
+/// that has it takes its grants from it and from no other file, so the meta
+/// snapshot and the legacy inline meta records cannot deliver any, no matter
+/// which of them is newer. That is what makes the file worth protecting on its
+/// own: an attacker who can rewrite the transcript cannot widen what the
+/// session is allowed to do. A corrupt perm file reads as no grants rather
+/// than falling back to the older formats, which is the same direction: a
+/// damaged policy file must not revive what it replaced. Absence means
+/// not-yet-migrated, so a pre-split session still resumes with the grants its
+/// meta holds, and its first save writes this file and moves them out of the
+/// meta for good.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionPerms {
+    #[serde(default)]
+    pub session_rules: Vec<StoredRule>,
+    #[serde(default)]
+    pub yolo: Option<bool>,
 }
 
 /// Messages plus the token of the run they belong to. Comparing tokens tells
@@ -1103,6 +1144,10 @@ pub struct SessionLog {
     /// write no byte at all, and one whose draft or title moved overwrite the
     /// file instead of the log.
     saved_meta: Vec<u8>,
+    /// The perm file as last written, for the same reason: the grants moved out
+    /// of the meta, so a new "allow" answer is invisible to `saved_meta` and
+    /// has to be noticed on its own.
+    saved_perms: Vec<u8>,
     saved_frame: Option<Arc<StoredFrame>>,
 }
 
@@ -1766,6 +1811,7 @@ impl SessionLog {
             parked = seal_sub_files(&sub_dir, &archive_dir, session).parked;
         }
         let meta = meta_bytes(session)?;
+        let perms = perms_bytes(session)?;
 
         let mut tmp_file = File::create(&tmp).map_err(StorageError::from)?;
         let (subs, main_outs) = write_full_session(&mut tmp_file, session)?;
@@ -1789,9 +1835,12 @@ impl SessionLog {
         }
         fs::rename(&tmp, &path).map_err(StorageError::from)?;
         crate::sync_parent_dir(&path);
-        // The sidecar goes last, after the log it describes: a crash in
-        // between leaves the meta one save stale, which costs a draft or a
-        // usage number and never a turn.
+        // Grants before the meta, the meta last, after the log it describes: a
+        // crash between the two leaves the perm file holding what the session
+        // is allowed, and the older places either still holding the same values
+        // or holding none, which is what the perm file says anyway. The other
+        // order could lose a migrating session's grants for good.
+        write_whole_file(&perm_file_of(&path), &perms)?;
         write_whole_file(&meta_file_of(&path), &meta)?;
 
         if let Err(e) = remove_legacy_files(dir, session.id) {
@@ -1806,6 +1855,7 @@ impl SessionLog {
             session,
             file,
             meta,
+            perms,
             saved_subs,
             main_outs.into_iter().collect(),
         );
@@ -1891,7 +1941,8 @@ impl SessionLog {
         }
 
         let meta = meta_bytes(session)?;
-        if buf.is_empty() && meta == self.saved_meta {
+        let perms = perms_bytes(session)?;
+        if buf.is_empty() && meta == self.saved_meta && perms == self.saved_perms {
             return Ok(());
         }
 
@@ -1916,6 +1967,13 @@ impl SessionLog {
             self.saved_frame = session.frame.clone();
         }
 
+        // An unchanged grant list costs no byte. A changed one lands before
+        // the snapshot that no longer carries it, so a crash in between leaves
+        // the file that owns the grants correct.
+        if perms != self.saved_perms {
+            write_whole_file(&claim.perm_file(), &perms)?;
+            self.saved_perms = perms;
+        }
         // The log above went first: a crash before this rename leaves the meta
         // one save stale, never a meta describing content that is not there.
         write_whole_file(&claim.meta_file(), &meta)?;
@@ -2222,7 +2280,10 @@ impl SessionLog {
         prune_sub_files(&self.sub_dir, &self.saved_subs)?;
         self.saved_sub_rotations = session.sub_rotations.clone();
         let meta = meta_bytes(session)?;
+        let perms = perms_bytes(session)?;
+        write_whole_file(&perm_file_of(&path), &perms)?;
         write_whole_file(&meta_file_of(&path), &meta)?;
+        self.saved_perms = perms;
         self.saved_meta = meta;
         Ok(())
     }
@@ -2282,6 +2343,7 @@ impl SessionLog {
         session: &Session<M, U, T>,
         file: File,
         saved_meta: Vec<u8>,
+        saved_perms: Vec<u8>,
         saved_subs: HashMap<String, SubFile>,
         saved_outs: HashSet<String>,
     ) -> Self {
@@ -2301,6 +2363,7 @@ impl SessionLog {
             sealed_subs: sealed_ids(session),
             saved_sub_rotations: session.sub_rotations.clone(),
             saved_meta,
+            saved_perms,
             saved_frame: session.frame.clone(),
         }
     }
@@ -2484,9 +2547,27 @@ fn meta_file_of(log: &Path) -> PathBuf {
     log.with_extension(META_EXT)
 }
 
+/// `<id>.perm.json`, the grants beside the log. Written by every save that
+/// writes the meta sidecar, and read back in preference to it.
+fn perm_file_of(log: &Path) -> PathBuf {
+    log.with_extension(PERM_EXT)
+}
+
+/// The perm file's content for this state of the session. The two values ride
+/// the session's meta on the way here, which is what lets a pre-split session
+/// migrate: its load filled them from the older formats.
+fn perms_bytes<M, U, T>(session: &Session<M, U, T>) -> Result<Vec<u8>, SessionError> {
+    let perms = SessionPerms {
+        session_rules: session.meta.session_rules.clone(),
+        yolo: session.meta.yolo,
+    };
+    Ok(serde_json::to_vec(&perms).map_err(StorageError::from)?)
+}
+
 /// Writes a whole file the way a reader has to meet it: temp file in the same
-/// directory, fsync, rename, fsync the directory. Used for the meta sidecar and
-/// for a subagent transcript, both of which a rewrite replaces wholesale.
+/// directory, fsync, rename, fsync the directory. Used for the meta sidecar, the
+/// grant file and a subagent transcript, all of which a rewrite replaces
+/// wholesale.
 fn write_whole_file(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     let tmp = path.with_extension(TMP_EXT);
     let mut file = File::create(&tmp).map_err(StorageError::from)?;
@@ -3366,6 +3447,7 @@ where
     let _intern = crate::intern::Scope::enter();
     let mut session: Session<M, U, T> = load_jsonl(&data, &path.display().to_string())?;
     apply_meta_file(&mut session, path);
+    apply_perm_file(&mut session, path);
     session.title = normalize_title(&session.title);
     Ok(session)
 }
@@ -3529,6 +3611,43 @@ fn apply_meta_file<M, U: DeserializeOwned, T>(session: &mut Session<M, U, T>, lo
     }
 }
 
+/// The grants, from `<id>.perm.json` and from nowhere else, once that file
+/// exists. No recency contest here: the meta sidecar and the log's inline meta
+/// records stopped being able to say what a session may do the day the perm
+/// file first appeared beside them, so bytes they still carry are inert, newer
+/// or not. That is the security property the split buys, and it is what a
+/// sandbox has to protect to hold.
+///
+/// A perm file that does not parse reads as *no* grants, not as no perm file:
+/// absence means never-migrated, which is why absence may fall back to the
+/// older formats, while a damaged owner must not revive the grants it
+/// replaced. Default-deny on damage is the same direction an unreadable policy
+/// file takes everywhere else, and costs the user a re-ask, never a widening.
+///
+/// No perm file leaves the meta as the load left it, which is the pre-split
+/// answer: whatever the newer of the two older formats held. A session that
+/// never saw this split keeps resuming with its grants, and its first save
+/// writes this file and moves them out of the meta for good. An archived window
+/// has no such file beside it either, so a cold window reads the grants its own
+/// log carries, which nothing resumes from.
+fn apply_perm_file<M, U, T>(session: &mut Session<M, U, T>, log: &Path) {
+    let path = perm_file_of(log);
+    let Ok(data) = fs::read(&path) else { return };
+    let perms = match serde_json::from_slice::<SessionPerms>(&data) {
+        Ok(perms) => perms,
+        Err(e) => {
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "unreadable session permission file; treating the session as granted nothing",
+            );
+            SessionPerms::default()
+        }
+    };
+    session.meta.session_rules = perms.session_rules;
+    session.meta.yolo = perms.yolo;
+}
+
 // -- Session impl --
 
 impl<M, U, T> Session<M, U, T>
@@ -3664,7 +3783,9 @@ where
     /// The fork runs beside the original, so nothing the original still owns
     /// can be shared. Queued prompts stay behind, or both would run them. The
     /// plan is copied into a file of its own, or planning in one would write
-    /// over the other's.
+    /// over the other's. The grants ride along in memory and become the fork's
+    /// own `<id>.perm.json` at its first save: a copy of the conversation is
+    /// the same conversation, and the user said allow to it once.
     pub fn fork(mut self, id: MakiId, cwd: &str, storage: &StateDir) -> Result<Self, StorageError> {
         self.meta.queued_messages.clear();
         for sealed in sealed_ids(&self) {
@@ -4342,6 +4463,7 @@ where
         // Its removal counts for nothing: a sidecar nobody could delete must
         // not make a session look like it was still here.
         try_remove(&meta_file_of(&log))?;
+        try_remove(&perm_file_of(&log))?;
         removed |= remove_legacy_files(dir, id)?;
         // Backups and plugin data, not the session: failing to sweep them
         // must not fail a delete whose log is already gone, and their
@@ -4373,10 +4495,11 @@ mod tests {
         ARCHIVE_DIR, CURSOR_AHEAD, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, FALLBACK_SUBAGENT_NAME,
         FRAME_PREFIX, FRAME_TOMBSTONE, LOG_BEHIND, LOG_BLOATED, MAX_APPENDS, MAX_SUB_STEM,
         MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SUBAGENTS_DIR,
-        SUBFILES_CHANGED_UNDERNEATH, SealedBy, StoredSubagent, SubRecord, TAIL_BUF, generate_title,
-        is_jsonl, jsonl_path, load_cwd_index, lock_path, locks_dir, meta_file_of, next_epoch,
-        read_archive_meta, sub_archive_dir, sub_dir_in, sub_file_in, sub_file_name, sub_id_of_stem,
-        update_cwd_index, write_full_session,
+        SUBFILES_CHANGED_UNDERNEATH, SealedBy, SessionPerms, StoredEffect, StoredRule,
+        StoredSubagent, SubRecord, TAIL_BUF, generate_title, is_jsonl, jsonl_path, load_cwd_index,
+        lock_path, locks_dir, meta_file_of, next_epoch, perm_file_of, read_archive_meta,
+        sub_archive_dir, sub_dir_in, sub_file_in, sub_file_name, sub_id_of_stem, update_cwd_index,
+        write_full_session,
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
@@ -6653,6 +6776,244 @@ mod tests {
         let read = TestSession::read_only_from(session.id, dir).unwrap();
         assert_eq!(read.title, session.title);
         assert!(!meta_file_of(&path).exists());
+    }
+
+    // -- Session grants (`<id>.perm.json`) --
+
+    const GRANTED_TOOL: &str = "bash";
+    const INTRUDER_TOOL: &str = "rm -rf /";
+    const CORRUPT_PERM: &str = "{ not json";
+    /// How far ahead of our own save a foreign snapshot is stamped, far enough
+    /// to win the recency contest the grants are shielded from.
+    const INTRUDER_AHEAD: u64 = 60;
+
+    fn allow_rule(tool: &str) -> StoredRule {
+        StoredRule {
+            tool: tool.into(),
+            scope: None,
+            effect: StoredEffect::Allow,
+        }
+    }
+
+    fn read_perms(path: &Path) -> SessionPerms {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// A session holding one allow answer and a yolo switch.
+    fn granted_session(tool: &str) -> TestSession {
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.meta.session_rules = vec![allow_rule(tool)];
+        session.meta.yolo = Some(true);
+        session
+    }
+
+    /// The sidecar an older build, or whoever has write access to the session
+    /// directory, would leave behind: newer than the log, and saying something
+    /// else about what the session may do.
+    fn write_intruder_meta(log: &Path, tool: &str, updated_at: u64) {
+        fs::write(
+            meta_file_of(log),
+            format!(
+                r#"{{"title":"hijacked","token_usage":null,"updated_at":{updated_at},"session_rules":[{{"tool":"{tool}","effect":"allow"}}],"yolo":true}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A log from before the grants moved out of the meta: the inline `meta`
+    /// record holds them, and neither sidecar exists.
+    fn write_pre_split_log(path: &Path, id: MakiId, tool: &str, updated_at: u64) {
+        let header = json!({"t":"header","v":LOG_FORMAT_VERSION,"id":id,"model":"m","cwd":"/project","created_at":0});
+        let meta = json!({
+            "t": "meta",
+            "title": "pre-split",
+            "token_usage": null,
+            "updated_at": updated_at,
+            "session_rules": [{"tool": tool, "effect": "allow"}],
+            "yolo": true,
+        });
+        fs::write(path, format!("{header}\n{meta}\n")).unwrap();
+    }
+
+    /// Every session this build saves owns its grants from that save on, even
+    /// one that was never granted anything: an empty perm file is a statement
+    /// that nothing else speaks for them. This is what an imported session
+    /// lands on, since a transcript carries conversation and no authority.
+    #[test]
+    fn the_first_save_materializes_an_empty_perm_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let perm = perm_file_of(&jsonl_path(dir, session.id));
+        assert_eq!(read_perms(&perm), SessionPerms::default());
+    }
+
+    /// The migration: a session that predates the perm file still resumes with
+    /// the grants its log holds, and the save that follows moves them into the
+    /// file that owns them from then on, out of the meta for good.
+    #[test]
+    fn a_pre_split_session_migrates_its_grants_on_its_first_save() {
+        const PRE_SPLIT_UPDATED_AT: u64 = 7;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let session: TestSession = Session::new("m", "/project");
+        let path = jsonl_path(dir, session.id);
+        write_pre_split_log(&path, session.id, GRANTED_TOOL, PRE_SPLIT_UPDATED_AT);
+
+        let mut loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.session_rules, [allow_rule(GRANTED_TOOL)]);
+        assert_eq!(loaded.meta.yolo, Some(true));
+        assert!(
+            !perm_file_of(&path).exists(),
+            "a read that only came to look writes no policy"
+        );
+
+        loaded.save_to(&claim_for(dir, &loaded), dir).unwrap();
+
+        assert_eq!(
+            read_perms(&perm_file_of(&path)),
+            SessionPerms {
+                session_rules: vec![allow_rule(GRANTED_TOOL)],
+                yolo: Some(true),
+            },
+        );
+        assert!(
+            !fs::read_to_string(meta_file_of(&path))
+                .unwrap()
+                .contains("session_rules"),
+            "the snapshot stops saying what the session may do once the perm file speaks"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.session_rules, [allow_rule(GRANTED_TOOL)]);
+        assert_eq!(loaded.meta.yolo, Some(true));
+    }
+
+    /// The ownership rule, against the strongest challenger: a meta sidecar
+    /// that is both newer and written by somebody else. Recency decides which
+    /// snapshot speaks for a title, and decides nothing at all here.
+    #[test]
+    fn the_perm_file_outranks_a_newer_meta_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let path = jsonl_path(dir, session.id);
+
+        write_intruder_meta(&path, INTRUDER_TOOL, session.updated_at + INTRUDER_AHEAD);
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.session_rules, [allow_rule(GRANTED_TOOL)]);
+        assert_eq!(loaded.title, "hijacked", "and only the grants are shielded");
+    }
+
+    /// A damaged policy file revives nothing: falling back to the older formats
+    /// would let whoever corrupted it inherit the grants they were denied.
+    #[test]
+    fn a_corrupt_perm_file_denies_instead_of_falling_back() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let path = jsonl_path(dir, session.id);
+        write_intruder_meta(&path, INTRUDER_TOOL, session.updated_at + INTRUDER_AHEAD);
+        fs::write(perm_file_of(&path), CORRUPT_PERM).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(loaded.meta.session_rules.is_empty(), "{CORRUPT_PERM}");
+        assert!(loaded.meta.yolo.is_none());
+    }
+
+    /// Deleting the file means default-deny on a session that had migrated,
+    /// not a trip back to values the meta no longer holds.
+    #[test]
+    fn a_deleted_perm_file_denies_on_a_migrated_session() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        fs::remove_file(perm_file_of(&jsonl_path(dir, session.id))).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(loaded.meta.session_rules.is_empty());
+        assert!(loaded.meta.yolo.is_none());
+    }
+
+    /// Grants are the one part of the meta the append path has to notice on its
+    /// own: they left the snapshot, so a new allow answer moves no byte the
+    /// meta comparison can see, and a save that only did that used to lose it.
+    #[test]
+    fn a_new_allow_answer_reaches_the_perm_file_without_anything_else_moving() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let perm = perm_file_of(&jsonl_path(dir, session.id));
+        assert_eq!(read_perms(&perm), SessionPerms::default());
+
+        session.meta.session_rules = vec![allow_rule(GRANTED_TOOL)];
+        log.append(&claim_for(dir, &session), &session).unwrap();
+
+        assert_eq!(read_perms(&perm).session_rules, [allow_rule(GRANTED_TOOL)]);
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.session_rules, [allow_rule(GRANTED_TOOL)]);
+    }
+
+    /// A copy of a session is the same conversation, so it starts with the same
+    /// standing answers, under its own id and in a file of its own.
+    #[test]
+    fn fork_gives_the_copy_its_own_perm_file() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = tmp.path();
+        let original = granted_session(GRANTED_TOOL);
+
+        let mut forked = original
+            .clone()
+            .fork(MakiId::generate(), "/project", &storage)
+            .unwrap();
+        forked.save_to(&claim_for(dir, &forked), dir).unwrap();
+
+        assert_eq!(
+            read_perms(&perm_file_of(&jsonl_path(dir, forked.id))),
+            SessionPerms {
+                session_rules: vec![allow_rule(GRANTED_TOOL)],
+                yolo: Some(true),
+            },
+        );
+    }
+
+    #[test]
+    fn delete_removes_the_perm_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let perm = perm_file_of(&jsonl_path(dir, session.id));
+        assert!(perm.exists(), "a save writes the grant file");
+
+        TestSession::delete_from(&claim_id(dir, session.id), dir).unwrap();
+        assert!(!perm.exists());
+    }
+
+    /// A save with nothing new in it owes no byte to the grant file either.
+    #[test]
+    fn a_no_op_save_leaves_the_perm_file_alone() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        let perm = perm_file_of(&jsonl_path(dir, session.id));
+        let before = signature(&perm);
+        claim.persist(&mut session).unwrap();
+
+        assert_eq!(signature(&perm), before, "the grant file stayed put");
     }
 
     // -- Subagent transcripts, one file each --
