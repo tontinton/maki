@@ -18,7 +18,7 @@ use maki_providers::{
 };
 use maki_storage::frame::{LiveFacts, PromptFacts};
 
-use super::compaction::{self, After, CompactReason, CompactSteer, CompactionPlan, Summarizer};
+use super::compaction::{self, After, CompactSteer, CompactTrigger, CompactionPlan, Summarizer};
 use super::display_order::{observation_detail, observation_line};
 use super::frame::{
     FRAME_REBUILT, FrameFit, RunContextBuilder, context_update, fingerprint, fit_frame, new_frame,
@@ -26,7 +26,7 @@ use super::frame::{
 use super::history::{Cutter, History, sanitize_cancelled_history};
 use super::hook::{AgentHooks, AgentSlot};
 use super::instructions::{CallInstructions, LoadedInstructions};
-use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
+use super::streaming::{OutputBudget, StreamError, StreamRequest, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::{McpSession, ToolDeferral};
@@ -265,6 +265,11 @@ impl<'h> Agent<'h> {
     /// keeps the model it started with.
     pub fn with_model_sync(mut self, slot: Arc<ArcSwap<ModelSlot>>) -> Self {
         self.model_sync = Some(slot);
+        self
+    }
+
+    pub fn with_registry(mut self, registry: Arc<ToolRegistry>) -> Self {
+        self.registry = registry;
         self
     }
 
@@ -643,6 +648,7 @@ impl<'h> Agent<'h> {
         self.prompt_facts = candidate.facts;
         self.provider = Arc::clone(&current.provider);
         self.model = Arc::new(current.model.clone());
+        self.history.refit_live(&self.model);
     }
 
     /// A local server may load the model with less room than it supports, and
@@ -728,7 +734,7 @@ impl<'h> Agent<'h> {
                 system,
                 tools,
                 opts: self.opts,
-                output_budget: self.config.max_turn_output,
+                output_budget: OutputBudget::Planned(self.config.max_turn_output),
                 session_id: self.session_id.as_ref(),
                 retry: self.timeouts.retry,
             },
@@ -742,6 +748,8 @@ impl<'h> Agent<'h> {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
                 accept_sent_images(&self.model, self.history.as_slice());
+                self.history
+                    .note_sent(self.opts, answered.output_budget, answered.sent_at);
                 answered.response
             }
             Err(StreamError::Cancelled { streamed }) => {
@@ -995,7 +1003,7 @@ impl<'h> Agent<'h> {
             context_size = self.gauge.size(),
             "prompt overflowed below the compaction threshold"
         );
-        self.compact_now(CompactReason::Overflow).await?;
+        self.compact_now(CompactTrigger::Overflow).await?;
         Ok(TurnOutcome::Continue)
     }
 
@@ -1197,11 +1205,8 @@ impl<'h> Agent<'h> {
     /// request. A landing compaction leaves the continuation message the
     /// model answers next.
     async fn try_auto_compact(&mut self) -> Result<(), AgentError> {
-        let pending = self.mailbox.as_ref().and_then(|m| m.take_compact());
-        if let Some(request) = pending
-            && self
-                .run_compaction(CompactReason::Requested, request.instructions.as_deref())
-                .await?
+        if let Some(request) = self.mailbox.as_ref().and_then(SessionMailbox::take_compact)
+            && self.compact_now(CompactTrigger::Requested(request)).await?
         {
             return Ok(());
         }
@@ -1212,59 +1217,43 @@ impl<'h> Agent<'h> {
             return Ok(());
         }
         info!(context_size, "auto-compacting");
-        self.compact_now(CompactReason::Auto).await
+        self.compact_now(CompactTrigger::Auto).await?;
+        Ok(())
     }
 
-    /// A compaction the user or the model asked for, whatever the context
-    /// size; true when one landed. A layer may skip it, since unlike the
-    /// overflow guard nothing here has to happen before this very request.
-    async fn run_compaction(
-        &mut self,
-        reason: CompactReason,
-        instructions: Option<&str>,
-    ) -> Result<bool, AgentError> {
-        let CompactionPlan::Proceed(steer) =
-            compaction::steer_compaction(&self.hooks(), &self.config, reason, instructions, false)
-                .await
-        else {
-            return Ok(false);
-        };
-        self.do_compact(steer).await?;
-        Ok(true)
-    }
-
-    /// A layer may skip an automatic compaction to wait for a better moment,
-    /// but only until the provider itself refuses the prompt. A defer skips
-    /// one ask and hands the model a nudge; the next gate compacts.
-    async fn compact_now(&mut self, reason: CompactReason) -> Result<(), AgentError> {
-        // A defer needs room for the turn that saves before it, or the next
-        // request would overflow instead of landing the compaction.
-        let can_defer = reason == CompactReason::Auto
-            && !self.gauge.defer_used()
-            && u64::from(self.gauge.size()) + u64::from(min_output(&self.model))
-                <= u64::from(self.model.context_window);
+    /// True when a compaction or a defer's nudge landed. A layer may skip any
+    /// compaction but an overflow. It may also defer an automatic or requested
+    /// one: the model gets a nudge to save its work, and the next gate
+    /// compacts. A deferred request goes back to the mailbox marked as such,
+    /// so if the run ends first the idle host still runs it, and a compaction
+    /// landing first answers it. A task child has no idle host, so it never
+    /// defers a request.
+    async fn compact_now(&mut self, trigger: CompactTrigger) -> Result<bool, AgentError> {
+        let requeue = self.mailbox.as_ref().filter(|_| self.task_id.is_none());
+        let can_defer = trigger.can_defer(self.gauge, &self.model, requeue);
         let plan =
-            compaction::steer_compaction(&self.hooks(), &self.config, reason, None, can_defer)
-                .await;
+            compaction::steer_compaction(&self.hooks(), &self.config, &trigger, can_defer).await;
         match plan {
-            CompactionPlan::Skipped => Ok(()),
+            CompactionPlan::Skipped => return Ok(false),
             CompactionPlan::Deferred(text) => {
-                self.gauge.mark_deferred();
                 self.defer_pins = self.carry_from < self.history.len();
-                self.steer(SteerKind::CompactDeferred, text.clone())?;
-                let nudge = Message::synthetic(text);
+                let nudge = Message::synthetic(text.clone());
                 self.gauge.append(from_ref(&nudge));
                 self.history.push(nudge);
-                Ok(())
+                trigger.defer(self.gauge, requeue);
+                self.steer(SteerKind::CompactDeferred, text)?;
             }
             CompactionPlan::Proceed(steer) => {
-                self.event_tx.send(AgentEvent::AutoCompacting {
-                    context_size: self.gauge.size(),
-                    context_window: self.model.context_window,
-                })?;
-                self.do_compact(steer).await
+                if trigger.announces() {
+                    self.event_tx.send(AgentEvent::AutoCompacting {
+                        context_size: self.gauge.size(),
+                        context_window: self.model.context_window,
+                    })?;
+                }
+                self.do_compact(steer).await?;
             }
         }
+        Ok(true)
     }
 
     async fn do_compact(&mut self, steer: CompactSteer) -> Result<(), AgentError> {
@@ -1294,6 +1283,7 @@ impl<'h> Agent<'h> {
         let summarizer = Summarizer {
             provider: &*compact_provider,
             model: &compact_model,
+            session_provider: &*self.provider,
             event_tx: &self.event_tx,
             hooks: &hooks,
             retry: self.timeouts.retry,
@@ -1315,6 +1305,7 @@ impl<'h> Agent<'h> {
             compacted,
             steer.continue_text,
             After::Run,
+            self.mailbox.as_ref(),
             &self.config,
             &self.model,
         );
@@ -1367,10 +1358,7 @@ impl<'h> Agent<'h> {
                 }
                 Ok(kept_any)
             }
-            ExtractedCommand::Compact {
-                instructions,
-                reason,
-            } => self.run_compaction(reason, instructions.as_deref()).await,
+            ExtractedCommand::Compact(trigger) => self.compact_now(trigger).await,
         }
     }
 }
@@ -1470,6 +1458,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use maki_config::ThinkingDisplay;
     use maki_providers::model::FastSupport;
@@ -1488,14 +1477,17 @@ mod tests {
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
 
-    use super::compaction::FIELD_CONTINUE;
+    use super::compaction::{CompactReason, FIELD_CONTINUE};
     use super::testing::{agent_params, fixed_context, sync_builder};
     use super::*;
+    use crate::CompactRequest;
     use crate::agent::Transcript;
     use crate::agent::frame::RunContext;
     use crate::agent::history::USER_CANCEL_MARKER;
     use crate::agent::hook::testing::{Seen, script, script_compact};
-    use crate::agent::hook::{CompactAnswer, CompactResult};
+    use crate::agent::hook::{
+        CompactAnswer, CompactJob, CompactResult, SummaryInputs, SummaryMode,
+    };
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -1590,6 +1582,7 @@ mod tests {
         responses: Mutex<Vec<StreamResponse>>,
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
         served_window: Option<u32>,
+        cache_ttl: Option<Duration>,
     }
 
     impl MockProvider {
@@ -1598,6 +1591,7 @@ mod tests {
                 responses: Mutex::new(responses),
                 requests: Arc::default(),
                 served_window: None,
+                cache_ttl: None,
             }
         }
     }
@@ -1636,6 +1630,10 @@ mod tests {
 
         fn served_context_window<'a>(&'a self, _: &'a Model) -> BoxFuture<'a, Option<u32>> {
             Box::pin(async { self.served_window })
+        }
+
+        fn prompt_cache_ttl(&self) -> Option<Duration> {
+            self.cache_ttl
         }
     }
 
@@ -2781,6 +2779,7 @@ mod tests {
     const ADOPTED_MSG: &str =
         "the next request must go out on the new model, and the model told so";
     const HELD_MSG: &str = "this switch must wait for the next run, nothing may move";
+    const SENT_FOLLOWS_MSG: &str = "the recorded request must name the model it went out on";
     const REFRESHED_WINDOW_MSG: &str =
         "discovered limits must reach the running agent before its compaction check";
     const REFRESHED_COMPACTION_MSG: &str = "auto-compaction must use the refreshed context window";
@@ -2932,6 +2931,10 @@ mod tests {
             .iter()
             .any(|update| update.contains(&switched.spec()));
         assert_eq!(told, adopted, "{msg}");
+        assert!(
+            history.sent_prefix(expected).is_some(),
+            "{SENT_FOLLOWS_MSG}"
+        );
     }
 
     const NEXT_DATE: &str = "2026-10-03";
@@ -2985,6 +2988,7 @@ mod tests {
         history: History,
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
         served_window: Option<u32>,
+        cache_ttl: Option<Duration>,
     }
 
     impl Harness {
@@ -2995,6 +2999,7 @@ mod tests {
                 history: History::new(prior),
                 requests: Arc::default(),
                 served_window: None,
+                cache_ttl: None,
             }
         }
 
@@ -3007,6 +3012,7 @@ mod tests {
             let mut mock = MockProvider::new(responses);
             mock.requests = Arc::clone(&self.requests);
             mock.served_window = self.served_window;
+            mock.cache_ttl = self.cache_ttl;
             let (mut agent, mut event_rx) =
                 make_agent_with(Arc::new(mock), self.model.clone(), &mut self.history);
             agent.context = self.world.builder();
@@ -3055,10 +3061,7 @@ mod tests {
         "a compaction cancelled before it starts must not send the summary request";
 
     fn with_compact(agent: &mut Agent<'_>) {
-        let compact = vec![ExtractedCommand::Compact {
-            instructions: None,
-            reason: CompactReason::Manual,
-        }];
+        let compact = vec![ExtractedCommand::Compact(CompactTrigger::Manual(None))];
         agent.interrupt_source = Some(MockInterruptSource::new(compact));
     }
 
@@ -3489,6 +3492,54 @@ mod tests {
         assert!(updates(&h.history).is_empty());
     }
 
+    const WARM_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+    /// The turn, its fork, and the turn after the landing.
+    const FORKED_RUN_REQUESTS: usize = 3;
+
+    /// Asks for a fork over the whole part and passes on what it is served.
+    fn fork_layer(req: CompactJob) -> BoxFuture<'static, Option<CompactAnswer>> {
+        let inputs = SummaryInputs {
+            mode: SummaryMode::Fork,
+            ..SummaryInputs::default()
+        };
+        req.link.note_asked(&inputs);
+        let reply = req.link.open(inputs);
+        Box::pin(async move {
+            let served = reply?.await.ok()?.ok()?;
+            Some(CompactAnswer {
+                result: served.result,
+                plugin: None,
+                author: None,
+            })
+        })
+    }
+
+    /// A fork reads the prompt cache only if it extends what the last turn
+    /// really sent, so a fallback summary, with its own system and no tools,
+    /// fails here too.
+    #[tokio::test]
+    async fn fork_extends_the_request_the_turn_sent() {
+        let mut h = Harness::new(Vec::new());
+        h.cache_ttl = Some(WARM_CACHE_TTL);
+        let replies = (0..FORKED_RUN_REQUESTS)
+            .map(|_| thought_response())
+            .collect();
+        h.run(default_input(), replies, |agent| {
+            with_compact(agent);
+            script_compact(&agent.registry, fork_layer);
+        })
+        .await;
+
+        let requests = h.requests.lock().unwrap();
+        let [turn, fork, _] = requests.as_slice() else {
+            panic!(
+                "expected {FORKED_RUN_REQUESTS} requests, got {}",
+                requests.len()
+            );
+        };
+        assert_append_only(turn, fork);
+    }
+
     /// Once the transcript is summarized its frame is gone, and a run that
     /// stopped there would keep the old size on the gauge, for the next run to
     /// compact the summary again. So the cancel has to end it before that.
@@ -3793,10 +3844,7 @@ mod tests {
 
     #[test_case(
         (0..10).map(|i| Message::user(format!("msg {i}"))).collect(),
-        vec![ExtractedCommand::Compact {
-            instructions: None,
-            reason: CompactReason::Manual,
-        }],
+        vec![ExtractedCommand::Compact(CompactTrigger::Manual(None))],
         vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn), text_response(StopReason::EndTurn)]
         ; "compaction_via_interrupt_source"
     )]
@@ -3853,6 +3901,178 @@ mod tests {
                 AgentEvent::CompactionDone { .. }
             ]
         ));
+    }
+
+    fn deferring_agent<'h>(
+        responses: Vec<StreamResponse>,
+        history: &'h mut History,
+    ) -> (Agent<'h>, UnboundedReceiver<Envelope>, SessionMailbox, Seen) {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::request_compact(id, None).unwrap();
+        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), history);
+        agent.mailbox = Some(mailbox.clone());
+        let seen = script(
+            &agent.registry,
+            answer_only(
+                AgentSlot::CompactBefore,
+                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
+            ),
+        );
+        (agent, event_rx, mailbox, seen)
+    }
+
+    fn requested_asks(seen: &Seen) -> usize {
+        let requested = Value::from(CompactReason::Requested.as_str());
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(slot, value)| {
+                *slot == AgentSlot::CompactBefore
+                    && value
+                        .as_object()
+                        .is_some_and(|fields| fields.values().any(|field| *field == requested))
+            })
+            .count()
+    }
+
+    /// The save turn runs on the nudge, and the gate after it takes the
+    /// request back out of the mailbox, where a second defer is refused.
+    #[tokio::test]
+    async fn a_requested_compaction_defers_once() {
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx, mailbox, seen) = deferring_agent(
+            vec![
+                tool_call_response("glob", "t1"),
+                summary_response(),
+                text_response(StopReason::EndTurn),
+            ],
+            &mut history,
+        );
+
+        agent.run(default_input()).await.unwrap();
+
+        let events = drain_events(&mut event_rx);
+        assert_nudge_shown(&events);
+        assert!(
+            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
+            "the gate after the save turn compacts"
+        );
+        assert!(mailbox.take_compact().is_none());
+        assert!(!agent.gauge.defer_used(), "the compaction renews the defer");
+        assert_eq!(requested_asks(&seen), 2, "both gates ask about the request");
+    }
+
+    #[tokio::test]
+    async fn a_deferred_request_outlives_the_run() {
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx, mailbox, _seen) =
+            deferring_agent(vec![text_response(StopReason::EndTurn)], &mut history);
+
+        agent.run(default_input()).await.unwrap();
+
+        let events = drain_events(&mut event_rx);
+        assert_nudge_shown(&events);
+        assert!(compaction_events(&events).is_empty(), "{DEFER_SKIPPED_MSG}");
+        assert!(
+            mailbox
+                .take_compact()
+                .is_some_and(|request| request.deferred)
+        );
+    }
+
+    /// A deferred request is answered by whichever compaction lands next, so
+    /// an overflow in between leaves no second compaction behind.
+    #[tokio::test]
+    async fn a_request_defers_once_across_compactions() {
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, mut event_rx, mailbox, _seen) =
+            deferring_agent(vec![summary_response()], &mut history);
+        agent.carry_from = agent.history.len();
+
+        agent.try_auto_compact().await.unwrap();
+        agent.compact_now(CompactTrigger::Overflow).await.unwrap();
+        agent.try_auto_compact().await.unwrap();
+
+        let events = drain_events(&mut event_rx);
+        assert_nudge_shown(&events);
+        let landed = events
+            .iter()
+            .filter(|e| matches!(e.event, AgentEvent::CompactionDone { .. }))
+            .count();
+        assert_eq!(landed, 1, "{SETTLED_MSG}");
+        assert!(mailbox.take_compact().is_none(), "{SETTLED_MSG}");
+    }
+
+    /// Whatever asked for it, a compaction that lands answers the request
+    /// pending in the mailbox.
+    #[test_case(|_: &SessionMailbox| CompactTrigger::Auto ; "auto")]
+    #[test_case(|_: &SessionMailbox| CompactTrigger::Overflow ; "overflow")]
+    #[test_case(|_: &SessionMailbox| CompactTrigger::Manual(None) ; "manual")]
+    #[test_case(|m: &SessionMailbox| CompactTrigger::Requested(m.take_compact().unwrap()) ; "requested")]
+    #[tokio::test]
+    async fn any_landed_compaction_settles_the_pending_request(
+        trigger: fn(&SessionMailbox) -> CompactTrigger,
+    ) {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::request_compact(id, None).unwrap();
+        let trigger = trigger(&mailbox);
+        mailbox.requeue_compact(CompactRequest {
+            instructions: None,
+            deferred: false,
+        });
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, _event_rx) =
+            make_agent(MockProvider::new(vec![summary_response()]), &mut history);
+        agent.mailbox = Some(mailbox.clone());
+        agent.carry_from = agent.history.len();
+
+        assert!(agent.compact_now(trigger).await.unwrap());
+
+        assert!(mailbox.take_compact().is_none(), "{SETTLED_MSG}");
+    }
+
+    /// No idle host takes a request back out of a task child's mailbox.
+    #[tokio::test]
+    async fn a_task_child_compacts_a_request_without_a_defer() {
+        const CHILD_TASK: &str = "toolu_child";
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, mut event_rx, mailbox, seen) = deferring_agent(
+            vec![summary_response(), text_response(StopReason::EndTurn)],
+            &mut history,
+        );
+        agent.task_id = Some(Arc::from(CHILD_TASK));
+
+        agent.run(default_input()).await.unwrap();
+
+        let events = drain_events(&mut event_rx);
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::CompactionDone { .. }
+        )));
+        assert_eq!(nudges(agent.history.as_slice()), 0, "{CHILD_NO_DEFER_MSG}");
+        assert!(mailbox.take_compact().is_none());
+        assert_eq!(requested_asks(&seen), 1);
+    }
+
+    #[tokio::test]
+    async fn turns_record_their_options() {
+        let mock = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(mock, &mut history);
+        let model = Arc::clone(&agent.model);
+
+        agent
+            .run(AgentInput {
+                fast: true,
+                ..default_input()
+            })
+            .await
+            .unwrap();
+        drop(agent);
+
+        assert!(history.sent_prefix(&model).unwrap().opts.fast);
     }
 
     /// `TurnComplete`, `Done` and the auto-compaction trigger all report the
@@ -4968,7 +5188,7 @@ mod tests {
     /// The mock holds one response, so a run that went on anyway would panic
     /// on its second request.
     #[test_case(ExtractedCommand::Interrupt(vec![AgentInput { message: BLOCKED.into(), ..default_input() }]) ; "dropped_interrupt")]
-    #[test_case(ExtractedCommand::Compact { instructions: None, reason: CompactReason::Manual } ; "skipped_compact")]
+    #[test_case(ExtractedCommand::Compact(CompactTrigger::Manual(None)) ; "skipped_compact")]
     #[tokio::test]
     async fn queued_command_that_lands_nothing_ends_the_run(cmd: ExtractedCommand) {
         let mut history = History::new(Vec::new());
@@ -5141,14 +5361,14 @@ mod tests {
         assert_eq!(stop["num_turns"], 1);
     }
 
-    #[test_case(drop_blocked, CompactReason::Auto, false ; "auto_is_skipped")]
-    #[test_case(drop_blocked, CompactReason::Overflow, true ; "overflow_ignores_the_skip")]
-    #[test_case(|_, _| Verdict::Denied(DROP_REASON.into()), CompactReason::Auto, false ; "denied_auto_is_skipped")]
-    #[test_case(|_, _| Verdict::Denied(DROP_REASON.into()), CompactReason::Overflow, true ; "denied_overflow_still_compacts")]
+    #[test_case(drop_blocked, CompactTrigger::Auto, false ; "auto_is_skipped")]
+    #[test_case(drop_blocked, CompactTrigger::Overflow, true ; "overflow_ignores_the_skip")]
+    #[test_case(|_, _| Verdict::Denied(DROP_REASON.into()), CompactTrigger::Auto, false ; "denied_auto_is_skipped")]
+    #[test_case(|_, _| Verdict::Denied(DROP_REASON.into()), CompactTrigger::Overflow, true ; "denied_overflow_still_compacts")]
     #[tokio::test]
     async fn compact_before_skip(
         answer: fn(AgentSlot, &Value) -> Verdict,
-        reason: CompactReason,
+        trigger: CompactTrigger,
         compacts: bool,
     ) {
         let mut history = History::new(vec![Message::user("go".into())]);
@@ -5158,7 +5378,7 @@ mod tests {
         );
         script(&agent.registry, answer);
 
-        agent.compact_now(reason).await.unwrap();
+        agent.compact_now(trigger).await.unwrap();
         drop(agent);
 
         let events = drain_events(&mut event_rx);
@@ -5182,6 +5402,8 @@ mod tests {
 
     const DEFER_NUDGE: &str = "save your session state before this compaction";
     const DEFER_SKIPPED_MSG: &str = "a deferred compaction must not compact or announce one";
+    const SETTLED_MSG: &str = "a landed compaction answers the pending request";
+    const CHILD_NO_DEFER_MSG: &str = "a task child must compact a request instead of deferring it";
 
     fn nudges(messages: &[Message]) -> usize {
         messages
@@ -5205,7 +5427,7 @@ mod tests {
             ),
         );
 
-        agent.compact_now(CompactReason::Auto).await.unwrap();
+        agent.compact_now(CompactTrigger::Auto).await.unwrap();
         assert!(agent.gauge.defer_used(), "the one defer is spent");
         assert_eq!(
             nudges(agent.history.as_slice()),
@@ -5219,7 +5441,7 @@ mod tests {
         );
         assert_nudge_shown(&events);
 
-        agent.compact_now(CompactReason::Auto).await.unwrap();
+        agent.compact_now(CompactTrigger::Auto).await.unwrap();
         assert!(
             has_event(&drain_events(&mut event_rx), |e| matches!(
                 e,
@@ -5232,7 +5454,7 @@ mod tests {
             "the compaction renews the one defer"
         );
 
-        agent.compact_now(CompactReason::Auto).await.unwrap();
+        agent.compact_now(CompactTrigger::Auto).await.unwrap();
         assert_eq!(
             nudges(agent.history.as_slice()),
             2,
@@ -5241,10 +5463,10 @@ mod tests {
         drop(agent);
     }
 
-    #[test_case(CompactReason::Manual ; "manual_is_not_deferred")]
-    #[test_case(CompactReason::Overflow ; "overflow_is_not_deferred")]
+    #[test_case(CompactTrigger::Manual(None) ; "manual_is_not_deferred")]
+    #[test_case(CompactTrigger::Overflow ; "overflow_is_not_deferred")]
     #[tokio::test]
-    async fn defer_only_licenses_auto(reason: CompactReason) {
+    async fn defer_only_licenses_auto(trigger: CompactTrigger) {
         let mut history = History::new(vec![Message::user("go".into())]);
         let (mut agent, mut event_rx) = make_agent(
             MockProvider::new(vec![text_response(StopReason::EndTurn)]),
@@ -5258,7 +5480,8 @@ mod tests {
             ),
         );
 
-        agent.compact_now(reason).await.unwrap();
+        let reason = trigger.reason();
+        agent.compact_now(trigger).await.unwrap();
         let events = drain_events(&mut event_rx);
 
         assert!(
@@ -5622,7 +5845,7 @@ mod tests {
             ),
         );
 
-        agent.compact_now(CompactReason::Auto).await.unwrap();
+        agent.compact_now(CompactTrigger::Auto).await.unwrap();
 
         assert_eq!(nudges(agent.history.as_slice()), 0, "no room, no nudge");
         assert!(!agent.gauge.defer_used(), "the refused defer is not spent");
@@ -5750,7 +5973,7 @@ mod tests {
             ),
         );
 
-        agent.compact_now(CompactReason::Auto).await.unwrap();
+        agent.compact_now(CompactTrigger::Auto).await.unwrap();
         assert_words_shown(&drain_events(&mut event_rx));
         drop(agent);
 
@@ -5796,7 +6019,7 @@ mod tests {
             ),
         );
 
-        agent.compact_now(CompactReason::Auto).await.unwrap();
+        agent.compact_now(CompactTrigger::Auto).await.unwrap();
         assert_words_shown(&drain_events(&mut event_rx));
         drop(agent);
 

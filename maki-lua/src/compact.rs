@@ -3,21 +3,24 @@
 //!
 //! The transcript messages a layer sees are frozen tables, built once per
 //! run. When one comes back we know it by identity, so the host reads
-//! coverage as plain indices and nothing gets lost on the way through Lua. Answers go the other way: both sides are read
+//! coverage and the fork's cached prefix as plain indices and nothing gets
+//! lost on the way through Lua. Answers go the other way: both sides are read
 //! by the same conversion and compared by value, so a layer is free to edit
 //! what `prev` returned.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::agent::{
-    AgentSlot, CompactAnswer, CompactJob, CompactResult, Given, Served, SummaryInputs,
+    AgentSlot, CompactAnswer, CompactJob, CompactResult, Given, Served, SummaryInputs, SummaryMode,
     resolve_given,
 };
 use maki_agent::cancel::CancelToken;
 use maki_agent::tools::registry::BoxFuture;
-use maki_providers::Message;
+use maki_providers::{Message, estimate_message_tokens};
 use mlua::{
-    Function, Lua, LuaSerdeExt, MultiValue, RegistryKey, Result as LuaResult, Table, Value,
+    Error as LuaError, Function, Lua, LuaSerdeExt, MultiValue, RegistryKey, Result as LuaResult,
+    Table, Value,
 };
 use serde_json::Value as JsonValue;
 use tokio::sync::OnceCell;
@@ -35,14 +38,16 @@ const WINDOW_KEY: &str = "window";
 const CARRIED_KEY: &str = "carried";
 const BUDGET_KEY: &str = "budget";
 const PREVIOUS_KEY: &str = "previous";
+const ESTIMATE_KEY: &str = "estimate";
 const SUMMARY_KEY: &str = "summary";
 const RESUME_KEY: &str = "resume";
 const SYSTEM_KEY: &str = "system";
 const PROMPT_KEY: &str = "prompt";
 const INSTRUCTIONS_KEY: &str = "instructions";
 const INPUT_KEY: &str = "input";
+const MODE_KEY: &str = "mode";
 const TEXT_FIELDS: [&str; 3] = [SYSTEM_KEY, PROMPT_KEY, INSTRUCTIONS_KEY];
-const FACT_KEYS: [&str; 8] = [
+const FACT_KEYS: [&str; 9] = [
     REASON_KEY,
     MODEL_KEY,
     USABLE_KEY,
@@ -51,6 +56,7 @@ const FACT_KEYS: [&str; 8] = [
     BUDGET_KEY,
     PREVIOUS_KEY,
     MESSAGES_KEY,
+    ESTIMATE_KEY,
 ];
 
 const INDEX_META: &str = "__index";
@@ -59,23 +65,17 @@ const LOCKED_META: &str = "__metatable";
 /// What `getmetatable(req)` answers, so a layer cannot reach the fields below
 /// and rewrite what it read or which depth it is.
 const REQ_TYPE: &str = "compact req";
-/// A req keeps its state in its metatable. Next to the writable values and
-/// the facts, it notes what the layer read, since that is how we learn which
-/// instruction lines the layer placed in its prompt.
+/// A req keeps its state in its metatable: the writable values, the facts
+/// and its depth.
 const STORE: &str = "store";
 const FACTS: &str = "facts";
 const DEPTH: &str = "depth";
-const READ_LINES: &str = "read_lines";
-/// `READ_LINES` as of the last write of `prompt`, since a line read after it
-/// cannot be in that prompt.
-const PLACED_LINES: &str = "placed_lines";
-const READ_PROMPT: &str = "read_prompt";
-const WROTE_PROMPT: &str = "wrote_prompt";
 /// The run's memo: `transcript[i]` frozen at `LIST[i + 1]`, and `ORIGIN` maps
 /// each of those tables back to `i`.
 const LIST: &str = "list";
 const ORIGIN: &str = "origin";
 
+const ESTIMATE_ERR: &str = "expected a string or a list of messages";
 const AGENT_GONE_ERR: &str = "the agent stopped waiting for the summary";
 const COMPACTION_OVER_ERR: &str = "the compaction is over";
 const FOREIGN_REQ_ERR: &str = "prev takes the req this layer was given";
@@ -140,7 +140,8 @@ pub(crate) struct CompactState {
     job: CompactJob,
     ctx: JsonValue,
     /// The run's table (facts, req metamethods, memo). `None` once the
-    /// chain is over, so a stashed `req` reads nothing more.
+    /// chain is over, so a stashed `req` still reads its fields and facts
+    /// but can no longer list or estimate messages.
     tables: Mutex<Option<RegistryKey>>,
     /// By depth, what was passed down to that layer, already validated. A
     /// layer nobody passed anything to got what the nearest one outside did.
@@ -188,7 +189,7 @@ impl CompactState {
         let tables = lock(&self.tables);
         let key = tables
             .as_ref()
-            .ok_or_else(|| mlua::Error::runtime(COMPACTION_OVER_ERR))?;
+            .ok_or_else(|| LuaError::runtime(COMPACTION_OVER_ERR))?;
         lua.registry_value(key)
     }
 
@@ -243,7 +244,7 @@ impl CompactState {
         let transcript = Arc::clone(&self.job.transcript);
         spawn_blocking(move || resolve_given(&transcript, given).map_err(|e| e.to_string()))
             .await
-            .map_err(mlua::Error::external)
+            .map_err(LuaError::external)
     }
 
     /// What was passed down to the layer at {depth}, the default at 0.
@@ -281,7 +282,7 @@ impl CompactState {
         Ok(list)
     }
 
-    /// The four writable fields of the req at {depth}, as passed to its `prev`.
+    /// The five writable fields of the req at {depth}, as passed to its `prev`.
     async fn read_req(
         &self,
         lua: &Lua,
@@ -298,28 +299,20 @@ impl CompactState {
         let read = async {
             let store: Table = meta.raw_get(STORE)?;
             let text = |key: &str| store.opt::<String>(key).map(non_blank);
-            let prompt = text(PROMPT_KEY)?;
-            // A layer that wrote the prompt placed the lines it read by then.
-            // If it read the old prompt first, its prompt may build on that one, so
-            // it keeps what the old one placed too.
-            let inherited = self.passed_to(depth).placed_instructions;
-            let placed = if meta.opt_bool(WROTE_PROMPT).unwrap_or_default() {
-                let built_on = meta.opt_bool(READ_PROMPT).unwrap_or_default();
-                let read = meta.opt::<String>(PLACED_LINES)?;
-                add_lines(inherited.filter(|_| built_on), read.as_deref())
-            } else {
-                inherited
-            };
             let input = match store.opt::<Table>(INPUT_KEY)? {
                 Some(input) => Some(self.read_input(lua, &input).await?),
                 None => None,
             };
-            Ok::<_, mlua::Error>(SummaryInputs {
+            let mode = store.opt::<String>(MODE_KEY)?;
+            Ok::<_, LuaError>(SummaryInputs {
                 system: text(SYSTEM_KEY)?,
+                prompt: text(PROMPT_KEY)?,
                 instructions: text(INSTRUCTIONS_KEY)?,
                 input,
-                placed_instructions: placed.filter(|_| prompt.is_some()),
-                prompt,
+                mode: mode
+                    .as_deref()
+                    .and_then(SummaryMode::parse)
+                    .unwrap_or_default(),
             })
         };
         read.await.map_err(|e| strip_traceback(&e))
@@ -328,7 +321,7 @@ impl CompactState {
     /// `input` as given entries, refused here when the summary could not
     /// read it, so the layer that wrote it sees the error.
     async fn read_input(&self, lua: &Lua, input: &Table) -> LuaResult<Vec<Given>> {
-        let located = |e| mlua::Error::runtime(format!("{INPUT_KEY}: {e}"));
+        let located = |e| LuaError::runtime(format!("{INPUT_KEY}: {e}"));
         let given = self.read_given(lua, input).await?.map_err(located)?;
         self.resolved(given.clone()).await?.map_err(located)?;
         Ok(given)
@@ -347,7 +340,7 @@ impl CompactState {
                 ));
             }
         };
-        let field = |e: mlua::Error| e.to_string();
+        let field = |e: LuaError| e.to_string();
         let messages = match answer.get::<Value>(MESSAGES_KEY).map_err(field)? {
             Value::Table(messages) => messages,
             other => {
@@ -409,11 +402,12 @@ impl CompactState {
         let given = self
             .read_given(lua, &messages)
             .await?
-            .map_err(mlua::Error::runtime)?;
+            .map_err(LuaError::runtime)?;
         let table = lua.create_table()?;
         table.set(MESSAGES_KEY, messages)?;
         table.set(SUMMARY_KEY, served.result.summary.as_str())?;
         table.set(RESUME_KEY, served.result.resume.as_deref())?;
+        table.set(MODE_KEY, served.mode.as_str())?;
         *lock(&self.standing) = Some(Standing {
             given,
             answer: CompactAnswer {
@@ -444,6 +438,7 @@ impl ChainPolicy for CompactState {
             store.raw_set(SYSTEM_KEY, given.system)?;
             store.raw_set(PROMPT_KEY, given.prompt)?;
             store.raw_set(INSTRUCTIONS_KEY, given.instructions)?;
+            store.raw_set(MODE_KEY, given.mode.as_str())?;
             if let Some(input) = &given.input {
                 store.raw_set(INPUT_KEY, self.input_table(lua, input).await?)?;
             }
@@ -504,15 +499,22 @@ impl ChainPolicy for CompactState {
         })
     }
 
-    /// A layer that turned a whole request into a partial one owns the rest.
-    /// If it fails, what its `prev` returned read only part of the turns, so
-    /// no layer outside may keep it and the host summarizes the whole part.
-    /// The voided answer stops standing too, or an outer answer equal to it
-    /// would slip through as already admitted.
+    /// A layer that left out turns it was given owns them. If it fails, what
+    /// its `prev` returned read less than the layer outside asked for, so no
+    /// layer outside may keep it and the host summarizes the whole part. The
+    /// voided answer stops standing too, or an outer answer equal to it would
+    /// slip through as already admitted.
     fn inherits(&self, depth: usize) -> bool {
-        let summarized = self.job.summarized;
-        let inherits = self.passed_to(depth - 1).covers_whole(summarized)
-            || !self.passed_to(depth).covers_whole(summarized);
+        let inherits = match self.passed_to(depth - 1).input {
+            None => true,
+            Some(passed) => {
+                let passed: HashSet<usize> = transcript_indices(&passed).collect();
+                match self.passed_to(depth).input {
+                    None => (0..self.job.summarized).all(|index| passed.contains(&index)),
+                    Some(given) => transcript_indices(&given).all(|index| passed.contains(&index)),
+                }
+            }
+        };
         if !inherits {
             lock(&self.standing).take();
         }
@@ -523,12 +525,10 @@ impl ChainPolicy for CompactState {
 /// A req's metatable, which only the host reaches.
 fn req_meta(req: &Table) -> LuaResult<Table> {
     req.metatable()
-        .ok_or_else(|| mlua::Error::runtime(FOREIGN_REQ_ERR))
+        .ok_or_else(|| LuaError::runtime(FOREIGN_REQ_ERR))
 }
 
-/// Writable fields first, then `previous`, then the run's facts. Reads of
-/// `instructions` and `prompt` are noted, which is how `read_req` learns what
-/// the layer placed in its prompt.
+/// Writable fields first, then `previous`, then the run's facts.
 fn req_index(_: &Lua, (req, key): (Table, Value)) -> LuaResult<Value> {
     let Value::String(key) = key else {
         return Ok(Value::Nil);
@@ -537,19 +537,7 @@ fn req_index(_: &Lua, (req, key): (Table, Value)) -> LuaResult<Value> {
     let key = key.to_str()?;
     let key: &str = &key;
     if is_writable(key) {
-        let value: Value = meta.raw_get::<Table>(STORE)?.raw_get(key)?;
-        match (key, &value) {
-            (INSTRUCTIONS_KEY, Value::String(read)) => {
-                let read = read.to_str()?;
-                let lines = add_lines(meta.opt(READ_LINES)?, Some(&*read));
-                meta.raw_set(READ_LINES, lines)?;
-            }
-            (PROMPT_KEY, _) if meta.opt_bool(WROTE_PROMPT).is_none() => {
-                meta.raw_set(READ_PROMPT, true)?;
-            }
-            _ => {}
-        }
-        return Ok(value);
+        return meta.raw_get::<Table>(STORE)?.raw_get(key);
     }
     if key == PREVIOUS_KEY {
         return meta.raw_get(PREVIOUS_KEY);
@@ -557,40 +545,44 @@ fn req_index(_: &Lua, (req, key): (Table, Value)) -> LuaResult<Value> {
     meta.raw_get::<Table>(FACTS)?.raw_get(key)
 }
 
-/// Only the four writable fields take a value, each checked here, so a bad
+/// Only the five writable fields take a value, each checked here, so a bad
 /// one throws on the line that wrote it rather than at `prev`.
-fn req_newindex(_: &Lua, (req, key, value): (Table, String, Value)) -> LuaResult<()> {
+fn req_newindex(lua: &Lua, (req, key, value): (Table, String, Value)) -> LuaResult<()> {
     let meta = req_meta(&req)?;
-    let value = if value.is_null() { Value::Nil } else { value };
+    let value = match (key.as_str(), value) {
+        (_, value) if !value.is_nil() && !value.is_null() => value,
+        (MODE_KEY, _) => Value::String(lua.create_string(SummaryMode::default().as_str())?),
+        _ => Value::Nil,
+    };
     let wrong = |expected: &str| {
-        mlua::Error::runtime(format!("req.{key}: {expected}, got {}", value.type_name()))
+        LuaError::runtime(format!("req.{key}: {expected}, got {}", value.type_name()))
     };
     match (key.as_str(), &value) {
         (SYSTEM_KEY | PROMPT_KEY | INSTRUCTIONS_KEY, Value::Nil | Value::String(_)) => {}
         (SYSTEM_KEY | PROMPT_KEY | INSTRUCTIONS_KEY, _) => return Err(wrong(STRING_ERR)),
         (INPUT_KEY, Value::Nil | Value::Table(_)) => {}
         (INPUT_KEY, _) => return Err(wrong(LIST_ERR)),
+        (MODE_KEY, Value::String(mode))
+            if mode
+                .to_str()
+                .is_ok_and(|mode| SummaryMode::parse(&mode).is_some()) => {}
+        (MODE_KEY, Value::String(mode)) => return Err(unknown_mode(&mode.to_string_lossy())),
+        (MODE_KEY, _) => return Err(unknown_mode(value.type_name())),
         (fact, _) if FACT_KEYS.contains(&fact) => {
-            return Err(mlua::Error::runtime(format!("req.{key} {READ_ONLY_ERR}")));
+            return Err(LuaError::runtime(format!("req.{key} {READ_ONLY_ERR}")));
         }
         _ => {
-            return Err(mlua::Error::runtime(format!(
-                "req.{key}: {UNKNOWN_FIELD_ERR}"
-            )));
+            return Err(LuaError::runtime(format!("req.{key}: {UNKNOWN_FIELD_ERR}")));
         }
-    }
-    if key == PROMPT_KEY {
-        meta.raw_set(WROTE_PROMPT, true)?;
-        meta.raw_set(PLACED_LINES, meta.raw_get::<Value>(READ_LINES)?)?;
     }
     meta.raw_get::<Table>(STORE)?.raw_set(key, value)
 }
 
 fn is_writable(key: &str) -> bool {
-    TEXT_FIELDS.contains(&key) || key == INPUT_KEY
+    TEXT_FIELDS.contains(&key) || key == INPUT_KEY || key == MODE_KEY
 }
 
-/// The facts every req of the run reads. `messages` holds the run weakly,
+/// The facts every req of the run reads. The functions hold the run weakly,
 /// so a stashed req pins nothing once the chain is gone.
 fn facts_table(lua: &Lua, state: &Arc<CompactState>) -> LuaResult<Table> {
     let job = &state.job;
@@ -607,12 +599,43 @@ fn facts_table(lua: &Lua, state: &Arc<CompactState>) -> LuaResult<Table> {
         lua.create_async_function(move |lua, _: MultiValue| {
             let state = weak.upgrade();
             async move {
-                let state = state.ok_or_else(|| mlua::Error::runtime(COMPACTION_OVER_ERR))?;
+                let state = alive(state)?;
                 state.head(&lua, state.job.summarized).await
             }
         })?,
     )?;
+    let weak = Arc::downgrade(state);
+    facts.raw_set(
+        ESTIMATE_KEY,
+        lua.create_async_function(move |lua, (_req, subject): (Value, Value)| {
+            estimate(lua, weak.upgrade(), subject)
+        })?,
+    )?;
     Ok(facts)
+}
+
+fn alive(state: Option<Arc<CompactState>>) -> LuaResult<Arc<CompactState>> {
+    state.ok_or_else(|| LuaError::runtime(COMPACTION_OVER_ERR))
+}
+
+/// A list counts what the summary would read, originals included verbatim.
+async fn estimate(lua: Lua, state: Option<Arc<CompactState>>, subject: Value) -> LuaResult<u32> {
+    let state = alive(state)?;
+    let messages = match subject {
+        Value::String(text) => vec![Message::user(text.to_str()?.to_owned())],
+        Value::Table(messages) => {
+            let located = |e| LuaError::runtime(format!("{ESTIMATE_KEY}: {e}"));
+            let given = state.read_given(&lua, &messages).await?.map_err(located)?;
+            state.resolved(given).await?.map_err(located)?
+        }
+        other => {
+            return Err(LuaError::runtime(format!(
+                "{ESTIMATE_KEY}: {ESTIMATE_ERR}, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    Ok(estimate_message_tokens(&messages))
 }
 
 /// The bottom of the chain: asks the agent for the summary through the run's
@@ -626,10 +649,10 @@ fn summary_default(lua: &Lua, state: Arc<CompactState>) -> LuaResult<Function> {
                 .job
                 .link
                 .open(state.passed_to(0))
-                .ok_or_else(|| mlua::Error::runtime(AGENT_GONE_ERR))?
+                .ok_or_else(|| LuaError::runtime(AGENT_GONE_ERR))?
                 .await
-                .map_err(|_| mlua::Error::runtime(AGENT_GONE_ERR))?
-                .map_err(mlua::Error::runtime)?;
+                .map_err(|_| LuaError::runtime(AGENT_GONE_ERR))?
+                .map_err(LuaError::runtime)?;
             state.served_table(&lua, served).await
         }
     })
@@ -650,19 +673,19 @@ fn freeze(table: &Table) -> LuaResult<()> {
     Ok(())
 }
 
-/// {placed} with each non-blank line of {text} it lacks, one per line.
-fn add_lines(placed: Option<String>, text: Option<&str>) -> Option<String> {
-    let mut placed = placed.unwrap_or_default();
-    for line in text.into_iter().flat_map(str::lines).map(str::trim) {
-        if line.is_empty() || placed.lines().any(|known| known == line) {
-            continue;
-        }
-        if !placed.is_empty() {
-            placed.push('\n');
-        }
-        placed.push_str(line);
-    }
-    (!placed.is_empty()).then_some(placed)
+fn unknown_mode(got: &str) -> LuaError {
+    let [summary, fork] = [SummaryMode::Summary, SummaryMode::Fork].map(SummaryMode::as_str);
+    LuaError::runtime(format!(
+        r#"req.{MODE_KEY}: expected "{summary}" or "{fork}", got "{got}""#
+    ))
+}
+
+/// The transcript messages {input} reads, by index.
+fn transcript_indices(input: &[Given]) -> impl Iterator<Item = usize> + '_ {
+    input.iter().filter_map(|given| match given {
+        Given::Transcript(index) => Some(*index),
+        Given::New(_) => None,
+    })
 }
 
 fn non_blank(text: Option<String>) -> Option<String> {

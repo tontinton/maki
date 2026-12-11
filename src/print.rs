@@ -19,10 +19,10 @@ use color_eyre::eyre::{Context, eyre};
 use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveParams};
 use maki_agent::permissions::PluginRuleStore;
 use maki_agent::session::Resumed;
-use maki_agent::tools::QUESTION_TOOL_NAME;
+use maki_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use maki_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, HostPrompt, ImageSource,
-    InputSource, PermissionsConfig, SteerKind,
+    InputSource, PermissionsConfig, RunOrigin, RunTracker, SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
@@ -234,6 +234,129 @@ impl VerboseOutput {
             .into_iter()
             .try_for_each(|task| self.emit(&TaskEvent::new(task, session_id)))
     }
+
+    fn emit_notice(&mut self, text: &str, session_id: &SessionRef) -> Result<()> {
+        self.emit(&NoticeEvent {
+            event_type: "system",
+            subtype: NOTICE_SUBTYPE,
+            text,
+            session_id,
+        })
+    }
+}
+
+/// Folds the session's stream into the result, and into the verbose output
+/// when there is one.
+struct Printer<'a> {
+    totals: Totals,
+    tasks: SubagentTasks,
+    out: Option<VerboseOutput>,
+    session_id: &'a SessionRef,
+}
+
+impl Printer<'_> {
+    /// `false` once the invocation failed, which ends it. A plugin's
+    /// compaction answers no prompt, so it reaches neither the result nor
+    /// the stream, and its failure is only a notice.
+    fn print(&mut self, envelope: &Envelope, origin: Option<&RunOrigin>) -> Result<bool> {
+        let Envelope {
+            event, subagent, ..
+        } = envelope;
+        if matches!(origin, Some(RunOrigin::Requested)) {
+            if let (AgentEvent::Error { message, .. }, Some(out)) = (event, &mut self.out) {
+                out.emit_notice(message, self.session_id)?;
+            }
+            return Ok(true);
+        }
+        let parent_tool_use_id = subagent.as_ref().map(|s| s.parent_tool_use_id.as_str());
+        if !self.totals.fold(event, parent_tool_use_id) {
+            return Ok(false);
+        }
+        let task_messages = self.tasks.observe(envelope);
+        let Some(out) = &mut self.out else {
+            return Ok(true);
+        };
+        let session_id = self.session_id;
+        out.emit_tasks(task_messages.before, session_id)?;
+        match event {
+            AgentEvent::RunStarted { .. }
+            | AgentEvent::TextDelta { .. }
+            | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ProgressUpdate { .. }
+            | AgentEvent::ToolPending { .. }
+            | AgentEvent::ToolStart(_)
+            | AgentEvent::ToolOutput { .. }
+            | AgentEvent::ToolDone(_)
+            | AgentEvent::ToolMovable { .. }
+            | AgentEvent::ToolParts { .. }
+            | AgentEvent::QueueItemConsumed { .. }
+            | AgentEvent::QueueDrained
+            | AgentEvent::AutoCompacting { .. }
+            | AgentEvent::CompactionStarted
+            | AgentEvent::CompactionDone { .. }
+            | AgentEvent::AuthRequired
+            | AgentEvent::AllowedByPlugin { .. }
+            | AgentEvent::PermissionRequest { .. }
+            | AgentEvent::SubagentHistory { .. }
+            | AgentEvent::ToolSnapshot { .. }
+            | AgentEvent::ToolHeaderSnapshot { .. }
+            | AgentEvent::LiveToolBuf { .. }
+            | AgentEvent::Nudge
+            | AgentEvent::Notice { .. }
+            | AgentEvent::PromptProgress { .. }
+            | AgentEvent::StreamClosed
+            | AgentEvent::Steered { .. }
+            | AgentEvent::Done { .. }
+            | AgentEvent::Error { .. } => {}
+            AgentEvent::ObservationLine { text, .. } => {
+                if parent_tool_use_id.is_none() {
+                    out.emit_notice(text, session_id)?;
+                }
+            }
+            AgentEvent::Retry {
+                attempt,
+                message,
+                delay_ms,
+            } => {
+                out.emit(&RetryEvent {
+                    event_type: "system",
+                    subtype: "api_retry",
+                    attempt: *attempt,
+                    retry_delay_ms: *delay_ms,
+                    error: message,
+                    session_id,
+                })?;
+            }
+            AgentEvent::TurnComplete(tc) => {
+                let content_value = serde_json::to_value(&tc.message.content)?;
+                out.emit(&AssistantEvent {
+                    event_type: "assistant",
+                    message: AssistantMessage {
+                        model: &tc.model,
+                        role: "assistant",
+                        content: &content_value,
+                        usage: &tc.usage,
+                    },
+                    session_id,
+                    parent_tool_use_id,
+                })?;
+            }
+            AgentEvent::ToolResultsSubmitted { message } => {
+                let content_value = serde_json::to_value(&message.content)?;
+                out.emit(&UserEvent {
+                    event_type: "user",
+                    message: UserMessage {
+                        role: "user",
+                        content: &content_value,
+                    },
+                    session_id,
+                    parent_tool_use_id,
+                })?;
+            }
+        }
+        out.emit_tasks(task_messages.after, session_id)?;
+        Ok(true)
+    }
 }
 
 pub struct PrintParams {
@@ -312,6 +435,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
 
     let (handle, mut events) = headless::spawn_interactive(InteractiveParams {
         model: model.clone(),
+        registry: Arc::clone(ToolRegistry::global_arc()),
         config,
         permissions_config,
         timeouts,
@@ -342,28 +466,27 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         spend,
         ..
     } = handle;
-    // One prompt, then the input ends. A session that never connected has
-    // already said why on the event stream.
-    let _ = input_tx.send(
-        AgentInput::from_defaults(
-            prompt,
-            AgentMode::Build,
-            images,
-            defaults,
-            InputSource::Headless,
-        )
-        .into(),
-    );
-    drop(input_tx);
+    // One prompt, and the input ends once its run did and the handlers of
+    // that ending ran, so a compaction a `TurnEnd` handler requests still
+    // runs. A session that never connected has already said why on the
+    // event stream.
+    let _ = input_tx.send(AgentInput::from_defaults(
+        prompt,
+        AgentMode::Build,
+        images,
+        defaults,
+        InputSource::Headless,
+    ));
+    let mut input_tx = Some(input_tx);
     let start = Instant::now();
 
-    let mut verbose_out = match format {
+    let mut out = match format {
         OutputFormat::StreamJson => Some(VerboseOutput::StreamJson),
         _ if verbose => Some(VerboseOutput::Json(Vec::new())),
         _ => None,
     };
 
-    match &mut verbose_out {
+    match &mut out {
         Some(out) => out.emit(&InitEvent {
             event_type: "system",
             subtype: "init",
@@ -377,10 +500,6 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         None => eprintln!("{SESSION_LINE_PREFIX}{session_id}"),
     }
 
-    let mut totals = Totals::default();
-    // The stream shows Maki's own tool names, so a task message does too.
-    let mut tasks = SubagentTasks::new(|name| name);
-
     let snapshot = HeadlessSnapshot::default();
     snapshot.install(
         &lua_handle,
@@ -393,123 +512,40 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         || MODE_BUILD,
     );
 
+    let mut printer = Printer {
+        totals: Totals::default(),
+        // The stream shows Maki's own tool names, so a task message does too.
+        tasks: SubagentTasks::new(|name| name),
+        out,
+        session_id: &session_id,
+    };
+    let mut runs = RunTracker::default();
     while let Some(envelope) = events.next().await {
         // Folded in first, so a plugin handling `TurnEnd` finds the finished
         // totals when it calls `maki.session.read()`.
         snapshot.observe(&envelope);
-        maki_lua::agent_autocmd::dispatch(&lua_handle, &session_id, &envelope);
-        let Envelope {
-            ref event,
-            ref subagent,
-            ..
-        } = envelope;
-        let parent_tool_use_id = subagent.as_ref().map(|s| s.parent_tool_use_id.as_str());
-
-        if !totals.fold(event, parent_tool_use_id) {
+        let origin = runs.observe(&envelope);
+        maki_lua::agent_autocmd::dispatch(&lua_handle, &session_id, &envelope, origin);
+        if envelope.answered_input(origin).is_some() {
+            lua_handle.dispatched().await;
+            input_tx = None;
+        }
+        if !printer.print(&envelope, origin)? {
             break;
         }
-        let task_messages = tasks.observe(&envelope);
-        if let Some(out) = &mut verbose_out {
-            out.emit_tasks(task_messages.before, &session_id)?;
-        }
-        match event {
-            AgentEvent::TextDelta { .. }
-            | AgentEvent::ThinkingDelta { .. }
-            | AgentEvent::ProgressUpdate { .. }
-            | AgentEvent::ToolPending { .. }
-            | AgentEvent::ToolStart(_)
-            | AgentEvent::ToolOutput { .. }
-            | AgentEvent::ToolDone(_)
-            | AgentEvent::ToolMovable { .. }
-            | AgentEvent::ToolParts { .. }
-            | AgentEvent::QueueItemConsumed { .. }
-            | AgentEvent::QueueDrained
-            | AgentEvent::AutoCompacting { .. }
-            | AgentEvent::CompactionStarted
-            | AgentEvent::CompactionDone { .. }
-            | AgentEvent::AuthRequired
-            | AgentEvent::AllowedByPlugin { .. }
-            | AgentEvent::PermissionRequest { .. }
-            | AgentEvent::SubagentHistory { .. }
-            | AgentEvent::ToolSnapshot { .. }
-            | AgentEvent::ToolHeaderSnapshot { .. }
-            | AgentEvent::LiveToolBuf { .. }
-            | AgentEvent::Nudge
-            | AgentEvent::Notice { .. }
-            | AgentEvent::PromptProgress { .. }
-            | AgentEvent::StreamClosed
-            | AgentEvent::Steered { .. }
-            | AgentEvent::Done { .. }
-            | AgentEvent::Error { .. } => {}
-            AgentEvent::ObservationLine { text, .. } => {
-                if let Some(out) = verbose_out
-                    .as_mut()
-                    .filter(|_| parent_tool_use_id.is_none())
-                {
-                    out.emit(&NoticeEvent {
-                        event_type: "system",
-                        subtype: NOTICE_SUBTYPE,
-                        text,
-                        session_id: &session_id,
-                    })?;
-                }
-            }
-            AgentEvent::Retry {
-                attempt,
-                message,
-                delay_ms,
-            } => {
-                if let Some(out) = &mut verbose_out {
-                    out.emit(&RetryEvent {
-                        event_type: "system",
-                        subtype: "api_retry",
-                        attempt: *attempt,
-                        retry_delay_ms: *delay_ms,
-                        error: message,
-                        session_id: &session_id,
-                    })?;
-                }
-            }
-            AgentEvent::TurnComplete(tc) => {
-                if let Some(out) = &mut verbose_out {
-                    let content_value = serde_json::to_value(&tc.message.content)?;
-                    out.emit(&AssistantEvent {
-                        event_type: "assistant",
-                        message: AssistantMessage {
-                            model: &tc.model,
-                            role: "assistant",
-                            content: &content_value,
-                            usage: &tc.usage,
-                        },
-                        session_id: &session_id,
-                        parent_tool_use_id,
-                    })?;
-                }
-            }
-            AgentEvent::ToolResultsSubmitted { message } => {
-                if let Some(out) = &mut verbose_out {
-                    let content_value = serde_json::to_value(&message.content)?;
-                    out.emit(&UserEvent {
-                        event_type: "user",
-                        message: UserMessage {
-                            role: "user",
-                            content: &content_value,
-                        },
-                        session_id: &session_id,
-                        parent_tool_use_id,
-                    })?;
-                }
-            }
-        }
-        if let Some(out) = &mut verbose_out {
-            out.emit_tasks(task_messages.after, &session_id)?;
-        }
     }
+    drop(input_tx);
     let track = headless::await_shutdown(task).await;
     lua_handle
         .end_sessions([session_id.id()], SessionEndReason::Completed)
         .await;
-    if let Some(out) = &mut verbose_out {
+    let Printer {
+        totals,
+        mut tasks,
+        mut out,
+        ..
+    } = printer;
+    if let Some(out) = &mut out {
         out.emit_tasks(tasks.finish(), &session_id)?;
     }
     // Background work and plugin jobs are stopped by now, so nothing spends
@@ -548,7 +584,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
                 total_cost_usd,
                 usage: spent.usage,
             };
-            match verbose_out {
+            match out {
                 Some(VerboseOutput::Json(mut events)) => {
                     events.push(serde_json::to_value(&result)?);
                     println!("{}", serde_json::to_string(&events)?);
@@ -576,8 +612,8 @@ fn dropped_prompt<'a>(event: &'a AgentEvent, parent_tool_use_id: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maki_agent::RunTotals;
-    use maki_providers::TokenUsage;
+    use maki_agent::{RunTotals, TurnCompleteEvent};
+    use maki_providers::{Message, TokenUsage};
     use test_case::test_case;
 
     const DROP_REASON: &str = "blocked by a plugin";
@@ -604,6 +640,14 @@ mod tests {
     const ERROR_MESSAGE: &str = "provider error";
     const RUN_TURNS: u32 = 2;
     const RUNS: u32 = 2;
+    const COMPACTION_SUMMARY: &str = "the compaction's summary";
+    const COMPACTION_FAILED: &str = "the summary request failed";
+    const COMPACTION_RUN: u64 = 0;
+    const PROMPT_RUN: u64 = 1;
+    const PROMPT_INPUT: u64 = 1;
+    const ONLY_THE_NOTICE: &str = "a plugin's compaction may only show its failure, as a notice";
+    const PROMPT_ANSWERED: &str = "the prompt's run alone answers the invocation";
+    const NOTHING_ENDS: &str = "a plugin's compaction failing must not end the invocation";
 
     fn text_delta(text: &str) -> AgentEvent {
         AgentEvent::TextDelta { text: text.into() }
@@ -619,6 +663,102 @@ mod tests {
             num_turns: RUN_TURNS,
             reason,
         }
+    }
+
+    fn print_run(
+        printer: &mut Printer<'_>,
+        runs: &mut RunTracker,
+        run_id: u64,
+        events: Vec<AgentEvent>,
+    ) {
+        for event in events {
+            let envelope = Envelope {
+                event,
+                subagent: None,
+                run_id,
+            };
+            let origin = runs.observe(&envelope);
+            assert!(printer.print(&envelope, origin).unwrap(), "{NOTHING_ENDS}");
+        }
+    }
+
+    /// A plugin's compaction answers no prompt: its summary is no assistant
+    /// message and no answer, and its failure ends nothing. `-p` bills from
+    /// the session's ledger, which the compaction spent on too.
+    #[test]
+    fn a_requested_compaction_answers_no_prompt() {
+        let session_id = SessionRef::generate();
+        let mut printer = Printer {
+            totals: Totals::default(),
+            tasks: SubagentTasks::new(|name| name),
+            out: Some(VerboseOutput::Json(Vec::new())),
+            session_id: &session_id,
+        };
+        let mut runs = RunTracker::default();
+        let summary = TurnCompleteEvent {
+            message: Message::user(COMPACTION_SUMMARY.into()),
+            usage: TokenUsage::default(),
+            model: String::new(),
+            provider: Default::default(),
+            cost: None,
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+        };
+        print_run(
+            &mut printer,
+            &mut runs,
+            COMPACTION_RUN,
+            vec![
+                AgentEvent::RunStarted {
+                    origin: RunOrigin::Requested,
+                },
+                text_delta(COMPACTION_SUMMARY),
+                AgentEvent::TurnComplete(Box::new(summary)),
+                AgentEvent::Error {
+                    message: COMPACTION_FAILED.into(),
+                    auth: false,
+                    totals: RunTotals::default(),
+                },
+            ],
+        );
+        print_run(
+            &mut printer,
+            &mut runs,
+            PROMPT_RUN,
+            vec![
+                AgentEvent::RunStarted {
+                    origin: RunOrigin::Prompt {
+                        input: PROMPT_INPUT,
+                        text: String::new(),
+                    },
+                },
+                text_delta(FIRST_ANSWER),
+                run_done(DoneReason::EndTurn),
+            ],
+        );
+
+        let Some(VerboseOutput::Json(events)) = printer.out else {
+            panic!("{ONLY_THE_NOTICE}");
+        };
+        let shown: Vec<(&str, &str)> = events
+            .iter()
+            .map(|event| {
+                (
+                    event["subtype"].as_str().unwrap_or_default(),
+                    event["text"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [(NOTICE_SUBTYPE, COMPACTION_FAILED)],
+            "{ONLY_THE_NOTICE}"
+        );
+        let totals = printer.totals;
+        assert_eq!(totals.result_text, FIRST_ANSWER, "{PROMPT_ANSWERED}");
+        assert_eq!(totals.num_turns, RUN_TURNS, "{PROMPT_ANSWERED}");
+        assert!(!totals.is_error, "{PROMPT_ANSWERED}");
     }
 
     #[test_case(DoneReason::Cancelled ; "stopped")]

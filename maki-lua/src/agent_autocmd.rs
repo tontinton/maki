@@ -3,10 +3,12 @@
 //! loop, `maki -p` and sdk mode, so a plugin sees the same events whichever
 //! way maki was started. `maki-acp` drives the agent from its own loop and
 //! does not call this yet, so plugins loaded under ACP get no turn events.
+//! Turn events follow the origin each run opens with, never its `Done`
+//! reason: a compaction run is no turn, cancelled or not.
 
 use std::fmt::Display;
 
-use maki_agent::{AgentEvent, DoneReason, Envelope};
+use maki_agent::{AgentEvent, DoneReason, Envelope, RunOrigin};
 use maki_providers::{Message, TokenUsage};
 use serde::Serialize;
 use serde_json::Value;
@@ -272,12 +274,18 @@ pub fn host_event_fields(event: &str) -> Option<EventFields> {
     event.parse().ok().map(HostEventKind::fields)
 }
 
-pub fn dispatch(handle: &EventHandle, session_id: &dyn Display, envelope: &Envelope) {
+/// `origin` is what [`maki_agent::RunTracker::observe`] said of `envelope`.
+pub fn dispatch(
+    handle: &EventHandle,
+    session_id: &dyn Display,
+    envelope: &Envelope,
+    origin: Option<&RunOrigin>,
+) {
     let task_id = envelope
         .subagent
         .as_ref()
         .map(|s| s.parent_tool_use_id.as_str());
-    if let Some(event) = host_event_for(&envelope.event, task_id) {
+    if let Some(event) = host_event_for(&envelope.event, task_id, origin) {
         handle.fire(Some(session_id), event);
     }
 }
@@ -295,11 +303,16 @@ pub fn dispatch(handle: &EventHandle, session_id: &dyn Display, envelope: &Envel
 pub fn host_event_for<'a>(
     event: &'a AgentEvent,
     task_id: Option<&'a str>,
+    origin: Option<&RunOrigin>,
 ) -> Option<HostEvent<'a>> {
     if task_id.is_some() && !matches!(event, AgentEvent::TurnComplete(_)) {
         return None;
     }
+    let in_turn = origin.is_some_and(RunOrigin::is_turn);
     match event {
+        AgentEvent::RunStarted {
+            origin: RunOrigin::Prompt { text, .. } | RunOrigin::Woken { text },
+        } => Some(HostEvent::TurnStart { text }),
         AgentEvent::ToolStart(e) => Some(HostEvent::ToolStart {
             tool_id: &e.id,
             tool: &e.tool,
@@ -347,56 +360,73 @@ pub fn host_event_for<'a>(
             context_size,
             context_window,
             num_turns,
-        } => Some(HostEvent::TurnEnd {
-            reason: turn_end_reason(*reason)?,
-            usage,
-            cost: *cost,
-            list_cost: *list_cost,
-            context_size: *context_size,
-            context_window: *context_window,
-            num_turns: *num_turns,
-        }),
-        AgentEvent::Error { message, .. } => Some(HostEvent::TurnError { message }),
+        } if in_turn => {
+            debug_assert_ne!(*reason, DoneReason::Compact, "a turn ended as a compaction");
+            Some(HostEvent::TurnEnd {
+                reason: turn_end_reason(*reason)?,
+                usage,
+                cost: *cost,
+                list_cost: *list_cost,
+                context_size: *context_size,
+                context_window: *context_window,
+                num_turns: *num_turns,
+            })
+        }
+        AgentEvent::Error { message, .. } if in_turn => Some(HostEvent::TurnError { message }),
         _ => None,
     }
 }
 
-/// Nothing for a manual `/compact`: it closes a run without ending a turn, and
-/// a goal loop hearing TurnEnd there would inject "continue" mid cleanup.
+/// `None` for `Compact`: only a compaction run ends that way, and that run
+/// is no turn.
 fn turn_end_reason(reason: DoneReason) -> Option<&'static str> {
-    match reason {
-        DoneReason::EndTurn => Some("finished"),
-        DoneReason::MaxTokens => Some("max_tokens"),
-        DoneReason::MaxTurns => Some("max_turns"),
-        DoneReason::MaxBudget => Some("max_budget"),
-        DoneReason::Cancelled => Some("cancelled"),
-        DoneReason::Dropped => Some("dropped"),
-        DoneReason::Compact => None,
-    }
+    Some(match reason {
+        DoneReason::EndTurn => "finished",
+        DoneReason::MaxTokens => "max_tokens",
+        DoneReason::MaxTurns => "max_turns",
+        DoneReason::MaxBudget => "max_budget",
+        DoneReason::Cancelled => "cancelled",
+        DoneReason::Dropped => "dropped",
+        DoneReason::Compact => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, LazyLock};
-
     use std::time::Duration;
 
+    use maki_agent::tools::ToolRegistry;
     use maki_agent::{
-        CallRecord, RunTotals, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+        CallRecord, RunTotals, SessionMailbox, ToolDoneEvent, ToolOutput, ToolStartEvent,
+        TurnCompleteEvent,
     };
     use maki_providers::{ContentBlock, Message, Role};
+    use maki_storage::id::MakiId;
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
+    use crate::PluginHost;
+    use crate::test_support::runtime;
 
     const SESSION: &str = "session-x";
     const TOOL_TEXT: &str = "ok";
     const TOOL_COMMAND: &str = "cargo test";
     const TOOL_MILLIS: u64 = 42;
+    const PROMPT_INPUT: u64 = 1;
 
+    fn prompted() -> RunOrigin {
+        RunOrigin::Prompt {
+            input: PROMPT_INPUT,
+            text: SAMPLE_TEXT.into(),
+        }
+    }
+
+    /// What `event` fires inside a prompted run.
     fn fired(event: &AgentEvent) -> Option<(&'static str, Value)> {
-        host_event_for(event, None).map(|e| (e.name(), e.payload(Some(&SESSION))))
+        host_event_for(event, None, Some(&prompted()))
+            .map(|e| (e.name(), e.payload(Some(&SESSION))))
     }
 
     fn done(reason: DoneReason) -> AgentEvent {
@@ -453,8 +483,17 @@ mod tests {
         assert_eq!(data["is_error"], false);
     }
 
+    fn error() -> AgentEvent {
+        AgentEvent::Error {
+            message: "boom".into(),
+            auth: false,
+            totals: RunTotals::default(),
+        }
+    }
+
     fn every_event() -> Vec<AgentEvent> {
         vec![
+            AgentEvent::RunStarted { origin: prompted() },
             AgentEvent::ToolStart(Box::new(ToolStartEvent {
                 id: "t1".into(),
                 tool: "bash".into(),
@@ -480,11 +519,7 @@ mod tests {
                 plugin: None,
             },
             done(DoneReason::EndTurn),
-            AgentEvent::Error {
-                message: "boom".into(),
-                auth: false,
-                totals: RunTotals::default(),
-            },
+            error(),
         ]
     }
 
@@ -494,13 +529,37 @@ mod tests {
     #[test_case(DoneReason::MaxBudget, Some("max_budget") ; "max_budget")]
     #[test_case(DoneReason::Cancelled, Some("cancelled") ; "cancelled")]
     #[test_case(DoneReason::Dropped, Some("dropped") ; "dropped")]
-    #[test_case(DoneReason::Compact, None ; "manual_compact_is_not_a_turn")]
     fn done_maps_to_a_turn_end_reason(reason: DoneReason, expected: Option<&str>) {
         let fired = fired(&done(reason));
         let got = fired
             .as_ref()
             .map(|(event, data)| (*event, data["reason"].as_str().unwrap_or_default()));
         assert_eq!(got, expected.map(|reason| ("TurnEnd", reason)));
+    }
+
+    /// A goal loop hearing `TurnEnd` after a compaction would inject
+    /// "continue" mid cleanup, so only a turn's run fires turn events, and
+    /// whatever reason it ends with. Only a compaction run ends `Compact`.
+    #[test_case(Some(prompted()), true ; "prompt")]
+    #[test_case(Some(RunOrigin::Woken { text: String::new() }), true ; "woken")]
+    #[test_case(Some(RunOrigin::Compact { input: PROMPT_INPUT }), false ; "manual_compact")]
+    #[test_case(Some(RunOrigin::Requested), false ; "requested_compact")]
+    #[test_case(None, false ; "unannounced_run")]
+    fn turn_events_follow_the_origin(origin: Option<RunOrigin>, turn: bool) {
+        let fired_by = |event: &AgentEvent| {
+            host_event_for(event, None, origin.as_ref()).map(|fired| fired.name())
+        };
+        let endings = DoneReason::VARIANTS
+            .iter()
+            .filter(|&&reason| !turn || reason != DoneReason::Compact);
+        for event in endings.copied().map(done) {
+            assert_eq!(fired_by(&event), turn.then_some("TurnEnd"), "{event:?}");
+        }
+        assert_eq!(fired_by(&error()), turn.then_some("TurnError"));
+        if let Some(origin) = origin.clone() {
+            let started = AgentEvent::RunStarted { origin };
+            assert_eq!(fired_by(&started), turn.then_some("TurnStart"));
+        }
     }
 
     /// A budget watchdog reads the whole bill off this one payload, so the keys
@@ -700,7 +759,7 @@ mod tests {
     #[test]
     fn turn_complete_sends_its_reply_beside_the_payload() {
         let event = turn_complete(SAMPLE_MESSAGE.clone(), Some(150_000));
-        let fired = host_event_for(&event, None).expect("TurnComplete fires");
+        let fired = host_event_for(&event, None, None).expect("TurnComplete fires");
         assert_eq!(fired.lua_message(), Some(&*SAMPLE_MESSAGE));
         assert!(
             fired.payload(Some(&SESSION)).get(MESSAGE_KEY).is_none(),
@@ -723,7 +782,7 @@ mod tests {
     fn subagent_envelopes_fire_only_turn_complete() {
         for event in every_event() {
             assert_eq!(
-                host_event_for(&event, Some("toolu_sub")).is_some(),
+                host_event_for(&event, Some("toolu_sub"), Some(&prompted())).is_some(),
                 matches!(event, AgentEvent::TurnComplete(_)),
                 "{event:?} leaked from a subagent"
             );
@@ -733,8 +792,37 @@ mod tests {
     #[test]
     fn subagent_turn_complete_carries_its_reply() {
         let event = turn_complete(SAMPLE_MESSAGE.clone(), Some(150_000));
-        let fired = host_event_for(&event, Some("toolu_sub")).expect("TurnComplete fires");
+        let fired = host_event_for(&event, Some("toolu_sub"), None).expect("TurnComplete fires");
         assert_eq!(fired.payload(Some(&SESSION))["id"], "toolu_sub");
         assert_eq!(fired.lua_message(), Some(&*SAMPLE_MESSAGE));
+    }
+
+    const COMPACTS_ON_TURN_END: &str = r#"
+        maki.api.create_autocmd("TurnEnd", { callback = function(ev)
+            maki.session.request_compact({ session = ev.data.session_id })
+        end })
+    "#;
+    const REQUEST_MISSED: &str = "the request a TurnEnd handler made must be queued by now";
+
+    /// A headless host ends its input after this, so a request from the
+    /// last `TurnEnd` never races the session's end.
+    #[test]
+    fn dispatched_returns_once_the_handlers_ran() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        host.load_source("compacts_on_turn_end", COMPACTS_ON_TURN_END)
+            .unwrap();
+        let handle = host.event_handle();
+        let ended = Envelope {
+            event: done(DoneReason::EndTurn),
+            subagent: None,
+            run_id: 0,
+        };
+
+        dispatch(&handle, &id, &ended, Some(&prompted()));
+        runtime().block_on(handle.dispatched());
+
+        assert!(mailbox.take_compact().is_some(), "{REQUEST_MISSED}");
     }
 }

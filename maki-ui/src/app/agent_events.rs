@@ -172,10 +172,12 @@ impl App {
             return;
         };
 
+        let origin = self.runs.observe(&envelope);
         maki_lua::agent_autocmd::dispatch(
             &self.lua_event_handle,
             &self.state.session.id,
             &envelope,
+            origin,
         );
 
         let subagent_id = envelope

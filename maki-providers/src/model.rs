@@ -215,6 +215,14 @@ impl ModelPricing {
         self.input == 0.0 && self.output == 0.0 && self.cache_write == 0.0 && self.cache_read == 0.0
     }
 
+    /// Whether replaying a cached prefix costs less than sending it fresh, the
+    /// only reason a compaction forks. An unpriced model counts as yes: it
+    /// bills nothing either way, and the fork still keeps the session's own
+    /// model writing the summary.
+    pub fn discounts_cached_input(&self) -> bool {
+        self.is_zero() || self.cache_read < self.input
+    }
+
     /// Cache multipliers Anthropic applies on top of the base input rate.
     const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
     const CACHE_READ_MULTIPLIER: f64 = 0.10;
@@ -2350,6 +2358,13 @@ mod tests {
         maki_config::providers::set_model_context_window(CONTEXT_SPEC, None).unwrap();
         let cleared = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(cleared.context_window, before, "{ROW_WINS}");
+    }
+
+    #[test_case(ModelPricing::ZERO, true                                  ; "unpriced")]
+    #[test_case(ModelPricing::per_million(3.00, 15.00, 3.75, 0.30), true  ; "cheaper_cache_reads")]
+    #[test_case(ModelPricing::per_million(3.00, 15.00, 0.0, 3.00), false  ; "full_rate_cache_reads")]
+    fn cached_input_discount_comes_from_the_rates(pricing: ModelPricing, expected: bool) {
+        assert_eq!(pricing.discounts_cached_input(), expected);
     }
 
     /// "We could not read a price" must never reach the picker as "free", so
