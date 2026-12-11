@@ -69,10 +69,14 @@
             inherit src version;
             CARGO_PROFILE = profile;
             doCheck = false;
+            # cmake only installs wasmtime's C headers for tree-sitter's Wasm
+            # support. Its setup hook would try to configure maki itself.
             nativeBuildInputs = with pkgs; [
+              cmake
               pkg-config
               python3
             ];
+            dontUseCmakeConfigure = true;
             buildInputs = with pkgs; [
               stdenv.cc.cc.lib
             ];
@@ -185,6 +189,7 @@
             packages = with pkgs; [
               cargo-machete
               cargo-nextest
+              cmake
               git
               just
               pkg-config
