@@ -1027,10 +1027,23 @@ mod tests {
             Some(ResolvedNotifier::Osc777)
         );
         let iterm = TmuxClient {
-            term_type: "xterm-256color".into(),
+            term_type: "iterm2 3.5".into(),
             term_name: "xterm-256color".into(),
         };
-        assert_eq!(auto_osc(&terminal, Some(&iterm)), None);
+        assert_eq!(
+            auto_osc(&terminal, Some(&iterm)),
+            Some(ResolvedNotifier::Osc9)
+        );
+        // The client termtype is what usually names the terminal, but tmux
+        // only fills it for terminals it recognizes, so TERM can carry the answer.
+        let ghostty_name = TmuxClient {
+            term_type: "xterm-256color".into(),
+            term_name: "xterm-ghostty".into(),
+        };
+        assert_eq!(
+            auto_osc(&terminal, Some(&ghostty_name)),
+            Some(ResolvedNotifier::Osc777)
+        );
         assert_eq!(auto_osc(&terminal, None), None);
     }
 
