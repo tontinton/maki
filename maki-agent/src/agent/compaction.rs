@@ -19,21 +19,24 @@ use tracing::{info, warn};
 
 use super::frame::{NewFrame, RunContextBuilder, new_frame};
 use super::history::{
-    History, UNAVAILABLE_RESULT, close_dangling_tool_calls, remove_orphaned_tool_results,
-    stamp_new, strip_thinking,
+    History, SentPrefix, UNAVAILABLE_RESULT, close_dangling_tool_calls,
+    remove_orphaned_tool_results, stamp_new, strip_thinking,
 };
 use super::hook::{
     AGENT_CHAIN_MAX, AgentHooks, AgentSlot, CompactAnswer, CompactJob, CompactLink, CompactResult,
-    Served, SummaryCall, SummaryInputs,
+    Served, SummaryCall, SummaryInputs, SummaryMode,
 };
-use super::streaming::{Answered, StreamError, StreamRequest, min_output, stream_with_retry};
+use super::streaming::{
+    Answered, OutputBudget, StreamError, StreamRequest, min_output, stream_with_retry,
+};
 use super::transcript::resolve_given;
 use crate::mcp::McpSession;
 use crate::tools::hook::Verdict;
 use crate::tools::registry::BoxFuture;
 use crate::tools::truncate_bytes;
 use crate::{
-    AgentError, AgentEvent, DoneReason, EventSender, RunLedger, SteerKind, TurnCompleteEvent,
+    AgentError, AgentEvent, CompactRequest, DoneReason, EventSender, RunLedger, SessionMailbox,
+    SteerKind, TurnCompleteEvent,
 };
 
 /// Used only when no `agent.compact` layer brings its own words, so they stay
@@ -43,6 +46,7 @@ const FALLBACK_PROMPT: &str = "Summarize the conversation so far: the goal, what
 pub(super) const FALLBACK_RESUME: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.";
 const SUMMARY_QUESTION: &str = "What did we do so far?";
 const ADDITIONAL_INSTRUCTIONS: &str = "\n\nAdditional instructions:\n";
+const FORK_TEXT_ONLY: &str = "Reply with text only and call no tools. They are listed only so this request shares the session's prompt cache.";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
 /// How much of the newest tool output survives a compaction verbatim. This
 /// used to be a count, which kept three huge results and threw away thirty
@@ -103,6 +107,89 @@ impl CompactReason {
     }
 }
 
+/// Why a compaction runs, with what its asker brought. Policy reads this and
+/// nothing else: who may skip, who may defer and how, who is announced.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CompactTrigger {
+    /// The gauge crossed the threshold.
+    Auto,
+    /// The provider refused the prompt as too long. Compaction is the only
+    /// way out, so it is never skipped or deferred.
+    Overflow,
+    /// A host `/compact`, with the user's words.
+    Manual(Option<String>),
+    /// A plugin's `maki.session.request_compact`. It carries its own defer
+    /// bit, so a request deferred once is compacted at the next gate.
+    Requested(CompactRequest),
+}
+
+impl CompactTrigger {
+    pub fn reason(&self) -> CompactReason {
+        match self {
+            Self::Auto => CompactReason::Auto,
+            Self::Overflow => CompactReason::Overflow,
+            Self::Manual(_) => CompactReason::Manual,
+            Self::Requested(_) => CompactReason::Requested,
+        }
+    }
+
+    /// The asker's own words, merged after the configured ones.
+    pub(super) fn instructions(&self) -> Option<&str> {
+        match self {
+            Self::Manual(instructions) => instructions.as_deref(),
+            Self::Requested(request) => request.instructions.as_deref(),
+            Self::Auto | Self::Overflow => None,
+        }
+    }
+
+    pub(super) fn skippable(&self) -> bool {
+        !matches!(self, Self::Overflow)
+    }
+
+    /// Auto and overflow, the ones nobody asked for, are announced with
+    /// `AutoCompacting`.
+    pub(super) fn announces(&self) -> bool {
+        matches!(self, Self::Auto | Self::Overflow)
+    }
+
+    /// Auto: once per gauge. Requested: once per request, and only with a
+    /// `requeue` mailbox to put it back in, which an idle compaction and a
+    /// task child never pass. Both need room for the turn that saves first,
+    /// or the next request would overflow instead of landing the compaction.
+    pub(super) fn can_defer(
+        &self,
+        gauge: &ContextGauge,
+        model: &Model,
+        requeue: Option<&SessionMailbox>,
+    ) -> bool {
+        let licensed = match self {
+            Self::Auto => !gauge.defer_used(),
+            Self::Requested(request) => !request.deferred && requeue.is_some(),
+            Self::Overflow | Self::Manual(_) => false,
+        };
+        licensed
+            && u64::from(gauge.size()) + u64::from(min_output(model))
+                <= u64::from(model.context_window)
+    }
+
+    /// Auto spends the gauge's one defer. Requested goes back to `requeue`
+    /// with `deferred` set.
+    pub(super) fn defer(self, gauge: &mut ContextGauge, requeue: Option<&SessionMailbox>) {
+        match self {
+            Self::Auto => gauge.mark_deferred(),
+            Self::Requested(request) => {
+                if let Some(mailbox) = requeue {
+                    mailbox.requeue_compact(CompactRequest {
+                        deferred: true,
+                        ..request
+                    });
+                }
+            }
+            Self::Overflow | Self::Manual(_) => {}
+        }
+    }
+}
+
 /// Both strings go on top of the configured ones and never replace them, so a
 /// plugin cannot quietly drop what the user put in config.
 pub(super) struct CompactSteer {
@@ -149,13 +236,15 @@ pub(super) enum CompactionPlan {
     Proceed(CompactSteer),
 }
 
+/// `can_defer` comes from [`CompactTrigger::can_defer`].
 pub(super) async fn steer_compaction(
     hooks: &AgentHooks<'_>,
     config: &AgentConfig,
-    reason: CompactReason,
-    request: Option<&str>,
+    trigger: &CompactTrigger,
     can_defer: bool,
 ) -> CompactionPlan {
+    let reason = trigger.reason();
+    let request = trigger.instructions();
     let verdict = hooks
         .fire(AgentSlot::CompactBefore, || {
             json!({
@@ -187,7 +276,7 @@ pub(super) async fn steer_compaction(
         info!("agent.compact.before deferred the compaction");
         return CompactionPlan::Deferred(nudge.to_owned());
     }
-    if skip && reason != CompactReason::Overflow {
+    if skip && trigger.skippable() {
         info!(
             reason = reason.as_str(),
             "agent.compact.before skipped the compaction"
@@ -313,6 +402,8 @@ impl Landed {
 struct Replaced<'a> {
     history: &'a History,
     summarized: usize,
+    /// The live prefix just overflowed, so no fork may extend it.
+    overflow: bool,
 }
 
 impl Replaced<'_> {
@@ -370,6 +461,7 @@ pub(super) async fn compact_history(
     let replaced = Replaced {
         history,
         summarized,
+        overflow: steer.reason == CompactReason::Overflow,
     };
     let chosen = summarizer.produce(job, calls, &replaced).await?;
     let duration = started.elapsed();
@@ -410,8 +502,9 @@ fn result_budget(
 }
 
 /// The one install of a compaction, idle or mid-run, in a single step:
-/// the rebuilt transcript goes in with `frame` and the gauge starts over.
-/// The mark names who wrote the messages, so `req.previous` goes back
+/// the rebuilt transcript goes in with `frame`, the gauge starts over, and
+/// the request queued in `mailbox` is settled, since this landing answers
+/// it. The mark names who wrote the messages, so `req.previous` goes back
 /// to them, while `CompactionDone` names who gets the credit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn land(
@@ -421,6 +514,7 @@ pub(super) fn land(
     compacted: Compacted,
     continue_text: Option<String>,
     after: After,
+    mailbox: Option<&SessionMailbox>,
     config: &AgentConfig,
     model: &Model,
 ) -> Landed {
@@ -465,6 +559,9 @@ pub(super) fn land(
     if let Some((system, tools)) = history.request_prefix() {
         gauge.reset(history.as_slice(), system, tools);
     }
+    if let Some(mailbox) = mailbox {
+        mailbox.settle_compact();
+    }
     Landed {
         lead,
         continued: continue_text,
@@ -480,11 +577,14 @@ pub(super) fn land(
 }
 
 /// What the host's own summary needs, borrowed for the length of one
-/// compaction.
+/// compaction. Built with named fields, because swapping the two providers
+/// would still compile.
 pub(super) struct Summarizer<'a> {
     /// Writes a summary, with `model`.
     pub provider: &'a dyn Provider,
     pub model: &'a Model,
+    /// Serves the session's own model in `hooks`, for a fork.
+    pub session_provider: &'a dyn Provider,
     pub event_tx: &'a EventSender,
     pub hooks: &'a AgentHooks<'a>,
     pub retry: RetryPolicy,
@@ -611,6 +711,24 @@ impl LayerClock {
     }
 }
 
+/// How the summary is asked for.
+enum Route<'a> {
+    /// The summary model, under the layer's system or maki's own.
+    Summary { system: &'a str },
+    /// The session's next turn on its live prefix, which a warm prompt cache
+    /// holds.
+    Fork(SentPrefix<'a>),
+}
+
+impl Route<'_> {
+    fn mode(&self) -> SummaryMode {
+        match self {
+            Self::Summary { .. } => SummaryMode::Summary,
+            Self::Fork(_) => SummaryMode::Fork,
+        }
+    }
+}
+
 /// Why a summary attempt cannot be used.
 #[derive(Debug)]
 enum SummaryFault {
@@ -618,6 +736,10 @@ enum SummaryFault {
     /// Cut at the full output budget, so it may end before the state the
     /// session goes on from.
     Truncated,
+    /// A fork sees the session's tools and may still call one. Its text then
+    /// only leads into the call, and asking again would most likely call
+    /// again.
+    CalledTools,
     /// The prompt left the answer too little room: the server refused it as
     /// too long, or the summary was cut at an output budget the window
     /// squeezed. A smaller prompt is the cure.
@@ -627,7 +749,7 @@ enum SummaryFault {
 impl From<SummaryFault> for AgentError {
     fn from(fault: SummaryFault) -> Self {
         match fault {
-            SummaryFault::Empty => Self::EmptySummary,
+            SummaryFault::Empty | SummaryFault::CalledTools => Self::EmptySummary,
             SummaryFault::Truncated => Self::TruncatedSummary,
             SummaryFault::NoRoom(error) => error,
         }
@@ -713,69 +835,130 @@ impl Summarizer<'_> {
         })
     }
 
-    /// Asks the summary model about a stripped, collapsed copy of what
-    /// `inputs` reads, which is pruned further on overflow.
+    /// The host's own summary, as a fork where [`Self::fork_prefix`] finds
+    /// one pays. A fork only saves cost, so any failure but a cancel
+    /// summarizes instead.
     async fn summarize(
         &self,
         replaced: &Replaced<'_>,
         inputs: &SummaryInputs,
     ) -> Result<Served, AgentError> {
-        let mut messages = replaced.read(inputs)?;
+        let read = replaced.read(inputs)?;
+        let prompt = summary_prompt(inputs);
+        if inputs.mode == SummaryMode::Fork {
+            let messages = fork_messages(&read, &prompt);
+            if let Some(live) = self.fork_prefix(replaced, inputs, &messages) {
+                match self.request(&Route::Fork(live), messages).await {
+                    result @ (Ok(_) | Err(AgentError::Cancelled)) => return result,
+                    Err(error) => {
+                        warn!(model = %self.hooks.model.id, %error, "fork failed, summarizing instead");
+                    }
+                }
+            }
+        }
+        let system = inputs.system.as_deref().unwrap_or(FALLBACK_SYSTEM);
+        self.host_summary(read, &prompt, system).await
+    }
+
+    /// The live prefix a fork would read from the prompt cache, only while
+    /// the fork pays: the prefix did not just overflow, a request on this
+    /// frame for this model was answered since the last rewrite, `inputs`
+    /// extends exactly that request, its cache entry is still warm and
+    /// cheaper than fresh input, and the replay fits the window.
+    fn fork_prefix<'h>(
+        &self,
+        replaced: &Replaced<'h>,
+        inputs: &SummaryInputs,
+        messages: &[Message],
+    ) -> Option<SentPrefix<'h>> {
+        let model = self.hooks.model;
+        let refused = |why: &str| {
+            info!(why, "summarizing instead of forking");
+            None
+        };
+        if replaced.overflow {
+            return refused("the live prefix just overflowed");
+        }
+        let Some(live) = replaced.history.sent_prefix(model) else {
+            return refused("nothing sent on the live prefix");
+        };
+        if inputs.kept_prefix(replaced.summarized) < live.messages_len {
+            return refused("the input does not extend the last request");
+        }
+        let warm = self
+            .session_provider
+            .prompt_cache_ttl()
+            .is_some_and(|ttl| live.at.elapsed() < ttl);
+        if !warm {
+            return refused("the prompt cache is cold");
+        }
+        if !model.pricing.discounts_cached_input() {
+            return refused("cached input costs the full rate");
+        }
+        let replay = u64::from(estimate_prompt_tokens(messages, live.system, live.tools))
+            + u64::from(live.output_budget);
+        if replay > u64::from(model.context_window) {
+            return refused("the replay does not fit the window");
+        }
+        Some(live)
+    }
+
+    /// Asks the summary model about a stripped, collapsed copy of `read`,
+    /// which is pruned further on overflow.
+    async fn host_summary(
+        &self,
+        mut messages: Vec<Message>,
+        prompt: &str,
+        system: &str,
+    ) -> Result<Served, AgentError> {
         pair_tool_calls(&mut messages);
         strip_images(&mut messages);
         strip_thinking(&mut messages);
         prepare_collapse(self.hooks, &mut messages, RECENT_TOOL_RESULT_BUDGET).await;
-        messages.push(Message::user(summary_prompt(inputs)));
-        let system = inputs.system.as_deref().unwrap_or(FALLBACK_SYSTEM);
-        self.request(system, messages).await
+        messages.push(Message::user(prompt.to_owned()));
+        self.request(&Route::Summary { system }, messages).await
     }
 
-    /// Retries once on an empty answer and prunes a prompt that left the
-    /// answer no room.
+    /// A summary retries once on an empty answer and prunes a prompt that
+    /// left the answer no room. A fork does neither, never waits on a retry
+    /// and never shrinks its replayed budget: it has a summary to fall back
+    /// on.
     async fn request(
         &self,
-        system: &str,
+        route: &Route<'_>,
         mut messages: Vec<Message>,
     ) -> Result<Served, AgentError> {
-        let model = self.model;
+        let summary_route = matches!(route, Route::Summary { .. });
         let mut retried_empty = false;
         let mut attempt = 0;
 
         loop {
             let can_retry = attempt + 1 < MAX_SUMMARY_ATTEMPTS;
-            let request = StreamRequest {
-                provider: self.provider,
-                model,
-                messages: &messages,
-                system,
-                tools: &NO_TOOLS,
-                opts: RequestOptions::default(),
-                output_budget: SUMMARY_OUTPUT_BUDGET,
-                session_id: self.hooks.session_id,
-                retry: self.retry,
-            };
-            // A rewrite of the transcript is not the session's next prompt.
-            // Sizing this request as the session would trim the summariser's
-            // budget by the weight of the messages it is deleting, and its
-            // measurement describes a prompt the session never had.
+            let request = self.stream_request(route, &messages);
+            let (model, opts) = (request.model, request.opts);
+            // Neither a rewrite of the transcript nor a fork is the session's
+            // next prompt. Sizing this request as the session would trim the
+            // summariser's budget by the weight of the messages it is
+            // deleting, and its measurement describes a prompt the session
+            // never had.
             let fault = match stream_with_retry(request, None, self.event_tx, self.hooks.cancel)
                 .await
             {
                 Ok(answered) => {
                     let usage = answered.response.usage;
-                    // The summary request never asks for fast mode, so it
-                    // costs the standard rate. Banked before the text is
-                    // checked, because an unusable summary was still paid for.
+                    // Banked before the text is checked, because an unusable
+                    // summary was still paid for.
                     self.ledger.add(
                         usage,
-                        model.billed_cost(&usage, false),
-                        model.list_cost(&usage, false),
+                        model.billed_cost(&usage, opts.fast),
+                        model.list_cost(&usage, opts.fast),
                     );
-                    match finish_compact(answered, model, self.event_tx, self.hooks) {
+                    match finish_compact(answered, model, opts, self.event_tx, self.hooks) {
                         Ok(result) => {
-                            info!(attempt, model = %model.id, "compaction summary written");
+                            info!(attempt, model = %model.id, mode = route.mode().as_str(), "compaction summary written");
                             return Ok(Served {
                                 result,
+                                mode: route.mode(),
                                 input_tokens: saturate(usage.total_input()),
                             });
                         }
@@ -790,7 +973,7 @@ impl Summarizer<'_> {
                 // oversized result sitting in the protected tail. Collapse
                 // that first, and once there is nothing left to collapse,
                 // drop the oldest round rather than resend the same request.
-                SummaryFault::NoRoom(_) if can_retry => {
+                SummaryFault::NoRoom(_) if summary_route && can_retry => {
                     warn!(attempt, model = %model.id, ?fault, "compaction prompt left no room, pruning");
                     if !collapse_tool_results(&mut messages, 0) {
                         truncate_oldest_round(&mut messages);
@@ -799,7 +982,7 @@ impl Summarizer<'_> {
                 // Just once. This is the biggest request a session sends, and
                 // a model that comes back empty twice, say because its
                 // thinking eats the whole budget, will keep doing it.
-                SummaryFault::Empty if can_retry && !retried_empty => {
+                SummaryFault::Empty if summary_route && can_retry && !retried_empty => {
                     retried_empty = true;
                     warn!(attempt, model = %model.id, "compaction returned no summary text, retrying");
                 }
@@ -811,6 +994,51 @@ impl Summarizer<'_> {
             attempt += 1;
         }
     }
+
+    /// A summary is never fast, so it costs the standard rate. A fork sends
+    /// what the session's last request did, as any other setting misses the
+    /// cache and the output budget sets the thinking budget, and fits by
+    /// [`Self::fork_prefix`].
+    fn stream_request<'r>(
+        &'r self,
+        route: &'r Route<'r>,
+        messages: &'r [Message],
+    ) -> StreamRequest<'r> {
+        let session_id = self.hooks.session_id;
+        match route {
+            Route::Summary { system } => StreamRequest {
+                provider: self.provider,
+                model: self.model,
+                messages,
+                system,
+                tools: &NO_TOOLS,
+                opts: RequestOptions::default(),
+                output_budget: OutputBudget::Planned(SUMMARY_OUTPUT_BUDGET),
+                session_id,
+                retry: self.retry,
+            },
+            Route::Fork(live) => StreamRequest {
+                provider: self.session_provider,
+                model: self.hooks.model,
+                messages,
+                system: live.system,
+                tools: live.tools,
+                opts: live.opts,
+                output_budget: OutputBudget::Replayed(live.output_budget),
+                session_id,
+                retry: self.retry.without_waits(),
+            },
+        }
+    }
+}
+
+/// The transcript as sent, thinking included, then the summary prompt as the
+/// session's next turn.
+fn fork_messages(read: &[Message], prompt: &str) -> Vec<Message> {
+    let mut messages = read.to_vec();
+    pair_tool_calls(&mut messages);
+    messages.push(Message::user(format!("{FORK_TEXT_ONLY}\n\n{prompt}")));
+    messages
 }
 
 /// A cut through the transcript may leave a result without its call, or a
@@ -884,18 +1112,24 @@ fn rebuild_history(
 fn finish_compact(
     answered: Answered,
     model: &Model,
+    opts: RequestOptions,
     event_tx: &EventSender,
     hooks: &AgentHooks<'_>,
 ) -> Result<CompactResult, SummaryFault> {
     let Answered {
         mut response,
         squeezed,
+        ..
     } = answered;
+    let called_tools = response.message.has_tool_calls();
     response
         .message
         .content
         .retain(|block| matches!(block, ContentBlock::Text { .. }));
-    let verdict = match response.message.first_text_content().map(str::to_owned) {
+    let summary = (!called_tools)
+        .then(|| response.message.first_text_content().map(str::to_owned))
+        .flatten();
+    let verdict = match summary {
         Some(_) if matches!(response.stop_reason, Some(StopReason::MaxTokens)) => {
             Err(if squeezed {
                 SummaryFault::NoRoom(AgentError::TruncatedSummary)
@@ -904,6 +1138,7 @@ fn finish_compact(
             })
         }
         Some(summary) => Ok(summary),
+        None if called_tools => Err(SummaryFault::CalledTools),
         None => Err(SummaryFault::Empty),
     };
     // An unusable summary leaves the session as it was, so it keeps its size.
@@ -917,8 +1152,8 @@ fn finish_compact(
         usage: response.usage,
         model: model.id.clone(),
         provider: Arc::clone(&model.provider),
-        cost: model.billed_cost(&response.usage, false),
-        subsidised_list_cost: model.subsidised_list_cost(&response.usage, false),
+        cost: model.billed_cost(&response.usage, opts.fast),
+        subsidised_list_cost: model.subsidised_list_cost(&response.usage, opts.fast),
         context_size: Some(context_size),
         context_window: hooks.model.context_window,
     })));
@@ -936,6 +1171,11 @@ fn finish_compact(
 /// `hooks`, so the gauge measures the prompt the next request really sends and
 /// the frame never goes missing between runs. `model` is the one writing the
 /// summary, billed to `ledger`, whose totals the `Done` reports.
+/// `session_provider` serves the session's model, for a fork.
+///
+/// `trigger` says why and decides the policy. An idle compaction never
+/// defers, since no turn follows to save anything. A landing settles the
+/// request queued in `mailbox`.
 ///
 /// Every ending but an `Err` sends its `Done`, a cancel's too, like
 /// [`Agent::run`](super::Agent::run). A retry in here can honour a server
@@ -950,6 +1190,7 @@ fn finish_compact(
 pub async fn compact(
     provider: &dyn Provider,
     model: &Model,
+    session_provider: &dyn Provider,
     history: &mut History,
     gauge: &mut ContextGauge,
     context: &RunContextBuilder,
@@ -958,9 +1199,9 @@ pub async fn compact(
     event_tx: &EventSender,
     hooks: &AgentHooks<'_>,
     config: &AgentConfig,
-    instructions: Option<&str>,
+    trigger: CompactTrigger,
+    mailbox: Option<&SessionMailbox>,
     retry: RetryPolicy,
-    reason: CompactReason,
     ledger: &RunLedger,
 ) -> Result<DoneReason, AgentError> {
     let size_before = gauge.size();
@@ -983,7 +1224,7 @@ pub async fn compact(
     let plan = if history.is_empty() {
         CompactionPlan::Skipped
     } else {
-        steer_compaction(hooks, config, reason, instructions, false).await
+        steer_compaction(hooks, config, &trigger, false).await
     };
     if hooks.cancel.is_cancelled() {
         return end(DoneReason::Cancelled, false, size_before);
@@ -1002,6 +1243,7 @@ pub async fn compact(
     let summarizer = Summarizer {
         provider,
         model,
+        session_provider,
         event_tx,
         hooks,
         retry,
@@ -1021,6 +1263,7 @@ pub async fn compact(
         compacted,
         steer.continue_text,
         After::Idle,
+        mailbox,
         config,
         hooks.model,
     )
@@ -1251,10 +1494,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use maki_providers::model::FastSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
-        ContentBlock, Message, Model, ProviderEvent, RequestOptions, Role, StopReason,
-        StreamResponse, TokenUsage,
+        ContentBlock, FastPricing, Message, Model, ModelPricing, ProviderEvent, RequestOptions,
+        Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     };
     use maki_storage::id::SessionRef;
     use serde_json::Value;
@@ -1264,7 +1508,7 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
-    use crate::agent::frame::RunContext;
+    use crate::agent::frame::{RunContext, fit_frame};
     use crate::agent::hook::Given;
     use crate::agent::hook::testing::{script, script_compact};
     use crate::cancel::CancelToken;
@@ -1361,6 +1605,10 @@ mod tests {
         requests: Mutex<Vec<Vec<Message>>>,
         systems: Mutex<Vec<String>>,
         sessions: Mutex<Vec<Option<String>>>,
+        tools: Mutex<Vec<Value>>,
+        opts: Mutex<Vec<RequestOptions>>,
+        turn_outputs: Mutex<Vec<Option<u32>>>,
+        cache_ttl: Option<Duration>,
         delay: Duration,
     }
 
@@ -1371,7 +1619,19 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 systems: Mutex::new(Vec::new()),
                 sessions: Mutex::new(Vec::new()),
+                tools: Mutex::new(Vec::new()),
+                opts: Mutex::new(Vec::new()),
+                turn_outputs: Mutex::new(Vec::new()),
+                cache_ttl: None,
                 delay: Duration::ZERO,
+            }
+        }
+
+        /// Serves the session model from a prompt cache that is still warm.
+        fn warm(self) -> Self {
+            Self {
+                cache_ttl: Some(CACHE_TTL),
+                ..self
             }
         }
 
@@ -1383,17 +1643,23 @@ mod tests {
     impl Provider for MockProvider {
         fn stream_message<'a>(
             &'a self,
-            _: &'a Model,
+            model: &'a Model,
             messages: &'a [Message],
             system: &'a str,
-            _: &'a Value,
+            tools: &'a Value,
             _: &'a UnboundedSender<ProviderEvent>,
-            _: RequestOptions,
+            opts: RequestOptions,
             session_id: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
                 self.requests.lock().unwrap().push(messages.to_vec());
                 self.systems.lock().unwrap().push(system.to_owned());
+                self.tools.lock().unwrap().push(tools.clone());
+                self.opts.lock().unwrap().push(opts);
+                self.turn_outputs
+                    .lock()
+                    .unwrap()
+                    .push(model.turn_output_tokens);
                 self.sessions
                     .lock()
                     .unwrap()
@@ -1410,6 +1676,10 @@ mod tests {
 
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
             Box::pin(async { unimplemented!() })
+        }
+
+        fn prompt_cache_ttl(&self) -> Option<Duration> {
+            self.cache_ttl
         }
     }
 
@@ -1458,6 +1728,19 @@ mod tests {
         }
     }
 
+    fn trigger(reason: CompactReason, instructions: Option<&str>) -> CompactTrigger {
+        let instructions = instructions.map(str::to_owned);
+        match reason {
+            CompactReason::Auto => CompactTrigger::Auto,
+            CompactReason::Overflow => CompactTrigger::Overflow,
+            CompactReason::Manual => CompactTrigger::Manual(instructions),
+            CompactReason::Requested => CompactTrigger::Requested(CompactRequest {
+                instructions,
+                deferred: false,
+            }),
+        }
+    }
+
     async fn summarize(
         provider: &MockProvider,
         history: &mut History,
@@ -1472,6 +1755,7 @@ mod tests {
         compact(
             provider,
             &model,
+            provider,
             history,
             gauge,
             &bare_context(),
@@ -1480,9 +1764,9 @@ mod tests {
             &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, None, &model, cancel),
             config,
-            instructions,
+            trigger(CompactReason::Manual, instructions),
+            None,
             RetryPolicy::default(),
-            CompactReason::Manual,
             &RunLedger::default(),
         )
         .await
@@ -1500,6 +1784,7 @@ mod tests {
         compact_head(
             provider,
             &model,
+            provider,
             history,
             &test_hooks(&registry, session_id, &model, &cancel),
             &AgentConfig::default(),
@@ -1517,6 +1802,7 @@ mod tests {
     async fn compact_head(
         summary: &dyn Provider,
         model: &Model,
+        session: &dyn Provider,
         history: &mut History,
         hooks: &AgentHooks<'_>,
         config: &AgentConfig,
@@ -1529,6 +1815,7 @@ mod tests {
         let summarizer = Summarizer {
             provider: summary,
             model,
+            session_provider: session,
             event_tx: &event_tx,
             hooks,
             retry: RetryPolicy::default(),
@@ -1544,6 +1831,7 @@ mod tests {
             compacted,
             steer.continue_text,
             After::Idle,
+            None,
             config,
             hooks.model,
         );
@@ -1657,6 +1945,7 @@ mod tests {
         let result = compact(
             &provider,
             &small_context_model(SUMMARY_CONTEXT_WINDOW),
+            &provider,
             &mut history,
             &mut gauge,
             &bare_context(),
@@ -1665,9 +1954,9 @@ mod tests {
             &EventSender::new(raw_tx, 0),
             &hooks,
             &AgentConfig::default(),
+            trigger(CompactReason::Manual, None),
             None,
             RetryPolicy::default(),
-            CompactReason::Manual,
             &RunLedger::default(),
         )
         .await;
@@ -1744,6 +2033,7 @@ mod tests {
         let result = compact(
             &provider,
             &model,
+            &provider,
             &mut history,
             &mut ContextGauge::default(),
             &bare_context(),
@@ -1752,9 +2042,9 @@ mod tests {
             &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, None, &model, &cancel),
             &AgentConfig::default(),
+            trigger(CompactReason::Manual, None),
             None,
             RetryPolicy::default(),
-            CompactReason::Manual,
             &RunLedger::default(),
         )
         .await;
@@ -1849,6 +2139,7 @@ mod tests {
         let result = compact(
             provider,
             &model,
+            provider,
             history,
             &mut ContextGauge::default(),
             context,
@@ -1857,9 +2148,9 @@ mod tests {
             &EventSender::new(raw_tx, 0),
             &test_hooks(registry, None, &model, cancel),
             &AgentConfig::default(),
+            trigger(CompactReason::Manual, None),
             None,
             RetryPolicy::default(),
-            CompactReason::Manual,
             ledger,
         )
         .await;
@@ -2010,6 +2301,7 @@ mod tests {
         let result = compact(
             provider,
             &small_context_model(SUMMARY_CONTEXT_WINDOW),
+            provider,
             history,
             &mut ContextGauge::restored(SUMMARISED_PROMPT),
             &bare_context(),
@@ -2018,9 +2310,9 @@ mod tests {
             &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, None, &model, &cancel),
             &AgentConfig::default(),
-            instructions,
+            trigger(reason, instructions),
+            None,
             RetryPolicy::default(),
-            reason,
             &RunLedger::default(),
         )
         .await;
@@ -2249,8 +2541,11 @@ mod tests {
     const LAYER_TEXT: &str = "Written by the layer";
     const SUMMARY_FAILURE: &str = "model not found";
     const NOT_FOUND_STATUS: u16 = 404;
+    const RATE_LIMITED_STATUS: u16 = 429;
     const LAYER_INPUT_MSG: &str = "the layer's input replaces the transcript";
     const SUMMARY_PAIR_LEN: usize = 2;
+    /// Longer than any test takes, so a cache only goes cold on purpose.
+    const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
     /// What a narrowed summary read, then the whole one that landed.
     const PARTIAL_INPUT: u64 = 1_000;
     const WHOLE_INPUT: u64 = 3_000;
@@ -2340,6 +2635,7 @@ mod tests {
         compact_head(
             provider,
             &model,
+            provider,
             history,
             &test_hooks(&registry, None, &model, &cancel),
             &config,
@@ -2500,34 +2796,47 @@ mod tests {
     /// The lines the prompt's owners read are theirs to place. Every other
     /// line, like one an inner layer added after an outer one wrote the
     /// prompt, is appended, and maki's own prompt takes them all.
-    #[test_case(Some(format!("{LAYER_TEXT}\n{}", instructions())), Some(instructions()) ; "layer_placed_all")]
-    #[test_case(Some(format!("{LAYER_TEXT}\n{REQUEST_EXTRA}")), Some(REQUEST_EXTRA.into()) ; "layer_placed_one")]
-    #[test_case(Some(LAYER_TEXT.into()), None ; "layer_placed_none")]
-    #[test_case(None, Some(instructions()) ; "no_prompt")]
+    #[test_case(Some(format!("{LAYER_TEXT}\n{}", instructions())), Some(instructions()), false ; "layer_placed_all")]
+    #[test_case(Some(format!("{LAYER_TEXT}\n{REQUEST_EXTRA}")), Some(REQUEST_EXTRA.into()), false ; "layer_placed_one")]
+    #[test_case(Some(LAYER_TEXT.into()), None, false ; "layer_placed_none")]
+    #[test_case(None, Some(instructions()), false ; "no_prompt")]
+    #[test_case(None, None, true ; "fork")]
     #[tokio::test]
     async fn each_instruction_line_reaches_the_summarizer_once(
         prompt: Option<String>,
         placed_instructions: Option<String>,
+        fork: bool,
     ) {
-        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
-        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+        let model = default_model();
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]).warm();
+        let mut history = live_session(&model, Some(RequestOptions::default()));
+        let mode = if fork {
+            SummaryMode::Fork
+        } else {
+            SummaryMode::Summary
+        };
 
-        compact_with_layer(
+        compact_forked(
+            CompactReason::Manual,
+            &provider,
             &provider,
             &mut history,
-            0,
-            serve_then_pass(move || SummaryInputs {
+            &model,
+            move || SummaryInputs {
                 prompt: prompt.clone(),
                 instructions: Some(instructions()),
                 placed_instructions: placed_instructions.clone(),
+                mode,
                 ..Default::default()
-            }),
+            },
+            &RunLedger::default(),
         )
         .await
         .unwrap();
 
         let requests = provider.requests.lock().unwrap();
         let sent = requests[0].last().unwrap().first_text_content().unwrap();
+        assert_eq!(sent.starts_with(FORK_TEXT_ONLY), fork, "{sent}");
         for line in [REQUEST_EXTRA, LAYER_EXTRA] {
             assert_eq!(sent.matches(line).count(), 1, "{sent}");
         }
@@ -2677,6 +2986,7 @@ mod tests {
         let plugin = compact_head(
             &provider,
             &model,
+            &provider,
             &mut history,
             &test_hooks(&registry, None, &model, &cancel),
             &AgentConfig::default(),
@@ -2785,6 +3095,7 @@ mod tests {
     fn served() -> Result<Served, AgentError> {
         Ok(Served {
             result: layer_answer().result,
+            mode: SummaryMode::Summary,
             input_tokens: SERVED_INPUT,
         })
     }
@@ -2874,6 +3185,289 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), Some(expected));
     }
 
+    const LIVE_SYSTEM: &str = "the session's own system prompt";
+    const LIVE_TOOL: &str = "live_tool";
+    const THOUGHT: &str = "thinking it over";
+    const SIGNATURE: &str = "signed";
+    const OTHER_SPEC: &str = "anthropic/claude-opus-5";
+    const THINKING_BUDGET: u32 = 4_096;
+    /// Above the thinking room and below the model's cap, so a request asks
+    /// for exactly this, and not [`SUMMARY_OUTPUT_BUDGET`].
+    const LIVE_OUTPUT_BUDGET: u32 = 20_000;
+
+    fn thinking_reply(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: THOUGHT.into(),
+                    signature: Some(SIGNATURE.into()),
+                    reasoning_id: None,
+                    progress_update: false,
+                },
+                ContentBlock::Text { text: text.into() },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// A session that sent requests for `model` with `sent`, under a frame
+    /// built before its messages so their signatures stay.
+    fn live_session(model: &Model, sent: Option<RequestOptions>) -> History {
+        let mut history = History::new(Vec::new());
+        let tools = RequestTools::assembled(
+            json!([{ "name": LIVE_TOOL }]),
+            &AgentConfig::default(),
+            model,
+        );
+        fit_frame(
+            &mut history,
+            RunContext::fixed(LIVE_SYSTEM.into(), tools),
+            None,
+            model,
+        );
+        for message in [
+            Message::user(KEPT_TEXT.into()),
+            thinking_reply(LAYER_TEXT),
+            Message::user(CARRIED.into()),
+            thinking_reply(SUMMARY),
+        ] {
+            history.push(message);
+        }
+        if let Some(opts) = sent {
+            history.note_sent(opts, LIVE_OUTPUT_BUDGET, Instant::now().into_std());
+        }
+        history
+    }
+
+    fn thinking_opts() -> RequestOptions {
+        RequestOptions {
+            thinking: ThinkingConfig::Budget(THINKING_BUDGET),
+            ..Default::default()
+        }
+    }
+
+    fn fork_inputs() -> SummaryInputs {
+        SummaryInputs {
+            mode: SummaryMode::Fork,
+            ..Default::default()
+        }
+    }
+
+    /// `summary` writes a summary and `session` serves the session model.
+    /// The layer passes on what it is served.
+    async fn compact_forked(
+        reason: CompactReason,
+        summary: &MockProvider,
+        session: &MockProvider,
+        history: &mut History,
+        session_model: &Model,
+        inputs: impl Fn() -> SummaryInputs + Send + Sync + 'static,
+        ledger: &RunLedger,
+    ) -> Result<Option<String>, AgentError> {
+        let registry = ToolRegistry::new();
+        script_compact(&registry, serve_then_pass(inputs));
+        let cancel = CancelToken::none();
+        compact_head(
+            summary,
+            &default_model(),
+            session,
+            history,
+            &test_hooks(&registry, None, session_model, &cancel),
+            &AgentConfig::default(),
+            CompactSteer {
+                reason,
+                ..CompactSteer::manual()
+            },
+            0,
+            ledger,
+        )
+        .await
+    }
+
+    /// The summary provider holds no responses, so a summary would panic.
+    #[tokio::test]
+    async fn fork_sends_the_live_prefix_and_keeps_only_text() {
+        let model = default_model();
+        let session = MockProvider::new(vec![Ok(StreamResponse {
+            message: thinking_reply(SUMMARY),
+            ..text_response(StopReason::EndTurn)
+        })])
+        .warm();
+        let mut history = live_session(&model, Some(thinking_opts()));
+        let transcript = history.as_slice().to_vec();
+        let wire = history.request_prefix().unwrap().1.clone();
+
+        compact_forked(
+            CompactReason::Manual,
+            &MockProvider::new(Vec::new()),
+            &session,
+            &mut history,
+            &model,
+            fork_inputs,
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*session.systems.lock().unwrap(), [LIVE_SYSTEM]);
+        assert_eq!(*session.tools.lock().unwrap(), [wire]);
+        assert_eq!(
+            *session.opts.lock().unwrap(),
+            [thinking_opts().clamped(&model)]
+        );
+        assert_eq!(
+            *session.turn_outputs.lock().unwrap(),
+            [Some(LIVE_OUTPUT_BUDGET)]
+        );
+        let requests = session.requests.lock().unwrap();
+        let [sent] = requests.as_slice() else {
+            panic!("{requests:?}");
+        };
+        assert_eq!(sent[..transcript.len()], transcript);
+        assert_eq!(sent.len(), transcript.len() + 1);
+        let prompt = sent.last().unwrap().first_text_content().unwrap();
+        assert!(prompt.starts_with(FORK_TEXT_ONLY));
+        assert_eq!(
+            history.as_slice()[1].content,
+            [ContentBlock::Text {
+                text: SUMMARY.into()
+            }]
+        );
+    }
+
+    /// One way a fork can stop paying, set up on a session that would
+    /// otherwise fork.
+    struct ForkCase {
+        model: Model,
+        history: History,
+        cache_ttl: Option<Duration>,
+        reason: CompactReason,
+        input: Option<Vec<Given>>,
+    }
+
+    fn fork_case() -> ForkCase {
+        let model = default_model();
+        ForkCase {
+            history: live_session(&model, Some(thinking_opts())),
+            model,
+            cache_ttl: Some(CACHE_TTL),
+            reason: CompactReason::Manual,
+            input: None,
+        }
+    }
+
+    /// Whichever provider gets the one request tells which route ran. Late
+    /// tools are left to `History::sent_prefix`'s own cases.
+    #[test_case(|_| {}, true ; "whole_input")]
+    #[test_case(|case| case.input = Some((0..case.history.len()).map(Given::Transcript).collect()), true ; "whole_input_by_identity")]
+    #[test_case(|case| case.history = live_session(&case.model, None), false ; "fresh_frame")]
+    #[test_case(|case| case.input = Some(vec![Given::Transcript(0), Given::Transcript(1)]), false ; "narrowed_input")]
+    #[test_case(|case| case.cache_ttl = Some(Duration::ZERO), false ; "stale")]
+    #[test_case(|case| case.cache_ttl = None, false ; "unknown_cache")]
+    #[test_case(|case| case.reason = CompactReason::Overflow, false ; "overflow")]
+    #[test_case(|case| case.model.context_window = LIVE_OUTPUT_BUDGET, false ; "budget_does_not_fit")]
+    #[test_case(|case| case.model.pricing = ModelPricing::per_million(3.0, 15.0, 0.0, 3.0), false ; "no_cache_discount")]
+    #[test_case(|case| { case.history.strip_thinking(); }, false ; "rewritten_history")]
+    #[test_case(|case| case.history = live_session(&Model::from_spec(OTHER_SPEC).unwrap(), Some(thinking_opts())), false ; "switched_model")]
+    #[tokio::test]
+    async fn fork_only_extends_a_warm_sent_request(change: fn(&mut ForkCase), forked: bool) {
+        let mut case = fork_case();
+        change(&mut case);
+        let ForkCase {
+            model,
+            mut history,
+            cache_ttl,
+            reason,
+            input,
+        } = case;
+        let reply = || vec![Ok(text_response(StopReason::EndTurn))];
+        let summary = MockProvider::new(reply());
+        let session = MockProvider {
+            cache_ttl,
+            ..MockProvider::new(reply())
+        };
+
+        compact_forked(
+            reason,
+            &summary,
+            &session,
+            &mut history,
+            &model,
+            move || SummaryInputs {
+                input: input.clone(),
+                ..fork_inputs()
+            },
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
+
+        let asked = |provider: &MockProvider| provider.requests.lock().unwrap().len();
+        assert_eq!(
+            (asked(&session), asked(&summary)),
+            (usize::from(forked), usize::from(!forked))
+        );
+    }
+
+    fn tool_call_reply() -> Result<StreamResponse, AgentError> {
+        let mut reply = thinking_reply(SUMMARY);
+        reply.content.extend(tool_use(LIVE_TOOL).content);
+        Ok(StreamResponse {
+            message: reply,
+            ..text_response(StopReason::ToolUse)
+        })
+    }
+
+    fn empty_reply() -> Result<StreamResponse, AgentError> {
+        Ok(StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                ..Default::default()
+            },
+            ..text_response(StopReason::EndTurn)
+        })
+    }
+
+    const BAD_REQUEST_STATUS: u16 = 400;
+    /// Quotes room for less than [`LIVE_OUTPUT_BUDGET`], which a planned
+    /// budget would be retried at.
+    const BUDGET_OVERFLOW: &str =
+        "input length and `max_tokens` exceed context limit: 30000 + 20000 > 40000";
+
+    /// The session provider holds one response, so a retry would panic, and
+    /// a wait would hang. A smaller replayed budget would miss the cache.
+    #[test_case(|| Ok(text_response(StopReason::MaxTokens)) ; "truncated")]
+    #[test_case(empty_reply ; "empty")]
+    #[test_case(tool_call_reply ; "called_tools")]
+    #[test_case(|| Err(AgentError::api(RATE_LIMITED_STATUS, SUMMARY_FAILURE)) ; "rate_limited")]
+    #[test_case(|| Err(overflow_error()) ; "overflow")]
+    #[test_case(|| Err(AgentError::api(BAD_REQUEST_STATUS, BUDGET_OVERFLOW)) ; "budget_overflow")]
+    #[test_case(|| Err(AgentError::api(NOT_FOUND_STATUS, SUMMARY_FAILURE)) ; "error")]
+    #[tokio::test]
+    async fn a_fork_fault_summarizes_instead(reply: fn() -> Result<StreamResponse, AgentError>) {
+        let model = default_model();
+        let session = MockProvider::new(vec![reply()]).warm();
+        let summary = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = live_session(&model, Some(thinking_opts()));
+
+        compact_forked(
+            CompactReason::Manual,
+            &summary,
+            &session,
+            &mut history,
+            &model,
+            fork_inputs,
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(session.requests.lock().unwrap().len(), 1);
+        assert_eq!(*summary.systems.lock().unwrap(), [FALLBACK_SYSTEM]);
+        assert_eq!(texts(&history), [Some(SUMMARY_QUESTION), Some("response")]);
+    }
+
     /// A summary cut at its output limit may end before what the session
     /// goes on from, so nothing lands. The mock holds one response, so a
     /// retry would panic.
@@ -2894,6 +3488,79 @@ mod tests {
 
         assert!(matches!(result, Err(AgentError::TruncatedSummary)));
         assert_eq!(texts(&history), [Some(KEPT_TEXT)]);
+    }
+
+    /// The summary provider holds no responses, so a fallback would panic.
+    #[tokio::test]
+    async fn a_cancelled_fork_does_not_fall_back() {
+        let model = default_model();
+        let session = MockProvider::new(vec![Err(AgentError::Cancelled)]).warm();
+        let mut history = live_session(&model, Some(thinking_opts()));
+        let transcript = history.as_slice().to_vec();
+
+        let result = compact_forked(
+            CompactReason::Manual,
+            &MockProvider::new(Vec::new()),
+            &session,
+            &mut history,
+            &model,
+            fork_inputs,
+            &RunLedger::default(),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        assert_eq!(history.as_slice(), transcript);
+    }
+
+    #[tokio::test]
+    async fn fork_bills_the_session_rate() {
+        const INPUT_TOKENS: u64 = 1_000;
+        const OUTPUT_TOKENS: u64 = 100;
+        let usage = TokenUsage {
+            input: INPUT_TOKENS,
+            output: OUTPUT_TOKENS,
+            ..Default::default()
+        };
+        let mut model = default_model();
+        model.supports_fast_override = Some(FastSupport::Supported);
+        model.pricing = ModelPricing {
+            input: 1.0,
+            output: 2.0,
+            fast: Some(FastPricing {
+                input: 3.0,
+                output: 6.0,
+            }),
+            ..Default::default()
+        };
+        let session = MockProvider::new(vec![Ok(StreamResponse {
+            usage,
+            ..text_response(StopReason::EndTurn)
+        })])
+        .warm();
+        let fast = RequestOptions {
+            fast: true,
+            ..Default::default()
+        };
+        let mut history = live_session(&model, Some(fast));
+        let ledger = RunLedger::default();
+
+        compact_forked(
+            CompactReason::Manual,
+            &MockProvider::new(Vec::new()),
+            &session,
+            &mut history,
+            &model,
+            fork_inputs,
+            &ledger,
+        )
+        .await
+        .unwrap();
+
+        assert!(session.opts.lock().unwrap()[0].fast);
+        let totals = ledger.totals();
+        assert_eq!(totals.cost, model.billed_cost(&usage, true));
+        assert_eq!(totals.list_cost, model.list_cost(&usage, true));
     }
 
     #[tokio::test]
@@ -3210,6 +3877,7 @@ mod tests {
         compact_head(
             &provider,
             &summary_model,
+            &provider,
             &mut history,
             &test_hooks(&registry, None, &session_model, &cancel),
             &AgentConfig::default(),

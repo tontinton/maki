@@ -14,7 +14,7 @@ use maki_providers::{
 };
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
-use strum::Display;
+use strum::{Display, VariantArray};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, watch};
 use tracing::warn;
@@ -634,7 +634,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
 
 /// Why a run ended. The provider's `StopReason` describes one turn, this
 /// describes the whole run, including the endings only the agent knows about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display, VariantArray)]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum DoneReason {
@@ -644,8 +644,8 @@ pub enum DoneReason {
     /// The session spent its `max_budget_usd`.
     MaxBudget,
     Cancelled,
-    /// A manual `/compact` ended the run, but no user turn ended with it, so
-    /// a goal loop should not treat this as a turn boundary.
+    /// A compaction run ended. No turn ends this way, so a goal loop never
+    /// sees it as a turn boundary.
     Compact,
     /// Nothing new reached the model: an `agent.user_message` layer dropped
     /// the message, or [`crate::Agent::resume`] found nothing to answer.
@@ -729,9 +729,49 @@ pub struct ToolPart {
     pub body: Option<Arc<SharedBuf>>,
 }
 
+/// A host input's number in its session, from 1. A cancel names the newest
+/// one it covers, so it reaches what was sent before it and nothing after.
+pub type InputId = u64;
+
+/// Why a run exists. The session knows it when the run starts, so hosts read
+/// it here instead of guessing from the events that follow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum RunOrigin {
+    /// Answers host input `input`.
+    Prompt { input: InputId, text: String },
+    /// A host `/compact`.
+    Compact { input: InputId },
+    /// Background work finished and woke the session.
+    Woken { text: String },
+    /// A plugin's `request_compact`. Answers no host input.
+    Requested,
+}
+
+impl RunOrigin {
+    /// The host input this run answers, `None` for one nobody sent.
+    pub fn input(&self) -> Option<InputId> {
+        match self {
+            Self::Prompt { input, .. } | Self::Compact { input } => Some(*input),
+            Self::Woken { .. } | Self::Requested => None,
+        }
+    }
+
+    /// Prompt or Woken: the runs `TurnStart`, `TurnEnd` and `TurnError`
+    /// describe. A compaction is never a turn, cancelled or not.
+    pub fn is_turn(&self) -> bool {
+        matches!(self, Self::Prompt { .. } | Self::Woken { .. })
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
+    /// The first event of every run, before anything can fail, so each run
+    /// opens with its origin and ends with exactly one `Done` or `Error`.
+    RunStarted {
+        origin: RunOrigin,
+    },
     TextDelta {
         text: String,
     },
@@ -1488,6 +1528,45 @@ pub struct Envelope {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentInfo>,
     pub run_id: u64,
+}
+
+impl Envelope {
+    /// The host input whose run this ends, on that run's `Done` or `Error`.
+    /// `origin` is what [`RunTracker::observe`] said of it.
+    pub fn answered_input(&self, origin: Option<&RunOrigin>) -> Option<InputId> {
+        let ends_run = matches!(
+            self.event,
+            AgentEvent::Done { .. } | AgentEvent::Error { .. }
+        );
+        if !ends_run || self.subagent.is_some() {
+            return None;
+        }
+        origin?.input()
+    }
+}
+
+/// Every run opens with [`AgentEvent::RunStarted`], so the newest one is all
+/// a host needs to know whose events it is reading.
+#[derive(Default)]
+pub struct RunTracker {
+    run: Option<(u64, RunOrigin)>,
+}
+
+impl RunTracker {
+    /// Feed every envelope, in order. Returns the origin of the run it
+    /// belongs to, or `None` for a run that never announced itself, like a
+    /// stale sender's.
+    pub fn observe(&mut self, envelope: &Envelope) -> Option<&RunOrigin> {
+        if let AgentEvent::RunStarted { origin } = &envelope.event
+            && envelope.subagent.is_none()
+        {
+            self.run = Some((envelope.run_id, origin.clone()));
+        }
+        self.run
+            .as_ref()
+            .filter(|(run_id, _)| *run_id == envelope.run_id)
+            .map(|(_, origin)| origin)
+    }
 }
 
 /// The only way to create a session event stream.

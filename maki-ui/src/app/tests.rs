@@ -39,9 +39,10 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals, SessionControl,
-    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskLabel,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
+    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
+    TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
+    result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -1135,7 +1136,8 @@ fn ctrl_c_closes_palette() {
 }
 
 /// Plugins that only watch read the prompt here, instead of wrapping
-/// `agent.user_message` just to see it go by.
+/// `agent.user_message` just to see it go by. It fires when the agent says
+/// the run started, so a turn queued behind another starts after it.
 #[test]
 fn turn_start_carries_what_the_user_typed() {
     const TYPED: &str = "fix the parser";
@@ -1143,6 +1145,16 @@ fn turn_start_carries_what_the_user_typed() {
     let probe = probe_events(&mut app);
 
     app.start_from_queue(&queued_msg(TYPED));
+    let run_id = app.run_id;
+    app.update(agent_msg_with_run_id(
+        AgentEvent::RunStarted {
+            origin: RunOrigin::Prompt {
+                input: run_id,
+                text: TYPED.into(),
+            },
+        },
+        run_id,
+    ));
 
     let (event, data) = probe.try_recv_autocmd().expect("TurnStart fired");
     assert_eq!(event, "TurnStart");

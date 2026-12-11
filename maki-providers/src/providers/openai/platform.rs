@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use maki_storage::auth::OAuthTokens;
 use maki_storage::id::SessionRef;
@@ -48,6 +49,9 @@ const CHAT_THINKING: ThinkingFallback = ThinkingFallback::Dialect(&dialect::STAN
 const CODEX_PLAN_CONTEXT_WINDOW: u32 = 272_000;
 const GPT_5_6_PLAN_CONTEXT_WINDOW: u32 = 372_000;
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+/// OpenAI keeps a cached prefix for 5 to 10 minutes unread, so the shorter
+/// end is the one a fork can count on.
+const PROMPT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 // The backend lists a model only to clients at or past its minimal Codex CLI
 // version. That gate guards Codex CLI features Maki never uses, so Maki claims a
 // version no release will reach instead of trailing each one by an update.
@@ -557,6 +561,10 @@ impl Provider for OpenAi {
 
     fn needs_model_discovery(&self) -> bool {
         self.auth.held_tokens().is_some()
+    }
+
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        Some(PROMPT_CACHE_TTL)
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {

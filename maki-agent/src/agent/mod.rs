@@ -9,7 +9,7 @@ mod streaming;
 pub mod tool_dispatch;
 mod transcript;
 
-pub use compaction::{CompactReason, compact};
+pub use compaction::{CompactReason, CompactTrigger, compact};
 pub use display_order::{DisplayItem, display_order, observation_detail, observation_line};
 pub use frame::{HostPrompt, RunContext, RunContextBuilder, plan_mode_update};
 pub use history::{
@@ -19,7 +19,7 @@ pub use history::{
 };
 pub use hook::{
     AgentCall, AgentHook, AgentHooks, AgentSlot, CompactAnswer, CompactJob, CompactLink,
-    CompactResult, Given, Served, SummaryCall, SummaryInputs,
+    CompactResult, Given, Served, SummaryCall, SummaryInputs, SummaryMode,
 };
 pub use instructions::{
     CallInstructions, Instructions, LoadedInstructions, build_system_prompt,

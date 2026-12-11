@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use maki_config::ThinkingDisplay;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -65,6 +66,9 @@ pub(crate) struct CacheControl {
 pub(crate) const EPHEMERAL: CacheControl = CacheControl {
     r#type: "ephemeral",
 };
+/// How long an [`EPHEMERAL`] entry lives unread: Anthropic's default, which
+/// every read renews.
+pub(crate) const EPHEMERAL_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Deserialize)]
 struct Usage {

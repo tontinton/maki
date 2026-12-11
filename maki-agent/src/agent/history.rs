@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use maki_providers::{CompactionMark, ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, Role};
+use maki_providers::{
+    CompactionMark, ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, RequestOptions, Role,
+};
 use maki_storage::auth::now_millis;
 use maki_storage::frame::{LiveFacts, StoredFrame};
 use maki_storage::id::MakiId;
@@ -126,6 +129,41 @@ pub fn live_header(session: MakiId) -> Option<Arc<SessionHeader>> {
     live_entries().get(&session)?.header()
 }
 
+/// What the live prompt cache holds: the frame's system, the wire it sent and
+/// what the last request carried with them.
+pub(crate) struct SentPrefix<'a> {
+    pub system: &'a str,
+    pub tools: &'a Value,
+    pub opts: RequestOptions,
+    pub output_budget: u32,
+    /// `history[..messages_len]` is what that request carried, so a fork
+    /// reads its cache only while it extends exactly that.
+    pub messages_len: usize,
+    /// When the answered attempt went out: the cache entry it read or wrote
+    /// expires from here.
+    pub at: Instant,
+}
+
+/// The last request answered, held as it went out. [`History::sent_prefix`]
+/// compares it with the session at the one place it is read, so no edit has
+/// to remember to forget it.
+struct SentRequest {
+    /// Held, so its identity is the identity of the system prefix.
+    frame: Arc<StoredFrame>,
+    /// Held, so a wire that grew since is another allocation.
+    wire: Arc<Value>,
+    model: String,
+    /// Moved by every edit that is not an append.
+    epoch: u64,
+    messages_len: usize,
+    /// A fork has to send the same: other thinking settings miss the cache.
+    opts: RequestOptions,
+    /// The `max_tokens` on the wire, after every clamp and budget retry. It
+    /// sets the thinking budget, which is part of the cache key.
+    output_budget: u32,
+    at: Instant,
+}
+
 pub struct History {
     /// The value the mirror publishes, held whole so the two can never
     /// disagree and so a new run can never inherit the last one's epoch.
@@ -139,6 +177,7 @@ pub struct History {
     /// because messages only make sense under the prefix they were sent with,
     /// and every frontend already keeps a `History` for the whole session.
     live: Option<LiveFrame>,
+    sent: Option<SentRequest>,
 }
 
 impl History {
@@ -148,6 +187,7 @@ impl History {
             mirror: None,
             unsaved: false,
             live: None,
+            sent: None,
         }
     }
 
@@ -199,6 +239,48 @@ impl History {
         ))
     }
 
+    /// Call once a request on the live frame is answered, with the
+    /// `max_tokens` it was answered under and when that attempt went out.
+    pub(crate) fn note_sent(&mut self, opts: RequestOptions, output_budget: u32, at: Instant) {
+        let (Some(frame), Some(live)) = (&self.snapshot.frame, &self.live) else {
+            return;
+        };
+        self.sent = Some(SentRequest {
+            frame: Arc::clone(frame),
+            wire: Arc::clone(&live.wire),
+            model: live.model.clone(),
+            epoch: self.snapshot.epoch,
+            messages_len: self.snapshot.messages.len(),
+            opts,
+            output_budget,
+            at,
+        });
+    }
+
+    /// What the live prompt cache holds for `model`. `None` before the first
+    /// request, or once the frame, the wire, the model or anything but an
+    /// append to the transcript changed since.
+    pub(crate) fn sent_prefix(&self, model: &Model) -> Option<SentPrefix<'_>> {
+        let sent = self.sent.as_ref().filter(|sent| {
+            self.frame()
+                .is_some_and(|frame| Arc::ptr_eq(&sent.frame, frame))
+                && self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(&sent.wire, &live.wire))
+                && sent.epoch == self.snapshot.epoch
+                && sent.model == model.spec()
+        })?;
+        Some(SentPrefix {
+            system: sent.frame.prefix()?,
+            tools: &sent.wire,
+            opts: sent.opts,
+            output_budget: sent.output_budget,
+            messages_len: sent.messages_len,
+            at: sent.at,
+        })
+    }
+
     /// The head the last compaction wrote, read off its mark: the first
     /// marked message sits at `len - 1`. `None` when no mark is there, or it
     /// no longer sits where its `len` says, as after a cut inside the head.
@@ -238,7 +320,8 @@ impl History {
     /// in one step and publishes once, so no reader, and no failure after it,
     /// ever sees a transcript without a frame. Context updates go: they were
     /// changes against the old prompt, which the new one states in full.
-    /// Thinking is unbound, as signatures belong to the old prefix.
+    /// Thinking is unbound, as signatures belong to the old prefix, and the
+    /// epoch moves, so nothing sent before counts as cached.
     pub(crate) fn restart(&mut self, mut messages: Vec<Message>, frame: NewFrame) {
         messages.retain(|m| !m.is_context_update());
         unbind_thinking(&mut messages);

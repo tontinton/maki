@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use maki_agent::AgentMode;
 use maki_agent::agent::{
     AgentCall, AgentSlot, CompactAnswer, CompactJob, CompactLink, CompactReason, CompactResult,
-    Given, Served, SummaryCall, SummaryInputs,
+    Given, Served, SummaryCall, SummaryInputs, SummaryMode,
 };
 use maki_agent::cancel::CancelToken;
 use maki_agent::permissions::{LayerAnswer, LayerVerdict};
@@ -25,7 +25,10 @@ use maki_lua::{
     Permission, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRowAction, PluginHost,
     PluginPermissions, SessionEndReason, UiAction,
 };
-use maki_providers::{CompactionMark, ContentBlock, ImageMediaType, ImageSource, Message, Role};
+use maki_providers::{
+    CompactionMark, ContentBlock, ImageMediaType, ImageSource, Message, Role,
+    estimate_message_tokens,
+};
 use maki_storage::id::MakiId;
 use test_case::test_case;
 use tokio::time::timeout;
@@ -2306,6 +2309,7 @@ const LAYER_INSTRUCTIONS: &str = "layer instructions";
 const LAYER_INPUT: &str = "layer input";
 const OTHER_PLUGIN: &str = "other_plugin";
 const BAD_INPUT_AT: &str = "input: messages[0].content[0]";
+const ESTIMATED_TEXT: &str = "a text long enough to weigh a few tokens";
 /// A trailing call would be closed like on resume, so a later message is what
 /// leaves this one unanswered.
 const ORPHAN_TOOL_USE: &str = r#"{
@@ -2410,6 +2414,7 @@ fn fire_compact_job(
             Ok(SummaryCall { inputs, reply }) = calls => {
                 let _ = reply.send(Ok(Served {
                     result: served_result(),
+                    mode: SummaryMode::Summary,
                     input_tokens: 0,
                 }));
                 (answer.await, Some(inputs))
@@ -2548,7 +2553,7 @@ fn a_bad_input_makes_prev_throw_with_its_location() {
 /// The outer layer's bad write or bad `prev` throws where it made it, its
 /// `pcall` catches it, and its retry reaches an inner layer that sees none
 /// of it. Each layer marks the summary, so a skipped one shows.
-#[test_case("req.system = 1" ; "wrong_type")]
+#[test_case(r#"req.mode = "warp""# ; "mode_typo")]
 #[test_case(&format!("req.input = {ORPHAN_TOOL_USE} prev(req, ctx)") ; "orphan_tool_use_in_input")]
 #[test_case(r#"req.reason = "auto""# ; "read_only_write")]
 #[test_case("req.colour = 1" ; "unknown_field")]
@@ -2556,7 +2561,7 @@ fn a_bad_input_makes_prev_throw_with_its_location() {
 fn a_bad_argument_throws_in_the_layer_that_wrote_it(bad: &str) {
     let (reg, host) = host();
     let inner = format!(
-        r#"assert(req.input == nil and req.reason == "manual")
+        r#"assert(req.mode == "summary" and req.input == nil and req.reason == "manual")
     assert(#req:messages() == {SUMMARIZED})
     local res = prev(req, ctx)
     res.summary = "{INNER_SAW_CLEAN}"
@@ -2711,6 +2716,40 @@ fn blank_summary_inputs_read_as_nil() {
         (served.system, served.prompt, served.instructions),
         (None, None, None)
     );
+}
+
+#[test_case("", SummaryMode::Summary ; "unset")]
+#[test_case(r#"req.mode = "fork""#, SummaryMode::Fork ; "fork")]
+#[test_case(r#"req.mode = "fork" req.mode = nil assert(req.mode == "summary", req.mode)"#, SummaryMode::Summary ; "nil_resets")]
+fn mode_reaches_the_summarizer(set_mode: &str, expected: SummaryMode) {
+    let (reg, host) = host();
+    let body = format!(
+        r#"assert(req.mode == "summary", req.mode)
+    {set_mode}
+    return prev(req, ctx)"#
+    );
+    load(&host, LAYER_PLUGIN, &compact_layer(&body));
+
+    let (_, served) = fire_compact(&reg);
+
+    assert_eq!(served.expect("the layer called prev").mode, expected);
+}
+
+/// The layer reports the estimate as its summary, so no summary is paid for.
+#[test_case(&format!("{ESTIMATED_TEXT:?}"), || vec![text_message(Role::User, ESTIMATED_TEXT)] ; "text")]
+#[test_case("req:messages()", || transcript()[..SUMMARIZED].to_vec() ; "messages")]
+#[test_case("{}", Vec::new ; "empty_table")]
+fn estimate_counts_text_and_messages(subject: &str, counted: fn() -> Vec<Message>) {
+    let (reg, host) = host();
+    let body = format!(
+        r#"return {{ messages = {{ text("user", "q") }}, summary = tostring(req:estimate({subject})) }}"#
+    );
+    load(&host, LAYER_PLUGIN, &compact_layer(&body));
+
+    let (answer, _) = fire_compact(&reg);
+
+    let summary = answer.expect("the layer answered").result.summary;
+    assert_eq!(summary, estimate_message_tokens(&counted()).to_string());
 }
 
 /// `input` can only be a list, so `{}` is one.

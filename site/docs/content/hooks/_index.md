@@ -271,9 +271,10 @@ The agent loop fires five slots of its own:
 | `agent.compact.prepare` | before the transcript goes to the summarizer | `{ results, budget, collapse }` |
 | `agent.compact` | when a compaction runs | `req` ([below](#agent-compact)) |
 
-They follow the tool slot contract. `ctx` carries `session_id`, `task_id` (set
-inside a subagent), `model`, `context_size`, `context_window`, and
-`deadline_ms` (except on `agent.compact`).
+They follow the tool slot contract. `ctx` is a plain table with
+`session_id`, `task_id` (set inside a subagent), `model`, `context_size`,
+`context_window`, and `deadline_ms` (except on `agent.compact`). Read
+`ctx.session_id` here, where a tool handler calls `ctx:session_id()`.
 
 A layer on any of them needs `agent`, `session_read` and `session_write`,
 because every slot can hand it text the user or the model wrote, and steering
@@ -372,18 +373,37 @@ Return a table with any of:
 
 - `skip = true`: skip this compaction, same as `nil, reason`. An overflow
   cannot be skipped, because the run cannot go on without compacting.
-- `defer = text`: put off an automatic compaction by one turn. `text` becomes
-  the model's next message, so the model can save its state with tools before
-  the summary.
+- `defer = text`: put off an automatic or requested compaction by one turn.
+  `text` becomes the model's next message, so the model can save its state
+  with tools before the summary.
 - `instructions`: appended to the summary prompt, after the configured and
   requested ones.
 - `continue`: text appended to the message the agent resumes with.
 
 A granted `defer` wins over `skip`. Maki grants one defer between two
-compactions, so the next automatic compaction cannot be deferred again, even
-when the save turn ended the run. Maki ignores `defer` for the other three
-reasons, and when the window has no room left for the save turn. Subagents
-honor it too.
+compactions, so the next compaction cannot be deferred again, even when the
+save turn ended the run. Maki ignores `defer` for `manual` and `overflow`, and
+for a `requested` compaction of an idle session. It also ignores it when the
+window has no room left for the save turn. Subagents honor it too.
+
+A deferred `requested` compaction stays queued. It runs before the next model
+request, or right away when the save turn ended the run. To let an idle
+session save its state first, send the save request with
+[`maki.session.prompt`](/docs/lua-api/#maki-session-prompt). Then call
+`request_compact` from that turn's `TurnEnd`. Under `maki -p` and the SDK
+this also works for the last turn before input ends, because the session
+waits for that turn's `TurnEnd` handlers before it ends (see
+[headless](/docs/headless/)).
+
+Any compaction that lands answers a queued request too, so a request queued
+before an automatic compaction does not compact twice. Once the session is
+ending, `request_compact` returns an error instead of queueing, so a
+`SessionEnd` handler cannot start one. An ACP `session/close` refuses new
+requests and cancels the session in one step, before `SessionEnd` fires,
+so a request queued just before the close does not start either.
+
+A compaction is no turn. It fires no `TurnStart`, `TurnEnd` or `TurnError`,
+and `CompactionDone` reports one that landed.
 
 This slot decides when a compaction runs. What the summary says belongs in
 [`agent.compact`](#agent-compact). `instructions` from here reach it in
@@ -431,12 +451,15 @@ Each layer gets a `req` of its own. Read its fields by name:
 | `budget` | the tokens a result may take and still leave the next request under `usable`. `nil` when the new prompt and the carried messages alone reach `usable` |
 | `previous` | the messages the last compaction wrote, or `nil` |
 | `req:messages()` | the messages being replaced, as a fresh list on every call. It throws once the compaction is over |
-| `system`, `prompt`, `instructions`, `input` | what the layer passes to `prev`, [below](#passing-the-request-down) |
+| `req:estimate(x)` | maki's token estimate for `x`, as an integer |
+| `system`, `prompt`, `instructions`, `input`, `mode` | what the layer passes to `prev`, [below](#passing-the-request-down) |
 
 `instructions` starts as the configured, requested and
-`agent.compact.before` instructions, one per line, or `nil`. Only these four
-fields take a value. Maki checks the type as you write it, so a wrong one
-throws on that line. Writing `nil` clears a field. Writing any other field
+`agent.compact.before` instructions, one per line, or `nil`. `mode` starts as
+`"summary"`, or `"fork"` when an outer layer chose
+[fork mode](#fork-mode). Only these five fields take a value. Maki checks the
+type as you write it, so a wrong one throws on that line. Writing `nil` clears
+a field, and `req.mode` reads `"summary"` again. Writing any other field
 throws, such as `req.reason is read-only` or `req.foo: unknown field`.
 
 Messages have the shape of a
@@ -449,6 +472,11 @@ the result, and keeps them as stored, thinking included. Only the signatures
 of their thinking are dropped when the result lands. Everything else, such as
 the result `prev` returns, is yours to edit in place.
 
+`req:estimate` takes a list of messages or a string, which counts as one user
+message. It checks a list like `input` below and counts it the way
+`req.budget` counts a result, originals as stored. A bad list or any other
+value throws.
+
 `previous` is the start of `req:messages()`, so a layer can tell its own last
 result apart from the turns after it. Post-compaction instructions from the
 config follow it. Only a layer of the plugin that wrote that result gets it.
@@ -458,7 +486,7 @@ that result, and when that result reaches into the carried messages.
 #### Passing the request down
 
 `prev(req, ctx)` takes the `req` your layer was given, runs the summarizer and
-reads four fields back from it:
+reads five fields back from it:
 
 - `system`: the system prompt of the summary request.
 - `prompt`: the request that ends the transcript. Maki uses a short built-in
@@ -472,6 +500,7 @@ reads four fields back from it:
 - `input`: the messages to summarize, `req:messages()` when `nil`. Maki checks
   it like [`maki.session.new`](/docs/lua-api/#maki-session-new), except that
   `{}` is an empty list.
+- `mode`: `"summary"` or `"fork"`.
 
 A blank `system`, `prompt` or `instructions` counts as `nil`. Maki checks the
 fields when the layer calls `prev`. A bad one makes `prev` throw in that layer
@@ -479,8 +508,9 @@ with its location, such as `input: messages[3].content[0]`. The layer can catch
 it with `pcall`, fix `req` and call `prev` again. Layers below see only what
 was passed to `prev`, never another layer's unsent edits.
 
-It returns `{ messages, summary }`, where `messages` is the question
-`What did we do so far?` followed by the reply. It throws the provider error when the summary fails. A summary cut
+It returns `{ messages, summary, mode }`, where `messages` is the question
+`What did we do so far?` followed by the reply, and `mode` names the request
+that ran. It throws the provider error when the summary fails. A summary cut
 off at its output limit fails too, since it may end before the state the
 session goes on from.
 
@@ -521,7 +551,11 @@ The layers share 30 seconds of their own time. The summary they wait on in
 `prev` does not count, because it can take minutes. When the time runs out,
 maki drops the chain and goes on as if no layer answered: it uses a summary
 `prev` wrote over the whole part, or writes its own. Esc ends a compaction at
-any point.
+any point. Outside the TUI, the host's cancel (an SDK `interrupt` or an ACP
+`session/cancel`) acts as Esc. It cancels every prompt sent before it, queued
+ones included. A compaction a plugin requested answers no prompt, so any
+cancel during it ends it. A prompt sent during that compaction waits for it
+to end.
 
 The built-in `compaction` plugin is a layer on this slot. It sets the summary
 prompt and template and the resume message that asks the model to restore its
@@ -543,11 +577,202 @@ User plugins load after the built-in ones, so this layer runs before the
 built-in plugin. That plugin sets `prompt` without reading
 `req.instructions`, so maki appends them, the new line included. With the
 plugin off, maki appends them to its short prompt, so the layer works either
-way. Below a layer that places the instructions in its own prompt, maki
-appends only the new line.
+way. Below a layer that places the instructions itself, such as the first
+example, maki appends only the new line.
+
+#### Fork mode
+
+Set `req.mode = "fork"` to send the summary request as the session's next
+turn. It carries the live system prompt, tools, thinking blocks and request
+options, and the prompt follows the transcript as one more user message. A
+warm prompt cache then covers most of the input, and that part is billed at
+the cache read rate.
+
+A cold fork bills the whole transcript at the session model's input rate,
+which usually costs more than a regular summary on the compaction model. So
+maki forks only when all of these hold:
+
+- The compaction is not an `overflow`.
+- The session sent a request since the last compaction or resume, and the
+  prompt, tools, model and history have not changed since.
+- `input` starts with every message of that request, as `req:messages()`
+  gives them. An unset `input` does. An `input` that drops or edits one of
+  them does not.
+- The provider declares how long its cache lasts, and that request is
+  younger. Anthropic (Bedrock included) and OpenAI declare 5 minutes. Other
+  providers declare none and never fork.
+- The session model bills cached input below fresh input, or has no price.
+- The fork, with the output limit of that request, fits the session model's
+  window.
+
+Otherwise maki sends a regular summary request. A fork that fails for any
+reason but a cancel falls back to one too. The `mode` that `prev` returns says
+which request ran.
+
+A fork differs from a regular summary request:
+
+- It runs on the session's model and provider, at the session's rate.
+  `req.model` does not apply.
+- It ignores `system` and skips `agent.compact.prepare`, image stripping and
+  thinking stripping, because each would change the cached prefix.
+- Maki adds a line before the prompt that asks for text only, since the tools
+  are listed only for the cache. The summary keeps only the text of the reply.
+  A reply that calls a tool or is cut off at its output limit counts as a
+  failed fork.
+
+#### Examples
+
+Each example is the `init.lua` of a config dir. The first and the last one
+load their prompt text with `require("prompts")` from `lua/prompts.lua` in the
+same config dir, as in [where plugin code goes](/docs/plugins/#where-plugin-code-goes).
+
+This layer replaces the summary prompts and the resume message with text from
+`lua/prompts.lua`, which returns `system`, `user` and `resume`:
+
+```lua
+local P = require("prompts")
+
+maki.api.set_slot("agent.compact", function(prev, req, ctx)
+  req.system = P.system
+  req.prompt = req.instructions
+      and P.user .. "\n\nAdditional instructions:\n" .. req.instructions
+    or P.user
+  local res = prev(req, ctx)
+  res.messages = {
+    { role = "user", content = { { type = "text", text = "What did we do so far?" } } },
+    { role = "assistant", content = { { type = "text", text = res.summary } } },
+  }
+  res.resume = P.resume
+  return res
+end)
+```
+
+An always-on agent compacts a session over 100k tokens after 4 idle minutes.
+It keeps the newest turns verbatim and starts the new window from a profile, a
+dated log and notes in the session's data directory. Its `plugin.toml` grants
+`agent`, `session_read`, `session_write`, `fs_read` and `fs_write`:
+
+```lua
+local IDLE_MS = 4 * 60 * 1000
+local IDLE_MIN_TOKENS = 100000
+local KEEP_RECENT = 6
+local LOG_DAYS = 3
+local DAY = 24 * 60 * 60
+local idle, background = {}, {}
+
+maki.api.create_autocmd({ "TurnStart", "TurnEnd" }, {
+  callback = function(ev)
+    local sid = ev.data.session_id
+    if idle[sid] then idle[sid]:stop() end
+    if ev.event ~= "TurnEnd" or ev.data.context_size < IDLE_MIN_TOKENS then return end
+    idle[sid] = maki.defer_fn(function()
+      background[sid] = maki.session.request_compact({ session = sid }) or nil
+    end, IDLE_MS)
+  end,
+})
+
+local function hidden(text)
+  return { role = "user", display_text = "", content = { { type = "text", text = text } } }
+end
+
+local function starts_turn(msg)
+  if msg.role ~= "user" or msg.display_text == "" then return false end
+  for _, block in ipairs(msg.content) do
+    if block.type == "tool_result" then return false end
+  end
+  return true
+end
+
+-- Cut at a user turn, so no tool call is split from its result.
+local function split_recent(msgs)
+  local cut = #msgs + 1
+  for i = #msgs, math.max(1, #msgs - KEEP_RECENT + 1), -1 do
+    if starts_turn(msgs[i]) then cut = i end
+  end
+  return table.move(msgs, 1, cut - 1, 1, {}), table.move(msgs, cut, #msgs, 1, {})
+end
+
+local function read(dir, name)
+  return maki.fs.read(maki.fs.joinpath(dir, name)) or ""
+end
+
+-- profile.md and notes.md are kept by the agent with the write tools.
+-- The plugin owns the log: one file per day.
+maki.api.set_slot("agent.compact", function(prev, req, ctx)
+  local sid = ctx.session_id
+  if ctx.task_id or req.reason ~= "requested" or not background[sid] then return prev(req, ctx) end
+  background[sid] = nil
+  local dir = assert(maki.session.data_dir({ session = sid }))
+  local older, recent = split_recent(req:messages())
+  req.input = older
+  local res = prev(req, ctx)
+
+  maki.fs.mkdir(maki.fs.joinpath(dir, "log"), { parents = true })
+  local today = os.date("!%Y-%m-%d")
+  maki.fs.append(maki.fs.joinpath(dir, "log", today .. ".md"),
+    "## " .. os.date("!%H:%M") .. "\n" .. res.summary .. "\n\n")
+  local log = {}
+  for k = LOG_DAYS - 1, 0, -1 do
+    table.insert(log, read(dir, "log/" .. os.date("!%Y-%m-%d", os.time() - k * DAY) .. ".md"))
+  end
+
+  res.messages = {
+    hidden("About the user:\n" .. read(dir, "profile.md")),
+    hidden("Log:\n" .. table.concat(log)),
+    hidden("Notes on work in progress:\n" .. read(dir, "notes.md")),
+  }
+  table.move(recent, 1, #recent, #res.messages + 1, res.messages)
+  return res
+end)
+```
+
+This layer updates the previous checkpoint rather than summarizing it again,
+and frames it as a handoff. `req.previous` reaches it because its own layer
+wrote that checkpoint. Its `lua/prompts.lua` returns `system`, `template`,
+`update`, `header` and `resume`:
+
+```lua
+local P = require("prompts")
+
+local function text_of(msg)
+  local parts = {}
+  for _, block in ipairs(msg.content) do
+    if block.type == "text" then table.insert(parts, block.text) end
+  end
+  return table.concat(parts, "\n")
+end
+
+maki.api.set_slot("agent.compact", function(prev, req, ctx)
+  local prompt = { P.template }
+  if req.previous then
+    local msgs = req:messages()
+    req.input = table.move(msgs, #req.previous + 1, #msgs, 1, {})
+    prompt = {
+      "Current checkpoint:\n" .. text_of(req.previous[#req.previous]),
+      P.update,
+      P.template,
+    }
+  end
+  if req.instructions then
+    table.insert(prompt, "Additional instructions:\n" .. req.instructions)
+  end
+  req.system = P.system
+  req.prompt = table.concat(prompt, "\n\n")
+  local res = prev(req, ctx)
+  res.messages = {
+    { role = "user", display_text = "", content = { { type = "text", text = P.header } } },
+    { role = "assistant", content = { { type = "text", text = res.summary } } },
+  }
+  res.resume = P.resume
+  return res
+end)
+```
 
 On an overflow, maki retries with less `input`: it collapses tool results,
-then drops the oldest rounds. The prompt stays whole.
+then drops the oldest rounds. The prompt, and so the checkpoint, stays whole.
+A layer that must fit a small compaction model can trim the oldest turns of
+`req.input` itself, until `req:estimate` of the input, prompt and system
+leaves room for the reply in `maki.model.info(req.model).context_window`.
 
 ## Completion sources
 

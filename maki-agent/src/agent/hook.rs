@@ -137,9 +137,34 @@ impl CompactJob {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum SummaryMode {
+    #[default]
+    Summary,
+    /// Sent as the session's next turn on its live prefix, so a warm prompt
+    /// cache covers most of it.
+    Fork,
+}
+
+impl SummaryMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Fork => "fork",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Summary, Self::Fork]
+            .into_iter()
+            .find(|mode| mode.as_str() == text)
+    }
+}
+
 /// One entry of a message list a layer handed back. A message the chain gave
-/// out comes back by identity, never compared by value, so coverage is plain
-/// indices and nothing is lost in the trip through Lua.
+/// out comes back by identity, never compared by value, so coverage and the
+/// fork's cached prefix are plain indices and nothing is lost in the trip
+/// through Lua.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Given {
     /// `transcript[i]`, verbatim, thinking and all.
@@ -159,6 +184,7 @@ pub struct SummaryInputs {
     pub instructions: Option<String>,
     /// What the summary reads instead of `transcript[..summarized]`.
     pub input: Option<Vec<Given>>,
+    pub mode: SummaryMode,
     /// The instructions the owners of `prompt` read, and so placed in it
     /// themselves. The host appends every other line of `instructions` after
     /// `prompt`, and all of them after its own fallback, so no layer can drop
@@ -179,6 +205,19 @@ impl SummaryInputs {
                     Given::New(_) => None,
                 })
                 .eq(0..summarized)
+        })
+    }
+
+    /// How many leading entries of `input` are `Transcript(j)` at position
+    /// `j`, all `summarized` when `input` is unset. A fork keeps the cache
+    /// exactly that far.
+    pub fn kept_prefix(&self, summarized: usize) -> usize {
+        self.input.as_ref().map_or(summarized, |input| {
+            input
+                .iter()
+                .enumerate()
+                .take_while(|(at, given)| matches!(given, Given::Transcript(index) if index == at))
+                .count()
         })
     }
 
@@ -216,6 +255,8 @@ pub struct CompactAnswer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Served {
     pub result: CompactResult,
+    /// The route that ran, which may be a summary where a fork was asked.
+    pub mode: SummaryMode,
     /// What the summary request read, the size the session had before.
     pub input_tokens: u32,
 }
@@ -479,19 +520,20 @@ mod tests {
         }
     }
 
-    #[test_case(None, true ; "unset")]
-    #[test_case(Some(vec![Given::Transcript(0), Given::Transcript(1)]), true ; "whole")]
-    #[test_case(Some(vec![Given::Transcript(0)]), false ; "older_part")]
-    #[test_case(Some(vec![Given::Transcript(0), Given::New(Message::user(TEXT.into()))]), false ; "edited_tail")]
-    #[test_case(Some(vec![Given::Transcript(1), Given::Transcript(0)]), false ; "reordered")]
-    #[test_case(Some(vec![Given::New(Message::user(TEXT.into())), Given::Transcript(0), Given::Transcript(1), Given::New(Message::user(TEXT.into()))]), true ; "new_around_the_whole")]
-    #[test_case(Some(vec![Given::Transcript(0), Given::Transcript(1), Given::Transcript(1)]), false ; "repeated")]
-    fn coverage_is_read_off_the_indices(input: Option<Vec<Given>>, whole: bool) {
+    #[test_case(None, 2, true ; "unset")]
+    #[test_case(Some(vec![Given::Transcript(0), Given::Transcript(1)]), 2, true ; "whole")]
+    #[test_case(Some(vec![Given::Transcript(0)]), 1, false ; "older_part")]
+    #[test_case(Some(vec![Given::Transcript(0), Given::New(Message::user(TEXT.into()))]), 1, false ; "edited_tail")]
+    #[test_case(Some(vec![Given::Transcript(1), Given::Transcript(0)]), 0, false ; "reordered")]
+    #[test_case(Some(vec![Given::New(Message::user(TEXT.into())), Given::Transcript(0), Given::Transcript(1), Given::New(Message::user(TEXT.into()))]), 0, true ; "new_around_the_whole")]
+    #[test_case(Some(vec![Given::Transcript(0), Given::Transcript(1), Given::Transcript(1)]), 2, false ; "repeated")]
+    fn coverage_is_read_off_the_indices(input: Option<Vec<Given>>, kept: usize, whole: bool) {
         const SUMMARIZED: usize = 2;
         let inputs = SummaryInputs {
             input,
             ..SummaryInputs::default()
         };
+        assert_eq!(inputs.kept_prefix(SUMMARIZED), kept);
         assert_eq!(inputs.covers_whole(SUMMARIZED), whole);
     }
 }

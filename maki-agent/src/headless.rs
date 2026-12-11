@@ -3,6 +3,7 @@ use std::iter;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -11,9 +12,10 @@ use maki_providers::model::Model;
 use maki_providers::provider::{self, Provider};
 use maki_providers::{Message, RequestOptions, Timeouts};
 use maki_storage::blocking;
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::SessionClaim;
 use serde_json::Value;
+use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -21,7 +23,7 @@ use tokio::time::{sleep_until, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
 
-use crate::agent::{self, AgentHooks, CompactReason, HostPrompt, RunContext, RunContextBuilder};
+use crate::agent::{self, AgentHooks, CompactTrigger, HostPrompt, RunContext, RunContextBuilder};
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedPrompts;
@@ -33,8 +35,9 @@ use crate::tools::{
 use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    DoneReason, EventStreamGuard, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunLedger,
-    RunTotals, SessionEvents, SessionMailbox, ToolDeferral, ToolOutputLines, event_stream,
+    CompactRequest, DoneReason, EventStreamGuard, InputId, McpHandle, McpSession, ModelSlot,
+    PermissionsConfig, RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox,
+    ToolDeferral, ToolOutputLines, event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,6 +47,7 @@ const UNREPORTED_TAIL: &str = "Tasks still running are stopped, and resuming thi
 const LAPSED_CAUSE: &str = "--background-timeout ran out";
 const STOPPED_CAUSE: &str = "maki was interrupted";
 const FAILED_CAUSE: &str = "the last run failed";
+const SWITCH_FAILED: &str = "Could not switch to";
 
 /// What a session does with tool calls that move off their turn.
 #[derive(Clone, Debug)]
@@ -208,13 +212,29 @@ impl KeepAlive {
 }
 
 enum Next {
-    Prompt(AgentInput),
+    Prompt(InputId, AgentInput),
     Woken(AgentInput),
-    /// A `/compact`, with the user's guidance for the summary.
-    Compact(Option<String>),
+    /// A host's `/compact`, with its guidance.
+    Compact(InputId, Option<String>),
+    /// A plugin's request, which answers no input.
+    Requested(CompactRequest),
 }
 
 impl Next {
+    fn origin(&self) -> RunOrigin {
+        match self {
+            Self::Prompt(input, agent_input) => RunOrigin::Prompt {
+                input: *input,
+                text: agent_input.message.clone(),
+            },
+            Self::Woken(agent_input) => RunOrigin::Woken {
+                text: agent_input.message.clone(),
+            },
+            Self::Compact(input, _) => RunOrigin::Compact { input: *input },
+            Self::Requested(_) => RunOrigin::Requested,
+        }
+    }
+
     /// Whether the turn still runs, on the model it had, once a switch
     /// failed. A prompt's or compaction's caller has its answer in the
     /// error. Woken notices are already out of the mailbox, so skipping the
@@ -222,11 +242,25 @@ impl Next {
     fn survives_failed_switch(&self) -> bool {
         matches!(self, Self::Woken(_))
     }
+
+    fn into_work(self) -> Work {
+        match self {
+            Self::Compact(_, guidance) => Work::Compact(CompactTrigger::Manual(guidance)),
+            Self::Requested(request) => Work::Compact(CompactTrigger::Requested(request)),
+            Self::Prompt(_, input) | Self::Woken(input) => Work::Turn(input),
+        }
+    }
+}
+
+/// What a run does: a compaction, or a turn on its input.
+enum Work {
+    Compact(CompactTrigger),
+    Turn(AgentInput),
 }
 
 /// Where an interactive session's turns come from.
 struct Inputs {
-    host: UnboundedReceiver<SessionInput>,
+    host: UnboundedReceiver<(InputId, SessionInput)>,
     modes: UnboundedReceiver<AgentMode>,
     keep_alive: KeepAlive,
     /// Ends the session at once, whatever is still out.
@@ -239,27 +273,49 @@ impl Inputs {
     /// switched to. Every prompt carries the mode current when it was sent,
     /// so the last switch is never older than the last prompt.
     ///
+    /// While prompts can come, a plugin's compaction request runs as soon as
+    /// it is queued, after any input the host already sent. A request queued
+    /// during a run is the run's to take. One still queued when the session
+    /// would end runs before it does, and once the session ends a request
+    /// is refused instead of queued.
+    ///
     /// The stop wins over an input that is ready in the same poll, so a
     /// stopped session never takes notices it would not deliver.
     async fn next(&mut self) -> Option<Next> {
         let stop = self.stop.clone();
         let next = async {
-            if let Some(asked) = self.host.recv().await {
-                return Some(match asked {
-                    SessionInput::Prompt(input) => Next::Prompt(input),
-                    SessionInput::Compact(guidance) => Next::Compact(guidance),
-                });
+            let asked = tokio::select! {
+                biased;
+                asked = self.host.recv() => asked.map(|(id, asked)| match asked {
+                    SessionInput::Prompt(input) => Next::Prompt(id, input),
+                    SessionInput::Compact(guidance) => Next::Compact(id, guidance),
+                }),
+                request = self.keep_alive.mailbox.next_compact() => Some(Next::Requested(request)),
+            };
+            if asked.is_some() {
+                return asked;
             }
             if let Some(mode) = iter::from_fn(|| self.modes.try_recv().ok()).last() {
                 self.keep_alive.switch_mode(mode);
             }
-            self.keep_alive.next_input().await.map(Next::Woken)
+            match self.keep_alive.next_input().await {
+                Some(woken) => Some(Next::Woken(woken)),
+                None => self
+                    .keep_alive
+                    .mailbox
+                    .take_compact_or_close()
+                    .map(Next::Requested),
+            }
         };
-        tokio::select! {
+        let next = tokio::select! {
             biased;
             () = stop.cancelled() => None,
             next = next => next,
+        };
+        if next.is_none() {
+            self.keep_alive.mailbox.close();
         }
+        next
     }
 
     /// What never reached the model dies with the process once stopped.
@@ -286,21 +342,43 @@ fn woken_input(like: &AgentInput) -> AgentInput {
     }
 }
 
-/// Resolve a provider, or report the failure on the event stream and let the
-/// caller give up. Every site that reaches a provider comes through here, so a
-/// failed connect cannot be silent on one path and loud on another. What giving
-/// up means is the caller's call: abandon the session, or skip this turn.
-async fn connect(
-    model: &mut Model,
-    timeouts: Timeouts,
-    event_tx: &EventSender,
-) -> Option<Arc<dyn Provider>> {
-    match provider::from_model_async(model, timeouts).await {
-        Ok(p) => Some(Arc::from(p)),
-        Err(e) => {
-            error!(error = %e, "provider error");
-            let _ = event_tx.send(AgentEvent::error(&e, RunTotals::default()));
-            None
+/// Every site that reaches a provider comes through here, so each failed
+/// connect is logged alike. Reporting it is the caller's: it ends the
+/// session, ends the run, or becomes a notice of a run that carries on.
+async fn connect(model: &mut Model, timeouts: Timeouts) -> Result<Arc<dyn Provider>, AgentError> {
+    provider::from_model_async(model, timeouts)
+        .await
+        .map(Arc::from)
+        .inspect_err(|e| error!(error = %e, model = %model.spec(), "provider error"))
+}
+
+fn switch_failed_notice(wanted: &Model, kept: &Model, error: &AgentError) -> String {
+    format!(
+        "{SWITCH_FAILED} {}, this turn stays on {}: {}",
+        wanted.spec(),
+        kept.spec(),
+        error.user_message()
+    )
+}
+
+/// One run on the event stream: it opens with `RunStarted` and ends with
+/// exactly one `Done` or `Error`. The agent sends `Done` for every run that
+/// returns `Ok`, and [`Self::end`] sends the `Error`, so no other code ends
+/// a run.
+struct RunScope {
+    event_tx: EventSender,
+}
+
+impl RunScope {
+    fn open(event_tx: EventSender, origin: RunOrigin) -> Self {
+        let _ = event_tx.send(AgentEvent::RunStarted { origin });
+        Self { event_tx }
+    }
+
+    fn end(self, (result, totals): (Result<DoneReason, AgentError>, RunTotals)) {
+        if let Err(e) = result {
+            error!(error = %e, "agent error");
+            let _ = self.event_tx.send(AgentEvent::error(&e, totals));
         }
     }
 }
@@ -349,6 +427,7 @@ struct ContextSpec {
     instructions: String,
     slots: Arc<ResolvedPrompts>,
     config: AgentConfig,
+    registry: Arc<ToolRegistry>,
     excluded_tools: Vec<&'static str>,
     mcp: bool,
     background: bool,
@@ -363,6 +442,7 @@ impl ContextSpec {
         instructions: &agent::Instructions,
         slots: Arc<ResolvedPrompts>,
         config: AgentConfig,
+        registry: Arc<ToolRegistry>,
         excluded_tools: Vec<&'static str>,
         mcp: Option<&McpHandle>,
     ) -> Self {
@@ -371,6 +451,7 @@ impl ContextSpec {
             instructions: instructions.text.clone(),
             slots,
             config,
+            registry,
             excluded_tools,
             mcp: mcp.is_some(),
             background: true,
@@ -380,7 +461,7 @@ impl ContextSpec {
 
     async fn render(&self, model: &Model, workflow: bool) -> RunContext {
         let tools = RequestTools::build_with_background(
-            ToolRegistry::global(),
+            &self.registry,
             &self.vars,
             model,
             &self.config,
@@ -417,6 +498,8 @@ fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String>
 
 pub struct InteractiveParams {
     pub model: Model,
+    /// The plugin tools and hooks the session's runs see.
+    pub registry: Arc<ToolRegistry>,
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
@@ -451,13 +534,44 @@ pub struct InteractiveParams {
     pub stop: CancelToken,
 }
 
+/// A host's way to end its session, for a host whose stop is not a signal
+/// (an ACP close). Dropping it stops the session too.
+pub struct SessionStop {
+    trigger: CancelTrigger,
+    session_id: MakiId,
+}
+
+impl SessionStop {
+    /// The token goes in [`InteractiveParams::stop`].
+    pub fn new(session_id: MakiId) -> (Self, CancelToken) {
+        let (trigger, token) = CancelToken::new();
+        (
+            Self {
+                trigger,
+                session_id,
+            },
+            token,
+        )
+    }
+
+    /// Closes the mailbox before the cancel. A `request_compact` made once
+    /// this returns is refused, and the session checks its stop before its
+    /// queue, so no requested compaction starts after a stop.
+    pub fn stop(self) {
+        if let Ok(mailbox) = SessionMailbox::open(self.session_id) {
+            mailbox.close();
+        }
+        self.trigger.cancel();
+    }
+}
+
 /// What a host asks of its session. One channel carries both, so they run
 /// in the order sent, and what is queued when the input ends still runs
 /// unless the session is stopped.
 pub enum SessionInput {
     Prompt(AgentInput),
     /// A `/compact` with the user's guidance for the summary, cancelled by
-    /// [`InteractiveHandle::cancel_tx`]. It ends in `Done` with
+    /// [`Canceller::cancel`]. It ends in `Done` with
     /// [`DoneReason::Compact`] (an empty transcript too, untouched), `Done`
     /// with [`DoneReason::Cancelled`], or `Error`.
     Compact(Option<String>),
@@ -469,12 +583,72 @@ impl From<AgentInput> for SessionInput {
     }
 }
 
+#[derive(Debug, Error)]
+#[error("the session no longer takes input")]
+pub struct SessionClosed;
+
+/// Numbers each input it sends, so a cancel can name what it covers.
+pub struct InputSender {
+    tx: UnboundedSender<(InputId, SessionInput)>,
+    issued: Arc<AtomicU64>,
+}
+
+impl InputSender {
+    /// Ids start at 1. Dropping the sender ends the input.
+    pub fn send(&self, input: impl Into<SessionInput>) -> Result<(), SessionClosed> {
+        let id = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
+        self.tx.send((id, input.into())).map_err(|_| SessionClosed)
+    }
+
+    /// The id of the newest input sent, 0 before the first.
+    pub fn last_sent(&self) -> InputId {
+        self.issued.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Clone)]
+pub struct Canceller {
+    issued: Arc<AtomicU64>,
+    cancel: Arc<watch::Sender<InputId>>,
+}
+
+impl Canceller {
+    /// Cancels every input sent so far, queued or running, and the run in
+    /// flight that answers no input. An input sent after it runs.
+    pub fn cancel(&self) {
+        self.cancel.send_replace(self.issued.load(Ordering::SeqCst));
+    }
+}
+
+/// The session's ends of an [`InputSender`] and its [`Canceller`].
+pub struct InputReceiver {
+    pub inputs: UnboundedReceiver<(InputId, SessionInput)>,
+    /// The newest input a cancel covers.
+    pub cancels: watch::Receiver<InputId>,
+}
+
+pub fn input_channel() -> (InputSender, Canceller, InputReceiver) {
+    let (tx, inputs) = unbounded_channel();
+    let (cancel, cancels) = watch::channel(0);
+    let issued = Arc::new(AtomicU64::new(0));
+    (
+        InputSender {
+            tx,
+            issued: Arc::clone(&issued),
+        },
+        Canceller {
+            issued,
+            cancel: Arc::new(cancel),
+        },
+        InputReceiver { inputs, cancels },
+    )
+}
+
 pub struct InteractiveHandle {
     pub tool_names: Vec<String>,
-    /// Dropping it ends the input.
-    pub input_tx: UnboundedSender<SessionInput>,
+    pub input_tx: InputSender,
     pub answer_tx: UnboundedSender<String>,
-    pub cancel_tx: watch::Sender<()>,
+    pub canceller: Canceller,
     pub model_tx: UnboundedSender<Model>,
     /// Send through [`Self::switch_mode`], which also tells background work.
     pub mode_tx: UnboundedSender<AgentMode>,
@@ -511,6 +685,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             &instructions,
             Arc::clone(&params.prompt_slots),
             params.config.clone(),
+            Arc::clone(&params.registry),
             params.excluded_tools,
             params.mcp_handle.as_ref(),
         )
@@ -526,9 +701,15 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
 
     let (guard, events) = event_stream();
     let base_tx = guard.sender(0);
-    let (input_tx, input_rx) = unbounded_channel::<SessionInput>();
+    let (
+        input_tx,
+        canceller,
+        InputReceiver {
+            inputs: input_rx,
+            cancels: cancel_rx,
+        },
+    ) = input_channel();
     let (answer_tx, answer_rx) = unbounded_channel::<String>();
-    let (cancel_tx, cancel_rx) = watch::channel(());
     let (model_tx, mut model_rx) = unbounded_channel::<Model>();
     let (mode_tx, mode_rx) = unbounded_channel::<AgentMode>();
 
@@ -558,7 +739,14 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let track_spend = Arc::clone(&spend);
     let task = tokio::spawn(run_session(guard, params.mcp_handle.clone(), async move {
         let mut model = params.model;
-        let mut provider = connect(&mut model, params.timeouts, &base_tx).await?;
+        let mut provider = match connect(&mut model, params.timeouts).await {
+            Ok(provider) => provider,
+            // Before any run opened: the session itself fails to start.
+            Err(e) => {
+                let _ = base_tx.send(AgentEvent::error(&e, RunTotals::default()));
+                return None;
+            }
+        };
         let mut track = SessionTrack::open(
             params.resumed,
             params.claim,
@@ -594,145 +782,151 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let mut listing = Listing::Due;
 
         while let Some(next) = inputs.next().await {
-            let (trigger, cancel) = params.stop.child();
-            let cancel_task = relay_cancel(&cancel_rx, trigger);
-
-            // MCP connects in the background, so a prompt that beats it waits
-            // here instead of shipping a turn without the MCP tools. The wait
-            // is racing cancel: a slow server must not pin the whole session.
-            if let Some(mcp) = &mcp {
-                let _ = cancel.race(mcp.ready()).await;
-            }
-
+            let origin = next.origin();
             let event_tx = base_tx.with_run_id(run_id);
-            let error_tx = event_tx.clone();
+            run_id += 1;
+            let run = RunScope::open(event_tx.clone(), origin.clone());
+            let (trigger, cancel) = params.stop.child();
+            let cancel_task = relay_cancel(&cancel_rx, trigger, origin.input());
 
-            if let Some(mut new_model) = iter::from_fn(|| model_rx.try_recv().ok())
-                .last()
-                .filter(|candidate| params.model_policy.allows(&candidate.spec()))
-                && new_model.spec() != model.spec()
-            {
-                match connect(&mut new_model, params.timeouts, &error_tx).await {
-                    Some(switched) => {
-                        provider = switched;
-                        model = new_model;
-                        listing = Listing::Due;
-                    }
-                    None if !next.survives_failed_switch() => {
-                        run_id += 1;
-                        continue;
-                    }
-                    None => {}
+            let ended = 'run: {
+                // MCP connects in the background, so a prompt that beats it
+                // waits here instead of shipping a turn without the MCP tools.
+                // The wait is racing cancel: a slow server must not pin the
+                // whole session.
+                if let Some(mcp) = &mcp {
+                    let _ = cancel.race(mcp.ready()).await;
                 }
-            }
-            if matches!(listing, Listing::Due) {
-                listing = await_listing(&model, provider.as_ref(), &cancel).await;
-            }
-            // The host or another session can discover the provider long after
-            // our own listing gave up, so every turn reads the registry again.
-            provider::refresh_model(&mut model, provider.as_ref());
-            // Plugin work started off the seed must run on this turn's model.
-            if let Some(seed) = &seed {
-                seed.model_slot.store(Arc::new(ModelSlot {
-                    model: model.clone(),
-                    provider: Arc::clone(&provider),
-                }));
-            }
-            let (result, totals) = match next {
-                Next::Compact(guidance) => {
-                    compact_session(
-                        &mut track,
-                        &provider,
-                        &model,
-                        event_tx,
-                        &context,
-                        mcp.as_ref(),
-                        &cancel,
-                        &session_ref_clone,
-                        &params.config,
-                        params.timeouts,
-                        &params.model_policy,
-                        guidance.as_deref(),
-                    )
-                    .await
-                }
-                Next::Prompt(mut input) | Next::Woken(mut input) => {
-                    // An ask holds this lock from before its request goes out
-                    // until its answer lands, so a free lock means nothing
-                    // queued has a taker. A call moved to the background can
-                    // still be parked on it after its run ended: then whatever
-                    // is queued may be its answer, and the new run must not
-                    // wait for it to arrive.
-                    if let Ok(mut answers) = answer_rx.try_lock() {
-                        while answers.try_recv().is_ok() {}
-                    }
 
-                    adopt_chat_settings(seed.as_deref(), &input);
-                    inputs.keep_alive.follow(&input);
-
-                    // Outlives `agent` and drops with this arm, so the turn is
-                    // on disk before the next input is read, without the loop
-                    // body remembering to write it.
-                    let mut turn = track.turn(model.spec(), &input);
-                    let mut agent = Agent::new(
-                        AgentParams {
-                            provider: Arc::clone(&provider),
-                            model: model.clone(),
-                            config: params.config.clone(),
-                            tool_output_lines: ToolOutputLines::default(),
-                            permissions: Arc::clone(&task_permissions),
-                            session_id: Some(session_ref_clone.clone()),
-                            background_for: BackgroundFor::None,
-                            task_id: None,
-                            mailbox: Some(mailbox.clone()),
-                            timeouts: params.timeouts,
-                            file_access: Arc::clone(&file_access),
-                            prompt_slots: Arc::clone(&params.prompt_slots),
-                            subagent_cancels: Arc::new(CancelMap::new()),
-                            ledger: turn.ledger(),
-                            audience: ToolAudience::MAIN,
-                            model_policy: Arc::clone(&params.model_policy),
-                        },
-                        turn.run_params(event_tx, Arc::clone(&context)),
-                    )
-                    .with_loaded_instructions(
-                        instructions.loaded.clone(),
-                        instructions.files.clone(),
-                    )
-                    .with_cancel(cancel)
-                    .with_local_tools(Arc::clone(&params.local_tools))
-                    .with_mcp(mcp.clone());
-                    if !params.unattended {
-                        agent = agent.with_user_response_rx(Arc::clone(&answer_rx));
-                    }
-
-                    let preamble = match &input.prompt {
-                        Some(prompt) => McpHandle::prompt_preamble(mcp.as_deref(), prompt).await,
-                        None => Ok(Vec::new()),
-                    };
-                    let result = match preamble {
-                        Ok(preamble) => {
-                            input.preamble.extend(preamble);
-                            agent.run(input).await
+                // A failed switch is the answer to the run it was tried on,
+                // unless that run carries on: then it is a notice. A plugin's
+                // compaction answers nobody, so it leaves the switch to the
+                // host's next input.
+                if !matches!(origin, RunOrigin::Requested)
+                    && let Some(mut new_model) = iter::from_fn(|| model_rx.try_recv().ok())
+                        .last()
+                        .filter(|candidate| params.model_policy.allows(&candidate.spec()))
+                    && new_model.spec() != model.spec()
+                {
+                    match connect(&mut new_model, params.timeouts).await {
+                        Ok(switched) => {
+                            provider = switched;
+                            model = new_model;
+                            listing = Listing::Due;
                         }
-                        Err(e) => Err(e),
-                    };
-                    drop(agent);
-                    if result.is_err() {
-                        inputs.keep_alive.fail();
+                        Err(e) if !next.survives_failed_switch() => {
+                            break 'run (Err(e), RunTotals::default());
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(AgentEvent::Notice {
+                                text: switch_failed_notice(&new_model, &model, &e),
+                            });
+                        }
                     }
-                    (result, turn.ledger().totals())
                 }
+                if matches!(listing, Listing::Due) {
+                    listing = await_listing(&model, provider.as_ref(), &cancel).await;
+                }
+                // The host or another session can discover the provider long
+                // after our own listing gave up, so every turn reads the
+                // registry again.
+                provider::refresh_model(&mut model, provider.as_ref());
+                // Plugin work started off the seed must run on this turn's model.
+                if let Some(seed) = &seed {
+                    seed.model_slot.store(Arc::new(ModelSlot {
+                        model: model.clone(),
+                        provider: Arc::clone(&provider),
+                    }));
+                }
+                let mut input = match next.into_work() {
+                    Work::Compact(trigger) => {
+                        break 'run compact_session(
+                            &mut track,
+                            &provider,
+                            &model,
+                            event_tx,
+                            &context,
+                            mcp.as_ref(),
+                            &cancel,
+                            &session_ref_clone,
+                            &params.config,
+                            &params.registry,
+                            params.timeouts,
+                            &params.model_policy,
+                            trigger,
+                            &mailbox,
+                        )
+                        .await;
+                    }
+                    Work::Turn(input) => input,
+                };
+                // An ask holds this lock from before its request goes out
+                // until its answer lands, so a free lock means nothing queued
+                // has a taker. A call moved to the background can still be
+                // parked on it after its run ended: then whatever is queued
+                // may be its answer, and the new run must not wait for it to
+                // arrive.
+                if let Ok(mut answers) = answer_rx.try_lock() {
+                    while answers.try_recv().is_ok() {}
+                }
+
+                adopt_chat_settings(seed.as_deref(), &input);
+                inputs.keep_alive.follow(&input);
+
+                // Outlives `agent` and drops with this block, so the turn is
+                // on disk before the next input is read, without the loop body
+                // remembering to write it.
+                let mut turn = track.turn(model.spec(), &input);
+                let mut agent = Agent::new(
+                    AgentParams {
+                        provider: Arc::clone(&provider),
+                        model: model.clone(),
+                        config: params.config.clone(),
+                        tool_output_lines: ToolOutputLines::default(),
+                        permissions: Arc::clone(&task_permissions),
+                        session_id: Some(session_ref_clone.clone()),
+                        background_for: BackgroundFor::None,
+                        task_id: None,
+                        mailbox: Some(mailbox.clone()),
+                        timeouts: params.timeouts,
+                        file_access: Arc::clone(&file_access),
+                        prompt_slots: Arc::clone(&params.prompt_slots),
+                        subagent_cancels: Arc::new(CancelMap::new()),
+                        ledger: turn.ledger(),
+                        audience: ToolAudience::MAIN,
+                        model_policy: Arc::clone(&params.model_policy),
+                    },
+                    turn.run_params(event_tx, Arc::clone(&context)),
+                )
+                .with_loaded_instructions(instructions.loaded.clone(), instructions.files.clone())
+                .with_cancel(cancel)
+                .with_registry(Arc::clone(&params.registry))
+                .with_local_tools(Arc::clone(&params.local_tools))
+                .with_mcp(mcp.clone());
+                if !params.unattended {
+                    agent = agent.with_user_response_rx(Arc::clone(&answer_rx));
+                }
+
+                let preamble = match &input.prompt {
+                    Some(prompt) => McpHandle::prompt_preamble(mcp.as_deref(), prompt).await,
+                    None => Ok(Vec::new()),
+                };
+                let result = match preamble {
+                    Ok(preamble) => {
+                        input.preamble.extend(preamble);
+                        agent.run(input).await
+                    }
+                    Err(e) => Err(e),
+                };
+                drop(agent);
+                if result.is_err() {
+                    inputs.keep_alive.fail();
+                }
+                (result, turn.ledger().totals())
             };
             cancel_task.abort();
             let _ = cancel_task.await;
-
-            if let Err(ref e) = result {
-                error!(error = %e, "agent error");
-                let _ = error_tx.send(AgentEvent::error(e, totals));
-            }
-
-            run_id += 1;
+            run.end(ended);
         }
         inputs.warn_if_stopped();
         Some(track)
@@ -743,7 +937,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             tool_names,
             input_tx,
             answer_tx,
-            cancel_tx,
+            canceller,
             model_tx,
             mode_tx,
             session_id: session_ref,
@@ -755,9 +949,9 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     )
 }
 
-/// One `/compact` on the session's own model and frame. [`agent::compact`]
-/// sends every `Done` it ends with, a cancel's too, which leaves an `Err` to
-/// the caller.
+/// One compaction on the session's own model and frame. [`agent::compact`]
+/// sends the `Done` it ends with, a cancel's too, and then returns `Ok`, so
+/// the caller only ends a run that failed.
 #[allow(clippy::too_many_arguments)]
 async fn compact_session(
     track: &mut SessionTrack,
@@ -769,9 +963,11 @@ async fn compact_session(
     cancel: &CancelToken,
     session_id: &SessionRef,
     config: &AgentConfig,
+    registry: &ToolRegistry,
     timeouts: Timeouts,
     model_policy: &ModelPolicy,
-    guidance: Option<&str>,
+    trigger: CompactTrigger,
+    mailbox: &SessionMailbox,
 ) -> (Result<DoneReason, AgentError>, RunTotals) {
     // A cancelled lookup falls back to the session model, which `compact`
     // never asks once it sees the cancel.
@@ -789,7 +985,7 @@ async fn compact_session(
     let workflow = turn.workflow();
     let run = turn.run_params(event_tx, Arc::clone(context));
     let hooks = AgentHooks {
-        registry: ToolRegistry::global(),
+        registry,
         session_id: Some(session_id),
         task_id: None,
         model,
@@ -799,6 +995,7 @@ async fn compact_session(
     let result = agent::compact(
         &*summarizer,
         &summary_model,
+        &**provider,
         run.history,
         run.gauge,
         context,
@@ -807,25 +1004,39 @@ async fn compact_session(
         &run.event_tx,
         &hooks,
         config,
-        guidance,
+        trigger,
+        Some(mailbox),
         timeouts.retry,
-        CompactReason::Manual,
         &ledger,
     )
     .await;
     (result, ledger.totals())
 }
 
-/// Fires the turn's token on the host's next cancel. Whatever is in the
-/// channel when a turn starts was sent while none ran, so it is dropped as
-/// meant for the turn before. Prompt and cancel ride separate channels, so a
-/// cancel sent right after a prompt, before the loop picked that prompt up,
-/// is dropped with it.
-fn relay_cancel(cancel_rx: &watch::Receiver<()>, trigger: CancelTrigger) -> AbortOnDropHandle<()> {
+/// Fires the run's token on a cancel that covers `input`, at once for one
+/// sent before the run started: the host cancelled what it had sent, queued
+/// or not. A run that answers no input ends on any cancel made while it runs,
+/// as esc ends it in the TUI, and never on one made before.
+fn relay_cancel(
+    cancel_rx: &watch::Receiver<InputId>,
+    trigger: CancelTrigger,
+    input: Option<InputId>,
+) -> AbortOnDropHandle<()> {
     let mut cancel_rx = cancel_rx.clone();
     cancel_rx.mark_unchanged();
+    // Before the run's first step, not whenever the relay task gets polled.
+    if input.is_some_and(|input| *cancel_rx.borrow() >= input) {
+        trigger.handle().fire();
+    }
     AbortOnDropHandle::new(tokio::spawn(async move {
-        if cancel_rx.changed().await.is_ok() {
+        let fired = match input {
+            Some(input) => cancel_rx
+                .wait_for(|&covered| covered >= input)
+                .await
+                .is_ok(),
+            None => cancel_rx.changed().await.is_ok(),
+        };
+        if fired {
             trigger.cancel();
         }
     }))
@@ -889,21 +1100,22 @@ mod tests {
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ModelInfo, ProviderEvent, StreamResponse};
     use maki_storage::StateDir;
-    use maki_storage::id::MakiId;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
-    use tokio::sync::oneshot;
+    use tokio::sync::{Notify, oneshot};
     use tokio::task::yield_now;
 
     use super::*;
+    use crate::agent::hook::testing::script_compact;
+    use crate::agent::{CompactAnswer, CompactReason, CompactResult};
     use crate::live_session::BACKGROUND_PLAN_WRITE_DENIED;
     use crate::mcp::McpCommand;
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
     use crate::tools::test_support::stub_seed;
-    use crate::{BackgroundNotice, InputSource, TaskEnd};
+    use crate::{BackgroundNotice, Envelope, InputSource, RunTracker, TaskEnd};
 
     const RUN_ID: u64 = 7;
     const TASK_ID: &str = "toolu_bg";
@@ -932,8 +1144,10 @@ mod tests {
     const RUNS_IN_CURRENT_MODE: &str = "a woken turn must run in the mode the host switched to";
     const STOP_ENDS_SESSION: &str = "a stop must end the session without another turn";
     const FAILED_RUN_ENDS_SESSION: &str = "a failed run must not be woken once the input ended";
-    const STALE_CANCEL_IGNORED: &str = "a cancel sent before the turn started must not end it";
+    const STALE_CANCEL_IGNORED: &str =
+        "a cancel made before a run that answers no input must not end it";
     const LIVE_CANCEL_ENDS_TURN: &str = "a cancel sent during the turn must end it";
+    const SENT_INPUT_CANCELLED: &str = "a cancel must end an input sent before it, queued or not";
     const DROPPED_RELAY_FREES_CHANNEL: &str =
         "a dropped relay must not take the next turn's cancel";
     const RELAY_WAIT: Duration = Duration::from_secs(5);
@@ -970,6 +1184,19 @@ mod tests {
         "a cancel during the listing must end the compaction once, as cancelled";
     const FAILED_COMPACT_KEEPS_WAKE: &str =
         "a failed compaction must leave the keep-alive waking the result";
+    const IDLE_REQUEST_COMPACTS: &str =
+        "an idle session must compact a plugin's request without a prompt";
+    const EACH_RUN_ENDS_ONCE: &str = "every run must end once, under the origin it opened with";
+    const OPENS_WITH_ORIGIN: &str = "every event must belong to a run that opened with its origin";
+    const CANCEL_REACHES_SENT_INPUTS: &str =
+        "a cancel must end every input sent before it and the run in flight, and nothing after";
+    const REQUEST_OUTLIVES_INPUT: &str = "a request queued when the input ends must still run";
+    const LAYER_SUMMARY: &str = "the layer's summary";
+    const LAYER_PLUGIN: &str = "layer";
+    const KEYLESS_SLUG: &str = "keyless";
+    const UNSET_KEY_ENV: &str = "MAKI_HEADLESS_TEST_UNSET_KEY";
+    const NO_TURNS: u32 = 0;
+    const ONE_TURN: u32 = 1;
 
     type Listed = BoxFuture<'static, Result<Vec<ModelInfo>, AgentError>>;
 
@@ -1054,18 +1281,24 @@ mod tests {
     }
 
     fn register_listed(slug: &str, listing: fn() -> Listed) -> UnboundedReceiver<()> {
-        register_provider(slug, listing, None)
+        register_provider(slug, listing, None, None)
     }
 
     /// Every request fails at its auth, before anything leaves the process.
     fn register_refusing(slug: &str) -> UnboundedReceiver<()> {
-        register_provider(slug, lists_window, Some(Arc::new(RefusedAuth)))
+        register_provider(slug, lists_window, Some(Arc::new(RefusedAuth)), None)
+    }
+
+    /// Declares a key nobody set, so switching to it fails to connect.
+    fn register_keyless(slug: &str) -> UnboundedReceiver<()> {
+        register_provider(slug, lists_window, None, Some(UNSET_KEY_ENV.into()))
     }
 
     fn register_provider(
         slug: &str,
         listing: fn() -> Listed,
         auth: Option<Arc<dyn Hook<AuthPurpose, PluginAuth>>>,
+        api_key_env: Option<String>,
     ) -> UnboundedReceiver<()> {
         let (called, calls) = unbounded_channel();
         plugin::register(
@@ -1076,6 +1309,7 @@ mod tests {
                     codec: Some(Protocol::Openai),
                     base_url: Some(PLUGIN_ORIGIN.into()),
                     net_hosts: vec![PLUGIN_HOST.into()],
+                    api_key_env,
                     models: vec![
                         serde_json::from_value(serde_json::json!({
                             "prefixes": [LISTED_MODEL],
@@ -1116,9 +1350,9 @@ mod tests {
 
     /// A run's terminal event: `Some` with its `Done` reason, or `None` for
     /// an `Error`.
-    fn ending(event: AgentEvent) -> Option<Option<DoneReason>> {
+    fn ending(event: &AgentEvent) -> Option<Option<DoneReason>> {
         match event {
-            AgentEvent::Done { reason, .. } => Some(Some(reason)),
+            AgentEvent::Done { reason, .. } => Some(Some(*reason)),
             AgentEvent::Error { .. } => Some(None),
             _ => None,
         }
@@ -1130,7 +1364,7 @@ mod tests {
                 .await
                 .expect(TURN_ENDS)
                 .expect(TURN_ENDS);
-            if let Some(ended) = ending(envelope.event) {
+            if let Some(ended) = ending(&envelope.event) {
                 return ended;
             }
         }
@@ -1142,23 +1376,93 @@ mod tests {
             .await
             .expect(STREAM_CLOSES)
         {
-            endings.extend(ending(envelope.event));
+            endings.extend(ending(&envelope.event));
         }
         endings
     }
 
-    /// A `max_turns` of zero ends every run before it would reach the provider.
+    type RunEndings = Vec<(RunOrigin, Vec<Option<DoneReason>>)>;
+
+    /// Each run in the order it opened: its origin, then every ending it sent.
+    #[derive(Default)]
+    struct Runs {
+        tracker: RunTracker,
+        runs: RunEndings,
+    }
+
+    impl Runs {
+        /// Whether `envelope` ended its run.
+        fn record(&mut self, envelope: &Envelope) -> bool {
+            let origin = self.tracker.observe(envelope).expect(OPENS_WITH_ORIGIN);
+            if matches!(envelope.event, AgentEvent::RunStarted { .. }) {
+                self.runs.push((origin.clone(), Vec::new()));
+            }
+            let ended = ending(&envelope.event);
+            let (_, endings) = self.runs.last_mut().expect(OPENS_WITH_ORIGIN);
+            endings.extend(ended);
+            ended.is_some()
+        }
+
+        async fn until_ending(&mut self, events: &mut SessionEvents) {
+            loop {
+                let envelope = timeout(RELAY_WAIT, events.next())
+                    .await
+                    .expect(TURN_ENDS)
+                    .expect(TURN_ENDS);
+                if self.record(&envelope) {
+                    return;
+                }
+            }
+        }
+
+        async fn until_closed(mut self, events: &mut SessionEvents) -> RunEndings {
+            while let Some(envelope) = timeout(RELAY_WAIT, events.next())
+                .await
+                .expect(STREAM_CLOSES)
+            {
+                self.record(&envelope);
+            }
+            self.runs
+        }
+    }
+
+    fn prompted(input: InputId) -> RunOrigin {
+        RunOrigin::Prompt {
+            input,
+            text: PROMPT.into(),
+        }
+    }
+
     async fn spawn_listing_session(
         tmp: &TempDir,
         model: Model,
         background: BackgroundMode,
     ) -> (InteractiveHandle, SessionEvents) {
+        spawn_session_on(
+            tmp,
+            model,
+            background,
+            Arc::new(ToolRegistry::new()),
+            NO_TURNS,
+        )
+        .await
+    }
+
+    /// With [`NO_TURNS`] every run ends before it would reach the provider.
+    async fn spawn_session_on(
+        tmp: &TempDir,
+        model: Model,
+        background: BackgroundMode,
+        registry: Arc<ToolRegistry>,
+        max_turns: u32,
+    ) -> (InteractiveHandle, SessionEvents) {
         let id = MakiId::generate();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         spawn_interactive(InteractiveParams {
             model,
+            registry,
             config: AgentConfig {
-                max_turns: Some(0),
+                max_turns: Some(max_turns),
                 ..AgentConfig::default()
             },
             permissions_config: PermissionsConfig::default(),
@@ -1197,25 +1501,19 @@ mod tests {
                 .await;
 
         for _ in 0..2 {
-            handle
-                .input_tx
-                .send(prompt_in(AgentMode::Build).into())
-                .unwrap();
+            handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
             next_done(&mut events).await;
         }
         assert_eq!(answered.len(), 1, "{LISTED_ONCE}");
 
         handle.model_tx.send(plugin_model(HANGING_SLUG)).unwrap();
         for _ in 0..2 {
-            handle
-                .input_tx
-                .send(prompt_in(AgentMode::Build).into())
-                .unwrap();
+            handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
             timeout(RELAY_WAIT, hung.recv())
                 .await
                 .expect(LISTING_DUE)
                 .unwrap();
-            handle.cancel_tx.send(()).unwrap();
+            handle.canceller.cancel();
             next_done(&mut events).await;
         }
     }
@@ -1241,10 +1539,7 @@ mod tests {
                 .context_window
         };
 
-        handle
-            .input_tx
-            .send(prompt_in(AgentMode::Build).into())
-            .unwrap();
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
         next_done(&mut events).await;
         assert_ne!(slot_window(), LISTED_WINDOW);
 
@@ -1255,10 +1550,7 @@ mod tests {
                 ..ModelInfo::id_only(LISTED_MODEL.into())
             }],
         );
-        handle
-            .input_tx
-            .send(prompt_in(AgentMode::Build).into())
-            .unwrap();
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
         next_done(&mut events).await;
         assert_eq!(slot_window(), LISTED_WINDOW, "{DISCOVERY_HEALS}");
         assert_eq!(listed.len(), 1, "{LISTED_ONCE}");
@@ -1289,15 +1581,304 @@ mod tests {
             DoneReason::Compact,
             "{EMPTY_COMPACT_ENDS}"
         );
-        handle
-            .input_tx
-            .send(prompt_in(AgentMode::Build).into())
-            .unwrap();
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
         assert_eq!(
             next_done(&mut events).await,
             DoneReason::MaxTurns,
             "{PROMPT_AFTER_COMPACT}"
         );
+    }
+
+    /// A plugin asks an idle session to compact while the host can still
+    /// send. The layer writes the summary itself, so no provider is needed,
+    /// and it holds on until a prompt is queued behind the compaction.
+    #[tokio::test]
+    async fn an_idle_session_compacts_a_request_that_answers_no_prompt() {
+        plugin::begin_load();
+        let _listed = register_listed(COMPACTING_SLUG, lists_window);
+        plugin::commit_load();
+        let registry = Arc::new(ToolRegistry::new());
+        let (job_tx, mut job_rx) = unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let layer_release = Arc::clone(&release);
+        script_compact(&registry, move |job| {
+            job_tx.send((job.reason, job.instructions)).unwrap();
+            let release = Arc::clone(&layer_release);
+            Box::pin(async move {
+                release.notified().await;
+                Some(CompactAnswer {
+                    result: CompactResult {
+                        messages: vec![Message::user(LAYER_SUMMARY.into())],
+                        summary: LAYER_SUMMARY.into(),
+                        resume: None,
+                    },
+                    plugin: Some(LAYER_PLUGIN.into()),
+                    author: Some(LAYER_PLUGIN.into()),
+                })
+            })
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let (handle, mut events) = spawn_session_on(
+            &tmp,
+            plugin_model(COMPACTING_SLUG),
+            BackgroundMode::Blocking,
+            registry,
+            NO_TURNS,
+        )
+        .await;
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        let mut runs = Runs::default();
+        runs.until_ending(&mut events).await;
+
+        SessionMailbox::request_compact(handle.session_id.id(), Some(GUIDANCE.into())).unwrap();
+        let (reason, instructions) = timeout(RELAY_WAIT, job_rx.recv())
+            .await
+            .expect(IDLE_REQUEST_COMPACTS)
+            .unwrap();
+        assert_eq!(reason, CompactReason::Requested);
+        assert!(instructions.is_some_and(|text| text.contains(GUIDANCE)));
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        release.notify_one();
+        drop(handle.input_tx);
+
+        let mut compaction = Vec::new();
+        while let Some(envelope) = timeout(RELAY_WAIT, events.next())
+            .await
+            .expect(STREAM_CLOSES)
+        {
+            runs.record(&envelope);
+            if let event @ (AgentEvent::CompactionStarted | AgentEvent::CompactionDone { .. }) =
+                envelope.event
+            {
+                compaction.push(event);
+            }
+        }
+        assert!(
+            matches!(
+                compaction.as_slice(),
+                [
+                    AgentEvent::CompactionStarted,
+                    AgentEvent::CompactionDone { .. }
+                ]
+            ),
+            "{IDLE_REQUEST_COMPACTS}"
+        );
+        assert_eq!(
+            runs.runs,
+            [
+                (prompted(1), vec![Some(DoneReason::MaxTurns)]),
+                (RunOrigin::Requested, vec![Some(DoneReason::Compact)]),
+                (prompted(2), vec![Some(DoneReason::MaxTurns)]),
+            ],
+            "{EACH_RUN_ENDS_ONCE}"
+        );
+    }
+
+    enum CancelAt {
+        /// A plugin's compaction is in flight, the prompt queued behind it.
+        QueuedBehindRequestedCompaction,
+        /// The session is idle and has not picked the prompt up yet.
+        BeforePickup,
+        /// Nothing runs, and the prompt comes after the cancel.
+        BeforeTheNextPrompt,
+    }
+
+    /// The first prompt fills the transcript. A prompt that reaches its turn
+    /// fails at the refused auth, so only a cancelled one ends `Cancelled`,
+    /// and the parked layer only ends on a cancel.
+    #[test_case(
+        CancelAt::QueuedBehindRequestedCompaction,
+        vec![
+            (RunOrigin::Requested, vec![Some(DoneReason::Cancelled)]),
+            (prompted(2), vec![Some(DoneReason::Cancelled)]),
+        ] ;
+        "queued_behind_requested_compaction"
+    )]
+    #[test_case(
+        CancelAt::BeforePickup,
+        vec![(prompted(2), vec![Some(DoneReason::Cancelled)])] ;
+        "before_pickup"
+    )]
+    #[test_case(
+        CancelAt::BeforeTheNextPrompt,
+        vec![(prompted(2), vec![None])] ;
+        "after_done_then_new_prompt"
+    )]
+    #[tokio::test]
+    async fn a_cancel_reaches_exactly_the_inputs_sent_before_it(
+        cancel_at: CancelAt,
+        after_first: RunEndings,
+    ) {
+        plugin::begin_load();
+        let _listed = register_refusing(REFUSING_SLUG);
+        plugin::commit_load();
+        let registry = Arc::new(ToolRegistry::new());
+        let (job_tx, mut job_rx) = unbounded_channel();
+        script_compact(&registry, move |_| {
+            job_tx.send(()).unwrap();
+            Box::pin(pending::<Option<CompactAnswer>>())
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let (handle, mut events) = spawn_session_on(
+            &tmp,
+            plugin_model(REFUSING_SLUG),
+            BackgroundMode::Blocking,
+            registry,
+            ONE_TURN,
+        )
+        .await;
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        let mut runs = Runs::default();
+        runs.until_ending(&mut events).await;
+
+        match cancel_at {
+            CancelAt::QueuedBehindRequestedCompaction => {
+                SessionMailbox::request_compact(handle.session_id.id(), None).unwrap();
+                timeout(RELAY_WAIT, job_rx.recv())
+                    .await
+                    .expect(IDLE_REQUEST_COMPACTS)
+                    .unwrap();
+                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+                handle.canceller.cancel();
+            }
+            CancelAt::BeforePickup => {
+                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+                handle.canceller.cancel();
+            }
+            CancelAt::BeforeTheNextPrompt => {
+                handle.canceller.cancel();
+                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+            }
+        }
+        drop(handle.input_tx);
+
+        let mut expected = vec![(prompted(1), vec![None])];
+        expected.extend(after_first);
+        assert_eq!(
+            runs.until_closed(&mut events).await,
+            expected,
+            "{CANCEL_REACHES_SENT_INPUTS}"
+        );
+    }
+
+    enum Opening {
+        Prompt,
+        Woken,
+        ManualCompact,
+        RequestedCompact,
+        FailedSwitch,
+        /// The switch fails on a woken turn, which carries on with a notice.
+        WokenFailedSwitch,
+    }
+
+    #[test_case(
+        Opening::Prompt,
+        vec![(prompted(1), vec![Some(DoneReason::MaxTurns)])] ;
+        "prompt"
+    )]
+    #[test_case(
+        Opening::Woken,
+        vec![
+            (prompted(1), vec![Some(DoneReason::MaxTurns)]),
+            (RunOrigin::Woken { text: String::new() }, vec![Some(DoneReason::MaxTurns)]),
+        ] ;
+        "woken"
+    )]
+    #[test_case(
+        Opening::ManualCompact,
+        vec![(RunOrigin::Compact { input: 1 }, vec![Some(DoneReason::Compact)])] ;
+        "manual_compact"
+    )]
+    #[test_case(
+        Opening::RequestedCompact,
+        vec![(RunOrigin::Requested, vec![Some(DoneReason::Compact)])] ;
+        "requested_compact"
+    )]
+    #[test_case(Opening::FailedSwitch, vec![(prompted(1), vec![None])] ; "failed_switch")]
+    #[test_case(
+        Opening::WokenFailedSwitch,
+        vec![
+            (prompted(1), vec![Some(DoneReason::MaxTurns)]),
+            (RunOrigin::Woken { text: String::new() }, vec![Some(DoneReason::MaxTurns)]),
+        ] ;
+        "woken_failed_switch"
+    )]
+    #[tokio::test]
+    async fn every_run_opens_with_run_started_and_ends_once(
+        opening: Opening,
+        expected: RunEndings,
+    ) {
+        plugin::begin_load();
+        let _listed = register_listed(COMPACTING_SLUG, lists_window);
+        let _keyless = register_keyless(KEYLESS_SLUG);
+        plugin::commit_load();
+
+        let tmp = TempDir::new().unwrap();
+        let (handle, mut events) = spawn_listing_session(
+            &tmp,
+            plugin_model(COMPACTING_SLUG),
+            BackgroundMode::KeepAlive(LONG_WAIT),
+        )
+        .await;
+        let mut runs = Runs::default();
+        match opening {
+            Opening::Prompt => {
+                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+            }
+            Opening::Woken | Opening::WokenFailedSwitch => {
+                let mailbox = SessionMailbox::open(handle.session_id.id()).unwrap();
+                mailbox.track(TASK_ID);
+                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+                runs.until_ending(&mut events).await;
+                if matches!(opening, Opening::WokenFailedSwitch) {
+                    handle.model_tx.send(plugin_model(KEYLESS_SLUG)).unwrap();
+                }
+                settle_waking(&mailbox);
+            }
+            Opening::ManualCompact => {
+                handle.input_tx.send(SessionInput::Compact(None)).unwrap();
+            }
+            Opening::RequestedCompact => {
+                SessionMailbox::request_compact(handle.session_id.id(), None).unwrap();
+            }
+            Opening::FailedSwitch => {
+                handle.model_tx.send(plugin_model(KEYLESS_SLUG)).unwrap();
+                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+            }
+        }
+        drop(handle.input_tx);
+
+        assert_eq!(
+            runs.until_closed(&mut events).await,
+            expected,
+            "{EACH_RUN_ENDS_ONCE}"
+        );
+    }
+
+    /// A prompt the host already sent runs before a plugin's request, and a
+    /// request still queued when the input ends runs before the session does.
+    #[tokio::test]
+    async fn a_request_waits_for_sent_prompts_and_outlives_the_input() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let (mut inputs, prompt_tx, _mode_tx) =
+            inputs_for(&mailbox, BackgroundMode::Blocking, CancelToken::none());
+        let requested = |next: Option<Next>| matches!(next, Some(Next::Requested(_)));
+
+        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        SessionMailbox::request_compact(id, None).unwrap();
+        assert!(
+            matches!(inputs.next().await, Some(Next::Prompt(..))),
+            "{PROMPT_ARRIVES}"
+        );
+        assert!(requested(inputs.next().await), "{IDLE_REQUEST_COMPACTS}");
+
+        SessionMailbox::request_compact(id, None).unwrap();
+        drop(prompt_tx);
+        assert!(requested(inputs.next().await), "{REQUEST_OUTLIVES_INPUT}");
+        assert!(inputs.next().await.is_none(), "{ENDS_WHEN_IDLE}");
     }
 
     /// Each prompt leaves its message in the transcript, so each compaction
@@ -1314,10 +1895,7 @@ mod tests {
                 .await;
 
         for _ in 0..2 {
-            handle
-                .input_tx
-                .send(prompt_in(AgentMode::Build).into())
-                .unwrap();
+            handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
             handle.input_tx.send(SessionInput::Compact(None)).unwrap();
         }
         drop(handle.input_tx);
@@ -1350,7 +1928,7 @@ mod tests {
             .await
             .expect(LISTING_DUE)
             .unwrap();
-        handle.cancel_tx.send(()).unwrap();
+        handle.canceller.cancel();
         drop(handle.input_tx);
 
         assert_eq!(
@@ -1378,10 +1956,7 @@ mod tests {
         let mailbox = SessionMailbox::open(handle.session_id.id()).unwrap();
         mailbox.track(TASK_ID);
 
-        handle
-            .input_tx
-            .send(prompt_in(AgentMode::Build).into())
-            .unwrap();
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
         assert_eq!(next_ending(&mut events).await, Some(DoneReason::MaxTurns));
         handle.input_tx.send(SessionInput::Compact(None)).unwrap();
         assert_eq!(next_ending(&mut events).await, None);
@@ -1422,6 +1997,7 @@ mod tests {
                 &instructions,
                 Arc::new(slots),
                 AgentConfig::default(),
+                Arc::new(ToolRegistry::new()),
                 Vec::new(),
                 None,
             )
@@ -1455,6 +2031,7 @@ mod tests {
                 },
                 Arc::new(prompts),
                 AgentConfig::default(),
+                Arc::new(ToolRegistry::new()),
                 Vec::new(),
                 None,
             )
@@ -1549,16 +2126,43 @@ mod tests {
         assert!(retained.send(AgentEvent::Nudge).is_ok());
     }
 
+    /// A run that answers no input must not take a cancel made before it
+    /// started. One that answers an input takes a cancel that covers it,
+    /// whenever that was made.
+    #[test_case(None, false ; "answering_no_input")]
+    #[test_case(Some(1), true ; "answering_a_covered_input")]
+    #[test_case(Some(2), false ; "answering_a_later_input")]
     #[tokio::test]
-    async fn a_cancel_sent_between_turns_does_not_end_the_next_one() {
-        let (cancel_tx, cancel_rx) = watch::channel(());
-        cancel_tx.send(()).unwrap();
+    async fn a_cancel_made_before_the_run_ends_only_a_covered_input(
+        input: Option<InputId>,
+        cancelled: bool,
+    ) {
+        let (sender, canceller, receiver) = input_channel();
+        sender.send(prompt_input()).unwrap();
+        canceller.cancel();
         let (trigger, cancel) = CancelToken::none().child();
-        let relay = relay_cancel(&cancel_rx, trigger);
+        let _relay = relay_cancel(&receiver.cancels, trigger, input);
         yield_now().await;
-        assert!(!cancel.is_cancelled(), "{STALE_CANCEL_IGNORED}");
+        let message = if cancelled {
+            SENT_INPUT_CANCELLED
+        } else {
+            STALE_CANCEL_IGNORED
+        };
+        assert_eq!(cancel.is_cancelled(), cancelled, "{message}");
+    }
 
-        cancel_tx.send(()).unwrap();
+    #[test_case(None ; "answering_no_input")]
+    #[test_case(Some(2) ; "answering_a_later_input")]
+    #[tokio::test]
+    async fn a_cancel_during_the_run_ends_it(input: Option<InputId>) {
+        let (sender, canceller, receiver) = input_channel();
+        sender.send(prompt_input()).unwrap();
+        canceller.cancel();
+        let (trigger, cancel) = CancelToken::none().child();
+        let relay = relay_cancel(&receiver.cancels, trigger, input);
+
+        sender.send(prompt_input()).unwrap();
+        canceller.cancel();
         relay.await.unwrap();
         assert!(cancel.is_cancelled(), "{LIVE_CANCEL_ENDS_TURN}");
     }
@@ -1566,13 +2170,13 @@ mod tests {
     /// A turn skipped by a failed model switch drops its relay unawaited.
     #[tokio::test]
     async fn a_dropped_relay_does_not_take_the_next_turns_cancel() {
-        let (cancel_tx, cancel_rx) = watch::channel(());
+        let (_sender, canceller, receiver) = input_channel();
         let (stale_trigger, _stale) = CancelToken::none().child();
-        drop(relay_cancel(&cancel_rx, stale_trigger));
+        drop(relay_cancel(&receiver.cancels, stale_trigger, None));
         let (trigger, cancel) = CancelToken::none().child();
-        let relay = relay_cancel(&cancel_rx, trigger);
+        let relay = relay_cancel(&receiver.cancels, trigger, None);
 
-        cancel_tx.send(()).unwrap();
+        canceller.cancel();
         assert!(
             timeout(RELAY_WAIT, relay).await.is_ok(),
             "{DROPPED_RELAY_FREES_CHANNEL}"
@@ -1615,15 +2219,11 @@ mod tests {
         mailbox: &SessionMailbox,
         background: BackgroundMode,
         stop: CancelToken,
-    ) -> (
-        Inputs,
-        UnboundedSender<SessionInput>,
-        UnboundedSender<AgentMode>,
-    ) {
-        let (prompt_tx, host) = unbounded_channel();
+    ) -> (Inputs, InputSender, UnboundedSender<AgentMode>) {
+        let (prompt_tx, _canceller, receiver) = input_channel();
         let (mode_tx, modes) = unbounded_channel();
         let inputs = Inputs {
-            host,
+            host: receiver.inputs,
             modes,
             keep_alive: KeepAlive::new(mailbox.clone(), background),
             stop,
@@ -1634,8 +2234,8 @@ mod tests {
     impl Next {
         fn into_input(self) -> AgentInput {
             match self {
-                Self::Prompt(input) | Self::Woken(input) => input,
-                Self::Compact(_) => panic!("{COMPACT_HAS_NO_INPUT}"),
+                Self::Prompt(_, input) | Self::Woken(input) => input,
+                Self::Compact(..) | Self::Requested(_) => panic!("{COMPACT_HAS_NO_INPUT}"),
             }
         }
     }
@@ -1654,7 +2254,7 @@ mod tests {
         );
         mailbox.track(TASK_ID);
 
-        prompt_tx.send(prompt_in(AgentMode::Build).into()).unwrap();
+        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
         let prompt = inputs.next().await.expect(PROMPT_ARRIVES);
         assert!(
             !prompt.survives_failed_switch(),
@@ -1690,7 +2290,7 @@ mod tests {
         mailbox.track(TASK_ID);
 
         let woken = async {
-            prompt_tx.send(prompt_in(AgentMode::Build).into()).unwrap();
+            prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
             let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
             adopt_chat_settings(seed.as_deref(), &prompt);
             inputs.keep_alive.follow(&prompt);
@@ -1728,7 +2328,7 @@ mod tests {
         );
         mailbox.track(TASK_ID);
 
-        prompt_tx.send(prompt_in(AgentMode::Build).into()).unwrap();
+        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
         drop(prompt_tx);
         let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
         inputs.keep_alive.follow(&prompt);
@@ -1835,7 +2435,7 @@ mod tests {
         let (mut inputs, prompt_tx, _mode_tx) =
             inputs_for(&mailbox, BackgroundMode::KeepAlive(LONG_WAIT), stop);
         if prompt_queued {
-            prompt_tx.send(prompt_input().into()).unwrap();
+            prompt_tx.send(prompt_input()).unwrap();
         } else {
             drop(prompt_tx);
             inputs.keep_alive.follow(&prompt_input());

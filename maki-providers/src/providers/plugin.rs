@@ -4,6 +4,7 @@ use std::future::Future;
 use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 
 use arc_swap::ArcSwap;
@@ -1414,6 +1415,10 @@ impl Provider for PluginProvider {
 
     fn served_context_window<'a>(&'a self, model: &'a Model) -> BoxFuture<'a, Option<u32>> {
         self.inner.served_context_window(model)
+    }
+
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        self.inner.prompt_cache_ttl()
     }
 }
 

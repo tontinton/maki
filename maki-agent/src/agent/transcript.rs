@@ -244,8 +244,8 @@ pub fn check_messages(mut messages: Vec<Message>) -> Result<Vec<Message>, Transc
 /// Turns a list a layer handed back into messages: `Transcript(i)` is
 /// `transcript[i]` verbatim, thinking and signatures kept, a `New` one is
 /// stripped of thinking like [`check_messages`], and the whole list is
-/// validated as one. Nothing is repaired, so a kept original stays as sent.
-/// An index past `transcript` is an error, not a skip.
+/// validated as one. Nothing is repaired, so a kept original stays the bytes a
+/// prompt cache holds. An index past `transcript` is an error, not a skip.
 pub fn resolve_given(
     transcript: &[Message],
     given: Vec<Given>,

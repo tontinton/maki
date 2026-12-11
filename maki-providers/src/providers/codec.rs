@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use reqwest::header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, TRANSFER_ENCODING};
 use serde::de::Error as _;
@@ -670,6 +671,10 @@ impl Provider for CompatProvider {
 
     fn served_context_window<'a>(&'a self, _model: &'a Model) -> BoxFuture<'a, Option<u32>> {
         Box::pin(async { None })
+    }
+
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        None
     }
 }
 

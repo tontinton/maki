@@ -154,6 +154,8 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 
 The exit code is 130 after SIGINT and 143 after SIGTERM, as a shell reports a process the signal killed. A second signal exits at once, without stopping the work.
 
+In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each of those still gets its result, with subtype `error_during_execution` and `"is_error":true`. A message sent after the interrupt runs as usual.
+
 ## Claude Code Compatibility
 
 Maki's `--print` is a drop-in replacement for Claude Code:
@@ -192,6 +194,10 @@ your orchestrator                     maki --print --input-format stream-json
 Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent; outbound messages match the Claude Code SDK shape. Under the hood it reuses the same driver as the TUI and ACP server, so sessions, tools, and permissions all work the same way.
 
 SDK-only flags (`--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path).
+
+A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) answers no message, so it sends no assistant message and no result. Its cost goes into the next result. With no result after it, its cost goes into the `background_usage` message instead. A failure arrives as a `notice`, and any `interrupt` during it ends it.
+
+When input ends (stdin closes, or `--print` sent its one prompt), maki waits for the last input's run to end, then up to 2 seconds for its `TurnEnd` or `TurnError` handlers. A `request_compact` call from one of them runs before the session ends. A later call, such as one from a slower handler or from the `TurnEnd` of a turn that background work woke, runs only if the session has not ended yet. Otherwise it returns `nil` and an error.
 
 Two caveats:
 

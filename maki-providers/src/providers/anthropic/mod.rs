@@ -662,6 +662,10 @@ impl Provider for Anthropic {
         KeyRotation::over(&self.key_pool, &self.auth, KeyHeader::Raw(API_KEY_HEADER))
     }
 
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        Some(shared::EPHEMERAL_TTL)
+    }
+
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async move {
             if !usage_eligible(

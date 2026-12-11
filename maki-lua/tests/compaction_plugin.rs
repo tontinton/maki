@@ -1,23 +1,39 @@
-//! The built-in compaction plugin, and layers that own the prompts layered
-//! on top of it.
+//! The built-in compaction plugin, and the compaction examples from the hooks
+//! docs run from the fixtures the docs show, layered on top of it.
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use maki_agent::SessionMailbox;
 use maki_agent::agent::{
     AgentCall, AgentSlot, CompactAnswer, CompactJob, CompactLink, CompactReason, CompactResult,
-    Given, Served, SummaryCall, SummaryInputs,
+    Given, Served, SummaryCall, SummaryInputs, SummaryMode,
 };
 use maki_agent::cancel::CancelToken;
 use maki_agent::tools::ToolRegistry;
 use maki_lua::PluginHost;
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{fire_autocmd, runtime};
+use maki_providers::test_support::isolated_home;
 use maki_providers::{CompactionMark, ContentBlock, Message, Role};
+use maki_storage::StateDir;
+use maki_storage::id::MakiId;
+use maki_storage::paths::session_data_dir;
 use serde_json::json;
+use tempfile::TempDir;
 use test_case::test_case;
 use tokio::join;
 use tokio::time::timeout;
 
+const FIXTURES: &str = "tests/fixtures/compaction_examples";
+const PROMPTS: &str = "prompts";
+const CHECKPOINT: &str = "checkpoint";
+const ALWAYS_ON: &str = "always_on";
+const INIT: &str = "init.lua";
+const MANIFEST: &str = "plugin.toml";
+const HOOKS_DOC: &str = "../site/docs/content/hooks/_index.md";
+/// `load_plugin_file` loads every plugin under this name.
 const USER_PLUGIN: &str = "user";
 const MODEL: &str = "anthropic/claude-haiku-4-5";
 const CONTEXT_WINDOW: u32 = 200_000;
@@ -26,6 +42,7 @@ const USABLE: u32 = 180_000;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const NEVER_ANSWERED: &str = "the compaction chain never answered";
 const DOOR_UNOPENED: &str = "the chain never asked for the summary";
+const NO_REQUEST: &str = "the idle timer never requested a compaction";
 const INSTRUCTIONS: &str = "Keep the error codes.";
 const USER_INSTRUCTIONS: &str = "user instructions";
 const BLANK_INSTRUCTIONS: &str = "  ";
@@ -47,7 +64,25 @@ const CHECKPOINT_HEADER: &str = "Checkpoint from the previous context:";
 const CHECKPOINT_RESUME: &str = "Continue from the checkpoint.";
 const CHECKPOINT_LEAD: &str = "Current checkpoint:\n";
 
+/// The example waits this long for an idle session. `defer_fn` with 0 fires
+/// on the runtime's next tick, so the test swaps it in.
+const IDLE_MS: &str = "4 * 60 * 1000";
+const IDLE_NOW: &str = "0";
+const TURN_END: &str = "TurnEnd";
+const IDLE_CONTEXT_SIZE: u32 = 150_000;
+const QUIET_CONTEXT_SIZE: u32 = 50_000;
+const SMALL_REQUESTED: &str = "a session under the token floor requested a compaction";
+const PROFILE: &str = "Prefers short answers.";
+const NOTES: &str = "Parser rewrite half done.";
+const PROFILE_FILE: &str = "profile.md";
+const NOTES_FILE: &str = "notes.md";
+const LOG_DIR: &str = "log";
+const PROFILE_PREFIX: &str = "About the user:\n";
+const LOG_PREFIX: &str = "Log:\n";
+const NOTES_PREFIX: &str = "Notes on work in progress:\n";
 const TOOL: &str = "bash";
+/// The newest turn start within the example's six newest messages.
+const CUT: usize = 6;
 /// A user turn and its reply, the older part a narrowing layer reads.
 const KEPT: usize = 2;
 const NARROW_SYSTEM: &str = "narrow system";
@@ -86,59 +121,13 @@ const EXTENDS_PROMPT: &str = r#"req.prompt = req.prompt .. "\nBe brief."
 const LOGS_AFTER_PROMPT: &str = r#"req.prompt = "Summarize the work."
   maki.log.info(req.instructions)
   return prev(req, ctx)"#;
+/// Profile, log and notes lead the new window.
+const MEMORY_MESSAGES: usize = 3;
 
-/// Replaces maki's prompts with its own, and places the instructions it
-/// read in them.
-fn owns_prompts() -> String {
-    format!(
-        r#"req.system = {PROMPTS_SYSTEM:?}
-    req.prompt = req.instructions
-        and {PROMPTS_USER:?} .. "\n\nAdditional instructions:\n" .. req.instructions
-      or {PROMPTS_USER:?}
-    local res = prev(req, ctx)
-    res.messages = {{
-      {{ role = "user", content = {{ {{ type = "text", text = {QUESTION:?} }} }} }},
-      {{ role = "assistant", content = {{ {{ type = "text", text = res.summary }} }} }},
-    }}
-    res.resume = {PROMPTS_RESUME:?}
-    return res"#
-    )
-}
-
-/// Writes a checkpoint, and on its next firing updates it from what came
-/// after: `req.previous` is the head it wrote.
-fn checkpoint() -> String {
-    format!(
-        r#"local function text_of(msg)
-      local parts = {{}}
-      for _, block in ipairs(msg.content) do
-        if block.type == "text" then table.insert(parts, block.text) end
-      end
-      return table.concat(parts, "\n")
-    end
-    local prompt = {{ {CHECKPOINT_TEMPLATE:?} }}
-    if req.previous then
-      local msgs = req:messages()
-      req.input = table.move(msgs, #req.previous + 1, #msgs, 1, {{}})
-      prompt = {{
-        {CHECKPOINT_LEAD:?} .. text_of(req.previous[#req.previous]),
-        {CHECKPOINT_UPDATE:?},
-        {CHECKPOINT_TEMPLATE:?},
-      }}
-    end
-    if req.instructions then
-      table.insert(prompt, "Additional instructions:\n" .. req.instructions)
-    end
-    req.system = {CHECKPOINT_SYSTEM:?}
-    req.prompt = table.concat(prompt, "\n\n")
-    local res = prev(req, ctx)
-    res.messages = {{
-      {{ role = "user", display_text = "", content = {{ {{ type = "text", text = {CHECKPOINT_HEADER:?} }} }} }},
-      {{ role = "assistant", content = {{ {{ type = "text", text = res.summary }} }} }},
-    }}
-    res.resume = {CHECKPOINT_RESUME:?}
-    return res"#
-    )
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(FIXTURES)
+        .join(name)
 }
 
 fn text(role: Role, body: &str) -> Message {
@@ -171,6 +160,13 @@ fn tool_pair(id: &str) -> [Message; 2] {
             ..Default::default()
         },
     ]
+}
+
+fn text_of(message: &Message) -> &str {
+    match message.content.as_slice() {
+        [ContentBlock::Text { text }] => text,
+        other => panic!("expected one text block, got {other:?}"),
+    }
 }
 
 /// The pair a layer rebuilds from `res.summary`.
@@ -208,7 +204,7 @@ fn builtins() -> (Arc<ToolRegistry>, PluginHost) {
 enum Outer {
     Nothing,
     Source(&'static str),
-    Built(fn() -> String),
+    Fixture(&'static str),
 }
 
 fn layered(outer: Outer) -> (Arc<ToolRegistry>, PluginHost) {
@@ -217,14 +213,13 @@ fn layered(outer: Outer) -> (Arc<ToolRegistry>, PluginHost) {
     (reg, host)
 }
 
-/// Loads {outer} above the layers {host} has, as {plugin}.
+/// Loads {outer} above the layers {host} has, a source as {plugin}.
 fn load_outer(host: &PluginHost, outer: Outer, plugin: &str) {
-    let body = match outer {
-        Outer::Nothing => return,
-        Outer::Source(body) => body.to_owned(),
-        Outer::Built(body) => body(),
-    };
-    host.load_source(plugin, &compact_layer(&body)).unwrap();
+    match outer {
+        Outer::Nothing => {}
+        Outer::Source(body) => host.load_source(plugin, &compact_layer(body)).unwrap(),
+        Outer::Fixture(name) => load_file(host, &fixture(name).join(INIT)),
+    }
 }
 
 fn compact_layer(body: &str) -> String {
@@ -236,20 +231,29 @@ end)"#,
     )
 }
 
+fn load_file(host: &PluginHost, init: &Path) {
+    host.load_plugin_file(init)
+        .unwrap_or_else(|e| panic!("{} failed:\n{e}", init.display()));
+}
+
 /// One firing of `agent.compact` over all of `transcript`.
 struct Firing<'a> {
+    reason: CompactReason,
     instructions: Option<&'a str>,
     transcript: Vec<Message>,
     previous: Option<CompactionMark>,
+    session_id: Option<&'a str>,
     budget: Option<u32>,
 }
 
 impl Firing<'_> {
     fn manual(transcript: Vec<Message>) -> Self {
         Self {
+            reason: CompactReason::Manual,
             instructions: None,
             transcript,
             previous: None,
+            session_id: None,
             budget: None,
         }
     }
@@ -269,7 +273,7 @@ fn compact(reg: &ToolRegistry, firing: Firing<'_>) -> Fired {
         .expect("the plugin host installs one at boot");
     let (link, calls) = CompactLink::new();
     let req = CompactJob {
-        reason: CompactReason::Manual,
+        reason: firing.reason,
         instructions: firing.instructions.map(str::to_owned),
         model: MODEL.to_owned(),
         usable: USABLE,
@@ -282,7 +286,7 @@ fn compact(reg: &ToolRegistry, firing: Firing<'_>) -> Fired {
     };
     let cancel = CancelToken::none();
     let call = AgentCall {
-        session_id: None,
+        session_id: firing.session_id,
         task_id: None,
         model: MODEL,
         context_size: 0,
@@ -299,6 +303,7 @@ fn compact(reg: &ToolRegistry, firing: Firing<'_>) -> Fired {
         reply
             .send(Ok(Served {
                 result: served,
+                mode: inputs.mode,
                 input_tokens: 0,
             }))
             .expect("the chain awaits the summary");
@@ -388,11 +393,11 @@ fn an_outer_layers_instructions_reach_maki(edited: &str, expected: Option<&str>)
     assert_eq!(glued(&prompt), None);
 }
 
-/// The layer reads the instructions and places them itself, so maki adds
+/// The example reads the instructions and places them itself, so maki adds
 /// them nowhere else.
 #[test]
-fn a_layer_that_owns_the_prompts_replaces_them() {
-    let (reg, _host) = layered(Outer::Built(owns_prompts));
+fn prompts_example_replaces_the_prompts() {
+    let (reg, _host) = layered(Outer::Fixture(PROMPTS));
 
     let Fired { answer, served, .. } = compact(
         &reg,
@@ -408,7 +413,7 @@ fn a_layer_that_owns_the_prompts_replaces_them() {
         Some(format!("{PROMPTS_USER}{ADDITIONAL}{INSTRUCTIONS}"))
     );
     assert_eq!(served.placed_instructions.as_deref(), Some(INSTRUCTIONS));
-    let answer = answer.expect("the layer answers");
+    let answer = answer.expect("the example answers");
     assert_eq!(answer.plugin.as_deref(), Some(USER_PLUGIN));
     assert_eq!(answer.result.messages, summary_pair());
     assert_eq!(answer.result.resume.as_deref(), Some(PROMPTS_RESUME));
@@ -416,11 +421,11 @@ fn a_layer_that_owns_the_prompts_replaces_them() {
 
 /// With nothing new, `table.move` into `{}` gives an untagged empty table,
 /// which reads as the empty list it can only be. The second firing gets
-/// `req.previous` because the layer wrote that head.
+/// `req.previous` because the example wrote that head.
 #[test_case(vec![text(Role::User, "Add a test."), text(Role::Assistant, "Added.")] ; "update")]
 #[test_case(Vec::new() ; "nothing_new")]
-fn a_checkpoint_layer_updates_its_previous_checkpoint(since: Vec<Message>) {
-    let (reg, _host) = layered(Outer::Built(checkpoint));
+fn checkpoint_example_updates_the_previous_checkpoint(since: Vec<Message>) {
+    let (reg, _host) = layered(Outer::Fixture(CHECKPOINT));
     let Fired { answer, served, .. } = compact(
         &reg,
         Firing {
@@ -435,7 +440,7 @@ fn a_checkpoint_layer_updates_its_previous_checkpoint(since: Vec<Message>) {
     );
     assert_eq!(served.placed_instructions.as_deref(), Some(INSTRUCTIONS));
     assert_eq!(served.input, None);
-    let checkpoint = answer.expect("the layer answers").result;
+    let checkpoint = answer.expect("the example answers").result;
     assert_eq!(
         checkpoint.messages,
         [hidden(CHECKPOINT_HEADER), text(Role::Assistant, SUMMARY)]
@@ -471,7 +476,7 @@ fn a_checkpoint_layer_updates_its_previous_checkpoint(since: Vec<Message>) {
         ))
     );
     assert_eq!(
-        answer.expect("the layer answers").plugin.as_deref(),
+        answer.expect("the example answers").plugin.as_deref(),
         Some(USER_PLUGIN)
     );
 }
@@ -481,7 +486,7 @@ fn a_checkpoint_layer_updates_its_previous_checkpoint(since: Vec<Message>) {
 /// author is whoever wrote `messages`.
 #[test_case(Outer::Nothing, None ; "builtin_only")]
 #[test_case(Outer::Source(LOGGING_LAYER), None ; "logging_pass_through")]
-#[test_case(Outer::Built(owns_prompts), Some(USER_PLUGIN) ; "owns_prompts")]
+#[test_case(Outer::Fixture(PROMPTS), Some(USER_PLUGIN) ; "example_1")]
 #[test_case(Outer::Source(RESUME_LAYER), None ; "resume_only")]
 fn credit_goes_to_the_layer_that_replaced_messages(outer: Outer, credited: Option<&str>) {
     let (reg, _host) = layered(outer);
@@ -493,13 +498,13 @@ fn credit_goes_to_the_layer_that_replaced_messages(outer: Outer, credited: Optio
     assert_eq!(answer.author.as_deref(), credited);
 }
 
-/// A layer above the checkpoint layer that only edits the summary takes the
-/// credit, while the head, and so the next `req.previous`, stays the
-/// checkpoint layer's. One that edits the list in place wrote the head.
+/// A layer above the checkpoint example that only edits the summary takes
+/// the credit, while the head, and so the next `req.previous`, stays the
+/// example's. One that edits the list in place wrote the head.
 #[test_case(NOTICE_SUMMARY_LAYER, USER_PLUGIN ; "summary_edit")]
 #[test_case(NOTICE_MESSAGE_LAYER, NOTICE_PLUGIN ; "messages_edit")]
 fn the_head_goes_to_the_layer_that_wrote_the_messages(notice: &str, author: &str) {
-    let (reg, host) = layered(Outer::Built(checkpoint));
+    let (reg, host) = layered(Outer::Fixture(CHECKPOINT));
     host.load_source(NOTICE_PLUGIN, &compact_layer(notice))
         .unwrap();
 
@@ -512,14 +517,14 @@ fn the_head_goes_to_the_layer_that_wrote_the_messages(notice: &str, author: &str
 
 /// Each instruction line is in the prompt exactly when the prompt's owners
 /// say they placed it, so maki appends the rest once, in any load order.
-#[test_case([Outer::Source(ADDS_A_REQUEST), Outer::Built(owns_prompts)], Some(INSTRUCTIONS) ; "owner_outer")]
-#[test_case([Outer::Built(owns_prompts), Outer::Source(ADDS_A_REQUEST)], Some(INSTRUCTIONS_AND_ADDED) ; "owner_inner")]
-#[test_case([Outer::Source(EXTENDS_PROMPT), Outer::Built(owns_prompts)], Some(INSTRUCTIONS) ; "inner_extends_the_owners_prompt")]
+#[test_case([Outer::Source(ADDS_A_REQUEST), Outer::Fixture(PROMPTS)], Some(INSTRUCTIONS) ; "owner_outer")]
+#[test_case([Outer::Fixture(PROMPTS), Outer::Source(ADDS_A_REQUEST)], Some(INSTRUCTIONS_AND_ADDED) ; "owner_inner")]
+#[test_case([Outer::Source(EXTENDS_PROMPT), Outer::Fixture(PROMPTS)], Some(INSTRUCTIONS) ; "inner_extends_the_owners_prompt")]
 #[test_case([Outer::Source(LOGS_AFTER_PROMPT), Outer::Nothing], None ; "logs_instructions_after_setting_its_prompt")]
 fn every_instruction_line_is_placed_or_left_to_maki(layers: [Outer; 2], placed: Option<&str>) {
     let (reg, host) = builtins();
-    for (layer, plugin) in layers.into_iter().zip([NOTICE_PLUGIN, USER_PLUGIN]) {
-        load_outer(&host, layer, plugin);
+    for layer in layers {
+        load_outer(&host, layer, NOTICE_PLUGIN);
     }
 
     let Fired { served, .. } = compact(
@@ -594,7 +599,8 @@ fn a_failed_narrowing_layer_never_lands_a_partial_summary(
     assert_eq!(asked.prompt.as_deref(), Some(NARROW_PROMPT));
 }
 
-/// A user turn, a tool pair, a reply, three times over.
+/// A user turn, a tool pair, a reply, three times over: the example keeps
+/// the last user turn and what follows it verbatim.
 fn busy_transcript() -> Vec<Message> {
     let mut transcript = vec![
         text(Role::User, "Read the parser."),
@@ -609,4 +615,114 @@ fn busy_transcript() -> Vec<Message> {
     transcript.extend(tool_pair("c2"));
     transcript.push(text(Role::Assistant, "All green."));
     transcript
+}
+
+/// Needs nextest: the session data lands under an isolated home. The quiet
+/// session ends its turn first, so a timer it armed by mistake would fire
+/// about when the idle one does.
+#[test]
+fn always_on_example_compacts_an_idle_session_in_the_background() {
+    let _home = isolated_home();
+    let state = StateDir::resolve().unwrap();
+    let id = MakiId::generate();
+    let sid = id.to_string();
+    let mailbox = SessionMailbox::register(id);
+    let data = session_data_dir(state.path(), id).join(USER_PLUGIN);
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join(PROFILE_FILE), PROFILE).unwrap();
+    fs::write(data.join(NOTES_FILE), NOTES).unwrap();
+
+    let plugin = TempDir::new().unwrap();
+    let source = fs::read_to_string(fixture(ALWAYS_ON).join(INIT)).unwrap();
+    assert!(source.contains(IDLE_MS));
+    fs::write(plugin.path().join(INIT), source.replace(IDLE_MS, IDLE_NOW)).unwrap();
+    fs::copy(
+        fixture(ALWAYS_ON).join(MANIFEST),
+        plugin.path().join(MANIFEST),
+    )
+    .unwrap();
+    let (reg, host) = builtins();
+    load_file(&host, &plugin.path().join(INIT));
+
+    let quiet = MakiId::generate();
+    let quiet_mailbox = SessionMailbox::register(quiet);
+    let events = host.event_handle();
+    fire_autocmd(
+        &events,
+        TURN_END,
+        json!({ "session_id": quiet.to_string(), "context_size": QUIET_CONTEXT_SIZE }),
+    );
+    fire_autocmd(
+        &events,
+        TURN_END,
+        json!({ "session_id": &sid, "context_size": IDLE_CONTEXT_SIZE }),
+    );
+    runtime()
+        .block_on(async { timeout(TIMEOUT, mailbox.next_compact()).await })
+        .expect(NO_REQUEST);
+    assert!(quiet_mailbox.take_compact().is_none(), "{SMALL_REQUESTED}");
+
+    let transcript = busy_transcript();
+    let compact_now = |reason| {
+        compact(
+            &reg,
+            Firing {
+                reason,
+                instructions: Some(INSTRUCTIONS),
+                session_id: Some(sid.as_str()),
+                ..Firing::manual(transcript.clone())
+            },
+        )
+    };
+
+    let Fired { answer, served, .. } = compact_now(CompactReason::Auto);
+
+    assert_eq!(served.input, None);
+    assert_eq!(answer.expect("the summary stands").plugin, None);
+
+    let Fired { answer, served, .. } = compact_now(CompactReason::Requested);
+
+    assert_eq!(served.mode, SummaryMode::Summary);
+    assert_eq!(
+        served.input,
+        Some((0..CUT).map(Given::Transcript).collect::<Vec<_>>())
+    );
+    let answer = answer.expect("the example answers");
+    assert_eq!(answer.plugin.as_deref(), Some(USER_PLUGIN));
+    let messages = answer.result.messages;
+    let (memory, recent) = messages.split_at(MEMORY_MESSAGES);
+    assert!(memory.iter().all(|m| m.display_text.as_deref() == Some("")));
+    assert_eq!(text_of(&memory[0]), format!("{PROFILE_PREFIX}{PROFILE}"));
+    let log = text_of(&memory[1]);
+    assert!(
+        log.starts_with(LOG_PREFIX) && log.contains(SUMMARY),
+        "{log}"
+    );
+    assert_eq!(text_of(&memory[2]), format!("{NOTES_PREFIX}{NOTES}"));
+    assert_eq!(recent, &transcript[CUT..]);
+    let logs: Vec<_> = fs::read_dir(data.join(LOG_DIR))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        matches!(logs.as_slice(), [day] if day.contains(SUMMARY)),
+        "{logs:?}"
+    );
+
+    let Fired { answer, served, .. } = compact_now(CompactReason::Requested);
+
+    assert_eq!(served.input, None);
+    assert_eq!(answer.expect("the summary stands").plugin, None);
+}
+
+#[test]
+fn docs_show_the_tested_examples() {
+    let docs = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(HOOKS_DOC)).unwrap();
+    for example in [PROMPTS, CHECKPOINT, ALWAYS_ON] {
+        let source = fs::read_to_string(fixture(example).join(INIT)).unwrap();
+        assert!(
+            docs.contains(&source),
+            "{HOOKS_DOC} lacks the {example} example"
+        );
+    }
 }
