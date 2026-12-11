@@ -224,7 +224,7 @@ Stop a background task by id.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Task id, the <id> of the '(task <id>)' tag shown when the task moved to the background |
+| `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background |
 
 ### `task_message` {#task_message}
 
@@ -235,7 +235,7 @@ The call needs both id and message. Set interrupt only when it must act now: it 
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Task id, the <id> of the '(task <id>)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
+| `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
 | `interrupt` | boolean | no | Cut the current step short |
 | `message` | string | yes | What the subagent should know or do |
 
