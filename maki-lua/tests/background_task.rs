@@ -16,6 +16,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{AgentEvent, CancelToken, PermissionsConfig, SessionMailbox, ToolDoneEvent};
 use maki_config::ProjectConfig;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
 use maki_lua::{MoveOutcome, Permission, PluginHost, PluginPermissions, UiAction};
 use maki_providers::ContentBlock;
 use maki_storage::id::MakiId;
@@ -25,7 +26,7 @@ use test_case::test_case;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
-const PLUGIN: &str = "background_task_test";
+const TASK_PLUGIN: &str = "task";
 const GUARDED_PLUGIN: &str = "guarded_tool_test";
 const MOVER_PLUGIN: &str = "self_mover_test";
 const TASK_TOOL: &str = "task";
@@ -51,7 +52,6 @@ const INTERRUPTED: &str = "Interrupted find the answer with the message.";
 const NOT_RUNNING: &str = "no running background subagent with id";
 const INTERRUPT_OPEN: &str = "<parent-interrupt>";
 const INIT: &str = include_str!("../../plugins/task/init.lua");
-const RUNNER: &str = include_str!("../../plugins/task/runner.lua");
 const BATCH: &str = include_str!("../../plugins/batch/init.lua");
 const BATCH_PLUGIN: &str = "batch";
 const BATCH_TOOL: &str = "batch";
@@ -140,13 +140,17 @@ impl Host {
 
     fn task_with_opts(reg: Arc<ToolRegistry>, allow_background: bool, slots: u64) -> Self {
         let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-        host.load_source_with_opts(
-            PLUGIN,
+        load_source_as_bundled(
+            &host,
+            TASK_PLUGIN,
             &task_source(),
-            serde_json::Map::from_iter([
-                ("allow_background".into(), json!(allow_background)),
-                ("max_concurrent".into(), json!(slots)),
-            ]),
+            BundledLoad {
+                opts: serde_json::Map::from_iter([
+                    ("allow_background".into(), json!(allow_background)),
+                    ("max_concurrent".into(), json!(slots)),
+                ]),
+                ..BundledLoad::default()
+            },
         )
         .unwrap();
         Self::attached(reg, host)
@@ -199,19 +203,6 @@ impl Host {
 fn task_source() -> String {
     format!(
         r#"
-local builtin_require = require
-local runner
-local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
-{RUNNER}
-      end)()
-    end
-    return runner
-  end
-  return builtin_require(name)
-end
 maki.agent.resolve_model = function() return {{}} end
 {INIT}
 "#
@@ -641,9 +632,7 @@ fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports()
 #[test]
 fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
     let mut host = Host::task(Arc::new(ToolRegistry::new()));
-    host.host
-        .load_source_with_permissions(BATCH_PLUGIN, BATCH, PluginPermissions::trusted())
-        .unwrap();
+    load_source_as_bundled(&host.host, BATCH_PLUGIN, BATCH, BundledLoad::default()).unwrap();
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();

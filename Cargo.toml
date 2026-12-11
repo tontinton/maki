@@ -204,7 +204,7 @@ etcetera = "0.11"
 dotenvy = "0.15"
 tree-sitter = { version = "0.27", features = ["wasm"] }
 tree-sitter-language = "0.1"
-wasmtime = { version = "48.0.11", default-features = false, features = ["cache", "parallel-compilation"] }
+wasmtime = { version = "48.0.11", default-features = false, features = ["cache", "parallel-compilation", "gc"] }
 wasmparser = { version = "0.254.2", default-features = false }
 zstd = { version = "0.13", default-features = false }
 include_dir = "0.7"
@@ -245,6 +245,34 @@ debug = true
 # dependencies do not need any.
 [profile.dev.package."*"]
 debug = false
+
+# Grammar tests compile Wasm cold per test process.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+
+[profile.dev.package.cranelift-assembler-x64]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
+
+[profile.dev.package.wasmparser]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zstd-sys]
+opt-level = 3
 
 # `cc` reads DEBUG from here and passes -g when it is on, which covers the C
 # and C++ we build from source: aws-lc, Luau and 16 tree-sitter

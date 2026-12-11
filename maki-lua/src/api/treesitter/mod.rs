@@ -7,7 +7,6 @@ pub(crate) mod tree;
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{AnyUserData, Lua, LuaString, Result as LuaResult, Table};
 
-use crate::api::pack::PackDir;
 use crate::api::util::pair::{Pair, err_pair};
 use crate::language::Language;
 use crate::plugin_permissions::PluginPermissions;
@@ -15,7 +14,7 @@ use language_tree::LuaLanguageTree;
 use node::LuaNode;
 
 fn parse_impl(lua: &Lua, source: String, lang_name: String) -> LuaResult<Pair<AnyUserData>> {
-    let Some(lang) = Language::get(&lang_name) else {
+    let Some(lang) = Language::get(lua, &lang_name) else {
         return Ok(err_pair(format!("no language registered: {lang_name}")));
     };
     let tree = LuaLanguageTree::new(source.into(), lang);
@@ -201,13 +200,12 @@ lua_table! {
 pub(crate) fn create_treesitter_table(
     lua: &Lua,
     permissions: &PluginPermissions,
-    pack_dir: Option<PackDir>,
 ) -> LuaResult<Table> {
     let t = lua.create_table()?;
     add_treesitter_fns(&t, lua)?;
     t.set(
         "language",
-        language::create_language_module(lua, permissions.clone(), pack_dir)?,
+        language::create_language_module(lua, permissions.clone())?,
     )?;
     t.set("query", query::create_query_module(lua)?)?;
     Ok(t)

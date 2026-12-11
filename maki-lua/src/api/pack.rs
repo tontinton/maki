@@ -1,7 +1,7 @@
 //! Global package declarations and read-only package state.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use maki_lua_macro::{lua_fn, lua_table};
@@ -13,7 +13,6 @@ use tokio::task::spawn_blocking;
 
 use crate::api::util::convert::reject_unknown_fields;
 use crate::api::util::pair::{Pair, err_pair};
-use crate::loader::BundledPlugin;
 
 /// What `pack.add` and `packadd` refuse once startup has loaded the declared
 /// set: nothing reads either list again, so a late call has to say so rather
@@ -23,26 +22,6 @@ const AFTER_LOAD: &str = "packages have already been loaded";
 /// not a preference to resolve silently.
 const ALREADY_DECLARED: &str = "is already declared";
 const LOCKFILE_UNREADABLE_ERR: &str = "pack.get: pack lockfile is unreadable";
-pub const NO_PACK_DIR_ERR: &str = "this plugin was not loaded from a directory";
-pub const PACK_PATH_ESCAPE_ERR: &str = "pack paths must be relative and stay inside the pack";
-/// Starts the paths `maki.pack.path` gives a built-in plugin, which has no
-/// directory on disk.
-pub const BUNDLED_PATH_PREFIX: &str = "builtin:";
-
-/// The files a plugin can name with `maki.pack.path`.
-#[derive(Clone)]
-pub(crate) enum PackDir {
-    /// The plugin's directory, canonical, because `language.add` compares it
-    /// against a grammar's resolved path.
-    Disk(Arc<Path>),
-    /// A built-in plugin's files, shipped inside the binary.
-    Bundled(&'static BundledPlugin),
-}
-
-/// Where a built-in plugin's `builtin:` paths start.
-pub(crate) fn bundled_root(plugin: &BundledPlugin) -> PathBuf {
-    PathBuf::from(format!("{BUNDLED_PATH_PREFIX}{}", plugin.name))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadMode {
@@ -428,42 +407,8 @@ pub(crate) fn spec_to_lua(
     Ok(table)
 }
 
-/// Resolves {rel} against the directory this plugin was loaded from, so a
-/// package can name its own files, like a grammar for
-/// `maki.treesitter.language.add`. The file does not have to exist.
-///
-/// A built-in plugin has no directory on disk, so it gets a `builtin:` path
-/// that only `maki.treesitter.language.add` opens.
-///
-/// @param rel string Path inside the package, e.g. `"grammars/haskell.wasm"`.
-/// @return (string|nil, string|nil) A path for `maki.treesitter.language.add`
-///   (absolute on disk, `builtin:` in a built-in plugin), or nil and an error
-///   when this plugin has no directory or {rel} is absolute or contains `..`.
-/// @example
-/// local grammar = assert(maki.pack.path("grammars/haskell.wasm"))
-#[lua_fn]
-fn path(_lua: &Lua, #[ctx] pack_dir: Option<PackDir>, rel: String) -> LuaResult<Pair<String>> {
-    let Some(dir) = pack_dir else {
-        return Ok(err_pair(NO_PACK_DIR_ERR));
-    };
-    let rel = Path::new(&rel);
-    let stays_inside = rel
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-    if !stays_inside {
-        return Ok(err_pair(PACK_PATH_ESCAPE_ERR));
-    }
-    let path = match dir {
-        PackDir::Disk(dir) => dir.join(rel),
-        // Collecting the components drops every `.`, so a file has one spelling.
-        PackDir::Bundled(plugin) => bundled_root(plugin).join(rel).components().collect(),
-    };
-    Ok((Some(path.display().to_string()), None))
-}
-
-pub(crate) fn create_pack_read_table(lua: &Lua, pack_dir: Option<PackDir>) -> LuaResult<Table> {
+pub(crate) fn create_pack_read_table(lua: &Lua) -> LuaResult<Table> {
     let table = lua.create_table()?;
-    path__register(&table, lua, pack_dir)?;
     table.set(
         "add",
         lua.create_function(|_, _: MultiValue| -> LuaResult<()> {
@@ -484,27 +429,20 @@ pub(crate) fn create_pack_read_table(lua: &Lua, pack_dir: Option<PackDir>) -> Lu
 lua_table! {
     /// Declare global packages and inspect package state.
     ///
-    /// `add` is available only in the global `init.lua`. `get` and `path` are
-    /// read-only and are available in project config and packages.
-    "maki.pack" => pub(crate) fn create_pack_table(pack_dir: Option<PackDir>), DOCS [
-        add, get, path(pack_dir),
+    /// `add` is available only in the global `init.lua`. `get` is read-only
+    /// and is available in project config and packages.
+    "maki.pack" => pub(crate) fn create_pack_table(), DOCS [
+        add, get,
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use include_dir::Dir;
     use mlua::AppDataRef;
     use test_case::test_case;
 
     const TEST_REV: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const BUNDLED_NAME: &str = "languages";
-    const BUNDLED_GRAMMAR: &str = "builtin:languages/grammars/x.wasm";
-    static EMPTY_PLUGIN: BundledPlugin = BundledPlugin {
-        name: BUNDLED_NAME,
-        dir: Dir::new("", &[]),
-    };
 
     fn lua_with_store() -> Lua {
         let lua = Lua::new();
@@ -517,22 +455,7 @@ mod tests {
     }
 
     fn add_fn(lua: &Lua) -> mlua::Function {
-        create_pack_table(lua, None).unwrap().get("add").unwrap()
-    }
-
-    #[test_case("grammars/x.wasm" ; "relative")]
-    #[test_case("./grammars/./x.wasm" ; "current_dir_dropped")]
-    fn bundled_path_names_the_plugin(rel: &str) {
-        let lua = Lua::new();
-        let pack_dir = PackDir::Bundled(&EMPTY_PLUGIN);
-        let path_fn: mlua::Function = create_pack_read_table(&lua, Some(pack_dir))
-            .unwrap()
-            .get("path")
-            .unwrap();
-
-        let path: String = path_fn.call(rel).unwrap();
-
-        assert_eq!(path, BUNDLED_GRAMMAR);
+        create_pack_table(lua).unwrap().get("add").unwrap()
     }
 
     #[test]
@@ -670,7 +593,7 @@ mod tests {
     #[test]
     fn package_mutation_is_not_exposed_as_a_startup_lua_api() {
         let lua = Lua::new();
-        let pack = create_pack_table(&lua, None).unwrap();
+        let pack = create_pack_table(&lua).unwrap();
 
         assert!(pack.get::<Option<LuaValue>>("update").unwrap().is_none());
         assert!(pack.get::<Option<LuaValue>>("del").unwrap().is_none());
