@@ -138,6 +138,8 @@ pub enum AgentError {
     Timeout { secs: u64 },
     #[error("compaction returned no summary")]
     EmptySummary,
+    #[error("compaction summary was cut off at its output limit")]
+    TruncatedSummary,
 }
 
 /// Everything the retry loop and the compaction path can tell about an error,
@@ -170,6 +172,7 @@ pub enum ErrorProjection {
     Cancelled,
     Timeout,
     EmptySummary,
+    TruncatedSummary,
 }
 
 impl AgentError {
@@ -198,6 +201,7 @@ impl AgentError {
             Self::Cancelled => ErrorProjection::Cancelled,
             Self::Timeout { .. } => ErrorProjection::Timeout,
             Self::EmptySummary => ErrorProjection::EmptySummary,
+            Self::TruncatedSummary => ErrorProjection::TruncatedSummary,
         }
     }
 
@@ -231,7 +235,8 @@ impl AgentError {
             | Self::Channel
             | Self::Json(_)
             | Self::Cancelled
-            | Self::EmptySummary => None,
+            | Self::EmptySummary
+            | Self::TruncatedSummary => None,
         }
     }
 
@@ -418,6 +423,7 @@ impl AgentError {
             Self::Channel => "internal error, try again".into(),
             Self::Cancelled => "cancelled".into(),
             Self::EmptySummary => "compaction returned no summary, history kept as is".into(),
+            Self::TruncatedSummary => "compaction summary was cut off, history kept as is".into(),
         }
     }
 
@@ -989,7 +995,7 @@ mod tests {
 
     /// One sample per `AgentError` variant. A new variant means a new sample
     /// in [`corpus`] and a bump here, or the corpus quietly stops covering it.
-    const VARIANT_COUNT: usize = 10;
+    const VARIANT_COUNT: usize = 11;
     /// One status per branch the answers below split on: refused for size
     /// (400, 413), stale token (401), dead key but live account (403), rate
     /// limit (429), server trouble (500). The rest behave like one of these.
@@ -1059,6 +1065,7 @@ mod tests {
             AgentError::Cancelled,
             AgentError::Timeout { secs: TIMEOUT_SECS },
             AgentError::EmptySummary,
+            AgentError::TruncatedSummary,
         ]);
         corpus
     }

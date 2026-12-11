@@ -681,8 +681,8 @@ pub enum TaskAnswer {
 
 /// Part of the frozen session surface (disk, exports, Lua), written flat:
 /// `{"role", "content", "display_text"?, "kind"?, "facts"?, "receipts"?,
-/// "settles"?, "partial"?, "markdown"?, "created_at"?}`, with `kind` as a bare tag and `facts` beside a
-/// `context_update`. Older logs nest it as
+/// "settles"?, "partial"?, "markdown"?, "created_at"?, "compaction"?}`, with
+/// `kind` as a bare tag and `facts` beside a `context_update`. Older logs nest it as
 /// `{"kind": {"context_update": facts}}`. Those still load, and are not
 /// rewritten just for that.
 ///
@@ -713,6 +713,21 @@ pub struct Message {
     /// a test or replay that never reached the live append path.
     #[serde(default)]
     pub created_at: Option<u64>,
+    /// Set only on the last message a compaction wrote, so the head it wrote
+    /// travels with the transcript through truncation, export and fork. A
+    /// cut inside that head, or a build that drops the field, reads as no head.
+    #[serde(default)]
+    pub compaction: Option<CompactionMark>,
+}
+
+/// Where a compaction's head ends and who wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionMark {
+    /// How many messages that compaction wrote, the marked one last.
+    pub len: usize,
+    /// The plugin whose `agent.compact` layer wrote it, `None` for maki's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
 /// [`Message`] as stored, before `kind` and `facts` are paired up.
@@ -736,6 +751,8 @@ struct RawMessage {
     markdown: bool,
     #[serde(default)]
     created_at: Option<u64>,
+    #[serde(default)]
+    compaction: Option<CompactionMark>,
 }
 
 /// A newer build may write a [`TaskEnd`] this one does not know. Only the
@@ -792,6 +809,7 @@ impl TryFrom<RawMessage> for Message {
                 .or(raw.partial.map(TaskAnswer::Part)),
             markdown: raw.markdown,
             created_at: raw.created_at,
+            compaction: raw.compaction,
         })
     }
 }
@@ -808,7 +826,8 @@ impl Serialize for Message {
             + usize::from(!self.receipts.is_empty())
             + usize::from(self.answers.is_some())
             + usize::from(self.markdown)
-            + usize::from(self.created_at.is_some());
+            + usize::from(self.created_at.is_some())
+            + usize::from(self.compaction.is_some());
         let mut state = serializer.serialize_struct("Message", len)?;
         state.serialize_field("role", &self.role)?;
         state.serialize_field("content", &self.content)?;
@@ -834,6 +853,9 @@ impl Serialize for Message {
         }
         if let Some(created_at) = self.created_at {
             state.serialize_field("created_at", &created_at)?;
+        }
+        if let Some(compaction) = &self.compaction {
+            state.serialize_field("compaction", compaction)?;
         }
         state.end()
     }
@@ -876,6 +898,7 @@ impl Message {
             answers,
             markdown,
             created_at,
+            compaction,
         } = self;
         Self {
             role: role.clone(),
@@ -886,6 +909,7 @@ impl Message {
             answers: answers.clone(),
             markdown: *markdown,
             created_at: *created_at,
+            compaction: compaction.clone(),
         }
     }
 
@@ -2037,6 +2061,9 @@ mod tests {
     const STORED_MODEL: &str = "anthropic/claude-opus-5-5";
     const STORED_CWD: &str = "/project";
     const STORED_INSTRUCTIONS: &str = "be brief";
+    const STORED_SUMMARY: &str = "we fixed the flaky test";
+    const STORED_PLUGIN: &str = "condenser";
+    const STORED_HEAD_LEN: usize = 2;
     /// Where [`stored_transcript`] keeps its assistant turn.
     const STORED_ASSISTANT_INDEX: usize = 2;
     const UNKNOWN_BLOCK_TYPE: &str = "server_tool_use";
@@ -2279,6 +2306,13 @@ mod tests {
                 plan: Some(PlanChange::Ended),
                 ..FactsUpdate::default()
             }),
+            Message {
+                compaction: Some(CompactionMark {
+                    len: STORED_HEAD_LEN,
+                    plugin: Some(STORED_PLUGIN.into()),
+                }),
+                ..Message::user(STORED_SUMMARY.into())
+            },
         ]
     }
 

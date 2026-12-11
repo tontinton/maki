@@ -18,10 +18,10 @@ use maki_providers::{
 };
 use maki_storage::frame::{LiveFacts, PromptFacts};
 
-use super::compaction::{self, CompactReason, CompactSteer, Compacted, CompactionPlan};
+use super::compaction::{self, After, CompactReason, CompactSteer, CompactionPlan, Summarizer};
 use super::display_order::{observation_detail, observation_line};
 use super::frame::{
-    FRAME_REBUILT, FrameFit, RunContextBuilder, context_update, fingerprint, fit_frame,
+    FRAME_REBUILT, FrameFit, RunContextBuilder, context_update, fingerprint, fit_frame, new_frame,
 };
 use super::history::{Cutter, History, sanitize_cancelled_history};
 use super::hook::{AgentHooks, AgentSlot};
@@ -679,9 +679,8 @@ impl<'h> Agent<'h> {
         Ok(())
     }
 
-    /// Right before every request. A compaction drops the frame, so it may
-    /// have to be built again, and MCP servers that connected since the last
-    /// request join here too.
+    /// Right before every request. A new process may have no frame yet, and
+    /// MCP servers that connected since the last request join here too.
     async fn prepare_request(&mut self) -> Result<(), AgentError> {
         if self.history.live_frame().is_none() {
             self.refresh_frame().await?;
@@ -729,11 +728,11 @@ impl<'h> Agent<'h> {
         )
         .await
         {
-            Ok(r) => {
+            Ok(answered) => {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
                 accept_sent_images(&self.model, self.history.as_slice());
-                r
+                answered.response
             }
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();
@@ -1264,10 +1263,8 @@ impl<'h> Agent<'h> {
         // images and all. `carry_from` is where that input starts: the run's
         // own prompt, plus anything queued in since the last turn ended.
         let carry_len = self.history.len().saturating_sub(self.carry_from);
-        let context_size_before = self.gauge.size();
         // Asked for before the transcript goes, while a cancel can still end
-        // the run with nothing changed. Past the summary the frame is gone,
-        // and a run stopping there would leave the gauge at the old size.
+        // the run with nothing changed.
         let build = (self.context)(&self.model, self.workflow);
         let next = self
             .cancel
@@ -1281,67 +1278,43 @@ impl<'h> Agent<'h> {
             &self.model_policy,
         )
         .await;
-        // Built from the fields, not `self.hooks()`, which would borrow all of
-        // `self` while `history` is lent out mutably.
-        let hooks = AgentHooks {
-            registry: &self.registry,
-            session_id: self.session_id.as_ref(),
-            task_id: self.task_id.as_deref(),
-            model: &self.model,
-            cancel: &self.cancel,
-            context_size: context_size_before,
+        let hooks = self.hooks();
+        let facts = next.facts.clone();
+        let frame = new_frame(next, self.mcp.as_ref(), &self.model);
+        let summarizer = Summarizer {
+            provider: &*compact_provider,
+            model: &compact_model,
+            event_tx: &self.event_tx,
+            hooks: &hooks,
+            retry: self.timeouts.retry,
+            ledger: &self.ledger,
         };
-        let Compacted {
-            summary,
-            duration,
-            carried,
-        } = compaction::compact_history(
-            &*compact_provider,
-            &compact_model,
+        let compacted = compaction::compact_history(
+            &summarizer,
             self.history,
-            &self.event_tx,
-            &hooks,
-            &self.config,
-            steer.instructions.as_deref(),
+            &steer,
             carry_len,
-            self.timeouts.retry,
-            &self.ledger,
+            &frame,
+            &self.config,
         )
         .await?;
-        let carry_from = self.history.len() - carried;
-        self.rollback_len = carry_from;
-        self.carry_from = carry_from;
+        let landed = compaction::land(
+            self.history,
+            self.gauge,
+            frame,
+            compacted,
+            steer.continue_text,
+            After::Run,
+            &self.config,
+            &self.model,
+        );
+        self.rollback_len = landed.lead;
+        self.carry_from = landed.lead;
         self.defer_pins = false;
         // The old prefix has nothing worth keeping now, so the new prompt picks
         // up every fact told since.
-        self.prompt_facts.clone_from(&next.facts);
-        fit_frame(self.history, next, self.mcp.as_ref(), &self.model);
-        // An unanswered prompt says what to do next better than the generic
-        // nudge, so it stands in for it. A layer's own words still go in.
-        if let Some(text) = &steer.continue_text {
-            self.steer(SteerKind::CompactContinued, text.clone())?;
-        }
-        if carried == 0 {
-            self.history
-                .push(Message::synthetic(compaction::continue_message(
-                    steer.continue_text.as_deref(),
-                )));
-        } else if let Some(text) = steer.continue_text {
-            self.history.push(Message::synthetic(text));
-        }
-        // The measurement the gauge holds describes the transcript that was
-        // just summarized away, so what is left is all it may count.
-        if let Some((system, tools)) = self.history.request_prefix() {
-            self.gauge.reset(self.history.as_slice(), system, tools);
-        }
-        let context_size_after = self.gauge.size();
-        self.event_tx.send(AgentEvent::CompactionDone {
-            context_size_before,
-            context_size_after,
-            context_window: self.model.context_window,
-            summary,
-            duration_ms: duration.as_millis() as u64,
-        })
+        self.prompt_facts = facts;
+        landed.announce(&self.event_tx)
     }
 
     async fn handle_queued_command(&mut self) -> Result<bool, AgentError> {
@@ -1482,7 +1455,7 @@ pub(crate) mod testing {
 mod tests {
     use std::borrow::Cow;
     use std::collections::{BTreeMap, VecDeque};
-    use std::future::pending;
+    use std::future::{pending, ready};
     use std::iter;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1493,9 +1466,9 @@ mod tests {
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::isolated_home;
     use maki_providers::{
-        ContentBlock, FastPricing, ImageMediaType, Message, Model, ModelPricing, ProviderEvent,
-        RequestOptions, Role, StopReason, StreamResponse, ThinkingSupport, TokenUsage,
-        adapt_images_for_model,
+        CompactionMark, ContentBlock, FastPricing, ImageMediaType, Message, Model, ModelPricing,
+        ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, ThinkingSupport,
+        TokenUsage, adapt_images_for_model,
     };
     use maki_storage::frame::{FactsUpdate, PlanChange};
     use maki_storage::id::MakiId;
@@ -1511,7 +1484,8 @@ mod tests {
     use crate::agent::Transcript;
     use crate::agent::frame::RunContext;
     use crate::agent::history::USER_CANCEL_MARKER;
-    use crate::agent::hook::testing::{Seen, script};
+    use crate::agent::hook::testing::{Seen, script, script_compact};
+    use crate::agent::hook::{CompactAnswer, CompactResult};
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -3664,7 +3638,7 @@ mod tests {
         })
         .await;
 
-        let continue_text = compaction::continue_message(None);
+        let continue_text = compaction::continue_message(compaction::FALLBACK_RESUME, None);
         let messages = h.history.as_slice();
         assert!(
             messages
@@ -3930,7 +3904,7 @@ mod tests {
         agent.opts.fast = true;
         agent.carry_from = agent.history.len();
 
-        let _ = agent.do_compact(CompactSteer::default()).await;
+        let _ = agent.do_compact(CompactSteer::manual()).await;
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), attempts as usize);
@@ -5493,7 +5467,7 @@ mod tests {
             0,
             "nothing pins the nudge past the save turn"
         );
-        let continue_text = compaction::continue_message(None);
+        let continue_text = compaction::continue_message(compaction::FALLBACK_RESUME, None);
         assert!(
             agent
                 .history
@@ -5558,7 +5532,7 @@ mod tests {
                 .any(|m| m.first_text_content() == Some(PENDING_PROMPT)),
             "the skip releases the pin, so the prompt is summarized"
         );
-        let continue_text = compaction::continue_message(None);
+        let continue_text = compaction::continue_message(compaction::FALLBACK_RESUME, None);
         assert!(
             agent
                 .history
@@ -5728,10 +5702,15 @@ mod tests {
             history.as_slice()[2].first_text_content(),
             Some(POST_COMPACTION)
         );
-        assert_eq!(last, compaction::continue_message(Some(KEEP_GOING)));
+        assert_eq!(
+            last,
+            compaction::continue_message(compaction::FALLBACK_RESUME, Some(KEEP_GOING))
+        );
     }
 
     const CARRIED: &str = "answer this next";
+    /// maki's own summary writes its question and the answer.
+    const OWN_SUMMARY_LEN: usize = 2;
     const SUMMARY: &str = "We fixed the flaky test in run.rs";
 
     /// The carried prompt already says what to do next, so the layer's words
@@ -5784,7 +5763,7 @@ mod tests {
         agent
             .do_compact(CompactSteer {
                 continue_text: Some(KEEP_GOING.into()),
-                ..Default::default()
+                ..CompactSteer::manual()
             })
             .await
             .unwrap();
@@ -5805,6 +5784,86 @@ mod tests {
             })
             .collect();
         assert_eq!(completions, [(SUMMARY.into(), expected_gauge.size())]);
+    }
+
+    const LAYER_PLUGIN: &str = "condenser";
+    const LAYER_RESUME: &str = "Pick up the failing test first.";
+
+    /// The mock holds no responses, so a summary request would fail the run.
+    #[test_case(Some(LAYER_RESUME), LAYER_RESUME ; "layer_resume")]
+    #[test_case(None, compaction::FALLBACK_RESUME ; "fallback_resume")]
+    #[tokio::test]
+    async fn resume_follows_the_result(resume: Option<&'static str>, expected: &str) {
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        agent.carry_from = agent.history.len();
+        let result = CompactResult {
+            messages: vec![Message::user(SUMMARY.into())],
+            summary: SUMMARY.into(),
+            resume: resume.map(str::to_owned),
+        };
+        let lead = result.messages.len();
+        script_compact(&agent.registry, move |_| {
+            Box::pin(ready(Some(CompactAnswer {
+                result: result.clone(),
+                plugin: Some(LAYER_PLUGIN.into()),
+                author: Some(LAYER_PLUGIN.into()),
+            })))
+        });
+
+        agent.do_compact(CompactSteer::manual()).await.unwrap();
+
+        assert_eq!(
+            agent.history.previous(),
+            Some(CompactionMark {
+                len: lead,
+                plugin: Some(LAYER_PLUGIN.into()),
+            })
+        );
+        assert_eq!(
+            agent
+                .history
+                .as_slice()
+                .last()
+                .unwrap()
+                .first_text_content(),
+            Some(compaction::continue_message(expected, None).as_str())
+        );
+    }
+
+    const FRAMED_MSG: &str = "the landing installs the frame with the transcript";
+
+    /// The events go out only after the landing, so a closed channel cannot
+    /// leave a session with its new transcript but no frame.
+    #[tokio::test]
+    async fn landing_installs_transcript_and_frame_at_once() {
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        agent.carry_from = agent.history.len();
+        let result = CompactResult {
+            messages: vec![Message::user(SUMMARY.into())],
+            summary: SUMMARY.into(),
+            resume: None,
+        };
+        let receiver = Mutex::new(Some(event_rx));
+        script_compact(&agent.registry, move |_| {
+            drop(receiver.lock().unwrap().take());
+            Box::pin(ready(Some(CompactAnswer {
+                result: result.clone(),
+                plugin: Some(LAYER_PLUGIN.into()),
+                author: Some(LAYER_PLUGIN.into()),
+            })))
+        });
+
+        let err = agent.do_compact(CompactSteer::manual()).await.unwrap_err();
+        drop(agent);
+
+        assert!(matches!(err, AgentError::Channel));
+        assert!(history.previous().is_some(), "{FRAMED_MSG}");
+        assert!(
+            history.frame().is_some() && history.live_frame().is_some(),
+            "{FRAMED_MSG}"
+        );
     }
 
     /// Messages are compared by content and order here; the append paths stamp
@@ -5847,19 +5906,28 @@ mod tests {
         agent.carry_from = 1;
 
         for _ in 0..compactions {
-            agent.do_compact(CompactSteer::default()).await.unwrap();
+            agent.do_compact(CompactSteer::manual()).await.unwrap();
         }
 
         let messages = agent.history.as_slice();
         assert_eq!(
             without_clock(&messages[1..agent.carry_from]),
             without_clock(&[
-                summary_response().message,
+                Message {
+                    compaction: Some(CompactionMark {
+                        len: OWN_SUMMARY_LEN,
+                        plugin: None,
+                    }),
+                    ..summary_response().message
+                },
                 Message::synthetic(POST_COMPACTION.into()),
             ])
         );
         let expected_tail = if carried.is_empty() {
-            vec![Message::synthetic(compaction::continue_message(None))]
+            vec![Message::synthetic(compaction::continue_message(
+                compaction::FALLBACK_RESUME,
+                None,
+            ))]
         } else {
             carried
         };

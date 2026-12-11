@@ -176,6 +176,15 @@ fn shrunk_budget(current: u32, overflow: Overflow, window: u32, floor: u32) -> O
     (next >= floor && next < current).then_some(next)
 }
 
+/// A request the server answered.
+pub(crate) struct Answered {
+    pub response: StreamResponse,
+    /// The window or a budget retry cut the output budget below what an
+    /// empty prompt would get, so an answer cut at it says the prompt is too
+    /// big.
+    pub squeezed: bool,
+}
+
 /// One request, with everything that describes it. A struct and not a dozen
 /// positional arguments, because the retry loop below re-sends it with one
 /// field changed, and a caller swapping two `&str` would not be caught.
@@ -201,7 +210,7 @@ pub(crate) async fn stream_with_retry(
     mut gauge: Option<&mut ContextGauge>,
     event_tx: &EventSender,
     cancel: &CancelToken,
-) -> Result<StreamResponse, StreamError> {
+) -> Result<Answered, StreamError> {
     let StreamRequest {
         provider,
         model,
@@ -219,6 +228,7 @@ pub(crate) async fn stream_with_retry(
     let measured = gauge.as_deref().map_or(0, ContextGauge::size);
     let prompt = estimate_prompt_tokens(messages, system, tools).max(measured);
     let floor = min_output(model);
+    let roomy = planned_output(model, opts, output_budget, 0);
     let mut budget = planned_output(model, opts, output_budget, prompt);
     let mut budget_retries = 0;
     // Counted here rather than off `retry`, which neither a budget retry nor a
@@ -265,7 +275,10 @@ pub(crate) async fn stream_with_retry(
                 if let Some(gauge) = gauge.as_deref_mut() {
                     gauge.record(r.usage.total_input().min(u32::MAX as u64) as u32);
                 }
-                return Ok(r);
+                return Ok(Answered {
+                    response: r,
+                    squeezed: budget < roomy,
+                });
             }
             Err(AgentError::Cancelled) => {
                 return Err(StreamError::Cancelled {
@@ -679,7 +692,7 @@ mod tests {
         model: &Model,
         gauge: Option<&mut ContextGauge>,
         retry: RetryPolicy,
-    ) -> (Result<StreamResponse, StreamError>, Vec<AgentEvent>) {
+    ) -> (Result<Answered, StreamError>, Vec<AgentEvent>) {
         let (tx, mut rx) = unbounded_channel();
         let result = stream_with_retry(
             StreamRequest {
@@ -802,7 +815,7 @@ mod tests {
         };
         let mut gauge = ContextGauge::default();
 
-        let response = send(
+        let answered = send(
             &server,
             &strict_model(window),
             Some(&mut gauge),
@@ -824,9 +837,31 @@ mod tests {
         );
         assert_eq!(
             u64::from(gauge.size()),
-            response.usage.input,
+            answered.response.usage.input,
             "the session keeps the server's count, not the estimate under it"
         );
+    }
+
+    /// A summary cut at a budget the retry shrank says its prompt is too
+    /// big, not that the summary is.
+    #[tokio::test]
+    async fn a_shrunk_budget_is_squeezed() {
+        let server = StrictServer {
+            window: CROWDED_WINDOW,
+            requests: Mutex::default(),
+        };
+
+        let answered = send(
+            &server,
+            &strict_model(CROWDED_WINDOW),
+            Some(&mut ContextGauge::default()),
+            RetryPolicy::default(),
+        )
+        .await
+        .0
+        .expect("a shrunk budget is answered");
+
+        assert!(answered.squeezed, "the retry cut the budget");
     }
 
     const POOL_KEYS: [&str; 3] = ["sk-first", "sk-second", "sk-third"];
@@ -924,7 +959,7 @@ mod tests {
     /// view for every rotation it took: a `Retry` event at all, so the failed
     /// attempt's half printed text is dropped instead of appended to, and a
     /// zero delay, because a fresh key waits for nothing.
-    async fn send_pooled(server: &PooledServer) -> Result<StreamResponse, StreamError> {
+    async fn send_pooled(server: &PooledServer) -> Result<Answered, StreamError> {
         let (result, events) = send(server, &strict_model(STRICT_WINDOW), None, no_budget()).await;
 
         let retries = retries_of(&events);

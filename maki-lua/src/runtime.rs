@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
@@ -65,7 +66,7 @@ use crate::api::plan::{
     install_row_handlers, row_handler_opts, rows_from_table, rows_to_table,
 };
 use crate::api::slot::{
-    ChainObserver, LayerCost, LayeredTools, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
+    ChainPolicy, LayerCost, LayeredTools, Observer, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
     PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
 };
 use crate::api::tool::{
@@ -85,8 +86,10 @@ use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::setup::ConfigStore;
 use crate::api::{Owner, create_maki_global};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind, MovedEnd};
+use crate::compact::{CompactRun, CompactState, run_compact};
 use crate::docs_render;
 use crate::error::PluginError;
+use crate::hook::AGENT_SLOT_COST;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
 use crate::key_lint::KeyLint;
 use crate::loader::{EventHandle, bundled_source};
@@ -547,6 +550,12 @@ pub enum Request {
         run: PromptRun,
         reply: oneshot::Sender<Option<LayerAnswer>>,
     },
+    /// The `agent.compact` chain, sent only when it has layers. Holds no
+    /// drain slot, so a reload never waits out a summary.
+    RunCompact {
+        run: CompactRun,
+        reply: oneshot::Sender<Option<CompactAnswer>>,
+    },
     ClearPlugin {
         plugin: Arc<str>,
         reply: SyncSender<()>,
@@ -643,7 +652,7 @@ enum HostHook {
     Autocmd {
         event: String,
         data: Value,
-        message: Option<Message>,
+        message: Option<Box<Message>>,
     },
     EndSession(EndSession),
 }
@@ -2607,7 +2616,8 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
         } => {
             let data = json_to_lua(lua, &data).unwrap_or(LuaValue::Nil);
             let is_turn_end = event == TURN_END_EVENT;
-            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message).await;
+            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message.map(|m| *m))
+                .await;
             if is_turn_end {
                 collect_turn_garbage(lua);
             }
@@ -5316,11 +5326,12 @@ async fn plan_form_rows(
     // table cannot say on its own.
     let owners: Arc<Mutex<RowOwners>> = Arc::default();
     let observer = Arc::clone(&owners);
-    let observe: ChainObserver = Arc::new(move |plugin: &Arc<str>, values: &MultiValue| {
-        if let Some(LuaValue::Table(table)) = values.iter().next() {
-            observer.lock().expect("row owners").observe(plugin, table);
-        }
-    });
+    let observe: Arc<dyn ChainPolicy> =
+        Arc::new(Observer(move |plugin: &Arc<str>, values: &MultiValue| {
+            if let Some(LuaValue::Table(table)) = values.iter().next() {
+                observer.lock().expect("row owners").observe(plugin, table);
+            }
+        }));
     let answered =
         match lua.create_function(move |lua, _: MultiValue| rows_to_table(lua, &host_rows)) {
             Ok(default) => {
@@ -5538,15 +5549,15 @@ async fn run_prompt(
     // return a given table is the one that decided.
     let decided = Arc::new(Mutex::new(None::<(Table, Arc<str>)>));
     let observer = Arc::clone(&decided);
-    let observe: ChainObserver = Arc::new(move |plugin: &Arc<str>, values: &MultiValue| {
-        let Some(LuaValue::Table(table)) = values.iter().next() else {
-            return;
-        };
-        let mut decided = observer.lock().expect("prompt decider");
-        if decided.as_ref().is_none_or(|(seen, _)| seen != table) {
-            *decided = Some((table.clone(), Arc::clone(plugin)));
-        }
-    });
+    let observe: Arc<dyn ChainPolicy> =
+        Arc::new(Observer(move |plugin: &Arc<str>, values: &MultiValue| {
+            if let Some(LuaValue::Table(table)) = values.iter().next() {
+                let mut decided = observer.lock().expect("prompt decider");
+                if decided.as_ref().is_none_or(|(seen, _)| seen != table) {
+                    *decided = Some((table.clone(), Arc::clone(plugin)));
+                }
+            }
+        }));
     let allow_layer = layer_delegation(lua, plugins, cost);
     let names = [slot];
     let chain = run_host_chain_with(lua, &names, default, args, &allow_layer, Some(observe));
@@ -6235,6 +6246,24 @@ pub fn spawn(
                                 let _ = reply.send(answer);
                             });
                         }
+                        Request::RunCompact { run, reply } => {
+                            let lua = rt.lua.clone();
+                            let plugins = Rc::clone(&rt.plugins);
+                            let gate = Rc::clone(&gate);
+                            spawn_local(async move {
+                                let _paced = GateGuard::new(&gate, None, None);
+                                let allow_layer =
+                                    layer_delegation(&lua, &plugins, AGENT_SLOT_COST);
+                                let state = CompactState::new(run.job, run.ctx);
+                                let chain = run_compact(&lua, &allow_layer, &state);
+                                let answer = run_abandonable(&lua, run.cancel, None, chain)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                state.close(&lua);
+                                let _ = reply.send(answer);
+                            });
+                        }
                         Request::RunInitLua {
                             source,
                             scope,
@@ -6290,7 +6319,7 @@ pub fn spawn(
                             let _ = hook_tx.send(HostHook::Autocmd {
                                 event,
                                 data,
-                                message,
+                                message: message.map(Box::new),
                             });
                         }
                         Request::EndSession(end) => {
@@ -6426,6 +6455,7 @@ mod tests {
     use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
     use futures::FutureExt;
+    use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
     use maki_agent::cancel::CancelTrigger;
     use std::future::poll_fn;
     use std::iter;
@@ -6550,6 +6580,7 @@ mod tests {
         Waiting,
         HighlightWait,
         Painter,
+        CompactState,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6576,6 +6607,7 @@ mod tests {
     #[test_case(LuaOwned::Waiting ; "waiting")]
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
     #[test_case(LuaOwned::Painter ; "painter")]
+    #[test_case(LuaOwned::CompactState ; "compact_state")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6691,6 +6723,30 @@ mod tests {
                 assert!(
                     lock_cell(&handle).live_deadline().is_some(),
                     "the deadline must run again"
+                );
+            }
+            LuaOwned::CompactState => {
+                let (link, mut calls) = CompactLink::new();
+                let job = CompactJob {
+                    reason: CompactReason::Manual,
+                    instructions: None,
+                    model: String::new(),
+                    usable: 0,
+                    window: 0,
+                    transcript: Arc::default(),
+                    summarized: 0,
+                    previous: None,
+                    budget: None,
+                    link,
+                };
+                let state = CompactState::new(job, Value::Null);
+                state.open(&lua).unwrap();
+
+                drop_in_collector(&lua, state);
+
+                assert!(
+                    matches!(calls.try_recv(), Err(TryRecvError::Closed)),
+                    "the agent's wait must end"
                 );
             }
         }

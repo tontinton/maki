@@ -1,30 +1,48 @@
 use std::collections::HashMap;
 use std::env;
+use std::future::pending;
+use std::pin::pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use maki_config::AgentConfig;
+use maki_providers::provider::Provider;
 use maki_providers::retry::RetryPolicy;
 use maki_providers::{
-    ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
-    StreamResponse,
+    CompactionMark, ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions,
+    Role, StopReason, estimate_message_tokens, estimate_prompt_tokens,
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, sleep_until};
 use tracing::{info, warn};
 
-use super::frame::{RunContextBuilder, fit_frame};
-use super::history::{History, remove_orphaned_tool_results, stamp_new, strip_thinking};
-use super::hook::{AgentHooks, AgentSlot};
-use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
+use super::frame::{NewFrame, RunContextBuilder, new_frame};
+use super::history::{
+    History, UNAVAILABLE_RESULT, close_dangling_tool_calls, remove_orphaned_tool_results,
+    stamp_new, strip_thinking,
+};
+use super::hook::{
+    AGENT_CHAIN_MAX, AgentHooks, AgentSlot, CompactAnswer, CompactJob, CompactLink, CompactResult,
+    Served, SummaryCall, SummaryInputs,
+};
+use super::streaming::{Answered, StreamError, StreamRequest, min_output, stream_with_retry};
+use super::transcript::resolve_given;
 use crate::mcp::McpSession;
-use crate::prompt::COMPACTION_USER;
 use crate::tools::hook::Verdict;
+use crate::tools::registry::BoxFuture;
 use crate::tools::truncate_bytes;
 use crate::{
     AgentError, AgentEvent, DoneReason, EventSender, RunLedger, SteerKind, TurnCompleteEvent,
 };
 
-const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+/// Used only when no `agent.compact` layer brings its own words, so they stay
+/// short and name no tool a user may have turned off.
+const FALLBACK_SYSTEM: &str = "You summarize a conversation between a user and an AI coding agent, so the agent can carry on from the summary alone.";
+const FALLBACK_PROMPT: &str = "Summarize the conversation so far: the goal, what was done, the current state, and the next steps. Keep file paths, names, and decisions exact.";
+pub(super) const FALLBACK_RESUME: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.";
+const SUMMARY_QUESTION: &str = "What did we do so far?";
+const ADDITIONAL_INSTRUCTIONS: &str = "\n\nAdditional instructions:\n";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
 /// How much of the newest tool output survives a compaction verbatim. This
 /// used to be a count, which kept three huge results and threw away thirty
@@ -58,6 +76,9 @@ pub(super) const FIELD_CONTINUE: &str = "continue";
 pub(super) const FIELD_DEFER: &str = "defer";
 const FIELD_COLLAPSE: &str = "collapse";
 
+/// What a summary request offers the model: nothing, so it can only write.
+static NO_TOOLS: Value = Value::Array(Vec::new());
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompactReason {
     Auto,
@@ -72,7 +93,7 @@ pub enum CompactReason {
 }
 
 impl CompactReason {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Overflow => "overflow",
@@ -84,12 +105,23 @@ impl CompactReason {
 
 /// Both strings go on top of the configured ones and never replace them, so a
 /// plugin cannot quietly drop what the user put in config.
-#[derive(Default)]
 pub(super) struct CompactSteer {
-    /// Already holds the `/compact` request's own words, with the layer's
-    /// after them.
+    pub reason: CompactReason,
+    /// The configured instructions, then the `/compact` request's own words,
+    /// then the layer's.
     pub instructions: Option<String>,
     pub continue_text: Option<String>,
+}
+
+#[cfg(test)]
+impl CompactSteer {
+    pub(super) fn manual() -> Self {
+        Self {
+            reason: CompactReason::Manual,
+            instructions: None,
+            continue_text: None,
+        }
+    }
 }
 
 fn join_lines<'a>(parts: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
@@ -112,8 +144,7 @@ pub(super) enum CompactionPlan {
     /// automatic one simply asks again before the next turn.
     Skipped,
     /// The layer bought the transcript one turn: the nudge is the model's
-    /// next message and the ask after that turn is granted. One defer per
-    /// compaction, automatic only, so a layer cannot starve the gauge.
+    /// next message and the ask after that turn is granted.
     Deferred(String),
     Proceed(CompactSteer),
 }
@@ -164,7 +195,8 @@ pub(super) async fn steer_compaction(
         return CompactionPlan::Skipped;
     }
     CompactionPlan::Proceed(CompactSteer {
-        instructions: join_lines([request, added]),
+        reason,
+        instructions: join_lines([config.compaction_instructions.as_deref(), request, added]),
         continue_text: continue_with.map(str::to_owned),
     })
 }
@@ -177,203 +209,706 @@ fn normalize(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|t| !t.is_empty())
 }
 
-/// Config instructions steer every compaction, `request` only the one the user
-/// asked for with `/compact <guidance>`, so both are kept and neither wins.
-fn summary_prompt(config: &AgentConfig, request: Option<&str>) -> String {
-    let extras = [
-        normalize(config.compaction_instructions.as_deref()),
-        normalize(request),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("\n");
-    if extras.is_empty() {
-        return COMPACTION_USER.to_string();
-    }
-    format!("{COMPACTION_USER}\n\nAdditional instructions:\n{extras}")
+fn saturate(tokens: u64) -> u32 {
+    tokens.min(u64::from(u32::MAX)) as u32
 }
 
-pub(super) fn continue_message(added: Option<&str>) -> String {
+/// The instruction lines follow the prompt, but for those its owners read and
+/// so placed themselves. maki's own prompt takes them all.
+fn summary_prompt(inputs: &SummaryInputs) -> String {
+    let (prompt, placed) = match inputs.prompt.as_deref() {
+        Some(prompt) => (prompt, inputs.placed_instructions.as_deref()),
+        None => (FALLBACK_PROMPT, None),
+    };
+    let extra = (inputs.instructions.as_deref()).map(|instructions| unplaced(instructions, placed));
+    match normalize(extra.as_deref()) {
+        Some(extra) => format!("{prompt}{ADDITIONAL_INSTRUCTIONS}{extra}"),
+        None => prompt.to_owned(),
+    }
+}
+
+/// The lines of `instructions` that are not among the lines of `placed`,
+/// joined as they stood.
+fn unplaced(instructions: &str, placed: Option<&str>) -> String {
+    let placed: Vec<&str> = placed
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|line| normalize(Some(line)))
+        .collect();
+    instructions
+        .lines()
+        .filter(|line| !placed.contains(&line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn continue_message(resume: &str, added: Option<&str>) -> String {
     match added {
-        Some(extra) => format!("{CONTINUE_AFTER_COMPACT}\n\n{extra}"),
-        None => CONTINUE_AFTER_COMPACT.to_string(),
+        Some(extra) => format!("{resume}\n\n{extra}"),
+        None => resume.to_owned(),
     }
 }
 
-pub(super) struct Compacted {
-    pub summary: String,
-    pub duration: Duration,
-    /// How many unanswered messages follow the summary. Context updates are
-    /// never among them, see [`History::restart`].
-    pub carried: usize,
+/// What lands, and what it paid for.
+struct Chosen {
+    answer: CompactAnswer,
+    /// What the summary request read, `None` when none was paid for, so the
+    /// size reported before counts no other request.
+    input_tokens: Option<u32>,
 }
 
-/// Replaces `history` with a summary of itself, retrying on overflow by
-/// pruning what it sends, and once on an empty summary.
+impl Chosen {
+    fn served(served: Served) -> Self {
+        Self {
+            answer: CompactAnswer {
+                result: served.result,
+                plugin: None,
+                author: None,
+            },
+            input_tokens: Some(served.input_tokens),
+        }
+    }
+}
+
+/// What a compaction produced, before anything of the session changed.
+pub(super) struct Compacted {
+    chosen: Chosen,
+    /// `history[..summarized]` is what the result replaces.
+    summarized: usize,
+    duration: Duration,
+}
+
+/// What follows a landing, which decides the message the transcript ends on.
+pub(super) enum After {
+    /// A run goes on: with nothing carried the model is told to resume.
+    Run,
+    /// Nothing answers until the user does.
+    Idle,
+}
+
+/// What a landing leaves its caller. The events go out only after the
+/// session is whole again, so a closed channel can never leave it without
+/// its frame.
+pub(super) struct Landed {
+    /// Messages ahead of the carried input: the result, then the
+    /// post-compaction instructions.
+    pub lead: usize,
+    continued: Option<String>,
+    done: AgentEvent,
+}
+
+impl Landed {
+    pub(super) fn announce(self, event_tx: &EventSender) -> Result<(), AgentError> {
+        if let Some(text) = self.continued {
+            event_tx.send(AgentEvent::Steered {
+                kind: SteerKind::CompactContinued,
+                text,
+            })?;
+        }
+        event_tx.send(self.done)
+    }
+}
+
+/// What one compaction replaces: `history[..summarized]`.
+struct Replaced<'a> {
+    history: &'a History,
+    summarized: usize,
+}
+
+impl Replaced<'_> {
+    /// What the summary asked with `inputs` reads.
+    fn read(&self, inputs: &SummaryInputs) -> Result<Vec<Message>, AgentError> {
+        let transcript = self.history.as_slice();
+        match &inputs.input {
+            None => Ok(transcript[..self.summarized].to_vec()),
+            Some(given) => {
+                resolve_given(transcript, given.clone()).map_err(|error| AgentError::Config {
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+}
+
+/// Runs the `agent.compact` chain, or the host's own summary, over the head
+/// of `history`, and changes nothing: [`land`] installs the result.
 ///
-/// The last `carry_len` messages are held out of the summary and re-appended
-/// after it, so input no turn has answered yet survives verbatim without ever
-/// leaving `history`. Anything less and the mirror would publish a transcript
-/// missing that input for the length of the summary request.
-#[allow(clippy::too_many_arguments)]
+/// The last `carry_len` messages are held out of the summary and carried after
+/// it, so input no turn has answered yet survives verbatim.
+///
+/// `frame` is the frame the landing will install, so a result is measured
+/// against the prompt it will really go out under.
 pub(super) async fn compact_history(
-    provider: &dyn maki_providers::provider::Provider,
-    model: &Model,
-    history: &mut History,
-    event_tx: &EventSender,
-    hooks: &AgentHooks<'_>,
-    config: &AgentConfig,
-    instructions: Option<&str>,
+    summarizer: &Summarizer<'_>,
+    history: &History,
+    steer: &CompactSteer,
     carry_len: usize,
-    retry: RetryPolicy,
-    ledger: &RunLedger,
+    frame: &NewFrame,
+    config: &AgentConfig,
 ) -> Result<Compacted, AgentError> {
-    let compact_start = Instant::now();
-    event_tx.send(AgentEvent::CompactionStarted)?;
-    let summarized = history.len().saturating_sub(carry_len);
-    let mut compaction_history: Vec<Message> = history.as_slice()[..summarized].to_vec();
-    remove_orphaned_tool_results(&mut compaction_history);
-    strip_images(&mut compaction_history);
-    strip_thinking(&mut compaction_history);
-    prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
-    compaction_history.push(Message::user(summary_prompt(config, instructions)));
+    let started = Instant::now();
+    summarizer.event_tx.send(AgentEvent::CompactionStarted)?;
+    let session_model = summarizer.hooks.model;
+    let transcript = Arc::clone(&history.snapshot().messages);
+    let summarized = transcript.len().saturating_sub(carry_len);
+    let usable = usable(session_model, config);
+    let (link, calls) = CompactLink::new();
+    let job = CompactJob {
+        reason: steer.reason,
+        instructions: steer.instructions.clone(),
+        model: summarizer.model.spec(),
+        usable,
+        window: session_model.context_window,
+        budget: result_budget(usable, frame, &transcript[summarized..], config),
+        previous: history
+            .previous()
+            .filter(|previous| previous.len <= summarized),
+        transcript,
+        summarized,
+        link,
+    };
+    let replaced = Replaced {
+        history,
+        summarized,
+    };
+    let chosen = summarizer.produce(job, calls, &replaced).await?;
+    let duration = started.elapsed();
+    info!(
+        model = %summarizer.model.id,
+        duration_ms = duration.as_millis() as u64,
+        plugin = chosen.answer.plugin.as_deref(),
+        author = chosen.answer.author.as_deref(),
+        summarized,
+        input_tokens = chosen.input_tokens,
+        "compaction produced"
+    );
+    Ok(Compacted {
+        chosen,
+        summarized,
+        duration,
+    })
+}
 
-    let empty_tools = serde_json::json!([]);
-    let mut retried_empty = false;
-    let mut attempt = 0;
+/// Tokens a result may take and still leave the next prompt, `frame` with
+/// `carried` and the post-compaction instructions, under `usable`. `None`
+/// when those alone reach it.
+fn result_budget(
+    usable: u32,
+    frame: &NewFrame,
+    carried: &[Message],
+    config: &AgentConfig,
+) -> Option<u32> {
+    let post = normalize(config.post_compaction_instructions.as_deref())
+        .map(|text| Message::synthetic(text.to_owned()));
+    let kept = estimate_prompt_tokens(
+        carried,
+        frame.stored.prefix().unwrap_or_default(),
+        &frame.live.wire,
+    )
+    .saturating_add(estimate_message_tokens(post.as_slice()));
+    usable.checked_sub(kept).filter(|&left| left > 0)
+}
 
-    loop {
-        let can_retry = attempt + 1 < MAX_SUMMARY_ATTEMPTS;
-        match stream_with_retry(
-            StreamRequest {
-                provider,
+/// The one install of a compaction, idle or mid-run, in a single step:
+/// the rebuilt transcript goes in with `frame` and the gauge starts over.
+/// The mark names who wrote the messages, so `req.previous` goes back
+/// to them, while `CompactionDone` names who gets the credit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn land(
+    history: &mut History,
+    gauge: &mut ContextGauge,
+    frame: NewFrame,
+    compacted: Compacted,
+    continue_text: Option<String>,
+    after: After,
+    config: &AgentConfig,
+    model: &Model,
+) -> Landed {
+    let Compacted {
+        chosen:
+            Chosen {
+                answer:
+                    CompactAnswer {
+                        result,
+                        plugin,
+                        author,
+                    },
+                input_tokens,
+            },
+        summarized,
+        duration,
+    } = compacted;
+    let (mut messages, lead) = rebuild_history(
+        result.messages,
+        history.as_slice(),
+        summarized,
+        config.post_compaction_instructions.as_deref(),
+        author.as_deref(),
+    );
+    // An unanswered prompt says what to do next better than the generic
+    // nudge, so it stands in for it. A layer's own words still go in.
+    let tail = match after {
+        After::Run if messages.len() == lead => Some(continue_message(
+            result.resume.as_deref().unwrap_or(FALLBACK_RESUME),
+            continue_text.as_deref(),
+        )),
+        After::Run | After::Idle => continue_text.clone(),
+    };
+    messages.extend(tail.map(|text| stamp_new(Message::synthetic(text))));
+    // The summariser read a subset of the session's prompt, so its own count
+    // is a floor on the size before, and the only number a gauge that has not
+    // seen a turn yet can offer.
+    let context_size_before = gauge.size().max(input_tokens.unwrap_or(0));
+    history.restart(messages, frame);
+    // The measurement the gauge holds describes the transcript that was just
+    // summarized away, so what is left is all it may count.
+    if let Some((system, tools)) = history.request_prefix() {
+        gauge.reset(history.as_slice(), system, tools);
+    }
+    Landed {
+        lead,
+        continued: continue_text,
+        done: AgentEvent::CompactionDone {
+            context_size_before,
+            context_size_after: gauge.size(),
+            context_window: model.context_window,
+            summary: result.summary,
+            duration_ms: duration.as_millis() as u64,
+            plugin: plugin.map(|plugin| plugin.to_string()),
+        },
+    }
+}
+
+/// What the host's own summary needs, borrowed for the length of one
+/// compaction.
+pub(super) struct Summarizer<'a> {
+    /// Writes a summary, with `model`.
+    pub provider: &'a dyn Provider,
+    pub model: &'a Model,
+    pub event_tx: &'a EventSender,
+    pub hooks: &'a AgentHooks<'a>,
+    pub retry: RetryPolicy,
+    /// Bills every request, whether its summary lands or not.
+    pub ledger: &'a RunLedger,
+}
+
+/// Where the summary the chain asked for stands.
+enum Door<'a> {
+    Never,
+    Serving {
+        /// It reads the whole replaced part.
+        whole: bool,
+        /// Dropped unfinished once the chain answers without it.
+        summary: BoxFuture<'a, Result<Served, AgentError>>,
+    },
+    Served {
+        result: Result<Served, AgentError>,
+        whole: bool,
+    },
+}
+
+impl Door<'_> {
+    /// Holds the summary once it is written. Pending unless one is being
+    /// written.
+    async fn settle(&mut self) {
+        let Self::Serving { whole, summary } = self else {
+            return pending().await;
+        };
+        let whole = *whole;
+        let result = summary.as_mut().await;
+        *self = Self::Served { result, whole };
+    }
+}
+
+/// What a chain's ending leaves the host to do.
+enum Resolution<'a> {
+    Use(Chosen),
+    /// The summary over the whole part is still being written, and it is
+    /// what lands.
+    AwaitServing(BoxFuture<'a, Result<Served, AgentError>>),
+    /// The host writes its own over the whole part.
+    Summarize(SummaryInputs),
+    Fail(AgentError),
+}
+
+/// The chain's answer wins. Without one, a summary served over the whole
+/// part is used, paid once, and one that failed fails the compaction. One
+/// over less than the whole, as a layer keeping recent turns asks for, never
+/// lands alone: the host writes it again over the whole part, as the layers
+/// last asked, since paying twice beats losing the turns it left out.
+fn resolve<'a>(
+    answer: Option<CompactAnswer>,
+    door: Door<'a>,
+    asked: Option<SummaryInputs>,
+    instructions: Option<String>,
+) -> Resolution<'a> {
+    if let Some(answer) = answer {
+        let input_tokens = match &door {
+            Door::Served {
+                result: Ok(served), ..
+            } => Some(served.input_tokens),
+            _ => None,
+        };
+        return Resolution::Use(Chosen {
+            answer,
+            input_tokens,
+        });
+    }
+    match door {
+        Door::Serving {
+            whole: true,
+            summary,
+        } => Resolution::AwaitServing(summary),
+        Door::Served {
+            result: Err(error), ..
+        } => Resolution::Fail(error),
+        Door::Served {
+            result: Ok(served),
+            whole: true,
+        } => Resolution::Use(Chosen::served(served)),
+        Door::Never | Door::Serving { whole: false, .. } | Door::Served { whole: false, .. } => {
+            Resolution::Summarize(asked.map_or_else(
+                || SummaryInputs {
+                    instructions,
+                    ..SummaryInputs::default()
+                },
+                SummaryInputs::widened,
+            ))
+        }
+    }
+}
+
+/// The time `agent.compact` layers have. It runs while they do and stops
+/// while the host writes the summary they wait on, which may take minutes.
+struct LayerClock {
+    left: Duration,
+    since: Option<Instant>,
+}
+
+impl LayerClock {
+    fn start() -> Self {
+        Self {
+            left: AGENT_CHAIN_MAX,
+            since: Some(Instant::now()),
+        }
+    }
+
+    fn pause(&mut self) {
+        if let Some(since) = self.since.take() {
+            self.left = self.left.saturating_sub(since.elapsed());
+        }
+    }
+
+    fn resume(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    async fn lapsed(&self) {
+        match self.since {
+            Some(since) => sleep_until(since + self.left).await,
+            None => pending().await,
+        }
+    }
+}
+
+/// Why a summary attempt cannot be used.
+#[derive(Debug)]
+enum SummaryFault {
+    Empty,
+    /// Cut at the full output budget, so it may end before the state the
+    /// session goes on from.
+    Truncated,
+    /// The prompt left the answer too little room: the server refused it as
+    /// too long, or the summary was cut at an output budget the window
+    /// squeezed. A smaller prompt is the cure.
+    NoRoom(AgentError),
+}
+
+impl From<SummaryFault> for AgentError {
+    fn from(fault: SummaryFault) -> Self {
+        match fault {
+            SummaryFault::Empty => Self::EmptySummary,
+            SummaryFault::Truncated => Self::TruncatedSummary,
+            SummaryFault::NoRoom(error) => error,
+        }
+    }
+}
+
+impl Summarizer<'_> {
+    /// Runs the chain and serves its bottom layer the host's summary, once.
+    /// The layers' own time is bounded by [`AGENT_CHAIN_MAX`], the summary's
+    /// is not. Past it the chain is dropped, which ends its Lua run, and the
+    /// host resolves as if it answered nothing.
+    async fn produce<'s>(
+        &'s self,
+        job: CompactJob,
+        calls: oneshot::Receiver<SummaryCall>,
+        replaced: &'s Replaced<'s>,
+    ) -> Result<Chosen, AgentError> {
+        let link = Arc::clone(&job.link);
+        let instructions = job.instructions.clone();
+        let (answer, door) = {
+            let mut chain = pin!(self.hooks.compact(job));
+            // The link dropping uncalled says nothing the chain's own end
+            // does not.
+            let mut calls = pin!(async move {
+                match calls.await {
+                    Ok(call) => call,
+                    Err(_) => pending().await,
+                }
+            });
+            let mut door = Door::Never;
+            let mut clock = LayerClock::start();
+            let answer = loop {
+                tokio::select! {
+                    biased;
+                    () = self.hooks.cancel.cancelled() => return Err(AgentError::Cancelled),
+                    answer = &mut chain => break answer,
+                    call = &mut calls, if matches!(door, Door::Never) => {
+                        clock.pause();
+                        door = Door::Serving {
+                            whole: call.inputs.covers_whole(replaced.summarized),
+                            summary: self.serve(replaced, call),
+                        };
+                    }
+                    () = door.settle() => clock.resume(),
+                    () = clock.lapsed() => {
+                        warn!(
+                            limit_ms = AGENT_CHAIN_MAX.as_millis() as u64,
+                            "agent.compact layers ran out of time"
+                        );
+                        break None;
+                    }
+                }
+            };
+            (answer, door)
+        };
+        match resolve(answer, door, link.asked(), instructions) {
+            Resolution::Use(chosen) => Ok(chosen),
+            Resolution::AwaitServing(summary) => summary.await.map(Chosen::served),
+            Resolution::Summarize(inputs) => {
+                info!("no usable agent.compact answer, summarizing the whole part");
+                self.summarize(replaced, &inputs).await.map(Chosen::served)
+            }
+            Resolution::Fail(error) => Err(error),
+        }
+    }
+
+    /// Writes the summary a layer asked for and hands it down the link.
+    fn serve<'s>(
+        &'s self,
+        replaced: &'s Replaced<'s>,
+        call: SummaryCall,
+    ) -> BoxFuture<'s, Result<Served, AgentError>> {
+        Box::pin(async move {
+            let SummaryCall { inputs, reply } = call;
+            let result = self.summarize(replaced, &inputs).await;
+            let _ = reply.send(
+                result
+                    .as_ref()
+                    .map(Served::clone)
+                    .map_err(ToString::to_string),
+            );
+            result
+        })
+    }
+
+    /// Asks the summary model about a stripped, collapsed copy of what
+    /// `inputs` reads, which is pruned further on overflow.
+    async fn summarize(
+        &self,
+        replaced: &Replaced<'_>,
+        inputs: &SummaryInputs,
+    ) -> Result<Served, AgentError> {
+        let mut messages = replaced.read(inputs)?;
+        pair_tool_calls(&mut messages);
+        strip_images(&mut messages);
+        strip_thinking(&mut messages);
+        prepare_collapse(self.hooks, &mut messages, RECENT_TOOL_RESULT_BUDGET).await;
+        messages.push(Message::user(summary_prompt(inputs)));
+        let system = inputs.system.as_deref().unwrap_or(FALLBACK_SYSTEM);
+        self.request(system, messages).await
+    }
+
+    /// Retries once on an empty answer and prunes a prompt that left the
+    /// answer no room.
+    async fn request(
+        &self,
+        system: &str,
+        mut messages: Vec<Message>,
+    ) -> Result<Served, AgentError> {
+        let model = self.model;
+        let mut retried_empty = false;
+        let mut attempt = 0;
+
+        loop {
+            let can_retry = attempt + 1 < MAX_SUMMARY_ATTEMPTS;
+            let request = StreamRequest {
+                provider: self.provider,
                 model,
-                messages: &compaction_history,
-                system: crate::prompt::COMPACTION_SYSTEM,
-                tools: &empty_tools,
+                messages: &messages,
+                system,
+                tools: &NO_TOOLS,
                 opts: RequestOptions::default(),
                 output_budget: SUMMARY_OUTPUT_BUDGET,
-                session_id: hooks.session_id,
-                retry,
-            },
-            // A stripped, collapsed rewrite of the transcript, far smaller than
-            // it. Sizing this request as the session would trim the
-            // summariser's budget by the weight of the messages it is deleting,
-            // and its measurement describes a prompt the session never had.
-            None,
-            event_tx,
-            hooks.cancel,
-        )
-        .await
-        {
-            Ok(response) => {
-                // The summary request never asks for fast mode, so it costs the
-                // standard rate. It is banked before the text is checked,
-                // because an unusable summary was still paid for.
-                ledger.add(
-                    response.usage,
-                    model.billed_cost(&response.usage, false),
-                    model.list_cost(&response.usage, false),
-                );
-                let stop_reason = response.stop_reason;
-                match finish_compact(
-                    response, history, summarized, event_tx, model, hooks, config,
-                ) {
-                    // Just once. This is the biggest request a session sends,
-                    // and a model that comes back empty twice, say because its
-                    // thinking eats the whole budget, will keep doing it.
-                    Err(AgentError::EmptySummary) if can_retry && !retried_empty => {
-                        retried_empty = true;
-                        warn!(
-                            attempt,
-                            model = %model.id,
-                            ?stop_reason,
-                            "compaction returned no summary text, retrying"
-                        );
-                    }
-                    result => {
-                        let (summary, carried) = result?;
-                        let duration = compact_start.elapsed();
-                        info!(
-                            model = %model.id,
-                            duration_ms = duration.as_millis() as u64,
-                            attempt,
-                            "compaction completed"
-                        );
-                        return Ok(Compacted {
-                            summary,
-                            duration,
-                            carried,
-                        });
+                session_id: self.hooks.session_id,
+                retry: self.retry,
+            };
+            // A rewrite of the transcript is not the session's next prompt.
+            // Sizing this request as the session would trim the summariser's
+            // budget by the weight of the messages it is deleting, and its
+            // measurement describes a prompt the session never had.
+            let fault = match stream_with_retry(request, None, self.event_tx, self.hooks.cancel)
+                .await
+            {
+                Ok(answered) => {
+                    let usage = answered.response.usage;
+                    // The summary request never asks for fast mode, so it
+                    // costs the standard rate. Banked before the text is
+                    // checked, because an unusable summary was still paid for.
+                    self.ledger.add(
+                        usage,
+                        model.billed_cost(&usage, false),
+                        model.list_cost(&usage, false),
+                    );
+                    match finish_compact(answered, model, self.event_tx, self.hooks) {
+                        Ok(result) => {
+                            info!(attempt, model = %model.id, "compaction summary written");
+                            return Ok(Served {
+                                result,
+                                input_tokens: saturate(usage.total_input()),
+                            });
+                        }
+                        Err(fault) => fault,
                     }
                 }
-            }
-            Err(StreamError::Other(e)) if can_retry && e.is_context_overflow() => {
+                Err(StreamError::Other(e)) if e.is_context_overflow() => SummaryFault::NoRoom(e),
+                Err(e) => return Err(e.into()),
+            };
+            match fault {
                 // Truncation eats from the front, so it can never shrink an
-                // oversized result sitting in the protected tail. Collapse that
-                // first, and once there is nothing left to collapse, drop the
-                // oldest round rather than resend the same request.
-                if !collapse_tool_results(&mut compaction_history, 0) {
-                    truncate_oldest_round(&mut compaction_history);
+                // oversized result sitting in the protected tail. Collapse
+                // that first, and once there is nothing left to collapse,
+                // drop the oldest round rather than resend the same request.
+                SummaryFault::NoRoom(_) if can_retry => {
+                    warn!(attempt, model = %model.id, ?fault, "compaction prompt left no room, pruning");
+                    if !collapse_tool_results(&mut messages, 0) {
+                        truncate_oldest_round(&mut messages);
+                    }
+                }
+                // Just once. This is the biggest request a session sends, and
+                // a model that comes back empty twice, say because its
+                // thinking eats the whole budget, will keep doing it.
+                SummaryFault::Empty if can_retry && !retried_empty => {
+                    retried_empty = true;
+                    warn!(attempt, model = %model.id, "compaction returned no summary text, retrying");
+                }
+                fault => {
+                    warn!(attempt, model = %model.id, ?fault, "compaction summary unusable");
+                    return Err(fault.into());
                 }
             }
-            Err(e) => return Err(e.into()),
+            attempt += 1;
         }
-        attempt += 1;
     }
 }
 
-/// Rebuild the transcript after a compaction: a summary pair, then the tail that
-/// was not summarized. Returns the new list and the length of the summary pair,
-/// so the caller can report how many messages carried over.
+/// A cut through the transcript may leave a result without its call, or a
+/// call answered after the cut. A provider takes neither, so the one goes
+/// and the other is closed.
+fn pair_tool_calls(messages: &mut Vec<Message>) {
+    remove_orphaned_tool_results(messages);
+    close_dangling_tool_calls(messages, UNAVAILABLE_RESULT);
+}
+
+/// Rebuild the transcript after a compaction: the result, its last message
+/// marked as the head it wrote, then the tail that was not summarized, which
+/// carries no mark. Returns the new list and the length of its head, so the
+/// caller can report how many messages carried over. Context updates are
+/// dropped here, as [`History::restart`] would, so the counts hold.
 ///
-/// The summary pair carries the first kept message's stamp, not "now". The pair
-/// is followed by the carried tail, whose stamps predate the summary call that
-/// just returned; stamping the pair now would run the transcript's clock backwards
+/// The head carries the first kept message's stamp, not "now". It is followed
+/// by the carried tail, whose stamps predate the summary call that just
+/// returned. Stamping the head now would run the transcript's clock backwards
 /// at the join, and a timing reader would see a negative gap. The compaction
 /// call's own wall time then falls to the first carried message instead.
 fn rebuild_history(
-    summary: Message,
+    result: Vec<Message>,
     history: &[Message],
     summarized: usize,
     post_compaction_instructions: Option<&str>,
+    author: Option<&str>,
 ) -> (Vec<Message>, usize) {
     let carried_at = history.get(summarized).and_then(|m| m.created_at);
     let stamp = |msg: Message| {
         stamp_new(Message {
             created_at: carried_at,
+            compaction: None,
             ..msg
         })
     };
-    let mut new_history = vec![
-        stamp(Message::user("What did we do so far?".into())),
-        stamp(summary),
-    ];
-    // Part of the summary block and not the carried input, so the next
-    // compaction summarizes this copy away instead of carrying a duplicate.
+    let mut new_history: Vec<Message> = result
+        .into_iter()
+        .filter(|m| !m.is_context_update())
+        .map(stamp)
+        .collect();
+    let len = new_history.len();
+    if let Some(last) = new_history.last_mut() {
+        last.compaction = Some(CompactionMark {
+            len,
+            plugin: author.map(str::to_owned),
+        });
+    }
+    // Part of the head and not the carried input, so the next compaction
+    // summarizes this copy away instead of carrying a duplicate.
     new_history.extend(
         normalize(post_compaction_instructions)
             .map(|text| stamp(Message::synthetic(text.to_owned()))),
     );
-    let summary_len = new_history.len();
-    new_history.extend_from_slice(&history[summarized..]);
-    (new_history, summary_len)
+    let lead = new_history.len();
+    new_history.extend(
+        history[summarized..]
+            .iter()
+            .filter(|m| !m.is_context_update())
+            .map(|msg| Message {
+                compaction: None,
+                ..msg.clone()
+            }),
+    );
+    (new_history, lead)
 }
 
+/// Reports the summary turn and pairs the question with its answer, text
+/// only: thinking and calls are signed for the request that made them, so
+/// they cannot travel into a new one.
 fn finish_compact(
-    response: StreamResponse,
-    history: &mut History,
-    summarized: usize,
-    event_tx: &EventSender,
+    answered: Answered,
     model: &Model,
+    event_tx: &EventSender,
     hooks: &AgentHooks<'_>,
-    config: &AgentConfig,
-) -> Result<(String, usize), AgentError> {
-    let summary = response.message.first_text_content().map(str::to_owned);
+) -> Result<CompactResult, SummaryFault> {
+    let Answered {
+        mut response,
+        squeezed,
+    } = answered;
+    response
+        .message
+        .content
+        .retain(|block| matches!(block, ContentBlock::Text { .. }));
+    let verdict = match response.message.first_text_content().map(str::to_owned) {
+        Some(_) if matches!(response.stop_reason, Some(StopReason::MaxTokens)) => {
+            Err(if squeezed {
+                SummaryFault::NoRoom(AgentError::TruncatedSummary)
+            } else {
+                SummaryFault::Truncated
+            })
+        }
+        Some(summary) => Ok(summary),
+        None => Err(SummaryFault::Empty),
+    };
     // An unusable summary leaves the session as it was, so it keeps its size.
-    let context_size = if summary.is_some() {
-        response.usage.output.min(u32::MAX as u64) as u32
+    let context_size = if verdict.is_ok() {
+        saturate(response.usage.output)
     } else {
         hooks.context_size
     };
@@ -387,29 +922,20 @@ fn finish_compact(
         context_size: Some(context_size),
         context_window: hooks.model.context_window,
     })));
-
-    // Swapping the history for a summary the model never wrote would throw the
-    // session away for nothing.
-    let Some(summary) = summary else {
-        return Err(AgentError::EmptySummary);
-    };
-
-    let (new_history, summary_len) = rebuild_history(
-        response.message,
-        history.as_slice(),
-        summarized,
-        config.post_compaction_instructions.as_deref(),
-    );
-    history.restart(new_history);
-
-    Ok((summary, history.len() - summary_len))
+    // Swapping the history for a summary the model never finished would
+    // throw the session away for nothing.
+    Ok(CompactResult {
+        messages: vec![Message::user(SUMMARY_QUESTION.into()), response.message],
+        summary: verdict?,
+        resume: None,
+    })
 }
 
 /// `context` builds what the session would start with now. The summary goes
-/// out under a fresh frame built from it, for the session's own model in `hooks`, so the
-/// gauge measures the prompt the next request really sends and the frame never
-/// goes missing between runs. `model` is the one writing the summary, billed to
-/// `ledger`, whose totals the `Done` reports.
+/// out under a fresh frame built from it, for the session's own model in
+/// `hooks`, so the gauge measures the prompt the next request really sends and
+/// the frame never goes missing between runs. `model` is the one writing the
+/// summary, billed to `ledger`, whose totals the `Done` reports.
 ///
 /// Every ending but an `Err` sends its `Done`, a cancel's too, like
 /// [`Agent::run`](super::Agent::run). A retry in here can honour a server
@@ -422,7 +948,7 @@ fn finish_compact(
 /// the model made up.
 #[allow(clippy::too_many_arguments)]
 pub async fn compact(
-    provider: &dyn maki_providers::provider::Provider,
+    provider: &dyn Provider,
     model: &Model,
     history: &mut History,
     gauge: &mut ContextGauge,
@@ -438,25 +964,22 @@ pub async fn compact(
     ledger: &RunLedger,
 ) -> Result<DoneReason, AgentError> {
     let size_before = gauge.size();
-    let spent_before = ledger.totals();
     // Only a summary that landed is a turn, so an ending that changed nothing
     // reports none.
-    let end = |ending: DoneReason,
-               summarized: bool,
-               context_size: u32|
-     -> Result<DoneReason, AgentError> {
-        let totals = ledger.totals();
-        event_tx.send(AgentEvent::Done {
-            usage: totals.usage,
-            cost: totals.cost,
-            list_cost: totals.list_cost,
-            context_size,
-            context_window: hooks.model.context_window,
-            num_turns: u32::from(summarized),
-            reason: ending,
-        })?;
-        Ok(ending)
-    };
+    let end =
+        |ending: DoneReason, landed: bool, context_size: u32| -> Result<DoneReason, AgentError> {
+            let totals = ledger.totals();
+            event_tx.send(AgentEvent::Done {
+                usage: totals.usage,
+                cost: totals.cost,
+                list_cost: totals.list_cost,
+                context_size,
+                context_window: hooks.model.context_window,
+                num_turns: u32::from(landed),
+                reason: ending,
+            })?;
+            Ok(ending)
+        };
     let plan = if history.is_empty() {
         CompactionPlan::Skipped
     } else {
@@ -475,55 +998,34 @@ pub async fn compact(
     let Ok(next) = hooks.cancel.race(context(hooks.model, workflow)).await else {
         return end(DoneReason::Cancelled, false, size_before);
     };
-    let Compacted {
-        summary, duration, ..
-    } = match compact_history(
+    let frame = new_frame(next, mcp, hooks.model);
+    let summarizer = Summarizer {
         provider,
         model,
-        history,
         event_tx,
         hooks,
-        config,
-        steer.instructions.as_deref(),
-        0,
         retry,
         ledger,
-    )
-    .await
-    {
+    };
+    let compacted = match compact_history(&summarizer, history, &steer, 0, &frame, config).await {
         Ok(compacted) => compacted,
-        // `finish_compact` is the only writer in here, so a cancel leaves the
+        // Nothing is written before the landing, so a cancel leaves the
         // transcript and the gauge untouched and the session carries on.
         Err(AgentError::Cancelled) => return end(DoneReason::Cancelled, false, size_before),
         Err(e) => return Err(e),
     };
-    if let Some(text) = steer.continue_text {
-        event_tx.send(AgentEvent::Steered {
-            kind: SteerKind::CompactContinued,
-            text: text.clone(),
-        })?;
-        history.push(Message::synthetic(text));
-    }
-    fit_frame(history, next, mcp, hooks.model);
-    if let Some((system, tools)) = history.request_prefix() {
-        gauge.reset(history.as_slice(), system, tools);
-    }
-
-    // The summariser read a subset of the session's prompt, so its own count is
-    // a floor on the size before, and the only number a gauge that has not seen
-    // a turn yet can offer. The ledger can open with spend carried from moved
-    // work, which read none of it.
-    let summarized_input = ledger.totals().since(&spent_before).usage.total_input();
-    let context_size_before = size_before.max(summarized_input.min(u32::MAX as u64) as u32);
-    let context_size_after = gauge.size();
-    event_tx.send(AgentEvent::CompactionDone {
-        context_size_before,
-        context_size_after,
-        context_window: hooks.model.context_window,
-        summary,
-        duration_ms: duration.as_millis() as u64,
-    })?;
-    end(DoneReason::Compact, true, context_size_after)
+    land(
+        history,
+        gauge,
+        frame,
+        compacted,
+        steer.continue_text,
+        After::Idle,
+        config,
+        hooks.model,
+    )
+    .announce(event_tx)?;
+    end(DoneReason::Compact, true, gauge.size())
 }
 
 /// Context held back from the transcript.
@@ -746,6 +1248,7 @@ pub(super) fn auto_compact_enabled() -> bool {
 mod tests {
     use std::future::{pending, ready};
     use std::iter;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use maki_providers::provider::{BoxFuture, Provider};
@@ -758,10 +1261,12 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time::sleep;
 
     use super::*;
     use crate::agent::frame::RunContext;
-    use crate::agent::hook::testing::script;
+    use crate::agent::hook::Given;
+    use crate::agent::hook::testing::{script, script_compact};
     use crate::cancel::CancelToken;
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
@@ -803,12 +1308,17 @@ mod tests {
             ..Default::default()
         };
 
-        let (rebuilt, summary_len) = rebuild_history(summary, &history, 1, None);
-        assert_eq!(
-            summary_len, 2,
-            "a prompt and its summary head the transcript"
-        );
+        let result = vec![Message::user(SUMMARY_QUESTION.into()), summary];
+        let (rebuilt, lead) = rebuild_history(result, &history, 1, None, None);
+        assert_eq!(lead, 2, "a prompt and its summary head the transcript");
         assert_eq!(rebuilt.len(), 2 + 2, "pair + the carried tail");
+        assert_eq!(
+            rebuilt[1].compaction,
+            Some(CompactionMark {
+                len: lead,
+                plugin: None
+            })
+        );
         // The pair takes the first kept message's stamp (1_000), never "now": the
         // summary call started after the tail was written, so "now" would postdate
         // it and run the transcript clock backwards at the join.
@@ -849,7 +1359,9 @@ mod tests {
     struct MockProvider {
         responses: Mutex<Vec<Result<StreamResponse, AgentError>>>,
         requests: Mutex<Vec<Vec<Message>>>,
+        systems: Mutex<Vec<String>>,
         sessions: Mutex<Vec<Option<String>>>,
+        delay: Duration,
     }
 
     impl MockProvider {
@@ -857,8 +1369,14 @@ mod tests {
             Self {
                 responses: Mutex::new(responses),
                 requests: Mutex::new(Vec::new()),
+                systems: Mutex::new(Vec::new()),
                 sessions: Mutex::new(Vec::new()),
+                delay: Duration::ZERO,
             }
+        }
+
+        fn slow(self, delay: Duration) -> Self {
+            Self { delay, ..self }
         }
     }
 
@@ -867,7 +1385,7 @@ mod tests {
             &'a self,
             _: &'a Model,
             messages: &'a [Message],
-            _: &'a str,
+            system: &'a str,
             _: &'a Value,
             _: &'a UnboundedSender<ProviderEvent>,
             _: RequestOptions,
@@ -875,13 +1393,18 @@ mod tests {
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
                 self.requests.lock().unwrap().push(messages.to_vec());
+                self.systems.lock().unwrap().push(system.to_owned());
                 self.sessions
                     .lock()
                     .unwrap()
                     .push(session_id.map(|s| s.as_str().to_string()));
-                let mut responses = self.responses.lock().unwrap();
-                assert!(!responses.is_empty(), "MockProvider: no more responses");
-                responses.remove(0)
+                let response = {
+                    let mut responses = self.responses.lock().unwrap();
+                    assert!(!responses.is_empty(), "MockProvider: no more responses");
+                    responses.remove(0)
+                };
+                sleep(self.delay).await;
+                response
             })
         }
 
@@ -971,24 +1494,63 @@ mod tests {
         carry_len: usize,
         session_id: Option<&SessionRef>,
     ) {
-        let (raw_tx, _rx) = unbounded_channel();
         let registry = ToolRegistry::new();
         let model = default_model();
         let cancel = CancelToken::none();
-        compact_history(
+        compact_head(
             provider,
             &model,
             history,
-            &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, session_id, &model, &cancel),
             &AgentConfig::default(),
-            None,
+            CompactSteer::manual(),
             carry_len,
-            RetryPolicy::default(),
             &RunLedger::default(),
         )
         .await
         .unwrap();
+    }
+
+    /// Runs the chain over `history` the way a run does and lands the result
+    /// idle. Returns the plugin credited with it.
+    #[allow(clippy::too_many_arguments)]
+    async fn compact_head(
+        summary: &dyn Provider,
+        model: &Model,
+        history: &mut History,
+        hooks: &AgentHooks<'_>,
+        config: &AgentConfig,
+        steer: CompactSteer,
+        carry_len: usize,
+        ledger: &RunLedger,
+    ) -> Result<Option<String>, AgentError> {
+        let (raw_tx, _rx) = unbounded_channel();
+        let event_tx = EventSender::new(raw_tx, 0);
+        let summarizer = Summarizer {
+            provider: summary,
+            model,
+            event_tx: &event_tx,
+            hooks,
+            retry: RetryPolicy::default(),
+            ledger,
+        };
+        let frame = new_frame(bare_context()(hooks.model, false).await, None, hooks.model);
+        let compacted =
+            compact_history(&summarizer, history, &steer, carry_len, &frame, config).await?;
+        let landed = land(
+            history,
+            &mut ContextGauge::default(),
+            frame,
+            compacted,
+            steer.continue_text,
+            After::Idle,
+            config,
+            hooks.model,
+        );
+        let AgentEvent::CompactionDone { plugin, .. } = landed.done else {
+            panic!("{:?}", landed.done);
+        };
+        Ok(plugin)
     }
 
     #[tokio::test]
@@ -1280,9 +1842,9 @@ mod tests {
         ledger: &RunLedger,
         cancel: &CancelToken,
         context: &RunContextBuilder,
+        registry: &ToolRegistry,
     ) -> (Result<DoneReason, AgentError>, Vec<AgentEvent>) {
         let (raw_tx, mut rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
         let model = default_model();
         let result = compact(
             provider,
@@ -1293,7 +1855,7 @@ mod tests {
             false,
             None,
             &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, None, &model, cancel),
+            &test_hooks(registry, None, &model, cancel),
             &AgentConfig::default(),
             None,
             RetryPolicy::default(),
@@ -1333,6 +1895,7 @@ mod tests {
             &RunLedger::default(),
             &cancel,
             &bare_context(),
+            &ToolRegistry::new(),
         )
         .await;
 
@@ -1370,6 +1933,7 @@ mod tests {
             &RunLedger::default(),
             &cancel,
             &stuck,
+            &ToolRegistry::new(),
         )
         .await;
 
@@ -1384,51 +1948,7 @@ mod tests {
         assert_eq!(history.as_slice()[0].user_text(), Some(KEPT_TEXT));
     }
 
-    /// A driver's ledger can open with what moved work spent, which read none
-    /// of the transcript.
-    #[tokio::test]
-    async fn the_size_before_ignores_spend_the_ledger_carried() {
-        let provider = MockProvider::new(vec![Ok(StreamResponse {
-            usage: TokenUsage {
-                input: SUMMARISED_INPUT,
-                ..Default::default()
-            },
-            ..text_response(StopReason::EndTurn)
-        })]);
-        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
-        let carried = RunTotals {
-            usage: TokenUsage {
-                input: CARRIED_INPUT,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let ledger = RunLedger::carrying(&Arc::default(), carried);
-
-        let (result, events) = compact_events(
-            &provider,
-            &mut history,
-            &ledger,
-            &CancelToken::none(),
-            &bare_context(),
-        )
-        .await;
-
-        assert_eq!(result.unwrap(), DoneReason::Compact);
-        let sizes_before: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                AgentEvent::CompactionDone {
-                    context_size_before,
-                    ..
-                } => Some(u64::from(*context_size_before)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sizes_before, [SUMMARISED_INPUT]);
-    }
-
-    /// `summary_prompt_merges_instructions` covers the merge, this one the
+    /// `summary_prompt_appends_instructions` covers the merge, this one the
     /// wiring around it.
     #[tokio::test]
     async fn compact_sends_instructions_and_appends_post() {
@@ -1705,25 +2225,675 @@ mod tests {
     #[test_case(Some(CONFIG_EXTRA), Some(REQUEST_EXTRA), true, true ; "both_kept")]
     #[test_case(Some(CONFIG_EXTRA), Some("   "), true, false ; "blank_request_ignored")]
     #[test_case(Some(" \n "), Some(REQUEST_EXTRA), false, true ; "blank_config_ignored")]
-    fn summary_prompt_merges_instructions(
+    fn summary_prompt_appends_instructions(
         config_extra: Option<&str>,
         request: Option<&str>,
         has_config: bool,
         has_request: bool,
     ) {
-        let config = AgentConfig {
-            compaction_instructions: config_extra.map(str::to_string),
-            ..Default::default()
-        };
-        let prompt = summary_prompt(&config, request);
+        let prompt = summary_prompt(&SummaryInputs {
+            instructions: join_lines([config_extra, request]),
+            ..SummaryInputs::default()
+        });
 
-        assert!(prompt.starts_with(COMPACTION_USER));
+        assert!(prompt.starts_with(FALLBACK_PROMPT));
         assert_eq!(
-            prompt.len() > COMPACTION_USER.len(),
+            prompt.len() > FALLBACK_PROMPT.len(),
             has_config || has_request
         );
         assert_eq!(prompt.contains(CONFIG_EXTRA), has_config);
         assert_eq!(prompt.contains(REQUEST_EXTRA), has_request);
+    }
+
+    const LAYER_PLUGIN: &str = "condenser";
+    const LAYER_TEXT: &str = "Written by the layer";
+    const SUMMARY_FAILURE: &str = "model not found";
+    const NOT_FOUND_STATUS: u16 = 404;
+    const LAYER_INPUT_MSG: &str = "the layer's input replaces the transcript";
+    const SUMMARY_PAIR_LEN: usize = 2;
+    /// What a narrowed summary read, then the whole one that landed.
+    const PARTIAL_INPUT: u64 = 1_000;
+    const WHOLE_INPUT: u64 = 3_000;
+
+    fn layer_answer() -> CompactAnswer {
+        CompactAnswer {
+            result: CompactResult {
+                messages: vec![Message::user(LAYER_TEXT.into())],
+                summary: LAYER_TEXT.into(),
+                resume: None,
+            },
+            plugin: Some(LAYER_PLUGIN.into()),
+            author: Some(LAYER_PLUGIN.into()),
+        }
+    }
+
+    /// Asks for the summary with `inputs` the way the bottom of the chain
+    /// does, after the layers passed them down.
+    fn ask(
+        req: &CompactJob,
+        inputs: SummaryInputs,
+    ) -> Option<oneshot::Receiver<Result<Served, String>>> {
+        req.link.note_asked(&inputs);
+        req.link.open(inputs)
+    }
+
+    /// A layer that hands the bottom of the chain `inputs`, waits for the
+    /// summary, then answers nothing, as a layer failing after `prev` does.
+    fn serve_then_fail(
+        inputs: impl Fn() -> SummaryInputs + Send + Sync + 'static,
+    ) -> impl Fn(CompactJob) -> BoxFuture<'static, Option<CompactAnswer>> + Send + Sync + 'static
+    {
+        move |req: CompactJob| -> BoxFuture<'static, Option<CompactAnswer>> {
+            let reply = ask(&req, inputs());
+            Box::pin(async move {
+                if let Some(reply) = reply {
+                    let _ = reply.await;
+                }
+                None
+            })
+        }
+    }
+
+    /// A layer that hands the bottom of the chain `inputs` and answers with
+    /// the summary it gets, as one that only looks does.
+    fn serve_then_pass(
+        inputs: impl Fn() -> SummaryInputs + Send + Sync + 'static,
+    ) -> impl Fn(CompactJob) -> BoxFuture<'static, Option<CompactAnswer>> + Send + Sync + 'static
+    {
+        move |req: CompactJob| -> BoxFuture<'static, Option<CompactAnswer>> {
+            let reply = ask(&req, inputs());
+            Box::pin(async move {
+                let served = reply?.await.ok()?.ok()?;
+                Some(CompactAnswer {
+                    result: served.result,
+                    plugin: None,
+                    author: None,
+                })
+            })
+        }
+    }
+
+    /// A layer that asks for the summary, waits for it, then answers with
+    /// its own result.
+    fn serve_then_answer(req: CompactJob) -> BoxFuture<'static, Option<CompactAnswer>> {
+        let reply = ask(&req, SummaryInputs::default());
+        Box::pin(async move {
+            let _ = reply?.await;
+            Some(layer_answer())
+        })
+    }
+
+    async fn compact_with_layer(
+        provider: &MockProvider,
+        history: &mut History,
+        carry_len: usize,
+        layer: impl Fn(CompactJob) -> BoxFuture<'static, Option<CompactAnswer>> + Send + Sync + 'static,
+    ) -> Result<Option<String>, AgentError> {
+        let registry = ToolRegistry::new();
+        script_compact(&registry, layer);
+        let model = default_model();
+        let cancel = CancelToken::none();
+        let config = AgentConfig {
+            post_compaction_instructions: Some(POST.into()),
+            ..Default::default()
+        };
+        compact_head(
+            provider,
+            &model,
+            history,
+            &test_hooks(&registry, None, &model, &cancel),
+            &config,
+            CompactSteer::manual(),
+            carry_len,
+            &RunLedger::default(),
+        )
+        .await
+    }
+
+    fn texts(history: &History) -> Vec<Option<&str>> {
+        history
+            .as_slice()
+            .iter()
+            .map(Message::first_text_content)
+            .collect()
+    }
+
+    /// The mock holds no responses, so a summary request would panic.
+    #[tokio::test]
+    async fn a_layer_result_replaces_the_summarized_part() {
+        let provider = MockProvider::new(Vec::new());
+        let mut history = History::new(vec![
+            Message::user(KEPT_TEXT.into()),
+            Message::user(CARRIED.into()),
+        ]);
+
+        let plugin = compact_with_layer(&provider, &mut history, 1, |_| {
+            Box::pin(ready(Some(layer_answer())))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(plugin.as_deref(), Some(LAYER_PLUGIN));
+        assert_eq!(
+            texts(&history),
+            [Some(LAYER_TEXT), Some(POST), Some(CARRIED)]
+        );
+    }
+
+    /// The mark names who wrote the messages, so `req.previous` goes back to
+    /// them alone. `CompactionDone` names who gets the credit, and a layer
+    /// that only rewrote the summary gets it too.
+    #[test_case(Some(LAYER_PLUGIN), Some(LAYER_PLUGIN) ; "layer_wrote_the_messages")]
+    #[test_case(Some(LAYER_PLUGIN), None ; "layer_rewrote_only_the_summary")]
+    #[test_case(None, None ; "maki_wrote_it")]
+    #[tokio::test]
+    async fn the_mark_names_the_author_and_the_event_the_credit(
+        credit: Option<&'static str>,
+        author: Option<&'static str>,
+    ) {
+        let provider = MockProvider::new(Vec::new());
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let plugin = compact_with_layer(&provider, &mut history, 0, move |_| {
+            Box::pin(ready(Some(CompactAnswer {
+                plugin: credit.map(Into::into),
+                author: author.map(Into::into),
+                ..layer_answer()
+            })))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(plugin.as_deref(), credit);
+        assert_eq!(
+            history.previous().and_then(|mark| mark.plugin).as_deref(),
+            author
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_chain_reuses_the_served_summary() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let plugin = compact_with_layer(
+            &provider,
+            &mut history,
+            0,
+            serve_then_fail(SummaryInputs::default),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert_eq!(plugin, None);
+        assert_eq!(
+            texts(&history),
+            [Some(SUMMARY_QUESTION), Some("response"), Some(POST)]
+        );
+    }
+
+    /// The mock holds one response, so a second request would panic.
+    #[tokio::test]
+    async fn a_failed_summary_is_not_requested_twice() {
+        let provider = MockProvider::new(vec![Err(AgentError::api(
+            NOT_FOUND_STATUS,
+            SUMMARY_FAILURE,
+        ))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let result = compact_with_layer(
+            &provider,
+            &mut history,
+            0,
+            serve_then_fail(SummaryInputs::default),
+        )
+        .await;
+
+        let err = result.err().unwrap().to_string();
+        assert!(err.contains(SUMMARY_FAILURE), "{err}");
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert_eq!(texts(&history), [Some(KEPT_TEXT)]);
+    }
+
+    #[test_case(
+        || SummaryInputs { system: Some(LAYER_TEXT.into()), ..Default::default() },
+        |sent, _| assert_eq!(sent.len(), 1, "a whole summary is paid once"),
+        |systems| assert_eq!(systems, [LAYER_TEXT])
+        ; "system"
+    )]
+    #[test_case(
+        || SummaryInputs { input: Some(vec![Given::New(Message::user(LAYER_TEXT.into()))]), ..Default::default() },
+        |sent, transcript| {
+            assert_eq!(sent[0][0].first_text_content(), Some(LAYER_TEXT));
+            assert_eq!(sent[0].len(), 2, "{LAYER_INPUT_MSG}");
+            assert_eq!(sent[1][..transcript.len()], *transcript, "the whole part, after a failed narrowing layer");
+        },
+        |systems| assert_eq!(systems, [FALLBACK_SYSTEM; 2])
+        ; "input"
+    )]
+    #[tokio::test]
+    async fn layer_inputs_reach_the_summarizer(
+        inputs: fn() -> SummaryInputs,
+        check_sent: fn(&[Vec<Message>], &[Message]),
+        check_systems: fn(&[String]),
+    ) {
+        let provider = MockProvider::new(vec![
+            Ok(text_response(StopReason::EndTurn)),
+            Ok(text_response(StopReason::EndTurn)),
+        ]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+        let transcript = history.as_slice().to_vec();
+
+        compact_with_layer(&provider, &mut history, 0, serve_then_fail(inputs))
+            .await
+            .unwrap();
+
+        check_sent(&provider.requests.lock().unwrap(), &transcript);
+        check_systems(&provider.systems.lock().unwrap());
+    }
+
+    fn instructions() -> String {
+        format!("{REQUEST_EXTRA}\n{LAYER_EXTRA}")
+    }
+
+    /// The lines the prompt's owners read are theirs to place. Every other
+    /// line, like one an inner layer added after an outer one wrote the
+    /// prompt, is appended, and maki's own prompt takes them all.
+    #[test_case(Some(format!("{LAYER_TEXT}\n{}", instructions())), Some(instructions()) ; "layer_placed_all")]
+    #[test_case(Some(format!("{LAYER_TEXT}\n{REQUEST_EXTRA}")), Some(REQUEST_EXTRA.into()) ; "layer_placed_one")]
+    #[test_case(Some(LAYER_TEXT.into()), None ; "layer_placed_none")]
+    #[test_case(None, Some(instructions()) ; "no_prompt")]
+    #[tokio::test]
+    async fn each_instruction_line_reaches_the_summarizer_once(
+        prompt: Option<String>,
+        placed_instructions: Option<String>,
+    ) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        compact_with_layer(
+            &provider,
+            &mut history,
+            0,
+            serve_then_pass(move || SummaryInputs {
+                prompt: prompt.clone(),
+                instructions: Some(instructions()),
+                placed_instructions: placed_instructions.clone(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        let sent = requests[0].last().unwrap().first_text_content().unwrap();
+        for line in [REQUEST_EXTRA, LAYER_EXTRA] {
+            assert_eq!(sent.matches(line).count(), 1, "{sent}");
+        }
+    }
+
+    /// The layer answers nothing at once, as one failing before or right after
+    /// `prev` does. The host summarizes with whatever the layers asked for.
+    #[test_case(false, FALLBACK_SYSTEM ; "door_left_shut")]
+    #[test_case(true, LAYER_TEXT ; "door_opened_then_torn")]
+    #[tokio::test]
+    async fn an_unserved_chain_falls_back_to_the_host_summary(open: bool, system: &str) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let plugin = compact_with_layer(&provider, &mut history, 0, move |req| {
+            if open {
+                let _ = ask(
+                    &req,
+                    SummaryInputs {
+                        system: Some(LAYER_TEXT.into()),
+                        ..Default::default()
+                    },
+                );
+            }
+            Box::pin(ready(None))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(plugin, None);
+        assert_eq!(*provider.systems.lock().unwrap(), [system]);
+    }
+
+    /// The mock holds no responses, so a summary request would panic.
+    #[tokio::test]
+    async fn esc_during_the_chain_cancels() {
+        let provider = MockProvider::new(Vec::new());
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+        let (trigger, cancel) = CancelToken::new();
+        let fire = trigger.handle();
+        let registry = ToolRegistry::new();
+        script_compact(&registry, move |_| {
+            fire.fire();
+            Box::pin(pending())
+        });
+
+        let (result, _) = compact_events(
+            &provider,
+            &mut history,
+            &RunLedger::default(),
+            &cancel,
+            &bare_context(),
+            &registry,
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), DoneReason::Cancelled);
+        assert_eq!(texts(&history), [Some(KEPT_TEXT)]);
+    }
+
+    /// A layer that parks forever gives way after its time, while a summary
+    /// that takes ten times that is waited out, as it is not the layer's.
+    #[test_case(|_| Box::pin(pending()), None, 0 ; "parks_before_prev")]
+    #[test_case(serve_then_answer, Some(LAYER_PLUGIN), AGENT_CHAIN_MAX.as_secs() * 10 ; "slow_summary")]
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_layer_is_bounded_but_the_summary_is_not(
+        layer: fn(CompactJob) -> BoxFuture<'static, Option<CompactAnswer>>,
+        credited: Option<&str>,
+        summary_secs: u64,
+    ) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))])
+            .slow(Duration::from_secs(summary_secs));
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let plugin = compact_with_layer(&provider, &mut history, 0, layer)
+            .await
+            .unwrap();
+
+        assert_eq!(plugin.as_deref(), credited);
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    /// Never answers, and says when it was asked and when its request went
+    /// away.
+    struct HangingProvider {
+        asked: Mutex<Option<oneshot::Sender<()>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    struct SetOnDrop(Arc<AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Provider for HangingProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                let _request = SetOnDrop(Arc::clone(&self.dropped));
+                if let Some(asked) = self.asked.lock().unwrap().take() {
+                    let _ = asked.send(());
+                }
+                pending().await
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    /// The summary is in flight when the layer answers on its own, so it is
+    /// dropped unfinished: the answer is in, and nobody is left to read it.
+    #[tokio::test]
+    async fn a_chain_answer_drops_the_in_flight_summary() {
+        let (asked, summary_started) = oneshot::channel();
+        let provider = HangingProvider {
+            asked: Mutex::new(Some(asked)),
+            dropped: Arc::default(),
+        };
+        let summary_started = Mutex::new(Some(summary_started));
+        let registry = ToolRegistry::new();
+        script_compact(&registry, move |req| {
+            let reply = ask(&req, SummaryInputs::default());
+            let started = summary_started.lock().unwrap().take();
+            Box::pin(async move {
+                let _reply = reply;
+                let _ = started?.await;
+                Some(layer_answer())
+            })
+        });
+        let model = default_model();
+        let cancel = CancelToken::none();
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let plugin = compact_head(
+            &provider,
+            &model,
+            &mut history,
+            &test_hooks(&registry, None, &model, &cancel),
+            &AgentConfig::default(),
+            CompactSteer::manual(),
+            0,
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(plugin.as_deref(), Some(LAYER_PLUGIN));
+        assert!(provider.dropped.load(Ordering::SeqCst));
+    }
+
+    /// The size before is what the landed summary read. The narrowed summary
+    /// was paid for too, and a driver's ledger can open with spend that read
+    /// none of the transcript, but neither describes the session.
+    #[tokio::test]
+    async fn size_before_counts_only_the_landed_request() {
+        let read = |input| {
+            Ok(StreamResponse {
+                usage: TokenUsage {
+                    input,
+                    ..Default::default()
+                },
+                ..text_response(StopReason::EndTurn)
+            })
+        };
+        let provider = MockProvider::new(vec![read(PARTIAL_INPUT), read(WHOLE_INPUT)]);
+        let mut history = History::new(vec![
+            Message::user(KEPT_TEXT.into()),
+            Message::user(CARRIED.into()),
+        ]);
+        let carried = RunTotals {
+            usage: TokenUsage {
+                input: CARRIED_INPUT,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let registry = ToolRegistry::new();
+        script_compact(
+            &registry,
+            serve_then_fail(|| SummaryInputs {
+                input: Some(vec![Given::Transcript(0)]),
+                ..Default::default()
+            }),
+        );
+
+        let (result, events) = compact_events(
+            &provider,
+            &mut history,
+            &RunLedger::carrying(&Arc::default(), carried),
+            &CancelToken::none(),
+            &bare_context(),
+            &registry,
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), DoneReason::Compact);
+        let sizes_before: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::CompactionDone {
+                    context_size_before,
+                    ..
+                } => Some(u64::from(*context_size_before)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes_before, [WHOLE_INPUT]);
+    }
+
+    /// What a resolution did, as far as the table below cares.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Use {
+            plugin: Option<&'static str>,
+            paid: Option<u32>,
+        },
+        AwaitServing,
+        Summarize {
+            whole: bool,
+            system: Option<String>,
+        },
+        Fail,
+    }
+
+    fn outcome(resolution: Resolution<'_>) -> Outcome {
+        match resolution {
+            Resolution::Use(chosen) => Outcome::Use {
+                plugin: chosen.answer.plugin.map(|_| LAYER_PLUGIN),
+                paid: chosen.input_tokens,
+            },
+            Resolution::AwaitServing(_) => Outcome::AwaitServing,
+            Resolution::Summarize(inputs) => Outcome::Summarize {
+                whole: inputs.input.is_none(),
+                system: inputs.system,
+            },
+            Resolution::Fail(_) => Outcome::Fail,
+        }
+    }
+
+    const SERVED_INPUT: u32 = 2_000;
+
+    fn served() -> Result<Served, AgentError> {
+        Ok(Served {
+            result: layer_answer().result,
+            input_tokens: SERVED_INPUT,
+        })
+    }
+
+    fn serving(whole: bool) -> Door<'static> {
+        Door::Serving {
+            whole,
+            summary: Box::pin(pending()),
+        }
+    }
+
+    /// One case per row: an answer wins and drops what is in flight, a whole
+    /// summary is paid once, a failed one fails, and a partial one never
+    /// replaces the whole part.
+    #[test_case(true, || serving(true), Outcome::Use { plugin: Some(LAYER_PLUGIN), paid: None } ; "answer_drops_the_summary_in_flight")]
+    #[test_case(true, || Door::Served { result: served(), whole: false }, Outcome::Use { plugin: Some(LAYER_PLUGIN), paid: Some(SERVED_INPUT) } ; "answer_over_a_served_summary")]
+    #[test_case(false, || serving(true), Outcome::AwaitServing ; "whole_summary_in_flight")]
+    #[test_case(false, || Door::Served { result: served(), whole: true }, Outcome::Use { plugin: None, paid: Some(SERVED_INPUT) } ; "whole_summary_served")]
+    #[test_case(false, || Door::Served { result: Err(AgentError::EmptySummary), whole: true }, Outcome::Fail ; "summary_failed")]
+    #[test_case(false, || serving(false), Outcome::Summarize { whole: true, system: Some(LAYER_TEXT.into()) } ; "partial_summary_in_flight")]
+    #[test_case(false, || Door::Served { result: served(), whole: false }, Outcome::Summarize { whole: true, system: Some(LAYER_TEXT.into()) } ; "partial_summary_served")]
+    #[test_case(false, || Door::Never, Outcome::Summarize { whole: true, system: Some(LAYER_TEXT.into()) } ; "never_served")]
+    fn resolve_picks_one_outcome_per_row(
+        answered: bool,
+        door: fn() -> Door<'static>,
+        expected: Outcome,
+    ) {
+        let asked = SummaryInputs {
+            system: Some(LAYER_TEXT.into()),
+            input: Some(vec![Given::Transcript(0)]),
+            ..Default::default()
+        };
+        let answer = answered.then(layer_answer);
+
+        assert_eq!(
+            outcome(resolve(answer, door(), Some(asked), None)),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_chain_that_asked_nothing_gets_the_summary_with_the_instructions() {
+        let Resolution::Summarize(inputs) = resolve(None, Door::Never, None, Some(instructions()))
+        else {
+            panic!("only a summary is left");
+        };
+        assert_eq!(inputs.instructions, Some(instructions()));
+    }
+
+    /// `req.previous` is what the last compaction wrote, without the
+    /// post-compaction instructions after it, and only while all of it is
+    /// summarized again. Carrying part of it would hand a layer a head it
+    /// cannot replace.
+    #[test_case(0, Some(SUMMARY_PAIR_LEN) ; "whole_head_summarized")]
+    #[test_case(SUMMARY_PAIR_LEN, None ; "head_reaches_into_the_carried_part")]
+    #[tokio::test]
+    async fn previous_is_the_head_the_last_compaction_wrote(
+        carry_len: usize,
+        expected: Option<usize>,
+    ) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+        let config = AgentConfig {
+            post_compaction_instructions: Some(POST.into()),
+            ..Default::default()
+        };
+        summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &config,
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&seen);
+
+        compact_with_layer(&provider, &mut history, carry_len, move |req| {
+            *captured.lock().unwrap() = Some(req.previous.map(|head| head.len));
+            Box::pin(ready(Some(layer_answer())))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(expected));
+    }
+
+    /// A summary cut at its output limit may end before what the session
+    /// goes on from, so nothing lands. The mock holds one response, so a
+    /// retry would panic.
+    #[tokio::test]
+    async fn a_truncated_summary_fails() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::MaxTokens))]);
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let result = summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &AgentConfig::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AgentError::TruncatedSummary)));
+        assert_eq!(texts(&history), [Some(KEPT_TEXT)]);
     }
 
     #[tokio::test]
@@ -2017,17 +3187,41 @@ mod tests {
     const NO_COLLAPSE_MSG: &str =
         "with no tool result to collapse the retry must prune instead of resending";
 
+    /// A summary cut at a budget the window squeezed did not fit, like an
+    /// overflow, and is cured the same way. Cut at the full budget it fails,
+    /// see `a_truncated_summary_fails`.
+    #[test_case(|| Err(overflow_error()), None ; "overflow")]
+    #[test_case(|| Ok(text_response(StopReason::MaxTokens)), Some(SUMMARY_OUTPUT_BUDGET) ; "truncated_under_a_squeezed_budget")]
     #[tokio::test]
-    async fn compact_history_prunes_when_there_is_nothing_to_collapse() {
-        let provider = MockProvider::new(vec![
-            Err(overflow_error()),
-            Ok(text_response(StopReason::EndTurn)),
-        ]);
+    async fn compact_history_prunes_when_there_is_nothing_to_collapse(
+        first: fn() -> Result<StreamResponse, AgentError>,
+        summary_window: Option<u32>,
+    ) {
+        let provider = MockProvider::new(vec![first(), Ok(text_response(StopReason::EndTurn))]);
         let mut history = History::new(vec![
             Message::user("first".into()),
             Message::user("second".into()),
         ]);
-        summarize_history(&provider, &mut history, 0, None).await;
+        let registry = ToolRegistry::new();
+        let session_model = default_model();
+        let summary_model = summary_window.map_or_else(default_model, small_context_model);
+        let cancel = CancelToken::none();
+
+        compact_head(
+            &provider,
+            &summary_model,
+            &mut history,
+            &test_hooks(&registry, None, &session_model, &cancel),
+            &AgentConfig::default(),
+            CompactSteer {
+                reason: CompactReason::Overflow,
+                ..CompactSteer::manual()
+            },
+            0,
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
 
         let requests = provider.requests.lock().unwrap();
         assert!(requests[1].len() < requests[0].len(), "{NO_COLLAPSE_MSG}");

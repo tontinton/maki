@@ -115,6 +115,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/thinking"),
     },
     BundledPlugin {
+        name: "compaction",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/compaction"),
+    },
+    BundledPlugin {
         name: "index",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/index"),
     },
@@ -3169,7 +3173,8 @@ mod bundled_manifests {
     use crate::agent_autocmd::HostEventKind;
     use crate::api::util::command::BuiltinAction;
     use crate::docs::{DocKind, api_docs};
-    use crate::plugin_permissions::{Permission, SENDS_PROMPT};
+    use crate::hook::AGENT_SLOT_COST;
+    use crate::plugin_permissions::{Permission, PluginPermissions, SENDS_PROMPT};
 
     const TEST_DIR: &str = "tests";
     const READS_FILES: Option<ToolReach> = Some(ToolReach::Capability {
@@ -3189,6 +3194,9 @@ mod bundled_manifests {
     const DISABLED_WAKE: &str = "false";
     const CREATE_AUTOCMD: &str = "maki.api.create_autocmd";
     const CTX_BACKGROUND: &str = "ctx:background";
+    const SET_SLOT_CALL: &str = "maki.api.set_slot(";
+    const AGENT_SLOT_PREFIX: &str = "agent.";
+    const AGENT_SLOT_LAYER: &str = "a layer on an agent slot";
     const LUA_QUOTES: [char; 2] = ['"', '\''];
 
     /// Every guarded `maki.*` function under the dotted name lua calls it by.
@@ -3353,6 +3361,22 @@ mod bundled_manifests {
             })
     }
 
+    fn layers_an_agent_slot(source: &str) -> bool {
+        source.match_indices(SET_SLOT_CALL).any(|(at, _)| {
+            source[at + SET_SLOT_CALL.len()..]
+                .trim_start()
+                .strip_prefix(LUA_QUOTES)
+                .is_some_and(|name| name.starts_with(AGENT_SLOT_PREFIX))
+        })
+    }
+
+    #[test_case(r#"maki.api.set_slot("agent.compact", f)"#, true ; "agent_slot")]
+    #[test_case("maki.api.set_slot( 'agent.stop', f)", true ; "single_quotes")]
+    #[test_case(r#"maki.api.set_slot("plan_form", f)"#, false ; "another_slot")]
+    fn an_agent_slot_layer_is_spotted(source: &str, spotted: bool) {
+        assert_eq!(layers_an_agent_slot(source), spotted);
+    }
+
     #[test_case("true", true ; "unconditional_wake")]
     #[test_case("false", false ; "queue_only")]
     #[test_case("not stopped", true ; "conditional_wake")]
@@ -3446,6 +3470,15 @@ mod bundled_manifests {
                     needed
                         .entry(Permission::Agent)
                         .or_insert_with(|| CTX_BACKGROUND.to_owned());
+                }
+                // An agent slot is priced when its chain fires, so the API
+                // metadata has no guard for it.
+                if layers_an_agent_slot(source) {
+                    for permission in AGENT_SLOT_COST.missing(&PluginPermissions::denied()) {
+                        needed
+                            .entry(permission)
+                            .or_insert_with(|| AGENT_SLOT_LAYER.to_owned());
+                    }
                 }
                 // Events are never refused, they arrive without their content
                 // fields, so no guard records the need. A bundled plugin

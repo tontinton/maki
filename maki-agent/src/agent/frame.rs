@@ -313,16 +313,10 @@ pub(crate) fn fit_frame(
                 .frame()
                 .map(|frame| inherited_facts(&frame.facts_at_start(), context.facts.as_ref()))
                 .unwrap_or_default();
-            let live = LiveFrame::build(context.tools, mcp, model);
-            let mut frame = StoredFrame::new(
-                context.system,
-                fingerprint,
-                context.facts,
-                live.mcp_tools().to_vec(),
-            );
-            frame.inherited = inherited;
+            let mut frame = build_frame(context, fingerprint, mcp, model);
+            frame.stored.inherited = inherited;
             history.unbind_thinking();
-            history.set_frame(frame, live);
+            history.set_frame(frame);
             if stored.is_some() {
                 FrameFit::Rebuilt
             } else {
@@ -330,6 +324,38 @@ pub(crate) fn fit_frame(
             }
         }
     }
+}
+
+/// A frame built but not installed yet, so a compaction can measure its
+/// result against the prompt it will really go out under, then install it in
+/// the same step that installs the transcript.
+pub(crate) struct NewFrame {
+    pub stored: StoredFrame,
+    pub live: LiveFrame,
+}
+
+/// What [`fit_frame`] builds when it replaces a frame, without touching
+/// history. It inherits no facts: the transcript it goes with was rewritten,
+/// and the new prompt states every fact in full.
+pub(crate) fn new_frame(context: RunContext, mcp: Option<&McpSession>, model: &Model) -> NewFrame {
+    let fingerprint = fingerprint(&context, mcp, model);
+    build_frame(context, fingerprint, mcp, model)
+}
+
+fn build_frame(
+    context: RunContext,
+    fingerprint: String,
+    mcp: Option<&McpSession>,
+    model: &Model,
+) -> NewFrame {
+    let live = LiveFrame::build(context.tools, mcp, model);
+    let stored = StoredFrame::new(
+        context.system,
+        fingerprint,
+        context.facts,
+        live.mcp_tools().to_vec(),
+    );
+    NewFrame { stored, live }
 }
 
 /// What the old frame stated at its start that `facts` states otherwise. Instructions and hints
@@ -522,8 +548,8 @@ mod tests {
         );
         in_sync(&history, OTHER_NATIVE_MODEL);
 
-        history.restart(Vec::new());
-        assert!(mirror.load().tools.is_none());
+        history.restart(Vec::new(), new_frame(context("b", ""), None, &native));
+        in_sync(&history, NATIVE_MODEL);
     }
 
     #[test]

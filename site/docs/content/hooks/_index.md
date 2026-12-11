@@ -261,7 +261,7 @@ skipped for `read`, which declares `fs_read`.
 
 ## Agent slots
 
-The agent loop fires four slots of its own:
+The agent loop fires five slots of its own:
 
 | Slot | Fires | Gets |
 | --- | --- | --- |
@@ -269,15 +269,18 @@ The agent loop fires four slots of its own:
 | `agent.stop` | when the model ends its turn without calling a tool | `{ reason, last_message, num_turns }` |
 | `agent.compact.before` | before a compaction starts | `{ reason, context_size, usable, request_instructions }` |
 | `agent.compact.prepare` | before the transcript goes to the summarizer | `{ results, budget, collapse }` |
+| `agent.compact` | when a compaction runs | `req` ([below](#agent-compact)) |
 
 They follow the tool slot contract. `ctx` carries `session_id`, `task_id` (set
 inside a subagent), `model`, `context_size`, `context_window`, and
-`deadline_ms`.
+`deadline_ms` (except on `agent.compact`).
 
 A layer on any of them needs `agent`, `session_read` and `session_write`,
 because every slot can hand it text the user or the model wrote, and steering
 the agent costs what sending a prompt does. A plugin without all three has its
 layer skipped. The chain gets 30 seconds, then the loop carries on without it.
+[`agent.compact`](#agent-compact) layers get 30 seconds of their own time,
+and the summary they wait on does not count.
 
 Layers share the same `defer`, `continue`, and `instructions` strings, so
 assigning one erases what another layer wrote. Append instead, and allow for
@@ -382,6 +385,10 @@ when the save turn ended the run. Maki ignores `defer` for the other three
 reasons, and when the window has no room left for the save turn. Subagents
 honor it too.
 
+This slot decides when a compaction runs. What the summary says belongs in
+[`agent.compact`](#agent-compact). `instructions` from here reach it in
+`req.instructions`, and `continue` still follows the resume message.
+
 ### agent.compact.prepare
 
 Before summarizing, maki replaces older tool results with a placeholder so the
@@ -409,6 +416,138 @@ end)
 
 Maki applies the pick itself, so a layer cannot split a tool call from its
 result.
+
+### agent.compact
+
+This slot produces the compaction: the messages that replace the older turns.
+Each layer gets a `req` of its own. Read its fields by name:
+
+| Field | Holds |
+| --- | --- |
+| `reason` | the same values as in `agent.compact.before` |
+| `model` | the model that writes the summary |
+| `usable`, `window` | the session model's token budget and context window |
+| `carried` | how many messages follow the replaced part, such as a prompt that has no answer yet |
+| `budget` | the tokens a result may take and still leave the next request under `usable`. `nil` when the new prompt and the carried messages alone reach `usable` |
+| `previous` | the messages the last compaction wrote, or `nil` |
+| `req:messages()` | the messages being replaced, as a fresh list on every call. It throws once the compaction is over |
+| `system`, `prompt`, `instructions`, `input` | what the layer passes to `prev`, [below](#passing-the-request-down) |
+
+`instructions` starts as the configured, requested and
+`agent.compact.before` instructions, one per line, or `nil`. Only these four
+fields take a value. Maki checks the type as you write it, so a wrong one
+throws on that line. Writing `nil` clears a field. Writing any other field
+throws, such as `req.reason is read-only` or `req.foo: unknown field`.
+
+Messages have the shape of a
+[`maki.session.messages`](/docs/lua-api/#maki-session-messages) entry. The
+messages in `req:messages()` and in `req.previous` are the originals. They are
+read-only, and writing to one throws. Their lists are plain, so slice them
+with `table.move` or build new lists. To change an original, edit a copy from
+`maki.deepcopy`. Maki knows the originals when they come back in `input` or in
+the result, and keeps them as stored, thinking included. Only the signatures
+of their thinking are dropped when the result lands. Everything else, such as
+the result `prev` returns, is yours to edit in place.
+
+`previous` is the start of `req:messages()`, so a layer can tell its own last
+result apart from the turns after it. Post-compaction instructions from the
+config follow it. Only a layer of the plugin that wrote that result gets it.
+It is `nil` for other plugins, after maki's own summary, after a rewind into
+that result, and when that result reaches into the carried messages.
+
+#### Passing the request down
+
+`prev(req, ctx)` takes the `req` your layer was given, runs the summarizer and
+reads four fields back from it:
+
+- `system`: the system prompt of the summary request.
+- `prompt`: the request that ends the transcript. Maki uses a short built-in
+  prompt when no layer sets one.
+- `instructions`: maki appends to the prompt every line the prompt does not
+  place. A layer that sets `prompt` places the lines it read from
+  `req.instructions` before it last set `prompt`. If it read `req.prompt` before setting it, it keeps the
+  lines the earlier prompt placed too. Maki goes by what each layer read
+  rather than by the prompt text, so a line you type into the prompt yourself
+  is still appended.
+- `input`: the messages to summarize, `req:messages()` when `nil`. Maki checks
+  it like [`maki.session.new`](/docs/lua-api/#maki-session-new), except that
+  `{}` is an empty list.
+
+A blank `system`, `prompt` or `instructions` counts as `nil`. Maki checks the
+fields when the layer calls `prev`. A bad one makes `prev` throw in that layer
+with its location, such as `input: messages[3].content[0]`. The layer can catch
+it with `pcall`, fix `req` and call `prev` again. Layers below see only what
+was passed to `prev`, never another layer's unsent edits.
+
+It returns `{ messages, summary }`, where `messages` is the question
+`What did we do so far?` followed by the reply. It throws the provider error when the summary fails. A summary cut
+off at its output limit fails too, since it may end before the state the
+session goes on from.
+
+The layer returns a table:
+
+- `messages` (required): the messages that replace the older turns, checked
+  like `maki.session.new`. `{}` is an empty list.
+- `summary`: the text `CompactionDone` reports. Defaults to `""`.
+- `resume`: the message the run continues with when compaction happens
+  mid-run and nothing is carried. An idle `/compact` does not resume. A short
+  built-in text is used when it is `nil` or blank.
+
+Maki checks each layer's answer once. Its messages must be valid, non-empty
+unless nothing was replaced, and within `req.budget`. An answer that fails the
+check is skipped like a throw in any chain, and the answer below it stands.
+When a layer fails after its `prev` returned, that answer is reused without a
+second summary, unless the layer narrowed `input` as described below. The
+carried messages always follow the result, so no layer can drop input.
+
+A layer that narrows `input` to part of the turns owns the rest. If it fails
+after its `prev` returned, the summary below it is dropped, because it read
+only part of what gets replaced. The `prev` of the layer outside throws, and
+maki summarizes the whole part with the `system` and `prompt` the layers
+asked for. Paying twice costs less than losing the turns that summary left
+out. An `input` that keeps every message of `req:messages()` in order, with
+added messages around them, narrows nothing.
+
+`CompactionDone` names in `data.plugin` the plugin whose layer replaced
+`messages` or `summary`, and the transcript notice shows it next to the
+duration. A layer that only sets `resume` or passes the result on takes no
+credit, so maki's own summary names no plugin. Maki compares each answer with
+what `prev` returned by value, so a layer that rebuilds the same messages
+changed nothing. `req.previous` follows the messages rather than the credit.
+It goes to the plugin whose layer wrote `messages`, so a layer that only edits
+`summary` does not take it from the plugin below.
+
+The layers share 30 seconds of their own time. The summary they wait on in
+`prev` does not count, because it can take minutes. When the time runs out,
+maki drops the chain and goes on as if no layer answered: it uses a summary
+`prev` wrote over the whole part, or writes its own. Esc ends a compaction at
+any point.
+
+The built-in `compaction` plugin is a layer on this slot. It sets the summary
+prompt and template and the resume message that asks the model to restore its
+todo list. Turn it off with `plugins.compaction = { enabled = false }` and maki
+uses a short built-in prompt instead. Compaction stays on either way.
+
+This layer adds a request to every summary and keeps the result as it comes
+back:
+
+```lua
+maki.api.set_slot("agent.compact", function(prev, req, ctx)
+  req.instructions = (req.instructions and req.instructions .. "\n" or "")
+    .. "List every failing test by name."
+  return prev(req, ctx)
+end)
+```
+
+User plugins load after the built-in ones, so this layer runs before the
+built-in plugin. That plugin sets `prompt` without reading
+`req.instructions`, so maki appends them, the new line included. With the
+plugin off, maki appends them to its short prompt, so the layer works either
+way. Below a layer that places the instructions in its own prompt, maki
+appends only the new line.
+
+On an overflow, maki retries with less `input`: it collapses tool results,
+then drops the oldest rounds. The prompt stays whole.
 
 ## Completion sources
 
