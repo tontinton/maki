@@ -15,6 +15,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use maki_providers::plugin::{DeclAuthority, keep_granted};
+use mlua::Lua;
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -31,6 +32,7 @@ use crate::api::util::command::{
 };
 use crate::background::BackgroundTasks;
 use crate::error::PluginError;
+use crate::grammar::grammar_file_name;
 use crate::pack::{DiscoveredPackage, Interaction};
 use crate::plugin_permissions::{
     MANIFEST_FILE, PluginPermissions, Requested, check_plugin_compatibility,
@@ -98,9 +100,9 @@ impl InitFiles {
     }
 }
 
-struct BundledPlugin {
-    name: &'static str,
-    dir: Dir<'static>,
+pub(crate) struct BundledPlugin {
+    pub(crate) name: &'static str,
+    pub(crate) dir: Dir<'static>,
 }
 
 /// `lib` is not a default builtin; it exists so plugins can
@@ -117,6 +119,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
     BundledPlugin {
         name: "index",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/index"),
+    },
+    BundledPlugin {
+        name: "languages",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/languages"),
     },
     BundledPlugin {
         name: "webfetch",
@@ -256,11 +262,54 @@ fn bundled_permissions(plugin: &BundledPlugin) -> Result<PluginPermissions, Plug
 }
 
 pub(crate) fn lib_dir() -> &'static Dir<'static> {
-    &BUNDLED_PLUGINS
-        .iter()
-        .find(|p| p.name == "lib")
-        .expect("lib plugin bundled")
-        .dir
+    &bundled_plugin("lib").expect("lib plugin bundled").dir
+}
+
+pub(crate) fn bundled_plugin(name: &str) -> Option<&'static BundledPlugin> {
+    BUNDLED_PLUGINS.iter().find(|p| p.name == name)
+}
+
+/// The bundled plugins this host's config turned off, as `load_builtins` last
+/// saw them. Until it runs, as while `init.lua` loads, the config is not
+/// settled yet, so every bundled plugin counts as enabled.
+pub(crate) struct DisabledBuiltins(pub(crate) Vec<&'static str>);
+
+/// A grammar file and the bundled plugin it ships in.
+pub(crate) type ShippedGrammar = (&'static BundledPlugin, &'static File<'static>);
+
+/// The enabled bundled plugin that ships a grammar for `lang`, as a
+/// `<lang>.wasm` or `<lang>.wasm.zst` anywhere in its files, and that file.
+/// Such a name is that plugin's alone, the way a compiled-in one is maki's,
+/// so the winner never depends on what a session happened to parse first.
+/// A disabled plugin gives its names back, so a user pack can ship them.
+pub(crate) fn shipped_grammar(lua: &Lua, lang: &str) -> Option<ShippedGrammar> {
+    static OWNERS: LazyLock<HashMap<&'static str, ShippedGrammar>> = LazyLock::new(|| {
+        let mut owners = HashMap::new();
+        for plugin in BUNDLED_PLUGINS {
+            collect_grammar_owners(&plugin.dir, plugin, &mut owners);
+        }
+        owners
+    });
+    let (plugin, file) = OWNERS.get(lang).copied()?;
+    let disabled = lua
+        .app_data_ref::<DisabledBuiltins>()
+        .is_some_and(|disabled| disabled.0.contains(&plugin.name));
+    (!disabled).then_some((plugin, file))
+}
+
+fn collect_grammar_owners(
+    dir: &'static Dir<'static>,
+    plugin: &'static BundledPlugin,
+    owners: &mut HashMap<&'static str, ShippedGrammar>,
+) {
+    for file in dir.files() {
+        if let Some((lang, _)) = grammar_file_name(file.path()) {
+            owners.insert(lang, (plugin, file));
+        }
+    }
+    for sub in dir.dirs() {
+        collect_grammar_owners(sub, plugin, owners);
+    }
 }
 
 pub(crate) fn bundled_source(rel_path: &str) -> Option<&'static str> {
@@ -535,6 +584,14 @@ impl PluginHost {
                 plugin: unknown.clone(),
             });
         }
+        let disabled = BUNDLED_PLUGINS
+            .iter()
+            .map(|p| p.name)
+            .filter(|name| !config.names.iter().any(|n| n == name))
+            .collect();
+        // Sent ahead of the loads on the same channel, so a package that loads
+        // later already sees which grammar names a disabled builtin gave back.
+        let _ = self.inner.tx.send(Request::DisableBuiltins(disabled));
         // `BUNDLED_PLUGINS` order, not `config.names` order, because a rule can
         // only name a registered tool, so whoever owns a tool loads before
         // whoever pre-approves it. `DEFAULT_BUILTINS` stays alphabetical for
@@ -574,7 +631,7 @@ impl PluginHost {
         Ok(())
     }
 
-    fn send_load(
+    pub(crate) fn send_load(
         &self,
         name: Arc<str>,
         chunks: Vec<LoadChunk>,
@@ -3189,6 +3246,10 @@ mod bundled_manifests {
     const DISABLED_WAKE: &str = "false";
     const CREATE_AUTOCMD: &str = "maki.api.create_autocmd";
     const CTX_BACKGROUND: &str = "ctx:background";
+    const SET_SLOT_CALL: &str = "maki.api.set_slot(";
+    /// Slots a bundled plugin declares with a capability, mirroring their
+    /// `maki.api.declare_slot` call.
+    const PRICED_PLUGIN_SLOTS: &[(&str, Permission)] = &[("index.languages", Permission::FsRead)];
     const LUA_QUOTES: [char; 2] = ['"', '\''];
 
     /// Every guarded `maki.*` function under the dotted name lua calls it by.
@@ -3353,6 +3414,22 @@ mod bundled_manifests {
             })
     }
 
+    fn layered_slots(source: &str) -> impl Iterator<Item = &str> {
+        source.match_indices(SET_SLOT_CALL).filter_map(|(at, _)| {
+            let name = source[at + SET_SLOT_CALL.len()..]
+                .trim_start()
+                .strip_prefix(LUA_QUOTES)?;
+            name.find(LUA_QUOTES).map(|end| &name[..end])
+        })
+    }
+
+    #[test_case(r#"maki.api.set_slot("index.languages", f)"#, Some("index.languages") ; "double_quotes")]
+    #[test_case("maki.api.set_slot( 'plan_form', f)", Some("plan_form") ; "single_quotes")]
+    #[test_case("maki.api.get_slot(\"index.languages\")", None ; "not_a_layer")]
+    fn a_slot_layer_is_spotted(source: &str, slot: Option<&str>) {
+        assert_eq!(layered_slots(source).next(), slot);
+    }
+
     #[test_case("true", true ; "unconditional_wake")]
     #[test_case("false", false ; "queue_only")]
     #[test_case("not stopped", true ; "conditional_wake")]
@@ -3446,6 +3523,14 @@ mod bundled_manifests {
                     needed
                         .entry(Permission::Agent)
                         .or_insert_with(|| CTX_BACKGROUND.to_owned());
+                }
+                // A plugin slot is priced by whoever declares it, at runtime.
+                for (slot, permission) in PRICED_PLUGIN_SLOTS {
+                    if layered_slots(source).any(|name| name == *slot) {
+                        needed
+                            .entry(*permission)
+                            .or_insert_with(|| format!("a layer on {slot}"));
+                    }
                 }
                 // Events are never refused, they arrive without their content
                 // fields, so no guard records the need. A bundled plugin

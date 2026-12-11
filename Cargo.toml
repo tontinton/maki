@@ -206,42 +206,25 @@ tree-sitter = { version = "0.27", features = ["wasm"] }
 tree-sitter-language = "0.1"
 wasmtime = { version = "48.0.11", default-features = false, features = ["cache", "parallel-compilation"] }
 wasmparser = { version = "0.254.2", default-features = false }
+zstd = { version = "0.13", default-features = false }
 include_dir = "0.7"
 mlua = { version = "0.12", features = ["luau", "luau-jit", "async", "send", "serde"] }
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-c-sharp = "0.24"
-tree-sitter-clojure-orchard = "0.2"
 tree-sitter-cpp = "0.23"
-tree-sitter-elixir = "0.3"
-tree-sitter-gleam = "1"
 tree-sitter-go = "0.25"
-tree-sitter-html = "0.23"
 tree-sitter-java = "0.23"
 tree-sitter-javascript = "0.25"
-tree-sitter-kotlin-ng = "1"
 tree-sitter-lua = "0.5"
 tree-sitter-md = "0.5"
-tree-sitter-nix = "0.3"
 tree-sitter-php = "0.25"
 tree-sitter-python = "0.25"
-tree-sitter-ruby = "0.23"
 tree-sitter-rust = "0.24"
-tree-sitter-scala = "0.26"
-tree-sitter-sequel = "0.3"
-tree-sitter-starlark = "1"
-tree-sitter-swift = "0.7"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-typescript = "0.23"
-tree-sitter-vlang = "0.1"
-tree-sitter-zig = "1"
-tree-sitter-dart = "0.3"
 tree-sitter-yaml = "0.7"
-tree-sitter-containerfile = "0.9"
-tree-sitter-css = "0.25"
-tree-sitter-hcl = "1"
 tree-sitter-json = "0.24"
-tree-sitter-make = "1"
 monty = "1"
 monty-types = "1"
 notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
@@ -264,7 +247,7 @@ debug = true
 debug = false
 
 # `cc` reads DEBUG from here and passes -g when it is on, which covers the C
-# and C++ we build from source: aws-lc, Luau and 30 tree-sitter
+# and C++ we build from source: aws-lc, Luau and 16 tree-sitter
 # grammars. Those static archives held the bulk of the bytes.
 [profile.dev.build-override]
 debug = false

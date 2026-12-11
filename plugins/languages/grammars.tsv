@@ -1,0 +1,18 @@
+clojure	clojure_orchard	tree-sitter-clojure-orchard	0.2.9	61a0e0695faad3475bcddbf300c9d11a301a2df96b0873eee46ab7e64f7f65d8
+containerfile	containerfile	tree-sitter-containerfile	0.9.2	f4811d55a5a2c32bb024b441c32b7417c3ec1af1a080a25fa20d321627b65a2b
+css	css	tree-sitter-css	0.25.0	a5cbc5e18f29a2c6d6435891f42569525cf95435a3e01c2f1947abcde178686f
+dart	dart	tree-sitter-dart	0.3.0	973ff905142c61200ef0bf5e226f03a5f20a9a7d3a0ae2c4c86cdb42f98b63eb
+elixir	elixir	tree-sitter-elixir	0.3.5	66dd064a762ed95bfc29857fa3cb7403bb1e5cb88112de0f6341b7e47284ba40
+gleam	gleam	tree-sitter-gleam	1.0.0	f0175c53793bda5d444360dd5add25463d18d66afb7f521d6791e2fc61bf2fb3	https://raw.githubusercontent.com/gleam-lang/tree-sitter-gleam/066704e4826699e754d351e3bbe12bf2e51de9d8/LICENSE
+hcl	hcl	tree-sitter-hcl	1.1.0	5a7b2cc3d7121553b84309fab9d11b3ff3d420403eef9ae50f9fd1cd9d9cf012
+html	html	tree-sitter-html	0.23.2	261b708e5d92061ede329babaaa427b819329a9d427a1d710abb0f67bbef63ee	https://raw.githubusercontent.com/tree-sitter/tree-sitter-html/5a5ca8551a179998360b4a4ca2c0f366a35acc03/LICENSE
+kotlin	kotlin	tree-sitter-kotlin-ng	1.1.0	e800ebbda938acfbf224f4d2c34947a31994b1295ee6e819b65226c7b51b4450	https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-kotlin/77dd60ea0a9003ce062c9728a513ffe1aaff8c82/LICENSE
+make	make	tree-sitter-make	1.1.1	c5998dc7cbcbdab19fae8aefef982bf2d6544513d8d2e69cc44aec4c63810104	https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-make/5e9e8f8ff3387b0edcaa90f46ddf3629f4cfeb1d/LICENSE
+nix	nix	tree-sitter-nix	0.3.0	4952a9733f3a98f6683a0ccd1035d84ab7a52f7e84eeed58548d86765ad92de3
+ruby	ruby	tree-sitter-ruby	0.23.1	be0484ea4ef6bb9c575b4fdabde7e31340a8d2dbc7d52b321ac83da703249f95	https://raw.githubusercontent.com/tree-sitter/tree-sitter-ruby/71bd32fb7607035768799732addba884a37a6210/LICENSE
+scala	scala	tree-sitter-scala	0.26.14	1221e084be69d1a111bdfbe272395fb980d94703334ef0aafb178477a0f040a3
+sql	sql	tree-sitter-sequel	0.3.13	711e236e1ae0708f911d8413c3b5656f522416cba683ea91589aebc49eda1b5a
+starlark	starlark	tree-sitter-starlark	1.3.0	8934f282d085cc4b9ee28aa688aa3fbe8aa3766201c2a6252f411d45b4c3a721	https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-starlark/a453dbf3ba433db0e5ec621a38a7e59d72e4dc69/LICENSE
+swift	swift	tree-sitter-swift	0.7.4	2688c06564afa397313e0db17d140a73e2c6a47f3884794614246167c9dd5dfd
+v	v	tree-sitter-vlang	0.1.0	e22804e42ca480463edd90c9645b5f50aeeb83f3e33f57662b96b224f85e9f34
+zig	zig	tree-sitter-zig	1.1.2	ab11fc124851b0db4dd5e55983bbd9631192e93238389dcd44521715e5d53e28	https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-zig/b670c8df85a1568f498aa5c8cae42f51a90473c0/LICENSE

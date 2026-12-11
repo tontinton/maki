@@ -1,5 +1,5 @@
 return function(U)
-  local A = require("lang.nix.analyze")(U)
+  local A = require("languages.nix.analyze")(U)
   local format_skeleton = U.format_skeleton
   local MAX_DEPTH = 5
   return {

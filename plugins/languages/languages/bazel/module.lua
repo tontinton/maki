@@ -5,9 +5,9 @@
 -- http_file(...) are indexed only when their aliases were declared earlier.
 
 return function(U)
-  local A = require("lang.bazel.analyze")(U)
-  local R = require("lang.bazel.render")(U)
-  local util = require("lang.bazel.util")
+  local A = require("languages.bazel.analyze")(U)
+  local R = require("languages.bazel.render")(U)
+  local util = require("languages.bazel.util")
 
   local function dev_dependency(call)
     return call:kwarg_bool("dev_dependency") or false

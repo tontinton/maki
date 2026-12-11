@@ -8,12 +8,30 @@ group = "Guides"
 # Language packs
 
 The `index` tool reads a file's structure with a tree-sitter grammar. Maki
-compiles in grammars for over 30 languages. A language pack adds one more
-without a rebuild: a grammar compiled to Wasm, an index spec that says what to
-show, and a few lines of Lua that connect them.
+compiles in grammars for Bash, C, C#, C++, Go, Java, JavaScript, JSON, Lua,
+Markdown, PHP, Python, Rust, TOML, TypeScript, and YAML. The built-in
+`languages` plugin adds Bazel, Clojure, Containerfile, CSS, Dart, Elixir,
+Gleam, HCL, HTML, Kotlin, Make, Nix, Ruby, Scala, SQL, Swift, V, and Zig as
+Wasm grammars, each loaded the first time index needs it.
 
-A pack is an ordinary [Lua package](/docs/packages/), so you install, pin, and
-update it the same way.
+A language pack adds one more language without a rebuild: a grammar compiled
+to Wasm, an index spec that says what to show, and a few lines of Lua that
+connect them. A pack is an ordinary [Lua package](/docs/packages/), so you
+install, pin, and update it the same way.
+
+[`plugins/languages`](https://github.com/tontinton/maki/tree/main/plugins/languages)
+is built the same way and makes a full example. A built-in plugin keeps its
+entry point in `init.lua` and its modules at its root, and a package uses
+`plugin/<name>.lua` and `lua/`. To copy it, move `init.lua` to
+`plugin/languages.lua` and `languages/` to `lua/languages/`, and give the
+package a name other than `languages`. A pack's own Lua modules win over
+built-in modules of the same name, so the copy runs its own `languages` module.
+
+The grammar names a built-in plugin ships are reserved while that plugin is
+enabled. To replace one, turn the plugin off with
+`plugins = { languages = { enabled = false } }` in
+[`maki.setup`](/docs/configuration/#plugins), or add your grammar under a
+different name.
 
 ## Layout
 
@@ -27,8 +45,8 @@ maki-haskell/
 
 ## Example: Haskell
 
-Haskell is not compiled in, so without a pack `index` reports `.hs` files as an
-unsupported file type.
+Maki does not ship a Haskell grammar, so without a pack `index` reports `.hs`
+files as an unsupported file type.
 
 `plugin.toml` asks for `fs_read`, which the `index.languages` slot requires of
 every layer:
@@ -162,8 +180,11 @@ this field past the first 8), `ranged` (show a member's line range), and
 
 The built-in specs in
 [`plugins/index/lang/`](https://github.com/tontinton/maki/tree/main/plugins/index/lang)
+and
+[`plugins/languages/languages/`](https://github.com/tontinton/maki/tree/main/plugins/languages/languages)
 are the best reference. Each one is a function of `U` that returns a spec.
-Index sets `version` and `parser` on its own specs, so yours must set both.
+Index and the `languages` plugin set `version` and `parser` outside their spec
+files, so yours must set both.
 
 ### Sharing an extension
 
@@ -200,12 +221,17 @@ The tree-sitter CLI 0.26 or newer downloads the wasi-sdk toolchain itself.
 Maki accepts grammar ABI versions 13 to 15. If your CLI generates a newer ABI,
 run `tree-sitter generate --abi 15` before you build.
 
+`add` also reads a grammar compressed with zstd, named `<name>.wasm.zst`.
+`zstd -19 haskell.wasm` keeps a pack small. The `build.sh` of the `languages`
+plugin builds its grammars this way, from pinned crates.io sources.
+
 `add` refuses a grammar when:
 
-- The path does not end in `.wasm`.
-- The module does not export `tree_sitter_<symbol>`. `symbol` is the language
-  name unless you pass `symbol_name`. Pass it when you add a grammar under a
-  name other than the `name` in its `grammar.js`.
+- The path does not end in `.wasm` or `.wasm.zst`.
+- The module has no language function to use. With `symbol_name`, that is
+  `tree_sitter_<symbol_name>`. Without it, `add` uses `tree_sitter_<name>`,
+  or the module's only `tree_sitter_*` language export when that is missing.
+  Pass `symbol_name` for a module that exports several languages.
 - The module imports `tree_sitter_debug_message`, because its output would
   land in the terminal. Remove debug printing from the scanner before you
   build.
@@ -216,7 +242,7 @@ run `tree-sitter generate --abi 15` before you build.
 
 | Action | Needs |
 |--------|-------|
-| `add` with a `.wasm` inside the pack directory | nothing |
+| `add` with a grammar inside the pack directory | nothing |
 | `add` with any other path, including a symlink that leads out of the pack | `fs_read` |
 | Layering `index.languages` | `fs_read`. Without it, maki skips the layer. |
 
@@ -230,10 +256,12 @@ beyond its directory.
 |-----------|--------------|
 | `add` fails: bad module, missing export, debug hook, unsupported ABI | `add` returns `nil` and an error. Later calls return the same error until restart. |
 | The name belongs to a compiled-in language | `add` fails. Compiled-in grammars cannot be replaced. |
+| The name belongs to a grammar an enabled built-in plugin ships | `add` with a path fails. Turn the plugin off to use the name. |
 | The name is already loaded from another file | `add` fails. A name stays bound to its first file. |
 | The host has no Wasm engine | `add` fails with "Wasm grammars are unavailable on this host". |
 | The scanner traps or needs more than 128 MiB of memory | That parse fails and the spec loses its turn. The next parse tries again. |
-| A load runs past 60 seconds, or a parse past 10 seconds | The language is disabled until maki restarts. |
+| A load takes longer than 60 seconds | The language is disabled until maki restarts. |
+| A parse takes longer than 10 seconds | That parse fails, and the language stays disabled until maki restarts. maki cannot tell a slow grammar from one that hangs. |
 | The `.wasm` changes on disk | Maki keeps the first load until restart. |
 | The grammar is corrupt or hand-crafted | It can crash maki when you add it, because maki cannot check the scanner's function table before the grammar's startup code runs. Only install packs you trust. |
 | A layer throws | The layer is skipped, and the chain carries on. |
@@ -243,7 +271,10 @@ beyond its directory.
 
 After `add`, a pack grammar works with
 [`maki.treesitter.get_parser`](/docs/lua-api/#maki-treesitter-get_parser) and
-queries like a compiled-in one. `add` with a path and a Wasm
+queries like a compiled-in one. `add` with no path loads the grammar a
+built-in plugin ships under that name, so call
+`maki.treesitter.language.add("kotlin")` before `get_parser` to use Kotlin
+outside index. An `add` that loads a grammar and a Wasm
 [`parser:parse()`](/docs/lua-api/#LanguageTree-parse) both yield, so call them
 where Lua can wait, like a tool handler or a slot layer. Compiled-in grammars
 parse anywhere.

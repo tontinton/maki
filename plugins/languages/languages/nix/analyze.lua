@@ -1,5 +1,5 @@
 return function(U)
-  local ast = require("lang.nix.ast")(U)
+  local ast = require("languages.nix.ast")(U)
 
   local new_entry = U.new_entry
   local new_import_entry = U.new_import_entry
