@@ -224,18 +224,18 @@ Stop a background task by id.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Task id from its receipt |
+| `id` | string | yes | Task id, the <id> of the '(task <id>)' tag shown when the task moved to the background |
 
 ### `task_message` {#task_message}
 
 Message a running background subagent by id, e.g. a new fact, a changed scope or "wrap up now". It reads it after its current step.
-Set interrupt only when it must act now: it cuts the current step, running tools included.
+The call needs both id and message. Set interrupt only when it must act now: it cuts the current step, running tools included.
 
 **Permission:** undeclared
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Task id from its receipt. A batch's id reaches every subagent in it |
+| `id` | string | yes | Task id, the <id> of the '(task <id>)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
 | `interrupt` | boolean | no | Cut the current step short |
 | `message` | string | yes | What the subagent should know or do |
 

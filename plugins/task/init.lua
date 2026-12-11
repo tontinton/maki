@@ -20,6 +20,9 @@ local DEFAULT_OUTPUT_LINES = 3
 -- plugin draws on the card itself.
 local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
 local MOVED_RECEIPT = "Subagent %s"
+-- The runtime tail names task_stop beside the id tag; the plugin's own line
+-- anchors task_message there, where the model first learns the id.
+local STEER_NOTE = ". Message it with task_message while it runs"
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
@@ -71,7 +74,8 @@ local function handler(input, ctx)
     return { llm_output = prepared.error_context .. sess_err, is_error = true }
   end
   local function receipt()
-    return string.format(MOVED_RECEIPT, prepared.options.name)
+    local note = Runner.allow_background and STEER_NOTE or ""
+    return string.format(MOVED_RECEIPT, prepared.options.name) .. note
   end
 
   -- pcall so a raised error cannot leak the permit or the session: left to
