@@ -75,8 +75,10 @@ pub mod test_support {
     pub use crate::api::autocmd::content_omitted_message;
     pub use crate::api::card::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK};
     use crate::api::keymap::{InputMode, KeymapStore, KeymapWriter, SetOpts};
-    pub use crate::api::pack::{NO_PACK_DIR_ERR, PACK_PATH_ESCAPE_ERR};
-    pub use crate::api::treesitter::language::{GRAMMAR_NOT_FOUND_ERR, LANG_NOT_FOUND_ERR};
+    pub use crate::api::pack::{BUNDLED_PATH_PREFIX, NO_PACK_DIR_ERR, PACK_PATH_ESCAPE_ERR};
+    pub use crate::api::treesitter::language::{
+        BUNDLED_LANG_ERR, GRAMMAR_NOT_FOUND_ERR, LANG_NOT_FOUND_ERR,
+    };
     use crate::api::util::command::{
         HintEntries, HintReader, HintWriter, LuaCommandInfo, LuaCommandReader, LuaCommandWriter,
         SegmentEntry,
@@ -84,15 +86,38 @@ pub mod test_support {
     pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
     use crate::key::Key;
     pub use crate::plugin_permissions::PERMISSION_DENIED;
-    use crate::runtime::Request;
     pub use crate::runtime::layer_skipped_message;
-    use crate::{EventHandle, KeybindTicket, KeymapReader, PluginPermissions, SessionEndReason};
+    use crate::runtime::{LoadChunk, LoadContext, Request};
+    use crate::{
+        EventHandle, KeybindTicket, KeymapReader, PluginError, PluginHost, PluginPermissions,
+        SessionEndReason,
+    };
     use maki_agent::SharedBuf;
+    use maki_providers::plugin::DeclAuthority;
     use maki_storage::id::MakiId;
     use tokio::runtime::Runtime;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
+
+    /// Runs `source` as bundled plugin `name`, with its files for
+    /// `maki.pack.path`. Only specs get to skip the manifest and still hold
+    /// built-in authority, so this stays out of [`PluginHost`]'s own API.
+    pub fn load_source_as_bundled(
+        host: &PluginHost,
+        name: &str,
+        source: &str,
+        permissions: PluginPermissions,
+    ) -> Result<(), PluginError> {
+        host.send_load(
+            Arc::from(name),
+            vec![LoadChunk::new(name, source)],
+            LoadContext {
+                authority: DeclAuthority::Bundled,
+                ..LoadContext::plain(None, permissions)
+            },
+        )
+    }
 
     /// The runtime [`crate::PluginHost::start`] puts a host on, for the sync
     /// side of a test to drive futures with.

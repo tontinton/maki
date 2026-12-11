@@ -76,5 +76,9 @@ machete:
 wasm-fixtures:
     maki-lua/tests/fixtures/grammar/build.sh
 
+# Rebuild the built-in languages plugin's grammars. Needs node and network.
+languages-wasm:
+    plugins/languages/build.sh
+
 # Full CI check
 ci: fmt-check lint pylint test gen-docs-check machete

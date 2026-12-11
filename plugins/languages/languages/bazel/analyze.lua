@@ -16,7 +16,7 @@
 -- boundary owned by analyze.lua.
 
 return function(U)
-  local ast = require("lang.bazel.ast")(U)
+  local ast = require("languages.bazel.ast")(U)
 
   local A = {}
 
