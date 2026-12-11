@@ -243,7 +243,14 @@ async fn query_tmux_client() -> Option<TmuxClient> {
 }
 
 fn sanitize_notification_message(message: &str) -> String {
-    sanitized_or_fallback(visible_text(message))
+    let message = sanitized_or_fallback(visible_text(message));
+    // OSC 9 reads a leading number as a ConEmu subcommand, so `4;` would
+    // turn a progress-looking preview into a progress report.
+    if message.starts_with(|c: char| c.is_ascii_digit()) {
+        format!(" {message}")
+    } else {
+        message
+    }
 }
 
 /// OSC 777 splits title and body on `;`, so a semicolon inside either would
@@ -1108,6 +1115,8 @@ mod tests {
 
     #[test_case("\0Task\t\u{7f}complete\u{85}\nnow\u{2003}", "Task complete now" ; "strips_controls_and_collapses_whitespace")]
     #[test_case("\0\t\u{7f}\u{85}\n\u{2003}", FALLBACK_NOTIFICATION_MESSAGE ; "all_control_input_falls_back")]
+    #[test_case("4; 50%", " 4; 50%" ; "leading_digit_cannot_read_as_conemu_subcommand")]
+    #[test_case("done", "done" ; "text_without_leading_digit_is_untouched")]
     fn sanitize_notification_message_cases(message: &str, expected: &str) {
         assert_eq!(sanitize_notification_message(message), expected);
     }
