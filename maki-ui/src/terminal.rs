@@ -171,8 +171,8 @@ fn normalize_terminal_id(value: &str) -> String {
 /// just the latter. An unlisted terminal gets nothing here.
 fn osc_for(value: &str) -> Option<ResolvedNotifier> {
     match normalize_terminal_id(value).as_str() {
-        "ghostty" | "kitty" | "warp" | "warpterminal" | "wezterm" | "xtermghostty"
-        | "xtermkitty" => Some(ResolvedNotifier::Osc777),
+        "ghostty" | "kitty" | "rio" | "warp" | "warpterminal" | "wezterm" | "xtermghostty"
+        | "xtermkitty" | "xtermrio" => Some(ResolvedNotifier::Osc777),
         "iterm" | "iterm2" | "itermapp" => Some(ResolvedNotifier::Osc9),
         _ => None,
     }
@@ -978,6 +978,7 @@ mod tests {
     #[test_case("WezTerm", Some(ResolvedNotifier::Osc777) ; "wezterm_reads_osc777")]
     #[test_case("kitty", Some(ResolvedNotifier::Osc777) ; "kitty_reads_osc777")]
     #[test_case("WarpTerminal", Some(ResolvedNotifier::Osc777) ; "warp_reads_osc777")]
+    #[test_case("rio", Some(ResolvedNotifier::Osc777) ; "rio_reads_osc777")]
     #[test_case("iTerm.app", Some(ResolvedNotifier::Osc9) ; "iterm_reads_only_osc9")]
     #[test_case("Alacritty", None ; "unknown_terminal")]
     fn auto_picks_osc_by_terminal(value: &str, expected: Option<ResolvedNotifier>) {

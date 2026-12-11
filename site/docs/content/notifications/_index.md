@@ -52,13 +52,14 @@ maki.setup({
 | `notify` | Show a desktop notification. |
 | `off` | Do not send notifications. |
 
-`auto` sends OSC 777 with a title and a message to Ghostty, Kitty, Warp, and
-WezTerm. It sends OSC 9 to iTerm2, which reads no title. An unknown terminal
+`auto` sends OSC 777 with a title and a message to Ghostty, Kitty, Rio, Warp,
+and WezTerm. It sends OSC 9 to iTerm2, which reads no title. An unknown terminal
 uses BEL. Your terminal settings decide whether BEL makes a sound or shows a
 visual alert.
 
-Maki also recognizes `xterm-ghostty` and `xterm-kitty` from `TERM`. This lets
-OSC 777 work when an SSH connection does not preserve `TERM_PROGRAM`.
+Maki also recognizes `xterm-ghostty`, `xterm-kitty`, and `xterm-rio` from
+`TERM`. This lets OSC 777 work when an SSH connection does not preserve
+`TERM_PROGRAM`.
 
 `notify` works on Linux, macOS, BSD, and Windows. On Linux it needs a D-Bus
 session bus. The notification appears on the machine that runs Maki, so it
