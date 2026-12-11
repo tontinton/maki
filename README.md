@@ -117,6 +117,8 @@ nix run github:tontinton/maki
 cargo install --locked --git https://github.com/tontinton/maki.git maki
 ```
 
+Building from source needs a C/C++ toolchain and cmake, because wasmtime installs its C headers for tree-sitter.
+
 Don't blindly trust shell scripts, download it first (`curl -fsSL https://maki.sh/install.sh -o install.sh`, or `irm https://maki.sh/install.ps1 -OutFile install.ps1`), read it, then run it.
 
 The scripts install to `~/.local/bin`, or `%LOCALAPPDATA%\maki` on Windows (added to your user PATH). Override with `MAKI_INSTALL_DIR` / `$env:MAKI_INSTALL_DIR`.

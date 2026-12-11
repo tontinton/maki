@@ -50,7 +50,6 @@ use maki_providers::Message;
 use maki_providers::plugin::DeclAuthority;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::now_epoch;
-use maki_storage::paths::canonicalize_clean;
 
 use crate::agent_autocmd::HostEvent;
 use crate::api::action::{ActionStore, clear_plugin_actions};
@@ -61,7 +60,6 @@ use crate::api::fs::publish_walks;
 use crate::api::keymap::KeymapReader;
 use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
 use crate::api::options::{PluginOptionSpecs, PluginOpts, collect_plugin_options};
-use crate::api::pack::PackDir;
 use crate::api::plan::{
     PlanRowHandlers, RowHandler, RowOwners, clear_plugin_rows, clear_session_rows,
     install_row_handlers, row_handler_opts, rows_from_table, rows_to_table,
@@ -91,7 +89,8 @@ use crate::docs_render;
 use crate::error::PluginError;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
 use crate::key_lint::KeyLint;
-use crate::loader::{DisabledBuiltins, EventHandle, bundled_plugin, bundled_source};
+use crate::language::{self, PackProvider, Provider};
+use crate::loader::{BundledPlugin, EventHandle, bundled_plugin, lib_plugin};
 use crate::pack::Interaction;
 use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
@@ -337,6 +336,9 @@ pub struct LoadContext {
     /// [`PluginHost::load_builtins`] leaves this at the answer that grants
     /// nothing.
     pub authority: DeclAuthority,
+    /// Bundled plugins whose modules this load may `require` besides its
+    /// own and `lib`. Only specs set it, to share a plugin's test helpers.
+    pub(crate) also_requires: Vec<&'static BundledPlugin>,
 }
 
 impl LoadContext {
@@ -351,6 +353,7 @@ impl LoadContext {
             revision_guard: None,
             package: false,
             authority: DeclAuthority::ThirdParty,
+            also_requires: Vec::new(),
         }
     }
 
@@ -366,6 +369,7 @@ impl LoadContext {
             revision_guard: None,
             package: false,
             authority: DeclAuthority::Config,
+            also_requires: Vec::new(),
         }
     }
 }
@@ -441,9 +445,6 @@ pub enum Request {
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
     WarmJit,
-    /// The bundled plugins the config turned off, so their grammar names are
-    /// free for anyone else.
-    DisableBuiltins(Vec<&'static str>),
     /// Install a `SessionSnapshotSlot` on the Lua thread. Headless drivers send
     /// one so `maki.session.read` works without a UI to ask.
     InstallSessionSnapshot {
@@ -1615,16 +1616,21 @@ struct BundledModules {
 }
 
 impl BundledModules {
-    fn bytecode(&self, rel_path: &str) -> Result<Option<Arc<Vec<u8>>>, mlua::Error> {
+    fn bytecode(
+        &self,
+        plugin: &'static BundledPlugin,
+        rel_path: &str,
+    ) -> Result<Option<Arc<Vec<u8>>>, mlua::Error> {
+        let key = format!("{}/{rel_path}", plugin.name);
         let mut cache = self.bytecode.lock().expect("bytecode cache");
-        if let Some(cached) = cache.get(rel_path) {
+        if let Some(cached) = cache.get(&key) {
             return Ok(Some(Arc::clone(cached)));
         }
-        let Some(source) = bundled_source(rel_path) else {
+        let Some(source) = plugin.source(rel_path) else {
             return Ok(None);
         };
         let compiled = Arc::new(self.compiler.compile(source)?);
-        cache.insert(rel_path.to_owned(), Arc::clone(&compiled));
+        cache.insert(key, Arc::clone(&compiled));
         Ok(Some(compiled))
     }
 }
@@ -1848,6 +1854,8 @@ impl Drop for Waiting {
 
 struct ModuleLoader {
     bundled: BundledModules,
+    /// Searched in order after the plugin's own files.
+    bundled_dirs: Arc<[&'static BundledPlugin]>,
     require_root: Option<RequireRoot>,
     env: Table,
     codegen: CodegenQueue,
@@ -1916,6 +1924,10 @@ impl ModuleLoader {
     /// original. The shadowing stays private, because `loaded` belongs to
     /// this one plugin and its copy never reaches another.
     ///
+    /// Bundled modules come only from `bundled_dirs`, so a plugin reaches
+    /// its own files and `lib`, never another plugin's internals that could
+    /// change under it.
+    ///
     /// The lookup reads with `std::fs` on purpose: a require of a module that
     /// does not yield then answers on its first poll, so it still works where
     /// Lua cannot yield, like a `table.sort` comparator.
@@ -1931,13 +1943,15 @@ impl ModuleLoader {
             }
         }
         if func.is_none() {
-            for rel_path in &candidates {
-                if let Some(bytecode) = self.bundled.bytecode(rel_path)? {
-                    func = Some(self.bind(
-                        lua.load(bytecode.as_slice()).set_mode(ChunkMode::Binary),
-                        modname,
-                    )?);
-                    break;
+            'dirs: for &plugin in self.bundled_dirs.iter() {
+                for rel_path in &candidates {
+                    if let Some(bytecode) = self.bundled.bytecode(plugin, rel_path)? {
+                        func = Some(self.bind(
+                            lua.load(bytecode.as_slice()).set_mode(ChunkMode::Binary),
+                            modname,
+                        )?);
+                        break 'dirs;
+                    }
                 }
             }
         }
@@ -3915,6 +3929,7 @@ impl LuaRuntime {
         lua.set_app_data(hint_writer);
         lua.set_app_data(PlanRowHandlers::default());
         lua.set_app_data(Arc::clone(&registry));
+        language::install(&lua);
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
         // The thread-locals outlive `self`. A strong `Lua` in them would close
@@ -4196,11 +4211,15 @@ impl LuaRuntime {
         &self,
         maki: mlua::Table,
         require_root: Option<RequireRoot>,
+        bundled_dirs: Arc<[&'static BundledPlugin]>,
     ) -> Result<mlua::Table, mlua::Error> {
         let env = self.lua.create_table()?;
         env.set("maki", maki)?;
 
-        env.set("require", self.create_require_fn(&env, require_root)?)?;
+        env.set(
+            "require",
+            self.create_require_fn(&env, require_root, bundled_dirs)?,
+        )?;
 
         let meta = self.lua.create_table()?;
         meta.set("__index", self.lua.globals())?;
@@ -4215,9 +4234,11 @@ impl LuaRuntime {
         &self,
         env: &mlua::Table,
         require_root: Option<RequireRoot>,
+        bundled_dirs: Arc<[&'static BundledPlugin]>,
     ) -> Result<Function, mlua::Error> {
         let loader = Arc::new(ModuleLoader {
             bundled: self.bundled.clone(),
+            bundled_dirs,
             require_root,
             env: env.clone(),
             codegen: self.codegen_queue.clone(),
@@ -4265,6 +4286,7 @@ impl LuaRuntime {
             revision_guard,
             package,
             authority,
+            also_requires,
         } = context;
         let map_err = |e: mlua::Error| PluginError::Lua {
             plugin: name.to_string(),
@@ -4287,15 +4309,12 @@ impl LuaRuntime {
             Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
             None => RequireRoot::sandboxed(dir),
         });
-        // A disk dir is resolved once here, because `language.add` compares
-        // it against a grammar's resolved path.
-        let pack_dir = if authority == DeclAuthority::Bundled {
-            bundled_plugin(&name).map(PackDir::Bundled)
-        } else {
-            plugin_dir
-                .as_deref()
-                .map(|dir| PackDir::Disk(Arc::from(canonicalize_clean(dir))))
-        };
+        let own_bundled = bundled_plugin(&name).filter(|_| authority == DeclAuthority::Bundled);
+        let bundled_dirs: Arc<[&'static BundledPlugin]> = own_bundled
+            .into_iter()
+            .chain(also_requires)
+            .chain([lib_plugin()])
+            .collect();
         let maki = create_maki_global(
             &self.lua,
             Arc::clone(&self.pending),
@@ -4304,7 +4323,6 @@ impl LuaRuntime {
                 name: Arc::clone(&name),
                 authority,
                 granted_providers,
-                dir: pack_dir.clone(),
             },
             self.ui_action_tx.clone(),
             &PluginReach::new(permissions.clone()),
@@ -4319,13 +4337,15 @@ impl LuaRuntime {
             maki.set("setup", setup_fn).map_err(map_err)?;
 
             let pack = match config.scope {
-                ConfigScope::Global => crate::api::pack::create_pack_table(&self.lua, pack_dir),
-                _ => crate::api::pack::create_pack_read_table(&self.lua, pack_dir),
+                ConfigScope::Global => crate::api::pack::create_pack_table(&self.lua),
+                _ => crate::api::pack::create_pack_read_table(&self.lua),
             }
             .map_err(map_err)?;
             maki.set("pack", pack).map_err(map_err)?;
         }
-        let env = self.build_env(maki, require_root).map_err(map_err)?;
+        let env = self
+            .build_env(maki, require_root, bundled_dirs)
+            .map_err(map_err)?;
         if let Some(mut envs) = self.lua.app_data_mut::<PluginEnvs>() {
             envs.0.insert(Arc::clone(&name), env.to_pointer() as usize);
         }
@@ -4344,6 +4364,20 @@ impl LuaRuntime {
             queue.revive(&name);
         }
 
+        // Config chunks ship no grammars. Registered right before the chunks
+        // run, so a chunk that fails takes it down with `rollback_load`.
+        if config.is_none() {
+            if let Some(plugin) = own_bundled {
+                language::add_provider(&self.lua, Provider::Bundled(plugin));
+            } else if let Some(dir) = &plugin_dir {
+                let pack = PackProvider {
+                    name: Arc::clone(&name),
+                    dir: dir.clone(),
+                    permissions: permissions.clone(),
+                };
+                language::add_provider(&self.lua, Provider::Pack(pack));
+            }
+        }
         // Chunks run in order against one environment, so a later file sees
         // what an earlier one registered. The first failure stops the rest.
         let exec_result = match load {
@@ -4474,7 +4508,8 @@ impl LuaRuntime {
 
     /// Undoes a load that failed after its chunks ran: the tools it was about
     /// to register, the package operations it queued, the providers it staged,
-    /// and the commands, keymaps, hints and slots it published on the way.
+    /// the grammars it offered, and the commands, keymaps, hints and slots it
+    /// published on the way.
     ///
     /// The provider grant is kept: a package whose load failed still owns its
     /// slugs, so the catalog client cannot take them over. Only the explicit
@@ -4502,6 +4537,7 @@ impl LuaRuntime {
         }
         crate::api::fs::clear_plugin_files(plugin);
         crate::api::net::close_plugin_conns(plugin);
+        language::remove_provider(&self.lua, plugin);
         let revision_guard = self.drop_plugin_keys(plugin);
         with_packs(&self.lua, |packs| packs.active.remove(plugin));
         if let Some(mut store) = self.lua.app_data_mut::<KeymapStore>() {
@@ -6021,9 +6057,6 @@ pub fn spawn(
                     match msg {
                         Request::Shutdown => break,
                         Request::WarmJit => codegen_armed = true,
-                        Request::DisableBuiltins(names) => {
-                            rt.lua.set_app_data(DisabledBuiltins(names));
-                        }
                         Request::InstallSessionSnapshot { provider } => {
                             rt.lua
                                 .set_app_data(crate::api::session::SessionSnapshotSlot(provider));

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -25,7 +26,7 @@ use crossterm::terminal::{
     self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use maki_config::NotificationMethod;
-use maki_lua::{CursorShape, CursorStyle};
+use maki_lua::{CursorShape, CursorStyle, GRAMMAR_THREAD_NAME};
 use ratatui_image::picker::ProtocolType;
 use tokio::process::Command as ProcessCommand;
 use tokio::time::timeout;
@@ -529,9 +530,15 @@ impl TerminalGuard {
     pub(crate) fn init(max_log_bytes: u64) -> Result<(Self, ratatui::DefaultTerminal)> {
         let terminal = ratatui::init();
         // Runs before the restore hook ratatui::init just chained, so its
-        // errors and the panic message reach the screen.
+        // errors and the panic message reach the screen. A grammar thread
+        // catches its own panics and reports them as errors, so tearing
+        // down the screen for one would leave maki running without a UI.
         let restore_hook = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
+            if thread::current().name() == Some(GRAMMAR_THREAD_NAME) {
+                tracing::warn!(panic = %info, "grammar thread panicked");
+                return;
+            }
             stderr::unmute();
             restore_hook(info);
         }));

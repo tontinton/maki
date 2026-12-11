@@ -4009,6 +4009,7 @@ dependencies = [
  "serde-saphyr",
  "serde-value",
  "serde_json",
+ "sha2 0.11.3",
  "shell-words",
  "socket2",
  "strum",

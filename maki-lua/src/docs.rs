@@ -160,7 +160,6 @@ mod tests {
                 name: Arc::from("docs-test"),
                 authority: DeclAuthority::ThirdParty,
                 granted_providers: Arc::from(Vec::new()),
-                dir: None,
             },
             Some(ui_tx),
             &PluginReach::new(permissions),

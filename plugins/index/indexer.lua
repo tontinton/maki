@@ -8,8 +8,10 @@ local UNSUPPORTED_FMT =
 local NO_EXTENSION = "(no extension)"
 local SPEC_VERSION = 1
 local BAD_VERSION_FMT = LANGUAGES_SLOT .. ": unsupported spec version %s (supported: %d)"
-local BAD_ANSWER_ERR = LANGUAGES_SLOT .. ": a layer answers with a list of specs, or nil and an error"
+local BAD_ANSWER_ERR = LANGUAGES_SLOT .. ": a layer answers with a list of specs, spec factories and error strings"
+local BAD_FACTORY_ERR = LANGUAGES_SLOT .. ": a spec factory must return a spec table"
 local BAD_FIELD_FMT = LANGUAGES_SLOT .. ": %s: %s must be a %s"
+local BAD_SKELETON_ERR = "extract must return a string, or nil and an error"
 -- Spec v1 and the type of each field. Every spec needs a `parser`. It also
 -- needs `query` and `import_separator`, unless it brings its own `extract`.
 local SPEC_FIELDS = {
@@ -879,9 +881,18 @@ local function top_level_matches(query, scope_kinds, root, source)
   end
 end
 
--- Specs are frozen and belong to whoever built them, so their compiled
--- queries live here. Weak keys let a spec nobody holds take its query along.
-local QUERIES = setmetatable({}, { __mode = "k" })
+-- Keyed by parser and query text rather than by spec table, so a layer that
+-- builds a fresh spec on every call still compiles its query once. A parser
+-- name stays bound to one grammar for the life of the host, so this is safe.
+local QUERIES = {}
+
+local function compiled_query(spec)
+  local by_text = QUERIES[spec.parser] or {}
+  QUERIES[spec.parser] = by_text
+  local query = by_text[spec.query] or maki.treesitter.query.parse(spec.parser, spec.query)
+  by_text[spec.query] = query
+  return query
+end
 
 -- Runs the language's query over the top-level declarations and returns the
 -- entries in source order, each with the byte it starts at, and the ids of
@@ -908,8 +919,7 @@ local QUERIES = setmetatable({}, { __mode = "k" })
 -- threshold are left out unless `kept`, a field shows its lines when `ranged`,
 -- and `attributes` lists the language's `shown_attrs` above the entry.
 local function query_entries(lang, source, root)
-  local query = QUERIES[lang] or maki.treesitter.query.parse(lang.parser, lang.query)
-  QUERIES[lang] = query
+  local query = compiled_query(lang)
   local names = query.captures
 
   local definitions, imports = {}, {}
@@ -1024,12 +1034,6 @@ local function matching_attrs(attrs, source, words)
 end
 
 local function default_extract(lang, source, root)
-  if lang.validate_root then
-    local err = lang.validate_root(root)
-    if err then
-      return nil, err
-    end
-  end
   local entries = {}
   local test_lines = {}
 
@@ -1101,8 +1105,9 @@ local function check_spec(spec)
   return nil
 end
 
--- Every layer gets the same U and the same built-in specs. Freezing them all
--- the way down keeps one pack from quietly changing what the others see.
+-- Every factory gets the same U and every layer the same built-in specs.
+-- Freezing them all the way down keeps one pack from quietly changing what
+-- the others see.
 local function freeze_deep(t)
   table.freeze(t)
   for _, value in pairs(t) do
@@ -1151,22 +1156,20 @@ local function file_of(path)
   return { path = path, name = name, ext = name:match("%.([^%.]+)$") }
 end
 
--- Ignores the U it is given and builds from index's own, so a layer above
--- that forgets to pass U down cannot break the built-in languages.
 local function default_languages(file)
   return { spec_for(EXT_TO_LANG[file.ext]) }
 end
 
--- Asks the {languages} chain which specs can index {path}. A bare spec is
--- refused, not wrapped, so every answer is a list a layer can safely
--- table.insert into.
+-- Asks the {languages} chain what can index {path}. Every layer returns a
+-- fresh list, so the one above may append to it in place. A `nil, err` answer
+-- becomes a list holding just the error, so it still tells the user why when
+-- nothing indexes the file.
 local function resolve(languages, path)
   local file = file_of(path)
-  local specs, err = languages(file, U)
-  if specs == nil and err ~= nil then
-    return nil, LANGUAGES_SLOT .. ": " .. tostring(err)
+  local specs, err = languages(file)
+  if specs == nil then
+    specs = { err and tostring(err) }
   end
-  specs = specs or {}
   if type(specs) ~= "table" or (specs[1] == nil and next(specs) ~= nil) then
     return nil, BAD_ANSWER_ERR
   end
@@ -1176,54 +1179,110 @@ local function resolve(languages, path)
   return specs
 end
 
-local function parse_root(spec, source)
-  local bad = check_spec(spec)
-  if bad then
-    return nil, bad
+-- The spec each factory built, so it runs once. Weak keys stop a layer that
+-- makes a new factory on every call from piling up specs.
+local BUILT = setmetatable({}, { __mode = "k" })
+
+local function materialize(item)
+  if type(item) == "string" then
+    error(LANGUAGES_SLOT .. ": " .. item, 0)
   end
-  local parser, err = maki.treesitter.get_parser(source, spec.parser)
-  local trees
-  if parser then
-    trees, err = parser:parse()
+  if type(item) ~= "function" then
+    return item
   end
-  if not trees then
-    return nil, spec.parser .. ": " .. err
+  if BUILT[item] == nil then
+    local built = item(U)
+    if type(built) ~= "table" then
+      error(BAD_FACTORY_ERR, 0)
+    end
+    BUILT[item] = freeze_deep(built)
   end
-  return trees[1]:root()
+  return BUILT[item]
 end
 
--- Picks the first spec whose tree has no error, or else the first that parsed
--- at all. That way an extension two languages share goes to the one that
--- understands the file.
-local function index_specs(source, specs)
-  local spec, root, first_err
-  for _, candidate in ipairs(specs) do
-    local candidate_root, err = parse_root(candidate, source)
-    if not candidate_root then
-      first_err = first_err or err
-    elseif not candidate_root:has_error() then
-      spec, root = candidate, candidate_root
-      break
-    elseif not root then
-      spec, root = candidate, candidate_root
+-- Specs that share a parser share one parse per index call, a failed one
+-- too, so a grammar that hits its deadline costs that wait only once.
+local function parsed_root(name, source, trees)
+  local parsed = trees[name]
+  if not parsed then
+    local parser, err = maki.treesitter.get_parser(source, name)
+    local roots
+    if parser then
+      roots, err = parser:parse()
+    end
+    parsed = { root = roots and roots[1]:root(), err = err }
+    trees[name] = parsed
+  end
+  if not parsed.root then
+    error(parsed.err, 0)
+  end
+  return parsed.root
+end
+
+local function extract_with(spec, source, trees)
+  local root = parsed_root(spec.parser, source, trees)
+  if spec.validate_root then
+    local err = spec.validate_root(root)
+    if err then
+      error(err, 0)
     end
   end
-  if not root then
-    return nil, first_err
-  end
-
   local skeleton, meta
   if spec.extract then
     skeleton, meta = spec.extract(source, root, spec.parser)
   else
     skeleton, meta = default_extract(spec, source, root)
   end
+  if skeleton == nil and meta ~= nil then
+    error(meta, 0)
+  end
+  if type(skeleton) ~= "string" then
+    error(BAD_SKELETON_ERR, 0)
+  end
+  return skeleton, meta, root:has_error()
+end
+
+-- Takes one list item all the way to a skeleton. Whatever stops it is thrown
+-- with the parser's name in front, so the user can tell which spec broke.
+local function run_candidate(item, source, trees)
+  local spec = materialize(item)
+  local bad = check_spec(spec)
+  if bad then
+    error(bad, 0)
+  end
+  local ok, skeleton, meta, dirty = pcall(extract_with, spec, source, trees)
+  if not ok then
+    error(spec.parser .. ": " .. tostring(skeleton), 0)
+  end
+  return skeleton, meta, dirty
+end
+
+-- Picks the first item that indexes a tree with no syntax error, or else the
+-- first that indexes at all. That way an extension two languages share goes
+-- to the one that understands the file. A broken item only loses its turn,
+-- and its error shows only when no item works.
+local function index_specs(source, items)
+  local trees, errors = {}, {}
+  local dirty
+  for _, item in ipairs(items) do
+    local ok, skeleton, meta, has_error = pcall(run_candidate, item, source, trees)
+    if not ok then
+      errors[#errors + 1] = tostring(skeleton)
+    elseif not has_error then
+      return skeleton, meta
+    elseif not dirty then
+      dirty = { skeleton = skeleton, meta = meta }
+    end
+  end
+  if not dirty then
+    return nil, table.concat(errors, "\n")
+  end
   -- An empty skeleton reads as "this file declares nothing", and that is the
   -- wrong story to tell when the parser choked on the file instead.
-  if skeleton == "" and root:has_error() then
-    skeleton = PARSE_ERROR_NOTE .. "\n"
+  if dirty.skeleton == "" then
+    return PARSE_ERROR_NOTE .. "\n", dirty.meta
   end
-  return skeleton, meta
+  return dirty.skeleton, dirty.meta
 end
 
 local function index_source(source, lang_name)
@@ -1247,6 +1306,7 @@ return {
   resolve = resolve,
   default_languages = default_languages,
   highlight_ext = highlight_ext,
+  file_of = file_of,
   U = U,
   EXT_TO_LANG = EXT_TO_LANG,
   TRUNCATED_SUFFIX = TRUNCATED_SUFFIX,
@@ -1257,5 +1317,6 @@ return {
   UNSUPPORTED_FMT = UNSUPPORTED_FMT,
   BAD_VERSION_FMT = BAD_VERSION_FMT,
   BAD_ANSWER_ERR = BAD_ANSWER_ERR,
+  BAD_FACTORY_ERR = BAD_FACTORY_ERR,
   BAD_FIELD_FMT = BAD_FIELD_FMT,
 }

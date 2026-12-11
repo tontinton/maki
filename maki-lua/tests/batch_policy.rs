@@ -21,12 +21,13 @@ use maki_agent::{
     SessionMailbox, SharedBuf, SpanStyle, TaskLabel, ToolDoneEvent, ToolOutput, result_notice,
 };
 use maki_config::ToolOutputLines;
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 use maki_lua::{KILL_GRACE, MoveOutcome, PluginHost, PluginPermissions, UiAction};
 use maki_providers::{TaskAnswer, TaskSettled};
 use serde_json::{Value, json};
 use test_case::test_case;
 
+const BATCH_PLUGIN: &str = "batch";
 const BATCH_PLUGIN_SRC: &str = include_str!("../../plugins/batch/init.lua");
 
 // Mirrors of the plugin's format contracts.
@@ -222,10 +223,14 @@ fn load_batch_host_as(
         .replace("@CHILD_USAGE@", CHILD_USAGE)
         .replace("@PARTIAL_ERR@", PARTIAL_ERR)
         .replace("@PARK_SECS@", &PARK_SECS.to_string());
-    host.load_source_with_permissions(
-        "batch_policy",
+    load_source_as_bundled(
+        &host,
+        BATCH_PLUGIN,
         &format!("{prelude}\n{child_src}\n{BATCH_PLUGIN_SRC}"),
-        permissions,
+        BundledLoad {
+            permissions,
+            ..BundledLoad::default()
+        },
     )
     .unwrap();
     (reg, host)
@@ -1386,8 +1391,13 @@ fn hl_child_src(tool: &str) -> String {
 fn run_live_batch(child_src: &str, tool: &str) -> Vec<BufferSnapshot> {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("live_batch", &format!("{child_src}\n{BATCH_PLUGIN_SRC}"))
-        .unwrap();
+    load_source_as_bundled(
+        &host,
+        BATCH_PLUGIN,
+        &format!("{child_src}\n{BATCH_PLUGIN_SRC}"),
+        BundledLoad::default(),
+    )
+    .unwrap();
     let (_state, snapshots) = exec_batch_live(
         &host,
         &reg,

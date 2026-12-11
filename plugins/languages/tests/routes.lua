@@ -5,41 +5,82 @@ local case = th.case
 local eq = th.eq
 
 local SLOT = "languages.routes"
-local ADD_ERR = "add failed"
--- The bottom layer answers files named lower.*, like one from the user's
--- init.lua would. The top layer drops U for paths under NO_U_DIR.
+-- The bottom layer answers files named lower.* and fails files named
+-- failing.*, like one from the user's init.lua would.
 local LOWER_PREFIX = "lower."
 local LOWER_SPEC = { parser = "lower" }
-local NO_U_DIR = "no_u/"
--- Nothing here loads this grammar for real, so the stubbed add always runs.
-local UNLOADED_EXT = "zig"
+local FAILING_PREFIX = "failing."
+local LOWER_ERR = "lower layer failed"
+local NO_GRAMMAR = "no_such_grammar"
+
+-- A sample file for every route and the module it must reach, so a route
+-- without a row, or a typo on either side, fails below.
+local ROUTES = {
+  ["a.gleam"] = "gleam",
+  ["a.htm"] = "html",
+  ["a.html"] = "html",
+  ["a.rb"] = "ruby",
+  ["a.rake"] = "ruby",
+  ["a.gemspec"] = "ruby",
+  ["a.swift"] = "swift",
+  ["a.kt"] = "kotlin",
+  ["a.kts"] = "kotlin",
+  ["a.scala"] = "scala",
+  ["a.sc"] = "scala",
+  ["a.ex"] = "elixir",
+  ["a.exs"] = "elixir",
+  ["a.clj"] = "clojure",
+  ["a.cljs"] = "clojure",
+  ["a.cljc"] = "clojure",
+  ["a.bb"] = "clojure",
+  ["a.bzl"] = "bazel.bzl",
+  ["a.v"] = "v",
+  ["a.zig"] = "zig",
+  ["a.nix"] = "nix",
+  ["a.dart"] = "dart",
+  ["a.sql"] = "sql",
+  ["a.css"] = "css",
+  ["a.hcl"] = "hcl",
+  ["a.tf"] = "hcl",
+  ["a.tfvars"] = "hcl",
+  ["a.dockerfile"] = "containerfile",
+  ["a.mk"] = "make",
+  ["/a.b/MODULE.bazel"] = "bazel.module",
+  ["/a.b/BUILD"] = "bazel.build",
+  ["/a.b/BUILD.bazel"] = "bazel.build",
+  ["/a.b/Containerfile"] = "containerfile",
+  ["/a.b/Dockerfile"] = "containerfile",
+  ["/a.b/GNUmakefile"] = "make",
+  ["/a.b/Makefile"] = "make",
+}
 
 local routes = maki.api.declare_slot(SLOT, indexer.default_languages, { capability = { "fs_read" } })
-maki.api.set_slot(SLOT, function(prev, file, U)
+maki.api.set_slot(SLOT, function(prev, file)
   if file.name:sub(1, #LOWER_PREFIX) == LOWER_PREFIX then
     return { LOWER_SPEC }
   end
-  return prev(file, U)
+  if file.name:sub(1, #FAILING_PREFIX) == FAILING_PREFIX then
+    return nil, LOWER_ERR
+  end
+  return prev(file)
 end)
 maki.api.set_slot(SLOT, languages.layer)
-maki.api.set_slot(SLOT, function(prev, file, U)
-  if file.path:sub(1, #NO_U_DIR) == NO_U_DIR then
-    return prev(file)
-  end
-  return prev(file, U)
-end)
 
--- The parsers that answer {path}, in order and comma separated, or the error.
+-- What answers {path}, in order and comma separated: each spec's parser or
+-- the error string, or else why nothing answers.
 local function answer(path)
-  local specs, err = indexer.resolve(routes, path)
-  if not specs then
+  local items, err = indexer.resolve(routes, path)
+  if not items then
     return err
   end
-  local parsers = {}
-  for i, spec in ipairs(specs) do
-    parsers[i] = spec.parser
+  local labels = {}
+  for i, item in ipairs(items) do
+    if type(item) == "function" then
+      item = item(indexer.U)
+    end
+    labels[i] = type(item) == "table" and item.parser or item
   end
-  return table.concat(parsers, ",")
+  return table.concat(labels, ",")
 end
 
 case("layer_answers_its_languages_and_passes_the_rest", function()
@@ -57,22 +98,25 @@ case("lower_layer_specs_come_first", function()
   eq(answer(LOWER_PREFIX .. "html"), LOWER_SPEC.parser .. ",html")
 end)
 
-case("failed_add_loses_its_turn_unless_no_one_else_answered", function()
-  local add = maki.treesitter.language.add
-  maki.treesitter.language.add = function()
-    return nil, ADD_ERR
+case("lower_layer_error_is_kept_as_an_entry", function()
+  eq(answer(FAILING_PREFIX .. "html"), LOWER_ERR .. ",html")
+end)
+
+case("failed_add_is_an_error_entry", function()
+  eq(type(languages.entry(NO_GRAMMAR)), "string")
+end)
+
+case("every_route_has_a_row_that_loads", function()
+  local covered = {}
+  for sample, module in pairs(ROUTES) do
+    local file = indexer.file_of(sample)
+    eq(languages.lang_of(file), (module:gsub("%.", "_")), sample)
+    eq(type(require("languages." .. module)), "function", sample)
+    covered[languages.FILENAME_TO_LANG[file.name] and file.name or file.ext] = true
   end
-  local with_lower, alone = answer(LOWER_PREFIX .. UNLOADED_EXT), answer("a." .. UNLOADED_EXT)
-  maki.treesitter.language.add = add
-  eq(with_lower, LOWER_SPEC.parser)
-  eq(alone, indexer.LANGUAGES_SLOT .. ": " .. ADD_ERR)
-end)
-
-case("dropped_u_keeps_the_lower_answer", function()
-  eq(answer(NO_U_DIR .. LOWER_PREFIX .. "html"), LOWER_SPEC.parser)
-end)
-
-case("built_specs_are_frozen", function()
-  local specs = assert(indexer.resolve(routes, "a.html"))
-  assert(table.isfrozen(specs[1]), "html spec")
+  for _, routed in ipairs({ languages.EXT_TO_LANG, languages.FILENAME_TO_LANG }) do
+    for key in pairs(routed) do
+      assert(covered[key], "no ROUTES row for " .. key)
+    end
+  end
 end)

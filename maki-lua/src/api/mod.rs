@@ -38,23 +38,20 @@ use mlua::{Lua, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::options::PluginOpts;
-use crate::api::pack::PackDir;
 use crate::api::tool::{PendingRules, PendingTools};
 use crate::api::util::command::UiAction;
 use crate::plugin_permissions::{Permission, PluginReach, warn_invalid_net_hosts};
 use maki_providers::plugin::DeclAuthority;
 
 /// Who a `maki` global belongs to: the name everything it registers is filed
-/// under, whether that code shipped inside the binary, the slugs the trust
-/// layer granted this load to register, and the files it was loaded from,
-/// if any. One value, so a call site cannot hand over the name and forget the
-/// authority behind it.
+/// under, whether that code shipped inside the binary, and the slugs the trust
+/// layer granted this load to register. One value, so a call site cannot hand
+/// over the name and forget the authority behind it.
 #[derive(Clone)]
 pub(crate) struct Owner {
     pub name: Arc<str>,
     pub authority: DeclAuthority,
     pub granted_providers: Arc<[String]>,
-    pub dir: Option<PackDir>,
 }
 
 pub(crate) fn create_maki_global(
@@ -67,7 +64,6 @@ pub(crate) fn create_maki_global(
     opts: PluginOpts,
 ) -> LuaResult<Table> {
     let plugin = Arc::clone(&owner.name);
-    let pack_dir = owner.dir.clone();
     let maki = lua.create_table()?;
     let reach = &reach.owned_by(Arc::clone(&plugin));
     let permissions = reach.permissions();
@@ -98,7 +94,7 @@ pub(crate) fn create_maki_global(
     maki.set("log", log::create_log_table(lua, Arc::clone(&plugin))?)?;
     maki.set(
         "treesitter",
-        treesitter::create_treesitter_table(lua, permissions, pack_dir.clone())?,
+        treesitter::create_treesitter_table(lua, permissions)?,
     )?;
     maki.set("uv", uv::create_uv_table(lua, permissions)?)?;
     maki.set("base64", base64::create_base64_table(lua)?)?;
@@ -185,7 +181,7 @@ pub(crate) fn create_maki_global(
         keymap::create_keymap_table(lua, Arc::clone(&plugin), permissions.clone())?,
     )?;
     pack::add_packadd(lua, &maki)?;
-    maki.set("pack", pack::create_pack_read_table(lua, pack_dir)?)?;
+    maki.set("pack", pack::create_pack_read_table(lua)?)?;
 
     // `notify` sits on the metatable's `__index` rather than on the table
     // itself, because Lua only fires `__newindex` for keys missing from the

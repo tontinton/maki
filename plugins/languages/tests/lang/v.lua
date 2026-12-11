@@ -173,7 +173,7 @@ case("v_rejects_other_languages_and_parse_errors", function()
   }) do
     local result, err = helpers.index_source(src, "v")
     eq(result, nil)
-    eq(err, PARSE_ERROR)
+    eq(err, "v: " .. PARSE_ERROR)
   end
 end)
 

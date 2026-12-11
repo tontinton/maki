@@ -30,7 +30,7 @@ use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
     ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
 };
-use maki_lua::test_support::{fire_autocmd, runtime};
+use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
 use maki_lua::{
     INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, InitFiles, Interaction, KEY_WARNING,
     MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_NAME_WARNING, PERMISSION_SHAPE_ERR,
@@ -85,6 +85,13 @@ const FILE_WRITE_TOOLS_DRIFT: &str = "fs_write tool declarations drifted from FI
      register_tool declaration";
 const KAGI_KEY_ENV: &str = "KAGI_API_KEY";
 const MEMORY_RULES_DROPPED: &str = "memory pre-approved tools nobody had registered yet, so it must load after the plugins owning them";
+const MODULE_NOT_FOUND: &str = "module not found";
+const INDEX_PLUGIN: &str = "index";
+const INDEXER_MODULE: &str = "indexer";
+const LANGUAGES_MODULE: &str = "languages";
+const LIB_MODULE: &str = "maki.truncate";
+const LIB_MODULE_FILE: &str = "lua/maki/truncate.lua";
+const OWN_MODULE_MARK: &str = "the pack's own module";
 
 /// Lua tools cannot publish `ToolLive::Usage` (only the subagent relay does), so
 /// a native stub stands in for one.
@@ -1738,6 +1745,60 @@ assert(pkg.which == "flat", "expected pkg.lua to win, got " .. tostring(pkg.whic
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_plugin_file(&init_path).unwrap();
+}
+
+enum Requirer {
+    Bundled(&'static str),
+    Source,
+}
+
+/// A plugin reaches its own modules and `lib`, never another plugin's
+/// internals, which could change under it.
+#[test_case::test_case(Requirer::Bundled(INDEX_PLUGIN), INDEXER_MODULE, None ; "bundled_reaches_its_own")]
+#[test_case::test_case(Requirer::Bundled(INDEX_PLUGIN), LIB_MODULE, None ; "bundled_reaches_lib")]
+#[test_case::test_case(Requirer::Bundled(INDEX_PLUGIN), LANGUAGES_MODULE, Some(MODULE_NOT_FOUND) ; "bundled_misses_another_plugin")]
+#[test_case::test_case(Requirer::Source, LIB_MODULE, None ; "source_reaches_lib")]
+#[test_case::test_case(Requirer::Source, INDEXER_MODULE, Some(MODULE_NOT_FOUND) ; "source_misses_every_plugin")]
+fn require_is_isolated(requirer: Requirer, module: &str, expected_err: Option<&str>) {
+    let src = format!("assert(require({module:?}))");
+    let host = PluginHost::new(fresh_registry()).unwrap();
+
+    let result = match requirer {
+        Requirer::Bundled(name) => {
+            load_source_as_bundled(&host, name, &src, BundledLoad::default())
+        }
+        Requirer::Source => host.load_source("requirer", &src),
+    };
+
+    match expected_err {
+        None => result.unwrap(),
+        Some(expected) => {
+            let err = result.expect_err("the module loaded").to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+}
+
+/// A pack copied from a built-in plugin keeps its module layout, and must
+/// run its own copy rather than the bundled one.
+#[test]
+fn pack_module_wins_over_lib() {
+    let src = format!(
+        "assert(require({LIB_MODULE:?}) == {OWN_MODULE_MARK:?}, \"the bundled module won\")"
+    );
+    let pkg = package_dir(&[("main.lua", src.as_str())]);
+    let module = pkg.path().join(LIB_MODULE_FILE);
+    std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+    std::fs::write(module, format!("return {OWN_MODULE_MARK:?}")).unwrap();
+    let host = PluginHost::new(fresh_registry()).unwrap();
+
+    host.load_package(
+        "pack",
+        pkg.path(),
+        PluginPermissions::denied(),
+        Default::default(),
+    )
+    .unwrap();
 }
 
 /// A git repository can commit a symlink, so the lexical `..` check is not
@@ -5994,12 +6055,14 @@ const BASH_PARTIAL_CMD: &str = "printf '%s%s\\n' X Y && sleep 30";
 fn bash_finishes_without_waiting_for_highlighting(command: &str) {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(
+    load_source_as_bundled(
+        &host,
         "bash",
         &format!(
             "{BASH_PARKED_HIGHLIGHT_SRC}\n{}",
             include_str!("../../plugins/bash/init.lua")
         ),
+        BundledLoad::default(),
     )
     .unwrap();
     let (trigger, token) = CancelToken::new();

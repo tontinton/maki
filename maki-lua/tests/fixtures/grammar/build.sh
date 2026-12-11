@@ -4,6 +4,9 @@
 # The CLI is pinned to the `tree-sitter` crate version in Cargo.lock and fetches wasi-sdk itself.
 set -euo pipefail
 
+# A local wasi-sdk or binaryen would change the bytes.
+unset TREE_SITTER_WASI_SDK_PATH TREE_SITTER_BINARYEN_PATH
+
 ts=(npx --yes tree-sitter-cli@0.27.2)
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(cd "$here/../wasm" && pwd)

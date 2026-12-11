@@ -2,11 +2,13 @@ use std::fs;
 use std::sync::Arc;
 
 use maki_agent::tools::ToolRegistry;
-use maki_lua::test_support::load_source_as_bundled;
-use maki_lua::{PluginHost, PluginPermissions};
+use maki_lua::PluginHost;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
 use test_case::test_case;
 
 const LANGUAGES_PLUGIN: &str = "languages";
+/// The languages specs run on index's test helpers.
+const LANGUAGES_ALSO_REQUIRES: &[&str] = &["index"];
 const LANGUAGES_HARNESS: &str = r#"require("tests.harness")"#;
 const REPORT: &str = r#"require("maki.test_helpers").report()"#;
 const LANG_SPEC_DIR: &str = concat!(
@@ -29,9 +31,8 @@ const THIS_FILE: &str = include_str!("spec.rs");
 #[test_case("websearch", include_str!("../../plugins/websearch/tests/spec.lua") ; "websearch_plugin_spec")]
 #[test_case("write", include_str!("../../plugins/write/tests/spec.lua") ; "write_plugin_spec")]
 fn plugin_spec(name: &str, spec: &str) {
-    let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(&format!("{name}_spec"), spec)
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    load_source_as_bundled(&host, name, spec, BundledLoad::default())
         .unwrap_or_else(|e| panic!("{name} spec failed:\n{e}"));
 }
 
@@ -62,7 +63,10 @@ fn languages_plugin_spec(module: &str) {
         &host,
         LANGUAGES_PLUGIN,
         &source,
-        PluginPermissions::trusted(),
+        BundledLoad {
+            also_requires: LANGUAGES_ALSO_REQUIRES,
+            ..BundledLoad::default()
+        },
     )
     .unwrap_or_else(|e| panic!("{LANGUAGES_PLUGIN} {module} spec failed:\n{e}"));
 }

@@ -19,7 +19,9 @@ use maki_agent::{
     AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
 };
-use maki_lua::test_support::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK, runtime};
+use maki_lua::test_support::{
+    BundledLoad, FAILED, ONE_TOOL, RUNNING, TOOL_MARK, load_source_as_bundled, runtime,
+};
 use maki_lua::{MoveOutcome, PluginError, PluginHost};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
@@ -30,8 +32,8 @@ use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+const TASK_PLUGIN: &str = "task";
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
-const TASK_RUNNER_SRC: &str = include_str!("../../plugins/task/runner.lua");
 
 // Mirrors of the plugin's error contracts and policy numbers.
 const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
@@ -377,25 +379,15 @@ fn try_load_task_host_with_opts(
         .replace("@SESSION_ERROR_SCENARIO@", SCENARIO_SESSION_ERROR)
         .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
         .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR);
-    let source = format!(
-        r#"{prelude}
-local builtin_require = require
-local runner
-local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
-{TASK_RUNNER_SRC}
-      end)()
-    end
-    return runner
-  end
-  return builtin_require(name)
-end
-{TASK_PLUGIN_SRC}
-"#
-    );
-    host.load_source_with_opts("task_policy", &source, opts)?;
+    load_source_as_bundled(
+        &host,
+        TASK_PLUGIN,
+        &format!("{prelude}\n{TASK_PLUGIN_SRC}"),
+        BundledLoad {
+            opts,
+            ..BundledLoad::default()
+        },
+    )?;
     Ok((reg, host))
 }
 
@@ -944,7 +936,6 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
 /// The card only paints on a real prompt, so these tests run the real session
 /// API and stub only the model. A subagent dispatches through the process-wide
 /// registry, so its tool has to live there.
-const LIVE_TASK_PLUGIN: &str = "task_policy_live";
 const PEEK_PLUGIN: &str = "task_policy_peek";
 const PEEK_TOOL: &str = "peek";
 const PEEK_PREFIX: &str = "looked at ";
@@ -990,19 +981,6 @@ fn peek_src() -> String {
 fn live_task_source() -> String {
     format!(
         r#"
-local builtin_require = require
-local runner
-local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
-{TASK_RUNNER_SRC}
-      end)()
-    end
-    return runner
-  end
-  return builtin_require(name)
-end
 maki.agent.resolve_model = function() return {{}} end
 {TASK_PLUGIN_SRC}
 "#
@@ -1012,8 +990,13 @@ maki.agent.resolve_model = function() return {{}} end
 fn load_live_host() -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::clone(ToolRegistry::global_arc());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(LIVE_TASK_PLUGIN, &live_task_source())
-        .unwrap();
+    load_source_as_bundled(
+        &host,
+        TASK_PLUGIN,
+        &live_task_source(),
+        BundledLoad::default(),
+    )
+    .unwrap();
     host.load_source(PEEK_PLUGIN, &peek_src()).unwrap();
     (reg, host)
 }

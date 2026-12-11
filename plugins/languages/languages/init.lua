@@ -2,9 +2,7 @@
 -- Each grammar loads the first time index needs its language.
 
 local SPEC_VERSION = 1
-local GRAMMAR_FMT = "grammars/%s.wasm.zst"
 local BAZEL_PARSER = "starlark"
-local NO_U_WARN = "languages: a layer above index.languages dropped U, so the built-in languages sit out"
 
 local EXT_TO_LANG = {
   gleam = "gleam",
@@ -48,77 +46,59 @@ local FILENAME_TO_LANG = {
   ["Makefile"] = "make",
 }
 
--- One table per language, because index compiles a query once per spec table.
-local SPECS = {}
-local warned_no_u = false
+local FACTORIES = {}
 
 local function lang_of(file)
   return FILENAME_TO_LANG[file.name] or EXT_TO_LANG[file.ext]
 end
 
--- The slot hands every layer the cached spec itself, so freezing it keeps
--- one pack from quietly changing what the others see.
-local function freeze_deep(t)
-  table.freeze(t)
-  for _, value in pairs(t) do
-    if type(value) == "table" and not table.isfrozen(value) then
-      freeze_deep(value)
-    end
-  end
-  return t
-end
-
--- The layer only passes values of the routing tables above, and each of them
--- has a grammar and a module.
-local function spec(lang, U)
-  if SPECS[lang] then
-    return SPECS[lang]
-  end
-  -- The three Bazel file kinds share one parser but each has its own spec.
+-- The three Bazel file kinds share one parser but each has its own spec.
+local function parser_and_module(lang)
   local bazel_kind = lang:match("^bazel_(.+)$")
-  local parser = bazel_kind and BAZEL_PARSER or lang
-  local ok, err = maki.treesitter.language.add(parser, {
-    path = assert(maki.pack.path(GRAMMAR_FMT:format(parser))),
-  })
-  if not ok then
-    return nil, err
+  if bazel_kind then
+    return BAZEL_PARSER, "languages.bazel." .. bazel_kind
   end
-  local built = require(bazel_kind and ("languages.bazel." .. bazel_kind) or ("languages." .. lang))(U)
-  built.version, built.parser = SPEC_VERSION, parser
-  SPECS[lang] = freeze_deep(built)
-  return built
+  return lang, "languages." .. lang
 end
 
--- Appends after the lower layers' specs, so a spec from the user's init.lua
--- that answers the same file comes first and wins when it parses cleanly.
--- A failed add only loses its turn, unless no one else answered.
-local function layer(prev, file, U)
-  local specs, err = prev(file, U)
+-- Index builds a spec once per factory, so each language keeps one.
+local function factory(lang)
+  if not FACTORIES[lang] then
+    local parser, module = parser_and_module(lang)
+    FACTORIES[lang] = function(U)
+      local spec = require(module)(U)
+      spec.version, spec.parser = SPEC_VERSION, parser
+      return spec
+    end
+  end
+  return FACTORIES[lang]
+end
+
+-- The factory for {lang} once its grammar is loaded, or why it could not be.
+local function entry(lang)
+  local ok, err = maki.treesitter.language.add((parser_and_module(lang)))
+  if not ok then
+    return err
+  end
+  return factory(lang)
+end
+
+-- Appends after the lower layers' entries, so a spec from the user's init.lua
+-- for the same file goes first and wins when it indexes cleanly.
+local function layer(prev, file)
+  local specs, err = prev(file)
+  specs = specs or { err }
   local lang = lang_of(file)
-  if not lang or (specs == nil and err ~= nil) then
-    return specs, err
+  if lang then
+    table.insert(specs, entry(lang))
   end
-  if U == nil then
-    if not warned_no_u then
-      warned_no_u = true
-      maki.log.warn(NO_U_WARN)
-    end
-    return specs
-  end
-  local found, add_err = spec(lang, U)
-  if not found then
-    if specs and #specs > 0 then
-      return specs
-    end
-    return nil, add_err
-  end
-  -- A lower layer may hand back a list it keeps, so never append to it.
-  local merged = table.clone(specs or {})
-  table.insert(merged, found)
-  return merged
+  return specs
 end
 
 return {
   layer = layer,
-  spec = spec,
+  entry = entry,
+  lang_of = lang_of,
+  EXT_TO_LANG = EXT_TO_LANG,
+  FILENAME_TO_LANG = FILENAME_TO_LANG,
 }

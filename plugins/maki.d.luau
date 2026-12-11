@@ -136,7 +136,6 @@ declare maki: {
   pack: {
     add: @checked (specs: any, opts: any) -> (),
     get: @checked (names: any, opts: any) -> (any, string?),
-    path: @checked (rel: string) -> (string?, string?),
   },
   plan: {
     read: @checked (opts: any) -> (any, string?),

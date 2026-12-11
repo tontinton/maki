@@ -10,7 +10,8 @@ local M = {}
 local spec_of
 
 -- Lets another plugin run these per-language tests on its own specs. `idx`
--- then takes each spec from {fn}(lang) instead of index's own.
+-- then indexes with {fn}(lang), which returns one item of an index.languages
+-- answer, instead of index's own spec.
 function M.use_specs(fn)
   spec_of = fn
 end
@@ -19,11 +20,7 @@ function M.index_source(source, lang)
   if not spec_of then
     return indexer.index_source(source, lang)
   end
-  local spec, err = spec_of(lang)
-  if not spec then
-    return nil, err
-  end
-  return indexer.index_specs(source, { spec })
+  return indexer.index_specs(source, { spec_of(lang) })
 end
 
 function M.idx(source, lang)

@@ -397,8 +397,8 @@ print(maki.json.encode(t)) -- {"a":null}
 
 Declare global packages and inspect package state.
 
-`add` is available only in the global `init.lua`. `get` and `path` are
-read-only and are available in project config and packages.
+`add` is available only in the global `init.lua`. `get` is read-only
+and is available in project config and packages.
 
 ---
 
@@ -444,35 +444,6 @@ not yield, like a `table.sort` comparator or a metamethod.
 
 **Returns:** (`table?`, `string?`) Package records with `spec`, `path`, `rev`, and
   `active`, or nil plus an error when the pack lockfile cannot be read.
-
----
-
-### `maki.pack.path()` {#maki-pack-path}
-
-```lua
-maki.pack.path({rel})
-```
-
-Resolves {rel} against the directory this plugin was loaded from, so a
-package can name its own files, like a grammar for
-`maki.treesitter.language.add`. The file does not have to exist.
-
-A built-in plugin has no directory on disk, so it gets a `builtin:` path
-that only `maki.treesitter.language.add` opens.
-
-**Parameters:**
-
-- `{rel}` (`string`) Path inside the package, e.g. `"grammars/haskell.wasm"`.
-
-**Returns:** (`string|nil`, `string|nil`) A path for `maki.treesitter.language.add`
-  (absolute on disk, `builtin:` in a built-in plugin), or nil and an error
-  when this plugin has no directory or {rel} is absolute or contains `..`.
-
-**Example:**
-
-```lua
-local grammar = assert(maki.pack.path("grammars/haskell.wasm"))
-```
 
 
 ## maki.api {#maki-api}
@@ -6763,26 +6734,32 @@ maki.treesitter.language.add({lang}, {opts?})
 
 Registers {lang} for use with tree-sitter, like `vim.treesitter.language.add`.
 
-Without `path` it checks that {lang} is available. A language compiled
-into maki or already loaded is. So is one an enabled built-in plugin
-ships a grammar for, which this loads the way that plugin would, with no
-permission needed. With `path` it loads a Wasm grammar (built with
-`tree-sitter build --wasm`) under {lang}, so `get_parser` and queries can
-use it. The first add of a Wasm grammar compiles it and yields while it
-does, so call it where Lua can wait. Parsing with a Wasm grammar yields
+Without `path`, it makes {lang} available by name. A language compiled
+into maki, or one already added this session, is ready at once.
+Otherwise it looks for `parser/{lang}.wasm`, then
+`parser/{lang}.wasm.zst`, in each enabled built-in plugin and then in
+each package, in load order, and loads the first one it finds. A grammar
+from a package needs that package to hold `run`.
+
+With `path`, it loads that Wasm grammar (built with
+`tree-sitter build --wasm`) under {lang}, and the calling plugin needs
+`run`. A compiled-in language cannot be replaced, and neither can one an
+enabled built-in plugin ships. Disable that plugin to use your own
+grammar.
+
+A name stays bound to the first grammar it loaded until `/reload`. A
+failed add binds nothing, so you can fix the file and add it again.
+`init.lua` runs before the built-in plugins register their grammars. A
+name it adds from a path at the top level stays its own. A top-level add
+by name, like `add("html")`, answers not found there, so call it lazily,
+once the plugins have loaded.
+
+The first add of a Wasm grammar compiles it and yields while it does, so
+call it lazily, where Lua can wait. Parsing with a Wasm grammar yields
 too.
 
-A grammar inside this plugin (see `maki.pack.path`) needs no permission.
-Anywhere else, including through a symlink that leads out of the
-plugin's directory, it needs `fs_read`. Without it, a missing file is
-denied too.
-
-A compiled-in language cannot be replaced. The name of a grammar a
-built-in plugin ships is reserved for that plugin while it is enabled, so
-no other plugin can add it from a path. Disable the built-in plugin to
-ship your own grammar under that name. A name stays bound to the first
-file it was loaded from, and the outcome of that load, success or
-failure, stands until restart.
+A grammar is native code. A broken or hostile one can crash maki or read
+its memory, so only add grammars you trust.
 
 **Parameters:**
 
@@ -6797,15 +6774,16 @@ failure, stands until restart.
 
 
 **Returns:** (`boolean?`, `string?`) `true`, or nil plus an error if {lang} is
-  unknown or its grammar fails to load. Raises when the grammar needs
-  `fs_read` and the plugin lacks it.
+  unknown, its package lacks `run`, or its grammar fails to load. Raises
+  when `path` is given and the plugin lacks `run`.
 
 **Example:**
 
 ```lua
 if not maki.treesitter.language.add("lua") then return end
-local ok, err = maki.treesitter.language.add("haskell", {
-  path = assert(maki.pack.path("grammars/haskell.wasm")),
+local ok, err = maki.treesitter.language.add("haskell")
+ok, err = maki.treesitter.language.add("elm", {
+  path = "/opt/grammars/elm.wasm",
 })
 ```
 
@@ -6926,6 +6904,10 @@ maki.treesitter.query.parse({lang}, {query})
 
 Compiles a tree-sitter query string for {lang}.
 Throws if the language is unknown or the query has a syntax error.
+
+A big query can take seconds to compile, so where Lua can wait the
+compile runs off the Lua thread and yields. Where it can't, like in a
+`table.sort` comparator, it compiles in place.
 
 **Parameters:**
 

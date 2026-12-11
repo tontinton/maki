@@ -1,13 +1,15 @@
 use std::collections::HashMap;
+use std::convert::identity;
 use std::sync::Arc;
 
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
-use mlua::{Lua, LuaString, MultiValue, Value as LuaValue};
+use mlua::{Lua, LuaString, MultiValue, Value as LuaValue, ffi};
 use regex::{Error as RegexError, Regex};
 use tree_sitter::{Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
 use crate::api::util::convert::TableExt;
 use crate::docs::{FnDoc, ParamDoc};
+use crate::grammar::{WORKER_LOST_ERR, spawn_grammar_thread};
 use crate::language::Language;
 
 use super::node::LuaNode;
@@ -147,18 +149,43 @@ lua_class! {
 /// Compiles a tree-sitter query string for {lang}.
 /// Throws if the language is unknown or the query has a syntax error.
 ///
+/// A big query can take seconds to compile, so where Lua can wait the
+/// compile runs off the Lua thread and yields. Where it can't, like in a
+/// `table.sort` comparator, it compiles in place.
+///
 /// @param lang string Language name, e.g. `"lua"`.
 /// @param query string Tree-sitter S-expression query.
 /// @return (Query) Compiled query object.
 /// @example
 /// local q = maki.treesitter.query.parse("lua", "(identifier) @id")
 #[lua_fn]
-fn parse(_lua: &Lua, lang: String, query: String) -> mlua::Result<LuaQuery> {
-    let registered = Language::get(&lang)
+async fn parse(lua: Lua, lang: String, query: String) -> mlua::Result<LuaQuery> {
+    let registered = Language::get(&lua, &lang)
         .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?;
-    let q = Query::new(registered.ts(), &query)
-        .map_err(|e| mlua::Error::runtime(format!("query parse error: {e}")))?;
+    let compile =
+        move || Query::new(registered.ts(), &query).map_err(|e| format!("query parse error: {e}"));
+    let q = off_lua_thread(&lua, compile)
+        .await
+        .map_err(mlua::Error::runtime)?;
     Ok(LuaQuery { inner: Arc::new(q) })
+}
+
+/// Runs {work} on its own thread while the calling Lua code yields, or in
+/// place when that code can't yield.
+async fn off_lua_thread<T: Send + 'static>(
+    lua: &Lua,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    // SAFETY: this runs in the first poll, inside the call, so the state is
+    // the live thread that called, and the check only reads it.
+    let can_yield = lua.exec_raw_lua(|raw| unsafe { ffi::lua_isyieldable(raw.state()) } != 0);
+    if !can_yield {
+        return work();
+    }
+    spawn_grammar_thread(work, identity)?
+        .await
+        .map_err(|_| WORKER_LOST_ERR.to_owned())?
+        .and_then(identity)
 }
 
 /// Looks up a named built-in query for {lang} (not yet implemented, always returns nil).
@@ -618,5 +645,87 @@ fn lua_to_usize(v: LuaValue) -> Option<usize> {
         LuaValue::Integer(n) => Some(n as usize),
         LuaValue::Number(n) => Some(n as usize),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use futures::poll;
+    use mlua::Lua;
+
+    use super::off_lua_thread;
+    use crate::grammar::GRAMMAR_THREAD_NAME;
+
+    /// Only bounds a broken build that runs the work in place, where nothing
+    /// would ever open the gate.
+    const GATE_LIMIT: Duration = Duration::from_secs(10);
+    const GATE_NEVER_OPENED: &str = "the gate never opened";
+
+    /// A host whose `work()` waits for the gate, then answers the name of the
+    /// thread it ran on.
+    fn gated_host() -> (Lua, Sender<()>) {
+        let lua = Lua::new();
+        let (open, gate) = mpsc::channel();
+        let gate: Arc<Mutex<Receiver<()>>> = Arc::new(Mutex::new(gate));
+        let work = lua
+            .create_async_function(move |lua, ()| {
+                let gate = Arc::clone(&gate);
+                async move {
+                    let work = move || {
+                        gate.lock()
+                            .unwrap()
+                            .recv_timeout(GATE_LIMIT)
+                            .map_err(|_| GATE_NEVER_OPENED.to_owned())?;
+                        Ok(thread::current().name().map(str::to_owned))
+                    };
+                    off_lua_thread(&lua, work)
+                        .await
+                        .map_err(mlua::Error::runtime)
+                }
+            })
+            .unwrap();
+        lua.globals().set("work", work).unwrap();
+        (lua, open)
+    }
+
+    #[tokio::test]
+    async fn slow_work_leaves_the_lua_thread_free() {
+        let (lua, open) = gated_host();
+        let call = lua.load("return work()").into_function().unwrap();
+        let mut working = Box::pin(call.call_async::<Option<String>>(()));
+        assert!(poll!(&mut working).is_pending());
+
+        assert_eq!(lua.load("return 1 + 1").eval::<i64>().unwrap(), 2);
+
+        open.send(()).unwrap();
+        assert_eq!(working.await.unwrap().as_deref(), Some(GRAMMAR_THREAD_NAME));
+    }
+
+    #[tokio::test]
+    async fn work_where_lua_cannot_yield_runs_in_place() {
+        let (lua, open) = gated_host();
+        open.send(()).unwrap();
+        let ran_on: Option<String> = lua
+            .load(
+                r#"
+                local ran_on
+                table.sort({ 2, 1 }, function(a, b)
+                  ran_on = work()
+                  return a < b
+                end)
+                return ran_on
+                "#,
+            )
+            .into_function()
+            .unwrap()
+            .call_async(())
+            .await
+            .unwrap();
+        assert_eq!(ran_on.as_deref(), thread::current().name());
     }
 }
