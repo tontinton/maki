@@ -1643,6 +1643,25 @@ fn generations_sealed_at(sub_archive: &Path, sealed_at: u64) -> Vec<u64> {
     generations
 }
 
+/// The newest generation one task's archive holds, whatever seal parked it: the
+/// highest numeric stem. A task is filed at the time of the seal that moved its
+/// bytes, which is not the seal of the window it belongs to when a later save is
+/// the one that retired it, so that window's own time matches nothing and this is
+/// all the archive has left to answer with.
+fn newest_generation(sub_archive: &Path) -> Option<u64> {
+    let entries = fs::read_dir(sub_archive).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !is_jsonl(&path) {
+                return None;
+            }
+            path.file_stem()?.to_str()?.parse().ok()
+        })
+        .max()
+}
+
 /// An archive written before the sidecar existed answers `Unknown` and the
 /// time its file was last written, which is the closest thing to a seal time
 /// it still holds.
@@ -4107,22 +4126,26 @@ where
         load_session_at(&path).map(Some)
     }
 
-    /// One task's transcript as the seal of window `seq` left it, read out of
+    /// One task's transcript as cold storage holds it for window `seq`, read out of
     /// `archive/<id>/subagents/<stem>/<gen>.jsonl` on request. Nothing else reads
     /// those bytes: a session load never looks in the archive, which is what keeps
     /// cold storage from being a load-time hazard.
     ///
-    /// A window answers with the generation it sealed and with nothing else the
-    /// task went through. One save stamps the window and every transcript it parks
-    /// with the same [`ArchiveMeta::sealed_at`], so the two sidecars are the join,
-    /// and a task is sealed at most once per save, so a window has one match.
-    /// Seals are timed to the second, so two saves inside one second share the
-    /// generations that instant parked, and a task sealed by both answers with the
-    /// newer, which is the later save.
+    /// A window answers with the generation it sealed, and with the newest copy the
+    /// archive holds when its own seal left no copy of the task. One save stamps the
+    /// window and every transcript it parks with the same
+    /// [`ArchiveMeta::sealed_at`], so the two sidecars are the join, and a task is
+    /// sealed at most once per save, so a window has one match. Seals are timed to
+    /// the second, so two saves inside one second share the generations that instant
+    /// parked, and a task sealed by both answers with the newer, which is the later
+    /// save. The join covers a task the same seal retired; one that outlived its own
+    /// window is filed at whichever later seal moved its bytes, so the window it
+    /// belongs to matches nothing and the newest copy stands in for one it cannot
+    /// name.
     ///
-    /// Cold storage answers for what it holds and nothing else: a window that
-    /// sealed no transcript for the task, a file that is gone or one whose lines no
-    /// longer parse all read as empty, so this never fails a caller.
+    /// Cold storage answers for what it holds and nothing else: a task the archive
+    /// never got, a file that is gone or one whose lines no longer parse all read as
+    /// empty, so this never fails a caller.
     pub fn archive_subagent(id: MakiId, seq: u64, tool_use_id: &str, dir: &StateDir) -> Vec<M> {
         Self::archive_subagent_in(id, seq, tool_use_id, &dir.path().join(SESSIONS_DIR))
     }
@@ -4134,11 +4157,12 @@ where
             return Vec::new();
         }
         let sub_archive = sub_archive_dir(&archive_dir, tool_use_id);
-        let Some(generation) =
-            generations_sealed_at(&sub_archive, read_archive_meta(&window).sealed_at)
-                .last()
-                .copied()
-        else {
+        let sealed_at = read_archive_meta(&window).sealed_at;
+        let generation = generations_sealed_at(&sub_archive, sealed_at)
+            .last()
+            .copied()
+            .or_else(|| newest_generation(&sub_archive));
+        let Some(generation) = generation else {
             return Vec::new();
         };
         let (messages, _) = load_sub_file::<M, T>(&sub_archive.join(format!("{generation}.jsonl")));
@@ -4396,6 +4420,7 @@ mod tests {
     /// sidecars and not by how fast two saves ran.
     const FIRST_SEAL: u64 = 1_700_000_000;
     const SECOND_SEAL: u64 = FIRST_SEAL + 60;
+    const THIRD_SEAL: u64 = SECOND_SEAL + 60;
     const ALL_RECORDED: usize = usize::MAX;
     const FRAME_TAG: &str = r#""t":"frame""#;
     const FRAME_SYSTEM: &str = "system";
@@ -5695,9 +5720,11 @@ mod tests {
         );
     }
 
-    /// Two windows, each sealing a different task, each reading its own bytes and
-    /// not the other's. The seal times are pinned, so this says what the join is
-    /// and not how fast two saves happened to run.
+    /// Two windows, each sealing a different task. Each reads the generation its own
+    /// seal parked by its own sidecar time, and a task it did not seal reads back the
+    /// newest copy the archive holds of it, whichever seal parked that one. The seal
+    /// times are pinned, so this says what the join is and not how fast two saves
+    /// happened to run.
     #[test]
     fn each_window_reads_the_generation_it_sealed() {
         let tmp = TempDir::new().unwrap();
@@ -5724,14 +5751,83 @@ mod tests {
 
         assert_eq!(
             TestSession::archive_subagent_in(session.id, 1, "task-1", dir),
-            vec![user_message("first work")]
+            vec![user_message("first work")],
+            "the window joins its own seal time to the copy it parked"
         );
-        assert!(TestSession::archive_subagent_in(session.id, 1, "task-2", dir).is_empty());
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 1, "task-2", dir),
+            vec![user_message("second work")],
+            "task-2 outlived this window, so the newest copy answers for it"
+        );
+        assert!(
+            TestSession::archive_subagent_in(session.id, 1, "task-none", dir).is_empty(),
+            "a task the archive never got has no newest copy to fall back to"
+        );
         assert_eq!(
             TestSession::archive_subagent_in(session.id, 2, "task-2", dir),
-            vec![user_message("second work")]
+            vec![user_message("second work")],
+            "the later window matches its own seal exactly"
         );
-        assert!(TestSession::archive_subagent_in(session.id, 2, "task-1", dir).is_empty());
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 2, "task-1", dir),
+            vec![user_message("first work")],
+            "and a task an earlier seal parked answers with that copy as its newest"
+        );
+    }
+
+    /// The gap a window's own seal time cannot bridge: a task that outlived the
+    /// window that spawned it is filed by whichever later seal moved its bytes, so
+    /// the spawning window matches nothing and answers with the newest copy the
+    /// archive holds. Newest is the highest generation, not the older one the task's
+    /// own rotation left behind, and it is the same copy the sealing window reads by
+    /// its own time.
+    #[test]
+    fn a_window_reads_the_newest_copy_of_a_task_a_later_seal_parked() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("gen 0")]);
+        session.set_subagents(vec![subagent_row("task-1", "worker")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        // A window whose turns still name the task parks no copy of it, so the
+        // archive holds nothing stamped with this window's seal time.
+        session.replace_messages(vec![user_message("summary"), tool_message("task-1")]);
+        session.updated_at = FIRST_SEAL;
+        claim.persist(&mut session).unwrap();
+
+        session.set_subagent_messages("task-1".into(), vec![user_message("gen 1")]);
+        session.updated_at = SECOND_SEAL;
+        claim.persist(&mut session).unwrap();
+
+        session.replace_messages(vec![user_message("last summary")]);
+        session.updated_at = THIRD_SEAL;
+        claim.persist(&mut session).unwrap();
+
+        let gens = sub_archive_dir(&archive_dir_for(dir, session.id), "task-1");
+        assert_eq!(
+            fs::read_to_string(gens.join("1.jsonl")).unwrap(),
+            sub_transcript(&[user_message("gen 0")]),
+            "the task's own rotation left an older copy"
+        );
+        assert_eq!(
+            fs::read_to_string(gens.join("2.jsonl")).unwrap(),
+            sub_transcript(&[user_message("gen 1")]),
+            "and the later seal moved the live one after it"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 1, "task-1", dir),
+            vec![user_message("gen 1")],
+            "the spawning window answers with the newest copy"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 2, "task-1", dir),
+            vec![user_message("gen 1")],
+            "which is the copy the sealing window matches by its own time"
+        );
     }
 
     /// A rewind seals the transcripts its cut orphaned the way a compaction

@@ -642,12 +642,13 @@ async fn windows(
 ///
 /// An archived window answers with the transcripts its own seal parked in
 /// `archive/<id>/subagents/`: asking for window `N` reads back the generation
-/// that window sealed, and nothing else the task went through. Those files are
-/// read only here, so a window that sealed no transcript for a task, an archive
-/// older than its bytes or one whose lines no longer parse all answer with an
-/// empty `messages` rather than an error. The rows survive to say which tasks the
-/// window ran, and `maki.session.messages({window})` still reads that window's
-/// turns from its own archived log.
+/// that window sealed, and, when a later seal is the one that parked the task's
+/// bytes, its newest archived copy. Those files are read only here, so a task
+/// the archive never got, an archive older than its bytes or one whose lines no
+/// longer parse all answer with an empty `messages` rather than an error. The
+/// rows survive to say which tasks the window ran, and
+/// `maki.session.messages({window})` still reads that window's turns from its
+/// own archived log.
 ///
 /// A live window answers with an empty `messages` for a task its own seal
 /// retired: the row is there, `sealed` is true and the payload is cold, which is
