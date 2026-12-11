@@ -360,9 +360,13 @@ impl AgentLoop {
     }
 
     async fn reload_instructions(&mut self) {
-        let cwd = self.vars.apply("{cwd}").into_owned();
+        let host_cwd = self.vars.apply("{cwd}").into_owned();
+        let display_cwd = self.sandbox_cwd();
         let config = self.seed.config.instructions.clone();
-        self.instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
+        self.instructions = blocking(move || {
+            agent::load_instructions_display(&host_cwd, &config, display_cwd.as_deref())
+        })
+        .await;
         // Background sessions started from the seed read its list, so it has
         // to follow every reload, the startup one included.
         self.seed
