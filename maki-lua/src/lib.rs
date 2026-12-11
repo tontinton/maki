@@ -2,6 +2,7 @@ pub mod agent_autocmd;
 mod api;
 mod background;
 pub mod chunks;
+mod compact;
 pub mod docs;
 pub mod docs_render;
 mod error;

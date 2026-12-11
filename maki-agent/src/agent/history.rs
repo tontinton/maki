@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use arc_swap::ArcSwap;
-use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, Role};
+use maki_providers::{CompactionMark, ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, Role};
 use maki_storage::auth::now_millis;
 use maki_storage::frame::{LiveFacts, StoredFrame};
 use maki_storage::id::MakiId;
@@ -11,7 +11,7 @@ use serde_json::Value;
 use strum::Display;
 use tracing::warn;
 
-use super::frame::LiveFrame;
+use super::frame::{LiveFrame, NewFrame};
 use crate::InputSource;
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::session::SessionHeader;
@@ -199,6 +199,18 @@ impl History {
         ))
     }
 
+    /// The head the last compaction wrote, read off its mark: the first
+    /// marked message sits at `len - 1`. `None` when no mark is there, or it
+    /// no longer sits where its `len` says, as after a cut inside the head.
+    pub(crate) fn previous(&self) -> Option<CompactionMark> {
+        let (at, mark) = self
+            .as_slice()
+            .iter()
+            .enumerate()
+            .find_map(|(at, m)| Some((at, m.compaction.as_ref()?)))?;
+        (at + 1 == mark.len).then(|| mark.clone())
+    }
+
     pub(crate) fn adopt_frame(&mut self, live: LiveFrame) {
         self.live = Some(live);
         self.publish();
@@ -215,22 +227,23 @@ impl History {
         }
     }
 
-    pub(crate) fn set_frame(&mut self, stored: StoredFrame, live: LiveFrame) {
-        self.live = Some(live);
-        self.snapshot.frame = Some(Arc::new(stored));
+    pub(crate) fn set_frame(&mut self, frame: NewFrame) {
+        self.live = Some(frame.live);
+        self.snapshot.frame = Some(Arc::new(frame.stored));
         self.unsaved = true;
         self.publish();
     }
 
-    /// For compaction. Once the old messages are summarized, the old prefix
-    /// has nothing left worth keeping, so the next request builds a fresh one.
-    /// Context updates go too: they were changes against the old prompt, and
-    /// the fresh one states them, or they are told again before the next
-    /// request.
-    pub(crate) fn restart(&mut self, mut messages: Vec<Message>) {
+    /// For compaction: installs the rewritten transcript and its new `frame`
+    /// in one step and publishes once, so no reader, and no failure after it,
+    /// ever sees a transcript without a frame. Context updates go: they were
+    /// changes against the old prompt, which the new one states in full.
+    /// Thinking is unbound, as signatures belong to the old prefix.
+    pub(crate) fn restart(&mut self, mut messages: Vec<Message>, frame: NewFrame) {
         messages.retain(|m| !m.is_context_update());
-        self.live = None;
-        self.snapshot.frame = None;
+        unbind_thinking(&mut messages);
+        self.live = Some(frame.live);
+        self.snapshot.frame = Some(Arc::new(frame.stored));
         self.replace(messages);
     }
 
@@ -597,7 +610,7 @@ pub(crate) fn sanitize_cancelled_history(
 
 #[cfg(test)]
 mod tests {
-    use maki_providers::{ContentBlock, Message, Role};
+    use maki_providers::{CompactionMark, ContentBlock, Message, Role};
     use test_case::test_case;
 
     use super::*;
@@ -607,6 +620,9 @@ mod tests {
     const GO: &str = "go";
     const SIGNATURE: &str = "sig";
     const UNKNOWN_BLOCK_TYPE: &str = "server_tool_use";
+    const LAYER_PLUGIN: &str = "condenser";
+    const COMPACTION_FIELD: &str = "compaction";
+    const HEAD_LEN: usize = 2;
 
     #[track_caller]
     fn assert_ends_with_cancel_marker(history: &History) {
@@ -1213,5 +1229,49 @@ mod tests {
         assert_ne!(snap.epoch, epoch);
         assert_eq!(snap.messages.len(), 1);
         assert_eq!(snap.messages[0].user_text(), Some(SECOND));
+    }
+
+    fn export_and_import(messages: &mut Vec<Message>) {
+        let exported = serde_json::to_value(&*messages).unwrap();
+        *messages = serde_json::from_value(exported).unwrap();
+    }
+
+    fn dropped_by_an_older_build(messages: &mut Vec<Message>) {
+        let mut exported = serde_json::to_value(&*messages).unwrap();
+        for message in exported.as_array_mut().unwrap() {
+            message.as_object_mut().unwrap().remove(COMPACTION_FIELD);
+        }
+        *messages = serde_json::from_value(exported).unwrap();
+    }
+
+    /// The head travels with the transcript, and anything that moved or lost
+    /// its last message reads as no head rather than a wrong one.
+    #[test_case(|_: &mut Vec<Message>| {}, true ; "after_compaction")]
+    #[test_case(|m: &mut Vec<Message>| m.truncate(HEAD_LEN - 1), false ; "truncated_inside_head")]
+    #[test_case(|m: &mut Vec<Message>| m.truncate(HEAD_LEN), true ; "truncated_after_head")]
+    #[test_case(|m: &mut Vec<Message>| m[0] = make_tool_result_msg(&["orphan"]), false ; "sanitize_drops_head_message")]
+    #[test_case(export_and_import, true ; "export_import_round_trip")]
+    #[test_case(dropped_by_an_older_build, false ; "older_build_dropped_field")]
+    fn previous_lives_on_the_messages(change: fn(&mut Vec<Message>), kept: bool) {
+        let head_end = Message {
+            compaction: Some(CompactionMark {
+                len: HEAD_LEN,
+                plugin: Some(LAYER_PLUGIN.into()),
+            }),
+            ..Message::user(SECOND.into())
+        };
+        let mut messages = vec![
+            Message::user(FIRST.into()),
+            head_end,
+            Message::user(GO.into()),
+        ];
+
+        change(&mut messages);
+
+        let expected = kept.then(|| CompactionMark {
+            len: HEAD_LEN,
+            plugin: Some(LAYER_PLUGIN.into()),
+        });
+        assert_eq!(History::restored(messages).previous(), expected);
     }
 }

@@ -68,6 +68,10 @@ pub enum HostEvent<'a> {
         context_size_after: u32,
         context_window: u32,
         summary: &'a str,
+        /// The plugin whose `agent.compact` layer wrote the result, absent
+        /// for maki's own.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plugin: Option<&'a str>,
     },
     TurnEnd {
         reason: &'static str,
@@ -222,6 +226,7 @@ impl HostEventKind {
                     "context_size_before",
                     "context_size_after",
                     "context_window",
+                    "plugin",
                 ],
             ),
             Self::TurnEnd => (
@@ -325,12 +330,14 @@ pub fn host_event_for<'a>(
             context_size_after,
             context_window,
             summary,
+            plugin,
             ..
         } => Some(HostEvent::CompactionDone {
             context_size_before: *context_size_before,
             context_size_after: *context_size_after,
             context_window: *context_window,
             summary,
+            plugin: plugin.as_deref(),
         }),
         AgentEvent::Done {
             reason,
@@ -470,6 +477,7 @@ mod tests {
                 context_window: 200_000,
                 summary: String::new(),
                 duration_ms: 0,
+                plugin: None,
             },
             done(DoneReason::EndTurn),
             AgentEvent::Error {
@@ -569,6 +577,7 @@ mod tests {
                 context_size_after: 0,
                 context_window: 0,
                 summary: SAMPLE_TEXT,
+                plugin: Some(SAMPLE_TEXT),
             },
             HostEventKind::TurnEnd => HostEvent::TurnEnd {
                 reason: SAMPLE_TEXT,

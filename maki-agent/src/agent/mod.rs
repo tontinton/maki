@@ -17,7 +17,10 @@ pub use history::{
     USER_CANCEL_MARKER, close_dangling_tool_calls, live_header, live_history, live_snapshot,
     publish_live_history, publish_live_session, unbind_thinking,
 };
-pub use hook::{AgentCall, AgentHook, AgentHooks, AgentSlot};
+pub use hook::{
+    AgentCall, AgentHook, AgentHooks, AgentSlot, CompactAnswer, CompactJob, CompactLink,
+    CompactResult, Given, Served, SummaryCall, SummaryInputs,
+};
 pub use instructions::{
     CallInstructions, Instructions, LoadedInstructions, build_system_prompt,
     default_instruction_files, find_subdirectory_instructions, is_instruction_file,
@@ -26,4 +29,6 @@ pub use instructions::{
 #[cfg(test)]
 pub(crate) use run::testing;
 pub use run::{Agent, AgentParams, AgentRunParams, ModelSlot, resolve_compaction_model};
-pub use transcript::{NEWER_FORMAT, SessionExport, Transcript, TranscriptError};
+pub use transcript::{
+    NEWER_FORMAT, SessionExport, Transcript, TranscriptError, check_messages, resolve_given,
+};

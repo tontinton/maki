@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::future::{Future, ready};
 use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use maki_agent::tools::HookStage;
 use maki_agent::tools::hook::Authority;
+use maki_agent::tools::registry::BoxFuture;
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 
@@ -303,10 +304,69 @@ fn identity_default(lua: &Lua) -> LuaResult<Function> {
     lua.create_function(|_, args: MultiValue| Ok(args))
 }
 
-/// Told which plugin answered with which values, at every hop of a chain, so
-/// the host can attribute parts of a produced value to the layer that put
-/// them there.
-pub(crate) type ChainObserver = Arc<dyn Fn(&Arc<str>, &MultiValue) + Send + Sync>;
+/// How a host chain treats its layers. The defaults are a plain chain's, so
+/// a policy that only watches the answers implements [`Self::accept`]. It is
+/// also the one place that knows which plugin produced which value, so hosts
+/// use it to give credit. `depth` counts layers from the inside: 1 is the
+/// innermost, 0 the default.
+pub(crate) trait ChainPolicy: Send + Sync + 'static {
+    /// The arguments layer {depth} gets. {passed} is what the layer outside
+    /// passed down, or what the chain was fired with.
+    fn args_for<'a>(
+        &'a self,
+        _lua: &'a Lua,
+        _depth: usize,
+        _plugin: &'a Arc<str>,
+        passed: MultiValue,
+    ) -> BoxFuture<'a, LuaResult<MultiValue>> {
+        Box::pin(ready(Ok(passed)))
+    }
+
+    /// Layer {depth} called `prev(args)`. `Err` throws in that layer and
+    /// leaves its `prev` armed, so it can fix the arguments and call again.
+    fn pass_down<'a>(
+        &'a self,
+        _lua: &'a Lua,
+        _depth: usize,
+        _args: &'a MultiValue,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(ready(Ok(())))
+    }
+
+    /// Whether layer {depth}'s own answer stands, seen as the chain unwinds,
+    /// innermost first. `false` falls back as if the layer had thrown.
+    fn accept<'a>(
+        &'a self,
+        lua: &'a Lua,
+        depth: usize,
+        plugin: &'a Arc<str>,
+        answer: &'a MultiValue,
+    ) -> BoxFuture<'a, bool>;
+
+    /// Layer {depth} failed after its `prev` returned: whether the chain may
+    /// answer with what `prev` returned. `false` makes the chain error
+    /// upward, through the `prev` of the layer outside it.
+    fn inherits(&self, _depth: usize) -> bool {
+        true
+    }
+}
+
+/// A policy that keeps every answer and shows each to {0} with the plugin
+/// whose layer gave it.
+pub(crate) struct Observer<F>(pub F);
+
+impl<F: Fn(&Arc<str>, &MultiValue) + Send + Sync + 'static> ChainPolicy for Observer<F> {
+    fn accept<'a>(
+        &'a self,
+        _: &'a Lua,
+        _: usize,
+        plugin: &'a Arc<str>,
+        answer: &'a MultiValue,
+    ) -> BoxFuture<'a, bool> {
+        (self.0)(plugin, answer);
+        Box::pin(ready(true))
+    }
+}
 
 /// Everything a chain needs except its position in it. Bundled because
 /// `create_async_function` wants an owned copy per call, and the alternative is
@@ -317,10 +377,20 @@ struct Chain {
     name: Arc<str>,
     default: Function,
     layers: Arc<[SlotLayer]>,
-    observe: Option<ChainObserver>,
+    policy: Option<Arc<dyn ChainPolicy>>,
 }
 
-fn make_prev(chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function> {
+/// Puts a `prev` whose arguments were refused back to `Armed`, unless its
+/// layer returned meanwhile.
+fn rearm(cell: &PrevCell) {
+    let mut state = cell.lock().expect("prev state poisoned");
+    if matches!(*state, PrevState::Running) {
+        *state = PrevState::Armed;
+    }
+}
+
+/// The `prev` of the layer at {depth}.
+fn make_prev(chain: &Chain, depth: usize, state: &PrevCell) -> LuaResult<Function> {
     let owned = chain.clone();
     let state = Arc::clone(state);
     chain.lua.create_async_function(move |_, args: MultiValue| {
@@ -329,7 +399,13 @@ fn make_prev(chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function
         async move {
             match take_state(&state, PrevState::Running) {
                 PrevState::Armed => {
-                    let r = invoke_chain(chain, rest, args).await;
+                    if let Some(policy) = &chain.policy
+                        && let Err(e) = policy.pass_down(&chain.lua, depth, &args).await
+                    {
+                        rearm(&state);
+                        return Err(mlua::Error::runtime(e));
+                    }
+                    let r = invoke_chain(chain, depth - 1, args).await;
                     set_state(&state, PrevState::Done(r.clone()));
                     r
                 }
@@ -360,11 +436,12 @@ fn make_prev(chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function
 /// decides. They run in the caller's task ([`call_swallowing`]), so the
 /// caller's cancellation and deadline reach the layers producing its answer.
 ///
-/// When a layer errors, its `prev` state tells us how far it got:
+/// When a layer errors, or the chain's policy refuses its answer, its `prev`
+/// state tells us how far it got:
 /// - never called `prev`: skip the broken layer, run the rest with the
 ///   layer's own input
 /// - called `prev`: the rest already ran, so return the stored outcome
-///   rather than re-running it
+///   rather than re-running it, unless the policy says it may not
 ///
 /// Errors from the default propagate unwrapped: the default is the owner's
 /// own function, same as any local call.
@@ -378,18 +455,38 @@ fn invoke_chain(
             return chain.default.call_async(args).await;
         };
         let state: PrevCell = Arc::new(Mutex::new(PrevState::Armed));
-        let prev = make_prev(&chain, idx - 1, &state)?;
-        let mut layer_args = args.clone();
+        let prev = make_prev(&chain, idx, &state)?;
+        let mut layer_args = match &chain.policy {
+            Some(policy) => {
+                policy
+                    .args_for(&chain.lua, idx, &layer.plugin, args.clone())
+                    .await?
+            }
+            None => args.clone(),
+        };
         layer_args.push_front(Value::Function(prev));
         let result =
             call_swallowing::<MultiValue>(&layer.func, layer_args, &chain.name, &layer.plugin)
                 .await;
-        match (result, take_state(&state, PrevState::Expired)) {
-            (Some(r), _) => {
-                if let Some(observe) = &chain.observe {
-                    observe(&layer.plugin, &r);
-                }
-                Ok(r)
+        // Expired before the policy yields, so a `prev` the layer stashed
+        // cannot run the rest of the chain meanwhile.
+        let reached = take_state(&state, PrevState::Expired);
+        let result = match (result, &chain.policy) {
+            (Some(r), Some(policy)) => policy
+                .accept(&chain.lua, idx, &layer.plugin, &r)
+                .await
+                .then_some(r),
+            (result, _) => result,
+        };
+        match (result, reached) {
+            (Some(r), _) => Ok(r),
+            (None, PrevState::Done(Ok(_)))
+                if chain.policy.as_ref().is_some_and(|p| !p.inherits(idx)) =>
+            {
+                Err(mlua::Error::runtime(format!(
+                    "slot '{}': layer '{}' failed after prev, and owes what prev left out",
+                    chain.name, layer.plugin
+                )))
             }
             (None, PrevState::Done(r)) => r,
             (None, PrevState::Armed) => invoke_chain(chain, idx - 1, args).await,
@@ -427,7 +524,7 @@ async fn run_chain(
     default: Function,
     layers: Arc<[SlotLayer]>,
     args: MultiValue,
-    observe: Option<ChainObserver>,
+    policy: Option<Arc<dyn ChainPolicy>>,
 ) -> LuaResult<MultiValue> {
     let _guard = DepthGuard::enter(lua, SEAM, &name, Reentry::Task).map_err(|_| {
         mlua::Error::runtime(format!(
@@ -440,7 +537,7 @@ async fn run_chain(
         name,
         default,
         layers,
-        observe,
+        policy,
     };
     invoke_chain(chain, depth, args).await
 }
@@ -481,16 +578,14 @@ pub(crate) async fn run_host_chain(
 
 /// [`run_host_chain`] with a default of the host's choosing, for a slot whose
 /// contract is "produce a value" instead of "rewrite the one it was passed",
-/// and an optional {observe} called with each layer's answer as the chain
-/// unwinds, innermost first. That is the only place a value can still be told
-/// apart from the layer that produced it.
+/// and an optional {policy} shaping each layer's arguments and answer.
 pub(crate) async fn run_host_chain_with(
     lua: &Lua,
     names: &[&str],
     default: Function,
     args: MultiValue,
     allow_layer: &dyn Fn(&SlotLayer, &str) -> bool,
-    observe: Option<ChainObserver>,
+    policy: Option<Arc<dyn ChainPolicy>>,
 ) -> LuaResult<Option<MultiValue>> {
     let [inner, ..] = names else {
         return Ok(None);
@@ -510,7 +605,7 @@ pub(crate) async fn run_host_chain_with(
     if layers.is_empty() {
         return Ok(None);
     }
-    run_chain(lua, Arc::from(*inner), default, layers, args, observe)
+    run_chain(lua, Arc::from(*inner), default, layers, args, policy)
         .await
         .map(Some)
 }
@@ -705,8 +800,10 @@ pub(crate) fn parse_capability(
 ///
 /// The agent loop fires `agent.user_message`, `agent.stop`,
 /// `agent.compact.before`, and `agent.compact.prepare`, with the same
-/// contract. Wrapping one needs `session_read`, because each slot hands the
-/// layer text the user or the model wrote. It also needs `agent` and
+/// contract, and `agent.compact`, which produces the compaction itself. Its
+/// layers share 30 seconds, and the time maki spends writing the summary does
+/// not count. Wrapping one needs `session_read`, because each slot hands
+/// the layer text the user or the model wrote. It also needs `agent` and
 /// `session_write`, what sending a prompt needs, because the layer steers the
 /// agent. See [Hooks](/docs/hooks/).
 ///
@@ -792,9 +889,29 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use test_case::test_case;
 
     use super::*;
+
+    const REJECTED: &str = "rejected";
+    const TEXT_KEY: &str = "text";
+    const INPUT: &str = "input";
+    const REFUSED: &str = "refused";
+    const ECHO: &str = "function(prev, x) return 'inner:' .. x.text end";
+    const LEAK_THEN_THROW: &str = "function(prev, x) x.text = 'leaked' error('boom') end";
+    const REFUSED_THEN_RETRIED: &str = "function(prev, x)
+        x.text = 'refused'
+        assert(not pcall(prev, x))
+        x.text = 'retried'
+        return prev(x)
+    end";
+    const THROW_AFTER_PREV: &str = "function(prev, x) prev(x) error('boom') end";
+    const CATCH_PREV: &str = "function(prev, x)
+        local ok, answer = pcall(prev, x)
+        return ok and answer or 'upward'
+    end";
 
     fn noop(lua: &Lua) -> Function {
         lua.create_function(|_, ()| Ok(())).unwrap()
@@ -962,6 +1079,128 @@ mod tests {
             ["owner", "full", "netonly", "denied"],
             "an empty price is free for everyone"
         );
+    }
+
+    fn lua_layer(lua: &Lua, plugin: &str, source: &str) -> SlotLayer {
+        SlotLayer {
+            plugin: Arc::from(plugin),
+            func: lua.load(source).eval().unwrap(),
+            ceiling: None,
+        }
+    }
+
+    /// Plays a host policy over `{ text }` arguments: a layer gets what the
+    /// nearest layer outside it passed down, `refused` never passes, and the
+    /// answers of `rejected` never stand.
+    struct Scripted {
+        passed: Mutex<BTreeMap<usize, String>>,
+        inherits: bool,
+    }
+
+    impl Scripted {
+        fn new(inherits: bool) -> Arc<Self> {
+            Arc::new(Self {
+                passed: Mutex::default(),
+                inherits,
+            })
+        }
+    }
+
+    impl ChainPolicy for Scripted {
+        fn args_for<'a>(
+            &'a self,
+            lua: &'a Lua,
+            depth: usize,
+            _: &'a Arc<str>,
+            _: MultiValue,
+        ) -> BoxFuture<'a, LuaResult<MultiValue>> {
+            let text = (self.passed.lock().unwrap().range(depth..).next())
+                .map_or(INPUT.to_owned(), |(_, text)| text.clone());
+            Box::pin(async move {
+                let args = lua.create_table()?;
+                args.set(TEXT_KEY, text)?;
+                Ok(MultiValue::from_vec(vec![Value::Table(args)]))
+            })
+        }
+
+        fn pass_down<'a>(
+            &'a self,
+            _: &'a Lua,
+            depth: usize,
+            args: &'a MultiValue,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            let text = match args.front() {
+                Some(Value::Table(args)) => args.get::<String>(TEXT_KEY).map_err(|e| e.to_string()),
+                _ => Err(TEXT_KEY.to_owned()),
+            };
+            Box::pin(ready(text.and_then(|text| {
+                if text == REFUSED {
+                    return Err(REFUSED.to_owned());
+                }
+                self.passed.lock().unwrap().insert(depth - 1, text);
+                Ok(())
+            })))
+        }
+
+        fn accept<'a>(
+            &'a self,
+            _: &'a Lua,
+            _: usize,
+            plugin: &'a Arc<str>,
+            _: &'a MultiValue,
+        ) -> BoxFuture<'a, bool> {
+            Box::pin(ready(plugin.as_ref() != REJECTED))
+        }
+
+        fn inherits(&self, _: usize) -> bool {
+            self.inherits
+        }
+    }
+
+    /// {layers} innermost first, each with a plugin of its own.
+    async fn run_scripted(layers: &[(&str, &str)], inherits: bool) -> String {
+        let lua = Lua::new();
+        let layers: Arc<[SlotLayer]> = layers
+            .iter()
+            .map(|(plugin, source)| lua_layer(&lua, plugin, source))
+            .collect();
+        let policy: Arc<dyn ChainPolicy> = Scripted::new(inherits);
+        let answered = run_chain(
+            &lua,
+            Arc::from("s"),
+            noop(&lua),
+            layers,
+            MultiValue::new(),
+            Some(policy),
+        )
+        .await
+        .unwrap();
+        lua.unpack(answered.into_iter().next().unwrap()).unwrap()
+    }
+
+    /// The inner layer echoes its input, so the answer tells whether the rest
+    /// of the chain ran once with what the outer layer passed on, or again.
+    #[test_case("function(prev, x) x.text = 'passed' prev(x) return 'own' end", "inner:passed" ; "called_prev")]
+    #[test_case("function(prev, x) return 'own' end", "inner:input" ; "never_called_prev")]
+    #[tokio::test]
+    async fn a_rejected_answer_falls_back_like_a_throw(outer: &str, expected: &str) {
+        let answered = run_scripted(&[("inner", ECHO), (REJECTED, outer)], true).await;
+        assert_eq!(answered, expected);
+    }
+
+    #[test_case(&[ECHO, LEAK_THEN_THROW], true, "inner:input" ; "fresh_args_per_hop")]
+    #[test_case(&[ECHO, REFUSED_THEN_RETRIED], true, "inner:retried" ; "pass_down_error_keeps_prev_armed")]
+    #[test_case(&[ECHO, THROW_AFTER_PREV, CATCH_PREV], false, "upward" ; "denied_inheritance_errors_upward")]
+    #[test_case(&[ECHO, THROW_AFTER_PREV, CATCH_PREV], true, "inner:input" ; "granted_inheritance_answers_below")]
+    #[tokio::test]
+    async fn a_chain_policy_shapes_each_hop(sources: &[&str], inherits: bool, expected: &str) {
+        let plugins: Vec<String> = (0..sources.len()).map(|i| format!("layer{i}")).collect();
+        let layers: Vec<(&str, &str)> = plugins
+            .iter()
+            .map(String::as_str)
+            .zip(sources.iter().copied())
+            .collect();
+        assert_eq!(run_scripted(&layers, inherits).await, expected);
     }
 
     /// The published index is derived, never written to directly, so an unload

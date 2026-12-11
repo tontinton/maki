@@ -158,5 +158,18 @@ expression: stored
     },
     "kind": "context_update",
     "role": "user"
+  },
+  {
+    "compaction": {
+      "len": 2,
+      "plugin": "condenser"
+    },
+    "content": [
+      {
+        "text": "we fixed the flaky test",
+        "type": "text"
+      }
+    ],
+    "role": "user"
   }
 ]

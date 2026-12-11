@@ -949,7 +949,8 @@ name the session now running or focused. What each event adds:
   trigger time.
 - `"CompactionDone"`: `data.context_size_before`,
   `data.context_size_after`, `data.context_window`, and `data.summary`,
-  the text that replaced the history.
+  the text that replaced the history. `data.plugin` names the plugin
+  whose `agent.compact` layer wrote the result, absent for maki's own.
 - `"PlanReady"`: `data.path`, the absolute path of the plan file shown
   for review. Fires each time a changed plan is shown, see
   `maki.plan.read`. Plan state is per session, so pass `data.session_id`
@@ -1290,8 +1291,10 @@ the [Hooks price table](/docs/hooks/#rules).
 
 The agent loop fires `agent.user_message`, `agent.stop`,
 `agent.compact.before`, and `agent.compact.prepare`, with the same
-contract. Wrapping one needs `session_read`, because each slot hands the
-layer text the user or the model wrote. It also needs `agent` and
+contract, and `agent.compact`, which produces the compaction itself. Its
+layers share 30 seconds, and the time maki spends writing the summary does
+not count. Wrapping one needs `session_read`, because each slot hands
+the layer text the user or the model wrote. It also needs `agent` and
 `session_write`, what sending a prompt needs, because the layer steers the
 agent. See [Hooks](/docs/hooks/).
 

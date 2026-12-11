@@ -7,9 +7,10 @@
 //! block's `source`, which is a `maki.image.Image` sharing the payload.
 
 use std::collections::{HashMap, HashSet};
+use std::iter::repeat;
 use std::sync::Arc;
 
-use maki_agent::agent::{SessionExport, live_header, live_history, live_snapshot};
+use maki_agent::agent::{Given, SessionExport, live_header, live_history, live_snapshot};
 use maki_agent::session::{StoredSession, store_new};
 use maki_agent::{SessionMailbox, Transcript};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -19,7 +20,7 @@ use maki_storage::id::MakiId;
 use maki_storage::paths::session_data_dir;
 use maki_storage::sessions::ArchiveWindow;
 use mlua::{IntoLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
-use serde_json::{Map, Value as JsonValue};
+use serde_json::{Map, Value as JsonValue, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::{spawn_blocking, yield_now};
 
@@ -50,7 +51,8 @@ const EMPTY_ARRAY_ERR: &str =
 /// Tables built between two yields, so a long history never holds the
 /// shared Lua thread near its budget.
 const MESSAGES_PER_YIELD: usize = 256;
-const MESSAGES_KEY: &str = "messages";
+pub(crate) const MESSAGES_KEY: &str = "messages";
+const ROLE_KEY: &str = "role";
 const CONTENT_KEY: &str = "content";
 const SOURCE_KEY: &str = "source";
 const TYPE_KEY: &str = "type";
@@ -358,7 +360,7 @@ fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
 }
 
 /// Tagged as an array, so an empty history still encodes as `[]`.
-async fn messages_table(lua: &Lua, messages: &[Message]) -> LuaResult<Table> {
+pub(crate) async fn messages_table(lua: &Lua, messages: &[Message]) -> LuaResult<Table> {
     let out = lua.create_table_with_capacity(messages.len(), 0)?;
     for (index, message) in messages.iter().enumerate() {
         if index > 0 && index % MESSAGES_PER_YIELD == 0 {
@@ -938,25 +940,48 @@ fn is_untagged_empty(lua: &Lua, table: &Table) -> bool {
     table.is_empty() && table.metatable().as_ref() != Some(&lua.array_metatable())
 }
 
-/// An untagged `{}` cannot say whether it was a list, and guessing one
-/// wrong reaches the model, so it is refused with its path.
-async fn messages_json(lua: &Lua, messages: &Table) -> LuaResult<Result<JsonValue, String>> {
-    if is_untagged_empty(lua, messages) {
+/// What an untagged `{}` reads as where a list of messages belongs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptyTable {
+    /// It cannot say whether it was a list, and guessing one wrong reaches
+    /// the model, so it is refused with its path.
+    Refused,
+    /// The only thing it can be.
+    List,
+}
+
+/// {messages} as the JSON list the transcript parser reads, and by element
+/// the transcript index of a table found in {origin}. An original goes to the
+/// parser as an empty placeholder, which keeps the indices of a parse error
+/// those of the caller's list. A table that is not a list goes whole, and the
+/// parser names what is wrong with it.
+async fn read_messages(
+    lua: &Lua,
+    messages: &Table,
+    origin: Option<&Table>,
+    empty: EmptyTable,
+) -> LuaResult<Result<(JsonValue, Vec<Option<usize>>), String>> {
+    if empty == EmptyTable::Refused && is_untagged_empty(lua, messages) {
         return Ok(Err(format!("{MESSAGES_KEY}: {EMPTY_ARRAY_ERR}")));
     }
     let len = messages.raw_len();
-    // Not a list. The conversion keeps every key, and the transcript parser
-    // names what is wrong with it.
     if messages.pairs::<Value, Value>().count() != len {
-        return Ok(Ok(lua_to_json(lua, &Value::Table(messages.clone()))?));
+        let whole = lua_to_json(lua, &Value::Table(messages.clone()))?;
+        return Ok(Ok((whole, Vec::new())));
     }
+    let mut originals = Vec::with_capacity(len);
     let mut out = Vec::with_capacity(len);
     for index in 0..len {
         if index > 0 && index % MESSAGES_PER_YIELD == 0 {
             yield_now().await;
         }
         let message: Value = messages.raw_get(index + 1)?;
-        if let Value::Table(fields) = &message
+        let original = match (&message, origin) {
+            (Value::Table(table), Some(origin)) => origin.opt::<usize>(table)?,
+            _ => None,
+        };
+        if original.is_none()
+            && let Value::Table(fields) = &message
             && let Value::Table(content) = fields.get::<Value>(CONTENT_KEY)?
             && is_untagged_empty(lua, &content)
         {
@@ -964,9 +989,43 @@ async fn messages_json(lua: &Lua, messages: &Table) -> LuaResult<Result<JsonValu
                 "{MESSAGES_KEY}[{index}].{CONTENT_KEY}: {EMPTY_ARRAY_ERR}"
             )));
         }
-        out.push(lua_to_json(lua, &message)?);
+        out.push(match original {
+            Some(_) => json!({ ROLE_KEY: Role::User, CONTENT_KEY: [] }),
+            None => lua_to_json(lua, &message)?,
+        });
+        originals.push(original);
     }
-    Ok(Ok(JsonValue::Array(out)))
+    Ok(Ok((JsonValue::Array(out), originals)))
+}
+
+/// {messages} as a layer hands back a list built from tables it was given:
+/// an element found in {origin} is that transcript index, anything else is
+/// read like `maki.session.new` reads it. Only read, never checked:
+/// [`resolve_given`](maki_agent::agent::resolve_given) checks the list as one.
+pub(crate) async fn given_messages(
+    lua: &Lua,
+    messages: &Table,
+    origin: Option<&Table>,
+) -> LuaResult<Result<Vec<Given>, String>> {
+    let (raw, originals) = match read_messages(lua, messages, origin, EmptyTable::List).await? {
+        Ok(read) => read,
+        Err(e) => return Ok(Err(e)),
+    };
+    let parsed = spawn_blocking(move || {
+        serde_json::from_value::<Transcript>(json!({ MESSAGES_KEY: raw }))
+            .map(|transcript| transcript.messages)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(mlua::Error::external)?;
+    Ok(parsed.map(|parsed| {
+        originals
+            .into_iter()
+            .chain(repeat(None))
+            .zip(parsed)
+            .map(|(original, message)| original.map_or(Given::New(message), Given::Transcript))
+            .collect()
+    }))
 }
 
 /// Exactly the export document's fields. The run options stay behind.
@@ -977,8 +1036,8 @@ async fn document_json(lua: &Lua, opts: &Table) -> LuaResult<Result<JsonValue, S
         let json = match &value {
             Value::Nil => continue,
             Value::Table(messages) if key == MESSAGES_KEY => {
-                match messages_json(lua, messages).await? {
-                    Ok(json) => json,
+                match read_messages(lua, messages, None, EmptyTable::Refused).await? {
+                    Ok((json, _)) => json,
                     Err(e) => return Ok(Err(e)),
                 }
             }
