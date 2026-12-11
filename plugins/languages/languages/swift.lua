@@ -1,18 +1,23 @@
 return function(_U)
-  local MODIFIERS = [[
-    (modifiers [
-      (visibility_modifier) (function_modifier) (member_modifier) (mutation_modifier) (property_modifier)
-      (inheritance_modifier) (ownership_modifier) (property_behavior_modifier)
-    ] @context)?
+  local MODIFIER_KINDS = [[
+    (visibility_modifier) (function_modifier) (member_modifier) (mutation_modifier) (property_modifier)
+    (inheritance_modifier) (ownership_modifier) (property_behavior_modifier)
   ]]
+  local MODIFIERS = ("(modifiers [%s] @context)?"):format(MODIFIER_KINDS)
   local HEADER = [[ . (_) @name [":" "," (type_parameters) (inheritance_specifier)]? @context ]]
   local SIGNATURE = [[
       (type_parameters) @context "(" @context (parameter) @context "," @context ")" @context "async" @context
       (throws) @context (throws_clause) @context "=" @context default_value: _ @context.short
       "->" @context return_type: _ @context
   ]]
-  local FUNCTION = [[(%s MODIFIERS "func" @context [name: _ @name SIGNATURE]?)]]
-  local INITIALIZER = [[(init_declaration MODIFIERS "init" @name ["?" (bang)]? @context [SIGNATURE]?)]]
+  -- Tree-sitter checks each child step of a pattern against the grammar when
+  -- it compiles, and for functions a chain of optional steps took seconds.
+  -- One alternation of single children takes milliseconds, and its matches add
+  -- up to the same pieces. Only `modifiers` holds modifiers, but naming it in
+  -- the alternation is slow again.
+  local PIECES = ("(_ [%s] @context) SIGNATURE"):format(MODIFIER_KINDS)
+  local FUNCTION = ([[(%%s [%s "func" @context name: _ @name])]]):format(PIECES)
+  local INITIALIZER = ([[(init_declaration [%s "init" @name "?" @context (bang) @context])]]):format(PIECES)
   local PROPERTY = [[
     (property_declaration
       MODIFIERS (value_binding_pattern %s) @context [name: (pattern) "," (type_annotation)] @name)
