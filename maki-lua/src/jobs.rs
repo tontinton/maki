@@ -11,7 +11,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use maki_config::ShellPreference;
 use maki_providers::{shell_command, strip_provider_keys};
-use maki_storage::id::MakiId;
+use maki_storage::id::{MakiId, SessionRef};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult};
 use shell_words::join as shell_join;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -807,7 +807,7 @@ impl JobStore {
     /// the way every other host event goes out.
     fn emit_lifecycle(&self, notice: Option<(&MakiId, HostEvent<'_>)>) {
         if let (Some(events), Some((session, event))) = (&self.events, notice) {
-            events.fire(Some(session), event);
+            events.fire(Some(&SessionRef::from(*session)), event);
         }
     }
 

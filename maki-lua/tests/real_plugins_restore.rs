@@ -610,7 +610,7 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
     let tool = &reg.get(TODO_TOOL).unwrap().tool;
     runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
 
-    let sid = session_ref().id().to_string();
+    let sid = session_ref().as_str().to_owned();
     fire_autocmd(
         &host.event_handle(),
         "TaskFocusChanged",
@@ -656,7 +656,7 @@ fn todo_load_restore_leaves_the_panel_closed() {
 
     // Focus what a restore-time store would have written: the calling chat's
     // own ids.
-    let sid = session_ref().id().to_string();
+    let sid = session_ref().as_str().to_owned();
     fire_autocmd(
         &host.event_handle(),
         "TaskFocusChanged",
@@ -736,7 +736,7 @@ fn batch_child_restore_sees_the_chat_and_reason() {
 
     for expected in [
         format!("task:{SUBAGENT_TASK_ID}"),
-        format!("session:{}", session_ref().id()),
+        format!("session:{}", session_ref().as_str()),
         "reason:load".to_owned(),
     ] {
         assert!(

@@ -1,13 +1,12 @@
 //! Every event the host fires, and the one place that classifies its fields.
 //! Agent events are turned into host events here too, shared by the UI app
-//! loop, `maki -p` and sdk mode, so a plugin sees the same events whichever
-//! way maki was started. `maki-acp` drives the agent from its own loop and
-//! does not call this yet, so plugins loaded under ACP get no turn events.
+//! loop and the headless drivers, so a plugin sees the same events everywhere.
 
 use std::fmt::Display;
 
 use maki_agent::{AgentEvent, DoneReason, Envelope};
 use maki_providers::{Message, TokenUsage};
+use maki_storage::id::SessionRef;
 use serde::Serialize;
 use serde_json::Value;
 use strum::{EnumDiscriminants, EnumString, IntoStaticStr, VariantArray};
@@ -267,7 +266,7 @@ pub fn host_event_fields(event: &str) -> Option<EventFields> {
     event.parse().ok().map(HostEventKind::fields)
 }
 
-pub fn dispatch(handle: &EventHandle, session_id: &dyn Display, envelope: &Envelope) {
+pub fn dispatch(handle: &EventHandle, session_id: &SessionRef, envelope: &Envelope) {
     let task_id = envelope
         .subagent
         .as_ref()

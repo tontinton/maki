@@ -82,6 +82,7 @@ use maki_lua::{
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
 use maki_storage::StateDir;
+use maki_storage::id::SessionRef;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_expanded_providers, persist_thinking};
 use maki_storage::sessions::StoredThinking;
@@ -1272,7 +1273,7 @@ impl App {
 
     pub(crate) fn fire_session_event(&self, event: HostEvent<'_>) {
         self.lua_event_handle
-            .fire(Some(&self.state.session.id), event);
+            .fire(Some(&SessionRef::from(self.state.session.id)), event);
     }
 
     pub fn tick_error_expiry(&mut self) -> Dirty {
