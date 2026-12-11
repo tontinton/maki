@@ -1620,6 +1620,29 @@ fn archive_meta_path(archive: &Path) -> PathBuf {
     archive.with_extension(ARCHIVE_META_EXT)
 }
 
+/// The generations of one task's archive whose sidecar carries `sealed_at`,
+/// oldest name first. A seal stamps a window and the transcripts it parks with
+/// one time, which is the only thing linking the two. An archive from before the
+/// sidecars answers by the time its file was written, which is the same second
+/// the seal wrote the window's.
+fn generations_sealed_at(sub_archive: &Path, sealed_at: u64) -> Vec<u64> {
+    let Ok(entries) = fs::read_dir(sub_archive) else {
+        return Vec::new();
+    };
+    let mut generations: Vec<u64> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !is_jsonl(&path) || read_archive_meta(&path).sealed_at != sealed_at {
+                return None;
+            }
+            path.file_stem()?.to_str()?.parse().ok()
+        })
+        .collect();
+    generations.sort_unstable();
+    generations
+}
+
 /// An archive written before the sidecar existed answers `Unknown` and the
 /// time its file was last written, which is the closest thing to a seal time
 /// it still holds.
@@ -4084,6 +4107,44 @@ where
         load_session_at(&path).map(Some)
     }
 
+    /// One task's transcript as the seal of window `seq` left it, read out of
+    /// `archive/<id>/subagents/<stem>/<gen>.jsonl` on request. Nothing else reads
+    /// those bytes: a session load never looks in the archive, which is what keeps
+    /// cold storage from being a load-time hazard.
+    ///
+    /// A window answers with the generation it sealed and with nothing else the
+    /// task went through. One save stamps the window and every transcript it parks
+    /// with the same [`ArchiveMeta::sealed_at`], so the two sidecars are the join,
+    /// and a task is sealed at most once per save, so a window has one match.
+    /// Seals are timed to the second, so two saves inside one second share the
+    /// generations that instant parked, and a task sealed by both answers with the
+    /// newer, which is the later save.
+    ///
+    /// Cold storage answers for what it holds and nothing else: a window that
+    /// sealed no transcript for the task, a file that is gone or one whose lines no
+    /// longer parse all read as empty, so this never fails a caller.
+    pub fn archive_subagent(id: MakiId, seq: u64, tool_use_id: &str, dir: &StateDir) -> Vec<M> {
+        Self::archive_subagent_in(id, seq, tool_use_id, &dir.path().join(SESSIONS_DIR))
+    }
+
+    pub fn archive_subagent_in(id: MakiId, seq: u64, tool_use_id: &str, dir: &Path) -> Vec<M> {
+        let archive_dir = archive_dir_in(dir, id);
+        let window = archive_dir.join(format!("{seq}.jsonl"));
+        if !window.is_file() {
+            return Vec::new();
+        }
+        let sub_archive = sub_archive_dir(&archive_dir, tool_use_id);
+        let Some(generation) =
+            generations_sealed_at(&sub_archive, read_archive_meta(&window).sealed_at)
+                .last()
+                .copied()
+        else {
+            return Vec::new();
+        };
+        let (messages, _) = load_sub_file::<M, T>(&sub_archive.join(format!("{generation}.jsonl")));
+        messages
+    }
+
     /// When the session began, from its header record alone. `None` when the
     /// file is missing or its header no longer parses.
     pub fn started_at(id: MakiId, dir: &StateDir) -> Option<u64> {
@@ -4331,6 +4392,10 @@ mod tests {
     const FORK_PLAN: &str = "1. split the parser";
     /// Two of these already break the byte budget.
     const EXISTING_ARCHIVE_SEQ: u64 = 7;
+    /// Seal times a test pins, so a window to generation join is decided by the
+    /// sidecars and not by how fast two saves ran.
+    const FIRST_SEAL: u64 = 1_700_000_000;
+    const SECOND_SEAL: u64 = FIRST_SEAL + 60;
     const ALL_RECORDED: usize = usize::MAX;
     const FRAME_TAG: &str = r#""t":"frame""#;
     const FRAME_SYSTEM: &str = "system";
@@ -5590,6 +5655,157 @@ mod tests {
         assert_ne!(windows[0].sealed_at, 0);
     }
 
+    /// A session whose first window ran one finished task, then compacted the
+    /// turns holding it away at [`FIRST_SEAL`], which is what parks the
+    /// transcript in cold storage beside the window.
+    fn archived_task(dir: &Path) -> MakiId {
+        let mut session: TestSession = Session::new("m", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("sub")]);
+        session.set_subagents(vec![subagent_row("task-1", "worker")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        session.replace_messages(vec![user_message("summary")]);
+        session.updated_at = FIRST_SEAL;
+        claim.persist(&mut session).unwrap();
+        session.id
+    }
+
+    /// A window's payload is not in its own log, so reading it back means reading
+    /// the generation its seal parked, and only that one.
+    #[test]
+    fn an_archived_window_reads_back_the_transcript_it_sealed() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = archived_task(dir);
+
+        assert_eq!(
+            TestSession::archive_subagent_in(id, 1, "task-1", dir),
+            vec![user_message("sub")],
+            "the window answers with what its own seal parked"
+        );
+        assert!(
+            TestSession::archive_subagent_in(id, 1, "task-none", dir).is_empty(),
+            "a task the window sealed nothing for reads as empty"
+        );
+        assert!(
+            TestSession::archive_subagent_in(id, 9, "task-1", dir).is_empty(),
+            "so does a window that was never sealed"
+        );
+    }
+
+    /// Two windows, each sealing a different task, each reading its own bytes and
+    /// not the other's. The seal times are pinned, so this says what the join is
+    /// and not how fast two saves happened to run.
+    #[test]
+    fn each_window_reads_the_generation_it_sealed() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.push_message(tool_message("task-2"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("first work")]);
+        session.set_subagent_messages("task-2".into(), vec![user_message("second work")]);
+        session.set_subagents(vec![
+            subagent_row("task-1", "worker"),
+            subagent_row("task-2", "helper"),
+        ]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        session.replace_messages(vec![user_message("summary"), tool_message("task-2")]);
+        session.updated_at = FIRST_SEAL;
+        claim.persist(&mut session).unwrap();
+        session.replace_messages(vec![user_message("last summary")]);
+        session.updated_at = SECOND_SEAL;
+        claim.persist(&mut session).unwrap();
+
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 1, "task-1", dir),
+            vec![user_message("first work")]
+        );
+        assert!(TestSession::archive_subagent_in(session.id, 1, "task-2", dir).is_empty());
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 2, "task-2", dir),
+            vec![user_message("second work")]
+        );
+        assert!(TestSession::archive_subagent_in(session.id, 2, "task-1", dir).is_empty());
+    }
+
+    /// A rewind seals the transcripts its cut orphaned the way a compaction
+    /// seals the ones its summary dropped, so its window reads back the same way.
+    #[test]
+    fn a_rewind_sealed_window_reads_back_its_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("sub")]);
+        session.set_subagents(vec![subagent_row("task-1", "worker")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        claim.rewind(&mut session, 1).unwrap();
+
+        let archive = archive_dir_for(dir, session.id);
+        assert_eq!(
+            read_archive_meta(&archive.join("1.jsonl")).sealed_by,
+            SealedBy::Rewind
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 1, "task-1", dir),
+            vec![user_message("sub")]
+        );
+    }
+
+    /// Cold storage is read on somebody's request, so a file that no longer
+    /// parses answers with nothing rather than an error: a broken archive must
+    /// not become a hazard for the caller that only wanted to show a row.
+    #[test]
+    fn a_corrupt_archived_transcript_reads_as_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = archived_task(dir);
+        let parked = sub_archive_dir(&archive_dir_for(dir, id), "task-1").join("1.jsonl");
+        fs::write(&parked, "CORRUPT\n").unwrap();
+
+        assert!(TestSession::archive_subagent_in(id, 1, "task-1", dir).is_empty());
+    }
+
+    /// The bytes are read for the window that asks and for no other: a session
+    /// load still brings back no cold transcript, so the archive costs nothing
+    /// until a plugin reads it.
+    #[test]
+    fn reading_cold_payloads_does_not_reach_the_live_session() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = archived_task(dir);
+
+        assert_eq!(
+            TestSession::load_from(id, dir)
+                .unwrap()
+                .subagent_messages()
+                .len(),
+            0
+        );
+        assert_eq!(
+            TestSession::archive_in(id, 1, dir)
+                .unwrap()
+                .unwrap()
+                .subagent_messages()
+                .len(),
+            0,
+            "and the archived window carries no payload of its own"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(id, 1, "task-1", dir),
+            vec![user_message("sub")]
+        );
+    }
+
     /// The byte where the message past `keep` starts, which is where a rewind cuts.
     fn msg_offset(path: &Path, keep: usize) -> u64 {
         let data = fs::read(path).unwrap();
@@ -5975,7 +6191,8 @@ mod tests {
 
     /// A rewind that cuts a task off moves that task's file to the archive with the
     /// log the cut replaced. What the task did is history, and the live set stops
-    /// paying for it: the log takes no inline copy either, so nothing reads back.
+    /// paying for it: the log takes no inline copy either, so a load brings back
+    /// nothing of it.
     #[test]
     fn a_rewind_moves_the_orphaned_transcript_to_the_archive() {
         let tmp = TempDir::new().unwrap();
@@ -6557,7 +6774,7 @@ mod tests {
                 .subagent_messages["sub-1"]
                 .len(),
             1,
-            "the generations are never read back"
+            "a load never reads the archived generations"
         );
     }
 

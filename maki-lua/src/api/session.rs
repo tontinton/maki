@@ -631,8 +631,8 @@ async fn windows(
 ///             -- numbers and repeat across windows, so key on `id`
 ///   name,     -- the task description that spawned it, or "subagent"
 ///   messages, -- same shape as `maki.session.messages`
-///   sealed,   -- true when cold storage holds the transcript for good, so
-///             -- `messages` is empty and stays empty
+///   sealed,   -- true when the live window handed this transcript to cold
+///             -- storage, so its own `messages` is empty and stays empty
 /// }
 /// ```
 ///
@@ -640,16 +640,19 @@ async fn windows(
 /// SDK or ACP give an empty list. Transcripts come from disk, so a running
 /// subagent shows only the turns saved so far.
 ///
-/// An archived window answers with its rows and empty `messages`. A seal moved
-/// the finished transcripts of the tasks it dropped into `archive/<id>/subagents/`,
-/// which Maki treats as cold storage: nothing reads those files back. The rows
-/// survive to say which tasks the window ran, and
-/// `maki.session.messages({window})` still reads that window's turns from its own
-/// archived log.
+/// An archived window answers with the transcripts its own seal parked in
+/// `archive/<id>/subagents/`: asking for window `N` reads back the generation
+/// that window sealed, and nothing else the task went through. Those files are
+/// read only here, so a window that sealed no transcript for a task, an archive
+/// older than its bytes or one whose lines no longer parse all answer with an
+/// empty `messages` rather than an error. The rows survive to say which tasks the
+/// window ran, and `maki.session.messages({window})` still reads that window's
+/// turns from its own archived log.
 ///
-/// A live window answers the same way for a task its own seal retired: the row
-/// is there, `sealed` is true and `messages` is empty, which is how a task the
-/// session still lists differs from one that never got a transcript at all.
+/// A live window answers with an empty `messages` for a task its own seal
+/// retired: the row is there, `sealed` is true and the payload is cold, which is
+/// how a task the session still lists differs from one that never got a
+/// transcript at all.
 ///
 /// @param opts table? Options:
 ///   `session` (string?) Session id, live or stored. Defaults to the focused one.
@@ -692,18 +695,33 @@ async fn subagents(
                 live.as_ref(),
             )?);
         }
-        Ok((index - start, windows))
+        let asked = index - start;
+        let attach = subagent_attach(&windows, asked);
+        // An archived window's payloads are not in its own log, so read them here,
+        // off the Lua thread and only for the window that was asked for: cold
+        // storage is never touched by a load that did not ask.
+        let cold = archives.get(index).map_or_else(HashMap::new, |archive| {
+            attach
+                .iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        StoredSession::archive_subagent(session, archive.seq, id, &dir),
+                    )
+                })
+                .collect()
+        });
+        Ok((asked, windows, attach, cold))
     })
     .await
     .map_err(mlua::Error::external)?;
-    let (asked, windows) = try_pair!(read);
+    let (asked, windows, attach, cold) = try_pair!(read);
     let window = windows[asked].session.as_ref();
     if window.is_none() && !live_exists {
         return Ok(err_pair(format!("session not found: {session}")));
     }
-    let attach = subagent_attach(&windows, asked);
     let archived = windows[asked].archived;
-    let table = subagents_table(&lua, window, &attach, archived).await?;
+    let table = subagents_table(&lua, window, &attach, archived, &cold).await?;
     Ok((Some(table), None))
 }
 
@@ -888,15 +906,29 @@ fn subagent_attach(windows: &[WindowData], asked: usize) -> Vec<String> {
         .collect()
 }
 
-/// The window's copy of one transcript. A window with no payload for the id, an
-/// archive or a row whose transcript a seal retired, answers with an empty list
-/// beside a row that still names the task.
+/// The window's copy of one transcript. An archived window keeps its payloads in
+/// cold storage, so its rows answer from `cold`, the bytes read out of the
+/// archive for this window alone; an archive older than the split still carries
+/// its transcripts inline, and that copy is the window's own bytes.
+///
+/// A live window reads its own files, except for a row its seal retired, which
+/// answers with an empty list beside a row that still names the task: a payload
+/// the live session still holds for its tab is not what the seal wrote.
 fn transcript<'s>(
     window: Option<&'s StoredSession>,
-    payloadless: bool,
+    archived: bool,
+    sealed: bool,
+    cold: &'s HashMap<String, Vec<Message>>,
     id: &str,
 ) -> Option<&'s [Message]> {
-    if payloadless {
+    if archived {
+        let window = window?;
+        return Some(match window.subagent_messages().get(id) {
+            Some(messages) if !messages.is_empty() => messages.as_slice(),
+            _ => cold.get(id).map_or(&[][..], Vec::as_slice),
+        });
+    }
+    if sealed {
         return window.map(|_| &[][..]);
     }
     let messages = window?.subagent_messages().get(id)?;
@@ -908,6 +940,7 @@ async fn subagents_table(
     window: Option<&StoredSession>,
     attach: &[String],
     archived: bool,
+    cold: &HashMap<String, Vec<Message>>,
 ) -> LuaResult<Table> {
     let out = lua.create_table_with_capacity(attach.len(), 0)?;
     let attached: HashSet<&str> = attach.iter().map(String::as_str).collect();
@@ -917,8 +950,13 @@ async fn subagents_table(
         if !attached.contains(subagent.tool_use_id.as_str()) {
             continue;
         }
-        let Some(messages) = transcript(window, archived || subagent.sealed, &subagent.tool_use_id)
-        else {
+        let Some(messages) = transcript(
+            window,
+            archived,
+            subagent.sealed,
+            cold,
+            &subagent.tool_use_id,
+        ) else {
             continue;
         };
         out.raw_set(
@@ -942,7 +980,7 @@ async fn subagents_table(
         .collect();
     unlisted.sort_unstable();
     for (position, id) in unlisted.into_iter().enumerate() {
-        let Some(messages) = transcript(window, archived, id) else {
+        let Some(messages) = transcript(window, archived, false, cold, id) else {
             continue;
         };
         out.raw_set(
@@ -2341,6 +2379,24 @@ mod tests {
             .collect()
     }
 
+    /// The rows of one window as `(id, messages)`, in the shape Lua was handed.
+    async fn subagents_payloads(lua: &Lua, id: MakiId, window: &str) -> Vec<(String, JsonValue)> {
+        let table: Table = eval(
+            lua,
+            &format!("return session.subagents({{ session = '{id}', window = '{window}' }})"),
+        )
+        .await;
+        (1..=table.raw_len())
+            .map(|index| {
+                let row: Table = table.get(index).unwrap();
+                (
+                    row.get(ID_KEY).unwrap(),
+                    json_of(lua, row.get(MESSAGES_KEY).unwrap()),
+                )
+            })
+            .collect()
+    }
+
     async fn eval<T: mlua::FromLuaMulti>(lua: &Lua, code: &str) -> T {
         lua.load(code).eval_async().await.unwrap()
     }
@@ -2562,6 +2618,48 @@ mod tests {
         assert_eq!(
             json_of(&lua, messages),
             serde_json::to_value([Message::user("worker task".into())]).unwrap()
+        );
+    }
+
+    /// An archived window answers with its transcript again: the bytes its seal
+    /// moved to cold storage are read back on request, so a plugin reading an
+    /// archived task gets what it got before the archive stopped carrying them.
+    #[tokio::test]
+    async fn subagents_of_an_archived_window_read_their_transcripts_back() {
+        let (lua, _dir) = headless();
+        let id = stored_with_archived_subagent(&lua);
+
+        assert_eq!(
+            subagents_payloads(&lua, id, "1").await,
+            [(
+                TOOL_ID.to_owned(),
+                serde_json::to_value([Message::user("worker task".into())]).unwrap()
+            )],
+            "the window that sealed the transcript reads it back"
+        );
+    }
+
+    /// The archived and the live window answer through one shape: the first reads
+    /// its transcript out of cold storage, the second out of its own files, and
+    /// both hand back the same `messages` the task wrote.
+    #[tokio::test]
+    async fn an_archived_and_a_live_window_answer_with_their_own_transcripts() {
+        let (lua, _dir) = headless();
+        let id = stored_with_two_subagent_windows(&lua);
+
+        assert_eq!(
+            subagents_payloads(&lua, id, "1").await,
+            [(
+                TOOL_ID.to_owned(),
+                serde_json::to_value([Message::user("worker task".into())]).unwrap()
+            )]
+        );
+        assert_eq!(
+            subagents_payloads(&lua, id, CURRENT_WINDOW_ID).await,
+            [(
+                TOOL_ID_2.to_owned(),
+                serde_json::to_value([Message::user("helper task".into())]).unwrap()
+            )]
         );
     }
 
