@@ -1,8 +1,19 @@
+use std::fs;
 use std::sync::Arc;
 
 use maki_agent::tools::ToolRegistry;
-use maki_lua::PluginHost;
+use maki_lua::test_support::load_source_as_bundled;
+use maki_lua::{PluginHost, PluginPermissions};
 use test_case::test_case;
+
+const LANGUAGES_PLUGIN: &str = "languages";
+const LANGUAGES_HARNESS: &str = r#"require("tests.harness")"#;
+const REPORT: &str = r#"require("maki.test_helpers").report()"#;
+const LANG_SPEC_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../plugins/languages/tests/lang"
+);
+const THIS_FILE: &str = include_str!("spec.rs");
 
 #[test_case("completion", include_str!("../../plugins/completion/tests/spec.lua") ; "completion_plugin_spec")]
 #[test_case("edit", include_str!("../../plugins/edit/tests/spec.lua") ; "edit_plugin_spec")]
@@ -22,4 +33,55 @@ fn plugin_spec(name: &str, spec: &str) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source(&format!("{name}_spec"), spec)
         .unwrap_or_else(|e| panic!("{name} spec failed:\n{e}"));
+}
+
+/// One case per language, so each cold Wasm compile gets its own test slot.
+#[test_case("routes" ; "routes")]
+#[test_case("lang.bazel" ; "lang_bazel")]
+#[test_case("lang.clojure" ; "lang_clojure")]
+#[test_case("lang.containerfile" ; "lang_containerfile")]
+#[test_case("lang.css" ; "lang_css")]
+#[test_case("lang.dart" ; "lang_dart")]
+#[test_case("lang.elixir" ; "lang_elixir")]
+#[test_case("lang.gleam" ; "lang_gleam")]
+#[test_case("lang.hcl" ; "lang_hcl")]
+#[test_case("lang.html" ; "lang_html")]
+#[test_case("lang.kotlin" ; "lang_kotlin")]
+#[test_case("lang.make" ; "lang_make")]
+#[test_case("lang.nix" ; "lang_nix")]
+#[test_case("lang.ruby" ; "lang_ruby")]
+#[test_case("lang.scala" ; "lang_scala")]
+#[test_case("lang.sql" ; "lang_sql")]
+#[test_case("lang.swift" ; "lang_swift")]
+#[test_case("lang.v" ; "lang_v")]
+#[test_case("lang.zig" ; "lang_zig")]
+fn languages_plugin_spec(module: &str) {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let source = format!("{LANGUAGES_HARNESS}\nrequire(\"tests.{module}\")\n{REPORT}");
+    load_source_as_bundled(
+        &host,
+        LANGUAGES_PLUGIN,
+        &source,
+        PluginPermissions::trusted(),
+    )
+    .unwrap_or_else(|e| panic!("{LANGUAGES_PLUGIN} {module} spec failed:\n{e}"));
+}
+
+/// The cases above are listed by hand, so a new `tests/lang/<x>.lua` would
+/// otherwise never run.
+#[test]
+fn every_language_spec_has_a_case() {
+    let missing: Vec<String> = fs::read_dir(LANG_SPEC_DIR)
+        .unwrap()
+        .filter_map(|entry| {
+            let stem = entry.unwrap().path().file_stem()?.to_str()?.to_owned();
+            let case = format!("\"lang.{stem}\"");
+            (!THIS_FILE.contains(&case)).then_some(stem)
+        })
+        .collect();
+
+    assert!(
+        missing.is_empty(),
+        "no languages_plugin_spec case for {missing:?}"
+    );
 }

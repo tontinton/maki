@@ -457,12 +457,16 @@ Resolves {rel} against the directory this plugin was loaded from, so a
 package can name its own files, like a grammar for
 `maki.treesitter.language.add`. The file does not have to exist.
 
+A built-in plugin has no directory on disk, so it gets a `builtin:` path
+that only `maki.treesitter.language.add` opens.
+
 **Parameters:**
 
 - `{rel}` (`string`) Path inside the package, e.g. `"grammars/haskell.wasm"`.
 
-**Returns:** (`string|nil`, `string|nil`) Absolute path, or nil and an error when
-  this plugin has no directory or {rel} is absolute or contains `..`.
+**Returns:** (`string|nil`, `string|nil`) A path for `maki.treesitter.language.add`
+  (absolute on disk, `builtin:` in a built-in plugin), or nil and an error
+  when this plugin has no directory or {rel} is absolute or contains `..`.
 
 **Example:**
 
@@ -6759,29 +6763,37 @@ maki.treesitter.language.add({lang}, {opts?})
 
 Registers {lang} for use with tree-sitter, like `vim.treesitter.language.add`.
 
-Without `path` it only checks that {lang} is available. With `path` it
-loads a Wasm grammar (built with `tree-sitter build --wasm`) under {lang},
-so `get_parser` and queries can use it. The first add compiles the grammar
-and yields while it does, so call it where Lua can wait. Parsing with a
-Wasm grammar yields too.
+Without `path` it checks that {lang} is available. A language compiled
+into maki or already loaded is. So is one an enabled built-in plugin
+ships a grammar for, which this loads the way that plugin would, with no
+permission needed. With `path` it loads a Wasm grammar (built with
+`tree-sitter build --wasm`) under {lang}, so `get_parser` and queries can
+use it. The first add of a Wasm grammar compiles it and yields while it
+does, so call it where Lua can wait. Parsing with a Wasm grammar yields
+too.
 
-A grammar inside this plugin's own directory (see `maki.pack.path`) needs
-no permission. Anywhere else, including through a symlink that leads out
-of the directory, it needs `fs_read`. Without it, a missing file is
+A grammar inside this plugin (see `maki.pack.path`) needs no permission.
+Anywhere else, including through a symlink that leads out of the
+plugin's directory, it needs `fs_read`. Without it, a missing file is
 denied too.
 
-A compiled-in language cannot be replaced. A name stays bound to the first
-file it was loaded from, and the outcome of that load, success or failure,
-stands until restart.
+A compiled-in language cannot be replaced. The name of a grammar a
+built-in plugin ships is reserved for that plugin while it is enabled, so
+no other plugin can add it from a path. Disable the built-in plugin to
+ship your own grammar under that name. A name stays bound to the first
+file it was loaded from, and the outcome of that load, success or
+failure, stands until restart.
 
 **Parameters:**
 
 - `{lang}` (`string`) Language name, e.g. `"rust"`.
-- `{opts?}` (`table?`) `path` (string?) - the grammar's `.wasm` file.
+- `{opts?}` (`table?`) `path` (string?) - the grammar's `.wasm` file, or the
+  same compressed with zstd as `.wasm.zst`.
   - `symbol_name` (`string?`) the name the grammar was generated with, when
 
-  it differs from {lang}. Default: {lang}. Both names may only use ASCII
-  letters, digits and `_`.
+  it differs from {lang}. Default: {lang}, or else the one language the
+  grammar exports, so a fork that kept its own name loads without it.
+  Both names may only use ASCII letters, digits and `_`.
 
 
 **Returns:** (`boolean?`, `string?`) `true`, or nil plus an error if {lang} is

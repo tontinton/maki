@@ -1,6 +1,7 @@
 //! Wasm grammars the way a language pack ships them: a package adds one with
 //! `maki.treesitter.language.add`, parses with it, and routes `index` to it.
 
+use std::collections::HashMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -10,9 +11,10 @@ use std::sync::Arc;
 use maki_agent::AgentMode;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::tools::test_support::stub_ctx;
+use maki_config::PluginsConfig;
 use maki_lua::test_support::{
-    GRAMMAR_NOT_FOUND_ERR, LANG_NOT_FOUND_ERR, NO_PACK_DIR_ERR, PACK_PATH_ESCAPE_ERR,
-    PERMISSION_DENIED, runtime,
+    BUNDLED_LANG_ERR, BUNDLED_PATH_PREFIX, GRAMMAR_NOT_FOUND_ERR, LANG_NOT_FOUND_ERR,
+    NO_PACK_DIR_ERR, PACK_PATH_ESCAPE_ERR, PERMISSION_DENIED, load_source_as_bundled, runtime,
 };
 use maki_lua::{Permission, PluginError, PluginHost, PluginPermissions};
 use maki_providers::test_support::isolated_home;
@@ -49,6 +51,43 @@ const CLIMB_EXISTING_MARK: &str = "@CLIMB_EXISTING@";
 /// The same climb through a subdir that does not exist.
 const CLIMB_MISSING_MARK: &str = "@CLIMB_MISSING@";
 const UNSUPPORTED_FX: &str = "Unsupported file type: .fx";
+const LANGUAGES_PLUGIN: &str = "languages";
+const OTHER_BUILTIN: &str = "index";
+const HTML_LANG: &str = "html";
+/// The html grammar under a name no built-in plugin ships, so any caller may
+/// try it and only the path decides.
+const HTML_ALIAS: &str = "html_alias";
+const HTML_GRAMMAR: &str = "grammars/html.wasm.zst";
+const MISSING_GRAMMAR: &str = "grammars/nope.wasm.zst";
+const HTML_ROOT: &str = "document";
+const HTML_FILE: &str = "page.html";
+const HTML_SOURCE: &str = r#"<html>
+<body>
+  <div id="myId" class="cls1 cls2">
+    <section class="intro">
+      <p>Text</p>
+    </section>
+  </div>
+</body>
+</html>
+"#;
+const HTML_NEEDLE: &str = "<div#myId.cls1.cls2>";
+const MAKE_FILE: &str = "Makefile";
+const MAKE_SOURCE: &str = "build: src/main.rs\n\tcargo build --release\n\tstrip target/release/bin\n\ninstall: build\n\tcp target/release/bin /usr/local/bin\n";
+const MAKE_NEEDLE: &str = "install: [5-6]";
+const SHADOWED_MODULE: &str = "languages";
+const SHADOWED_MODULE_FILE: &str = "lua/languages/init.lua";
+const OWN_MODULE_MARK: &str = "the pack's own languages module";
+const SHARED_MODULE: &str = "maki.truncate";
+/// Shipped by `languages` and loaded by no other test here, so a name binds
+/// only where its own test says.
+const RUBY_LANG: &str = "ruby";
+const ZIG_LANG: &str = "zig";
+/// Its grammar exports `tree_sitter_clojure_orchard`, so loading it by name
+/// alone proves the symbol is found in the grammar.
+const CLOJURE_LANG: &str = "clojure";
+const CLOJURE_GRAMMAR: &str = "grammars/clojure.wasm.zst";
+const CLOJURE_SOURCE: &str = "(defn inc2 [x] (+ x 2))\n";
 
 /// Routes `.fx` files to the pack's own grammar, adding it under `@LANG@` on
 /// the first one, the way the language pack docs do.
@@ -141,11 +180,24 @@ assert(not root:has_error(), "the fixture source parsed with errors")
     (pack, outside)
 }
 
+/// Every default builtin, with `languages` left out when it is not enabled.
+fn builtins_host(languages_enabled: bool) -> PluginHost {
+    let mut host = PluginHost::new(registry()).unwrap();
+    let mut config = PluginsConfig::from_plugins(HashMap::new());
+    if !languages_enabled {
+        config.names.retain(|name| name != LANGUAGES_PLUGIN);
+    }
+    host.load_builtins(&config).unwrap();
+    host
+}
+
 fn assert_load(pack: &TempDir, fs_read: bool, expected_err: Option<&str>) {
     let host = PluginHost::new(registry()).unwrap();
 
-    let result = load(&host, pack, fs_read);
+    assert_outcome(load(&host, pack, fs_read), expected_err);
+}
 
+fn assert_outcome(result: Result<(), PluginError>, expected_err: Option<&str>) {
     match expected_err {
         None => result.unwrap(),
         Some(expected) => {
@@ -229,6 +281,154 @@ assert(err == {NO_PACK_DIR_ERR:?}, tostring(err))
     host.load_source("no_dir", &src).unwrap();
 }
 
+/// Adds the html grammar `languages` ships by its `builtin:` path, from the
+/// built-in plugin `builtin`, or from a package when that is `None`.
+#[test_case(Some(LANGUAGES_PLUGIN), HTML_GRAMMAR, false, None ; "own_grammar_needs_no_grant")]
+#[test_case(Some(LANGUAGES_PLUGIN), MISSING_GRAMMAR, false, Some(GRAMMAR_NOT_FOUND_ERR) ; "own_missing_grammar_is_not_found")]
+#[test_case(Some(OTHER_BUILTIN), HTML_GRAMMAR, false, Some(PERMISSION_DENIED) ; "other_builtin_needs_fs_read")]
+#[test_case(None, HTML_GRAMMAR, false, Some(PERMISSION_DENIED) ; "package_needs_fs_read")]
+#[test_case(None, HTML_GRAMMAR, true, Some(GRAMMAR_NOT_FOUND_ERR) ; "package_never_reaches_embedded_bytes")]
+fn add_builtin_grammar(
+    builtin: Option<&str>,
+    rel: &str,
+    fs_read: bool,
+    expected_err: Option<&str>,
+) {
+    let _home = isolated_home();
+    let path = format!("{BUNDLED_PATH_PREFIX}{LANGUAGES_PLUGIN}/{rel}");
+    let src = format!(
+        r#"
+assert(maki.treesitter.language.add({HTML_ALIAS:?}, {{ path = {path:?}, symbol_name = {HTML_LANG:?} }}))
+local parser = assert(maki.treesitter.get_parser({HTML_SOURCE:?}, {HTML_ALIAS:?}))
+local root = assert(parser:parse())[1]:root()
+assert(root:type() == {HTML_ROOT:?}, root:type())
+assert(not root:has_error(), "the html source parsed with errors")
+"#
+    );
+    let host = PluginHost::new(registry()).unwrap();
+
+    let result = match builtin {
+        Some(name) => load_source_as_bundled(&host, name, &src, permissions(fs_read)),
+        None => host.load_source_with_permissions(PACKAGE, &src, permissions(fs_read)),
+    };
+
+    assert_outcome(result, expected_err);
+}
+
+/// A pack can't take a name `languages` ships, even with a grammar of its
+/// own, and so can't decide what `index` gets for it.
+#[test]
+fn builtin_language_stays_with_its_plugin() {
+    let _home = isolated_home();
+    let pack_src = format!(
+        r#"
+local ok, err = maki.treesitter.language.add({HTML_LANG:?}, {{
+  path = assert(maki.pack.path({GRAMMAR_FILE:?})),
+  symbol_name = {FIXTURE_SYMBOL:?},
+}})
+assert(ok == nil, "a pack took a built-in plugin's language")
+assert(err:find({BUNDLED_LANG_ERR:?}, 1, true), err)
+"#
+    );
+    let owner_src = format!(
+        "assert(maki.treesitter.language.add({HTML_LANG:?}, {{ path = assert(maki.pack.path({HTML_GRAMMAR:?})) }}))"
+    );
+    let host = PluginHost::new(registry()).unwrap();
+
+    load(&host, &pack(&pack_src), false).unwrap();
+
+    load_source_as_bundled(&host, LANGUAGES_PLUGIN, &owner_src, permissions(false)).unwrap();
+}
+
+/// A disabled `languages` gives its names back, so a pack can ship its own
+/// grammar under one.
+#[test_case(true, Some(BUNDLED_LANG_ERR) ; "owner_enabled")]
+#[test_case(false, None ; "owner_disabled")]
+fn builtin_language_is_reserved_while_its_plugin_is_enabled(
+    languages_enabled: bool,
+    expected_err: Option<&str>,
+) {
+    let _home = isolated_home();
+    let src = format!(
+        r#"
+assert(maki.treesitter.language.add({RUBY_LANG:?}, {{
+  path = assert(maki.pack.path({GRAMMAR_FILE:?})),
+  symbol_name = {FIXTURE_SYMBOL:?},
+}}))
+"#
+    );
+    let host = builtins_host(languages_enabled);
+
+    assert_outcome(load(&host, &pack(&src), false), expected_err);
+}
+
+/// Any plugin may load a grammar `languages` ships by its name alone, with
+/// no grant. The owner's own add of that file then finds the name bound to
+/// the same grammar, whichever comes first.
+#[test_case(false ; "before_the_owner")]
+#[test_case(true ; "after_the_owner")]
+fn add_by_name_loads_a_shipped_grammar(owner_first: bool) {
+    let _home = isolated_home();
+    let by_name = format!(
+        r#"
+assert(maki.treesitter.language.add({CLOJURE_LANG:?}))
+local parser = assert(maki.treesitter.get_parser({CLOJURE_SOURCE:?}, {CLOJURE_LANG:?}))
+local root = assert(parser:parse())[1]:root()
+assert(not root:has_error(), "the clojure source parsed with errors")
+"#
+    );
+    let by_owner = format!(
+        "assert(maki.treesitter.language.add({CLOJURE_LANG:?}, {{ path = assert(maki.pack.path({CLOJURE_GRAMMAR:?})) }}))"
+    );
+    let host = PluginHost::new(registry()).unwrap();
+    let add_by_owner =
+        || load_source_as_bundled(&host, LANGUAGES_PLUGIN, &by_owner, permissions(false));
+
+    if owner_first {
+        add_by_owner().unwrap();
+    }
+    host.load_source_with_permissions(PACKAGE, &by_name, permissions(false))
+        .unwrap();
+    if !owner_first {
+        add_by_owner().unwrap();
+    }
+}
+
+#[test]
+fn add_by_name_skips_a_disabled_plugin() {
+    let _home = isolated_home();
+    let src = format!(
+        r#"
+local ok, err = maki.treesitter.language.add({ZIG_LANG:?})
+assert(ok == nil, "a disabled plugin's grammar loaded")
+assert(err == {LANG_NOT_FOUND_ERR:?} .. ": " .. {ZIG_LANG:?}, err)
+"#
+    );
+    let host = builtins_host(false);
+
+    host.load_source_with_permissions(PACKAGE, &src, permissions(false))
+        .unwrap();
+}
+
+/// A pack copied from `languages` keeps its module layout, and must run its
+/// own copy rather than the built-in one.
+#[test]
+fn own_module_wins_over_a_bundled_one() {
+    let src = format!(
+        r#"
+assert(require({SHADOWED_MODULE:?}) == {OWN_MODULE_MARK:?}, "the bundled module won")
+assert(require({SHARED_MODULE:?}), "shared modules stay reachable")
+"#
+    );
+    let pack = pack(&src);
+    let module = pack.path().join(SHADOWED_MODULE_FILE);
+    fs::create_dir_all(module.parent().unwrap()).unwrap();
+    fs::write(module, format!("return {OWN_MODULE_MARK:?}")).unwrap();
+    let host = PluginHost::new(registry()).unwrap();
+
+    load(&host, &pack, false).unwrap();
+}
+
 fn index(reg: &ToolRegistry, path: &Path) -> Result<String, String> {
     let entry = reg.get(INDEX_TOOL).expect("index is a builtin");
     let invocation = entry
@@ -273,4 +473,21 @@ fn ungranted_layer_is_skipped() {
     let err = index_fx(false).expect_err("an unentitled layer must not route .fx");
 
     assert!(err.starts_with(UNSUPPORTED_FX), "{err}");
+}
+
+/// The built-in `languages` plugin answers through the real `index` tool,
+/// routed by extension and by file name.
+#[test_case(HTML_FILE, HTML_SOURCE, HTML_NEEDLE ; "html_by_extension")]
+#[test_case(MAKE_FILE, MAKE_SOURCE, MAKE_NEEDLE ; "make_by_file_name")]
+fn index_uses_a_builtin_wasm_language(file_name: &str, source: &str, needle: &str) {
+    let _home = isolated_home();
+    let reg = registry();
+    let _host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let work = TempDir::new().unwrap();
+    let file = work.path().join(file_name);
+    fs::write(&file, source).unwrap();
+
+    let output = index(&reg, &file).expect("index failed");
+
+    assert!(output.contains(needle), "{output}");
 }

@@ -5,9 +5,9 @@
 -- calls. package() is valid but usually too broad to be useful in the index.
 
 return function(U)
-  local A = require("lang.bazel.analyze")(U)
-  local R = require("lang.bazel.render")(U)
-  local util = require("lang.bazel.util")
+  local A = require("languages.bazel.analyze")(U)
+  local R = require("languages.bazel.render")(U)
+  local util = require("languages.bazel.util")
 
   local function push_binding(stmt, state)
     if not stmt.name then

@@ -117,8 +117,6 @@ end
 
 case("default_routes", function()
   for _, c in ipairs({
-    { "x/Makefile", "make" },
-    { "/a.b/Makefile", "make" },
     { "a.js", "tsx" },
     { "a.jsx", "tsx" },
     { "a.tsx", "tsx" },
@@ -147,8 +145,8 @@ end)
 
 case("highlight_ext_by_extension_then_filename", function()
   eq(indexer.highlight_ext("/a.b/lib.rs"), "rs")
-  eq(indexer.EXT_TO_LANG[indexer.highlight_ext("/a.b/Makefile")], "make")
-  eq(indexer.highlight_ext("/a.b/README"), "")
+  eq(indexer.highlight_ext("/a.b/Makefile"), "Makefile")
+  eq(indexer.highlight_ext("/a.b/README"), "README")
 end)
 
 case("layer_adds_an_extension", function()

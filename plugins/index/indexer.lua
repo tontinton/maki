@@ -37,10 +37,7 @@ local EXT_TO_LANG = {
   jsx = "tsx",
   mjs = "javascript",
   cjs = "javascript",
-  gleam = "gleam",
   go = "go",
-  htm = "html",
-  html = "html",
   java = "java",
   c = "c",
   h = "c",
@@ -52,53 +49,17 @@ local EXT_TO_LANG = {
   hh = "cpp",
   ixx = "cpp",
   cs = "c_sharp",
-  rb = "ruby",
-  rake = "ruby",
-  gemspec = "ruby",
   php = "php",
-  swift = "swift",
-  kt = "kotlin",
-  kts = "kotlin",
-  scala = "scala",
-  sc = "scala",
   sh = "bash",
   bash = "bash",
   zsh = "bash",
   lua = "lua_lang",
-  ex = "elixir",
-  exs = "elixir",
   md = "markdown",
   markdown = "markdown",
-  clj = "clojure",
-  cljs = "clojure",
-  cljc = "clojure",
-  bb = "clojure",
-  bzl = "bazel_bzl",
-  v = "v",
-  zig = "zig",
-  nix = "nix",
-  dart = "dart",
   toml = "toml",
   yaml = "yaml",
   yml = "yaml",
-  sql = "sql",
-  css = "css",
   json = "json",
-  hcl = "hcl",
-  tf = "hcl",
-  tfvars = "hcl",
-  dockerfile = "containerfile",
-  mk = "make",
-}
-
-local FILENAME_TO_LANG = {
-  ["MODULE.bazel"] = "bazel_module",
-  ["BUILD"] = "bazel_build",
-  ["BUILD.bazel"] = "bazel_build",
-  ["Containerfile"] = "containerfile",
-  ["Dockerfile"] = "containerfile",
-  ["GNUmakefile"] = "make",
-  ["Makefile"] = "make",
 }
 
 -- JavaScript goes through the TSX grammar because that grammar is a superset
@@ -107,9 +68,6 @@ local FILENAME_TO_LANG = {
 local LANG_TO_PARSER = {
   lua_lang = "lua",
   javascript = "tsx",
-  bazel_build = "starlark",
-  bazel_module = "starlark",
-  bazel_bzl = "starlark",
 }
 
 local function parser_name(lang)
@@ -1163,13 +1121,11 @@ local LANG_ALIASES = {
 }
 
 local KNOWN_LANGS = {}
-for _, map in ipairs({ EXT_TO_LANG, FILENAME_TO_LANG }) do
-  for _, lang in pairs(map) do
-    KNOWN_LANGS[LANG_ALIASES[lang] or lang] = true
-  end
+for _, lang in pairs(EXT_TO_LANG) do
+  KNOWN_LANGS[LANG_ALIASES[lang] or lang] = true
 end
 
--- One index call needs one language, and requiring all ~34 specs up front
+-- One index call needs one language, and requiring every spec up front
 -- costs most of the plugin's load time, so they load on first use.
 local SPECS = {}
 
@@ -1178,17 +1134,13 @@ local function spec_for(name)
     return SPECS[name]
   end
   local module = LANG_ALIASES[name] or name
-  -- Guards the require below: only a name we map an extension or filename to
-  -- may turn into a module path.
+  -- Guards the require below: only a name we map an extension to may turn
+  -- into a module path.
   if not KNOWN_LANGS[module] then
     return nil
   end
 
-  -- Bazel file-kind specs live in lang/bazel/ because BUILD.bazel and
-  -- MODULE.bazel are detected by filename (not by extension), and all three
-  -- share the "starlark" tree-sitter parser.
-  local bazel_kind = module:match("^bazel_(.+)$")
-  local spec = require(bazel_kind and ("lang.bazel." .. bazel_kind) or ("lang." .. module))(U)
+  local spec = require("lang." .. module)(U)
   spec.version, spec.parser = SPEC_VERSION, parser_name(name)
   SPECS[name] = freeze_deep(spec)
   return spec
@@ -1202,7 +1154,7 @@ end
 -- Ignores the U it is given and builds from index's own, so a layer above
 -- that forgets to pass U down cannot break the built-in languages.
 local function default_languages(file)
-  return { spec_for(FILENAME_TO_LANG[file.name] or EXT_TO_LANG[file.ext]) }
+  return { spec_for(EXT_TO_LANG[file.ext]) }
 end
 
 -- Asks the {languages} chain which specs can index {path}. A bare spec is
@@ -1282,16 +1234,11 @@ local function index_source(source, lang_name)
   return index_specs(source, { spec })
 end
 
-local LANG_TO_EXT = {}
-for ext, lang in pairs(EXT_TO_LANG) do
-  if not LANG_TO_EXT[lang] then
-    LANG_TO_EXT[lang] = ext
-  end
-end
-
+-- A Makefile or Dockerfile has no extension, so the highlighter goes by the
+-- whole filename.
 local function highlight_ext(path)
   local file = file_of(path)
-  return file.ext or LANG_TO_EXT[FILENAME_TO_LANG[file.name]] or ""
+  return file.ext or file.name
 end
 
 return {
@@ -1300,6 +1247,7 @@ return {
   resolve = resolve,
   default_languages = default_languages,
   highlight_ext = highlight_ext,
+  U = U,
   EXT_TO_LANG = EXT_TO_LANG,
   TRUNCATED_SUFFIX = TRUNCATED_SUFFIX,
   PARSE_ERROR_NOTE = PARSE_ERROR_NOTE,

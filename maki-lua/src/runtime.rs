@@ -61,6 +61,7 @@ use crate::api::fs::publish_walks;
 use crate::api::keymap::KeymapReader;
 use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
 use crate::api::options::{PluginOptionSpecs, PluginOpts, collect_plugin_options};
+use crate::api::pack::PackDir;
 use crate::api::plan::{
     PlanRowHandlers, RowHandler, RowOwners, clear_plugin_rows, clear_session_rows,
     install_row_handlers, row_handler_opts, rows_from_table, rows_to_table,
@@ -90,7 +91,7 @@ use crate::docs_render;
 use crate::error::PluginError;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
 use crate::key_lint::KeyLint;
-use crate::loader::{EventHandle, bundled_source};
+use crate::loader::{DisabledBuiltins, EventHandle, bundled_plugin, bundled_source};
 use crate::pack::Interaction;
 use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
@@ -440,6 +441,9 @@ pub enum Request {
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
     WarmJit,
+    /// The bundled plugins the config turned off, so their grammar names are
+    /// free for anyone else.
+    DisableBuiltins(Vec<&'static str>),
     /// Install a `SessionSnapshotSlot` on the Lua thread. Headless drivers send
     /// one so `maki.session.read` works without a UI to ask.
     InstallSessionSnapshot {
@@ -1852,8 +1856,6 @@ struct ModuleLoader {
 }
 
 impl ModuleLoader {
-    /// Bundled modules are tried first, so a plugin cannot shadow
-    /// `maki.truncate` and friends with a file of its own.
     fn plugin_source(&self, rel_path: &str, modname: &str) -> Result<Option<String>, mlua::Error> {
         let Some(root) = self.require_root.as_ref() else {
             return Ok(None);
@@ -1909,8 +1911,10 @@ impl ModuleLoader {
     /// wrote.
     ///
     /// Both forms Neovim accepts are tried, `<mod>.lua` before
-    /// `<mod>/init.lua`. Every bundled candidate is tried before any plugin
-    /// file, so a package still cannot shadow a bundled module.
+    /// `<mod>/init.lua`. A plugin's own files win over the bundled ones, so a
+    /// pack copied from a built-in plugin runs its own edits, not the
+    /// original. The shadowing stays private, because `loaded` belongs to
+    /// this one plugin and its copy never reaches another.
     ///
     /// The lookup reads with `std::fs` on purpose: a require of a module that
     /// does not yield then answers on its first poll, so it still works where
@@ -1921,18 +1925,18 @@ impl ModuleLoader {
 
         let mut func = None;
         for rel_path in &candidates {
-            if let Some(bytecode) = self.bundled.bytecode(rel_path)? {
-                func = Some(self.bind(
-                    lua.load(bytecode.as_slice()).set_mode(ChunkMode::Binary),
-                    modname,
-                )?);
+            if let Some(source) = self.plugin_source(rel_path, modname)? {
+                func = Some(self.bind(load_user_source(lua, modname, &source), modname)?);
                 break;
             }
         }
         if func.is_none() {
             for rel_path in &candidates {
-                if let Some(source) = self.plugin_source(rel_path, modname)? {
-                    func = Some(self.bind(load_user_source(lua, modname, &source), modname)?);
+                if let Some(bytecode) = self.bundled.bytecode(rel_path)? {
+                    func = Some(self.bind(
+                        lua.load(bytecode.as_slice()).set_mode(ChunkMode::Binary),
+                        modname,
+                    )?);
                     break;
                 }
             }
@@ -4205,8 +4209,8 @@ impl LuaRuntime {
         Ok(env)
     }
 
-    /// Bundled dirs go first so plugins can `require()` shared modules
-    /// (like `maki.truncate`) without touching the filesystem.
+    /// Bundled dirs back up the plugin's own files, so plugins can
+    /// `require()` shared modules (like `maki.truncate`).
     fn create_require_fn(
         &self,
         env: &mlua::Table,
@@ -4283,11 +4287,15 @@ impl LuaRuntime {
             Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
             None => RequireRoot::sandboxed(dir),
         });
-        // Resolved once here, because `language.add` compares it against a
-        // grammar's resolved path.
-        let pack_dir: Option<Arc<Path>> = plugin_dir
-            .as_deref()
-            .map(|dir| Arc::from(canonicalize_clean(dir)));
+        // A disk dir is resolved once here, because `language.add` compares
+        // it against a grammar's resolved path.
+        let pack_dir = if authority == DeclAuthority::Bundled {
+            bundled_plugin(&name).map(PackDir::Bundled)
+        } else {
+            plugin_dir
+                .as_deref()
+                .map(|dir| PackDir::Disk(Arc::from(canonicalize_clean(dir))))
+        };
         let maki = create_maki_global(
             &self.lua,
             Arc::clone(&self.pending),
@@ -6013,6 +6021,9 @@ pub fn spawn(
                     match msg {
                         Request::Shutdown => break,
                         Request::WarmJit => codegen_armed = true,
+                        Request::DisableBuiltins(names) => {
+                            rt.lua.set_app_data(DisabledBuiltins(names));
+                        }
                         Request::InstallSessionSnapshot { provider } => {
                             rt.lua
                                 .set_app_data(crate::api::session::SessionSnapshotSlot(provider));

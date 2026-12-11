@@ -15,7 +15,11 @@ use syntect::util::LinesWithEndings;
 
 pub mod pool;
 
-const TOKEN_ALIASES: &[(&str, &str)] = &[("jsx", "js")];
+const TOKEN_ALIASES: &[(&str, &str)] = &[
+    ("jsx", "js"),
+    ("Containerfile", "dockerfile"),
+    ("BUILD", "bzl"),
+];
 pub const TAB_SPACES: &str = "  ";
 const BLOCK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HIGHLIGHT_PREFIX_BYTES: usize = 16 * 1024;
@@ -286,13 +290,13 @@ pub fn syntax_for_path(path: &str) -> &'static SyntaxReference {
 
 pub fn syntax_for_token(lang: &str) -> &'static SyntaxReference {
     let ss = syntax_set();
-    ss.find_syntax_by_token(lang)
-        .or_else(|| {
-            TOKEN_ALIASES
-                .iter()
-                .find(|(from, _)| *from == lang)
-                .and_then(|(_, to)| ss.find_syntax_by_token(to))
-        })
+    // Aliases go first because syntect matches extensions case-insensitively,
+    // and `BUILD` would otherwise hit the NAnt Build File syntax's `build`.
+    let token = TOKEN_ALIASES
+        .iter()
+        .find_map(|&(from, to)| (from == lang).then_some(to))
+        .unwrap_or(lang);
+    ss.find_syntax_by_token(token)
         .unwrap_or_else(|| ss.find_syntax_plain_text())
 }
 
@@ -1129,6 +1133,11 @@ mod tests {
     }
 
     #[test_case("jsx", "js"; "jsx_alias")]
+    #[test_case("Makefile", "mk"; "makefile_name")]
+    #[test_case("GNUmakefile", "mk"; "gnumakefile_name")]
+    #[test_case("Dockerfile", "dockerfile"; "dockerfile_name")]
+    #[test_case("Containerfile", "dockerfile"; "containerfile_name")]
+    #[test_case("BUILD", "bzl"; "bazel_build_name")]
     fn token_alias_resolves(alias: &str, canonical: &str) {
         warmup();
         let aliased = syntax_for_token(alias);

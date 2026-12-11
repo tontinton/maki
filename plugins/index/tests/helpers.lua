@@ -7,14 +7,33 @@ local indexer = require("indexer")
 
 local M = {}
 
+local spec_of
+
+-- Lets another plugin run these per-language tests on its own specs. `idx`
+-- then takes each spec from {fn}(lang) instead of index's own.
+function M.use_specs(fn)
+  spec_of = fn
+end
+
+function M.index_source(source, lang)
+  if not spec_of then
+    return indexer.index_source(source, lang)
+  end
+  local spec, err = spec_of(lang)
+  if not spec then
+    return nil, err
+  end
+  return indexer.index_specs(source, { spec })
+end
+
 function M.idx(source, lang)
-  local result, err = indexer.index_source(source, lang)
+  local result, err = M.index_source(source, lang)
   assert(result, "index failed for " .. lang .. ": " .. tostring(err))
   return result
 end
 
 function M.idx_with_meta(source, lang)
-  local result, meta = indexer.index_source(source, lang)
+  local result, meta = M.index_source(source, lang)
   assert(result, "index failed for " .. lang .. ": " .. tostring(meta))
   return result, meta
 end

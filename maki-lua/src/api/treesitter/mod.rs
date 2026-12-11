@@ -4,12 +4,10 @@ pub(crate) mod node;
 pub(crate) mod query;
 pub(crate) mod tree;
 
-use std::path::Path;
-use std::sync::Arc;
-
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{AnyUserData, Lua, LuaString, Result as LuaResult, Table};
 
+use crate::api::pack::PackDir;
 use crate::api::util::pair::{Pair, err_pair};
 use crate::language::Language;
 use crate::plugin_permissions::PluginPermissions;
@@ -203,7 +201,7 @@ lua_table! {
 pub(crate) fn create_treesitter_table(
     lua: &Lua,
     permissions: &PluginPermissions,
-    pack_dir: Option<Arc<Path>>,
+    pack_dir: Option<PackDir>,
 ) -> LuaResult<Table> {
     let t = lua.create_table()?;
     add_treesitter_fns(&t, lua)?;

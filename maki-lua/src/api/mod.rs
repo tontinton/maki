@@ -32,13 +32,13 @@ pub(crate) mod uv;
 pub(crate) mod version;
 pub(crate) mod yaml;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use mlua::{Lua, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::options::PluginOpts;
+use crate::api::pack::PackDir;
 use crate::api::tool::{PendingRules, PendingTools};
 use crate::api::util::command::UiAction;
 use crate::plugin_permissions::{Permission, PluginReach, warn_invalid_net_hosts};
@@ -46,7 +46,7 @@ use maki_providers::plugin::DeclAuthority;
 
 /// Who a `maki` global belongs to: the name everything it registers is filed
 /// under, whether that code shipped inside the binary, the slugs the trust
-/// layer granted this load to register, and the directory it was loaded from,
+/// layer granted this load to register, and the files it was loaded from,
 /// if any. One value, so a call site cannot hand over the name and forget the
 /// authority behind it.
 #[derive(Clone)]
@@ -54,7 +54,7 @@ pub(crate) struct Owner {
     pub name: Arc<str>,
     pub authority: DeclAuthority,
     pub granted_providers: Arc<[String]>,
-    pub dir: Option<Arc<Path>>,
+    pub dir: Option<PackDir>,
 }
 
 pub(crate) fn create_maki_global(

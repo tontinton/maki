@@ -1,6 +1,6 @@
 -- Tree-sitter / Nix AST primitives for the nix indexer.
 --
--- Private to `lang.nix.analyze`. Extractors must not require this directly:
+-- Private to `languages.nix.analyze`. Extractors must not require this directly:
 -- anything an extractor needs is exposed through `analyze.lua` instead, so the
 -- tree-sitter / grammar shape stays a single-layer concern.
 
