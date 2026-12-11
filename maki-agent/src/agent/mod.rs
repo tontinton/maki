@@ -24,7 +24,8 @@ pub use hook::{
 pub use instructions::{
     CallInstructions, Instructions, LoadedInstructions, build_system_prompt,
     default_instruction_files, find_subdirectory_instructions, is_instruction_file,
-    load_instruction_text, load_instructions,
+    load_instruction_text, load_instruction_text_display, load_instructions,
+    load_instructions_display,
 };
 #[cfg(test)]
 pub(crate) use run::testing;
