@@ -418,6 +418,10 @@ pub struct SessionMeta {
     pub session_rules: Vec<StoredRule>,
     #[serde(default)]
     pub context_size: u32,
+    /// Per-session override of the model's own context window, in tokens.
+    /// `None` means the catalog value for the spec applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_draft: Option<String>,
     /// The plugins that changed `input_draft`, `None` when none did. Enter
@@ -2391,6 +2395,17 @@ where
         self.rewrite();
     }
 
+    /// A per-session override of the model's own context window; `None`
+    /// restores it. It rides the `meta` record, which appends carry, so the
+    /// log is not rewritten for it.
+    pub fn set_context_window(&mut self, window: Option<u32>) {
+        if self.meta.context_window == window {
+            return;
+        }
+        self.meta.context_window = window;
+        self.touch();
+    }
+
     pub fn add_model_usage(&mut self, model: &str, provider: &str, usage: StoredTokenUsage) {
         let key = if provider.is_empty() {
             model.to_owned()
@@ -3537,6 +3552,39 @@ mod tests {
         assert_eq!(
             load_cwd_index(dir).get("/new"),
             Some(&session.id.to_string())
+        );
+    }
+
+    /// The window rides the `meta` record, which appends carry, so it needs
+    /// no rewrite and no cursor reset.
+    #[test]
+    fn context_window_changes_append() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/cwd");
+        session.push_message(user_message("hi"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+
+        session.set_context_window(Some(50_000));
+        log.append(&claim_for(dir, &session), &session)
+            .expect("a meta change appends");
+        assert_eq!(
+            TestSession::load_from(session.id, dir)
+                .unwrap()
+                .meta
+                .context_window,
+            Some(50_000)
+        );
+
+        session.set_context_window(None);
+        log.append(&claim_for(dir, &session), &session)
+            .expect("lifting the cap appends too");
+        assert_eq!(
+            TestSession::load_from(session.id, dir)
+                .unwrap()
+                .meta
+                .context_window,
+            None
         );
     }
 
