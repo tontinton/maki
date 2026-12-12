@@ -3828,7 +3828,6 @@ name = "maki-otel"
 version = "0.7.4"
 dependencies = [
  "http",
- "maki-config",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry-proto",

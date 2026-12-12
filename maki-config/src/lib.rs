@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU16;
@@ -355,7 +355,6 @@ pub struct ConfigField {
     pub ty: &'static str,
     pub default: ConfigValue,
     pub min: Option<u64>,
-    pub env: Option<&'static str>,
     pub description: &'static str,
 }
 
@@ -365,7 +364,6 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         ty: "bool",
         default: ConfigValue::Bool(false),
         min: None,
-        env: None,
         description: "Start every session with YOLO mode (skip permission prompts, deny rules still apply)",
     },
     ConfigField {
@@ -373,7 +371,6 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         ty: "bool",
         default: ConfigValue::Bool(false),
         min: None,
-        env: None,
         description: "Start every session with fast mode (Anthropic Opus or eligible Codex subscription models, ignored elsewhere)",
     },
     ConfigField {
@@ -381,7 +378,6 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         ty: "bool",
         default: ConfigValue::Bool(false),
         min: None,
-        env: None,
         description: "Start every session with workflow mode (task callable inside code_execution)",
     },
     ConfigField {
@@ -389,7 +385,6 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         ty: "bool | string",
         default: ConfigValue::Str("none"),
         min: None,
-        env: None,
         description: "Pin the thinking level of every new session: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level",
     },
 ];
@@ -567,8 +562,6 @@ pub struct RawConfig {
     pub trust: TrustFileConfig,
     #[merge(nested)]
     pub instructions: InstructionsFileConfig,
-    #[merge(nested)]
-    pub telemetry: TelemetryConfig,
     #[merge(with = merge_plugins)]
     pub plugins: HashMap<String, PluginFileConfig>,
 }
@@ -611,7 +604,6 @@ impl RawConfig {
             storage: StorageConfig::from_file(self.storage),
             net: NetConfig::from_file(self.net),
             trust: TrustConfig::from_file(self.trust)?,
-            telemetry: self.telemetry,
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::from_plugins_and_packages(self.plugins, packages),
         })
@@ -1226,7 +1218,6 @@ pub struct Config {
     pub storage: StorageConfig,
     pub net: NetConfig,
     pub trust: TrustConfig,
-    pub telemetry: TelemetryConfig,
     pub permissions: PermissionsConfig,
     pub plugins: PluginsConfig,
 }
@@ -1988,156 +1979,6 @@ fn normalize_remote_url(url: &str) -> String {
         normalized = stripped.to_owned();
     }
     normalized
-}
-
-/// OpenTelemetry export settings. Every field also has an `OTEL_*` (or
-/// `MAKI_*`) environment variable, which wins over what is set here.
-///
-/// Fields stay optional: `maki-otel` owns the defaults, so the meaning of
-/// "unset" is decided in one place.
-#[derive(Deserialize, Debug, Clone, ConfigSection, Merge)]
-#[serde(default, deny_unknown_fields)]
-#[config(section = "telemetry")]
-pub struct TelemetryConfig {
-    #[config(default = None, ty = "bool", default_doc = "false",
-             env = "MAKI_ENABLE_TELEMETRY",
-             desc = "Master switch")]
-    pub enabled: Option<bool>,
-
-    #[config(default = None, ty = "string", default_doc = "none",
-             env = "OTEL_METRICS_EXPORTER",
-             desc = "Where metrics go: `otlp`, `console`, `none`, or a comma-separated mix")]
-    pub metrics_exporter: Option<String>,
-
-    #[config(default = None, ty = "string", default_doc = "none",
-             env = "OTEL_LOGS_EXPORTER",
-             desc = "Where events go: `otlp`, `console`, `none`, or a comma-separated mix")]
-    pub logs_exporter: Option<String>,
-
-    #[config(default = None, ty = "string", default_doc = "http/json",
-             env = "OTEL_EXPORTER_OTLP_PROTOCOL",
-             desc = "OTLP protocol: `grpc`, `http/protobuf`, or `http/json`")]
-    pub protocol: Option<String>,
-
-    #[config(default = None, ty = "string", default_doc = "http://localhost:4318",
-             env = "OTEL_EXPORTER_OTLP_ENDPOINT",
-             desc = "Collector endpoint. HTTP appends `/v1/metrics` and `/v1/logs`. The gRPC default is `http://localhost:4317`")]
-    pub endpoint: Option<String>,
-
-    #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_HEADERS",
-             desc = "Headers sent with every export")]
-    pub headers: Option<BTreeMap<String, String>>,
-
-    #[config(default = None, ty = "integer", default_doc = "10000",
-             env = "OTEL_EXPORTER_OTLP_TIMEOUT",
-             desc = "Deadline for one export, retries included (ms)")]
-    pub timeout_ms: Option<u64>,
-
-    #[config(default = None, ty = "string", default_doc = "none",
-             env = "OTEL_EXPORTER_OTLP_COMPRESSION",
-             desc = "Payload compression: `gzip` or `none`")]
-    pub compression: Option<String>,
-
-    #[config(default = None, ty = "string", default_doc = "-",
-             env = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
-             desc = "Metrics-only protocol override")]
-    pub metrics_protocol: Option<String>,
-
-    #[config(default = None, ty = "string", default_doc = "-",
-             env = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-             desc = "Metrics-only endpoint, used verbatim with no path appended")]
-    pub metrics_endpoint: Option<String>,
-
-    #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-             desc = "Metrics-only headers, merged over `headers`")]
-    pub metrics_headers: Option<BTreeMap<String, String>>,
-
-    #[config(default = None, ty = "integer", default_doc = "-",
-             env = "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
-             desc = "Metrics-only export deadline (ms)")]
-    pub metrics_timeout_ms: Option<u64>,
-
-    #[config(default = None, ty = "string", default_doc = "-",
-             env = "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
-             desc = "Logs-only protocol override")]
-    pub logs_protocol: Option<String>,
-
-    #[config(default = None, ty = "string", default_doc = "-",
-             env = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-             desc = "Logs-only endpoint, used verbatim with no path appended")]
-    pub logs_endpoint: Option<String>,
-
-    #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-             desc = "Logs-only headers, merged over `headers`")]
-    pub logs_headers: Option<BTreeMap<String, String>>,
-
-    #[config(default = None, ty = "integer", default_doc = "-",
-             env = "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT",
-             desc = "Logs-only export deadline (ms)")]
-    pub logs_timeout_ms: Option<u64>,
-
-    #[config(default = None, ty = "integer", default_doc = "60000",
-             env = "OTEL_METRIC_EXPORT_INTERVAL",
-             desc = "How often metrics are exported (ms)")]
-    pub metrics_interval_ms: Option<u64>,
-
-    #[config(default = None, ty = "integer", default_doc = "1000",
-             env = "OTEL_LOGS_EXPORT_INTERVAL, OTEL_BLRP_SCHEDULE_DELAY",
-             desc = "How often queued events are flushed (ms)")]
-    pub logs_interval_ms: Option<u64>,
-
-    #[config(default = None, ty = "integer", default_doc = "2048",
-             env = "OTEL_BLRP_MAX_QUEUE_SIZE",
-             desc = "Event queue capacity, at most 65536. Events are dropped when it is full")]
-    pub logs_max_queue_size: Option<usize>,
-
-    #[config(default = None, ty = "integer", default_doc = "512",
-             env = "OTEL_BLRP_MAX_EXPORT_BATCH_SIZE",
-             desc = "Maximum events per export request")]
-    pub logs_max_export_batch_size: Option<usize>,
-
-    #[config(default = None, ty = "string", default_doc = "delta",
-             env = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
-             desc = "Metric temporality: `cumulative`, `delta` or `lowmemory`")]
-    pub metrics_temporality: Option<String>,
-
-    #[config(default = None, ty = "string", default_doc = "maki",
-             env = "OTEL_SERVICE_NAME",
-             desc = "`service.name` on the exported resource")]
-    pub service_name: Option<String>,
-
-    #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_RESOURCE_ATTRIBUTES",
-             desc = "Extra resource attributes, your place for team or environment labels")]
-    pub resource_attributes: Option<BTreeMap<String, String>>,
-
-    #[config(default = None, ty = "bool", default_doc = "true",
-             env = "OTEL_METRICS_INCLUDE_SESSION_ID",
-             desc = "Attach `session.id` to metrics. Turn off to keep metric cardinality low")]
-    pub metrics_include_session_id: Option<bool>,
-
-    #[config(default = None, ty = "bool", default_doc = "false",
-             env = "OTEL_METRICS_INCLUDE_VERSION",
-             desc = "Attach `app.version` to metrics")]
-    pub metrics_include_version: Option<bool>,
-
-    #[config(default = None, ty = "bool", default_doc = "false",
-             env = "OTEL_LOG_USER_PROMPTS",
-             desc = "Include prompt text in `maki.user_prompt` events. Off by default")]
-    pub log_user_prompts: Option<bool>,
-
-    #[config(default = None, ty = "bool", default_doc = "false",
-             env = "OTEL_LOG_TOOL_DETAILS",
-             desc = "Include tool input in `maki.tool_result` events. Off by default")]
-    pub log_tool_details: Option<bool>,
-
-    #[config(default = None, ty = "integer", default_doc = "10240",
-             env = "MAKI_OTEL_CONTENT_MAX_LENGTH",
-             desc = "Character cap on any logged prompt or tool input")]
-    pub content_max_length: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3730,7 +3571,6 @@ mod tests {
             storage: StorageConfig::default(),
             net: NetConfig::default(),
             trust: TrustConfig::default(),
-            telemetry: TelemetryConfig::default(),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),
         };
@@ -4552,7 +4392,7 @@ mod tests {
     #[test_case("agent = { bash_timeout_secs = 60 }\n" ; "moved_bash_timeout")]
     #[test_case("agent = { search_result_limit = 50 }\n" ; "moved_search_limit")]
     #[test_case("[index]\nmax_file_size_mb = 4\n" ; "removed_index_section")]
-    #[test_case("[telemetry]\nmetrics_export_timeout_ms = 5000\n" ; "removed_telemetry_timeout")]
+    #[test_case("[telemetry]\nenabled = true\n" ; "removed_telemetry_section")]
     fn deny_unknown_fields_rejects(toml_str: &str) {
         let result: Result<RawConfig, _> = toml::from_str(toml_str);
         assert!(
