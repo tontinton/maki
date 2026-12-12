@@ -1,0 +1,11 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+List stored project trust decisions
+
+Usage: maki trust list
+
+Options:
+  -h, --help
+          Print help

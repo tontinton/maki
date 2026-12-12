@@ -4,24 +4,31 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::iter;
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use common::{
-    Chat, WAIT, call_ctx, done_text, exec, next_event, next_task_done, request_move, wait_live_buf,
-    wait_movable,
+    Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_done, poll_until,
+    request_move, wait_live_buf, wait_movable,
 };
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, ToolDoneEvent,
-    ToolOutput,
+    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
+    ToolDoneEvent, ToolOutput,
 };
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK, runtime};
 use maki_lua::{MoveOutcome, PluginHost};
+use maki_providers::provider::{BoxFuture, Provider};
+use maki_providers::{
+    AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
+    StopReason, StreamResponse, TokenUsage,
+};
+use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
 const TASK_RUNNER_SRC: &str = include_str!("../../plugins/task/runner.lua");
@@ -782,7 +789,20 @@ impl ModelCall {
         id: &str,
         input: Value,
     ) -> Self {
-        let (ctx, events) = call_ctx(reg, chat.id, run, id);
+        Self::start_shaped(reg, chat, run, id, input, |_| {})
+    }
+
+    /// The same call on a ctx the test shaped: its own provider, its own scopes.
+    fn start_shaped(
+        reg: &Arc<ToolRegistry>,
+        chat: &Chat,
+        run: &CancelToken,
+        id: &str,
+        input: Value,
+        shape: impl FnOnce(&mut ToolContext),
+    ) -> Self {
+        let (mut ctx, events) = call_ctx(reg, chat.id, run, id);
+        shape(&mut ctx);
         let reg = Arc::clone(reg);
         let (result_tx, result) = sync_channel(1);
         thread::spawn(move || {
@@ -876,4 +896,245 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
         _ => None,
     });
     assert!(final_body.contains(PLAIN_TEXT), "{final_body}");
+}
+
+/// The card only paints on a real prompt, so these tests run the real session
+/// API and stub only the model. A subagent dispatches through the process-wide
+/// registry, so its tool has to live there.
+const LIVE_TASK_PLUGIN: &str = "task_policy_live";
+const PEEK_PLUGIN: &str = "task_policy_peek";
+const PEEK_TOOL: &str = "peek";
+const PEEK_PREFIX: &str = "looked at ";
+const PEEK_TARGET: &str = "the frame";
+const DRAWN_HEAD: &str = "looked at the frame";
+const DRAWN_SPAN_STYLE: &str = "dim";
+const DRAWN_STYLE: &str = "string";
+const LIVE_CALL_ID: &str = "toolu_live";
+const SUB_CALL_ID: &str = "toolu_sub_call";
+const LIVE_NAME: &str = "check the fixture";
+const LIVE_ANSWER: &str = "nothing to report";
+const FAULT_MSG: &str = "the model refused to answer";
+const FAULT_TOOL: &str = "the scripted model";
+
+/// A subagent tool that draws its own header, so a card showing it cannot be
+/// showing a name the host made up.
+const PEEK_SRC: &str = r#"
+maki.api.register_tool({
+  name = "peek",
+  description = "look at one thing",
+  schema = { type = "object", properties = { target = { type = "string" } } },
+  audiences = { "research_sub" },
+  header = function(input)
+    local buf = maki.ui.buf()
+    buf:line({ { "@PEEK_PREFIX@", "@DRAWN_SPAN_STYLE@" }, { input.target, "@DRAWN_STYLE@" } })
+    return buf
+  end,
+  handler = function()
+    return "peeked"
+  end,
+})
+"#;
+
+fn peek_src() -> String {
+    PEEK_SRC
+        .replace("@PEEK_PREFIX@", PEEK_PREFIX)
+        .replace("@DRAWN_SPAN_STYLE@", DRAWN_SPAN_STYLE)
+        .replace("@DRAWN_STYLE@", DRAWN_STYLE)
+}
+
+/// The task plugin as the host runs it, with only the model assignment
+/// stubbed.
+fn live_task_source() -> String {
+    format!(
+        r#"
+local builtin_require = require
+local runner
+local function require(name)
+  if name == "runner" then
+    if runner == nil then
+      runner = (function()
+{TASK_RUNNER_SRC}
+      end)()
+    end
+    return runner
+  end
+  return builtin_require(name)
+end
+maki.agent.resolve_model = function() return {{}} end
+{TASK_PLUGIN_SRC}
+"#
+    )
+}
+
+fn load_live_host() -> (Arc<ToolRegistry>, PluginHost) {
+    let reg = Arc::clone(ToolRegistry::global_arc());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(LIVE_TASK_PLUGIN, &live_task_source())
+        .unwrap();
+    host.load_source(PEEK_PLUGIN, &peek_src()).unwrap();
+    (reg, host)
+}
+
+fn start_live_task(
+    reg: &Arc<ToolRegistry>,
+    chat: &Chat,
+    run: &CancelToken,
+    provider: Arc<dyn Provider>,
+) -> ModelCall {
+    ModelCall::start_shaped(
+        reg,
+        chat,
+        run,
+        LIVE_CALL_ID,
+        task_input(LIVE_NAME, None),
+        |ctx| ctx.provider = provider,
+    )
+}
+
+/// Each line of a card, as its text and the style of each span.
+fn card_lines(buf: &SharedBuf) -> Vec<(String, Vec<String>)> {
+    buf.read()
+        .iter()
+        .map(|line| {
+            let text = line.spans.iter().map(|span| span.text.as_str()).collect();
+            let styles = line
+                .spans
+                .iter()
+                .map(|span| match &span.style {
+                    SpanStyle::Named(name) => name.clone(),
+                    _ => String::new(),
+                })
+                .collect();
+            (text, styles)
+        })
+        .collect()
+}
+
+fn peek_call() -> ContentBlock {
+    ContentBlock::tool_use(SUB_CALL_ID, PEEK_TOOL, json!({ "target": PEEK_TARGET }))
+}
+
+#[test]
+fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
+    let (reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_run, run) = CancelToken::new();
+    let parked = Parked::with_first_turn(LIVE_ANSWER, Some(peek_call()));
+    let mut call = start_live_task(&reg, &chat, &run, Arc::clone(&parked.provider));
+
+    let card = wait_live_buf(&mut call.events, LIVE_CALL_ID);
+    parked.wait_started();
+    parked.release.send(()).unwrap();
+
+    let call_line = format!("{TOOL_MARK}{DRAWN_HEAD}");
+    let frame = poll_until("the subagent's call never reached the card", || {
+        let lines = card_lines(&card);
+        lines
+            .iter()
+            .any(|(text, _)| text.starts_with(&call_line))
+            .then_some(lines)
+    });
+    let (status, _) = &frame[0];
+    assert!(
+        status.starts_with(RUNNING) && status.contains(ONE_TOOL),
+        "{status}"
+    );
+    let (_, styles) = &frame[1];
+    assert_eq!(&styles[1..3], [DRAWN_SPAN_STYLE, DRAWN_STYLE]);
+
+    parked.wait_started();
+    parked.release.send(()).unwrap();
+    assert_eq!(reply_text(call.finish()), LIVE_ANSWER);
+    assert!(card.is_empty(), "the reply takes the row back");
+}
+
+/// One turn of the scripted subagent model.
+enum Turn {
+    Call(ContentBlock),
+    Answer(&'static str),
+    Fault(&'static str),
+}
+
+struct Scripted(Mutex<Vec<Turn>>);
+
+impl Provider for Scripted {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a UnboundedSender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        let turn = self.0.lock().unwrap().remove(0);
+        Box::pin(async move {
+            let (content, stop) = match turn {
+                Turn::Call(call) => (vec![call], StopReason::ToolUse),
+                Turn::Answer(text) => (
+                    vec![ContentBlock::Text { text: text.into() }],
+                    StopReason::EndTurn,
+                ),
+                Turn::Fault(why) => {
+                    return Err(AgentError::Tool {
+                        tool: FAULT_TOOL.into(),
+                        message: why.into(),
+                    });
+                }
+            };
+            Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content,
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(stop),
+                input_transformations: Vec::new(),
+            })
+        })
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// The host writes a failed call's error under its row, so a failed task must
+/// hand over no body, or the row would show the error twice.
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], None, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], Some(FAILED), None ; "a_fault_keeps_the_card")]
+#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], None, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
+fn a_finished_task_shows_its_verdict_once(
+    turns: Vec<Turn>,
+    status: Option<&str>,
+    body: Option<&str>,
+) {
+    let (reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_run, run) = CancelToken::new();
+    let mut call = start_live_task(&reg, &chat, &run, Arc::new(Scripted(Mutex::new(turns))));
+
+    let card = wait_live_buf(&mut call.events, LIVE_CALL_ID);
+    let (reply, failed) = done_text(&call.finish());
+    assert_eq!(failed, body.is_none(), "{reply}");
+    assert!(reply.contains(body.unwrap_or(FAULT_MSG)), "{reply}");
+
+    let bodies: Vec<String> = iter::from_fn(|| call.events.try_recv().ok())
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::ToolSnapshot { id, snapshot, .. } if id == LIVE_CALL_ID => {
+                Some(snapshot.text())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies.len(), usize::from(body.is_some()), "{bodies:?}");
+    if let Some(answer) = body {
+        assert!(bodies[0].contains(answer), "{bodies:?}");
+    }
+
+    let shown = card_lines(&card);
+    let shown_status = shown.first().and_then(|(line, _)| line.split(' ').next());
+    assert_eq!(shown_status, status, "{shown:?}");
 }

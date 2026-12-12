@@ -584,27 +584,9 @@ mod tests {
             }]),
         ];
 
-        let json = updates_json(&messages);
-        assert_eq!(json.len(), 6);
-        assert_eq!(json[0]["sessionUpdate"], "user_message_chunk");
-        assert_eq!(json[0]["content"]["text"], "hello");
-        assert_eq!(json[1]["sessionUpdate"], "agent_thought_chunk");
-        assert_eq!(json[1]["content"]["text"], "hmm");
-        assert_eq!(json[2]["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(json[2]["content"]["text"], "let me check");
-        assert_eq!(json[3]["sessionUpdate"], "tool_call");
-        assert_eq!(json[3]["toolCallId"], "tu-1");
-        assert!(json[3]["kind"].is_null());
-        assert_eq!(json[3]["rawInput"]["command"], "ls");
-        assert_eq!(json[4]["sessionUpdate"], "tool_call_update");
-        assert_eq!(json[4]["toolCallId"], "tu-1");
-        assert_eq!(json[4]["status"], "completed");
-        assert_eq!(
-            json[4]["content"][0]["content"]["text"],
-            "```\nfile.rs\n```"
-        );
-        assert_eq!(json[5]["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(json[5]["content"]["text"], "done");
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(updates_json(&messages));
+        });
     }
 
     #[test]

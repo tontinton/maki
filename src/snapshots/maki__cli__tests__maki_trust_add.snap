@@ -1,0 +1,18 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Trust a project to load automatic shared .maki configuration
+
+Usage: maki trust add [OPTIONS] [PATH]
+
+Arguments:
+  [PATH]
+          Project to trust. Defaults to the current directory
+
+Options:
+      --yes
+          Skip the confirmation prompt
+
+  -h, --help
+          Print help

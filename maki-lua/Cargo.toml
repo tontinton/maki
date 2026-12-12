@@ -85,6 +85,7 @@ tree-sitter-make = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+insta = { workspace = true }
 base64 = { workspace = true }
 criterion = { workspace = true }
 fastrand = { workspace = true }

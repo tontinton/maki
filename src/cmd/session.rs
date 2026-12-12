@@ -316,6 +316,15 @@ mod tests {
     const PROMPT: &str = "fix the bug";
     const NEWER_FORMAT_VERSION: u32 = u32::MAX;
     const NOT_JSON: &str = "{ not json";
+    const TABLE_NOW: u64 = 1_000_000;
+    const TABLE_BUDGET: usize = 80;
+    const LONG_TITLE: &str =
+        "rework the session table so that a long title is cut off before the project column";
+    const TABLE_IDS: [&str; 3] = [
+        "01965087-4c71-7f00-8000-000000000001",
+        "01965087-4c71-7f00-8000-000000000002",
+        "01965087-4c71-7f00-8000-000000000003",
+    ];
 
     fn storage() -> (TempDir, StateDir) {
         let dir = tempdir().expect("tempdir");
@@ -467,27 +476,25 @@ mod tests {
         assert!(truncate_start(input, max).width() <= max);
     }
 
-    #[test]
-    fn render_table_without_budget_keeps_full_title() {
-        let long_title = "t".repeat(60);
-        let table = render_table(&[summary(&long_title, "/workspace/maki", 0)], 100, None);
-        assert!(table.contains(&long_title));
-        assert!(table.contains("/workspace/maki"));
-        assert!(table.contains("1m ago"));
-    }
-
-    #[test]
-    fn render_table_fits_budget_and_ellipsizes() {
-        let long_title = "t".repeat(60);
-        let table = render_table(&[summary(&long_title, "/workspace/maki", 0)], 100, Some(80));
-        let lines: Vec<&str> = table.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("Session ID"));
-        assert_eq!(lines[0].width(), 80);
-        assert_eq!(lines[1], RULE.to_string().repeat(80));
-        assert!(lines[2].contains(ELLIPSIS));
-        assert!(lines[2].ends_with("1m ago"));
-        assert!(lines[2].width() <= 80);
+    #[test_case(None, "unbounded" ; "unbounded")]
+    #[test_case(Some(TABLE_BUDGET), "fitted" ; "fitted")]
+    fn session_table(budget: Option<usize>, snapshot: &str) {
+        let rows = [
+            ("fix the bug", "/workspace/maki", TABLE_NOW),
+            (LONG_TITLE, "/workspace/a/deeply/nested/project/checkout", 0),
+            ("文档 review 🚀", "/workspace/文档", TABLE_NOW - 86_400),
+        ];
+        let summaries: Vec<SessionSummary> = rows
+            .into_iter()
+            .zip(TABLE_IDS)
+            .map(|((title, cwd, updated_at), id)| SessionSummary {
+                id: id.parse().unwrap(),
+                title: title.to_owned(),
+                cwd: cwd.to_owned(),
+                updated_at,
+            })
+            .collect();
+        insta::assert_snapshot!(snapshot, render_table(&summaries, TABLE_NOW, budget));
     }
 
     #[test]

@@ -1,0 +1,15 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Run the index tool on a file to see how it looks like
+
+Usage: maki index <PATH>
+
+Arguments:
+  <PATH>
+          
+
+Options:
+  -h, --help
+          Print help

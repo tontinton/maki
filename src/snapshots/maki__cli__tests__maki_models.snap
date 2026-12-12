@@ -1,0 +1,14 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+List all available models
+
+Usage: maki models [OPTIONS]
+
+Options:
+      --refresh
+          Refetch the models.dev catalog, ignoring its 24h cache
+
+  -h, --help
+          Print help

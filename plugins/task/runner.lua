@@ -30,6 +30,12 @@ local Runner = {}
 
 local opts = maki.api.register_options({
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
+  live = { default = true, desc = "Show what the subagent is doing on the task row while it runs." },
+  live_lines = {
+    default = 4,
+    min = 1,
+    desc = "Lines the live card gives to calls and streamed text, under its status line. Values above 12 are cut to 12.",
+  },
   allow_background = {
     default = true,
     desc = "Expose a `background` input that pushes subagent results to the chat when they finish.",
@@ -89,6 +95,8 @@ if opts.allow_background then
 end
 
 Runner.allow_background = opts.allow_background
+Runner.live = opts.live
+Runner.live_lines = opts.live_lines
 Runner.schema = schema
 
 local slots = maki.async.semaphore(opts.max_concurrent)
@@ -203,17 +211,19 @@ function Runner.prepare(input, ctx)
   }
 end
 
-function Runner.run(sess, prepared)
+-- Nudges go on the same card, so its counts carry over from the first prompt.
+function Runner.run(sess, prepared, card)
+  local prompt_opts = Runner.live and { view = card, lines = Runner.live_lines } or nil
   local capture = prepared.capture
-  local result, err = sess:prompt(prepared.message)
+  local result, err = sess:prompt(prepared.message, prompt_opts)
   local retries = 0
   while not err and retries < MAX_NUDGES do
     if capture and not capture.value then
       retries = retries + 1
-      result, err = sess:prompt(NUDGE_MISSING)
+      result, err = sess:prompt(NUDGE_MISSING, prompt_opts)
     elseif not capture and result.text == "" then
       retries = retries + 1
-      result, err = sess:prompt(NUDGE_SUMMARY)
+      result, err = sess:prompt(NUDGE_SUMMARY, prompt_opts)
     else
       break
     end

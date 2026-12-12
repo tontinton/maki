@@ -1,0 +1,11 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Move ~/.maki/ to the XDG directories (maki also does this on startup)
+
+Usage: maki migrate xdg
+
+Options:
+  -h, --help
+          Print help

@@ -1351,6 +1351,7 @@ mod tests {
     }
 
     const MODEL: &str = "test-model";
+    const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
 
     fn types(events: &[Value]) -> Vec<&str> {
         events.iter().map(|e| e["type"].as_str().unwrap()).collect()
@@ -1533,10 +1534,42 @@ mod tests {
         assert!(content_images(&bad).is_empty());
     }
 
+    /// Every message kind an SDK client reads off stdout.
     #[test]
-    fn wire_result_serializes_correctly() {
-        let msg = WireMessage {
-            inner: WireInner::Result(ResultPayload {
+    fn wire_messages() {
+        let payloads = [
+            WireInner::System(SystemPayload {
+                subtype: "init",
+                extra: serde_json::json!({
+                    "cwd": "/tmp",
+                    "tools": ["Read"],
+                    "model": "test",
+                    "permissionMode": "default",
+                }),
+            }),
+            WireInner::Assistant(AssistantPayload {
+                message: AssistantMessage {
+                    id: "msg_1".into(),
+                    model: "test".into(),
+                    role: "assistant",
+                    content: serde_json::json!([{"type": "text", "text": "done"}]),
+                    stop_reason: Some(StopReason::EndTurn),
+                    usage: TokenUsage::default(),
+                },
+                parent_tool_use_id: Some("tool_123".into()),
+            }),
+            WireInner::User(UserPayload {
+                message: UserMessage {
+                    role: "user",
+                    content: serde_json::json!([{
+                        "type": "tool_result",
+                        "tool_use_id": "tool_123",
+                        "content": "ok",
+                    }]),
+                },
+                parent_tool_use_id: None,
+            }),
+            WireInner::Result(ResultPayload {
                 subtype: "success",
                 is_error: false,
                 duration_ms: 1000,
@@ -1547,41 +1580,10 @@ mod tests {
                 usage: TokenUsage::default(),
                 permission_denials: Vec::new(),
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "result");
-        assert_eq!(json["subtype"], "success");
-        assert_eq!(json["num_turns"], 1);
-        assert!(json.get("session_id").is_some());
-    }
-
-    #[test]
-    fn wire_init_serializes_correctly() {
-        let msg = WireMessage {
-            inner: WireInner::System(SystemPayload {
-                subtype: "init",
-                extra: serde_json::json!({
-                    "cwd": "/tmp",
-                    "tools": ["Read"],
-                    "model": "test",
-                    "permissionMode": "default",
-                }),
+            WireInner::StreamEvent(StreamEventPayload {
+                event: serde_json::json!({"type": "message_stop"}),
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "system");
-        assert_eq!(json["subtype"], "init");
-        assert_eq!(json["cwd"], "/tmp");
-    }
-
-    #[test]
-    fn wire_control_response_serializes() {
-        let msg = WireMessage {
-            inner: WireInner::ControlResponse(ControlResponsePayload {
+            WireInner::ControlResponse(ControlResponsePayload {
                 response: ControlResponseInner {
                     subtype: "success",
                     request_id: "req_1".into(),
@@ -1589,18 +1591,7 @@ mod tests {
                     error: None,
                 },
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "control_response");
-        assert_eq!(json["response"]["request_id"], "req_1");
-    }
-
-    #[test]
-    fn wire_control_request_serializes() {
-        let msg = WireMessage {
-            inner: WireInner::ControlRequest(ControlRequestPayload {
+            WireInner::ControlRequest(ControlRequestPayload {
                 request_id: "req_5".into(),
                 request: ControlRequestInner {
                     subtype: "can_use_tool",
@@ -1609,13 +1600,15 @@ mod tests {
                     tool_use_id: Some("tool_123".into()),
                 },
             }),
-            session_id: SessionRef::generate(),
+        ];
+        let messages = payloads.map(|inner| WireMessage {
+            inner,
+            session_id: SESSION_ID.parse().unwrap(),
             uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "control_request");
-        assert_eq!(json["request"]["subtype"], "can_use_tool");
-        assert_eq!(json["request"]["tool_name"], "Read");
+        });
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(messages);
+        });
     }
 
     #[test_case("claude-opus-4-6", "anthropic/claude-opus-4-6"; "claude_prefix")]

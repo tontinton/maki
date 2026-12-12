@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
+use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_seed;
 use maki_agent::tools::{
@@ -51,6 +52,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 
 const BUILTIN_COMMANDS: &[&str] = &["/sessions", "/rename", "/tasks"];
+const SNAPSHOT_ENVIRONMENT: &str =
+    "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01";
+const SNAPSHOT_INSTRUCTIONS: &str = "\n\nEXAMPLE_INSTRUCTIONS";
 const BASH_HIGHLIGHT_TIMEOUT_SECS: u64 = 10;
 const BASH_HIGHLIGHT_COMMAND: &str = "printf ready";
 const BASH_HIGHLIGHT_OUTPUT: &str = "ready";
@@ -132,6 +136,22 @@ fn builtins_host_with(config: &PluginsConfig) -> (Arc<ToolRegistry>, PluginHost)
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_builtins(config).unwrap();
     (reg, host)
+}
+
+/// What the model reads with every built-in plugin's hints filled in. The
+/// bare templates are pinned in `maki-agent/src/prompts/tests`, which also
+/// covers the plan prompt, since no plugin hints into it.
+#[test_case::test_case(PromptId::System, "system" ; "system")]
+#[test_case::test_case(PromptId::Research, "research" ; "research")]
+#[test_case::test_case(PromptId::General, "general" ; "general")]
+fn builtin_plugins_prompt(id: PromptId, name: &str) {
+    let (_reg, host) = builtins_host();
+    let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    let vars = Vars::new().set("{environment}", SNAPSHOT_ENVIRONMENT);
+    insta::assert_snapshot!(
+        format!("builtin_plugins_prompt_{name}"),
+        slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS)
+    );
 }
 
 /// A tool can be registered and still stay invisible to the model, so this

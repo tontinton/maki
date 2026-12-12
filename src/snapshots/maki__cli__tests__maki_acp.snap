@@ -1,0 +1,17 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Run as an ACP (Agent Client Protocol) server over stdio
+
+Usage: maki acp [OPTIONS]
+
+Options:
+  -m, --model <MODEL>
+          Model spec (provider/model-id)
+
+      --yolo
+          Skip all permission prompts
+
+  -h, --help
+          Print help

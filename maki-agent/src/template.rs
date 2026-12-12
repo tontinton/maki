@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::env;
 
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 
 /// What every prompt states about where it runs, the main one and subagents'
 /// alike, so none of them can drift out of step.
@@ -14,7 +14,7 @@ pub fn env_vars() -> Vars {
     let cwd = env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".into());
-    let date = Zoned::now().strftime("%Y-%m-%d").to_string();
+    let date = ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
     Vars::new()
         .set("{environment}", ENVIRONMENT)
         .set("{cwd}", cwd)

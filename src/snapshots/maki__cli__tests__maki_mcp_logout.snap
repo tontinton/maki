@@ -1,0 +1,15 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Remove stored OAuth credentials for an MCP server
+
+Usage: maki mcp logout <SERVER>
+
+Arguments:
+  <SERVER>
+          Server name from config
+
+Options:
+  -h, --help
+          Print help

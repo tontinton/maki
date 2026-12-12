@@ -527,7 +527,7 @@ fn format_reset(epoch_ms: u64, tz: &TimeZone, clock: ClockFormat) -> String {
     if (1..DAY).contains(&delta) {
         return relative(delta);
     }
-    let zoned = ts.to_zoned(tz.clone());
+    let zoned = ts.to_zoned_datetime(tz.clone());
     let clock = crate::clock::hm(clock);
     let fmt = if delta < WEEK {
         format!("%a {clock}")

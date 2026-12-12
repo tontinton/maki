@@ -591,12 +591,13 @@ fn normalize_tool_name(name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use clap::{ArgAction, CommandFactory};
+    use clap::{ArgAction, Command as ClapCommand, CommandFactory};
     use test_case::test_case;
 
     use super::*;
 
     const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
+    const GENERATED_HELP: &str = "help";
     const APPEND: &str = "You review the auth module only.";
     const REPLACE: &str = "You are a reviewer.";
     /// Visible flags `Cli::scoped_flags` leaves out: every run path reads them
@@ -622,6 +623,24 @@ mod tests {
         "include-partial-messages",
         "background-timeout",
     ];
+
+    fn snapshot_help(command: &mut ClapCommand, path: &str) {
+        insta::assert_snapshot!(path.replace(' ', "_"), command.render_long_help());
+        for sub in command.get_subcommands_mut() {
+            if sub.get_name() == GENERATED_HELP {
+                continue;
+            }
+            let sub_path = format!("{path} {}", sub.get_name());
+            snapshot_help(sub, &sub_path);
+        }
+    }
+
+    #[test]
+    fn help() {
+        let mut command = Cli::command();
+        command.build();
+        snapshot_help(&mut command, "maki");
+    }
 
     #[test_case("Read", "read")]
     #[test_case("Bash", "bash")]
