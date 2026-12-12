@@ -91,7 +91,9 @@ pub(crate) fn session_has_content(session: &AppSession) -> bool {
 
 /// Cuts the transcript right before `turn_index` and returns what is left of
 /// `context_size`. Rewind and fork both go through here so they never disagree
-/// about what a cut leaves behind.
+/// about what a cut leaves behind, and both of them cut only what is in memory:
+/// a rewind hands the log to the storage writer, which is where a whole-file copy
+/// and an fsync belong, and a fork is a new id with no log of its own yet.
 fn truncate_to_turn(session: &mut AppSession, turn_index: usize, context_size: u32) -> u32 {
     // The live size came from the provider, so it also counts the system
     // prompt and the tool schemas, a baseline the estimator cannot see.
@@ -99,8 +101,9 @@ fn truncate_to_turn(session: &mut AppSession, turn_index: usize, context_size: u
     // turn measures it again. An emptied history is a fresh session though,
     // baseline included.
     let baseline = context_size.saturating_sub(estimate_message_tokens(session.messages()));
-    session.truncate_messages(turn_index);
-    session.prune_orphans(|m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect());
+    session.cut_to(turn_index, |m| {
+        m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
+    });
     let kept = estimate_message_tokens(session.messages());
     if kept == 0 { 0 } else { baseline + kept }
 }
@@ -252,7 +255,8 @@ impl App {
     /// where the meta is read, every checkpoint and a rewind, so no
     /// transition has to remember it.
     fn sync_subagents(&mut self) {
-        let subagents = self
+        let stored = self.state.session.subagents();
+        let mut subagents: Vec<StoredSubagent> = self
             .chats
             .iter()
             // A part only mirrors its call, so it has nothing of its own to keep.
@@ -268,9 +272,23 @@ impl App {
                     cost: chat.cost,
                     started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
                     ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
+                    sealed: false,
                 })
             })
             .collect();
+        // A sealed task has no transcript left to mirror, so its row is all the
+        // session keeps of it and nothing above can say it is sealed. A row
+        // absent from the handed list is a row storage drops: it rides along,
+        // flag and display metadata included, tab or no tab.
+        for sealed in stored.iter().filter(|sa| sa.sealed) {
+            match subagents
+                .iter_mut()
+                .find(|sa| sa.tool_use_id == sealed.tool_use_id)
+            {
+                Some(row) => row.sealed = true,
+                None => subagents.push(sealed.clone()),
+            }
+        }
         self.state.session_mut().set_subagents(subagents);
     }
 
@@ -360,17 +378,26 @@ impl App {
             // leftovers from a kill mid-turn. It has nothing to show, and
             // restoring it would park a task no agent backs at the top of the
             // picker, running forever. The next checkpoint drops it for good.
-            let Some(messages) = self.state.session.subagent_messages().get(&sa.tool_use_id) else {
+            // A sealed row is the other kind of row with no transcript: cold
+            // storage holds its payload for good, so the tab comes back empty and
+            // stays listed, which is all "shows in the task list with nothing to
+            // display" can mean. The ending bubble below is what keeps it from
+            // reading as a task still running, and what keeps the panel from
+            // drawing the main chat's splash in its place.
+            let messages = self.state.session.subagent_messages().get(&sa.tool_use_id);
+            if !sa.sealed && messages.is_none() {
                 continue;
-            };
+            }
             if self.chat_of_task(&sa.tool_use_id).is_ok() {
                 continue;
             }
-            let display = history_to_display(
-                messages,
-                self.state.session.tool_outputs(),
-                &self.ui_config.tool_output_lines,
-            );
+            let display = messages.map_or_else(Vec::new, |messages| {
+                history_to_display(
+                    messages,
+                    self.state.session.tool_outputs(),
+                    &self.ui_config.tool_output_lines,
+                )
+            });
             // Plugin tasks are never routed through `chat_index`.
             if sa.plugin.is_none() {
                 self.chat_index
@@ -419,7 +446,9 @@ impl App {
     /// under it, and a new tab forks the prototype the process started with, so
     /// whoever takes a session has to state its answer in full, rules and yolo
     /// both, or it runs on what the last one was granted. A session that stored
-    /// no yolo falls back to `--yolo` and `always_yolo`.
+    /// no yolo falls back to `--yolo` and `always_yolo`. Which file those two
+    /// fields came from is storage's question: a session with its own
+    /// `<id>.perm.json` answers from it alone, and this funnel sees the result.
     pub(super) fn apply_stored_permissions(&self, meta: &SessionMeta) {
         self.permissions
             .load_session_rules(stored_to_rules(&meta.session_rules));
@@ -729,6 +758,14 @@ impl App {
         let context_size = truncate_to_turn(session, entry.turn_index, measured);
         session.update_title_if_default(None);
         self.state.context_size = context_size;
+        // The transcript is cut so the screen answers this frame; the log is taken
+        // down to the same place on the writer thread, riding the write that ends
+        // it, under the claim this tab writes with. A claim the session outgrew
+        // fails there exactly as it failed here, and a log that cannot follow the
+        // cut by truncation is written whole by that same save.
+        let snapshot = Arc::clone(&self.state.session);
+        self.storage_writer
+            .rewind(snapshot, self.state.claim.clone(), entry.turn_index);
 
         // A tool task still running belongs to a turn that is over.
         self.reset_ui_chrome_keeping(|chat| {

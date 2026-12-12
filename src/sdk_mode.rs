@@ -2116,6 +2116,7 @@ mod tests {
         pump.handle(top_level(AgentEvent::SubagentHistory {
             tool_use_id: TASK_A.into(),
             messages: Vec::new(),
+            done: true,
         }))
         .unwrap();
 

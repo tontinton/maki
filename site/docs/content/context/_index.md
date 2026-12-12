@@ -203,7 +203,23 @@ Plugins can add their own entries to the popup, such as issues after `#` or peop
 
 Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. `/compact` triggers it early, `/compact keep the repro steps` steers that one summary, `/usage` shows where the tokens went, and `agent.compaction_instructions` steers every summary. The [compaction tier](/docs/providers/) model writes the summary when one is set. If the summary comes back empty twice, the session stays as it was.
 
-Compaction replaces the older turns in the session's on-disk log with the summary. The dropped turns are not lost: before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout). It holds the dropped turns with their subagent transcripts and tool output, which the live session no longer keeps. Archives stay until you delete the session. The highest number is the newest.
+A session's live files sit under `sessions/` in the [state directory](/docs/configuration/#directory-layout), and each one holds one kind of thing:
+
+```text
+sessions/<session-id>.jsonl                 the turns, one record per line
+sessions/<session-id>.meta.json             title, draft, usage, and the task list
+sessions/<session-id>.perm.json             what this session may do without asking
+sessions/data/<session-id>/subagents/<tool-call>.jsonl
+                                            one task's transcript and its tool output
+```
+
+A task's transcript lives only in its own file, so a long task never grows the main log. The `subagents` name is reserved for those transcripts, so the plugin data a plugin keeps under `data/<session-id>/<plugin>/` cannot land in the same directory. The meta file is what a resume reads for the first three, and it wins over the log's own copy of those fields whenever it is the newer of the two.
+
+The grant file is separate so that you can protect policy without protecting the transcript beside it. Once a session has one, its allow answers come from that file alone, and older copies of them inside the log or the meta file are ignored. Deleting it leaves the session back at asking, and a grant file that does not parse grants nothing. A session that predates the file gets one at its first save. So does a session imported from a [transcript](/docs/cli/#export-and-import), which carries conversation and no permissions.
+
+Compaction replaces the older turns with the summary, and a rewind cuts the turns after the one you picked. What they drop is not lost. Before the rewrite Maki parks the log it is replacing at `sessions/archive/<session-id>/<n>.jsonl`, next to a `<n>.meta` that says whether a compaction or a rewind sealed it. The highest number is the newest, and archives stay until you delete the session.
+
+The same seal also moves the transcripts of the tasks the new window no longer names, out of `data/<session-id>/subagents/` and into `archive/<session-id>/subagents/<tool-call>/<n>.jsonl`. A task whose call survived the compaction keeps its file, and so does one the model is still waiting a result for. The task keeps its row in the meta file, so after a restart it still shows in the task list with nothing to display. A session load never reads those transcript files back, and that is what keeps the log and the task files of a long session from growing forever. A plugin can still ask for one: [`maki.session.subagents`](/docs/lua-api/#maki-session-subagents) with a `window` id returns the transcript that window sealed, straight out of the archive. The archived windows in the directory above are the other kind: each one is a complete session file, and the restore steps below read one of them back.
 
 An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki you have to put it back in place of the live log, which drops the session's current state, so move that out of the way first:
 
@@ -211,8 +227,14 @@ An archive is a complete session file, so `jq` or an editor reads it as it is. T
 cd ~/.local/state/maki/sessions
 mv <session-id>.jsonl <session-id>.jsonl.bak
 cp archive/<session-id>/<n>.jsonl <session-id>.jsonl
+rm <session-id>.meta.json
+rm -r data/<session-id>/subagents
+mkdir -p data/<session-id>/subagents
+cp archive/<session-id>/subagents/<tool-call>/1.jsonl data/<session-id>/subagents/<tool-call>.jsonl
 maki -r <session-id>
 ```
+
+The sidecar has to go, or the restored turns come back with the draft and usage of the session you replaced. The task files are optional: that window's tasks show up empty without them, and a task file that is there wins whole over what the log says about that task.
 
 `MAKI_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
 

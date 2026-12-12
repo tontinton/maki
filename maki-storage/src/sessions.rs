@@ -1,9 +1,12 @@
 //! Session persistence with append-only JSONL log format.
 //!
-//! Each session is stored as `{uuid}.jsonl`, one JSON record per line. The format is
-//! crash-safe: on load, any trailing run of unparseable lines is discarded (a partial
-//! flush may corrupt multiple trailing records). `SessionLog` tracks cursor state to
-//! enable O(delta) incremental saves.
+//! Each session is stored as `{uuid}.jsonl`, one JSON record per line, beside a
+//! `{uuid}.meta.json` snapshot of everything that is not the transcript, with
+//! each subagent's own transcript in a file of its own under
+//! `data/{uuid}/subagents/`. The format is crash-safe: on load, any trailing run of
+//! unparseable lines is discarded (a partial flush may corrupt multiple trailing
+//! records). `SessionLog` tracks cursor state to enable O(delta) incremental
+//! saves.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -41,6 +44,16 @@ const OLDEST_LOG_FORMAT_VERSION: u32 = 2;
 /// it says which way to go and which format it found.
 const NEWER_LOG_FORMAT: &str = "written by a newer maki, log format";
 pub const SESSIONS_DIR: &str = "sessions";
+/// What a session's meta snapshot is called: `<id>.meta.json`, beside the log.
+const META_EXT: &str = "meta.json";
+/// What a session's standing grants are called: `<id>.perm.json`, beside the
+/// log. Its *existence* is the rule: a session that has it takes its grants
+/// from it and from no other file, so a sandbox can protect policy without
+/// protecting the transcript beside it. See [`SessionPerms`].
+const PERM_EXT: &str = "perm.json";
+/// Its staging name, so `with_extension` on `<id>.meta.json` yields
+/// `<id>.meta.json.tmp`.
+const TMP_EXT: &str = "json.tmp";
 const CWD_INDEX_FILE: &str = "cwd_latest.json";
 const SCAN_CACHE_FILE: &str = "scan_cache.json";
 /// Printed on stderr when a transcript never reached disk. Nobody reads a
@@ -51,11 +64,15 @@ const DEFAULT_TITLE: &str = "New session";
 const MAX_TITLE_LEN: usize = 60;
 const EPOCH_CHANGED: &str = "messages were rewritten";
 const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
+const SUBFILES_CHANGED_UNDERNEATH: &str = "task files changed underneath";
 const CURSOR_AHEAD: &str = "cursor ahead of session";
-const FRAME_DROPPED: &str = "frame was dropped";
-const LOG_BLOATED: &str = "too many stale meta records";
-/// Every append leaves a whole meta record behind and only the last one is ever
-/// read. Past this many, the log is rewritten and they all go away at once.
+const LOG_BEHIND: &str = "log has not caught up with the session";
+const LOG_LINES_FOREIGN: &str = "log lines were not written by this build";
+const NO_LOG_CURSOR: &str = "nothing has written this file yet";
+const LOG_BLOATED: &str = "too many appended records";
+/// Meta stopped riding the log, so what is left to bound is the record count
+/// itself: a load walks every line, and a torn tail costs everything after the
+/// last whole record. Past this many appends, one whole-file write is cheaper.
 const MAX_APPENDS: usize = 512;
 /// Where a rewrite that drops turns parks the log first, as `archive/<id>/`.
 const ARCHIVE_DIR: &str = "archive";
@@ -64,12 +81,52 @@ const ARCHIVE_META_EXT: &str = "meta";
 /// Where plugins keep session-scoped data, as `data/<id>/<plugin>/`, swept on
 /// delete without knowing the contents, installed plugin or not.
 pub const DATA_DIR: &str = "data";
+/// Where a session keeps its subagent transcripts, as `data/<sid>/subagents/`:
+/// one JSONL file per subagent, so a subagent that compacts rewrites its own file
+/// instead of the whole session log. Out of the sessions dir itself, which
+/// [`session_entries`] scans for logs. Not `task`, the name this held before:
+/// `data/<id>/` is also the plugin data namespace (see
+/// [`crate::paths::session_data_dir`]) and the built-in plugin is called `task`,
+/// so a directory of transcripts and a directory of one plugin's data would have
+/// been the same directory.
+const SUBAGENTS_DIR: &str = "subagents";
+const JSONL_EXT: &str = "jsonl";
+/// The marker on an encoded subagent file stem. It is not part of the id
+/// alphabet, so a stem without it is the tool_use id verbatim and one with it
+/// is that id hex-encoded byte by byte.
+const ID_ESCAPE: char = '%';
+/// The longest stem [`sub_file_name`] ever mints, well under the 255 a filesystem
+/// allows: a name over that fails every later save of the session, not just the
+/// one that hit the long id.
+const MAX_SUB_STEM: usize = 160;
+/// Marks the hash that stands in for the tail of an over-long id, so a stem
+/// carrying it never reads as a whole hex-encoded id.
+const HASH_MARK: char = '#';
+/// Hex characters of the [`fnv1a_64`] that breaks a tie between ids sharing the
+/// head a capped stem can hold.
+const ID_HASH_HEX: usize = 16;
+/// How much of the id a capped stem can carry once the escape, the mark and the
+/// hash have taken their room.
+const MAX_ESCAPED_HEX: usize =
+    MAX_SUB_STEM - ID_ESCAPE.len_utf8() - HASH_MARK.len_utf8() - ID_HASH_HEX;
+/// The name a subagent gets when its transcript outlived its `subagents` row:
+/// the transcript is the content and a row is only the index into it.
+pub const FALLBACK_SUBAGENT_NAME: &str = "subagent";
 /// Where [`SessionClaim`] keeps its lock files, as `locks/<id>`. Not `<id>.lock`
 /// next to the log, because [`session_entries`] reads the sessions dir on every
 /// scan and would wade through one lock file per session.
 const LOCKS_DIR: &str = "locks";
 /// A `msg` line starts with this. Matching the prefix beats parsing the log.
 const MSG_PREFIX: &[u8] = br#"{"t":"msg""#;
+/// An `out` line, and the `id` field the tag is always followed by. The id is
+/// read out of the bytes instead of parsed, since the payload of the record is
+/// the bulk of the line and a rewind scan only wants to know which calls it kept.
+const OUT_PREFIX: &[u8] = br#"{"t":"out","id":""#;
+/// A `frame` line, tombstone or not.
+const FRAME_PREFIX: &[u8] = br#"{"t":"frame""#;
+/// A frame record whose payload is null: the log's way of saying the session
+/// has no frame, which an append cannot express by writing nothing.
+const FRAME_TOMBSTONE: &str = r#"{"t":"frame","d":null}"#;
 /// The two thinking modes that are neither an effort level nor a token count.
 /// `Display`, `parse_setting` and the provider's thinking picker all spell
 /// them from here, so every surface offers exactly the strings the parser accepts.
@@ -269,16 +326,31 @@ impl SessionClaim {
         self.0.id
     }
 
+    /// The meta snapshot belonging to the log this claim writes.
+    fn meta_file(&self) -> PathBuf {
+        meta_file_of(&jsonl_path(&self.0.dir, self.0.id))
+    }
+
+    /// The grant file belonging to the log this claim writes.
+    fn perm_file(&self) -> PathBuf {
+        perm_file_of(&jsonl_path(&self.0.dir, self.0.id))
+    }
+
     /// Writes `session` the cheapest sound way: an append while the cursor this
-    /// claim keeps still describes the file, a full rewrite otherwise.
-    pub fn persist<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError>
+    /// claim keeps still describes the file, a full rewrite otherwise. A rewrite
+    /// that drops turns parks finished transcripts in cold storage, which is why
+    /// it takes the session as mutable. What that parking sealed is stamped back
+    /// onto `session` from the cursor, since the app keeps a sealed task's
+    /// transcript in its own copy and hands it here again.
+    pub fn persist<M, U, T>(&self, session: &mut Session<M, U, T>) -> Result<(), SessionError>
     where
-        M: Serialize + DeserializeOwned,
+        M: Serialize + DeserializeOwned + ToolUseSource,
         U: Serialize,
         T: Serialize,
     {
         let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(log) = cursor.as_mut() {
+            log.stamp_sealed(session);
             // A failed append rolls the file back to the last full record, so
             // the cursor still fits. Keeping it saves a second full write, the
             // last thing a failing disk needs. Only divergence makes it stale.
@@ -296,6 +368,66 @@ impl SessionClaim {
     /// pointing at a file that is gone.
     fn forget_cursor(&self) {
         *self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Cuts the session down to its first `keep` messages, taking the log down
+    /// with it by truncation rather than by rewriting it (see
+    /// [`SessionLog::rewind_to`]). [`SessionClaim::rewind_log`] is the same landing
+    /// for a caller that cut the transcript itself. The transcript is cut and
+    /// pruned whether or not the file could follow, so a caller that only logs the
+    /// failure is left with a session whose next write starts the file over:
+    /// exactly what a rewind cost before truncation existed, and never a session
+    /// the log disagrees with.
+    pub fn rewind<M, U, T>(
+        &self,
+        session: &mut Session<M, U, T>,
+        keep: usize,
+    ) -> Result<(), SessionError>
+    where
+        M: Serialize + DeserializeOwned + Clone + TitleSource + ToolUseSource,
+        U: Serialize + DeserializeOwned + Default,
+        T: Serialize + DeserializeOwned,
+    {
+        self.allows(session.id)?;
+        let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        match cursor.as_mut() {
+            Some(log) => log.rewind_to(&self.0.dir, session, keep, Cut::Now),
+            None => {
+                cut_transcript(session, keep);
+                Err(SessionError::LogDiverged {
+                    reason: NO_LOG_CURSOR,
+                })
+            }
+        }
+    }
+
+    /// The log half of a rewind for a transcript the caller already cut in memory
+    /// with [`Session::cut_to`]: the TUI cuts on its own thread so the screen
+    /// answers at once and lets its writer take the file down afterwards, off the
+    /// UI thread. `keep` says where the cut was made, which the transcript no
+    /// longer says once later turns have been added to it.
+    ///
+    /// [`Self::rewind`] and this land the same session, so a caller that only logs
+    /// a failure here is left with a session whose next write starts the file over
+    /// rather than one its log disagrees with.
+    pub fn rewind_log<M, U, T>(
+        &self,
+        session: &mut Session<M, U, T>,
+        keep: usize,
+    ) -> Result<(), SessionError>
+    where
+        M: Serialize + DeserializeOwned + Clone + TitleSource + ToolUseSource,
+        U: Serialize + DeserializeOwned + Default,
+        T: Serialize + DeserializeOwned,
+    {
+        self.allows(session.id)?;
+        let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        match cursor.as_mut() {
+            Some(log) => log.rewind_to(&self.0.dir, session, keep, Cut::LogOnly),
+            None => Err(SessionError::LogDiverged {
+                reason: NO_LOG_CURSOR,
+            }),
+        }
     }
 
     /// The one check between a claim and a write.
@@ -414,7 +546,12 @@ pub struct SessionMeta {
     /// and the name stays so their session files still load.
     #[serde(default)]
     pub plan_written: bool,
-    #[serde(default)]
+    /// Legacy carrier of a per-session rule list. Every save writes it to
+    /// `<id>.perm.json` and reads it back from there, so this only ever holds
+    /// what a meta written before that split left behind, which is what lets a
+    /// session that has no perm file yet keep its grants to its first save.
+    /// Never written into a meta again: see [`SessionPerms`].
+    #[serde(default, skip_serializing)]
     pub session_rules: Vec<StoredRule>,
     #[serde(default)]
     pub context_size: u32,
@@ -432,15 +569,41 @@ pub struct SessionMeta {
     pub fast: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workflow: bool,
-    /// `None` when the user never set yolo for this session, which is what
-    /// makes `--yolo` a property of the invocation rather than of the log.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy carrier of the session's yolo answer, read-only like
+    /// `session_rules` above: `None` here when the session has a perm file, and
+    /// what a pre-split meta held until the first save moved it. `None` also
+    /// when the user never set yolo, which is what makes `--yolo` a property of
+    /// the invocation rather than of the log.
+    #[serde(default, skip_serializing)]
     pub yolo: Option<bool>,
     /// Background tasks the model holds a receipt for and has not read the
     /// result of. Whatever is left here on resume died with the process that
     /// ran it, and the model is told so instead of waiting forever.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_background: Vec<String>,
+}
+
+/// What a session may do without asking: the per-session "allow" answers from
+/// the permission prompt and the yolo switch. `<id>.perm.json` beside the log
+/// is the one owner of both.
+///
+/// The ownership rule is the existence of that file, not its content: a session
+/// that has it takes its grants from it and from no other file, so the meta
+/// snapshot and the legacy inline meta records cannot deliver any, no matter
+/// which of them is newer. That is what makes the file worth protecting on its
+/// own: an attacker who can rewrite the transcript cannot widen what the
+/// session is allowed to do. A corrupt perm file reads as no grants rather
+/// than falling back to the older formats, which is the same direction: a
+/// damaged policy file must not revive what it replaced. Absence means
+/// not-yet-migrated, so a pre-split session still resumes with the grants its
+/// meta holds, and its first save writes this file and moves them out of the
+/// meta for good.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionPerms {
+    #[serde(default)]
+    pub session_rules: Vec<StoredRule>,
+    #[serde(default)]
+    pub yolo: Option<bool>,
 }
 
 /// Messages plus the token of the run they belong to. Comparing tokens tells
@@ -511,6 +674,13 @@ pub struct Session<M, U, T> {
     pub token_usage: U,
     #[serde(default = "HashMap::new")]
     tool_outputs: HashMap<String, Arc<T>>,
+    /// Which subagent transcript references each output, present only for the
+    /// ones a subagent owns (`None` owner means the main transcript). Write
+    /// routing needs it and cannot look it up: see [`Self::insert_tool_output`].
+    /// Never serialized: a load derives it from the file each output was read
+    /// out of.
+    #[serde(skip, default)]
+    tool_owners: HashMap<String, String>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -552,6 +722,14 @@ pub struct Session<M, U, T> {
     /// never serialized: a loaded session has dropped nothing.
     #[serde(skip)]
     sealed_by: SealedBy,
+    /// Transcripts whose file the writer still owes a rotation for, one count per
+    /// replacement (see [`Self::set_subagent_messages`]). A subagent that
+    /// compacted is not the main log's history, so it turns no epoch: the writer
+    /// parks that one file under the archive and writes the new copy in its
+    /// place. Never serialized: a load reads the active files, which are exactly
+    /// what this state says.
+    #[serde(skip, default)]
+    sub_rotations: HashMap<String, u64>,
 }
 
 #[derive(Serialize)]
@@ -776,10 +954,23 @@ pub struct StoredSubagent {
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
+    /// The transcript went to `archive/<id>/subagents/` for good and the row is all
+    /// the session keeps of it. Sticky under [`Session::set_subagents`], since a
+    /// caller that mirrors its own task list back must not resurrect the payload
+    /// by forgetting the seal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
 }
 
 pub trait TitleSource {
     fn first_user_text(&self) -> Option<&str>;
+}
+
+/// The `tool_use` ids a message carries, so storage can tell which tool calls
+/// a transcript still references. A tool output is only the render copy of a
+/// call, so an id no message in its file names is a byte nobody can point at.
+pub trait ToolUseSource {
+    fn tool_use_ids(&self) -> Vec<String>;
 }
 
 /// A pasted code block bakes `\n` into a title and skews width-based padding
@@ -837,31 +1028,90 @@ enum LogRecord<M, U, T> {
     Msg { d: M },
     #[serde(rename = "out")]
     Out { id: String, d: T },
+    /// Read only: the inline transcript copy of a build that kept every
+    /// subagent inside the session log. Each one has a file of its own now, so
+    /// nothing writes this line and only a log from before the split has it.
     #[serde(rename = "sub_msg")]
     SubMsg { sub: String, d: M },
-    /// Written only when the frame changes. The last one wins on load.
+    /// Written only when the frame changes, and as a `d: null` tombstone when it
+    /// is dropped: an append cannot take a record back, so the last one wins on
+    /// load, null included.
     #[serde(rename = "frame")]
-    Frame { d: Arc<StoredFrame> },
+    Frame { d: Option<Arc<StoredFrame>> },
     #[serde(rename = "meta")]
     Meta {
-        title: String,
-        token_usage: U,
-        updated_at: u64,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        subagents: Vec<StoredSubagent>,
-        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-        usage_by_spec: HashMap<String, StoredTokenUsage>,
-        #[serde(default, skip_serializing)]
-        usage_by_model: HashMap<String, StoredTokenUsage>,
         #[serde(flatten)]
-        meta: SessionMeta,
+        snapshot: MetaSnapshot<U>,
     },
+}
+
+/// Everything about a session that is not its transcript. It is the whole
+/// content of the `<id>.meta.json` sidecar a save overwrites, and only
+/// optionally a record in the log: a canonical rewrite still writes one, so an
+/// archive window and an older build keep reading a self-describing file.
+#[derive(Serialize, Deserialize)]
+struct MetaSnapshot<U> {
+    title: String,
+    token_usage: U,
+    updated_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subagents: Vec<StoredSubagent>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    usage_by_spec: HashMap<String, StoredTokenUsage>,
+    /// Rows written before spec keys. Read on load and re-keyed by
+    /// `rekey_bare_usage`, never written back.
+    #[serde(default, skip_serializing)]
+    usage_by_model: HashMap<String, StoredTokenUsage>,
+    #[serde(flatten)]
+    meta: SessionMeta,
 }
 
 // -- SessionLog: append-only persistence --
 
+/// One line of a subagent transcript file. The lines are byte-identical to the
+/// log's own `msg` records, so a transcript a build only knows inline still
+/// reads back whole; anything this build cannot parse is skipped, never fatal.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t")]
+enum SubRecord<M, T> {
+    #[serde(rename = "msg")]
+    Msg { d: M },
+    /// The render copy of a tool call this transcript references. It rides the
+    /// transcript's own file, since that is the file whose size its work moves.
+    #[serde(rename = "out")]
+    Out { id: String, d: T },
+    #[serde(other)]
+    Other,
+}
+
+/// Where a subagent's own transcript file stands, so its next append knows
+/// where the tail starts and can roll a failed write back to a record boundary.
+#[derive(Clone)]
+struct SubFile {
+    /// Message records on disk, so the count is comparable against the length
+    /// of the transcript in memory. Outputs come after them and are counted by
+    /// id, since a map cannot be sliced.
+    msgs: usize,
+    len: u64,
+    outs: HashSet<String>,
+}
+
+/// A subagent's file as a canonical write composes it, and the cursor that
+/// content leaves behind.
+struct SubContents {
+    lines: Vec<u8>,
+    /// The ids its transcript names, which is the only thing that may earn an
+    /// output record in this file.
+    live: HashSet<String>,
+    cursor: SubFile,
+}
+
 pub struct SessionLog {
     session_id: MakiId,
+    /// Where this session's subagent transcripts live, as `<id>.jsonl`.
+    sub_dir: PathBuf,
+    /// `archive/<id>`, where a rotation parks the transcript it replaces.
+    archive_dir: PathBuf,
     file: File,
     /// The session's `(epoch, rewrites)` at the last write. Appending is
     /// sound only while both stay the same.
@@ -872,60 +1122,354 @@ pub struct SessionLog {
     saved_len: u64,
     saved_msg_count: usize,
     appends: usize,
-    saved_tool_ids: HashSet<String>,
-    saved_sub_msg_counts: HashMap<String, usize>,
-    /// Serialized trailing meta record; lets `append` persist meta-only
-    /// changes (title, draft, updated_at) instead of dropping them.
+    /// Output ids the main log holds. A subagent's outputs ride its own file,
+    /// so each transcript keeps the matching set in [`SubFile::outs`].
+    saved_outs: HashSet<String>,
+    /// Per-subagent transcript file: how much of the transcript it holds and
+    /// how long it is. Replaces the inline `sub_msg` records the append path
+    /// used to write.
+    saved_subs: HashMap<String, SubFile>,
+    /// The seals this log carried out, which is the one copy of that fact every
+    /// later save gets to see: the app keeps a sealed task's transcript in its own
+    /// session for the live tab and hands it back at the next checkpoint, so the
+    /// knowledge cannot live only on the rows it was stamped on, since those
+    /// belong to a copy this log never sees again. A sealed id has no live file:
+    /// the archive is the only place its bytes are, so it never joins
+    /// [`Self::saved_subs`], and a file found there for one is a stray to prune.
+    sealed_subs: HashSet<String>,
+    /// The rotations already carried out, so one replacement rotates once and a
+    /// canonical write, which brought every file up to date, owes none.
+    saved_sub_rotations: HashMap<String, u64>,
+    /// The meta sidecar as last written; lets a save whose meta did not change
+    /// write no byte at all, and one whose draft or title moved overwrite the
+    /// file instead of the log.
     saved_meta: Vec<u8>,
+    /// The perm file as last written, for the same reason: the grants moved out
+    /// of the meta, so a new "allow" answer is invisible to `saved_meta` and
+    /// has to be noticed on its own.
+    saved_perms: Vec<u8>,
     saved_frame: Option<Arc<StoredFrame>>,
 }
 
-fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, usize> {
-    map.iter().map(|(k, v)| (k.clone(), v.len())).collect()
+/// `archive/<id>`, the cold store of everything this session stopped being the
+/// active file of: whole logs a rewrite or a rewind replaced, and the transcripts
+/// a subagent superseded with its own rotation.
+fn archive_dir_in(sessions_dir: &Path, id: MakiId) -> PathBuf {
+    sessions_dir.join(ARCHIVE_DIR).join(id.to_string())
 }
 
-/// Compaction and rewind hand the log a message list without some turns it
-/// holds, and writing that out would lose them. So the old file first gets a
-/// second name under `archive/<id>/`, where it stays until the session is
-/// deleted: the turns compaction drops are history too. Its own path is
-/// untouched until the rename, so [`SessionLog::rewrite`] keeps its
-/// crash-safety promise.
-fn archive_if_dropping<M, U, T>(dir: &Path, session: &Session<M, U, T>)
-where
-    M: Serialize + DeserializeOwned,
-{
-    let path = jsonl_path(dir, session.id);
-    if !log_holds_dropped_messages(&path, &session.messages) {
-        return;
-    }
+/// What one walk of the log up to a rewind's cut answers.
+struct LogCut {
+    /// Where the first `msg` record past the kept ones starts, which is where the
+    /// file gets cut. `None` means the log holds no message the cut would drop.
+    offset: Option<u64>,
+    /// The calls the `out` records before the cut render, which is what the
+    /// retargeted cursor may count as written. An output of a kept call whose
+    /// record sat past the cut is simply not in here, so the next append writes it
+    /// again rather than leave the transcript without its render copy.
+    outs: HashSet<String>,
+    /// The last `frame` record before the cut: where it starts, and its bytes.
+    frame: Option<(u64, Vec<u8>)>,
+    /// A `msg` line that is not the bytes this build writes for the session's
+    /// message in that place.
+    foreign: bool,
+}
 
-    let archive_dir = dir.join(ARCHIVE_DIR).join(session.id.to_string());
-    if let Err(e) = fs::create_dir_all(&archive_dir) {
-        warn!(error = %e, session_id = %session.id, "cannot create session archive dir");
-        return;
+/// How much of a rewind is left to do. The two halves land the same session on
+/// disk and differ only in what the cursors are allowed to disagree about, so
+/// [`Self::LogOnly`] takes the file down to a transcript its caller already cut
+/// in memory, epoch and all.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// Cut the transcript in the caller's copy along with the log.
+    Now,
+    /// [`Session::cut_to`] already cut it, so only the log is behind.
+    LogOnly,
+}
+
+/// One walk of the log up to the record `keep` messages end at, which is all a
+/// truncating rewind needs to know. It counts `msg` records only, so an interleaved
+/// output, frame or legacy record costs one prefix test, and it stops at the cut
+/// instead of reading the tail the rewind drops. Every message line before the cut
+/// is compared against the bytes this build writes for the session's message in
+/// that place: an older build's shape, a compaction that never reached disk or a
+/// turn edited in place all mean the file is not a prefix of what a rewrite would
+/// write, and the caller starts it over instead of cutting it.
+fn scan_log_cut<M: Serialize>(
+    path: &Path,
+    keep: usize,
+    messages: &[M],
+) -> Result<LogCut, SessionError> {
+    let file = File::open(path).map_err(StorageError::from)?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut cut = LogCut {
+        offset: None,
+        outs: HashSet::new(),
+        frame: None,
+        foreign: false,
+    };
+    let mut at = 0u64;
+    let mut kept = 0usize;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let start = at;
+        at += line.len() as u64;
+        if line.starts_with(MSG_PREFIX) {
+            if kept == keep {
+                cut.offset = Some(start);
+                break;
+            }
+            cut.foreign |= msg_line_bytes(&messages[kept])? != line;
+            kept += 1;
+        } else if line.starts_with(OUT_PREFIX) {
+            if let Some(id) = quoted_after(&line, OUT_PREFIX) {
+                cut.outs.insert(id);
+            }
+        } else if line.starts_with(FRAME_PREFIX) {
+            cut.frame = Some((start, line.clone()));
+        }
     }
-    let next = next_archive_seq(&archive_dir);
+    Ok(cut)
+}
+
+/// A `msg` line as an append writes it.
+fn msg_line_bytes<M: Serialize>(msg: &M) -> Result<Vec<u8>, SessionError> {
+    let mut buf = Vec::new();
+    append_record(&mut buf, &LogRecord::<&M, &(), &()>::Msg { d: msg })?;
+    Ok(buf)
+}
+
+/// The string `prefix` ends with an opening quote of, read out of the bytes
+/// without touching the payload that follows, which for an output is the bulk of
+/// the line. A field this cannot read (an escape in it, an older field order)
+/// counts as absent, which costs a duplicate record on the next append and never
+/// a lost one.
+fn quoted_after(line: &[u8], prefix: &[u8]) -> Option<String> {
+    let quoted = line.get(prefix.len() - 1..)?;
+    let end = quoted[1..].iter().position(|&b| b == b'"')? + 2;
+    serde_json::from_slice(&quoted[..end]).ok()
+}
+
+/// The in-memory half of a rewind, through [`Session::cut_to`].
+fn cut_transcript<M, U, T>(session: &mut Session<M, U, T>, keep: usize)
+where
+    M: Serialize + DeserializeOwned + Clone + TitleSource + ToolUseSource,
+    U: Serialize + DeserializeOwned + Default,
+    T: Serialize + DeserializeOwned,
+{
+    session.cut_to(keep, |m| m.tool_use_ids());
+}
+
+/// Gives `from` a second name under `archive_dir` as the next `<seq>.jsonl` and
+/// records what sealed it. A [`Seal::Rename`] copies nothing: what follows leaves
+/// the old inode under the archive's name, and its own path stays whole until
+/// then, which is what keeps [`SessionLog::rewrite`] crash-safe. A
+/// [`Seal::Truncate`] cannot share an inode it is about to shrink, so it pays for
+/// bytes of its own. A file that is not there sealed nothing, which is an `Ok`:
+/// there is no copy at stake.
+///
+/// The verdict matters only to a [`Seal::Move`], the one seal that takes the
+/// source with it: for that one an error here means the bytes are still exactly
+/// where they were, and a caller that acted as if they were cold would end up
+/// holding none. The others leave the source in place whatever happens, so for
+/// them a failed archive costs a cold window and never a live record, which is
+/// not worth losing a save over and stays a log line.
+fn seal_window(
+    from: &Path,
+    archive_dir: &Path,
+    sealed_by: SealedBy,
+    sealed_at: u64,
+    id: MakiId,
+    how: Seal,
+) -> Result<(), std::io::Error> {
+    if !from.is_file() {
+        return Ok(());
+    }
+    fs::create_dir_all(archive_dir).inspect_err(|e| {
+        warn!(error = %e, session_id = %id, "cannot create session archive dir");
+    })?;
+    let next = next_archive_seq(archive_dir);
     let archive_path = archive_dir.join(format!("{next}.jsonl"));
-    if let Err(e) = link_archive(&path, &archive_path) {
+    let sealed = match how {
+        Seal::Rename => link_archive(from, &archive_path),
+        Seal::Truncate => copy_archive(from, &archive_path),
+        Seal::Move => move_archive(from, &archive_path),
+    };
+    sealed.inspect_err(|e| {
         warn!(
             error = %e,
-            session_id = %session.id,
-            "cannot archive session log before dropping rewrite"
+            session_id = %id,
+            "cannot archive a session file before replacing it"
         );
-        return;
-    }
-    // The live log is about to be renamed away. If the archive's directory
+    })?;
+    // The live file is about to be renamed or cut. If the archive's directory
     // entry is not durable by then, a crash frees the only inode holding the
-    // dropped turns, which is the loss this whole function exists to prevent.
+    // records it drops, which is the loss this whole function exists to prevent.
     crate::sync_parent_dir(&archive_path);
-    write_archive_meta(&archive_path, session.sealed_by, session.updated_at);
+    write_archive_meta(&archive_path, sealed_by, sealed_at);
     info!(
-        session_id = %session.id,
-        new_msgs = session.messages.len(),
-        sealed_by = session.sealed_by.as_str(),
+        session_id = %id,
+        sealed_by = sealed_by.as_str(),
         archive = %archive_path.display(),
-        "archived session log before dropping rewrite"
+        "archived session file before replacing it"
     );
+    Ok(())
+}
+
+/// The tasks whose work a seal may park in cold storage: the finished ones no
+/// surviving message names. A call still in the main window outlived its
+/// parent's compaction and keeps its file, so does one the model is still waiting
+/// a receipt for, and so does one a plugin runs beside the chat, whose call is
+/// never in the transcript at all. A transcript a kept transcript names is a
+/// nested task of a live one, so it stays too, and the walk repeats until the set
+/// stops growing.
+fn live_sub_ids<M: ToolUseSource, U, T>(session: &Session<M, U, T>) -> HashSet<String> {
+    live_tool_ids(session, &|m| m.tool_use_ids())
+}
+
+/// [`live_sub_ids`] with the caller's own way of reading the calls a message
+/// names, for a reader that has no `ToolUseSource` to lean on: the same walk a
+/// seal agrees with, whoever asks.
+fn live_tool_ids<M, U, T>(
+    session: &Session<M, U, T>,
+    tool_ids: &impl Fn(&M) -> Vec<String>,
+) -> HashSet<String> {
+    let mut live: HashSet<String> = session
+        .messages
+        .iter()
+        .flat_map(tool_ids)
+        .chain(session.meta.pending_background.iter().cloned())
+        .chain(
+            session
+                .subagents
+                .iter()
+                .filter(|sa| sa.plugin.is_some())
+                .map(|sa| sa.tool_use_id.clone()),
+        )
+        .collect();
+    loop {
+        let grown: Vec<String> = session
+            .subagent_messages
+            .iter()
+            .filter(|(id, _)| live.contains(id.as_str()))
+            .flat_map(|(_, msgs)| msgs.iter().flat_map(tool_ids))
+            .filter(|id| !live.contains(id.as_str()))
+            .collect();
+        if grown.is_empty() {
+            return live;
+        }
+        live.extend(grown);
+    }
+}
+
+/// The tasks whose transcript the archive already holds, by row rather than by
+/// what happens to be in memory: the copy a save is made from may still carry
+/// the payload, and must not write a file for it or hand it to a fork.
+fn sealed_ids<M, U, T>(session: &Session<M, U, T>) -> HashSet<String> {
+    session
+        .subagents
+        .iter()
+        .filter(|sa| sa.sealed)
+        .map(|sa| sa.tool_use_id.clone())
+        .collect()
+}
+
+/// What one pass over the live transcripts decided. `parked` is the ids whose
+/// bytes reached the archive: the rows they still have carry the marker, but a
+/// row that died before this save (compaction drops it first) leaves the id
+/// nowhere, and only a cursor that knows it sealed can keep the next save from
+/// writing the file again. `failed` is the ids whose move did not: their live
+/// file is the only copy there is, so it must outlive the prune that follows.
+#[derive(Default)]
+struct SubSeal {
+    parked: HashSet<String>,
+    failed: HashSet<String>,
+}
+
+/// Parks the finished transcripts a seal leaves behind under
+/// `archive/<id>/subagents/<stem>/`, the way a subagent's own compaction parks the
+/// generation it replaces, and drops them from the session: the work is done,
+/// nothing in the live window names it, and a canonical rewrite would otherwise
+/// carry every byte of it forward forever. The meta row stays, so the task keeps
+/// its place in the list and comes back after a restart with nothing to show
+/// rather than vanishing. Its outputs leave with the file that held them, as they
+/// do for a transcript that was deleted.
+fn seal_sub_files<M, U, T>(
+    sub_dir: &Path,
+    archive_dir: &Path,
+    session: &mut Session<M, U, T>,
+) -> SubSeal
+where
+    M: ToolUseSource,
+{
+    let live = live_sub_ids(session);
+    let sealed = sealed_ids(session);
+    // A seal is handed names and decides about ids, so the names this build
+    // minted are mapped back to the ids behind them: an id too long for a name
+    // does not decode out of it, and only the sidecar's id links such a file to
+    // the row it belongs to.
+    let ids_by_name: HashMap<String, String> = live
+        .iter()
+        .chain(sealed.iter())
+        .chain(session.subagents.iter().map(|sa| &sa.tool_use_id))
+        .chain(session.subagent_messages.keys())
+        .map(|id| (sub_file_name(id), id.clone()))
+        .collect();
+    let mut seal = SubSeal::default();
+    for (id, path) in sub_files(sub_dir) {
+        let id = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| ids_by_name.get(name))
+            .cloned()
+            .unwrap_or(id);
+        if live.contains(&id) {
+            continue;
+        }
+        if sealed.contains(&id) {
+            // The archive has its bytes already, so this file is a stray: leave it
+            // for the prune that follows instead of paying for a second copy.
+            continue;
+        }
+        if seal_window(
+            &path,
+            &sub_archive_dir(archive_dir, &id),
+            session.sealed_by,
+            session.updated_at,
+            session.id,
+            Seal::Move,
+        )
+        .is_err()
+        {
+            // A move leaves no second name behind, so on failure the live file is
+            // all that is left of this task: touching neither the payload nor the
+            // row keeps it live, and the next seal retries it.
+            seal.failed.insert(id);
+            continue;
+        }
+        session.subagent_messages.remove(&id);
+        if let Some(row) = session.subagents.iter_mut().find(|sa| sa.tool_use_id == id) {
+            row.sealed = true;
+        }
+        seal.parked.insert(id);
+    }
+    seal
+}
+
+/// Whether the sealed file keeps its own name afterwards: a rewrite renames the
+/// source away, so the archive may share its inode, while a rewind cuts that same
+/// file down, so the archive cannot. A retired transcript keeps neither: the
+/// archive takes the file itself, since nothing else holds its bytes.
+#[derive(Clone, Copy)]
+enum Seal {
+    Rename,
+    Truncate,
+    Move,
 }
 
 /// Whether `next` lacks messages `prev` holds: it is shorter, or its head
@@ -1005,6 +1549,29 @@ fn link_archive(from: &Path, to: &Path) -> Result<(), std::io::Error> {
             let _ = fs::remove_file(to);
         })?;
     }
+    Ok(())
+}
+
+/// The archive takes the file. A retired transcript has no second copy: the live
+/// set has to stop naming it, so a `rename` within the sessions dir is what both
+/// says and costs nothing. A filesystem that refuses it, with the archive dir on
+/// another mount, gets a copy and then the removal.
+fn move_archive(from: &Path, to: &Path) -> Result<(), std::io::Error> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_archive(from, to)?;
+    fs::remove_file(from)
+}
+
+/// The archive's own copy of the bytes, for the seal whose source outlives them.
+/// Same `create_new` guard as [`link_archive`], and the same exposure: a copy cut
+/// short by a crash costs the cold window its tail and never a live record.
+fn copy_archive(from: &Path, to: &Path) -> Result<(), std::io::Error> {
+    OpenOptions::new().write(true).create_new(true).open(to)?;
+    fs::copy(from, to).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })?;
     Ok(())
 }
 
@@ -1098,6 +1665,48 @@ fn archive_meta_path(archive: &Path) -> PathBuf {
     archive.with_extension(ARCHIVE_META_EXT)
 }
 
+/// The generations of one task's archive whose sidecar carries `sealed_at`,
+/// oldest name first. A seal stamps a window and the transcripts it parks with
+/// one time, which is the only thing linking the two. An archive from before the
+/// sidecars answers by the time its file was written, which is the same second
+/// the seal wrote the window's.
+fn generations_sealed_at(sub_archive: &Path, sealed_at: u64) -> Vec<u64> {
+    let Ok(entries) = fs::read_dir(sub_archive) else {
+        return Vec::new();
+    };
+    let mut generations: Vec<u64> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !is_jsonl(&path) || read_archive_meta(&path).sealed_at != sealed_at {
+                return None;
+            }
+            path.file_stem()?.to_str()?.parse().ok()
+        })
+        .collect();
+    generations.sort_unstable();
+    generations
+}
+
+/// The newest generation one task's archive holds, whatever seal parked it: the
+/// highest numeric stem. A task is filed at the time of the seal that moved its
+/// bytes, which is not the seal of the window it belongs to when a later save is
+/// the one that retired it, so that window's own time matches nothing and this is
+/// all the archive has left to answer with.
+fn newest_generation(sub_archive: &Path) -> Option<u64> {
+    let entries = fs::read_dir(sub_archive).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !is_jsonl(&path) {
+                return None;
+            }
+            path.file_stem()?.to_str()?.parse().ok()
+        })
+        .max()
+}
+
 /// An archive written before the sidecar existed answers `Unknown` and the
 /// time its file was last written, which is the closest thing to a seal time
 /// it still holds.
@@ -1144,10 +1753,10 @@ impl SessionLog {
     pub fn rewrite<M, U, T>(
         dir: &Path,
         claim: &SessionClaim,
-        session: &Session<M, U, T>,
+        session: &mut Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize + DeserializeOwned,
+        M: Serialize + DeserializeOwned + ToolUseSource,
         U: Serialize,
         T: Serialize,
     {
@@ -1160,10 +1769,10 @@ impl SessionLog {
     fn rewrite_claimed<M, U, T>(
         dir: &Path,
         claim: &SessionClaim,
-        session: &Session<M, U, T>,
+        session: &mut Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize + DeserializeOwned,
+        M: Serialize + DeserializeOwned + ToolUseSource,
         U: Serialize,
         T: Serialize,
     {
@@ -1178,25 +1787,61 @@ impl SessionLog {
     /// claim is the only way in.
     fn write_canonical<M, U, T>(
         dir: &Path,
-        session: &Session<M, U, T>,
+        session: &mut Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize + DeserializeOwned,
+        M: Serialize + DeserializeOwned + ToolUseSource,
         U: Serialize,
         T: Serialize,
     {
         fs::create_dir_all(dir).map_err(StorageError::from)?;
         let path = jsonl_path(dir, session.id);
+        let archive_dir = archive_dir_in(dir, session.id);
         let tmp = path.with_extension("jsonl.tmp");
+        let sub_dir = sub_dir_in(dir, session.id);
+
+        // A message list without some turns the log holds would lose them, so
+        // what a seal drops goes to cold storage first: the transcripts of the
+        // tasks the log no longer names, and the log itself a few lines below.
+        // The transcripts leave before the log is composed, so the bytes they
+        // used to cost every rewrite are spent once, here, and never again.
+        let dropping = log_holds_dropped_messages(&path, &session.messages);
+        let mut parked = HashSet::new();
+        if dropping {
+            parked = seal_sub_files(&sub_dir, &archive_dir, session).parked;
+        }
+        let meta = meta_bytes(session)?;
+        let perms = perms_bytes(session)?;
 
         let mut tmp_file = File::create(&tmp).map_err(StorageError::from)?;
-        write_full_session(&mut tmp_file, session)?;
+        let (subs, main_outs) = write_full_session(&mut tmp_file, session)?;
         tmp_file.sync_data().map_err(StorageError::from)?;
+        // The transcript files are brought in line before the log that also
+        // carries them: a failure here leaves the old log in place.
+        let saved_subs = write_sub_files(&sub_dir, subs)?;
         // Last thing before the rename: only a write that lands may archive
         // the log it replaces.
-        archive_if_dropping(dir, session);
+        if dropping {
+            // Nothing left to do with a failed copy: the log is renamed over
+            // either way, and losing the cold window beats losing the save.
+            let _ = seal_window(
+                &path,
+                &archive_dir,
+                session.sealed_by,
+                session.updated_at,
+                session.id,
+                Seal::Rename,
+            );
+        }
         fs::rename(&tmp, &path).map_err(StorageError::from)?;
         crate::sync_parent_dir(&path);
+        // Grants before the meta, the meta last, after the log it describes: a
+        // crash between the two leaves the perm file holding what the session
+        // is allowed, and the older places either still holding the same values
+        // or holding none, which is what the perm file says anyway. The other
+        // order could lose a migrating session's grants for good.
+        write_whole_file(&perm_file_of(&path), &perms)?;
+        write_whole_file(&meta_file_of(&path), &meta)?;
 
         if let Err(e) = remove_legacy_files(dir, session.id) {
             warn!(error = %e, "legacy session files remain after rewrite");
@@ -1205,7 +1850,22 @@ impl SessionLog {
             .append(true)
             .open(&path)
             .map_err(StorageError::from)?;
-        Ok(Self::cursor_from(session, file))
+        let mut log = Self::cursor_from(
+            dir,
+            session,
+            file,
+            meta,
+            perms,
+            saved_subs,
+            main_outs.into_iter().collect(),
+        );
+        // The rows carry this save's seals, except where the compaction that
+        // orphaned the transcript had already dropped its row: then the marker
+        // would land nowhere, the cursor would answer "never sealed", and the
+        // next save from a copy still holding the payload would resurrect the
+        // file the archive has.
+        log.sealed_subs.extend(parked);
+        Ok(log)
     }
 
     pub fn session_id(&self) -> MakiId {
@@ -1221,7 +1881,7 @@ impl SessionLog {
         session: &Session<M, U, T>,
     ) -> Result<(), SessionError>
     where
-        M: Serialize,
+        M: Serialize + ToolUseSource,
         U: Serialize,
         T: Serialize,
     {
@@ -1231,15 +1891,34 @@ impl SessionLog {
 
         let mut buf = Vec::new();
         let mut new_msg_count = self.saved_msg_count;
-        let mut new_tool_ids = Vec::new();
+        let mut new_outs = Vec::new();
 
         for msg in &session.messages[self.saved_msg_count..] {
             append_record(&mut buf, &LogRecord::<&M, &U, &T>::Msg { d: msg })?;
             new_msg_count += 1;
         }
 
-        for (id, output) in &session.tool_outputs {
-            if !self.saved_tool_ids.contains(id) {
+        // An output record is the render copy of a call the main log names, so
+        // one no message of it names is a byte nothing can point at: the same
+        // filter a canonical write applies, applied here so a dropped output
+        // that outlived its drop cannot be written back into the log the drop
+        // just took it out of. Built only when an output could be written,
+        // which a steady-state append never has one of.
+        let mut unsaved: Vec<(&String, &Arc<T>)> = session
+            .tool_outputs
+            .iter()
+            .filter(|(id, _)| {
+                !session.tool_owners.contains_key(*id) && !self.saved_outs.contains(*id)
+            })
+            .collect();
+        if !unsaved.is_empty() {
+            let named: HashSet<String> = session
+                .messages
+                .iter()
+                .flat_map(|msg| msg.tool_use_ids())
+                .collect();
+            unsaved.retain(|(id, _)| named.contains(id.as_str()));
+            for (id, output) in unsaved {
                 append_record(
                     &mut buf,
                     &LogRecord::<&M, &U, &T>::Out {
@@ -1247,85 +1926,475 @@ impl SessionLog {
                         d: output,
                     },
                 )?;
-                new_tool_ids.push(id.clone());
+                new_outs.push(id.clone());
             }
         }
 
-        let mut new_sub_counts: Vec<(String, usize)> = Vec::new();
-        for (sub_id, msgs) in &session.subagent_messages {
-            let saved = self.saved_sub_msg_counts.get(sub_id).copied().unwrap_or(0);
-            for msg in &msgs[saved..] {
-                append_record(
-                    &mut buf,
-                    &LogRecord::<&M, &U, &T>::SubMsg {
-                        sub: sub_id.clone(),
-                        d: msg,
-                    },
-                )?;
-            }
-            if msgs.len() > saved {
-                new_sub_counts.push((sub_id.clone(), msgs.len()));
-            }
-        }
+        // Subagent transcripts ride their own files, so this runs even when
+        // nothing else did: a plugin task hands its history over per prompt and
+        // that has to reach disk on the spot.
+        self.append_sub_transcripts(session)?;
 
         let frame_changed = session.frame != self.saved_frame;
-        if frame_changed && let Some(frame) = &session.frame {
-            append_frame::<M, U, T>(&mut buf, frame)?;
+        if frame_changed {
+            buf.extend(frame_record::<M, U, T>(session.frame.as_ref())?);
         }
 
-        let meta = meta_record(session)?;
-        if buf.is_empty() && meta == self.saved_meta {
+        let meta = meta_bytes(session)?;
+        let perms = perms_bytes(session)?;
+        if buf.is_empty() && meta == self.saved_meta && perms == self.saved_perms {
             return Ok(());
         }
-        buf.extend_from_slice(&meta);
 
-        if let Err(e) = self
-            .file
-            .write_all(&buf)
-            .and_then(|()| self.file.sync_data())
-        {
-            // A failed write can leave partial bytes; roll back to the last
-            // record boundary so the file matches the unadvanced cursors and
-            // a retry appends cleanly instead of duplicating records.
-            let _ = self.file.set_len(self.saved_len);
-            return Err(StorageError::from(e).into());
+        if !buf.is_empty() {
+            if let Err(e) = self
+                .file
+                .write_all(&buf)
+                .and_then(|()| self.file.sync_data())
+            {
+                // A failed write can leave partial bytes; roll back to the last
+                // record boundary so the file matches the unadvanced cursors and
+                // a retry appends cleanly instead of duplicating records.
+                let _ = self.file.set_len(self.saved_len);
+                return Err(StorageError::from(e).into());
+            }
+            self.saved_len += buf.len() as u64;
+            self.appends += 1;
         }
-
-        self.saved_len += buf.len() as u64;
-        self.appends += 1;
         self.saved_msg_count = new_msg_count;
-        self.saved_tool_ids.extend(new_tool_ids);
-        for (sub_id, count) in new_sub_counts {
-            self.saved_sub_msg_counts.insert(sub_id, count);
-        }
-        self.saved_meta = meta;
+        self.saved_outs.extend(new_outs);
         if frame_changed {
             self.saved_frame = session.frame.clone();
         }
 
+        // An unchanged grant list costs no byte. A changed one lands before
+        // the snapshot that no longer carries it, so a crash in between leaves
+        // the file that owns the grants correct.
+        if perms != self.saved_perms {
+            write_whole_file(&claim.perm_file(), &perms)?;
+            self.saved_perms = perms;
+        }
+        // The log above went first: a crash before this rename leaves the meta
+        // one save stale, never a meta describing content that is not there.
+        write_whole_file(&claim.meta_file(), &meta)?;
+        self.saved_meta = meta;
+
         Ok(())
     }
 
-    fn cursor_from<M, U, T>(session: &Session<M, U, T>, file: File) -> Self
+    /// Appends each subagent's new tail, plus the outputs that reference it, to
+    /// that subagent's own file, and advances its cursor as it goes: a
+    /// transcript already written stays written even when a later one fails, so
+    /// a retry adds a tail and not a duplicate. A transcript that was replaced
+    /// rather than grown never gets here, since a replacement mints a rewrite
+    /// and this only appends. An output whose subagent kept no transcript is
+    /// left unwritten: the rewrite that dropped the transcript dropped the file.
+    ///
+    /// A sealed task is skipped outright, transcript in hand or not: its bytes
+    /// are in the archive, and appending to its name would mint a live file the
+    /// next load reads back whole, which is the seal paying for nothing.
+    fn append_sub_transcripts<M: Serialize + ToolUseSource, U, T: Serialize>(
+        &mut self,
+        session: &Session<M, U, T>,
+    ) -> Result<(), SessionError> {
+        let sealed = self.sealed_of(session);
+        self.rotate_subs(session, &sealed)?;
+
+        let mut fresh_outs: HashMap<&str, Vec<&String>> = HashMap::new();
+        for (out_id, sub) in &session.tool_owners {
+            let written = self
+                .saved_subs
+                .get(sub)
+                .is_some_and(|file| file.outs.contains(out_id));
+            if !written
+                && !sealed.contains(sub.as_str())
+                && session.subagent_messages.contains_key(sub)
+            {
+                fresh_outs.entry(sub).or_default().push(out_id);
+            }
+        }
+        for outs in fresh_outs.values_mut() {
+            outs.sort_unstable();
+        }
+
+        let mut tails = Vec::new();
+        let mut sealed_held = false;
+        for (id, msgs) in &session.subagent_messages {
+            if sealed.contains(id.as_str()) {
+                sealed_held = true;
+                continue;
+            }
+            let saved = self.saved_subs.get(id);
+            let mut buf = Vec::new();
+            for msg in &msgs[saved.map_or(0, |file| file.msgs)..] {
+                append_record(&mut buf, &SubRecord::<&M, &T>::Msg { d: msg })?;
+            }
+            let mut outs = saved.map(|file| file.outs.clone()).unwrap_or_default();
+            for out_id in fresh_outs.remove(id.as_str()).unwrap_or_default() {
+                append_record(
+                    &mut buf,
+                    &SubRecord::<&M, &T>::Out {
+                        id: out_id.clone(),
+                        d: &session.tool_outputs[out_id],
+                    },
+                )?;
+                outs.insert(out_id.clone());
+            }
+            if !buf.is_empty() {
+                tails.push((
+                    id.clone(),
+                    SubFile {
+                        msgs: msgs.len(),
+                        len: 0,
+                        outs,
+                    },
+                    buf,
+                ));
+            }
+        }
+        if sealed_held {
+            // The session still hands over transcripts the archive has, so the
+            // live dir may well hold the files some earlier save made for them:
+            // the same sweep a rewrite runs, taken off the same rule.
+            prune_sub_files(&self.sub_dir, &self.saved_subs)?;
+        }
+        if tails.is_empty() {
+            return Ok(());
+        }
+        // A first transcript mints `data/<id>/subagents/` too, and a directory
+        // entry is only durable once the directory holding it is synced.
+        let fresh_dir = !self.sub_dir.exists();
+        fs::create_dir_all(&self.sub_dir).map_err(StorageError::from)?;
+        if fresh_dir {
+            crate::sync_parent_dir(&self.sub_dir);
+        }
+
+        for (id, mut cursor, buf) in tails {
+            let path = sub_file_in(&self.sub_dir, &id);
+            let fresh_file = !path.exists();
+            let mut file = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+                .map_err(StorageError::from)?;
+            let saved_len = self.saved_subs.get(&id).map_or(0, |sub| sub.len);
+            if let Err(e) = file.write_all(&buf).and_then(|()| file.sync_data()) {
+                let _ = file.set_len(saved_len);
+                return Err(StorageError::from(e).into());
+            }
+            if fresh_file {
+                drop(file);
+                crate::sync_parent_dir(&path);
+            }
+            cursor.len = saved_len + buf.len() as u64;
+            self.saved_subs.insert(id, cursor);
+        }
+        Ok(())
+    }
+
+    /// Carries out the rotations the session owes (see
+    /// [`Session::set_subagent_messages`]): the superseded file of each replaced
+    /// transcript is parked under `archive/<id>/subagents/<stem>/` and the new copy is
+    /// written whole over the active name, byte for byte the way a canonical
+    /// rewrite writes it. The main log takes no byte of this. A crash between the
+    /// two steps leaves the old file whole under the active name and the rotation
+    /// still owed, so no session ever reads a half-rotated transcript. A sealed
+    /// transcript owes a rotation to no file: the archive took the one it had, so
+    /// the rotation is recorded as paid for and nothing is written.
+    fn rotate_subs<M, U, T>(
+        &mut self,
+        session: &Session<M, U, T>,
+        sealed: &HashSet<String>,
+    ) -> Result<(), SessionError>
     where
-        M: Serialize,
-        U: Serialize,
+        M: Serialize + ToolUseSource,
         T: Serialize,
     {
+        let owed: Vec<&String> = session
+            .sub_rotations
+            .iter()
+            .filter(|(id, owed)| self.saved_sub_rotations.get(*id) != Some(owed))
+            .map(|(id, _)| id)
+            .collect();
+        for id in owed {
+            if sealed.contains(id.as_str()) {
+                self.saved_sub_rotations
+                    .insert(id.clone(), session.sub_rotations[id]);
+                continue;
+            }
+            let transcript = session.subagent_messages.get(id);
+            let mut lines = Vec::new();
+            let mut cursor = SubFile {
+                msgs: 0,
+                len: 0,
+                outs: HashSet::new(),
+            };
+            if let Some(msgs) = transcript {
+                let live: HashSet<String> = msgs.iter().flat_map(|m| m.tool_use_ids()).collect();
+                for msg in msgs.iter() {
+                    append_record(&mut lines, &SubRecord::<&M, &T>::Msg { d: msg })?;
+                }
+                let mut outs: Vec<&String> = session
+                    .tool_owners
+                    .iter()
+                    .filter(|(out_id, owner)| owner.as_str() == id && live.contains(*out_id))
+                    .map(|(out_id, _)| out_id)
+                    .collect();
+                outs.sort_unstable();
+                for out_id in outs {
+                    let Some(output) = session.tool_outputs.get(out_id) else {
+                        continue;
+                    };
+                    append_record(
+                        &mut lines,
+                        &SubRecord::<&M, &T>::Out {
+                            id: out_id.clone(),
+                            d: output,
+                        },
+                    )?;
+                    cursor.outs.insert(out_id.clone());
+                }
+                cursor.msgs = msgs.len();
+            }
+            let path = sub_file_in(&self.sub_dir, id);
+            // A failed seal here costs the superseded generation and nothing
+            // else: the whole-file write below replaces the file either way.
+            let _ = seal_window(
+                &path,
+                &sub_archive_dir(&self.archive_dir, id),
+                SealedBy::Compaction,
+                session.updated_at,
+                session.id,
+                Seal::Rename,
+            );
+            fs::create_dir_all(&self.sub_dir).map_err(StorageError::from)?;
+            // Even an empty transcript gets its file: the cursor tracks its
+            // length, and a missing file reads as a foreign change no append may
+            // follow up on.
+            write_whole_file(&path, &lines)?;
+            cursor.len = lines.len() as u64;
+            self.saved_subs.insert(id.clone(), cursor);
+            self.saved_sub_rotations
+                .insert(id.clone(), session.sub_rotations[id]);
+        }
+        Ok(())
+    }
+
+    /// Rewind as a truncation instead of a rewrite: cut the log where the message
+    /// past `keep` starts, after parking the file under `archive/<id>/` the way a
+    /// dropping rewrite does. What the cut keeps stays where it is, so the cost is
+    /// one walk of the retained prefix, one whole copy of the log for the archive
+    /// (a truncating seal cannot share the inode it is about to `set_len`, which
+    /// would cut both), the sidecar, and the transcripts the cut orphaned, whose
+    /// files move to the archive with it.
+    ///
+    /// The cut is sound only while the log's records are the ones this build wrote
+    /// for this transcript, which is what [`Self::ensure_appendable`] plus a
+    /// byte-for-byte look at every message line before the cut answers. Anything
+    /// else refuses with [`SessionError::LogDiverged`]: a file the writer has not
+    /// caught up with, or lines an older build wrote. The transcript in memory is
+    /// cut and pruned either way, so the session never holds a history its log has
+    /// not been told about and the caller's next write starts the file over, which
+    /// is what a rewind cost before this existed.
+    fn rewind_to<M, U, T>(
+        &mut self,
+        dir: &Path,
+        session: &mut Session<M, U, T>,
+        keep: usize,
+        scope: Cut,
+    ) -> Result<(), SessionError>
+    where
+        M: Serialize + DeserializeOwned + Clone + TitleSource + ToolUseSource,
+        U: Serialize + DeserializeOwned + Default,
+        T: Serialize + DeserializeOwned,
+    {
+        let cuts_transcript = matches!(scope, Cut::Now);
+        self.stamp_sealed(session);
+        let cut = match self.scan_for_rewind(dir, session, keep, scope) {
+            Ok(cut) => cut,
+            Err(e) => {
+                if cuts_transcript {
+                    cut_transcript(session, keep);
+                }
+                return Err(e);
+            }
+        };
+        if cuts_transcript {
+            cut_transcript(session, keep);
+        }
+        let offset = cut.offset.unwrap_or_default();
+        let path = jsonl_path(dir, session.id);
+        // Before the cut, so a failure here costs the cold window and not the
+        // save: the rewrite that follows carries the kept turns again whatever
+        // happens to this copy.
+        let _ = seal_window(
+            &path,
+            &archive_dir_in(dir, session.id),
+            SealedBy::Rewind,
+            session.updated_at,
+            session.id,
+            Seal::Truncate,
+        );
+        self.file
+            .set_len(offset)
+            .and_then(|()| self.file.sync_data())
+            .map_err(StorageError::from)?;
+
+        // The frame record of a rewound session is usually past the cut, so it
+        // goes back at the new end: what the last frame line says is the state,
+        // and a session without one says so with a tombstone rather than by a
+        // record that was cut and never replaced.
+        let line = frame_record::<M, U, T>(session.frame.as_ref())?;
+        let kept_frame = cut
+            .frame
+            .as_ref()
+            .is_some_and(|(_, written)| *written == line);
+        if !kept_frame && (session.frame.is_some() || cut.frame.is_some()) {
+            self.file
+                .write_all(&line)
+                .and_then(|()| self.file.sync_data())
+                .map_err(StorageError::from)?;
+        }
+
+        self.saved_len = self.file.metadata().map_err(StorageError::from)?.len();
+        self.saved_msg_count = keep;
+        self.saved_outs = cut.outs;
+        self.saved_frame = session.frame.clone();
+        self.saved_epoch = session.epoch;
+        self.saved_rewrites = session.rewrites;
+        self.appends = 0;
+        // A transcript the cut orphaned is history like the turns that dropped it,
+        // so its file joins the archive rather than going with the cut. Its row
+        // leaves with `prune_orphans`, while one that stayed behind because its
+        // task is a plugin's, or the model still awaits it, keeps its place in the
+        // list along with its file. A transcript whose move failed is neither:
+        // the live file is the only copy of it, so `saved_subs` keeps its cursor
+        // and the prune below leaves the file alone, cut transcript and row
+        // notwithstanding. A load then reads it back as a task with a transcript
+        // and no row, which is a cold-looking task, not a lost one.
+        let seal = seal_sub_files(&self.sub_dir, &self.archive_dir, session);
+        self.remember_sealed(session);
+        self.sealed_subs.extend(seal.parked);
+        self.saved_subs
+            .retain(|id, _| session.subagent_messages.contains_key(id) || seal.failed.contains(id));
+        prune_sub_files(&self.sub_dir, &self.saved_subs)?;
+        self.saved_sub_rotations = session.sub_rotations.clone();
+        let meta = meta_bytes(session)?;
+        let perms = perms_bytes(session)?;
+        write_whole_file(&perm_file_of(&path), &perms)?;
+        write_whole_file(&meta_file_of(&path), &meta)?;
+        self.saved_perms = perms;
+        self.saved_meta = meta;
+        Ok(())
+    }
+
+    /// Everything a truncating rewind decides before it touches the file: that
+    /// the log's own message lines are this build's, its transcripts are in files
+    /// a cut can prune, and there is a place to cut. For [`Cut::Now`] also that the
+    /// cursors still describe the transcript and the writer already holds every
+    /// message the session has; for [`Cut::LogOnly`] those two moved on purpose.
+    fn scan_for_rewind<M, U, T>(
+        &self,
+        dir: &Path,
+        session: &Session<M, U, T>,
+        keep: usize,
+        scope: Cut,
+    ) -> Result<LogCut, SessionError>
+    where
+        M: Serialize + DeserializeOwned,
+    {
+        match scope {
+            Cut::Now => {
+                self.ensure_appendable(session)?;
+                if self.saved_msg_count != session.messages.len() {
+                    return Err(SessionError::LogDiverged { reason: LOG_BEHIND });
+                }
+            }
+            // The cut in hand minted the epoch, counted a rewrite and shortened the
+            // transcript on purpose, so none of that may stop the file from
+            // following it. What still has to hold is that the cursors describe the
+            // file under them, and that the log holds messages the cut dropped,
+            // which is what there is to cut. The byte-for-byte look at every line
+            // the cut keeps is what says the transcript in hand is that prefix.
+            Cut::LogOnly => {
+                self.ensure_underneath()?;
+                if self.saved_msg_count <= keep {
+                    return Err(SessionError::LogDiverged { reason: LOG_BEHIND });
+                }
+            }
+        }
+        let cut = scan_log_cut(&jsonl_path(dir, session.id), keep, &session.messages)?;
+        if cut.foreign {
+            return Err(SessionError::LogDiverged {
+                reason: LOG_LINES_FOREIGN,
+            });
+        }
+        cut.offset
+            .ok_or(SessionError::LogDiverged { reason: LOG_BEHIND })?;
+        Ok(cut)
+    }
+
+    /// The cursors a canonical write leaves behind: the records that file now
+    /// holds. An output the rewrite left out for want of a reference stays
+    /// unsaved, so it lands the moment a message names its call again instead of
+    /// being assumed stored where it was never written.
+    fn cursor_from<M, U, T>(
+        dir: &Path,
+        session: &Session<M, U, T>,
+        file: File,
+        saved_meta: Vec<u8>,
+        saved_perms: Vec<u8>,
+        saved_subs: HashMap<String, SubFile>,
+        saved_outs: HashSet<String>,
+    ) -> Self {
         let saved_len = file.metadata().map(|m| m.len()).unwrap_or_default();
         Self {
             session_id: session.id,
+            sub_dir: sub_dir_in(dir, session.id),
+            archive_dir: archive_dir_in(dir, session.id),
             file,
             saved_epoch: session.epoch,
             saved_rewrites: session.rewrites,
             saved_len,
             saved_msg_count: session.messages.len(),
             appends: 0,
-            saved_tool_ids: session.tool_outputs.keys().cloned().collect(),
-            saved_sub_msg_counts: sub_msg_snapshot(&session.subagent_messages),
-            saved_meta: meta_record(session).unwrap_or_default(),
+            saved_outs,
+            saved_subs,
+            sealed_subs: sealed_ids(session),
+            saved_sub_rotations: session.sub_rotations.clone(),
+            saved_meta,
+            saved_perms,
             saved_frame: session.frame.clone(),
         }
+    }
+
+    /// Restores the seals this log carried out onto the rows of a copy that
+    /// never learned of them: the meta this save writes keeps saying `sealed`,
+    /// and the transcript that copy still holds for its own live tab is skipped
+    /// instead of written back as a file the archive already holds.
+    fn stamp_sealed<M, U, T>(&self, session: &mut Session<M, U, T>) {
+        if self.sealed_subs.is_empty() {
+            return;
+        }
+        for row in &mut session.subagents {
+            if self.sealed_subs.contains(&row.tool_use_id) {
+                row.sealed = true;
+            }
+        }
+    }
+
+    /// The tasks whose bytes the archive holds: what the session's rows say, plus
+    /// what this log sealed and the copy in hand forgot.
+    fn sealed_of<M, U, T>(&self, session: &Session<M, U, T>) -> HashSet<String> {
+        let mut sealed = sealed_ids(session);
+        sealed.extend(self.sealed_subs.iter().cloned());
+        sealed
+    }
+
+    /// Takes on the seals a save stamped onto the session it wrote, so the next
+    /// one, arriving from a copy that knows nothing of them, is stamped back.
+    fn remember_sealed<M, U, T>(&mut self, session: &Session<M, U, T>) {
+        self.sealed_subs.extend(sealed_ids(session));
     }
 
     fn require_same_id<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError> {
@@ -1342,20 +2411,35 @@ impl SessionLog {
     /// `saved_len` the file length and the rest of the cursors its content, and
     /// while appending is still cheaper than starting the file over.
     fn ensure_appendable<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError> {
-        let reason = if session.epoch != self.saved_epoch || session.rewrites != self.saved_rewrites
-        {
-            EPOCH_CHANGED
-        } else if self.file.metadata().map_err(StorageError::from)?.len() != self.saved_len {
+        if session.epoch != self.saved_epoch || session.rewrites != self.saved_rewrites {
+            return Err(SessionError::LogDiverged {
+                reason: EPOCH_CHANGED,
+            });
+        }
+        self.ensure_underneath()?;
+        // Nothing shrinks a session without minting a new epoch, so this should
+        // never fire. It stays because the slices in `append` would panic instead
+        // of corrupting if it ever does.
+        if self.cursor_ahead(session) {
+            return Err(SessionError::LogDiverged {
+                reason: CURSOR_AHEAD,
+            });
+        }
+        Ok(())
+    }
+
+    /// Ok while the file under the cursors is still the one they describe and
+    /// starting it over is not yet cheaper than appending to it. Says nothing
+    /// about the transcript in hand: a rewind of a cut the caller already made
+    /// asks this question and no more.
+    fn ensure_underneath(&self) -> Result<(), SessionError> {
+        let len = self.file.metadata().map_err(StorageError::from)?.len();
+        let reason = if len != self.saved_len {
             FILE_CHANGED_UNDERNEATH
+        } else if self.sub_files_changed() {
+            SUBFILES_CHANGED_UNDERNEATH
         } else if self.appends >= MAX_APPENDS {
             LOG_BLOATED
-        } else if session.frame.is_none() && self.saved_frame.is_some() {
-            FRAME_DROPPED
-        } else if self.cursor_ahead(session) {
-            // Nothing shrinks a session without minting a new epoch, so this
-            // should never fire. It stays because the slices in `append` would
-            // panic instead of corrupting if it ever does.
-            CURSOR_AHEAD
         } else {
             return Ok(());
         };
@@ -1363,34 +2447,85 @@ impl SessionLog {
     }
 
     fn cursor_ahead<M, U, T>(&self, session: &Session<M, U, T>) -> bool {
-        self.saved_msg_count > session.messages.len()
+        let main_shrunk = self.saved_msg_count > session.messages.len()
             || self
-                .saved_tool_ids
+                .saved_outs
                 .iter()
-                .any(|id| !session.tool_outputs.contains_key(id))
-            || self.saved_sub_msg_counts.iter().any(|(sub, &count)| {
-                session
-                    .subagent_messages
-                    .get(sub)
-                    .is_none_or(|msgs| count > msgs.len())
+                .any(|id| !session.tool_outputs.contains_key(id));
+        main_shrunk
+            || self.saved_subs.iter().any(|(sub, saved)| {
+                !self.rotates(session, sub)
+                    && (saved
+                        .outs
+                        .iter()
+                        .any(|id| !session.tool_outputs.contains_key(id))
+                        || session
+                            .subagent_messages
+                            .get(sub)
+                            .is_none_or(|msgs| saved.msgs > msgs.len()))
             })
+    }
+
+    /// A transcript the session says is shorter or rewritten is a foreign change
+    /// only until its rotation is owed: from there on the shorter copy in memory
+    /// is the point, and [`Self::rotate_subs`] is what makes the file agree.
+    fn rotates<M, U, T>(&self, session: &Session<M, U, T>, id: &str) -> bool {
+        session.sub_rotations.get(id) != self.saved_sub_rotations.get(id)
+    }
+
+    /// A transcript file somebody truncated or replaced cannot take an append:
+    /// its tail would land on bytes the session has no record of.
+    fn sub_files_changed(&self) -> bool {
+        self.saved_subs.iter().any(|(id, saved)| {
+            let Ok(meta) = fs::metadata(sub_file_in(&self.sub_dir, id)) else {
+                return true;
+            };
+            meta.len() != saved.len
+        })
     }
 }
 
-fn append_frame<M, U, T>(buf: &mut Vec<u8>, frame: &Arc<StoredFrame>) -> Result<(), SessionError>
+/// The `frame` line for this state of the frame. A dropped frame gets the
+/// tombstone bytes, which are exactly what serializing the record with a null
+/// payload gives, so an append always has something to write.
+fn frame_record<M, U, T>(frame: Option<&Arc<StoredFrame>>) -> Result<Vec<u8>, SessionError>
 where
     M: Serialize,
     U: Serialize,
     T: Serialize,
 {
+    let Some(frame) = frame else {
+        return Ok(format!("{FRAME_TOMBSTONE}\n").into_bytes());
+    };
+    let mut buf = Vec::new();
     append_record(
-        buf,
-        &LogRecord::<&M, &U, &T>::Frame {
-            d: Arc::clone(frame),
+        &mut buf,
+        &LogRecord::<M, U, T>::Frame {
+            d: Some(Arc::clone(frame)),
         },
-    )
+    )?;
+    Ok(buf)
 }
 
+fn snapshot_of<M, U, T>(session: &Session<M, U, T>) -> MetaSnapshot<&U> {
+    MetaSnapshot {
+        title: session.title.clone(),
+        token_usage: &session.token_usage,
+        updated_at: session.updated_at,
+        subagents: session.subagents.clone(),
+        usage_by_spec: session.usage_by_spec.clone(),
+        usage_by_model: HashMap::new(),
+        meta: session.meta.clone(),
+    }
+}
+
+/// The sidecar's whole content for this state of the session. Serialized once
+/// per save: both the cursor's comparison and the bytes on disk come from it.
+fn meta_bytes<M, U: Serialize, T>(session: &Session<M, U, T>) -> Result<Vec<u8>, SessionError> {
+    Ok(serde_json::to_vec(&snapshot_of(session)).map_err(StorageError::from)?)
+}
+
+/// The inline `meta` record, which only a canonical rewrite still writes.
 fn meta_record<M, U, T>(session: &Session<M, U, T>) -> Result<Vec<u8>, SessionError>
 where
     M: Serialize,
@@ -1401,24 +2536,64 @@ where
     append_record(
         &mut buf,
         &LogRecord::<&M, &U, &T>::Meta {
-            title: session.title.clone(),
-            token_usage: &session.token_usage,
-            updated_at: session.updated_at,
-            subagents: session.subagents.clone(),
-            usage_by_spec: session.usage_by_spec.clone(),
-            usage_by_model: HashMap::new(),
-            meta: session.meta.clone(),
+            snapshot: snapshot_of(session),
         },
     )?;
     Ok(buf)
 }
 
+/// `<id>.meta.json`, the snapshot beside the log it describes.
+fn meta_file_of(log: &Path) -> PathBuf {
+    log.with_extension(META_EXT)
+}
+
+/// `<id>.perm.json`, the grants beside the log. Written by every save that
+/// writes the meta sidecar, and read back in preference to it.
+fn perm_file_of(log: &Path) -> PathBuf {
+    log.with_extension(PERM_EXT)
+}
+
+/// The perm file's content for this state of the session. The two values ride
+/// the session's meta on the way here, which is what lets a pre-split session
+/// migrate: its load filled them from the older formats.
+fn perms_bytes<M, U, T>(session: &Session<M, U, T>) -> Result<Vec<u8>, SessionError> {
+    let perms = SessionPerms {
+        session_rules: session.meta.session_rules.clone(),
+        yolo: session.meta.yolo,
+    };
+    Ok(serde_json::to_vec(&perms).map_err(StorageError::from)?)
+}
+
+/// Writes a whole file the way a reader has to meet it: temp file in the same
+/// directory, fsync, rename, fsync the directory. Used for the meta sidecar, the
+/// grant file and a subagent transcript, all of which a rewrite replaces
+/// wholesale.
+fn write_whole_file(path: &Path, data: &[u8]) -> Result<(), StorageError> {
+    let tmp = path.with_extension(TMP_EXT);
+    let mut file = File::create(&tmp).map_err(StorageError::from)?;
+    file.write_all(data).map_err(StorageError::from)?;
+    file.sync_data().map_err(StorageError::from)?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(StorageError::from)?;
+    crate::sync_parent_dir(path);
+    Ok(())
+}
+
+/// The whole session as one canonical log, plus each subagent's transcript and
+/// the outputs it references as the lines of its own file. A transcript lives
+/// only in that file: the log carries no copy of it, so the size of a task costs
+/// the main log no byte at all.
+///
+/// An output is written only where a message of the same file names its call:
+/// the record is that call's render copy, and a call no transcript holds is
+/// nothing to render. That is what makes a rewind or a compaction of one scope
+/// cost no bytes in another's file.
 fn write_full_session<M, U, T>(
     file: &mut File,
     session: &Session<M, U, T>,
-) -> Result<(), SessionError>
+) -> Result<(HashMap<String, SubContents>, Vec<String>), SessionError>
 where
-    M: Serialize,
+    M: Serialize + ToolUseSource,
     U: Serialize,
     T: Serialize,
 {
@@ -1433,34 +2608,278 @@ where
             created_at: session.created_at,
         },
     )?;
+    let mut live: HashSet<String> = HashSet::new();
     for msg in session.messages.iter() {
         append_record(&mut buf, &LogRecord::<&M, &U, &T>::Msg { d: msg })?;
+        live.extend(msg.tool_use_ids());
     }
-    for (id, output) in &session.tool_outputs {
-        append_record(
-            &mut buf,
-            &LogRecord::<&M, &U, &T>::Out {
-                id: id.clone(),
-                d: output,
-            },
-        )?;
-    }
+    let mut subs: HashMap<String, SubContents> = HashMap::new();
+    let sealed = sealed_ids(session);
     for (sub_id, msgs) in &session.subagent_messages {
+        // The archive holds this transcript, so composing a file for it would
+        // resurrect every byte of it under a name the next load reads. Leaving it
+        // out of `subs` is also what has its stray file swept by the save's prune.
+        if sealed.contains(sub_id.as_str()) {
+            continue;
+        }
+        let mut lines = Vec::new();
+        let mut referenced = HashSet::new();
         for msg in msgs.iter() {
-            append_record(
-                &mut buf,
-                &LogRecord::<&M, &U, &T>::SubMsg {
-                    sub: sub_id.clone(),
-                    d: msg,
+            append_record(&mut lines, &SubRecord::<&M, &T>::Msg { d: msg })?;
+            referenced.extend(msg.tool_use_ids());
+        }
+        subs.insert(
+            sub_id.clone(),
+            SubContents {
+                lines,
+                live: referenced,
+                cursor: SubFile {
+                    msgs: msgs.len(),
+                    len: 0,
+                    outs: HashSet::new(),
                 },
-            )?;
+            },
+        );
+    }
+    // Sorted, so a rewrite of an unchanged transcript writes the same bytes and
+    // leaves that file's mtime alone.
+    let mut ids: Vec<&String> = session.tool_outputs.keys().collect();
+    ids.sort_unstable();
+    let mut main_outs = Vec::new();
+    for id in ids {
+        let output = &session.tool_outputs[id];
+        match session.tool_owners.get(id) {
+            None => {
+                if live.contains(id) {
+                    append_record(
+                        &mut buf,
+                        &LogRecord::<&M, &U, &T>::Out {
+                            id: id.clone(),
+                            d: output,
+                        },
+                    )?;
+                    main_outs.push(id.clone());
+                }
+            }
+            Some(sub) => {
+                let Some(contents) = subs.get_mut(sub) else {
+                    continue;
+                };
+                if contents.live.contains(id) {
+                    append_record(
+                        &mut contents.lines,
+                        &SubRecord::<&M, &T>::Out {
+                            id: id.clone(),
+                            d: output,
+                        },
+                    )?;
+                    contents.cursor.outs.insert(id.clone());
+                }
+            }
         }
     }
     if let Some(frame) = &session.frame {
-        append_frame::<M, U, T>(&mut buf, frame)?;
+        buf.extend(frame_record::<M, U, T>(Some(frame))?);
     }
     buf.extend_from_slice(&meta_record(session)?);
     file.write_all(&buf).map_err(StorageError::from)?;
+    Ok((subs, main_outs))
+}
+
+/// `data/<sid>/subagents`, where a session's subagent transcripts live. That
+/// name is taken out of the plugin data namespace (`data/<sid>/<plugin>/`, built
+/// by [`crate::paths::session_data_dir`]), so no plugin may keep data under it.
+fn sub_dir_in(sessions_dir: &Path, id: MakiId) -> PathBuf {
+    sessions_dir
+        .join(DATA_DIR)
+        .join(id.to_string())
+        .join(SUBAGENTS_DIR)
+}
+
+/// A tool_use id as a file name. The id alphabet is the lowercase one, so an id
+/// in it passes through untouched and anything else is hex-encoded whole behind
+/// [`ID_ESCAPE`], which keeps the name valid and the stem reversible.
+///
+/// Uppercase escapes rather than passing through, because a case-insensitive
+/// filesystem (the default on macOS and Windows) would otherwise merge
+/// `TaskA.jsonl` and `taska.jsonl` into one transcript of two tasks. The stem is
+/// also capped: an id long enough to hex out of it gets the encoded head of the
+/// id plus a hash of the whole thing, which keeps names short enough for any
+/// filesystem and keeps two ids from sharing a name.
+///
+/// The capped form does not decode back to the id it came from: it stands for
+/// itself. That is enough for the live set, which goes from an id to its name and
+/// never the other way, and for a listing, which needs one name to be one id's
+/// name and nothing more: a row keys its transcript by the id the sidecar holds.
+/// A reload therefore hands such a transcript the id its name spells, and a
+/// session resumed that way keeps the bytes and grows one extra row.
+fn sub_file_name(id: &str) -> String {
+    let plain = id.len() <= MAX_SUB_STEM
+        && !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    let encoded = match plain {
+        true => return format!("{id}.{JSONL_EXT}"),
+        false => id.bytes().map(|b| format!("{b:02x}")).collect::<String>(),
+    };
+    if encoded.len() <= MAX_ESCAPED_HEX {
+        return format!("{ID_ESCAPE}{encoded}.{JSONL_EXT}");
+    }
+    format!(
+        "{ID_ESCAPE}{}{HASH_MARK}{:016x}.{JSONL_EXT}",
+        &encoded[..MAX_ESCAPED_HEX],
+        fnv1a_64(id.as_bytes()),
+    )
+}
+
+/// The 64-bit FNV-1a, inline and non-cryptographic: enough to keep two long ids
+/// out of one file name, and it needs no dependency and no seeding.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// [`sub_file_name`] backwards, for a stem read back off disk. A name this
+/// build did not write is taken for the id it spells.
+fn sub_id_of_stem(stem: &str) -> String {
+    fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
+        let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        pairs
+            .iter()
+            .map(|pair| {
+                let hex = str::from_utf8(pair).ok()?;
+                u8::from_str_radix(hex, 16).ok()
+            })
+            .collect()
+    }
+
+    match stem.strip_prefix(ID_ESCAPE).and_then(hex_bytes) {
+        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        None => stem.to_owned(),
+    }
+}
+
+fn sub_file_in(sub_dir: &Path, id: &str) -> PathBuf {
+    sub_dir.join(sub_file_name(id))
+}
+
+/// `archive/<id>/subagents/<stem>`, where one subagent's superseded transcripts pile
+/// up. The name mirrors the active file's stem, so a rotation's generations sit
+/// beside each other and never mix with the active files a load reads.
+fn sub_archive_dir(archive_dir: &Path, id: &str) -> PathBuf {
+    let name = sub_file_name(id);
+    archive_dir
+        .join(SUBAGENTS_DIR)
+        .join(Path::new(&name).file_stem().unwrap_or_default())
+}
+
+/// The file holding one subagent's transcript and its tool outputs. The layout
+/// is this module's business, so a caller that has to read a task's own bytes
+/// asks here instead of assembling the path from a guess.
+pub fn sub_transcript_path(session: MakiId, dir: &StateDir, tool_use_id: &str) -> PathBuf {
+    sub_file_in(
+        &sub_dir_in(&dir.path().join(SESSIONS_DIR), session),
+        tool_use_id,
+    )
+}
+
+/// Brings the transcript files in line with a canonical log: content that is
+/// already there is left alone (so an unchanged subagent's file keeps its
+/// mtime), everything else goes through a rename, and a transcript the session
+/// no longer has loses its file, and with it the outputs of its own calls.
+fn write_sub_files(
+    sub_dir: &Path,
+    subs: HashMap<String, SubContents>,
+) -> Result<HashMap<String, SubFile>, SessionError> {
+    if subs.values().any(|contents| !contents.lines.is_empty()) {
+        // Same reason as in [`SessionLog::append_sub_transcripts`]: the dir this
+        // mints has to reach disk with its first file inside it.
+        let fresh = !sub_dir.exists();
+        fs::create_dir_all(sub_dir).map_err(StorageError::from)?;
+        if fresh {
+            crate::sync_parent_dir(sub_dir);
+        }
+    }
+    let mut saved = HashMap::new();
+    for (id, contents) in subs {
+        let path = sub_file_in(sub_dir, &id);
+        if contents.lines.is_empty() {
+            try_remove(&path)?;
+            continue;
+        }
+        // Only a file of the same length can already be these bytes, so a
+        // transcript that grew or shrank is rewritten without being read: this
+        // runs on every canonical write, including the first after a resume.
+        let unchanged = fs::metadata(&path).is_ok_and(|meta| {
+            meta.len() == contents.lines.len() as u64
+                && fs::read(&path).is_ok_and(|on_disk| on_disk == contents.lines)
+        });
+        if !unchanged {
+            write_whole_file(&path, &contents.lines)?;
+        }
+        saved.insert(
+            id,
+            SubFile {
+                len: contents.lines.len() as u64,
+                ..contents.cursor
+            },
+        );
+    }
+    if let Err(e) = prune_sub_files(sub_dir, &saved) {
+        warn!(
+            error = %e,
+            dir = %sub_dir.display(),
+            "subagent transcript files remain after rewrite"
+        );
+    }
+    Ok(saved)
+}
+
+/// Every transcript file of a session, by the id its name spells. A directory
+/// that is not there holds nothing.
+fn sub_files(sub_dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(sub_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != JSONL_EXT) {
+                return None;
+            }
+            Some((sub_id_of_stem(path.file_stem()?.to_str()?), path))
+        })
+        .collect()
+}
+
+/// Drops the files of subagents the session no longer holds. The listing is the
+/// only way to find them: an id the session forgot has nothing left to name its
+/// file with. A seal moved the ones that still held finished work first, so what
+/// is left here is a transcript that was deleted or never written.
+///
+/// The comparison runs on names and not on the ids they spell, because
+/// [`sub_file_name`] is lossy for an id too long for a name: matched by id, the
+/// file such a transcript owns would be pruned by the very save that wrote it.
+fn prune_sub_files(sub_dir: &Path, saved: &HashMap<String, SubFile>) -> Result<(), StorageError> {
+    let kept: HashSet<String> = saved.keys().map(|id| sub_file_name(id)).collect();
+    for (_, path) in sub_files(sub_dir) {
+        let this_session = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| kept.contains(name));
+        if !this_session {
+            try_remove(&path)?;
+        }
+    }
     Ok(())
 }
 
@@ -1520,7 +2939,7 @@ fn rekey_bare_usage(
 
 fn load_jsonl<M, U, T>(data: &[u8], display_path: &str) -> Result<Session<M, U, T>, SessionError>
 where
-    M: DeserializeOwned,
+    M: DeserializeOwned + ToolUseSource,
     U: DeserializeOwned + Default,
     T: DeserializeOwned,
 {
@@ -1592,23 +3011,15 @@ where
             LogRecord::SubMsg { sub, d } => {
                 subagent_messages.entry(sub).or_default().push(d);
             }
-            LogRecord::Frame { d } => frame = Some(d),
-            LogRecord::Meta {
-                title: m_title,
-                token_usage: m_usage,
-                updated_at: m_updated,
-                subagents: m_subagents,
-                usage_by_spec: m_usage_by_spec,
-                usage_by_model: m_usage_by_model,
-                meta: m_meta,
-            } => {
-                title = m_title;
-                token_usage = m_usage;
-                updated_at = m_updated;
-                subagents = m_subagents;
-                usage_by_spec = m_usage_by_spec;
-                usage_by_model = m_usage_by_model;
-                meta = m_meta;
+            LogRecord::Frame { d } => frame = d,
+            LogRecord::Meta { snapshot } => {
+                title = snapshot.title;
+                token_usage = snapshot.token_usage;
+                updated_at = snapshot.updated_at;
+                subagents = snapshot.subagents;
+                usage_by_spec = snapshot.usage_by_spec;
+                usage_by_model = snapshot.usage_by_model;
+                meta = snapshot.meta;
             }
         }
     }
@@ -1619,6 +3030,24 @@ where
     let id = id.ok_or_else(|| SessionError::MissingHeader {
         path: display_path.to_string(),
     })?;
+
+    // An output record is only the render copy of a call one of this file's own
+    // messages names, so one no message names is a byte nothing can point at: a
+    // turn a rewind or a compaction dropped, or a run that died before its
+    // transcript landed. The inline `sub_msg` copy also speaks for an output,
+    // since a log this build did not split carries the outputs of a subagent's
+    // calls inline: those load as that subagent's own, which is where the next
+    // rewrite writes them.
+    let mut live: HashSet<String> = messages.iter().flat_map(|m| m.tool_use_ids()).collect();
+    let mut tool_owners: HashMap<String, String> = HashMap::new();
+    for (sub, msgs) in &subagent_messages {
+        for id in msgs.iter().flat_map(|m| m.tool_use_ids()) {
+            live.insert(id.clone());
+            tool_owners.insert(id, sub.clone());
+        }
+    }
+    tool_outputs.retain(|id, _| live.contains(id));
+    tool_owners.retain(|id, _| tool_outputs.contains_key(id));
 
     rekey_bare_usage(&model, &mut usage_by_spec, usage_by_model);
 
@@ -1631,6 +3060,7 @@ where
         messages: Arc::new(messages),
         token_usage,
         tool_outputs,
+        tool_owners,
         subagent_messages: subagent_messages
             .into_iter()
             .map(|(id, msgs)| (id, Arc::new(msgs)))
@@ -1646,6 +3076,7 @@ where
         epoch: next_epoch(),
         rewrites: 0,
         sealed_by: SealedBy::Unknown,
+        sub_rotations: HashMap::new(),
     })
 }
 
@@ -1744,9 +3175,9 @@ fn remove_legacy_files(dir: &Path, id: MakiId) -> Result<bool, SessionError> {
 /// Moving a legacy-named file to its canonical name is a write like any other,
 /// so it needs a claim. A plain read has none to lend and takes its own. A
 /// session another process owns is left for that process to migrate.
-fn migrate_legacy<M, U, T>(dir: &Path, session: &Session<M, U, T>, held: Option<&SessionClaim>)
+fn migrate_legacy<M, U, T>(dir: &Path, session: &mut Session<M, U, T>, held: Option<&SessionClaim>)
 where
-    M: Serialize + DeserializeOwned,
+    M: Serialize + DeserializeOwned + ToolUseSource,
     U: Serialize,
     T: Serialize,
 {
@@ -1809,14 +3240,25 @@ enum ScanRecord {
 }
 
 /// Cached scan result for one session file, keyed by file name and validated
-/// by (size, mtime): stale entries are rescanned, deleted files pruned.
-/// `header: None` marks files that failed to scan (wrong version, foreign
-/// format), so they are not re-read on every list either.
+/// by the (size, mtime) of the log *and* of its meta sidecar: a meta-only save
+/// touches no byte of the log. Stale entries are rescanned, deleted files
+/// pruned. `header: None` marks files that failed to scan (wrong version,
+/// foreign format), so they are not re-read on every list either.
 #[derive(Serialize, Deserialize)]
 struct ScanCacheEntry {
     size: u64,
     mtime_ms: u64,
+    #[serde(default)]
+    meta_sig: Option<(u64, u64)>,
     header: Option<ScannedHeader>,
+}
+
+/// The two fields a picker scan needs out of a meta snapshot, so a scan never
+/// pays for the draft and the per-model usage sitting next to them.
+#[derive(Deserialize)]
+struct MetaSummary {
+    title: String,
+    updated_at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1858,13 +3300,15 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
         let Some((size, mtime_ms)) = file_signature(&path) else {
             continue;
         };
+        let meta_sig = file_signature(&meta_file_of(&path));
         let entry = match cache.remove(name) {
-            Some(e) if e.size == size && e.mtime_ms == mtime_ms => e,
+            Some(e) if e.size == size && e.mtime_ms == mtime_ms && e.meta_sig == meta_sig => e,
             _ => {
                 dirty = true;
                 ScanCacheEntry {
                     size,
                     mtime_ms,
+                    meta_sig,
                     header: scan_jsonl_header(&path),
                 }
             }
@@ -1903,8 +3347,8 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     };
     check_log_format(header.v).ok()?;
 
-    let (title, updated_at) =
-        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0));
+    let (title, updated_at) = fresher_meta(read_meta_summary(path), read_last_meta(&mut file))
+        .unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0));
 
     Some(ScannedHeader {
         id: header.id,
@@ -1912,6 +3356,31 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
         title,
         updated_at,
     })
+}
+
+/// Title and recency from the sidecar, which speaks for the session only where
+/// it is at least as fresh as the log's own meta (see [`apply_meta_file`]).
+/// `None` when there is none (a session only a legacy build ever wrote) or it
+/// no longer parses, which is when the log's own trailing meta record speaks.
+fn read_meta_summary(log: &Path) -> Option<(String, u64)> {
+    let data = fs::read(meta_file_of(log)).ok()?;
+    let summary: MetaSummary = serde_json::from_slice(&data).ok()?;
+    Some((summary.title, summary.updated_at))
+}
+
+/// Which snapshot of one session speaks for it: the greater `updated_at`, a tie
+/// to the sidecar. That is the single-build case, where both were written from
+/// one snapshot and are the same bytes. See [`apply_meta_file`] for the reason
+/// neither of them may simply win.
+fn fresher_meta(
+    sidecar: Option<(String, u64)>,
+    inline: Option<(String, u64)>,
+) -> Option<(String, u64)> {
+    match (sidecar, inline) {
+        (Some(sidecar), Some(inline)) if inline.1 > sidecar.1 => Some(inline),
+        (sidecar @ Some(_), _) => sidecar,
+        (None, inline) => inline,
+    }
 }
 
 fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
@@ -1970,22 +3439,220 @@ fn locate_session_file(dir: &Path, id: MakiId) -> Option<PathBuf> {
 
 fn load_session_at<M, U, T>(path: &Path) -> Result<Session<M, U, T>, SessionError>
 where
-    M: DeserializeOwned,
+    M: DeserializeOwned + ToolUseSource,
     U: DeserializeOwned + Default,
     T: DeserializeOwned,
 {
     let data = fs::read(path).map_err(StorageError::from)?;
     let _intern = crate::intern::Scope::enter();
     let mut session: Session<M, U, T> = load_jsonl(&data, &path.display().to_string())?;
+    apply_meta_file(&mut session, path);
+    apply_perm_file(&mut session, path);
     session.title = normalize_title(&session.title);
     Ok(session)
+}
+
+/// The live session behind a log: its records, its meta sidecar, and the
+/// subagent transcripts it keeps in files beside it. An archive window is read
+/// with [`load_session_at`] instead, because it carries those transcripts inline
+/// and the live files have moved on since it was sealed.
+fn load_live_session<M, U, T>(dir: &Path, path: &Path) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned + ToolUseSource + PartialEq,
+    U: DeserializeOwned + Default,
+    T: DeserializeOwned,
+{
+    let mut session = load_session_at(path)?;
+    let sub_dir = sub_dir_in(dir, session.id);
+    apply_sub_files(&mut session, &sub_dir);
+    Ok(session)
+}
+
+/// A transcript file wins over the log's inline copy of the same subagent, the
+/// way the meta sidecar does: only a log from before the split carries inline
+/// records, and the file is the copy this build writes and appends to, so it wins
+/// whole and its outputs come with it. One exception: a build that predates the
+/// split appended inline records for a task that already had a file, because its
+/// own load saw no files to append to, so the inline copy can be the file *plus*
+/// a tail the files never got. Where one list is the prefix of the other that
+/// tail is history this build has not lost yet, so the longer copy is the one
+/// kept, and the next canonical write composes it back into the file. Where they
+/// diverge, the file keeps winning whole: a divergence is the file's own
+/// generation (a rotation rewrote it) and memory cannot claim it. Comparing the
+/// two is a length test plus a `starts_with` over `M: PartialEq`, which is the
+/// same equality [`Session::set_subagent_messages`] already leans on.
+///
+/// A file whose `subagents` row vanished gets
+/// the row back, since the transcript is the content and a row is only the index
+/// into it; no row is ever dropped here. Reading writes nothing. A row with no
+/// file stays a row with no transcript, which is how a task whose file a seal
+/// parked in the archive reads back: an empty tab and not a missing one.
+///
+/// A sealed row is not read at all, and neither is the log's inline copy of it:
+/// the archive is the only place those bytes belong, and a file a broken build
+/// left behind for one is a stray the next save prunes. Reading it back would
+/// make the load pay for a payload nothing may point at again.
+fn apply_sub_files<M: DeserializeOwned + ToolUseSource + PartialEq, U, T: DeserializeOwned>(
+    session: &mut Session<M, U, T>,
+    sub_dir: &Path,
+) {
+    let sealed = sealed_ids(session);
+    for id in &sealed {
+        session.subagent_messages.remove(id);
+    }
+    let mut files = sub_files(sub_dir);
+    files.sort();
+
+    for (id, path) in files {
+        if sealed.contains(&id) {
+            continue;
+        }
+        let has_row = session.subagents.iter().any(|sa| sa.tool_use_id == id);
+        if !has_row {
+            session.subagents.push(StoredSubagent {
+                name: FALLBACK_SUBAGENT_NAME.into(),
+                tool_use_id: id.clone(),
+                model: None,
+                thinking: None,
+                fast: false,
+                plugin: None,
+                cost: None,
+                started_at: None,
+                ended_at: None,
+                sealed: false,
+            });
+        }
+        let (msgs, outs) = load_sub_file(&path);
+        let inline_longer = session
+            .subagent_messages
+            .get(&id)
+            .filter(|inline| inline.len() > msgs.len() && inline.starts_with(&msgs))
+            .cloned();
+        let transcript = match inline_longer {
+            Some(inline) => inline,
+            None => Arc::new(msgs),
+        };
+        session.subagent_messages.insert(id.clone(), transcript);
+        for (out_id, output) in outs {
+            session.tool_owners.insert(out_id.clone(), id.clone());
+            session.tool_outputs.insert(out_id, output);
+        }
+    }
+}
+
+/// One subagent transcript file: its messages, and the outputs of the calls
+/// those messages name. A line that no longer parses is skipped, so a kill
+/// mid-append costs its last partial record and not the run.
+fn load_sub_file<M: DeserializeOwned + ToolUseSource, T: DeserializeOwned>(
+    path: &Path,
+) -> (Vec<M>, HashMap<String, Arc<T>>) {
+    let Ok(data) = fs::read(path) else {
+        return (Vec::new(), HashMap::new());
+    };
+    let mut messages = Vec::new();
+    let mut outputs = HashMap::new();
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_slice::<SubRecord<M, T>>(line) {
+            Ok(SubRecord::Msg { d }) => messages.push(d),
+            Ok(SubRecord::Out { id, d }) => {
+                outputs.insert(id, Arc::new(d));
+            }
+            Ok(SubRecord::Other) => {}
+            Err(e) => warn!(
+                path = %path.display(),
+                error = %e,
+                "skipping unreadable subagent transcript record",
+            ),
+        }
+    }
+    let live: HashSet<String> = messages.iter().flat_map(|m| m.tool_use_ids()).collect();
+    outputs.retain(|id, _| live.contains(id));
+    (messages, outputs)
+}
+
+/// The sidecar wins where it is at least as fresh as the log's trailing meta
+/// record: a session converted by this build keeps its stale inline metas until
+/// its next canonical rewrite, and they are the ones an append-free load would
+/// otherwise read. Recency and not mere presence is the rule, because the build
+/// this one competes with never writes a sidecar at all: after a run of it, the
+/// inline meta is the newest word on the session, and an unconditional sidecar
+/// would silently revert the title, the costs, the draft and the message queue
+/// (which re-runs prompts that already ran) and then persist that regression on
+/// the next save. No sidecar, no change, which is the legacy behavior. Reading
+/// one writes nothing.
+fn apply_meta_file<M, U: DeserializeOwned, T>(session: &mut Session<M, U, T>, log: &Path) {
+    let path = meta_file_of(log);
+    let Ok(data) = fs::read(&path) else { return };
+    match serde_json::from_slice::<MetaSnapshot<U>>(&data) {
+        Ok(snapshot) if snapshot.updated_at >= session.updated_at => {
+            session.title = snapshot.title;
+            session.token_usage = snapshot.token_usage;
+            session.updated_at = snapshot.updated_at;
+            session.subagents = snapshot.subagents;
+            let mut usage_by_spec = snapshot.usage_by_spec;
+            rekey_bare_usage(&session.model, &mut usage_by_spec, snapshot.usage_by_model);
+            session.usage_by_spec = usage_by_spec;
+            session.meta = snapshot.meta;
+        }
+        Ok(stale) => info!(
+            path = %path.display(),
+            log_updated_at = session.updated_at,
+            sidecar_updated_at = stale.updated_at,
+            "session meta file is older than the log's own meta; keeping the log's",
+        ),
+        Err(e) => warn!(
+            path = %path.display(),
+            error = %e,
+            "unreadable session meta file; falling back to the log's own meta",
+        ),
+    }
+}
+
+/// The grants, from `<id>.perm.json` and from nowhere else, once that file
+/// exists. No recency contest here: the meta sidecar and the log's inline meta
+/// records stopped being able to say what a session may do the day the perm
+/// file first appeared beside them, so bytes they still carry are inert, newer
+/// or not. That is the security property the split buys, and it is what a
+/// sandbox has to protect to hold.
+///
+/// A perm file that does not parse reads as *no* grants, not as no perm file:
+/// absence means never-migrated, which is why absence may fall back to the
+/// older formats, while a damaged owner must not revive the grants it
+/// replaced. Default-deny on damage is the same direction an unreadable policy
+/// file takes everywhere else, and costs the user a re-ask, never a widening.
+///
+/// No perm file leaves the meta as the load left it, which is the pre-split
+/// answer: whatever the newer of the two older formats held. A session that
+/// never saw this split keeps resuming with its grants, and its first save
+/// writes this file and moves them out of the meta for good. An archived window
+/// has no such file beside it either, so a cold window reads the grants its own
+/// log carries, which nothing resumes from.
+fn apply_perm_file<M, U, T>(session: &mut Session<M, U, T>, log: &Path) {
+    let path = perm_file_of(log);
+    let Ok(data) = fs::read(&path) else { return };
+    let perms = match serde_json::from_slice::<SessionPerms>(&data) {
+        Ok(perms) => perms,
+        Err(e) => {
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "unreadable session permission file; treating the session as granted nothing",
+            );
+            SessionPerms::default()
+        }
+    };
+    session.meta.session_rules = perms.session_rules;
+    session.meta.yolo = perms.yolo;
 }
 
 // -- Session impl --
 
 impl<M, U, T> Session<M, U, T>
 where
-    M: Serialize + DeserializeOwned + TitleSource + Clone,
+    M: Serialize + DeserializeOwned + TitleSource + ToolUseSource + Clone,
     U: Serialize + DeserializeOwned + Default,
     T: Serialize + DeserializeOwned,
 {
@@ -2000,6 +3667,7 @@ where
             messages: Arc::default(),
             token_usage: U::default(),
             tool_outputs: HashMap::new(),
+            tool_owners: HashMap::new(),
             subagent_messages: HashMap::new(),
             subagents: Vec::new(),
             usage_by_spec: HashMap::new(),
@@ -2015,6 +3683,7 @@ where
             epoch: next_epoch(),
             rewrites: 0,
             sealed_by: SealedBy::Unknown,
+            sub_rotations: HashMap::new(),
         }
     }
 
@@ -2104,17 +3773,24 @@ where
     /// and the original keeps its own place in the index.
     ///
     /// Everything the transcript needs to render travels along, tool outputs
-    /// and subagent histories included. Spending does not: the fork is billed
-    /// for the turns it runs, and counting the original's again would bill them
-    /// twice. The epoch is minted fresh because no append cursor into the file
-    /// this was read from says anything about the new one.
+    /// and subagent histories included, except a sealed task's: the archive
+    /// holds those bytes, and the copy inherits the row, so a fork of a session
+    /// that sealed gigabytes does not pay for them again. Spending does not: the
+    /// fork is billed for the turns it runs, and counting the original's again
+    /// would bill them twice. The epoch is minted fresh because no append cursor
+    /// into the file this was read from says anything about the new one.
     ///
     /// The fork runs beside the original, so nothing the original still owns
     /// can be shared. Queued prompts stay behind, or both would run them. The
     /// plan is copied into a file of its own, or planning in one would write
-    /// over the other's.
+    /// over the other's. The grants ride along in memory and become the fork's
+    /// own `<id>.perm.json` at its first save: a copy of the conversation is
+    /// the same conversation, and the user said allow to it once.
     pub fn fork(mut self, id: MakiId, cwd: &str, storage: &StateDir) -> Result<Self, StorageError> {
         self.meta.queued_messages.clear();
+        for sealed in sealed_ids(&self) {
+            self.subagent_messages.remove(&sealed);
+        }
         if let Some(plan_path) = &mut self.meta.plan_path {
             let own_path = plans::new_plan_path(storage)?;
             // A plan mode session that has not written its plan yet has no file.
@@ -2157,6 +3833,22 @@ where
         Arc::make_mut(&mut self.messages).truncate(len);
         self.sealed_by = SealedBy::Rewind;
         self.rewrite_messages();
+    }
+
+    /// Cuts the transcript to its first `keep` messages and drops everything
+    /// that cut orphaned: the outputs of the calls the dropped turns named, and
+    /// the transcripts, rows and outputs of the tasks those turns held. The
+    /// session is told the same thing whichever way its log follows, so a rewind
+    /// through [`SessionLog::rewind_to`] and one a caller makes by hand agree.
+    ///
+    /// The outputs go with their calls because nothing can point at them any
+    /// more: a rewind that left them in the map would have the next append find
+    /// them unsaved and write them back into the file the cut just shrank.
+    pub fn cut_to(&mut self, keep: usize, tool_ids: impl Fn(&M) -> Vec<String>) {
+        let dropped = self.dropped_tool_ids(&self.messages[..keep], &tool_ids);
+        self.truncate_messages(keep);
+        self.drop_tool_state_of(&dropped, &tool_ids);
+        self.prune_orphans(tool_ids);
     }
 
     /// Adopting a producer's snapshot inherits its run token, so the log's
@@ -2202,25 +3894,43 @@ where
             .map(|h| this.dropped_tool_ids(&h.messages, &tool_ids))
             .unwrap_or_default();
         let session = Arc::make_mut(this);
+        // The meta goes first: it is what says which runs are still going beside
+        // the chat, and the drop below reads it to decide which transcripts may
+        // not leave with the turns that named them.
+        session.set_meta(meta);
         if let Some(snapshot) = history {
             session.set_history(snapshot);
-            // Compaction drops turns from the snapshot, so the state they
-            // held goes with them and every later rewrite and archive stays
-            // at the session stretch it belongs to. Only those ids are
-            // pruned: a run beside the chat is not in the transcript yet and
-            // must survive the appends its parent keeps making.
-            session.drop_tool_state_of(&dropped, tool_ids);
+            // Compaction drops turns from the snapshot, so the transcripts of
+            // the calls they held go with them and every later rewrite and
+            // archive stays at the session stretch it belongs to. Only those
+            // ids are pruned: a run beside the chat is not in the transcript
+            // yet and must survive the appends its parent keeps making.
+            session.drop_tool_state_of(&dropped, &tool_ids);
             // The title comes from the messages, so it goes stale exactly when
             // they move.
             session.update_title_if_default(snapshot.title_source.as_deref());
         }
-        session.set_meta(meta);
         session.set_token_usage(token_usage);
     }
 
     /// A change under an existing id is not expressible as an append, so it
     /// voids the cursors; a new id is a pure append.
-    pub fn insert_tool_output(&mut self, id: String, output: Arc<T>) {
+    ///
+    /// `owner` names the subagent whose transcript references this call, or
+    /// `None` for the main one, and the caller has to say it because it cannot
+    /// be looked up: the output lands while the call is still running, before
+    /// the message carrying its `tool_use` id reaches any transcript. The
+    /// caller reading the event that carries the output is the only thing that
+    /// knows who made the call.
+    pub fn insert_tool_output(&mut self, id: String, owner: Option<&str>, output: Arc<T>) {
+        match owner {
+            Some(sub) => {
+                self.tool_owners.insert(id.clone(), sub.to_owned());
+            }
+            None => {
+                self.tool_owners.remove(&id);
+            }
+        }
         if self.tool_outputs.insert(id, output).is_some() {
             self.rewrite();
         } else {
@@ -2230,16 +3940,15 @@ where
 
     /// A transcript that only grew is appended like the main log. A plugin
     /// task hands its whole history over after every prompt, so without this
-    /// each prompt would rewrite the session file. Anything else (a
-    /// compaction, a rewritten turn) still starts the file over, and a
-    /// replacement drops the outputs only the replaced copy used, the way a
-    /// compaction of the main log drops the state of its dropped turns.
-    pub fn set_subagent_messages(
-        &mut self,
-        id: String,
-        msgs: Vec<M>,
-        tool_ids: impl Fn(&M) -> Vec<String>,
-    ) where
+    /// each prompt would rewrite the session file. Anything else (its own
+    /// compaction, a rewritten turn) cannot be an append: it owes that file a
+    /// rotation, which parks the copy on disk under `archive/<id>/subagents/` and
+    /// writes this one whole in its place. Neither turns the main log over, and
+    /// no cursor into it is voided by it. The outputs of the calls the new copy
+    /// no longer names leave with the file that held them, so the map can keep
+    /// them for as long as the UI still shows the task.
+    pub fn set_subagent_messages(&mut self, id: String, msgs: Vec<M>)
+    where
         M: PartialEq,
     {
         let grew = match self.subagent_messages.get(&id) {
@@ -2249,18 +3958,14 @@ where
                 }
                 true
             }
-            Some(old) => {
-                // A subagent that compacted leaves its internal tool ids
-                // behind, and nothing else ever reads a replaced transcript,
-                // so their outputs go now and not into every later archive.
-                let stale = Self::lost_ids(old, &msgs, &tool_ids);
-                self.tool_outputs.retain(|id, _| !stale.contains(id));
-                false
-            }
+            Some(_) => false,
             None => true,
         };
+        if !grew {
+            *self.sub_rotations.entry(id.clone()).or_default() += 1;
+        }
         self.subagent_messages.insert(id, Arc::new(msgs));
-        if grew { self.touch() } else { self.rewrite() }
+        self.touch();
     }
 
     fn set_token_usage(&mut self, usage: U)
@@ -2286,7 +3991,17 @@ where
         &self.subagents
     }
 
-    pub fn set_subagents(&mut self, subagents: Vec<StoredSubagent>) {
+    /// A seal is storage's to know, not the caller's to restate: a row that was
+    /// sealed stays sealed whoever hands the list back, or a task list mirrored
+    /// from a UI would clear the marker and the archive's payload would come
+    /// back as a live file.
+    pub fn set_subagents(&mut self, mut subagents: Vec<StoredSubagent>) {
+        for row in &mut subagents {
+            row.sealed |= self
+                .subagents
+                .iter()
+                .any(|sa| sa.sealed && sa.tool_use_id == row.tool_use_id);
+        }
         if self.subagents == subagents {
             return;
         }
@@ -2295,15 +4010,11 @@ where
     }
 
     /// An append cannot take a transcript back out of the log, so this is a
-    /// rewrite. The subagent's tool outputs live in the shared map and are
-    /// most of its weight, so they go too.
-    pub fn remove_subagent(&mut self, id: &str, tool_ids: impl Fn(&M) -> Vec<String>) {
+    /// rewrite, and the rewrite drops the transcript's file: the outputs of its
+    /// own calls ride that file, so they leave with it and the map can keep
+    /// them for as long as the UI still shows the task.
+    pub fn remove_subagent(&mut self, id: &str) {
         let removed = self.subagent_messages.remove(id);
-        if let Some(msgs) = &removed {
-            let stale: HashSet<String> = msgs.iter().flat_map(&tool_ids).collect();
-            self.tool_outputs
-                .retain(|tool_id, _| !stale.contains(tool_id));
-        }
         let len = self.subagents.len();
         self.subagents.retain(|sa| sa.tool_use_id != id);
         if removed.is_some() || self.subagents.len() != len {
@@ -2311,46 +4022,82 @@ where
         }
     }
 
-    /// The tool ids `new` loses against `old`.
-    fn lost_ids(old: &[M], new: &[M], tool_ids: &impl Fn(&M) -> Vec<String>) -> HashSet<String> {
-        let kept: HashSet<String> = new.iter().flat_map(tool_ids).collect();
-        old.iter()
-            .flat_map(tool_ids)
-            .filter(|id| !kept.contains(id))
-            .collect()
-    }
-
     /// The tool ids the turns behind `new` lose against this log. A pure
     /// append loses none, so only a compaction or a rewritten log ever
     /// yields a non-empty set.
     fn dropped_tool_ids(&self, new: &[M], tool_ids: impl Fn(&M) -> Vec<String>) -> HashSet<String> {
-        Self::lost_ids(&self.messages, new, &tool_ids)
+        let kept: HashSet<String> = new.iter().flat_map(&tool_ids).collect();
+        self.messages
+            .iter()
+            .flat_map(&tool_ids)
+            .filter(|id| !kept.contains(id))
+            .collect()
     }
 
     /// Drops the state the given calls held the way [`Self::remove_subagent`]
-    /// does for one: their transcripts, the tool state those transcripts
-    /// referenced, and their own outputs. Only ids that left the log are in
-    /// scope, so runs living beside the chat (a task moved to the background,
-    /// a plugin run whose transcript arrives when its prompt ends) keep their
-    /// state while they are live. Does not touch the cursors; the caller's
-    /// log replacement already voided them when it matters.
+    /// does for one: their transcripts, their rows, and the outputs that were
+    /// the render copy of those calls, of a call their transcript named, or of
+    /// a call that filed itself under one of them. Only ids that left the log
+    /// are in scope, so runs living beside the chat (a task moved to the
+    /// background, a plugin run whose transcript arrives when its prompt ends)
+    /// keep their state while they are live. A backgrounded run is live for as
+    /// long as the receipt is owed, which is what
+    /// [`live_sub_ids`] counts it by and what the seal of the same save agrees
+    /// with: a transcript this drops and that seal skips would leave its file
+    /// behind with no row and no payload to say so, and the next prune would
+    /// delete the only copy of it.
+    ///
+    /// The outputs go because nothing can point at them any more: an output
+    /// record is the render copy of a call some message names, so one the map
+    /// still holds is left out of the next canonical write and the append after
+    /// it finds it unsaved and pays for it into the main log again. That is the
+    /// bloat a compaction or a rewind was meant to buy once, written every save
+    /// after, and a scan of every output the session ever held in between.
+    ///
+    /// Does not touch the cursors; the caller's log replacement already voided
+    /// them when it matters.
     fn drop_tool_state_of(
         &mut self,
         dropped: &HashSet<String>,
         tool_ids: impl Fn(&M) -> Vec<String>,
     ) {
-        if dropped.is_empty() {
+        let pending = &self.meta.pending_background;
+        let gone: HashSet<String> = dropped
+            .iter()
+            .filter(|id| !pending.contains(*id))
+            .cloned()
+            .collect();
+        if gone.is_empty() {
             return;
         }
-        let mut stale = dropped.clone();
-        for id in dropped {
+        let mut stale: HashSet<String> = gone.clone();
+        for id in &gone {
             if let Some(msgs) = self.subagent_messages.remove(id) {
                 stale.extend(msgs.iter().flat_map(&tool_ids));
             }
         }
-        self.subagents
-            .retain(|sa| !dropped.contains(&sa.tool_use_id));
-        self.tool_outputs.retain(|id, _| !stale.contains(id));
+        self.subagents.retain(|sa| !gone.contains(&sa.tool_use_id));
+        stale.extend(
+            self.tool_owners
+                .iter()
+                .filter(|(_, owner)| gone.contains(owner.as_str()))
+                .map(|(out_id, _)| out_id.clone()),
+        );
+        // What still has a file to be written into: the calls the log names, the
+        // runs still owed a receipt, a plugin's own run, and everything a
+        // surviving transcript names or nests. A call a surviving task filed
+        // counts too: its output lands before the line that names it does.
+        let mut live = live_tool_ids(self, &tool_ids);
+        live.extend(
+            self.tool_owners
+                .iter()
+                .filter(|(_, owner)| !gone.contains(owner.as_str()))
+                .map(|(out_id, _)| out_id.clone()),
+        );
+        self.tool_outputs
+            .retain(|id, _| live.contains(id) || !stale.contains(id));
+        self.tool_owners
+            .retain(|id, _| self.tool_outputs.contains_key(id));
     }
 
     pub fn usage_by_spec(&self) -> &HashMap<String, StoredTokenUsage> {
@@ -2403,10 +4150,23 @@ where
 
     /// After `messages` loses turns (rewind), state keyed by tool_use_id can
     /// point at calls that no longer exist. On restore that shows up as ghost
-    /// subagent tabs and leaked tool outputs, and every later rewrite and
-    /// archive would carry them again, so this drops everything not reachable
-    /// from `messages`. A plugin task is never reachable from them: its plugin
-    /// runs it beside the chat, so a rewind leaves it alone.
+    /// subagent tabs, and every later rewrite and archive would carry them
+    /// again, so this drops every transcript and row not reachable from
+    /// `messages`. A plugin task is never reachable from them: its plugin runs
+    /// it beside the chat, so a rewind leaves it alone, and so does a run the
+    /// model is still waiting a receipt for.
+    ///
+    /// The outputs of what goes leave with it, through the same drop a
+    /// compaction routes its ids through: a rewind that left them in the map
+    /// would have its next append write them back into the main log, which the
+    /// canonical cut just took out of it. A call of a task that survives the cut
+    /// keeps its output, transcript named or not.
+    ///
+    /// The set a transcript is kept by is one hop from `messages`, not the walk
+    /// [`live_sub_ids`] takes: a nested task of a surviving one has never been
+    /// reachable from a cut transcript, and a rewind has always taken it. Only
+    /// the output check below walks that far, because a render copy needs a file
+    /// to live in and not a name in the chat.
     ///
     /// If you add another field keyed by tool_use_id, prune it here too.
     pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
@@ -2417,17 +4177,15 @@ where
                 .filter(|sa| sa.plugin.is_some())
                 .map(|sa| sa.tool_use_id.clone()),
         );
-        self.subagent_messages.retain(|id, _| kept.contains(id));
-        self.subagents.retain(|sa| kept.contains(&sa.tool_use_id));
-
-        let live: HashSet<String> = self
+        kept.extend(self.meta.pending_background.iter().cloned());
+        let dropped: HashSet<String> = self
             .subagent_messages
-            .values()
-            .flat_map(|msgs| msgs.iter())
-            .flat_map(&tool_ids)
-            .chain(kept)
+            .keys()
+            .chain(self.subagents.iter().map(|sa| &sa.tool_use_id))
+            .filter(|id| !kept.contains(*id))
+            .cloned()
             .collect();
-        self.tool_outputs.retain(|id, _| live.contains(id));
+        self.drop_tool_state_of(&dropped, tool_ids);
         self.rewrite();
     }
 
@@ -2442,7 +4200,10 @@ where
         Ok(())
     }
 
-    pub fn load(id: MakiId, dir: &StateDir) -> Result<Self, SessionError> {
+    pub fn load(id: MakiId, dir: &StateDir) -> Result<Self, SessionError>
+    where
+        M: PartialEq,
+    {
         let sessions_dir = dir.ensure_subdir(SESSIONS_DIR)?;
         Self::load_from(id, &sessions_dir)
     }
@@ -2481,7 +4242,52 @@ where
         if !path.exists() {
             return Ok(None);
         }
+        // An archive window is self-contained: its subagent transcripts are the
+        // inline ones it was sealed with, not the live session's newer files.
         load_session_at(&path).map(Some)
+    }
+
+    /// One task's transcript as cold storage holds it for window `seq`, read out of
+    /// `archive/<id>/subagents/<stem>/<gen>.jsonl` on request. Nothing else reads
+    /// those bytes: a session load never looks in the archive, which is what keeps
+    /// cold storage from being a load-time hazard.
+    ///
+    /// A window answers with the generation it sealed, and with the newest copy the
+    /// archive holds when its own seal left no copy of the task. One save stamps the
+    /// window and every transcript it parks with the same
+    /// [`ArchiveMeta::sealed_at`], so the two sidecars are the join, and a task is
+    /// sealed at most once per save, so a window has one match. Seals are timed to
+    /// the second, so two saves inside one second share the generations that instant
+    /// parked, and a task sealed by both answers with the newer, which is the later
+    /// save. The join covers a task the same seal retired; one that outlived its own
+    /// window is filed at whichever later seal moved its bytes, so the window it
+    /// belongs to matches nothing and the newest copy stands in for one it cannot
+    /// name.
+    ///
+    /// Cold storage answers for what it holds and nothing else: a task the archive
+    /// never got, a file that is gone or one whose lines no longer parse all read as
+    /// empty, so this never fails a caller.
+    pub fn archive_subagent(id: MakiId, seq: u64, tool_use_id: &str, dir: &StateDir) -> Vec<M> {
+        Self::archive_subagent_in(id, seq, tool_use_id, &dir.path().join(SESSIONS_DIR))
+    }
+
+    pub fn archive_subagent_in(id: MakiId, seq: u64, tool_use_id: &str, dir: &Path) -> Vec<M> {
+        let archive_dir = archive_dir_in(dir, id);
+        let window = archive_dir.join(format!("{seq}.jsonl"));
+        if !window.is_file() {
+            return Vec::new();
+        }
+        let sub_archive = sub_archive_dir(&archive_dir, tool_use_id);
+        let sealed_at = read_archive_meta(&window).sealed_at;
+        let generation = generations_sealed_at(&sub_archive, sealed_at)
+            .last()
+            .copied()
+            .or_else(|| newest_generation(&sub_archive));
+        let Some(generation) = generation else {
+            return Vec::new();
+        };
+        let (messages, _) = load_sub_file::<M, T>(&sub_archive.join(format!("{generation}.jsonl")));
+        messages
     }
 
     /// When the session began, from its header record alone. `None` when the
@@ -2499,24 +4305,27 @@ where
         Some(header.created_at)
     }
 
-    pub fn load_from(id: MakiId, dir: &Path) -> Result<Self, SessionError> {
+    pub fn load_from(id: MakiId, dir: &Path) -> Result<Self, SessionError>
+    where
+        M: PartialEq,
+    {
         Self::read_from(id, dir, None)
     }
 
     /// Reads a session this process means to write, lock first. Reading first
     /// leaves a window for someone to replace the transcript before the claim.
     /// It also means a conflict shows up before the user has typed anything.
-    pub fn claim_and_load(
-        id: MakiId,
-        dir: &StateDir,
-    ) -> Result<(Self, SessionClaim), SessionError> {
+    pub fn claim_and_load(id: MakiId, dir: &StateDir) -> Result<(Self, SessionClaim), SessionError>
+    where
+        M: PartialEq,
+    {
         Self::claim_and_load_from(id, &dir.ensure_subdir(SESSIONS_DIR)?)
     }
 
-    pub fn claim_and_load_from(
-        id: MakiId,
-        dir: &Path,
-    ) -> Result<(Self, SessionClaim), SessionError> {
+    pub fn claim_and_load_from(id: MakiId, dir: &Path) -> Result<(Self, SessionClaim), SessionError>
+    where
+        M: PartialEq,
+    {
         let claim = SessionClaim::acquire_in(id, dir)?;
         let session = Self::read_from(id, dir, Some(&claim))?;
         Ok((session, claim))
@@ -2525,23 +4334,25 @@ where
     /// Rereads a session under a claim this process already holds. Claiming
     /// again would conflict with ourselves, and letting go first would let
     /// another process in.
-    pub fn load_claimed(claim: &SessionClaim, dir: &StateDir) -> Result<Self, SessionError> {
+    pub fn load_claimed(claim: &SessionClaim, dir: &StateDir) -> Result<Self, SessionError>
+    where
+        M: PartialEq,
+    {
         Self::read_from(claim.id(), &dir.ensure_subdir(SESSIONS_DIR)?, Some(claim))
     }
 
     /// A held claim is passed down so a legacy migration, which is a write,
     /// does not try to take a lock this process already has.
-    fn read_from(
-        id: MakiId,
-        dir: &Path,
-        claim: Option<&SessionClaim>,
-    ) -> Result<Self, SessionError> {
+    fn read_from(id: MakiId, dir: &Path, claim: Option<&SessionClaim>) -> Result<Self, SessionError>
+    where
+        M: PartialEq,
+    {
         let Some(path) = locate_session_file(dir, id) else {
             return Err(StorageError::NotFound(id.to_string()).into());
         };
-        let session = load_session_at::<M, U, T>(&path)?;
+        let mut session = load_live_session::<M, U, T>(dir, &path)?;
         if path != jsonl_path(dir, id) {
-            migrate_legacy(dir, &session, claim);
+            migrate_legacy(dir, &mut session, claim);
         }
         Ok(session)
     }
@@ -2573,14 +4384,20 @@ where
     pub fn claim_latest(
         cwd: &str,
         dir: &StateDir,
-    ) -> Result<Option<(Self, SessionClaim)>, SessionError> {
+    ) -> Result<Option<(Self, SessionClaim)>, SessionError>
+    where
+        M: PartialEq,
+    {
         Self::claim_latest_in(cwd, &dir.ensure_subdir(SESSIONS_DIR)?)
     }
 
     pub fn claim_latest_in(
         cwd: &str,
         dir: &Path,
-    ) -> Result<Option<(Self, SessionClaim)>, SessionError> {
+    ) -> Result<Option<(Self, SessionClaim)>, SessionError>
+    where
+        M: PartialEq,
+    {
         let Some(id) = latest_id_in(cwd, dir)? else {
             return Ok(None);
         };
@@ -2596,14 +4413,20 @@ where
     /// Reads a session another process may be writing, to copy it. Takes no
     /// lock and never writes: a legacy file stays for its owner to migrate, and
     /// a torn last line is dropped in memory like on any load.
-    pub fn read_only(id: MakiId, dir: &StateDir) -> Result<Self, SessionError> {
+    pub fn read_only(id: MakiId, dir: &StateDir) -> Result<Self, SessionError>
+    where
+        M: PartialEq,
+    {
         Self::read_only_from(id, &dir.path().join(SESSIONS_DIR))
     }
 
-    pub fn read_only_from(id: MakiId, dir: &Path) -> Result<Self, SessionError> {
+    pub fn read_only_from(id: MakiId, dir: &Path) -> Result<Self, SessionError>
+    where
+        M: PartialEq,
+    {
         let path =
             locate_session_file(dir, id).ok_or_else(|| StorageError::NotFound(id.to_string()))?;
-        load_session_at(&path)
+        load_live_session(dir, &path)
     }
 
     /// `typed` stands in for the first message's text, which may hold a
@@ -2635,7 +4458,12 @@ where
         // The lock file stays. Another holder of this claim may still write the
         // id, and the last one to let go removes it.
         claim.forget_cursor();
-        let mut removed = try_remove(&jsonl_path(dir, id))?;
+        let log = jsonl_path(dir, id);
+        let mut removed = try_remove(&log)?;
+        // Its removal counts for nothing: a sidecar nobody could delete must
+        // not make a session look like it was still here.
+        try_remove(&meta_file_of(&log))?;
+        try_remove(&perm_file_of(&log))?;
         removed |= remove_legacy_files(dir, id)?;
         // Backups and plugin data, not the session: failing to sweep them
         // must not fail a delete whose log is already gone, and their
@@ -2664,15 +4492,20 @@ mod tests {
     #[cfg(unix)]
     use super::canonical_key;
     use super::{
-        ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
-        MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SealedBy, StoredSubagent,
-        TAIL_BUF, generate_title, is_jsonl, jsonl_path, load_cwd_index, lock_path, locks_dir,
-        next_epoch, update_cwd_index, write_full_session,
+        ARCHIVE_DIR, CURSOR_AHEAD, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, FALLBACK_SUBAGENT_NAME,
+        FRAME_PREFIX, FRAME_TOMBSTONE, LOG_BEHIND, LOG_BLOATED, MAX_APPENDS, MAX_SUB_STEM,
+        MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SUBAGENTS_DIR,
+        SUBFILES_CHANGED_UNDERNEATH, SealedBy, SessionPerms, StoredEffect, StoredRule,
+        StoredSubagent, SubRecord, TAIL_BUF, generate_title, is_jsonl, jsonl_path, load_cwd_index,
+        lock_path, locks_dir, meta_file_of, next_epoch, perm_file_of, read_archive_meta,
+        sub_archive_dir, sub_dir_in, sub_file_in, sub_file_name, sub_id_of_stem, update_cwd_index,
+        write_full_session,
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
         OLDEST_LOG_FORMAT_VERSION, SCAN_CACHE_FILE, Session, SessionClaim, SessionError,
-        SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource, check_log_format,
+        SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource, ToolUseSource,
+        check_log_format, frame_record,
     };
     use crate::StateDir;
     use crate::frame::PromptFacts;
@@ -2684,6 +4517,7 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::SystemTime;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -2705,6 +4539,11 @@ mod tests {
     const FORK_PLAN: &str = "1. split the parser";
     /// Two of these already break the byte budget.
     const EXISTING_ARCHIVE_SEQ: u64 = 7;
+    /// Seal times a test pins, so a window to generation join is decided by the
+    /// sidecars and not by how fast two saves ran.
+    const FIRST_SEAL: u64 = 1_700_000_000;
+    const SECOND_SEAL: u64 = FIRST_SEAL + 60;
+    const THIRD_SEAL: u64 = SECOND_SEAL + 60;
     const ALL_RECORDED: usize = usize::MAX;
     const FRAME_TAG: &str = r#""t":"frame""#;
     const FRAME_SYSTEM: &str = "system";
@@ -2712,6 +4551,15 @@ mod tests {
     const LATE_MCP_TOOLS: [&str; 3] = ["github__search", "linear__issue", "sentry__events"];
     const TYPED_PROMPT: &str = "fix the login bug";
     const REWRITTEN_PROMPT: &str = "memories: the login uses OAuth. fix the login bug";
+    /// An inline `meta` record starts with this.
+    const META_TAG: &str = r#"{"t":"meta""#;
+    /// An inline `sub_msg` record starts with this.
+    const SUB_TAG: &str = r#"{"t":"sub_msg""#;
+    /// What a transcript file line starts with.
+    const MSG_TAG: &str = r#"{"t":"msg""#;
+    const ONLY_SUB_1_REWRITTEN: &str = "a replacement touches its own file and no other";
+    const TRANSCRIPT_THROUGH_FILE: &str = "the sub's own file takes the tail, not the log";
+    const HALF_LINE: &str = "{\"t\":\"msg\",\"d\":{\"ro";
 
     impl TitleSource for Value {
         fn first_user_text(&self) -> Option<&str> {
@@ -2726,6 +4574,17 @@ mod tests {
                     None
                 }
             })
+        }
+    }
+
+    /// A test message names its call either in a `tool` field or, where a test
+    /// uses bare strings as messages, by being the id itself.
+    impl ToolUseSource for Value {
+        fn tool_use_ids(&self) -> Vec<String> {
+            if let Some(id) = self.get("tool").and_then(Value::as_str) {
+                return vec![id.to_owned()];
+            }
+            self.as_str().map(str::to_owned).into_iter().collect()
         }
     }
 
@@ -2779,26 +4638,52 @@ mod tests {
     }
 
     /// Compaction reaches the UI's writer as a smaller snapshot through
-    /// `checkpoint`, and the state its dropped turns held must not ride the
-    /// rewrite and every later archive.
+    /// `checkpoint`. The transcripts of the calls its dropped turns held go with
+    /// them, and so do their outputs: an output record is the render copy of a
+    /// call some message of the same file names, so holding one whose call left
+    /// would only let a later append write it back into the log that just
+    /// dropped it.
     #[test]
-    fn checkpoint_adoption_drops_state_orphaned_by_compaction() {
+    fn checkpoint_adoption_leaves_dropped_state_out_of_the_rewrite() {
         fn ids(m: &Value) -> Vec<String> {
             m.as_str().into_iter().map(str::to_owned).collect()
         }
         let mut plain: TestSession = Session::new("model", "/p");
         plain.push_message("gone".into());
         plain.push_message("kept".into());
-        plain.insert_tool_output("gone".into(), Arc::new(Value::Null));
-        plain.insert_tool_output("kept".into(), Arc::new(Value::Null));
+        plain
+            .subagent_messages
+            .insert("gone".into(), Arc::new(vec![Value::from("sub-tool")]));
+        plain.insert_tool_output("gone".into(), None, Arc::new(Value::Null));
+        plain.insert_tool_output("kept".into(), None, Arc::new(Value::Null));
+        plain.insert_tool_output("sub-tool".into(), Some("gone"), Arc::new(Value::Null));
         let mut session = Arc::new(plain);
         let snapshot = HistorySnapshot::new(vec![Value::from("kept")]);
         let meta = session.meta.clone();
 
         Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, ids);
 
+        assert!(session.subagent_messages.is_empty(), "the task went");
+        assert!(
+            !session.tool_outputs().contains_key("gone"),
+            "the dropped call's render copy leaves the map with its transcript"
+        );
+        assert!(
+            !session.tool_outputs().contains_key("sub-tool"),
+            "and so does the one its transcript named"
+        );
         assert!(session.tool_outputs().contains_key("kept"));
-        assert!(!session.tool_outputs().contains_key("gone"));
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        drop(
+            SessionLog::rewrite(dir, &claim_id(dir, session.id), Arc::make_mut(&mut session))
+                .unwrap(),
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        let mut ids: Vec<&String> = loaded.tool_outputs().keys().collect();
+        ids.sort();
+        assert_eq!(ids, ["kept"], "what no message names leaves the log");
     }
 
     /// A task moved to the background saves its transcript only when the
@@ -2815,8 +4700,8 @@ mod tests {
         plain
             .subagent_messages
             .insert("live-task".into(), Arc::new(vec![Value::from("live-tool")]));
-        plain.insert_tool_output("live-task".into(), Arc::new(Value::Null));
-        plain.insert_tool_output("live-tool".into(), Arc::new(Value::Null));
+        plain.insert_tool_output("live-task".into(), None, Arc::new(Value::Null));
+        plain.insert_tool_output("live-tool".into(), None, Arc::new(Value::Null));
         let mut session = Arc::new(plain);
         let snapshot = HistorySnapshot::new(vec![Value::from("turn-one"), Value::from("turn-two")]);
         let meta = session.meta.clone();
@@ -2828,37 +4713,16 @@ mod tests {
         assert!(session.tool_outputs().contains_key("live-tool"));
     }
 
-    /// A subagent that compacts on its own replaces its transcript, and
-    /// nothing reads a replaced copy again, so the outputs only it used go
-    /// with it instead of riding every later archive.
+    /// The repair a rewind or a restore needs: a transcript whose task left the
+    /// log would come back as a ghost tab and ride every later rewrite. Its own
+    /// outputs and the ones its transcript named leave with it, since nothing
+    /// can point at them any more and an append would otherwise put them back
+    /// into the log. The calls of a task that survives the cut keep theirs, and
+    /// so does an output no message has named yet: that is a call still running,
+    /// and the append's own check is what keeps it out of the file until it is
+    /// named.
     #[test]
-    fn subagent_compaction_drops_the_outputs_it_lost() {
-        fn ids(m: &Value) -> Vec<String> {
-            m.as_str().into_iter().map(str::to_owned).collect()
-        }
-        let mut session: TestSession = Session::new("model", "/p");
-        session.set_subagent_messages(
-            "sub-1".into(),
-            vec![Value::from("gone"), Value::from("kept")],
-            ids,
-        );
-        session.insert_tool_output("gone".into(), Arc::new(Value::Null));
-        session.insert_tool_output("kept".into(), Arc::new(Value::Null));
-
-        session.set_subagent_messages("sub-1".into(), vec![Value::from("kept")], ids);
-        assert!(!session.tool_outputs().contains_key("gone"));
-        assert!(session.tool_outputs().contains_key("kept"));
-
-        session.set_subagent_messages(
-            "sub-1".into(),
-            vec![Value::from("kept"), Value::from("more")],
-            ids,
-        );
-        assert!(session.tool_outputs().contains_key("kept"));
-    }
-
-    #[test]
-    fn prune_orphans_drops_unreachable_tool_state() {
+    fn prune_orphans_drops_the_outputs_of_the_transcripts_it_drops() {
         fn ids(m: &Value) -> Vec<String> {
             vec![m.as_str().unwrap().to_owned()]
         }
@@ -2873,6 +4737,7 @@ mod tests {
                 cost: None,
                 started_at: None,
                 ended_at: None,
+                sealed: false,
             }
         }
 
@@ -2899,7 +4764,7 @@ mod tests {
             "monitor-tool",
             "orphan",
         ] {
-            session.insert_tool_output(id.into(), Arc::new(Value::Null));
+            session.insert_tool_output(id.into(), None, Arc::new(Value::Null));
         }
 
         session.prune_orphans(ids);
@@ -2915,7 +4780,11 @@ mod tests {
         assert_eq!(subagent_ids, ["task-live", "session-monitor"]);
         let mut outputs: Vec<_> = session.tool_outputs().keys().cloned().collect();
         outputs.sort();
-        assert_eq!(outputs, ["monitor-tool", "sub-tool", "task-live"]);
+        assert_eq!(
+            outputs,
+            ["monitor-tool", "orphan", "sub-tool", "task-live"],
+            "only the orphaned task's own call followed its transcript out"
+        );
     }
 
     #[test]
@@ -2928,7 +4797,6 @@ mod tests {
         session.set_subagent_messages(
             "tool-1".into(),
             vec![user_message("sub-prompt"), assistant_message("sub-reply")],
-            no_tool_ids,
         );
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
@@ -3217,7 +5085,7 @@ mod tests {
         const TOOL_ID: &str = "tool-1";
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("first"));
-        session.insert_tool_output(TOOL_ID.into(), Arc::new(Value::from("out")));
+        session.insert_tool_output(TOOL_ID.into(), None, Arc::new(Value::from("out")));
         session.token_usage = Value::from(1_000);
         session.add_model_usage("m", "p", usage(1_000, Some(SONNET_COST)));
         let id = MakiId::generate();
@@ -3271,12 +5139,13 @@ mod tests {
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("first"));
 
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
-        session.push_message(assistant_message("reply"));
+        session.push_message(tool_message("tool-1"));
         session.push_message(user_message("second"));
-        session.tool_outputs.insert(
+        session.insert_tool_output(
             "tool-1".into(),
+            None,
             Arc::new(serde_json::json!({"result": "ok"})),
         );
         session
@@ -3322,18 +5191,14 @@ mod tests {
             Value::Null,
             no_tool_ids,
         );
-        Arc::make_mut(&mut session).set_subagent_messages(
-            "sub-1".into(),
-            vec![user_message("old")],
-            no_tool_ids,
-        );
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        Arc::make_mut(&mut session)
+            .set_subagent_messages("sub-1".into(), vec![user_message("old")]);
+        let mut log =
+            SessionLog::rewrite(dir, &claim_for(dir, &session), Arc::make_mut(&mut session))
+                .unwrap();
 
-        Arc::make_mut(&mut session).set_subagent_messages(
-            "sub-1".into(),
-            vec![user_message("new")],
-            no_tool_ids,
-        );
+        Arc::make_mut(&mut session)
+            .set_subagent_messages("sub-1".into(), vec![user_message("new")]);
         let advanced = HistorySnapshot {
             epoch: run.epoch,
             messages: Arc::new(vec![user_message("hi"), assistant_message("reply")]),
@@ -3348,7 +5213,7 @@ mod tests {
             Value::Null,
             no_tool_ids,
         );
-        write_through(&mut log, dir, &session);
+        write_through(&mut log, dir, Arc::make_mut(&mut session));
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);
@@ -3387,7 +5252,9 @@ mod tests {
             Value::Null,
             no_tool_ids,
         );
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log =
+            SessionLog::rewrite(dir, &claim_for(dir, &session), Arc::make_mut(&mut session))
+                .unwrap();
 
         let mut frame = frame_with_system(FRAME_SYSTEM);
         for name in LATE_MCP_TOOLS {
@@ -3431,14 +5298,14 @@ mod tests {
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("hi"));
         session.set_frame(Some(Arc::new(frame_with_system(FRAME_SYSTEM))));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
         session.set_frame(None);
         let next = next_system.map(|system| Arc::new(frame_with_system(system)));
         session.set_frame(next.clone());
-        write_through(&mut log, dir, &session);
+        write_through(&mut log, dir, &mut session);
         session.push_message(assistant_message("reply"));
-        write_through(&mut log, dir, &session);
+        write_through(&mut log, dir, &mut session);
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_eq!(loaded.frame(), next.as_ref());
@@ -3450,13 +5317,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
-        session.set_subagent_messages("sub-1".into(), vec![user_message("old")], no_tool_ids);
-        write_through(&mut log, dir, &session);
+        session.set_subagent_messages("sub-1".into(), vec![user_message("old")]);
+        write_through(&mut log, dir, &mut session);
 
-        session.set_subagent_messages("sub-1".into(), vec![user_message("new")], no_tool_ids);
-        write_through(&mut log, dir, &session);
+        session.set_subagent_messages("sub-1".into(), vec![user_message("new")]);
+        write_through(&mut log, dir, &mut session);
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);
@@ -3470,18 +5337,17 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
-        session.set_subagent_messages("sub-1".into(), vec![user_message("first")], no_tool_ids);
-        write_through(&mut log, dir, &session);
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        session.set_subagent_messages("sub-1".into(), vec![user_message("first")]);
+        write_through(&mut log, dir, &mut session);
         let (rewrites, revision) = (session.rewrites, session.revision);
 
-        session.set_subagent_messages("sub-1".into(), vec![user_message("first")], no_tool_ids);
+        session.set_subagent_messages("sub-1".into(), vec![user_message("first")]);
         assert_eq!(session.revision, revision);
 
         session.set_subagent_messages(
             "sub-1".into(),
             vec![user_message("first"), assistant_message("reply")],
-            no_tool_ids,
         );
         assert_eq!(session.rewrites, rewrites);
         assert!(session.revision > revision);
@@ -3497,7 +5363,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
         for i in 0..MAX_APPENDS {
             session.push_message(user_message(&format!("m{i}")));
@@ -3521,7 +5387,7 @@ mod tests {
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/old");
         session.push_message(user_message("hi"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
         session.set_model("m2".into());
         session.set_cwd("/new".into());
@@ -3529,7 +5395,7 @@ mod tests {
             log.append(&claim_for(dir, &session), &session),
             Err(SessionError::LogDiverged { .. })
         ));
-        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap());
+        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap());
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_eq!(loaded.model, "m2");
@@ -3544,9 +5410,10 @@ mod tests {
     fn append_wrong_session_returns_id_mismatch() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
-        let session_a: TestSession = Session::new("m", "/project");
+        let mut session_a: TestSession = Session::new("m", "/project");
         let session_b: TestSession = Session::new("m", "/project");
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session_a), &session_a).unwrap();
+        let mut log =
+            SessionLog::rewrite(dir, &claim_for(dir, &session_a), &mut session_a).unwrap();
 
         let err = log
             .append(&claim_for(dir, &session_b), &session_b)
@@ -3581,14 +5448,13 @@ mod tests {
         session.set_subagent_messages(
             "sub-1".into(),
             vec![user_message("sub-prompt"), assistant_message("sub-reply")],
-            no_tool_ids,
         );
-        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap());
+        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap());
 
         session.truncate_messages(5);
         session.tool_outputs.clear();
         session.subagent_messages.remove("sub-1");
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
         session.push_message(user_message("after-compact-1"));
         session.push_message(user_message("after-compact-2"));
@@ -3670,7 +5536,7 @@ mod tests {
             let snapshot = HistorySnapshot::new(messages);
             let meta = session.meta.clone();
             Session::checkpoint(session, Some(&snapshot), meta, Value::Null, no_tool_ids);
-            claim.persist(&**session).unwrap();
+            claim.persist(Arc::make_mut(session)).unwrap();
         };
         let turns = vec![user_message("one huge prompt"), assistant_message("reply")];
         let compacted = vec![user_message("so far?"), assistant_message("summary")];
@@ -3937,6 +5803,710 @@ mod tests {
         assert_ne!(windows[0].sealed_at, 0);
     }
 
+    /// A session whose first window ran one finished task, then compacted the
+    /// turns holding it away at [`FIRST_SEAL`], which is what parks the
+    /// transcript in cold storage beside the window.
+    fn archived_task(dir: &Path) -> MakiId {
+        let mut session: TestSession = Session::new("m", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("sub")]);
+        session.set_subagents(vec![subagent_row("task-1", "worker")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        session.replace_messages(vec![user_message("summary")]);
+        session.updated_at = FIRST_SEAL;
+        claim.persist(&mut session).unwrap();
+        session.id
+    }
+
+    /// A window's payload is not in its own log, so reading it back means reading
+    /// the generation its seal parked, and only that one.
+    #[test]
+    fn an_archived_window_reads_back_the_transcript_it_sealed() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = archived_task(dir);
+
+        assert_eq!(
+            TestSession::archive_subagent_in(id, 1, "task-1", dir),
+            vec![user_message("sub")],
+            "the window answers with what its own seal parked"
+        );
+        assert!(
+            TestSession::archive_subagent_in(id, 1, "task-none", dir).is_empty(),
+            "a task the window sealed nothing for reads as empty"
+        );
+        assert!(
+            TestSession::archive_subagent_in(id, 9, "task-1", dir).is_empty(),
+            "so does a window that was never sealed"
+        );
+    }
+
+    /// Two windows, each sealing a different task. Each reads the generation its own
+    /// seal parked by its own sidecar time, and a task it did not seal reads back the
+    /// newest copy the archive holds of it, whichever seal parked that one. The seal
+    /// times are pinned, so this says what the join is and not how fast two saves
+    /// happened to run.
+    #[test]
+    fn each_window_reads_the_generation_it_sealed() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.push_message(tool_message("task-2"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("first work")]);
+        session.set_subagent_messages("task-2".into(), vec![user_message("second work")]);
+        session.set_subagents(vec![
+            subagent_row("task-1", "worker"),
+            subagent_row("task-2", "helper"),
+        ]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        session.replace_messages(vec![user_message("summary"), tool_message("task-2")]);
+        session.updated_at = FIRST_SEAL;
+        claim.persist(&mut session).unwrap();
+        session.replace_messages(vec![user_message("last summary")]);
+        session.updated_at = SECOND_SEAL;
+        claim.persist(&mut session).unwrap();
+
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 1, "task-1", dir),
+            vec![user_message("first work")],
+            "the window joins its own seal time to the copy it parked"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 1, "task-2", dir),
+            vec![user_message("second work")],
+            "task-2 outlived this window, so the newest copy answers for it"
+        );
+        assert!(
+            TestSession::archive_subagent_in(session.id, 1, "task-none", dir).is_empty(),
+            "a task the archive never got has no newest copy to fall back to"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 2, "task-2", dir),
+            vec![user_message("second work")],
+            "the later window matches its own seal exactly"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 2, "task-1", dir),
+            vec![user_message("first work")],
+            "and a task an earlier seal parked answers with that copy as its newest"
+        );
+    }
+
+    /// The gap a window's own seal time cannot bridge: a task that outlived the
+    /// window that spawned it is filed by whichever later seal moved its bytes, so
+    /// the spawning window matches nothing and answers with the newest copy the
+    /// archive holds. Newest is the highest generation, not the older one the task's
+    /// own rotation left behind, and it is the same copy the sealing window reads by
+    /// its own time.
+    #[test]
+    fn a_window_reads_the_newest_copy_of_a_task_a_later_seal_parked() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("gen 0")]);
+        session.set_subagents(vec![subagent_row("task-1", "worker")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        // A window whose turns still name the task parks no copy of it, so the
+        // archive holds nothing stamped with this window's seal time.
+        session.replace_messages(vec![user_message("summary"), tool_message("task-1")]);
+        session.updated_at = FIRST_SEAL;
+        claim.persist(&mut session).unwrap();
+
+        session.set_subagent_messages("task-1".into(), vec![user_message("gen 1")]);
+        session.updated_at = SECOND_SEAL;
+        claim.persist(&mut session).unwrap();
+
+        session.replace_messages(vec![user_message("last summary")]);
+        session.updated_at = THIRD_SEAL;
+        claim.persist(&mut session).unwrap();
+
+        let gens = sub_archive_dir(&archive_dir_for(dir, session.id), "task-1");
+        assert_eq!(
+            fs::read_to_string(gens.join("1.jsonl")).unwrap(),
+            sub_transcript(&[user_message("gen 0")]),
+            "the task's own rotation left an older copy"
+        );
+        assert_eq!(
+            fs::read_to_string(gens.join("2.jsonl")).unwrap(),
+            sub_transcript(&[user_message("gen 1")]),
+            "and the later seal moved the live one after it"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 1, "task-1", dir),
+            vec![user_message("gen 1")],
+            "the spawning window answers with the newest copy"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 2, "task-1", dir),
+            vec![user_message("gen 1")],
+            "which is the copy the sealing window matches by its own time"
+        );
+    }
+
+    /// A rewind seals the transcripts its cut orphaned the way a compaction
+    /// seals the ones its summary dropped, so its window reads back the same way.
+    #[test]
+    fn a_rewind_sealed_window_reads_back_its_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("sub")]);
+        session.set_subagents(vec![subagent_row("task-1", "worker")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        claim.rewind(&mut session, 1).unwrap();
+
+        let archive = archive_dir_for(dir, session.id);
+        assert_eq!(
+            read_archive_meta(&archive.join("1.jsonl")).sealed_by,
+            SealedBy::Rewind
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(session.id, 1, "task-1", dir),
+            vec![user_message("sub")]
+        );
+    }
+
+    /// Cold storage is read on somebody's request, so a file that no longer
+    /// parses answers with nothing rather than an error: a broken archive must
+    /// not become a hazard for the caller that only wanted to show a row.
+    #[test]
+    fn a_corrupt_archived_transcript_reads_as_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = archived_task(dir);
+        let parked = sub_archive_dir(&archive_dir_for(dir, id), "task-1").join("1.jsonl");
+        fs::write(&parked, "CORRUPT\n").unwrap();
+
+        assert!(TestSession::archive_subagent_in(id, 1, "task-1", dir).is_empty());
+    }
+
+    /// The bytes are read for the window that asks and for no other: a session
+    /// load still brings back no cold transcript, so the archive costs nothing
+    /// until a plugin reads it.
+    #[test]
+    fn reading_cold_payloads_does_not_reach_the_live_session() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = archived_task(dir);
+
+        assert_eq!(
+            TestSession::load_from(id, dir)
+                .unwrap()
+                .subagent_messages()
+                .len(),
+            0
+        );
+        assert_eq!(
+            TestSession::archive_in(id, 1, dir)
+                .unwrap()
+                .unwrap()
+                .subagent_messages()
+                .len(),
+            0,
+            "and the archived window carries no payload of its own"
+        );
+        assert_eq!(
+            TestSession::archive_subagent_in(id, 1, "task-1", dir),
+            vec![user_message("sub")]
+        );
+    }
+
+    /// The byte where the message past `keep` starts, which is where a rewind cuts.
+    fn msg_offset(path: &Path, keep: usize) -> u64 {
+        let data = fs::read(path).unwrap();
+        let mut at = 0u64;
+        let mut seen = 0usize;
+        for line in data.split_inclusive(|&b| b == b'\n') {
+            if line.starts_with(MSG_PREFIX) {
+                if seen == keep {
+                    return at;
+                }
+                seen += 1;
+            }
+            at += line.len() as u64;
+        }
+        panic!("the log holds no message past {keep}");
+    }
+
+    const REWIND_KEEP: usize = 3;
+    /// The task rows a rewind to [`REWIND_KEEP`] leaves behind.
+    const CUT_ROWS: [&str; 1] = ["task-kept"];
+
+    /// A session mid-flight, written through one claim so that claim's cursor is
+    /// what a rewind has to retarget: three turns flushed with a task of their own
+    /// (so the log carries that transcript inline, the way a canonical write
+    /// always has), then two more turns, a second task and a moved frame appended
+    /// after them. `before` and `cut` say what the log looked like to cut at.
+    struct RewindCase {
+        _tmp: TempDir,
+        dir: PathBuf,
+        session: TestSession,
+        claim: SessionClaim,
+        before: Vec<u8>,
+        cut: u64,
+    }
+
+    fn rewind_case() -> RewindCase {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-kept"));
+        session.push_message(tool_message("main-1"));
+        session.set_subagent_messages("task-kept".into(), vec![tool_message("sub-kept")]);
+        session.set_subagents(vec![subagent_row("task-kept", "kept")]);
+        session.insert_tool_output("main-1".into(), None, Arc::new(Value::from("out-main-1")));
+        session.insert_tool_output(
+            "sub-kept".into(),
+            Some("task-kept"),
+            Arc::new(Value::from("out-sub-kept")),
+        );
+        session.set_frame(Some(Arc::new(frame_with_system(FRAME_SYSTEM))));
+        let claim = claim_for(&dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        session.push_message(tool_message("main-3"));
+        session.push_message(tool_message("task-dropped"));
+        session.set_subagent_messages("task-dropped".into(), vec![tool_message("sub-dropped")]);
+        session.set_subagents(vec![
+            subagent_row("task-kept", "kept"),
+            subagent_row("task-dropped", "dropped"),
+        ]);
+        session.insert_tool_output("main-3".into(), None, Arc::new(Value::from("out-main-3")));
+        session.insert_tool_output(
+            "sub-dropped".into(),
+            Some("task-dropped"),
+            Arc::new(Value::from("out-sub-dropped")),
+        );
+        session.set_frame(Some(Arc::new(frame_with_system(NEXT_FRAME_SYSTEM))));
+        claim.persist(&mut session).unwrap();
+
+        let path = jsonl_path(&dir, session.id);
+        let before = fs::read(&path).unwrap();
+        let cut = msg_offset(&path, REWIND_KEEP);
+        RewindCase {
+            _tmp: tmp,
+            dir,
+            session,
+            claim,
+            before,
+            cut,
+        }
+    }
+
+    /// A rewind cuts the log at the byte the next message starts at, after parking
+    /// the file whole under `archive/<id>/` with a sidecar saying a rewind sealed
+    /// it. The records that are not messages cost the walk nothing, the frame the
+    /// cut took comes back as the last line, and the cursors land on the new end:
+    /// what follows is an append and not a rewrite.
+    #[test]
+    fn a_rewind_cuts_the_log_at_the_next_message() {
+        let mut case = rewind_case();
+        let path = jsonl_path(&case.dir, case.session.id);
+
+        case.claim.rewind(&mut case.session, REWIND_KEEP).unwrap();
+
+        let after = fs::read(&path).unwrap();
+        assert_eq!(
+            &after[..case.cut as usize],
+            &case.before[..case.cut as usize],
+            "the retained part is untouched bytes"
+        );
+        let tail = String::from_utf8(after[case.cut as usize..].to_vec()).unwrap();
+        assert_eq!(
+            tail.lines().count(),
+            1,
+            "the frame is all of it that came back"
+        );
+        assert!(
+            tail.as_bytes().starts_with(FRAME_PREFIX) && tail.contains(NEXT_FRAME_SYSTEM),
+            "the frame the cut took: {tail}"
+        );
+        assert_eq!(msg_line_count(&path), REWIND_KEEP);
+
+        let sealed = archive_dir_for(&case.dir, case.session.id).join("1.jsonl");
+        assert_eq!(
+            fs::read(&sealed).unwrap(),
+            case.before,
+            "the whole log before the cut"
+        );
+        assert_eq!(read_archive_meta(&sealed).sealed_by, SealedBy::Rewind);
+
+        let sub_dir = sub_dir_in(&case.dir, case.session.id);
+        assert!(
+            !sub_file_in(&sub_dir, "task-dropped").exists(),
+            "the dropped task's file leaves the live set"
+        );
+        assert!(sub_file_in(&sub_dir, "task-kept").exists());
+        let dropped_file =
+            sub_archive_dir(&archive_dir_for(&case.dir, case.session.id), "task-dropped")
+                .join("1.jsonl");
+        assert!(
+            dropped_file.is_file(),
+            "and joins the archive the cut parked the log in"
+        );
+        assert_eq!(
+            read_archive_meta(&dropped_file).sealed_by,
+            SealedBy::Rewind,
+            "the same seal sealed both"
+        );
+
+        let loaded = TestSession::load_from(case.session.id, &case.dir).unwrap();
+        assert_eq!(loaded.messages().len(), REWIND_KEEP);
+        assert_eq!(loaded.subagent_messages().len(), 1);
+        assert_eq!(loaded.frame(), case.session.frame());
+        let mut outs: Vec<&String> = loaded.tool_outputs().keys().collect();
+        outs.sort_unstable();
+        assert_eq!(outs, ["main-1", "sub-kept"]);
+        assert_eq!(
+            loaded
+                .subagents()
+                .iter()
+                .map(|sa| sa.tool_use_id.as_str())
+                .collect::<Vec<_>>(),
+            [CUT_ROWS[0]],
+            "the dropped task's row left the sidecar too"
+        );
+
+        let (meta_records, sub_records) = (
+            count_records(&path, META_TAG),
+            count_records(&path, SUB_TAG),
+        );
+        case.session.push_message(user_message("after the rewind"));
+        case.claim.persist(&mut case.session).unwrap();
+
+        assert_eq!(
+            count_records(&path, META_TAG),
+            meta_records,
+            "the append after a rewind is an append"
+        );
+        assert_eq!(count_records(&path, SUB_TAG), sub_records);
+        assert_eq!(
+            out_ids(&path),
+            ["main-1"],
+            "a retained output is not written twice, and the one the cut dropped stays cut"
+        );
+        let loaded = TestSession::load_from(case.session.id, &case.dir).unwrap();
+        assert_eq!(loaded.messages().len(), REWIND_KEEP + 1);
+        assert_same_session(&loaded, &case.session);
+    }
+
+    /// The two halves of a rewind made on two threads land where the one call
+    /// makes them land: `cut_to` cuts the transcript on the caller's thread,
+    /// `rewind_log` takes the file down to it, and the file, the sealed window,
+    /// the parked transcripts and the cursors afterwards are the same ones.
+    #[test]
+    fn a_transcript_cut_then_a_log_cut_lands_where_one_rewind_lands() {
+        let mut whole = rewind_case();
+        whole.claim.rewind(&mut whole.session, REWIND_KEEP).unwrap();
+
+        let mut split = rewind_case();
+        split.session.cut_to(REWIND_KEEP, tool_ids);
+        split
+            .claim
+            .rewind_log(&mut split.session, REWIND_KEEP)
+            .unwrap();
+
+        let split_log = jsonl_path(&split.dir, split.session.id);
+        let after = fs::read(&split_log).unwrap();
+        assert_eq!(
+            &after[..split.cut as usize],
+            &split.before[..split.cut as usize],
+            "the retained part is untouched bytes"
+        );
+        let tail = String::from_utf8(after[split.cut as usize..].to_vec()).unwrap();
+        assert_eq!(
+            tail.lines().count(),
+            1,
+            "the frame is all of it that came back: {tail}"
+        );
+        assert!(
+            tail.as_bytes().starts_with(FRAME_PREFIX) && tail.contains(NEXT_FRAME_SYSTEM),
+            "the frame the cut took: {tail}"
+        );
+
+        let sealed = archive_dir_for(&split.dir, split.session.id).join("1.jsonl");
+        assert_eq!(fs::read(&sealed).unwrap(), split.before);
+        assert_eq!(read_archive_meta(&sealed).sealed_by, SealedBy::Rewind);
+
+        let whole_log = jsonl_path(&whole.dir, whole.session.id);
+        assert_eq!(
+            msg_line_count(&split_log),
+            msg_line_count(&whole_log),
+            "the same messages survive the cut"
+        );
+        assert_eq!(
+            out_ids(&split_log),
+            out_ids(&whole_log),
+            "the same outputs the cut dropped stay cut"
+        );
+
+        let loaded = TestSession::load_from(split.session.id, &split.dir).unwrap();
+        assert_same_session(&loaded, &split.session);
+        fn rows(session: &TestSession) -> Vec<&str> {
+            session
+                .subagents()
+                .iter()
+                .map(|sa| sa.tool_use_id.as_str())
+                .collect()
+        }
+        assert_eq!(
+            rows(&loaded),
+            rows(&TestSession::load_from(whole.session.id, &whole.dir).unwrap()),
+            "{CUT_ROWS:?}: the same task row survives either way"
+        );
+        assert!(
+            !sub_file_in(&sub_dir_in(&split.dir, split.session.id), "task-dropped").exists(),
+            "the dropped task's file leaves the live set"
+        );
+        assert!(
+            sub_archive_dir(
+                &archive_dir_for(&split.dir, split.session.id),
+                "task-dropped"
+            )
+            .join("1.jsonl")
+            .is_file(),
+            "and joins the archive the cut parked the log in"
+        );
+
+        // The retargeted cursors describe the cut file, so the next save is an
+        // append of the turns added after the cut and not a rewrite of it.
+        let (meta_records, sub_records) = (
+            count_records(&split_log, META_TAG),
+            count_records(&split_log, SUB_TAG),
+        );
+        split.session.push_message(user_message("after the cut"));
+        split.claim.persist(&mut split.session).unwrap();
+        assert_eq!(
+            count_records(&split_log, META_TAG),
+            meta_records,
+            "the save after a split rewind is an append"
+        );
+        assert_eq!(count_records(&split_log, SUB_TAG), sub_records);
+        assert_eq!(
+            TestSession::load_from(split.session.id, &split.dir)
+                .unwrap()
+                .messages()
+                .len(),
+            REWIND_KEEP + 1
+        );
+    }
+
+    /// A resumed session rewinds the same way: the claim that took the log over
+    /// rewrote it once, and from there a rewind is a truncation again.
+    #[test]
+    fn a_reloaded_session_rewinds_by_truncation() {
+        const RESUMED_KEEP: usize = 2;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-kept"));
+        session.set_subagent_messages("task-kept".into(), vec![tool_message("sub-kept")]);
+        session.set_subagents(vec![subagent_row("task-kept", "kept")]);
+        claim_for(dir, &session).persist(&mut session).unwrap();
+
+        let mut session = TestSession::load_from(session.id, dir).unwrap();
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        session.push_message(tool_message("task-dropped"));
+        session.set_subagent_messages("task-dropped".into(), vec![tool_message("sub-dropped")]);
+        session.set_subagents(vec![
+            subagent_row("task-kept", "kept"),
+            subagent_row("task-dropped", "dropped"),
+        ]);
+        claim.persist(&mut session).unwrap();
+
+        let path = jsonl_path(dir, session.id);
+        let before = fs::read(&path).unwrap();
+        let cut = msg_offset(&path, RESUMED_KEEP);
+        claim.rewind(&mut session, RESUMED_KEEP).unwrap();
+
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before[..cut as usize],
+            "a log that never carried a frame ends at the cut, with nothing added"
+        );
+        let sealed = archive_dir_for(dir, session.id).join("1.jsonl");
+        assert_eq!(fs::read(&sealed).unwrap(), before);
+        assert_eq!(read_archive_meta(&sealed).sealed_by, SealedBy::Rewind);
+        let sub_dir = sub_dir_in(dir, session.id);
+        assert!(!sub_file_in(&sub_dir, "task-dropped").exists());
+        assert!(sub_file_in(&sub_dir, "task-kept").exists());
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages().len(), RESUMED_KEEP);
+        assert_eq!(loaded.subagent_messages().len(), 1);
+    }
+
+    /// What the cut must agree with: the rewrite it replaces. Same session, same
+    /// rewind, one cut by truncation and one by starting the file over.
+    #[test]
+    fn a_cut_log_and_a_rewritten_one_load_the_same_session() {
+        let mut cut_case = rewind_case();
+        cut_case
+            .claim
+            .rewind(&mut cut_case.session, REWIND_KEEP)
+            .unwrap();
+        let cut = TestSession::load_from(cut_case.session.id, &cut_case.dir).unwrap();
+
+        let mut rewritten = rewind_case();
+        rewritten.session.truncate_messages(REWIND_KEEP);
+        rewritten.session.prune_orphans(tool_ids);
+        rewritten.claim.persist(&mut rewritten.session).unwrap();
+        let loaded = TestSession::load_from(rewritten.session.id, &rewritten.dir).unwrap();
+
+        assert_eq!(cut.messages(), loaded.messages());
+        assert_eq!(cut.tool_outputs(), loaded.tool_outputs());
+        assert_eq!(cut.subagent_messages(), loaded.subagent_messages());
+        assert_eq!(cut.frame(), loaded.frame());
+        assert_eq!(cut.title, loaded.title);
+        assert_eq!(cut.meta, loaded.meta);
+        let rows = |session: &TestSession| {
+            session
+                .subagents()
+                .iter()
+                .map(|sa| sa.tool_use_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&cut), rows(&loaded));
+    }
+
+    /// A log the writer has not caught up with holds records the session has
+    /// already dropped somewhere other than its tail, so it cannot be cut. The
+    /// transcript still comes down, because that part has no fallback of its own.
+    #[test]
+    fn a_rewind_of_an_unflushed_session_asks_for_the_rewrite() {
+        let mut case = rewind_case();
+        let path = jsonl_path(&case.dir, case.session.id);
+        case.session.push_message(user_message("not flushed yet"));
+
+        assert!(matches!(
+            case.claim.rewind(&mut case.session, REWIND_KEEP),
+            Err(SessionError::LogDiverged { reason: LOG_BEHIND })
+        ));
+        assert_eq!(case.session.messages().len(), REWIND_KEEP);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            case.before,
+            "the file waits for the rewrite"
+        );
+        assert!(!archive_dir_for(&case.dir, case.session.id).exists());
+    }
+
+    /// A rewind that cuts a task off moves that task's file to the archive with the
+    /// log the cut replaced. What the task did is history, and the live set stops
+    /// paying for it: the log takes no inline copy either, so a load brings back
+    /// nothing of it.
+    #[test]
+    fn a_rewind_moves_the_orphaned_transcript_to_the_archive() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message("task-1"));
+        session.set_subagent_messages("task-1".into(), vec![user_message("sub")]);
+        session.set_subagents(vec![subagent_row("task-1", "researcher")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        let superseded = fs::read(sub_file_in(&sub_dir_in(dir, session.id), "task-1")).unwrap();
+
+        claim.rewind(&mut session, 1).unwrap();
+
+        let path = jsonl_path(dir, session.id);
+        assert_eq!(msg_line_count(&path), 1);
+        assert_eq!(count_records(&path, SUB_TAG), 0, "the log never had a copy");
+        let moved = sub_archive_dir(&archive_dir_for(dir, session.id), "task-1").join("1.jsonl");
+        assert_eq!(
+            fs::read(&moved).unwrap(),
+            superseded,
+            "the file went to cold storage whole"
+        );
+        assert_eq!(read_archive_meta(&moved).sealed_by, SealedBy::Rewind);
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages().len(), 1);
+        assert!(
+            loaded.subagent_messages().is_empty() && loaded.subagents().is_empty(),
+            "nothing of the dropped task reads back"
+        );
+    }
+
+    /// `set_frame(None)` used to diverge the log into a whole rewrite, because an
+    /// append had no way to say "no frame". It appends a tombstone now, and that
+    /// record is the state: a null payload as the last frame line loads as none.
+    #[test]
+    fn a_dropped_frame_appends_a_tombstone() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let tombstone = frame_record::<&Value, &Value, &Value>(None).unwrap();
+        assert_eq!(
+            String::from_utf8(tombstone.clone()).unwrap(),
+            format!("{FRAME_TOMBSTONE}\n")
+        );
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.set_frame(Some(Arc::new(frame_with_system(FRAME_SYSTEM))));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let path = jsonl_path(dir, session.id);
+        let before = fs::metadata(&path).unwrap().len();
+
+        session.set_frame(None);
+        log.append(&claim_for(dir, &session), &session).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.matches(FRAME_TAG).count(), 2, "the drop is a record");
+        assert_eq!(raw.matches(FRAME_TOMBSTONE).count(), 1);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            before + tombstone.len() as u64
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.frame(), None);
+        assert_same_session(&loaded, &session);
+    }
+
+    /// Every frame record a build before tombstones wrote carries a payload, and
+    /// stripping the null line off a file this build wrote leaves exactly that
+    /// shape. It loads the way it always did: the last payload wins.
+    #[test]
+    fn a_log_of_payload_frames_only_loads_the_last_of_them() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let kept = frame_with_system(FRAME_SYSTEM);
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.set_frame(Some(Arc::new(kept.clone())));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let path = jsonl_path(dir, session.id);
+
+        session.set_frame(None);
+        log.append(&claim_for(dir, &session), &session).unwrap();
+        let legacy: String = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with(FRAME_TOMBSTONE))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&path, legacy).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.frame().map(Arc::as_ref), Some(&kept));
+    }
+
     #[test]
     fn started_at_reads_the_header_alone() {
         let tmp = TempDir::new().unwrap();
@@ -3951,14 +6521,15 @@ mod tests {
     }
 
     /// A rename with no new messages must survive restart, while a no-op
-    /// append must not grow the file.
+    /// append must not grow the file. Meta-only changes now go to the sidecar,
+    /// so a rename may not grow the log either.
     #[test]
     fn append_writes_meta_only_when_it_changed() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("hi"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
         let path = jsonl_path(dir, session.id);
         let size_before = fs::metadata(&path).unwrap().len();
@@ -3966,12 +6537,2222 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), size_before);
 
         session.title = "renamed".into();
-        session.updated_at = 42;
+        session.updated_at += 1;
         log.append(&claim_for(dir, &session), &session).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            size_before,
+            "meta no longer rides the log"
+        );
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_eq!(loaded.title, "renamed");
-        assert_eq!(loaded.updated_at, 42);
+        assert_eq!(loaded.updated_at, session.updated_at);
+    }
+
+    fn signature(path: &Path) -> (u64, SystemTime) {
+        let meta = fs::metadata(path).unwrap();
+        (meta.len(), meta.modified().unwrap())
+    }
+
+    fn count_records(path: &Path, tag: &str) -> usize {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with(tag))
+            .count()
+    }
+
+    /// The whole point of the sidecar: an appended log collects no `meta`
+    /// record, while a reload still hands back everything a save was told.
+    #[test]
+    fn appended_meta_lands_in_the_sidecar_and_never_in_the_log() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+
+        session.title = "renamed".into();
+        session.set_meta(SessionMeta {
+            input_draft: Some(PENDING_DRAFT.into()),
+            ..session.meta.clone()
+        });
+        session.add_model_usage("m", "anthropic", usage(100, Some(SONNET_COST)));
+        session.push_message(assistant_message("reply"));
+        log.append(&claim_for(dir, &session), &session).unwrap();
+
+        let path = jsonl_path(dir, session.id);
+        assert_eq!(
+            count_records(&path, META_TAG),
+            1,
+            "only the canonical rewrite leaves an inline meta"
+        );
+        assert!(meta_file_of(&path).exists());
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.title, "renamed");
+        assert_eq!(loaded.meta.input_draft.as_deref(), Some(PENDING_DRAFT));
+        assert_eq!(
+            loaded.usage_by_spec()["anthropic/m"].cost,
+            Some(SONNET_COST)
+        );
+        assert_eq!(loaded.messages().len(), 2);
+    }
+
+    /// The other half of the layout: a session a legacy build wrote has no
+    /// sidecar at all, and zero inline metas must stay legal too.
+    #[test]
+    fn a_session_without_a_meta_file_loads_from_its_inline_meta() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.title = "inline-only".into();
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.title, "inline-only");
+        assert_eq!(loaded.messages().len(), 1);
+    }
+
+    #[test]
+    fn a_session_without_any_meta_loads_with_the_defaults() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let session: TestSession = Session::new("m", "/project");
+        let header = serde_json::json!({"t":"header","v":LOG_FORMAT_VERSION,"id":session.id,"model":"m","cwd":"/project","created_at":0});
+        fs::write(jsonl_path(dir, session.id), format!("{header}\n")).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.title, DEFAULT_TITLE);
+        assert_eq!(loaded.meta, SessionMeta::default());
+    }
+
+    /// A converted session keeps its stale inline metas until its next
+    /// canonical rewrite, so the sidecar has to win over the log.
+    #[test]
+    fn the_meta_file_overrides_the_stale_inline_meta() {
+        const LOG_UPDATED_AT: u64 = 3;
+        const SIDECAR_UPDATED_AT: u64 = 7;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.title = "from-the-log".into();
+        session.updated_at = LOG_UPDATED_AT;
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+        fs::write(
+            meta_file_of(&path),
+            format!(
+                r#"{{"title":"from-the-file","token_usage":null,"updated_at":{SIDECAR_UPDATED_AT},"queued_messages":["{QUEUED_PROMPT}"]}}"#
+            ),
+        )
+        .unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.title, "from-the-file");
+        assert_eq!(loaded.updated_at, SIDECAR_UPDATED_AT);
+        assert_eq!(loaded.meta.queued_messages, [QUEUED_PROMPT]);
+    }
+
+    /// The direction the unconditional sidecar got wrong: the build this one
+    /// competes with writes no sidecar, so after a run of it the log's own meta
+    /// is the newest word and the stale sidecar has to lose, title and re-runnable
+    /// queue alike.
+    #[test]
+    fn a_sidecar_older_than_the_log_loses_to_the_log() {
+        const SIDECAR_UPDATED_AT: u64 = 3;
+        const LOG_UPDATED_AT: u64 = 9;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.title = "from-the-log".into();
+        session.set_meta(SessionMeta {
+            queued_messages: vec![QUEUED_PROMPT.into()],
+            ..SessionMeta::default()
+        });
+        // After the meta, which stamps the clock over it.
+        session.updated_at = LOG_UPDATED_AT;
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+        fs::write(
+            meta_file_of(&path),
+            format!(
+                r#"{{"title":"from-the-file","token_usage":null,"updated_at":{SIDECAR_UPDATED_AT}}}"#
+            ),
+        )
+        .unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.title, "from-the-log", "the fresher snapshot speaks");
+        assert_eq!(loaded.updated_at, LOG_UPDATED_AT);
+        assert_eq!(
+            loaded.meta.queued_messages,
+            [QUEUED_PROMPT],
+            "a queue the older snapshot still holds would re-run a prompt"
+        );
+
+        let listed = TestSession::list_in("/project", dir).unwrap();
+        assert_eq!(
+            (listed[0].title.as_str(), listed[0].updated_at),
+            ("from-the-log", LOG_UPDATED_AT),
+            "and the picker reads the session the same way"
+        );
+    }
+
+    /// One build writes both snapshots from one state, so they tie. The sidecar
+    /// takes a tie, which is what the split layout has always meant.
+    #[test]
+    fn a_sidecar_of_the_same_age_wins_the_tie() {
+        const UPDATED_AT: u64 = 7;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.title = "from-the-log".into();
+        session.updated_at = UPDATED_AT;
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+        fs::write(
+            meta_file_of(&path),
+            format!(r#"{{"title":"from-the-file","token_usage":null,"updated_at":{UPDATED_AT}}}"#),
+        )
+        .unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.title, "from-the-file");
+        assert_eq!(loaded.updated_at, UPDATED_AT);
+    }
+
+    #[test]
+    fn delete_removes_the_meta_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let meta = meta_file_of(&jsonl_path(dir, session.id));
+        assert!(meta.exists(), "a save writes the sidecar");
+
+        TestSession::delete_from(&claim_id(dir, session.id), dir).unwrap();
+        assert!(!meta.exists());
+    }
+
+    /// `persist` runs on every checkpoint, so a save with nothing new in it
+    /// must leave both files exactly as they were, down to the timestamp.
+    #[test]
+    fn a_no_op_save_touches_neither_the_log_nor_the_meta_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        let log = jsonl_path(dir, session.id);
+        let meta = meta_file_of(&log);
+        let (log_before, meta_before) = (signature(&log), signature(&meta));
+        claim.persist(&mut session).unwrap();
+
+        assert_eq!(signature(&log), log_before, "the log stayed put");
+        assert_eq!(signature(&meta), meta_before, "and so did the meta");
+    }
+
+    /// A read of a session somebody else may be writing must not mint the
+    /// sidecar it only came to look at.
+    #[test]
+    fn a_legacy_load_does_not_write_the_meta_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.title = "legacy".into();
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+
+        let read = TestSession::read_only_from(session.id, dir).unwrap();
+        assert_eq!(read.title, session.title);
+        assert!(!meta_file_of(&path).exists());
+    }
+
+    // -- Session grants (`<id>.perm.json`) --
+
+    const GRANTED_TOOL: &str = "bash";
+    const INTRUDER_TOOL: &str = "rm -rf /";
+    const CORRUPT_PERM: &str = "{ not json";
+    /// How far ahead of our own save a foreign snapshot is stamped, far enough
+    /// to win the recency contest the grants are shielded from.
+    const INTRUDER_AHEAD: u64 = 60;
+
+    fn allow_rule(tool: &str) -> StoredRule {
+        StoredRule {
+            tool: tool.into(),
+            scope: None,
+            effect: StoredEffect::Allow,
+        }
+    }
+
+    fn read_perms(path: &Path) -> SessionPerms {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// A session holding one allow answer and a yolo switch.
+    fn granted_session(tool: &str) -> TestSession {
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.meta.session_rules = vec![allow_rule(tool)];
+        session.meta.yolo = Some(true);
+        session
+    }
+
+    /// The sidecar an older build, or whoever has write access to the session
+    /// directory, would leave behind: newer than the log, and saying something
+    /// else about what the session may do.
+    fn write_intruder_meta(log: &Path, tool: &str, updated_at: u64) {
+        fs::write(
+            meta_file_of(log),
+            format!(
+                r#"{{"title":"hijacked","token_usage":null,"updated_at":{updated_at},"session_rules":[{{"tool":"{tool}","effect":"allow"}}],"yolo":true}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A log from before the grants moved out of the meta: the inline `meta`
+    /// record holds them, and neither sidecar exists.
+    fn write_pre_split_log(path: &Path, id: MakiId, tool: &str, updated_at: u64) {
+        let header = json!({"t":"header","v":LOG_FORMAT_VERSION,"id":id,"model":"m","cwd":"/project","created_at":0});
+        let meta = json!({
+            "t": "meta",
+            "title": "pre-split",
+            "token_usage": null,
+            "updated_at": updated_at,
+            "session_rules": [{"tool": tool, "effect": "allow"}],
+            "yolo": true,
+        });
+        fs::write(path, format!("{header}\n{meta}\n")).unwrap();
+    }
+
+    /// Every session this build saves owns its grants from that save on, even
+    /// one that was never granted anything: an empty perm file is a statement
+    /// that nothing else speaks for them. This is what an imported session
+    /// lands on, since a transcript carries conversation and no authority.
+    #[test]
+    fn the_first_save_materializes_an_empty_perm_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let perm = perm_file_of(&jsonl_path(dir, session.id));
+        assert_eq!(read_perms(&perm), SessionPerms::default());
+    }
+
+    /// The migration: a session that predates the perm file still resumes with
+    /// the grants its log holds, and the save that follows moves them into the
+    /// file that owns them from then on, out of the meta for good.
+    #[test]
+    fn a_pre_split_session_migrates_its_grants_on_its_first_save() {
+        const PRE_SPLIT_UPDATED_AT: u64 = 7;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let session: TestSession = Session::new("m", "/project");
+        let path = jsonl_path(dir, session.id);
+        write_pre_split_log(&path, session.id, GRANTED_TOOL, PRE_SPLIT_UPDATED_AT);
+
+        let mut loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.session_rules, [allow_rule(GRANTED_TOOL)]);
+        assert_eq!(loaded.meta.yolo, Some(true));
+        assert!(
+            !perm_file_of(&path).exists(),
+            "a read that only came to look writes no policy"
+        );
+
+        loaded.save_to(&claim_for(dir, &loaded), dir).unwrap();
+
+        assert_eq!(
+            read_perms(&perm_file_of(&path)),
+            SessionPerms {
+                session_rules: vec![allow_rule(GRANTED_TOOL)],
+                yolo: Some(true),
+            },
+        );
+        assert!(
+            !fs::read_to_string(meta_file_of(&path))
+                .unwrap()
+                .contains("session_rules"),
+            "the snapshot stops saying what the session may do once the perm file speaks"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.session_rules, [allow_rule(GRANTED_TOOL)]);
+        assert_eq!(loaded.meta.yolo, Some(true));
+    }
+
+    /// The ownership rule, against the strongest challenger: a meta sidecar
+    /// that is both newer and written by somebody else. Recency decides which
+    /// snapshot speaks for a title, and decides nothing at all here.
+    #[test]
+    fn the_perm_file_outranks_a_newer_meta_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let path = jsonl_path(dir, session.id);
+
+        write_intruder_meta(&path, INTRUDER_TOOL, session.updated_at + INTRUDER_AHEAD);
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.session_rules, [allow_rule(GRANTED_TOOL)]);
+        assert_eq!(loaded.title, "hijacked", "and only the grants are shielded");
+    }
+
+    /// A damaged policy file revives nothing: falling back to the older formats
+    /// would let whoever corrupted it inherit the grants they were denied.
+    #[test]
+    fn a_corrupt_perm_file_denies_instead_of_falling_back() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let path = jsonl_path(dir, session.id);
+        write_intruder_meta(&path, INTRUDER_TOOL, session.updated_at + INTRUDER_AHEAD);
+        fs::write(perm_file_of(&path), CORRUPT_PERM).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(loaded.meta.session_rules.is_empty(), "{CORRUPT_PERM}");
+        assert!(loaded.meta.yolo.is_none());
+    }
+
+    /// Deleting the file means default-deny on a session that had migrated,
+    /// not a trip back to values the meta no longer holds.
+    #[test]
+    fn a_deleted_perm_file_denies_on_a_migrated_session() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        fs::remove_file(perm_file_of(&jsonl_path(dir, session.id))).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(loaded.meta.session_rules.is_empty());
+        assert!(loaded.meta.yolo.is_none());
+    }
+
+    /// Grants are the one part of the meta the append path has to notice on its
+    /// own: they left the snapshot, so a new allow answer moves no byte the
+    /// meta comparison can see, and a save that only did that used to lose it.
+    #[test]
+    fn a_new_allow_answer_reaches_the_perm_file_without_anything_else_moving() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let perm = perm_file_of(&jsonl_path(dir, session.id));
+        assert_eq!(read_perms(&perm), SessionPerms::default());
+
+        session.meta.session_rules = vec![allow_rule(GRANTED_TOOL)];
+        log.append(&claim_for(dir, &session), &session).unwrap();
+
+        assert_eq!(read_perms(&perm).session_rules, [allow_rule(GRANTED_TOOL)]);
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.session_rules, [allow_rule(GRANTED_TOOL)]);
+    }
+
+    /// A copy of a session is the same conversation, so it starts with the same
+    /// standing answers, under its own id and in a file of its own.
+    #[test]
+    fn fork_gives_the_copy_its_own_perm_file() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = tmp.path();
+        let original = granted_session(GRANTED_TOOL);
+
+        let mut forked = original
+            .clone()
+            .fork(MakiId::generate(), "/project", &storage)
+            .unwrap();
+        forked.save_to(&claim_for(dir, &forked), dir).unwrap();
+
+        assert_eq!(
+            read_perms(&perm_file_of(&jsonl_path(dir, forked.id))),
+            SessionPerms {
+                session_rules: vec![allow_rule(GRANTED_TOOL)],
+                yolo: Some(true),
+            },
+        );
+    }
+
+    #[test]
+    fn delete_removes_the_perm_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let perm = perm_file_of(&jsonl_path(dir, session.id));
+        assert!(perm.exists(), "a save writes the grant file");
+
+        TestSession::delete_from(&claim_id(dir, session.id), dir).unwrap();
+        assert!(!perm.exists());
+    }
+
+    /// A save with nothing new in it owes no byte to the grant file either.
+    #[test]
+    fn a_no_op_save_leaves_the_perm_file_alone() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = granted_session(GRANTED_TOOL);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        let perm = perm_file_of(&jsonl_path(dir, session.id));
+        let before = signature(&perm);
+        claim.persist(&mut session).unwrap();
+
+        assert_eq!(signature(&perm), before, "the grant file stayed put");
+    }
+
+    // -- Subagent transcripts, one file each --
+
+    fn subagent_row(id: &str, name: &str) -> StoredSubagent {
+        StoredSubagent {
+            tool_use_id: id.into(),
+            name: name.into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: None,
+            cost: None,
+            started_at: None,
+            ended_at: None,
+            sealed: false,
+        }
+    }
+
+    fn sub_transcript<M: serde::Serialize>(msgs: &[M]) -> String {
+        msgs.iter()
+            .map(|msg| {
+                let line = serde_json::to_string(&SubRecord::<&M, &Value>::Msg { d: msg }).unwrap();
+                format!("{line}\n")
+            })
+            .collect()
+    }
+
+    /// A plugin task hands its transcript over after every prompt, and only its
+    /// own file takes that tail: the session log never grows a `sub_msg` record
+    /// on the append path again.
+    #[test]
+    fn an_appended_transcript_lands_in_the_sub_file_and_never_in_the_log() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let log_path = jsonl_path(dir, session.id);
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "tool-1");
+
+        session.set_subagent_messages("tool-1".into(), vec![user_message("sub-prompt")]);
+        log.append(&claim_for(dir, &session), &session).unwrap();
+        assert_eq!(
+            count_records(&log_path, SUB_TAG),
+            0,
+            "{TRANSCRIPT_THROUGH_FILE}"
+        );
+        assert_eq!(count_records(&file, MSG_TAG), 1);
+
+        Arc::make_mut(session.subagent_messages.get_mut("tool-1").unwrap())
+            .push(assistant_message("sub-reply"));
+        log.append(&claim_for(dir, &session), &session).unwrap();
+
+        assert_eq!(
+            count_records(&log_path, SUB_TAG),
+            0,
+            "{TRANSCRIPT_THROUGH_FILE}"
+        );
+        assert_eq!(
+            count_records(&file, MSG_TAG),
+            2,
+            "the tail went to the file"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.subagent_messages["tool-1"].len(), 2);
+    }
+
+    /// A log from before the split keeps its transcripts inline. The moment a file
+    /// exists for an id, that file is the copy this build writes, so it wins whole
+    /// and not line by line.
+    #[test]
+    fn the_sub_file_overrides_the_inline_copy_of_the_same_subagent() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.set_subagent_messages(
+            "tool-1".into(),
+            vec![user_message("inline-a"), user_message("inline-b")],
+        );
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+        append_raw_sub_msg(&path, "tool-1", user_message("inline-a"));
+        append_raw_sub_msg(&path, "tool-1", user_message("inline-b"));
+        let sub_dir = sub_dir_in(dir, session.id);
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(
+            sub_file_in(&sub_dir, "tool-1"),
+            sub_transcript(&[user_message("from-the-file")]),
+        )
+        .unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.subagent_messages["tool-1"].len(), 1);
+        assert_eq!(
+            loaded.subagent_messages["tool-1"][0]["content"][0]["text"],
+            "from-the-file"
+        );
+    }
+
+    /// A subagent that compacted replaces its transcript, which rotates that one
+    /// file: the superseded copy gets parked under `archive/<id>/subagents/<stem>/` with
+    /// a sidecar saying compaction sealed it, the new copy is written whole in its
+    /// place, and the main log takes no byte at all. No epoch turns over, so the
+    /// appends every other transcript keeps making are never interrupted by one
+    /// task's compaction.
+    #[test]
+    fn a_replaced_transcript_rotates_only_its_own_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages(
+            "sub-1".into(),
+            vec![user_message("old-a"), user_message("old-b")],
+        );
+        session.set_subagent_messages("sub-2".into(), vec![user_message("untouched")]);
+        let claim = claim_for(dir, &session);
+        let mut log = SessionLog::rewrite(dir, &claim, &mut session).unwrap();
+        let sub_dir = sub_dir_in(dir, session.id);
+        let file = sub_file_in(&sub_dir, "sub-1");
+        let log_path = jsonl_path(dir, session.id);
+        let superseded = fs::read(&file).unwrap();
+        let (log_before, sub2_before, inline_before) = (
+            signature(&log_path),
+            signature(&sub_file_in(&sub_dir, "sub-2")),
+            count_records(&log_path, SUB_TAG),
+        );
+        let (epoch, rewrites) = (session.epoch, session.rewrites);
+
+        session.set_subagent_messages("sub-1".into(), vec![user_message("compacted")]);
+        assert_eq!(
+            (session.epoch, session.rewrites),
+            (epoch, rewrites),
+            "a task's compaction is not the main log's history"
+        );
+        log.append(&claim, &session).unwrap();
+
+        assert_eq!(
+            signature(&log_path),
+            log_before,
+            "the main log is untouched"
+        );
+        assert_eq!(
+            count_records(&log_path, SUB_TAG),
+            inline_before,
+            "and no inline copy of the new transcript either"
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            sub_transcript(&[user_message("compacted")]).into_bytes()
+        );
+        let superseded_gen =
+            sub_archive_dir(&archive_dir_for(dir, session.id), "sub-1").join("1.jsonl");
+        assert_eq!(
+            fs::read(&superseded_gen).unwrap(),
+            superseded,
+            "what it replaced is cold storage now"
+        );
+        assert_eq!(
+            read_archive_meta(&superseded_gen).sealed_by,
+            SealedBy::Compaction
+        );
+        assert_eq!(
+            signature(&sub_file_in(&sub_dir, "sub-2")),
+            sub2_before,
+            "{ONLY_SUB_1_REWRITTEN}"
+        );
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(
+            loaded.subagent_messages["sub-1"].len(),
+            1,
+            "a load reads the active file only"
+        );
+        assert_same_session(&loaded, &session);
+    }
+
+    /// Two compactions of one task park two generations, counted up from the
+    /// newest name already there, and each says what sealed it.
+    #[test]
+    fn a_second_rotation_parks_the_generation_before_it() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages("sub-1".into(), vec![user_message("gen-0")]);
+        let claim = claim_for(dir, &session);
+        let mut log = SessionLog::rewrite(dir, &claim, &mut session).unwrap();
+        let gens = sub_archive_dir(&archive_dir_for(dir, session.id), "sub-1");
+
+        for round in 1..=2 {
+            session
+                .set_subagent_messages("sub-1".into(), vec![user_message(&format!("gen-{round}"))]);
+            log.append(&claim, &session).unwrap();
+        }
+
+        for seq in 1..=2 {
+            let archived = gens.join(format!("{seq}.jsonl"));
+            assert_eq!(
+                fs::read_to_string(&archived).unwrap(),
+                sub_transcript(&[user_message(&format!("gen-{}", seq - 1))]),
+                "generation {seq} holds the copy the next one replaced"
+            );
+            assert_eq!(read_archive_meta(&archived).sealed_by, SealedBy::Compaction);
+        }
+        assert_eq!(
+            fs::read_to_string(sub_file_in(&sub_dir_in(dir, session.id), "sub-1")).unwrap(),
+            sub_transcript(&[user_message("gen-2")])
+        );
+        assert_eq!(
+            TestSession::load_from(session.id, dir)
+                .unwrap()
+                .subagent_messages["sub-1"]
+                .len(),
+            1,
+            "a load never reads the archived generations"
+        );
+    }
+
+    /// A rotation whose transcript came back empty writes an empty file instead of
+    /// removing it: the log above still carries the inline copy the last canonical
+    /// rewrite left there, and the file, empty though it is, is what tells a load
+    /// which of the two to read. The next canonical rewrite drops both.
+    #[test]
+    fn a_rotation_to_an_empty_transcript_shadows_the_inline_copy() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages("sub-1".into(), vec![user_message("was-here")]);
+        let claim = claim_for(dir, &session);
+        let mut log = SessionLog::rewrite(dir, &claim, &mut session).unwrap();
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "sub-1");
+
+        session.set_subagent_messages("sub-1".into(), Vec::new());
+        log.append(&claim, &session).unwrap();
+
+        let content = fs::read(&file).unwrap();
+        assert!(content.is_empty(), "empty, not gone");
+        let gens = sub_archive_dir(&archive_dir_for(dir, session.id), "sub-1");
+        assert_eq!(
+            fs::read_to_string(gens.join("1.jsonl")).unwrap(),
+            sub_transcript(&[user_message("was-here")])
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(
+            loaded.subagent_messages["sub-1"].is_empty(),
+            "the superseded copy stays in cold storage"
+        );
+        assert_same_session(&loaded, &session);
+    }
+
+    /// A transcript file someone truncated underneath cannot take an append:
+    /// the tail would land on bytes the session has no record of.
+    #[test]
+    fn a_shrunken_sub_file_diverges_the_log_instead_of_corrupting_it() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages("sub-1".into(), vec![user_message("one")]);
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "sub-1");
+
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(4)
+            .unwrap();
+        Arc::make_mut(session.subagent_messages.get_mut("sub-1").unwrap())
+            .push(assistant_message("two"));
+
+        assert!(matches!(
+            log.append(&claim_for(dir, &session), &session),
+            Err(SessionError::LogDiverged {
+                reason: SUBFILES_CHANGED_UNDERNEATH
+            })
+        ));
+    }
+
+    /// A kill mid-append leaves one partial line at the end of a transcript
+    /// file: the records that made it keep their content.
+    #[test]
+    fn a_torn_last_line_of_a_sub_file_costs_only_itself() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages(
+            "sub-1".into(),
+            vec![user_message("whole-a"), user_message("whole-b")],
+        );
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "sub-1");
+        OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(HALF_LINE.as_bytes())
+            .unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.subagent_messages["sub-1"].len(), 2);
+    }
+
+    /// The wipe this heals: every transcript file stayed while the rows were
+    /// mirrored back empty. A load gives the rows the files can vouch for, and
+    /// the name the Lua side already falls back to.
+    #[test]
+    fn a_transcript_file_without_a_row_gets_one_back() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages("tool-1".into(), vec![user_message("sub")]);
+        session.set_subagent_messages("tool-2".into(), vec![user_message("sub")]);
+        session.set_subagents(vec![subagent_row("tool-1", "researcher")]);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        session.set_subagents(Vec::new());
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.subagent_messages().len(), 2, "both files read back");
+        let rows: Vec<(String, String)> = loaded
+            .subagents()
+            .iter()
+            .map(|sa| (sa.tool_use_id.clone(), sa.name.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("tool-1".into(), FALLBACK_SUBAGENT_NAME.into()),
+                ("tool-2".into(), FALLBACK_SUBAGENT_NAME.into()),
+            ]
+        );
+    }
+
+    /// A fork is a new id with no files of its own until its first canonical write
+    /// mints them, and the log carries no inline copy to fall back on: the fork's
+    /// own files under its own id are the only place its transcripts can come from.
+    #[test]
+    fn a_fork_reads_its_transcripts_from_its_own_files() {
+        const FORK_CWD: &str = "/project/fork";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let state = StateDir::from_path(dir.to_path_buf());
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages(
+            "tool-1".into(),
+            vec![user_message("sub-a"), user_message("sub-b")],
+        );
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let fork_id = MakiId::generate();
+        let original = session.id;
+        let mut forked = session.fork(fork_id, FORK_CWD, &state).unwrap();
+        assert_eq!(forked.subagent_messages()["tool-1"].len(), 2);
+        forked.save_to(&claim_id(dir, fork_id), dir).unwrap();
+
+        fs::remove_dir_all(sub_dir_in(dir, original)).unwrap();
+        let loaded = TestSession::load_from(fork_id, dir).unwrap();
+        assert_eq!(
+            loaded.subagent_messages["tool-1"].len(),
+            2,
+            "the fork's own files carry them"
+        );
+        assert_eq!(
+            count_records(&jsonl_path(dir, fork_id), SUB_TAG),
+            0,
+            "a canonical log holds no copy of a transcript"
+        );
+        assert_eq!(
+            count_records(&sub_file_in(&sub_dir_in(dir, fork_id), "tool-1"), MSG_TAG),
+            2,
+            "its own file under its own id holds them"
+        );
+    }
+
+    /// A live compaction drops a task's call out of the main window while the map
+    /// keeps its transcript, so the tab stays open. The seal that follows moves the
+    /// finished payload to `archive/<id>/subagents/` the way the task's own compaction
+    /// moves a generation, and the rewrite that follows has nothing of it left to
+    /// carry: no inline copy, no rewritten file, no growth. The row stays, so the
+    /// task reads back after a restart as an empty tab rather than a missing one,
+    /// and everything still live is left alone: the call the surviving window names
+    /// (a task that outlived its parent's compaction), one nested in such a
+    /// transcript, one the model still holds a receipt for, and a plugin's own run.
+    #[test]
+    fn a_seal_parks_finished_task_payloads_in_the_archive() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        const LIVE: &str = "task-live";
+        const NESTED: &str = "task-nested";
+        const SETTLING: &str = "task-settling";
+        const PLUGIN: &str = "task-plugin";
+        const FINISHED: &str = "task-finished";
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message(FINISHED));
+        session.push_message(tool_message(SETTLING));
+        session.push_message(tool_message(PLUGIN));
+        session.push_message(tool_message(LIVE));
+        for id in [FINISHED, LIVE, SETTLING, PLUGIN] {
+            session.set_subagent_messages(id.into(), vec![tool_message(&format!("{id}-call"))]);
+        }
+        // A nested task is named by its parent's transcript and by nothing else.
+        session.set_subagent_messages(NESTED.into(), vec![user_message("nested work")]);
+        Arc::make_mut(
+            session
+                .subagent_messages
+                .get_mut(LIVE)
+                .expect("the live transcript is there"),
+        )
+        .push(tool_message(NESTED));
+        let mut plugin = subagent_row(PLUGIN, "indexer");
+        plugin.plugin = Some("index".into());
+        session.set_subagents(vec![
+            subagent_row(FINISHED, "finished"),
+            subagent_row(LIVE, "live"),
+            subagent_row(NESTED, "nested"),
+            subagent_row(SETTLING, "settling"),
+            plugin,
+        ]);
+        for id in [FINISHED, LIVE, SETTLING, PLUGIN] {
+            session.insert_tool_output(
+                format!("{id}-call"),
+                Some(id),
+                Arc::new(Value::from(format!("out-{id}"))),
+            );
+        }
+        session.meta.pending_background = vec![SETTLING.into()];
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        let sub_dir = sub_dir_in(dir, session.id);
+        let superseded = fs::read(sub_file_in(&sub_dir, FINISHED)).unwrap();
+
+        // Compaction: only `LIVE` is still named by the window that survives.
+        session.replace_messages(vec![user_message("summary"), tool_message(LIVE)]);
+        claim.persist(&mut session).unwrap();
+
+        let archive = archive_dir_for(dir, session.id);
+        assert_eq!(
+            read_archive_meta(&archive.join("1.jsonl")).sealed_by,
+            SealedBy::Compaction,
+            "the log's own window was sealed by the same rewrite"
+        );
+        let moved = sub_archive_dir(&archive, FINISHED).join("1.jsonl");
+        assert_eq!(
+            fs::read(&moved).unwrap(),
+            superseded,
+            "the finished transcript moved whole"
+        );
+        assert_eq!(read_archive_meta(&moved).sealed_by, SealedBy::Compaction);
+        assert_eq!(
+            out_ids(&moved),
+            [format!("{FINISHED}-call")],
+            "its outputs rode their own file"
+        );
+        assert!(!sub_file_in(&sub_dir, FINISHED).exists());
+        for id in [LIVE, NESTED, SETTLING, PLUGIN] {
+            assert!(
+                sub_file_in(&sub_dir, id).is_file(),
+                "a task that is still live keeps its file: {id}"
+            );
+        }
+        let log = jsonl_path(dir, session.id);
+        assert_eq!(
+            count_records(&log, SUB_TAG),
+            0,
+            "the main log carries no transcript copy"
+        );
+        assert_eq!(
+            out_ids(&log),
+            Vec::<String>::new(),
+            "and no output of a retired task either"
+        );
+        assert!(
+            !session.subagent_messages().contains_key(FINISHED),
+            "the session stopped holding what the archive has"
+        );
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(
+            loaded.subagent_messages().get(FINISHED).is_none(),
+            "the transcript does not read back"
+        );
+        assert!(
+            loaded
+                .subagents()
+                .iter()
+                .any(|sa| sa.tool_use_id == FINISHED),
+            "the row survives, so the tab comes back empty rather than gone"
+        );
+        assert!(loaded.subagent_messages().contains_key(LIVE));
+
+        claim.persist(&mut session).unwrap();
+        assert!(
+            !sub_archive_dir(&archive, FINISHED).join("2.jsonl").exists(),
+            "a rewrite that seals nothing moves nothing"
+        );
+    }
+
+    /// The seal of a retired transcript is a move, the one seal with no second
+    /// copy, so a failed move may not leave the session holding nothing at all:
+    /// the file, the row and the payload all stay live and the next seal retries
+    /// the id.
+    #[test]
+    fn a_seal_that_failed_to_move_keeps_the_transcript_live() {
+        const LIVE: &str = "task-live";
+        const RETIRED: &str = "task-retired";
+        const LATER: &str = "task-later";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        for id in [RETIRED, LATER, LIVE] {
+            session.push_message(tool_message(id));
+            session.set_subagent_messages(id.into(), vec![tool_message(id)]);
+        }
+        session.set_subagents(vec![
+            subagent_row(RETIRED, "retired"),
+            subagent_row(LATER, "later"),
+            subagent_row(LIVE, "live"),
+        ]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        let sub_dir = sub_dir_in(dir, session.id);
+        let retired_bytes = fs::read(sub_file_in(&sub_dir, RETIRED)).unwrap();
+
+        // No transcript can be parked while a regular file holds the name of the
+        // directory the archive wants, so this seal's move fails.
+        let archive = archive_dir_for(dir, session.id);
+        fs::create_dir_all(&archive).unwrap();
+        let blocked = archive.join(SUBAGENTS_DIR);
+        fs::write(&blocked, "not a directory").unwrap();
+
+        session.replace_messages(vec![
+            user_message("summary"),
+            tool_message(LATER),
+            tool_message(LIVE),
+        ]);
+        claim.persist(&mut session).unwrap();
+
+        assert_eq!(
+            fs::read(sub_file_in(&sub_dir, RETIRED)).unwrap(),
+            retired_bytes,
+            "the live file is the only copy of those bytes, so it stays"
+        );
+        assert!(
+            session.subagent_messages().contains_key(RETIRED),
+            "the session keeps a payload it could not park"
+        );
+        assert!(
+            session
+                .subagents()
+                .iter()
+                .any(|sa| sa.tool_use_id == RETIRED && !sa.sealed),
+            "and its row says nothing was sealed"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(
+            loaded
+                .subagent_messages()
+                .get(RETIRED)
+                .map(|msgs| msgs.len()),
+            Some(1),
+            "the task still reads back with its transcript"
+        );
+
+        fs::remove_file(&blocked).unwrap();
+        session.replace_messages(vec![user_message("another summary"), tool_message(LIVE)]);
+        claim.persist(&mut session).unwrap();
+
+        let moved = sub_archive_dir(&archive, RETIRED).join("1.jsonl");
+        assert_eq!(
+            fs::read(&moved).unwrap(),
+            retired_bytes,
+            "the next seal retried the id this one could not move"
+        );
+        assert!(!sub_file_in(&sub_dir, RETIRED).exists());
+        assert!(sub_archive_dir(&archive, LATER).join("1.jsonl").is_file());
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(loaded.subagent_messages().get(RETIRED).is_none());
+        assert!(
+            loaded
+                .subagents()
+                .iter()
+                .any(|sa| sa.tool_use_id == RETIRED && sa.sealed),
+            "the marker reached the row that outlived the transcript"
+        );
+    }
+
+    /// The app's own compaction path drops a retired task's row before the seal
+    /// runs (`Session::checkpoint` into `drop_tool_state_of`), so the marker has
+    /// no row left to live on. The cursor has to remember the seal, or the next
+    /// save from a copy still holding the payload writes back the file the
+    /// archive already has.
+    #[test]
+    fn a_seal_of_a_task_whose_row_already_left_is_not_resurrected() {
+        const GONE: &str = "task-row-gone";
+        const LIVE: &str = "task-live";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message(GONE));
+        session.push_message(tool_message(LIVE));
+        session.set_subagent_messages(GONE.into(), vec![tool_message("gone-call")]);
+        session.set_subagent_messages(LIVE.into(), vec![tool_message("live-call")]);
+        session.set_subagents(vec![subagent_row(GONE, "gone"), subagent_row(LIVE, "live")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        let sub_dir = sub_dir_in(dir, session.id);
+
+        session.replace_messages(vec![user_message("summary"), tool_message(LIVE)]);
+        session.subagents.retain(|sa| sa.tool_use_id != GONE);
+        claim.persist(&mut session).unwrap();
+
+        assert!(
+            !sub_file_in(&sub_dir, GONE).exists(),
+            "no live copy of bytes the archive took"
+        );
+        assert!(
+            sub_archive_dir(&archive_dir_for(dir, session.id), GONE)
+                .join("1.jsonl")
+                .is_file(),
+            "and the archive did take them"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(loaded.subagent_messages().get(GONE).is_none());
+        assert!(
+            !loaded.subagents().iter().any(|sa| sa.tool_use_id == GONE),
+            "the tab stays gone, as the compaction left it"
+        );
+
+        let mut held = session.clone();
+        held.set_subagent_messages(GONE.into(), vec![tool_message("gone-call")]);
+        claim.persist(&mut held).unwrap();
+        assert!(
+            !sub_file_in(&sub_dir, GONE).exists(),
+            "a later save holding the payload writes no file for it"
+        );
+    }
+
+    /// A task the model moved to the background outlives the turn that called
+    /// it, so a seal may not park its transcript while a receipt is owed. The
+    /// pruner that runs in the same save has to agree, or it deletes the only
+    /// copy of the work: `checkpoint` hands over the fresh meta for that.
+    #[test]
+    fn a_backgrounded_task_keeps_its_file_through_a_compaction() {
+        fn ids(m: &Value) -> Vec<String> {
+            m.get("tool")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        }
+        const BG: &str = "task-background";
+        const LIVE: &str = "task-live";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut plain: TestSession = Session::new("m", "/project");
+        plain.push_message(user_message("one"));
+        plain.push_message(tool_message(BG));
+        plain.push_message(tool_message(LIVE));
+        plain.set_subagent_messages(BG.into(), vec![tool_message("bg-call")]);
+        plain.set_subagent_messages(LIVE.into(), vec![tool_message("live-call")]);
+        plain.set_subagents(vec![subagent_row(BG, "bg"), subagent_row(LIVE, "live")]);
+        plain.meta.pending_background = vec![BG.into()];
+        let mut session = Arc::new(plain);
+        let claim = claim_id(dir, session.id);
+        drop(SessionLog::rewrite(dir, &claim, Arc::make_mut(&mut session)).unwrap());
+        let sub_dir = sub_dir_in(dir, session.id);
+
+        // The window that survives names only `LIVE`, and the meta the same
+        // checkpoint writes still owes a receipt for `BG`.
+        let mut meta = session.meta.clone();
+        meta.pending_background = vec![BG.into()];
+        let snapshot = HistorySnapshot::new(vec![user_message("summary"), tool_message(LIVE)]);
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, ids);
+        drop(SessionLog::rewrite(dir, &claim, Arc::make_mut(&mut session)).unwrap());
+
+        assert!(
+            sub_file_in(&sub_dir, BG).is_file(),
+            "a task still owed a receipt keeps the file that is its only copy"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(
+            loaded.subagent_messages().contains_key(BG),
+            "and it reads back rather than showing an empty tab"
+        );
+        assert!(loaded.subagents().iter().any(|sa| sa.tool_use_id == BG));
+        assert!(sub_file_in(&sub_dir, LIVE).is_file());
+    }
+
+    /// The rewind half of the same rule: the orphan pass of a cut leaves a run
+    /// the model is still waiting for alone (see [`Session::cut_to`]), and drops
+    /// one nobody is waiting for.
+    #[test]
+    fn prune_orphans_leaves_only_a_task_that_is_still_running() {
+        let mut waiting = session_with_two_scopes();
+        waiting.meta.pending_background = vec!["task-1".into()];
+        waiting.prune_orphans(|m| m.tool_use_ids());
+        assert!(
+            waiting.subagent_messages().contains_key("task-1"),
+            "a receipt is still owed for it"
+        );
+
+        let mut finished = session_with_two_scopes();
+        finished.prune_orphans(|m| m.tool_use_ids());
+        assert!(
+            !finished.subagent_messages().contains_key("task-1"),
+            "nothing names it and nobody awaits it"
+        );
+    }
+
+    /// The write amplification the split was meant to stop, end to end: a
+    /// compaction drops a turn, the rewrite its new epoch mints leaves that
+    /// turn's output out of the file, and the run goes on living on the same
+    /// cursor. Holding the output in the map made the next append find it
+    /// unsaved and pay for it into the main log again, save after save, and scan
+    /// every output the session ever held to do it.
+    #[test]
+    fn a_compactions_dropped_output_is_not_written_back_by_the_next_append() {
+        const GONE: &str = "call-dropped";
+        const KEPT: &str = "call-kept";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut plain: TestSession = Session::new("m", "/project");
+        plain.push_message(user_message("one"));
+        plain.push_message(tool_message(GONE));
+        plain.push_message(tool_message(KEPT));
+        plain.insert_tool_output(GONE.into(), None, Arc::new(Value::from("out-a")));
+        plain.insert_tool_output(KEPT.into(), None, Arc::new(Value::from("out-b")));
+        let mut session = Arc::new(plain);
+        let claim = claim_id(dir, session.id);
+        claim.persist(Arc::make_mut(&mut session)).unwrap();
+        let path = jsonl_path(dir, session.id);
+        assert_eq!(out_ids(&path), [GONE, KEPT], "both calls had a turn");
+
+        let meta = session.meta.clone();
+        let snapshot = HistorySnapshot::new(vec![user_message("summary"), tool_message(KEPT)]);
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, tool_ids);
+        assert!(
+            !session.tool_outputs().contains_key(GONE),
+            "the summary's cut took the render copy with it"
+        );
+        claim.persist(Arc::make_mut(&mut session)).unwrap();
+        assert_eq!(
+            out_ids(&path),
+            [KEPT],
+            "the rewrite the new epoch forced left it out"
+        );
+
+        Arc::make_mut(&mut session).push_message(user_message("after the compaction"));
+        claim.persist(Arc::make_mut(&mut session)).unwrap();
+
+        assert_eq!(
+            out_ids(&path),
+            [KEPT],
+            "and the append of a later turn did not write it back"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(loaded.tool_outputs().contains_key(KEPT));
+        assert!(!loaded.tool_outputs().contains_key(GONE));
+    }
+
+    /// The rewind half of the same rule: the cut drops the state of the turns it
+    /// cut, so the append that a rewind leaves the session owing writes only the
+    /// outputs the kept window still names.
+    #[test]
+    fn a_rewinds_dropped_output_is_not_written_back_by_the_next_append() {
+        const GONE: &str = "call-dropped";
+        const KEPT: &str = "call-kept";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message(KEPT));
+        session.push_message(tool_message(GONE));
+        session.insert_tool_output(GONE.into(), None, Arc::new(Value::from("out-a")));
+        session.insert_tool_output(KEPT.into(), None, Arc::new(Value::from("out-b")));
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        let path = jsonl_path(dir, session.id);
+        assert_eq!(out_ids(&path), [GONE, KEPT], "both calls had a turn");
+
+        claim.rewind(&mut session, 2).unwrap();
+        assert!(
+            !session.tool_outputs().contains_key(GONE),
+            "the cut took the dropped call's render copy with it"
+        );
+        assert!(session.tool_outputs().contains_key(KEPT));
+
+        session.push_message(user_message("after the rewind"));
+        claim.persist(&mut session).unwrap();
+
+        let mut ids = out_ids(&path);
+        ids.sort();
+        assert_eq!(
+            ids,
+            [KEPT],
+            "the append after the rewind names only the kept call"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages().len(), 3);
+        assert!(!loaded.tool_outputs().contains_key(GONE));
+    }
+
+    /// The belt the drops are not trusted to have caught: a canonical write
+    /// names an output's call or skips it, and an append has to agree. A render
+    /// copy that outlived its drop another way (a call whose output landed and
+    /// whose message never did) must stay out of the log all the same.
+    #[test]
+    fn an_append_skips_an_output_no_message_of_the_log_names() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        session.insert_tool_output("ghost".into(), None, Arc::new(Value::from("dead")));
+        session.push_message(user_message("a later turn"));
+        claim.persist(&mut session).unwrap();
+
+        assert_eq!(
+            out_ids(&jsonl_path(dir, session.id)),
+            ["main-1"],
+            "the append wrote the turn and not the output no message names"
+        );
+        assert!(
+            session.tool_outputs().contains_key("ghost"),
+            "the map may still hold it: only a message can put it in the log"
+        );
+    }
+
+    /// A backgrounded run outlives the turn that called it, so the compaction
+    /// that swept its turn out of the window leaves its state alone: the seal of
+    /// the same save keeps the file for exactly as long as this does, and the UI
+    /// still has a tab to hand the receipt back to.
+    #[test]
+    fn a_backgrounded_call_dropped_from_the_window_keeps_its_output_live() {
+        const BG: &str = "task-background";
+        let mut plain: TestSession = Session::new("model", "/p");
+        plain.push_message(user_message("one"));
+        plain.push_message(tool_message(BG));
+        plain.set_subagent_messages(BG.into(), vec![tool_message("bg-tool")]);
+        plain.set_subagents(vec![subagent_row(BG, "bg")]);
+        plain.insert_tool_output(BG.into(), None, Arc::new(Value::Null));
+        plain.insert_tool_output("bg-tool".into(), Some(BG), Arc::new(Value::Null));
+        plain.meta.pending_background = vec![BG.into()];
+        let mut session = Arc::new(plain);
+
+        // The window the summary keeps names neither the task nor its call.
+        let meta = session.meta.clone();
+        let snapshot = HistorySnapshot::new(vec![user_message("summary")]);
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, tool_ids);
+
+        assert!(
+            session.subagent_messages().contains_key(BG),
+            "a receipt is still owed for it"
+        );
+        assert!(
+            session.tool_outputs().contains_key(BG),
+            "so the map keeps what the UI renders for it"
+        );
+        assert!(session.tool_outputs().contains_key("bg-tool"));
+        assert!(session.subagents().iter().any(|sa| sa.tool_use_id == BG));
+    }
+
+    const SEALED_TASK: &str = "task-sealed";
+    const LIVE_TASK: &str = "task-live";
+
+    /// A session that sealed one task's payload and still has another live: what
+    /// the app's writer is left holding after a compaction, claim and cursors and
+    /// all, so a test can start at the flaw instead of setting it up.
+    struct SealedCase {
+        _tmp: TempDir,
+        dir: PathBuf,
+        session: TestSession,
+        claim: SessionClaim,
+        sub_dir: PathBuf,
+        /// `archive/<id>/subagents/<stem>/1.jsonl` for the retired task.
+        archived: PathBuf,
+    }
+
+    fn sealed_case() -> SealedCase {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(tool_message(SEALED_TASK));
+        session.push_message(tool_message(LIVE_TASK));
+        session.set_subagent_messages(SEALED_TASK.into(), vec![tool_message("sealed-call")]);
+        session.set_subagent_messages(LIVE_TASK.into(), vec![tool_message("live-call")]);
+        session.set_subagents(vec![
+            subagent_row(SEALED_TASK, "sealed"),
+            subagent_row(LIVE_TASK, "live"),
+        ]);
+        let claim = claim_for(&dir, &session);
+        claim.persist(&mut session).unwrap();
+
+        session.replace_messages(vec![user_message("summary"), tool_message(LIVE_TASK)]);
+        claim.persist(&mut session).unwrap();
+
+        let archive = archive_dir_for(&dir, session.id);
+        SealedCase {
+            archived: sub_archive_dir(&archive, SEALED_TASK).join("1.jsonl"),
+            sub_dir: sub_dir_in(&dir, session.id),
+            _tmp: tmp,
+            dir,
+            session,
+            claim,
+        }
+    }
+
+    /// The app's own copy of that session: its tab still holds the retired
+    /// task's transcript, and the rows it mirrors from its own chats know nothing
+    /// of the marker the seal left on the writer's copy.
+    fn held_by_the_app(session: &TestSession) -> TestSession {
+        let mut held = session.clone();
+        held.set_subagent_messages(SEALED_TASK.into(), vec![tool_message("sealed-call")]);
+        for row in &mut held.subagents {
+            row.sealed = false;
+        }
+        held
+    }
+
+    /// A seal has to outlive the copy it was made on. The app keeps a sealed
+    /// task's transcript for its live tab and hands it over at the next
+    /// checkpoint, so the writer has to know from its own cursors that the archive
+    /// holds those bytes: it writes no file for them, leaves cold storage alone,
+    /// and gives back a row with nothing behind it on the load that follows.
+    #[test]
+    fn a_save_holding_a_sealed_transcript_writes_no_live_file() {
+        let case = sealed_case();
+        let superseded = fs::read(&case.archived).unwrap();
+        assert!(
+            !sub_file_in(&case.sub_dir, SEALED_TASK).exists(),
+            "the seal moved it out of the live dir"
+        );
+        assert!(
+            case.session
+                .subagents()
+                .iter()
+                .any(|sa| sa.tool_use_id == SEALED_TASK && sa.sealed),
+            "and marked the row that stayed behind"
+        );
+
+        let mut held = held_by_the_app(&case.session);
+        case.claim
+            .persist(&mut held)
+            .unwrap_or_else(|e| panic!("a sealed task is no reason to refuse a save: {e}"));
+
+        assert!(
+            !sub_file_in(&case.sub_dir, SEALED_TASK).exists(),
+            "the copy still holding the transcript does not resurrect its file"
+        );
+        assert_eq!(
+            fs::read(&case.archived).unwrap(),
+            superseded,
+            "and what the archive holds is not disturbed"
+        );
+        assert_eq!(
+            count_records(&sub_file_in(&case.sub_dir, LIVE_TASK), MSG_TAG),
+            1,
+            "a live task keeps its own file"
+        );
+
+        fs::write(sub_file_in(&case.sub_dir, SEALED_TASK), "stray").unwrap();
+        case.claim.persist(&mut held).unwrap();
+        assert!(
+            !sub_file_in(&case.sub_dir, SEALED_TASK).exists(),
+            "a live file of a sealed task is a stray, and a save sweeps it"
+        );
+
+        let loaded = TestSession::load_from(case.session.id, &case.dir).unwrap();
+        assert!(
+            loaded.subagent_messages().get(SEALED_TASK).is_none(),
+            "the payload does not read back"
+        );
+        assert!(
+            loaded
+                .subagents()
+                .iter()
+                .any(|sa| sa.tool_use_id == SEALED_TASK && sa.sealed),
+            "the sidecar still says the archive has it"
+        );
+        assert!(loaded.subagent_messages().contains_key(LIVE_TASK));
+    }
+
+    /// A file in the live dir that no cursor tracks is a foreign change only for
+    /// a transcript still being written: a sealed one has no file to disagree
+    /// with, so its stray neither voids the append nor survives the save that
+    /// finds it, beside whatever else wandered into the directory.
+    #[test]
+    fn a_stray_file_neither_voids_an_append_nor_outlives_its_row() {
+        let case = sealed_case();
+        let mut held = held_by_the_app(&case.session);
+        fs::write(sub_file_in(&case.sub_dir, SEALED_TASK), "resurrected").unwrap();
+        fs::write(sub_file_in(&case.sub_dir, "task-foreign"), "foreign").unwrap();
+
+        case.claim
+            .persist(&mut held)
+            .unwrap_or_else(|e| panic!("a stray file is no reason to refuse a save: {e}"));
+
+        assert!(
+            !sub_file_in(&case.sub_dir, SEALED_TASK).exists(),
+            "the seal's own stray went"
+        );
+        assert!(
+            !sub_file_in(&case.sub_dir, "task-foreign").exists(),
+            "and the file of a task the session has no row for either"
+        );
+        assert_eq!(
+            msg_line_count(&jsonl_path(&case.dir, case.session.id)),
+            2,
+            "the append went through on the log the seal left"
+        );
+        let loaded = TestSession::load_from(case.session.id, &case.dir).unwrap();
+        assert_eq!(
+            loaded.subagent_messages().len(),
+            1,
+            "only the live task reads back"
+        );
+    }
+
+    /// A fork renders what it can still show, and a sealed task shows nothing. The
+    /// row is the copy's and the archive's bytes stay in the archive, or every
+    /// fork of a session that retired a gigabyte would pay for it again.
+    #[test]
+    fn a_fork_takes_a_sealed_row_and_none_of_its_payload() {
+        const FORK_CWD: &str = "/project/fork";
+        let case = sealed_case();
+        let state = StateDir::from_path(case.dir.clone());
+        let mut loaded = TestSession::load_from(case.session.id, &case.dir).unwrap();
+        loaded.set_subagent_messages(SEALED_TASK.into(), vec![tool_message("sealed-call")]);
+
+        let fork_id = MakiId::generate();
+        let mut forked = loaded.fork(fork_id, FORK_CWD, &state).unwrap();
+
+        assert!(
+            !forked.subagent_messages().contains_key(SEALED_TASK),
+            "the payload stays where the archive put it"
+        );
+        assert!(
+            forked.subagent_messages().contains_key(LIVE_TASK),
+            "what the copy can still render comes along"
+        );
+        assert!(
+            forked
+                .subagents()
+                .iter()
+                .any(|sa| sa.tool_use_id == SEALED_TASK && sa.sealed),
+            "and so does the row saying why"
+        );
+
+        forked
+            .save_to(&claim_id(&case.dir, fork_id), &case.dir)
+            .unwrap();
+        let fork_subs = sub_dir_in(&case.dir, fork_id);
+        assert!(
+            !sub_file_in(&fork_subs, SEALED_TASK).exists(),
+            "the fork writes no live file for a sealed task"
+        );
+        assert!(sub_file_in(&fork_subs, LIVE_TASK).is_file());
+    }
+
+    /// The inline `sub_msg` record of a log from before the split speaks for a
+    /// transcript the way its file does, so a sealed row has to overrule it too:
+    /// the archive owns those bytes, and the rewrite that meets the copy leaves
+    /// neither it nor a file behind.
+    #[test]
+    fn a_sealed_row_outrules_an_inline_copy_of_its_transcript() {
+        let case = sealed_case();
+        let log = jsonl_path(&case.dir, case.session.id);
+        append_raw_sub_msg(&log, SEALED_TASK, tool_message("sealed-call"));
+
+        let mut loaded = TestSession::load_from(case.session.id, &case.dir).unwrap();
+        assert!(
+            loaded.subagent_messages().get(SEALED_TASK).is_none(),
+            "the inline copy stays as cold as the file it stands for"
+        );
+
+        drop(case.claim);
+        loaded
+            .save_to(&claim_for(&case.dir, &loaded), &case.dir)
+            .unwrap();
+        assert_eq!(
+            count_records(&log, SUB_TAG),
+            0,
+            "and the canonical write drops it"
+        );
+        assert!(
+            !sub_file_in(&case.sub_dir, SEALED_TASK).exists(),
+            "without writing the file the seal moved"
+        );
+    }
+
+    /// A task list mirrored back by an app that tracks its own tabs cannot know
+    /// the marker, and must not be trusted to clear it: the row would go live and
+    /// its payload would come back as a file.
+    #[test]
+    fn mirroring_the_task_list_back_keeps_a_row_sealed() {
+        let mut session: TestSession = Session::new("m", "/project");
+        session.set_subagents(vec![StoredSubagent {
+            sealed: true,
+            ..subagent_row(SEALED_TASK, "sealed")
+        }]);
+
+        session.set_subagents(vec![subagent_row(SEALED_TASK, "sealed")]);
+
+        assert!(
+            session.subagents()[0].sealed,
+            "the seal is storage's to know, not the caller's to restate"
+        );
+    }
+
+    #[test]
+    fn a_row_without_the_seal_marker_reads_as_live() {
+        let row: StoredSubagent =
+            serde_json::from_str(r#"{"tool_use_id":"t-1","name":"researcher"}"#).unwrap();
+        assert!(
+            !row.sealed,
+            "a row written before the marker is a live task"
+        );
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(
+            !json.contains("sealed"),
+            "and it costs no byte while it is one"
+        );
+
+        let sealed = StoredSubagent {
+            sealed: true,
+            ..row
+        };
+        let round: StoredSubagent =
+            serde_json::from_str(&serde_json::to_string(&sealed).unwrap()).unwrap();
+        assert!(round.sealed, "the marker survives a save and a load");
+    }
+
+    /// A log from before the split carries its transcripts and their outputs
+    /// inline, with the files nowhere in sight. It loads whole, the outputs stay
+    /// attributed to the subagent whose calls named them, and the first canonical
+    /// write moves them into the files and stops writing the inline copy.
+    #[test]
+    fn a_legacy_log_with_inline_transcripts_loads_and_splits() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(tool_message("main-1"));
+        session.set_subagent_messages("task-1".into(), vec![tool_message("call-1")]);
+        session.set_subagents(vec![subagent_row("task-1", "researcher")]);
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+        append_raw_sub_msg(&path, "task-1", tool_message("call-1"));
+        append_raw_out(&path, "call-1");
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(
+            loaded.subagent_messages()["task-1"].as_slice(),
+            [tool_message("call-1")].as_slice(),
+            "the inline transcript loads"
+        );
+        assert!(
+            loaded.tool_outputs().contains_key("call-1"),
+            "and so does the output of the call it names"
+        );
+
+        let mut reloaded = loaded;
+        reloaded.save_to(&claim_for(dir, &reloaded), dir).unwrap();
+        let sub_file = sub_file_in(&sub_dir_in(dir, session.id), "task-1");
+        assert_eq!(count_records(&path, SUB_TAG), 0, "the inline copy is gone");
+        assert_eq!(count_records(&sub_file, MSG_TAG), 1, "the file took it");
+        assert_eq!(out_ids(&sub_file), ["call-1"], "with its output");
+        assert_eq!(
+            out_ids(&path),
+            Vec::<String>::new(),
+            "the log keeps neither"
+        );
+
+        let again = TestSession::load_from(session.id, dir).unwrap();
+        assert_same_session(&again, &reloaded);
+    }
+
+    /// A transcript the session itself dropped leaves with its file: a file nobody
+    /// claims would resurrect the task on the next load, and nothing sealed a
+    /// window here, so there is no cold storage to move it to.
+    #[test]
+    fn a_dropped_transcript_loses_its_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages("sub-1".into(), vec![user_message("gone")]);
+        session.set_subagent_messages("sub-2".into(), vec![user_message("kept")]);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let sub_dir = sub_dir_in(dir, session.id);
+
+        session.remove_subagent("sub-1");
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert!(!sub_file_in(&sub_dir, "sub-1").exists());
+        assert!(sub_file_in(&sub_dir, "sub-2").exists());
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.subagent_messages().len(), 1);
+        assert_eq!(
+            loaded.subagents().len(),
+            1,
+            "only a file that is left indexes a row"
+        );
+        assert_eq!(loaded.subagents()[0].tool_use_id, "sub-2");
+    }
+
+    /// An output record starts with this, in the session log and in a
+    /// transcript file alike.
+    const OUT_TAG: &str = r#"{"t":"out""#;
+
+    /// The `id` of every output record in a file, in write order.
+    fn out_ids(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let record: Value = serde_json::from_str(line).ok()?;
+                (record["t"] == "out").then(|| record["id"].as_str().unwrap().to_owned())
+            })
+            .collect()
+    }
+
+    /// An inline `sub_msg` record, as a build from before the split wrote them.
+    fn append_raw_sub_msg(path: &Path, sub: &str, message: Value) {
+        let line =
+            serde_json::to_string(&json!({"t": "sub_msg", "sub": sub, "d": message})).unwrap();
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+
+    /// An output record appended as some other build would have written it: the
+    /// kind that outlives the turn it belonged to.
+    fn append_raw_out(path: &Path, id: &str) {
+        let line = serde_json::to_string(&json!({"t": "out", "id": id, "d": "ghost"})).unwrap();
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+
+    /// A session whose main transcript calls `main-1` and whose subagent
+    /// `task-1` calls `call-1`, with one output in each scope.
+    fn session_with_two_scopes() -> TestSession {
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(tool_message("main-1"));
+        session.set_subagent_messages("task-1".into(), vec![tool_message("call-1")]);
+        session.insert_tool_output("main-1".into(), None, Arc::new(Value::from("main-out")));
+        session.insert_tool_output(
+            "call-1".into(),
+            Some("task-1"),
+            Arc::new(Value::from("sub-out")),
+        );
+        session
+    }
+
+    /// A tool output goes to the file of the transcript that references it, so
+    /// the main log stops growing with a subagent's work.
+    #[test]
+    fn each_scope_keeps_the_outputs_of_its_own_calls() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert_eq!(out_ids(&jsonl_path(dir, session.id)), ["main-1"]);
+        assert_eq!(
+            out_ids(&sub_file_in(&sub_dir_in(dir, session.id), "task-1")),
+            ["call-1"],
+            "a subagent's output is its own file's byte"
+        );
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(
+            loaded.tool_outputs()["call-1"].as_ref(),
+            &Value::from("sub-out")
+        );
+        assert_eq!(
+            loaded.tool_owners,
+            HashMap::from([("call-1".to_owned(), "task-1".to_owned())]),
+            "a load derives ownership from the file the record was read out of"
+        );
+    }
+
+    /// A build that predates the split appended a task's turns inline even once
+    /// the files had them, so the inline copy can be the file plus a tail. Where
+    /// one list is the prefix of the other the longer one is kept, and the next
+    /// canonical write puts that tail where the files live. A divergence stays
+    /// the file's own history, which is what
+    /// [`the_sub_file_overrides_the_inline_copy_of_the_same_subagent`] covers.
+    #[test]
+    fn an_inline_tail_longer_than_the_file_survives_the_load() {
+        const SUB: &str = "tool-1";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        session.set_subagent_messages(SUB.into(), vec![user_message("first")]);
+        let claim = claim_for(dir, &session);
+        claim.persist(&mut session).unwrap();
+        drop(claim);
+
+        let path = jsonl_path(dir, session.id);
+        append_raw_sub_msg(&path, SUB, user_message("first"));
+        append_raw_sub_msg(&path, SUB, user_message("second"));
+
+        let mut loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(
+            loaded.subagent_messages()[SUB].len(),
+            2,
+            "a shorter file may not swallow a longer inline transcript"
+        );
+
+        loaded.save_to(&claim_for(dir, &loaded), dir).unwrap();
+        let file = sub_file_in(&sub_dir_in(dir, session.id), SUB);
+        assert_eq!(
+            count_records(&file, MSG_TAG),
+            2,
+            "and the write that follows persists the tail it kept"
+        );
+        let reloaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(reloaded.subagent_messages()[SUB].len(), 2);
+    }
+
+    /// The first transcript of a session mints `data/<id>/subagents/` on the
+    /// append path too, which is the create that gets its directory synced.
+    #[test]
+    fn a_transcript_that_only_arrives_on_an_append_mints_its_directory() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hi"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let sub_dir = sub_dir_in(dir, session.id);
+        assert!(!sub_dir.exists(), "no transcript, no directory");
+
+        session.set_subagent_messages("tool-1".into(), vec![user_message("plugin work")]);
+        log.append(&claim_for(dir, &session), &session).unwrap();
+
+        assert_eq!(
+            count_records(&sub_file_in(&sub_dir, "tool-1"), MSG_TAG),
+            1,
+            "the append minted the directory and the file in it"
+        );
+    }
+
+    /// The short circuit in `write_sub_files` may only skip reading a file that
+    /// is not the length of these bytes. A same-length file holding other bytes
+    /// still has to be caught, or the session keeps a transcript its files
+    /// cannot show.
+    #[test]
+    fn a_subagent_file_of_the_same_length_is_still_compared() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        let claim = claim_for(dir, &session);
+        session.save_to(&claim, dir).unwrap();
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "task-1");
+        let original = fs::read_to_string(&file).unwrap();
+        let tampered = original.replace("call-1", "call-2");
+        assert_eq!(
+            tampered.len(),
+            original.len(),
+            "the stand-in has to be the same length to test the short circuit"
+        );
+        fs::write(&file, &tampered).unwrap();
+
+        session.save_to(&claim, dir).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            original,
+            "the session's own bytes replaced the lookalike"
+        );
+    }
+
+    /// An uppercase id must not share a file with its lowercase twin (a
+    /// case-insensitive filesystem would merge the two transcripts), and an
+    /// escaped id still decodes to itself.
+    #[test_case("TaskA", "taska" ; "differs_only_in_case")]
+    #[test_case("toolu_bdrk_01AbCdEf", "toolu_bdrk_01abcdef" ; "anthropic_mixed_case")]
+    fn two_ids_that_differ_only_in_case_keep_separate_files(a: &str, b: &str) {
+        for id in [a, b] {
+            let name = sub_file_name(id);
+            assert!(
+                !name.chars().any(|c| c.is_ascii_uppercase()),
+                "a name with a case in it is one name to a case-insensitive filesystem"
+            );
+            let stem = Path::new(&name)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(sub_id_of_stem(&stem), id, "an escaped id still round trips");
+        }
+        assert_ne!(sub_file_name(a), sub_file_name(b));
+    }
+
+    /// A literal `%` id must not be mistaken for an encoded one, or two ids would
+    /// share a file and one transcript would be silently rewritten by the other.
+    #[test_case("%41" ; "percent_then_hex")]
+    #[test_case("%zz" ; "percent_then_not_hex")]
+    fn an_id_that_looks_escaped_still_round_trips(id: &str) {
+        let stem = Path::new(&sub_file_name(id))
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(sub_id_of_stem(&stem), id);
+        assert_ne!(
+            sub_file_name(id),
+            sub_file_name("A"),
+            "and it is not A's file"
+        );
+    }
+
+    /// An id long enough to outgrow the file-name cap gets a hashed tail instead
+    /// of a name no filesystem takes, which would fail every later save of the
+    /// session. The capped name stands for itself, which is enough: a row keys
+    /// its transcript by the id the sidecar holds.
+    #[test]
+    fn an_over_long_id_gets_a_capped_and_injective_name() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let long = format!("toolu_{}", "a".repeat(300));
+        let twin = format!("toolu_{}", "a".repeat(299));
+        let (name, twin_name) = (sub_file_name(&long), sub_file_name(&twin));
+        let stem = Path::new(&name)
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        assert!(
+            stem.len() <= MAX_SUB_STEM,
+            "a capped name is what stays under the filesystem's own limit"
+        );
+        assert_ne!(
+            name, twin_name,
+            "the hash tells two ids sharing the head apart"
+        );
+        assert_eq!(sub_id_of_stem(&stem), stem, "a capped name is its own id");
+
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(tool_message(&long));
+        session.set_subagent_messages(long.clone(), vec![tool_message("deep-call")]);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(sub_dir_in(dir, session.id).join(&name))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "the transcript reaches the file the capped name spells"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(
+            loaded.subagent_messages().contains_key(stem.as_str()),
+            "and reads back under the name it was stored by"
+        );
+    }
+
+    /// The append path routes the same way, without waiting for a rewrite: a
+    /// long subagent run must never park its outputs in the main log.
+    #[test]
+    fn an_appended_output_lands_in_the_file_of_its_own_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(tool_message("main-1"));
+        session.set_subagent_messages("task-1".into(), vec![tool_message("call-1")]);
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let log_path = jsonl_path(dir, session.id);
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "task-1");
+
+        session.insert_tool_output("main-1".into(), None, Arc::new(Value::from("main-out")));
+        session.insert_tool_output(
+            "call-1".into(),
+            Some("task-1"),
+            Arc::new(Value::from("sub-out")),
+        );
+        log.append(&claim_for(dir, &session), &session).unwrap();
+
+        assert_eq!(out_ids(&log_path), ["main-1"]);
+        assert_eq!(out_ids(&file), ["call-1"]);
+        assert_eq!(count_records(&file, MSG_TAG), 1, "one msg line");
+        assert_eq!(count_records(&file, OUT_TAG), 1, "then one out line");
+    }
+
+    /// An output no message of the same file names is nothing to render: the
+    /// turn it belonged to is gone, so a load leaves it out of either scope.
+    #[test]
+    fn a_load_drops_an_output_no_message_in_its_own_file_names() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        append_raw_out(&jsonl_path(dir, session.id), "ghost-main");
+        append_raw_out(
+            &sub_file_in(&sub_dir_in(dir, session.id), "task-1"),
+            "ghost-sub",
+        );
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        let mut ids: Vec<&String> = loaded.tool_outputs().keys().collect();
+        ids.sort();
+        assert_eq!(ids, ["call-1", "main-1"]);
+        assert_eq!(loaded.subagent_messages["task-1"].len(), 1, "no msg lost");
+    }
+
+    /// A render copy no message names is nothing to render, so a canonical write
+    /// leaves it out of the file whoever's map still holds it for (an output
+    /// whose call is still running has no message naming it yet).
+    #[test]
+    fn a_canonical_write_omits_an_unreferenced_main_output() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        session.insert_tool_output("gone".into(), None, Arc::new(Value::from("dead")));
+
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert!(session.tool_outputs().contains_key("gone"));
+        assert_eq!(out_ids(&jsonl_path(dir, session.id)), ["main-1"]);
+        assert!(
+            !TestSession::load_from(session.id, dir)
+                .unwrap()
+                .tool_outputs()
+                .contains_key("gone")
+        );
+    }
+
+    /// A subagent that compacted replaces its transcript, which mints the
+    /// rewrite that rewrites that transcript's own file: an output of a call the
+    /// new copy no longer names leaves with the line that named it, and the map
+    /// keeps it so the UI can still render what the task did.
+    #[test]
+    fn a_replaced_transcript_leaves_its_dropped_outputs_on_disk() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(tool_message("task-1"));
+        session.set_subagent_messages(
+            "task-1".into(),
+            vec![tool_message("gone"), tool_message("kept")],
+        );
+        session.insert_tool_output(
+            "gone".into(),
+            Some("task-1"),
+            Arc::new(Value::from("out-a")),
+        );
+        session.insert_tool_output(
+            "kept".into(),
+            Some("task-1"),
+            Arc::new(Value::from("out-b")),
+        );
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "task-1");
+        assert_eq!(out_ids(&file), ["gone", "kept"]);
+
+        session.set_subagent_messages("task-1".into(), vec![tool_message("kept")]);
+        assert!(
+            session.tool_outputs().contains_key("gone"),
+            "the map keeps it for the rest of the session"
+        );
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert_eq!(out_ids(&file), ["kept"]);
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(!loaded.tool_outputs().contains_key("gone"));
+        assert!(loaded.tool_outputs().contains_key("kept"));
+    }
+
+    /// Removing a task takes its outputs with its file, since they were never
+    /// the main log's bytes to hold.
+    #[test]
+    fn removing_a_task_takes_its_outputs_with_the_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "task-1");
+        assert!(file.exists());
+
+        session.remove_subagent("task-1");
+        assert!(
+            session.tool_outputs().contains_key("call-1"),
+            "mid-run the UI can still render the task it just hid"
+        );
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert!(!file.exists(), "its outputs were bytes of that file");
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert!(!loaded.tool_outputs().contains_key("call-1"));
+        assert!(
+            loaded.tool_outputs().contains_key("main-1"),
+            "the main transcript still names that call"
+        );
+    }
+
+    /// A fork of a live session carries the outputs of both scopes: the main
+    /// one inline in its own log, the subagent's into the files its first
+    /// canonical write mints under the new id.
+    #[test]
+    fn a_fork_carries_the_outputs_of_both_scopes() {
+        const FORK_CWD: &str = "/project/fork";
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let state = StateDir::from_path(dir.to_path_buf());
+        let mut session = session_with_two_scopes();
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let fork_id = MakiId::generate();
+        let mut forked = session.fork(fork_id, FORK_CWD, &state).unwrap();
+        forked.save_to(&claim_id(dir, fork_id), dir).unwrap();
+
+        assert_eq!(out_ids(&jsonl_path(dir, fork_id)), ["main-1"]);
+        assert_eq!(
+            out_ids(&sub_file_in(&sub_dir_in(dir, fork_id), "task-1")),
+            ["call-1"],
+            "the fork's own file holds the subagent's output"
+        );
+        let loaded = TestSession::load_from(fork_id, dir).unwrap();
+        assert_eq!(
+            loaded.tool_outputs()["main-1"].as_ref(),
+            &Value::from("main-out")
+        );
+        assert_eq!(
+            loaded.tool_outputs()["call-1"].as_ref(),
+            &Value::from("sub-out")
+        );
+        assert_eq!(loaded.tool_owners["call-1"], "task-1");
+    }
+
+    /// Outputs are the records a subagent's work grows, so a transcript file
+    /// somebody cut short cannot take an append: its length no longer matches
+    /// the cursor. The rewrite that follows writes the outputs back from the
+    /// map, which is why no mid-run delete was ever needed.
+    #[test]
+    fn a_shrunken_sub_file_diverges_the_log_and_its_outputs_come_back() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        let file = sub_file_in(&sub_dir_in(dir, session.id), "task-1");
+        let msgs_len = fs::read_to_string(&file)
+            .unwrap()
+            .find('\n')
+            .map(|nl| nl + 1)
+            .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(msgs_len as u64)
+            .unwrap();
+
+        assert!(matches!(
+            log.append(&claim_for(dir, &session), &session),
+            Err(SessionError::LogDiverged {
+                reason: SUBFILES_CHANGED_UNDERNEATH
+            })
+        ));
+        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap());
+        assert_eq!(out_ids(&file), ["call-1"]);
+    }
+
+    /// The belt for a map that shrank under a cursor: outputs count per scope
+    /// now, so a record that belonged to a transcript file is caught by that
+    /// file's own set and not by the main log's.
+    #[test]
+    fn a_shrunken_output_map_diverges_the_log_in_the_scope_that_holds_the_record() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = session_with_two_scopes();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+
+        session.tool_outputs.retain(|id, _| id != "call-1");
+        assert!(matches!(
+            log.append(&claim_for(dir, &session), &session),
+            Err(SessionError::LogDiverged {
+                reason: CURSOR_AHEAD
+            })
+        ));
+
+        let mut session = session_with_two_scopes();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        session.tool_outputs.retain(|id, _| id != "main-1");
+        assert!(matches!(
+            log.append(&claim_for(dir, &session), &session),
+            Err(SessionError::LogDiverged {
+                reason: CURSOR_AHEAD
+            })
+        ));
+    }
+
+    #[test]
+    fn delete_sweeps_the_subagent_files() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("first"));
+        session.set_subagent_messages("sub-1".into(), vec![user_message("sub")]);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let sub_dir = sub_dir_in(dir, session.id);
+        assert!(sub_file_in(&sub_dir, "sub-1").exists());
+
+        TestSession::delete_from(&claim_id(dir, session.id), dir).unwrap();
+
+        assert!(!sub_dir.exists());
+    }
+
+    #[test_case("toolu_01ABCdef" ; "alnum")]
+    #[test_case("session-abc_1" ; "dash_and_underscore")]
+    #[test_case("tool/with space" ; "escaped_whole")]
+    fn a_subagent_id_round_trips_through_its_file_name(id: &str) {
+        let name = sub_file_name(id);
+        assert!(
+            !name.contains(std::path::MAIN_SEPARATOR),
+            "an id can never name a path outside the task dir"
+        );
+        let stem = Path::new(&name).file_stem().unwrap().to_str().unwrap();
+        assert_eq!(sub_id_of_stem(stem), id);
     }
 
     #[test]
@@ -4031,10 +8812,10 @@ mod tests {
         // would stamp both sessions with the same wall-clock second.
         let mut older: TestSession = Session::new("m", "/project-a");
         older.updated_at = 100;
-        SessionLog::rewrite(dir, &claim_for(dir, &older), &older).unwrap();
+        SessionLog::rewrite(dir, &claim_for(dir, &older), &mut older).unwrap();
         let mut newer: TestSession = Session::new("m", "/project-b");
         newer.updated_at = 200;
-        SessionLog::rewrite(dir, &claim_for(dir, &newer), &newer).unwrap();
+        SessionLog::rewrite(dir, &claim_for(dir, &newer), &mut newer).unwrap();
 
         let list = TestSession::list_all_in(dir).unwrap();
         assert_eq!(list.len(), 2);
@@ -4085,9 +8866,9 @@ mod tests {
         let dir = tmp.path();
         let mut s1: TestSession = Session::new("m", "/project");
         s1.push_message(user_message("hi"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &s1), &s1).unwrap();
-        let s2: TestSession = Session::new("m", "/project");
-        SessionLog::rewrite(dir, &claim_for(dir, &s2), &s2).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &s1), &mut s1).unwrap();
+        let mut s2: TestSession = Session::new("m", "/project");
+        SessionLog::rewrite(dir, &claim_for(dir, &s2), &mut s2).unwrap();
         TestSession::list_in("/project", dir).unwrap();
 
         s1.title = "renamed".into();
@@ -4109,7 +8890,7 @@ mod tests {
         let dir = tmp.path();
         let mut s: TestSession = Session::new("m", "/project");
         s.push_message(user_message("hi"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &s), &s).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &s), &mut s).unwrap();
         s.title = "line one\n\n\tline two".into();
         log.append(&claim_for(dir, &s), &s).unwrap();
 
@@ -4428,12 +9209,12 @@ mod tests {
         let mut session: TestSession = Session::new("m", "/project");
         let claim = claim_for(dir, &session);
         session.push_message(user_message("first"));
-        claim.persist(&session).unwrap();
+        claim.persist(&mut session).unwrap();
         session.push_message(user_message("second"));
         session.save_to(&claim, dir).unwrap();
 
         session.push_message(user_message("third"));
-        claim.persist(&session).unwrap();
+        claim.persist(&mut session).unwrap();
 
         assert_eq!(
             TestSession::load_from(session.id, dir).unwrap().messages(),
@@ -4484,7 +9265,7 @@ mod tests {
         let legacy_jsonl = dir.join(format!("{LEGACY_HEX_ID}.jsonl"));
         write_legacy_jsonl(&legacy_jsonl, &session);
 
-        let _log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let _log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
         assert!(!legacy_jsonl.exists());
         assert!(jsonl_path(dir, id).exists());
@@ -4644,7 +9425,7 @@ mod tests {
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("first"));
-        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap());
+        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap());
 
         let path = jsonl_path(dir, session.id);
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
@@ -4652,7 +9433,7 @@ mod tests {
         drop(file);
 
         session.push_message(assistant_message("reply"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
         session.push_message(user_message("second"));
         log.append(&claim_for(dir, &session), &session).unwrap();
         drop(log);
@@ -4810,10 +9591,13 @@ mod tests {
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("first"));
-        session
-            .tool_outputs
-            .insert("t1".into(), Arc::new(serde_json::json!({"result": "ok"})));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        session.push_message(tool_message("t1"));
+        session.insert_tool_output(
+            "t1".into(),
+            None,
+            Arc::new(serde_json::json!({"result": "ok"})),
+        );
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
         log.append(&claim_for(dir, &session), &session).unwrap();
 
         let path = jsonl_path(dir, session.id);
@@ -4823,7 +9607,7 @@ mod tests {
         append_raw_msg(&path, user_message("second"));
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
-        assert_eq!(loaded.messages().len(), 2);
+        assert_eq!(loaded.messages().len(), 3);
         assert!(loaded.tool_outputs().contains_key("t1"));
     }
 
@@ -4887,7 +9671,7 @@ mod tests {
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("first"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
         session.title = "v1".into();
         session.push_message(assistant_message("reply"));
@@ -4916,22 +9700,39 @@ mod tests {
         assert_eq!(list[0].title, DEFAULT_TITLE);
     }
 
+    /// The fallback scan of an inline meta record, for the sessions a legacy
+    /// build wrote: it has to grow its tail until the whole record fits.
     #[test]
-    fn scan_handles_large_meta_record() {
+    fn scan_grows_its_tail_around_a_large_inline_meta() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("msg"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
-
         session.title = "big-meta".into();
         session.meta.input_draft = Some("x".repeat(TAIL_BUF as usize * 2));
-        session.push_message(assistant_message("reply"));
-        log.append(&claim_for(dir, &session), &session).unwrap();
+        write_legacy_jsonl(&jsonl_path(dir, session.id), &session);
 
         let list = TestSession::list_in("/project", dir).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "big-meta");
+    }
+
+    /// A meta-only save rewrites no byte of the log, so the scan cache has to
+    /// watch the sidecar too or the picker keeps showing the old title.
+    #[test]
+    fn scan_notices_a_title_that_only_moved_the_meta_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("msg"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
+        TestSession::list_in("/project", dir).unwrap();
+
+        session.title = "renamed".into();
+        log.append(&claim_for(dir, &session), &session).unwrap();
+
+        let list = TestSession::list_in("/project", dir).unwrap();
+        assert_eq!(list[0].title, "renamed");
     }
 
     // -- The log never guesses --
@@ -4970,7 +9771,7 @@ mod tests {
 
     /// What the storage writer does: append while the epoch holds, rewrite the
     /// whole file otherwise.
-    fn write_through(log: &mut SessionLog, dir: &Path, session: &TestSession) {
+    fn write_through(log: &mut SessionLog, dir: &Path, session: &mut TestSession) {
         let claim = claim_for(dir, session);
         match log.append(&claim, session) {
             Err(SessionError::LogDiverged { .. }) => {
@@ -4980,10 +9781,36 @@ mod tests {
         }
     }
 
+    /// The outputs a reload can hand back: a record only survives where a
+    /// message of the same file names its call, which is what the write and the
+    /// load both filter by. The map keeps more than that on purpose, so the UI
+    /// can still render a turn a rewind hid.
+    fn storable_outputs(session: &TestSession) -> HashMap<String, Arc<Value>> {
+        session
+            .tool_outputs
+            .iter()
+            .filter(|(id, _)| {
+                let transcripts: &[Value] = match session.tool_owners.get(*id) {
+                    Some(sub) => session.subagent_messages.get(sub).map_or(&[], |msgs| msgs),
+                    None => &session.messages,
+                };
+                transcripts
+                    .iter()
+                    .flat_map(|m| m.tool_use_ids())
+                    .any(|named| &named == *id)
+            })
+            .map(|(id, output)| (id.clone(), Arc::clone(output)))
+            .collect()
+    }
+
     #[track_caller]
     fn assert_same_session(loaded: &TestSession, expected: &TestSession) {
         assert_eq!(loaded.messages(), expected.messages(), "messages");
-        assert_eq!(loaded.tool_outputs(), expected.tool_outputs(), "outputs");
+        assert_eq!(
+            loaded.tool_outputs(),
+            &storable_outputs(expected),
+            "outputs"
+        );
         assert_eq!(
             loaded.subagent_messages(),
             expected.subagent_messages(),
@@ -5003,13 +9830,24 @@ mod tests {
                 session.push_message(tool_message(&slot));
                 session.push_message(assistant_message("reply"));
             }
-            2 => session.insert_tool_output(slot, Arc::new(Value::from(format!("out-{step}")))),
+            2 => {
+                session.insert_tool_output(slot, None, Arc::new(Value::from(format!("out-{step}"))))
+            }
             3 => {
+                // A transcript that names calls of its own, with an output per
+                // call, so sub-scope records get routed, filtered and replaced.
                 let len = rng.below(4) as usize;
-                let msgs = (0..len)
-                    .map(|i| user_message(&format!("sub-{i}")))
+                let msgs: Vec<Value> = (0..len)
+                    .map(|i| tool_message(&format!("{slot}-s{i}")))
                     .collect();
-                session.set_subagent_messages(slot, msgs, no_tool_ids);
+                session.set_subagent_messages(slot.clone(), msgs);
+                for i in 0..len {
+                    session.insert_tool_output(
+                        format!("{slot}-s{i}"),
+                        Some(slot.as_str()),
+                        Arc::new(Value::from(format!("out-{step}"))),
+                    );
+                }
             }
             4 => {
                 let len = session.messages().len();
@@ -5042,7 +9880,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
         let mut rng = Rng(PROPERTY_SEED);
 
         for step in 0..PROPERTY_STEPS {
@@ -5062,9 +9900,9 @@ mod tests {
                     .set_len(len / 2)
                     .unwrap();
             }
-            write_through(&mut log, dir, &session);
+            write_through(&mut log, dir, &mut session);
         }
-        write_through(&mut log, dir, &session);
+        write_through(&mut log, dir, &mut session);
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);
@@ -5076,7 +9914,7 @@ mod tests {
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("hello"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
 
         let path = jsonl_path(dir, session.id);
         OpenOptions::new()
@@ -5091,7 +9929,7 @@ mod tests {
             log.append(&claim_for(dir, &session), &session),
             Err(SessionError::LogDiverged { .. }),
         ));
-        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap());
+        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap());
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);
@@ -5181,7 +10019,7 @@ mod tests {
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("a"));
         session.push_message(assistant_message("b"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &mut session).unwrap();
         let (revision, updated_at, epoch) = (session.revision(), session.updated_at, session.epoch);
 
         session.set_title(session.title.clone());
@@ -5216,7 +10054,9 @@ mod tests {
             no_tool_ids,
         );
 
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log =
+            SessionLog::rewrite(dir, &claim_for(dir, &session), Arc::make_mut(&mut session))
+                .unwrap();
         for step in 0..3 {
             Arc::make_mut(&mut produced.messages).push(assistant_message(&format!("reply-{step}")));
             Session::checkpoint(
@@ -5242,14 +10082,14 @@ mod tests {
         let dir = tmp.path();
         let mut base: TestSession = Session::new("m", "/project");
         base.push_message(user_message("a"));
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &base), &base).unwrap();
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &base), &mut base).unwrap();
 
         let mut session = Arc::new(base);
         let held = Arc::clone(&session);
         let live = Arc::make_mut(&mut session);
-        live.push_message(assistant_message("b"));
-        live.insert_tool_output("t1".into(), Arc::new(Value::from("out")));
-        live.set_subagent_messages("s1".into(), vec![user_message("sub")], no_tool_ids);
+        live.push_message(tool_message("t1"));
+        live.insert_tool_output("t1".into(), None, Arc::new(Value::from("out")));
+        live.set_subagent_messages("s1".into(), vec![user_message("sub")]);
 
         log.append(&claim_for(dir, &session), &session).unwrap();
 
@@ -5281,12 +10121,14 @@ mod tests {
             Value::Null,
             no_tool_ids,
         );
-        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let mut log =
+            SessionLog::rewrite(dir, &claim_for(dir, &session), Arc::make_mut(&mut session))
+                .unwrap();
 
         let live = Arc::make_mut(&mut session);
         live.truncate_messages(1);
         live.push_message(user_message("d"));
-        write_through(&mut log, dir, &session);
+        write_through(&mut log, dir, Arc::make_mut(&mut session));
 
         Session::checkpoint(
             &mut session,
@@ -5306,7 +10148,10 @@ mod tests {
             size_before,
             "a refused append must not have written half of itself"
         );
-        drop(SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap());
+        drop(
+            SessionLog::rewrite(dir, &claim_for(dir, &session), Arc::make_mut(&mut session))
+                .unwrap(),
+        );
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);

@@ -860,9 +860,14 @@ pub enum AgentEvent {
         kind: SteerKind,
         text: String,
     },
+    /// A subagent's transcript, handed to whoever owns its tab. `done` says the
+    /// run is over: a plugin task instead hands its history over after every
+    /// prompt, so a snapshot alone must not close the transcript it arrives on.
     SubagentHistory {
         tool_use_id: String,
         messages: Vec<Message>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        done: bool,
     },
     ToolSnapshot {
         id: String,

@@ -1,5 +1,6 @@
 use super::mouse::FLASH_COPIED;
 use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX};
+use super::session_state::rules_to_stored;
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
@@ -50,7 +51,7 @@ use maki_config::{
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
-    probed_event_handle, runtime, set_mode,
+    probed_event_handle, runtime, set_mode, wait_reply,
 };
 use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
@@ -67,8 +68,8 @@ use maki_providers::{
 use maki_storage::id::MakiId;
 use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
-    SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking, StoredTokenUsage,
-    StoredWriters, THINKING_ADAPTIVE, ThinkingParseError,
+    SESSIONS_DIR, SealedBy, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
+    StoredTokenUsage, StoredWriters, THINKING_ADAPTIVE, ThinkingParseError, sub_transcript_path,
 };
 use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use ratatui::Terminal;
@@ -2490,6 +2491,7 @@ fn monitor_history(messages: Vec<Message>) -> AgentEvent {
     AgentEvent::SubagentHistory {
         tool_use_id: MONITOR_ID.into(),
         messages,
+        done: false,
     }
 }
 
@@ -2851,6 +2853,7 @@ pub(crate) fn close_subagent_transcript(app: &mut App, id: &str) {
     app.update(agent_msg(AgentEvent::SubagentHistory {
         tool_use_id: id.into(),
         messages: vec![],
+        done: true,
     }));
 }
 
@@ -5002,6 +5005,17 @@ fn drain_writer(app: App, writer: Arc<StorageWriter>) {
     assert!(unsaved.is_empty(), "{ALL_LANDED}");
 }
 
+/// Runs the writer down to here without ending it: its queue is FIFO, so a probe
+/// posted now lands after every write queued before it. What a test of a rewind
+/// needs, since a rewind now queues its disk work instead of paying for it.
+fn writer_caught_up(writer: &StorageWriter) {
+    let (done_tx, done_rx) = oneshot::channel();
+    writer.persist(move |_| {
+        let _ = done_tx.send(());
+    });
+    wait_reply(done_rx, WRITER_DRAIN_TIMEOUT).expect("the writer never reached the probe");
+}
+
 #[test]
 fn reload_persists_session_with_content_to_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
@@ -5629,11 +5643,14 @@ fn seed_rewind_session(session: &mut AppSession) {
     ]);
     session.insert_tool_output(
         "tool-1".into(),
+        None,
         Arc::new(ToolOutput::Plain("output".into())),
     );
 }
 
 const RESTART_EXPECTED: &str = "a rewind must respawn the agent on the truncated history";
+/// What a rewind to [`rewind_to_second_turn`] leaves behind: the first turn's pair.
+const REWOUND_MESSAGES: usize = 2;
 
 fn rewind_to_second_turn() -> RewindEntry {
     rewind_to_prompt("second prompt")
@@ -5734,7 +5751,10 @@ fn rewind_to_first_turn_clears_everything() {
     let actions = app.rewind_to(entry);
 
     assert!(app.state.session.messages().is_empty());
-    assert!(!app.state.session.tool_outputs().contains_key("tool-1"));
+    assert!(
+        !app.state.session.tool_outputs().contains_key("tool-1"),
+        "the call the rewind cut left the map with it, so no later append writes it back"
+    );
     assert_eq!(app.state.token_usage.input, 500);
     assert_eq!(app.state.token_usage.output, 200);
     assert_eq!(app.state.context_size, 0);
@@ -8134,6 +8154,28 @@ fn deleting_a_session_rule_persists_without_it() {
     assert!(loaded.meta.session_rules.is_empty());
 }
 
+/// The other direction of that round trip. An answer the user gave has to be
+/// where the next load looks for it, which is the session's own grant file: the
+/// snapshot the writer was handed no longer carries either field.
+#[test]
+fn a_granted_session_rule_persists_with_it() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    app.state
+        .session_mut()
+        .push_message(Message::user("hello".into()));
+    let rule = session_rule();
+    app.permissions.load_session_rules(vec![rule.clone()]);
+    app.permissions.set_session_yolo(Some(true));
+    let id = app.state.session.id;
+    app.checkpoint_now();
+    drain_writer(app, writer);
+
+    let loaded = AppSession::load(id, &dir).unwrap();
+
+    assert_eq!(loaded.meta.session_rules, rules_to_stored(&[rule]));
+    assert_eq!(loaded.meta.yolo, Some(true));
+}
+
 /// An "always" answer saves the rule in the file *and* for the session, and a
 /// reload hands the session over with its rules, so a viewer that removed only
 /// the file entry would leave the rule in force. Other tabs carry their own
@@ -10257,10 +10299,16 @@ fn workflow_toggle_flows_into_agent_input() {
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_OFF_MSG));
 }
 
-/// Workflow sessions have synthetic ids that no ToolDone matches, so
-/// SubagentHistory is what finishes their chat.
+/// Workflow sessions have synthetic ids that no ToolDone matches, so the close
+/// of their transcript finishes their chat. A plugin task hands the same
+/// history over after every prompt, and that has to store without closing.
 #[test]
-fn subagent_history_finishes_workflow_chat() {
+fn subagent_history_closes_a_workflow_chat_only_when_done() {
+    let transcript = |done| AgentEvent::SubagentHistory {
+        tool_use_id: "session-abc".into(),
+        messages: vec![Message::user("step".into())],
+        done,
+    };
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
@@ -10272,13 +10320,18 @@ fn subagent_history_finishes_workflow_chat() {
     assert_eq!(app.chats.len(), 2);
     assert!(!app.chats[1].is_finished());
 
-    app.update(agent_msg_with_run_id(
-        AgentEvent::SubagentHistory {
-            tool_use_id: "session-abc".into(),
-            messages: vec![],
-        },
+    app.update(agent_msg_with_run_id(transcript(false), 1));
+    assert!(
+        !app.chats[1].is_finished(),
+        "a per-prompt snapshot is not a close"
+    );
+    assert_eq!(
+        app.state.session.subagent_messages()["session-abc"].len(),
         1,
-    ));
+        "but the snapshot is stored all the same"
+    );
+
+    app.update(agent_msg_with_run_id(transcript(true), 1));
     assert!(app.chats[1].is_finished());
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
@@ -11930,6 +11983,43 @@ fn checkpoint_after_rewind_persists_the_truncated_history() {
     assert_eq!(AppSession::load(id, &dir).unwrap().messages().len(), 1);
 }
 
+/// A rewind of a session that is on disk is the whole rewind still: the transcript
+/// moves on the UI thread so the screen answers at once, and the writer takes the
+/// log down to the same place, parking the window the cut dropped.
+#[test]
+fn a_rewind_of_a_flushed_session_parks_the_window_on_the_writer() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    seed_rewind_session(app.state.session_mut());
+    app.checkpoint();
+    writer_caught_up(&writer);
+    let id = app.state.session.id;
+
+    app.rewind_to(rewind_to_second_turn());
+    app.checkpoint();
+    assert_eq!(
+        app.state.session.messages().len(),
+        REWOUND_MESSAGES,
+        "the cut does not wait for the disk"
+    );
+    drain_writer(app, writer);
+
+    assert_eq!(
+        AppSession::load(id, &dir).unwrap().messages().len(),
+        REWOUND_MESSAGES
+    );
+    let windows = AppSession::archive_windows(id, &dir);
+    assert_eq!(
+        windows.len(),
+        1,
+        "the turns the cut dropped went to cold storage"
+    );
+    assert_eq!(
+        windows[0].sealed_by,
+        SealedBy::Rewind,
+        "and say a rewind sealed them"
+    );
+}
+
 #[test]
 fn reset_session_never_writes_the_old_conversation_under_the_new_id() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
@@ -12338,6 +12428,15 @@ fn two_tool_results_checkpointed_separately_both_reach_disk() {
     app.run_id = 1;
 
     for tool_id in TOOL_IDS {
+        app.state.session_mut().push_message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                tool_id,
+                "bash",
+                serde_json::json!({}),
+            )],
+            ..Default::default()
+        });
         app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
             call: None,
             id: tool_id.into(),
@@ -12360,6 +12459,200 @@ fn two_tool_results_checkpointed_separately_both_reach_disk() {
             other => panic!("missing plain output for {tool_id}: {other:?}"),
         }
     }
+}
+
+/// Where a subagent's tool output goes: the transcript file of the task that
+/// made the call, never the main log. The output reaches the app before the
+/// transcript that names it does, so the owning task comes from the event's
+/// envelope, and the canonical write routes the record by it.
+#[test]
+fn a_subagents_tool_output_is_written_to_its_task_file() {
+    const SUB_CALL_ID: &str = "sub-call";
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.state
+        .session_mut()
+        .push_message(Message::user("go".into()));
+
+    app.update(subagent_msg(
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            call: None,
+            id: SUB_CALL_ID.into(),
+            tool: "read".into(),
+            output: Arc::new(ToolOutput::Plain(tool_text(SUB_CALL_ID).into())),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            backgrounded: false,
+        })),
+        FINISHED_TASK_ID,
+        Some("child"),
+    ));
+    app.update(agent_msg(AgentEvent::SubagentHistory {
+        tool_use_id: FINISHED_TASK_ID.into(),
+        messages: vec![tool_use_msg(SUB_CALL_ID)],
+        done: true,
+    }));
+    app.checkpoint();
+
+    let id = app.state.session.id;
+    drain_writer(app, writer);
+
+    let outputs = |path: PathBuf| -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| record["t"] == "out")
+            .map(|record| record["id"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        outputs(sub_transcript_path(id, &dir, FINISHED_TASK_ID)),
+        [SUB_CALL_ID],
+    );
+    assert!(
+        outputs(dir.path().join(SESSIONS_DIR).join(format!("{id}.jsonl"))).is_empty(),
+        "a call of another transcript leaves no output record in the main log"
+    );
+}
+
+const SEALED_TASK_ID: &str = "task-sealed";
+const SEALED_TASK_NAME: &str = "archived research";
+const LIVE_TASK_ID: &str = "task-live";
+const SEALED_TASK_COST: f64 = 0.25;
+const SEALED_TASK_START: u64 = 1_700_000_000;
+const SEALED_TASK_END: u64 = 1_700_000_060;
+
+fn subagent_row(id: &str, sealed: bool) -> StoredSubagent {
+    StoredSubagent {
+        tool_use_id: id.into(),
+        name: id.into(),
+        model: None,
+        thinking: None,
+        fast: false,
+        plugin: None,
+        cost: None,
+        started_at: None,
+        ended_at: None,
+        sealed,
+    }
+}
+
+/// A stored session whose seal retired [`SEALED_TASK_ID`]'s transcript to cold
+/// storage and left [`LIVE_TASK_ID`] holding its own: two rows, one file.
+fn stored_with_a_sealed_task(dir: &StateDir) -> MakiId {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.push_message(Message::user("go".into()));
+    session.push_message(tool_use_msg(LIVE_TASK_ID));
+    for id in [SEALED_TASK_ID, LIVE_TASK_ID] {
+        session.set_subagent_messages(id.into(), vec![Message::user(format!("{id} task"))]);
+    }
+    session.set_subagents(vec![
+        StoredSubagent {
+            name: SEALED_TASK_NAME.into(),
+            cost: Some(SEALED_TASK_COST),
+            started_at: Some(SEALED_TASK_START),
+            ended_at: Some(SEALED_TASK_END),
+            ..subagent_row(SEALED_TASK_ID, true)
+        },
+        subagent_row(LIVE_TASK_ID, false),
+    ]);
+    let id = session.id;
+    session
+        .save(&SessionClaim::acquire(id, dir).unwrap(), dir)
+        .unwrap();
+    assert!(
+        !sub_transcript_path(id, dir, SEALED_TASK_ID).exists(),
+        "a sealed task is a row with no transcript behind it"
+    );
+    id
+}
+
+/// Cold storage holds a finished task's payload and the session keeps its row,
+/// so a resume owes that task a tab: listed, done, and nothing to display. The
+/// row then outlives every checkpoint, tab or no tab, or the next resume has no
+/// task left to show at all.
+#[test]
+fn a_sealed_task_resumes_as_an_empty_tab_and_keeps_its_row() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    let id = stored_with_a_sealed_task(&dir);
+
+    load_session(&mut app, id, &test_model());
+
+    let listed = serde_json::to_value(app.tasks())
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == SEALED_TASK_ID)
+        .expect("a sealed task is still a task")
+        .clone();
+    assert_eq!(listed["name"], SEALED_TASK_NAME);
+    assert_eq!(listed["status"], "done", "a task cold storage took is over");
+    assert_eq!(
+        (
+            listed[STARTED_AT_KEY].as_u64(),
+            listed[ENDED_AT_KEY].as_u64(),
+            listed[COST_KEY].as_f64()
+        ),
+        (
+            Some(SEALED_TASK_START),
+            Some(SEALED_TASK_END),
+            Some(SEALED_TASK_COST)
+        ),
+        "the row is all the session keeps of it, so the tab shows all of it"
+    );
+    let idx = app.chat_of_task(SEALED_TASK_ID).unwrap();
+    assert_eq!(
+        app.chats[idx].message_count(),
+        1,
+        "the ending bubble and no transcript"
+    );
+    assert_eq!(app.chats[idx].last_message_text(), DONE_TEXT);
+
+    app.checkpoint();
+    assert!(
+        app.state
+            .session
+            .subagents()
+            .iter()
+            .any(|sa| sa.tool_use_id == SEALED_TASK_ID && sa.sealed),
+        "the tab mirrors its row back with the seal still on it"
+    );
+
+    // The row is not the tab's to carry: with no chat of its own to rebuild it
+    // from, it rides through the checkpoint as it is, or storage drops the row
+    // for want of it and the task is gone for good.
+    app.chats
+        .retain(|chat| chat.task_id().is_none_or(|task| &**task != SEALED_TASK_ID));
+    app.checkpoint();
+    drain_writer(app, writer);
+
+    let loaded = AppSession::load(id, &dir).unwrap();
+    let sealed = loaded
+        .subagents()
+        .iter()
+        .find(|sa| sa.tool_use_id == SEALED_TASK_ID)
+        .expect("the row outlived the tab that showed it");
+    assert!(sealed.sealed);
+    assert_eq!(sealed.name, SEALED_TASK_NAME);
+    assert_eq!(
+        (sealed.cost, sealed.started_at, sealed.ended_at),
+        (
+            Some(SEALED_TASK_COST),
+            Some(SEALED_TASK_START),
+            Some(SEALED_TASK_END)
+        )
+    );
+    assert!(
+        loaded
+            .subagents()
+            .iter()
+            .any(|sa| sa.tool_use_id == LIVE_TASK_ID && !sa.sealed),
+        "and the task cold storage never touched is untouched"
+    );
 }
 
 /// The `Done` path clears `chat_index` right after pruning it, so the meta
@@ -12910,8 +13203,9 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         cost: None,
         started_at: None,
         ended_at: None,
+        sealed: false,
     }]);
-    session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
+    session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![]);
 
     app.restore_resumed_session();
 

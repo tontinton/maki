@@ -444,11 +444,13 @@ impl Upstream {
 
     /// The transcript as of now. A plugin task writes it after every prompt,
     /// so a monitor that dies with the process still leaves what it did.
-    fn send_history(&self, tool_use_id: &str, messages: Vec<Message>) {
+    /// `done` is the close, which is the only one that ends the run it shows.
+    fn send_history(&self, tool_use_id: &str, messages: Vec<Message>, done: bool) {
         self.send_event(
             AgentEvent::SubagentHistory {
                 tool_use_id: tool_use_id.to_owned(),
                 messages,
+                done,
             },
             None,
         );
@@ -1753,10 +1755,11 @@ impl RunState {
         self.cancellation.control.transcript().store(Arc::default());
         let messages = history.into_vec();
         let adopted = self.upstream.adopted();
-        adopted
-            .as_ref()
-            .unwrap_or(&self.upstream)
-            .send_history(&self.cancellation.ui_id, messages);
+        adopted.as_ref().unwrap_or(&self.upstream).send_history(
+            &self.cancellation.ui_id,
+            messages,
+            true,
+        );
         info!(
             name = %self.name,
             duration_ms = self.cancellation.control.opened().elapsed().as_millis() as u64,
@@ -1826,11 +1829,14 @@ impl TurnHost for PromptHost<'_> {
         if let Some(Ok(_)) = finished {
             state.dones.expect_one();
         }
-        if state.background.is_some() {
-            state
-                .upstream
-                .send_history(&state.cancellation.ui_id, state.history.as_slice().to_vec());
-        }
+        // Every prompt boundary, not just a background run's: a foreground task
+        // killed mid-session would otherwise lose the transcript it already
+        // paid for. The tab reads this as a snapshot, not a close.
+        state.upstream.send_history(
+            &state.cancellation.ui_id,
+            state.history.as_slice().to_vec(),
+            false,
+        );
     }
 }
 
@@ -2561,10 +2567,12 @@ mod tests {
                     assert_eq!(error.as_ref(), Some(&closed));
                     assert!(started_rx.is_empty());
                 }
+                let mut snapshots = 0;
                 loop {
                     if let AgentEvent::SubagentHistory {
                         tool_use_id,
                         messages,
+                        done,
                     } = events.recv().await.unwrap().event
                     {
                         assert_eq!(tool_use_id, PARENT_ID);
@@ -2574,9 +2582,16 @@ mod tests {
                                     matches!(block, ContentBlock::Text { text } if text.starts_with(PARTIAL_TEXT))
                                 })
                         }));
-                        break;
+                        if done {
+                            break;
+                        }
+                        snapshots += 1;
                     }
                 }
+                assert_eq!(
+                    snapshots, 1,
+                    "the prompt boundary handed the same history over once first"
+                );
                 assert!(
                     !iter::from_fn(|| events.try_recv().ok())
                         .any(|event| matches!(event.event, AgentEvent::SubagentHistory { .. }))
@@ -3265,7 +3280,7 @@ mod tests {
     #[test]
     fn history_sent_to_the_parent_carries_its_run() {
         let (upstream, mut parent_rx) = parent_upstream();
-        upstream.send_history(PARENT_ID, Vec::new());
+        upstream.send_history(PARENT_ID, Vec::new(), true);
         let envelope = parent_rx.try_recv().unwrap();
         assert_eq!(envelope.run_id, RUN_ID);
         assert!(matches!(
@@ -3490,6 +3505,7 @@ mod tests {
             own(AgentEvent::SubagentHistory {
                 tool_use_id: CALL_ID.into(),
                 messages: Vec::new(),
+                done: false,
             }),
             own(error),
             own(done),

@@ -590,9 +590,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let mut model = test_model();
-        let session = AppSession::new(&model.spec(), "/tmp");
+        let mut session = AppSession::new(&model.spec(), "/tmp");
         let claim = SessionClaim::acquire_in(session.id, tmp.path()).unwrap();
-        let mut log = SessionLog::rewrite(tmp.path(), &claim, &session).unwrap();
+        let mut log = SessionLog::rewrite(tmp.path(), &claim, &mut session).unwrap();
         if adopt_other {
             model.id = UNRESOLVABLE_MODEL.into();
         }

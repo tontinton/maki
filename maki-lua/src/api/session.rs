@@ -17,7 +17,7 @@ use maki_providers::{ContentBlock, Message, Role};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::paths::session_data_dir;
-use maki_storage::sessions::ArchiveWindow;
+use maki_storage::sessions::{ArchiveWindow, FALLBACK_SUBAGENT_NAME};
 use mlua::{IntoLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use serde_json::{Map, Value as JsonValue};
 use tokio::sync::mpsc::UnboundedSender;
@@ -62,7 +62,7 @@ const KIND_KEY: &str = "kind";
 const CREATED_AT_KEY: &str = "created_at";
 const NR_KEY: &str = "nr";
 const NAME_KEY: &str = "name";
-const FALLBACK_SUBAGENT_NAME: &str = "subagent";
+const SEALED_KEY: &str = "sealed";
 const CWD_KEY: &str = "cwd";
 const PROMPT_KEY: &str = "prompt";
 const FOCUS_KEY: &str = "focus";
@@ -631,12 +631,29 @@ async fn windows(
 ///             -- numbers and repeat across windows, so key on `id`
 ///   name,     -- the task description that spawned it, or "subagent"
 ///   messages, -- same shape as `maki.session.messages`
+///   sealed,   -- true when the live window handed this transcript to cold
+///             -- storage, so its own `messages` is empty and stays empty
 /// }
 /// ```
 ///
 /// Only the TUI stores subagent transcripts. Sessions run by `maki -p`, the
 /// SDK or ACP give an empty list. Transcripts come from disk, so a running
 /// subagent shows only the turns saved so far.
+///
+/// An archived window answers with the transcripts its own seal parked in
+/// `archive/<id>/subagents/`: asking for window `N` reads back the generation
+/// that window sealed, and, when a later seal is the one that parked the task's
+/// bytes, its newest archived copy. Those files are read only here, so a task
+/// the archive never got, an archive older than its bytes or one whose lines no
+/// longer parse all answer with an empty `messages` rather than an error. The
+/// rows survive to say which tasks the window ran, and
+/// `maki.session.messages({window})` still reads that window's turns from its
+/// own archived log.
+///
+/// A live window answers with an empty `messages` for a task its own seal
+/// retired: the row is there, `sealed` is true and the payload is cold, which is
+/// how a task the session still lists differs from one that never got a
+/// transcript at all.
 ///
 /// @param opts table? Options:
 ///   `session` (string?) Session id, live or stored. Defaults to the focused one.
@@ -679,17 +696,33 @@ async fn subagents(
                 live.as_ref(),
             )?);
         }
-        Ok((index - start, windows))
+        let asked = index - start;
+        let attach = subagent_attach(&windows, asked);
+        // An archived window's payloads are not in its own log, so read them here,
+        // off the Lua thread and only for the window that was asked for: cold
+        // storage is never touched by a load that did not ask.
+        let cold = archives.get(index).map_or_else(HashMap::new, |archive| {
+            attach
+                .iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        StoredSession::archive_subagent(session, archive.seq, id, &dir),
+                    )
+                })
+                .collect()
+        });
+        Ok((asked, windows, attach, cold))
     })
     .await
     .map_err(mlua::Error::external)?;
-    let (asked, windows) = try_pair!(read);
+    let (asked, windows, attach, cold) = try_pair!(read);
     let window = windows[asked].session.as_ref();
     if window.is_none() && !live_exists {
         return Ok(err_pair(format!("session not found: {session}")));
     }
-    let attach = subagent_attach(&windows, asked);
-    let table = subagents_table(&lua, window, &attach).await?;
+    let archived = windows[asked].archived;
+    let table = subagents_table(&lua, window, &attach, archived, &cold).await?;
     Ok((Some(table), None))
 }
 
@@ -711,10 +744,50 @@ fn window_index(window: Option<&str>, archives: &[ArchiveWindow]) -> Result<usiz
 }
 
 /// One window's transcript, and the stored session that holds its subagent
-/// records. Only the asked window and its two neighbors are ever loaded.
+/// rows. Only the asked window and its two neighbors are ever loaded.
 struct WindowData {
     messages: Arc<Vec<Message>>,
     session: Option<StoredSession>,
+    /// An archive is cold storage: its log is the last thing its session was
+    /// before a seal rewrote or cut it, and a seal moved the finished task
+    /// transcripts out of reach, so it can name its subagents and no more.
+    archived: bool,
+}
+
+impl WindowData {
+    /// The ids this window can answer for: the live one its transcript files
+    /// plus the rows whose payload only the archive has, an archive only the
+    /// rows its own meta still carries.
+    fn records(&self) -> Vec<&str> {
+        match (&self.session, self.archived) {
+            (Some(session), true) => session
+                .subagents()
+                .iter()
+                .map(|sa| sa.tool_use_id.as_str())
+                .collect(),
+            (Some(session), false) => {
+                let mut ids: Vec<&str> = session
+                    .subagent_messages()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                // A sealed row is the only thing left of its task, so the row is
+                // what names it here. One whose transcript is still in reach is
+                // listed above already, and listing it twice would ask twice.
+                ids.extend(
+                    session
+                        .subagents()
+                        .iter()
+                        .filter(|sa| {
+                            sa.sealed && !session.subagent_messages().contains_key(&sa.tool_use_id)
+                        })
+                        .map(|sa| sa.tool_use_id.as_str()),
+                );
+                ids
+            }
+            (None, _) => Vec::new(),
+        }
+    }
 }
 
 /// Loads the window at `index`, the current window last. The current window
@@ -734,6 +807,7 @@ fn load_window(
         return Ok(WindowData {
             messages: session.shared_messages().clone(),
             session: Some(session),
+            archived: true,
         });
     }
     let session = match StoredSession::read_only(id, dir) {
@@ -746,7 +820,11 @@ fn load_window(
         (None, Some(session)) => session.shared_messages().clone(),
         (None, None) => Arc::default(),
     };
-    Ok(WindowData { messages, session })
+    Ok(WindowData {
+        messages,
+        session,
+        archived: false,
+    })
 }
 
 async fn archive_messages(lua: &Lua, id: MakiId, seq: u64) -> Result<Vec<Message>, String> {
@@ -809,8 +887,8 @@ fn tool_use_ids(messages: &[Message]) -> impl Iterator<Item = &str> {
 /// transcript belongs to the window holding its parent `tool_use`; one
 /// without a parent, like a plugin run beside the chat, goes to the newest
 /// loaded window that holds its records, since it keeps running across
-/// rewrites. Both are decided by the asked window and its two neighbors: a
-/// rewrite carries every record forward.
+/// rewrites. Both are decided by the asked window and its two neighbors, which
+/// is enough because a rewrite carries every row and message forward.
 fn subagent_attach(windows: &[WindowData], asked: usize) -> Vec<String> {
     let mut parent_at: HashMap<&str, usize> = HashMap::new();
     let mut records_at: HashMap<&str, usize> = HashMap::new();
@@ -818,10 +896,8 @@ fn subagent_attach(windows: &[WindowData], asked: usize) -> Vec<String> {
         for id in tool_use_ids(&window.messages) {
             parent_at.insert(id, index);
         }
-        if let Some(session) = &window.session {
-            for id in session.subagent_messages().keys() {
-                records_at.insert(id.as_str(), index);
-            }
+        for id in window.records() {
+            records_at.insert(id, index);
         }
     }
     records_at
@@ -831,10 +907,41 @@ fn subagent_attach(windows: &[WindowData], asked: usize) -> Vec<String> {
         .collect()
 }
 
+/// The window's copy of one transcript. An archived window keeps its payloads in
+/// cold storage, so its rows answer from `cold`, the bytes read out of the
+/// archive for this window alone; an archive older than the split still carries
+/// its transcripts inline, and that copy is the window's own bytes.
+///
+/// A live window reads its own files, except for a row its seal retired, which
+/// answers with an empty list beside a row that still names the task: a payload
+/// the live session still holds for its tab is not what the seal wrote.
+fn transcript<'s>(
+    window: Option<&'s StoredSession>,
+    archived: bool,
+    sealed: bool,
+    cold: &'s HashMap<String, Vec<Message>>,
+    id: &str,
+) -> Option<&'s [Message]> {
+    if archived {
+        let window = window?;
+        return Some(match window.subagent_messages().get(id) {
+            Some(messages) if !messages.is_empty() => messages.as_slice(),
+            _ => cold.get(id).map_or(&[][..], Vec::as_slice),
+        });
+    }
+    if sealed {
+        return window.map(|_| &[][..]);
+    }
+    let messages = window?.subagent_messages().get(id)?;
+    Some(messages)
+}
+
 async fn subagents_table(
     lua: &Lua,
     window: Option<&StoredSession>,
     attach: &[String],
+    archived: bool,
+    cold: &HashMap<String, Vec<Message>>,
 ) -> LuaResult<Table> {
     let out = lua.create_table_with_capacity(attach.len(), 0)?;
     let attached: HashSet<&str> = attach.iter().map(String::as_str).collect();
@@ -844,8 +951,13 @@ async fn subagents_table(
         if !attached.contains(subagent.tool_use_id.as_str()) {
             continue;
         }
-        let Some(messages) = window.and_then(|s| s.subagent_messages().get(&subagent.tool_use_id))
-        else {
+        let Some(messages) = transcript(
+            window,
+            archived,
+            subagent.sealed,
+            cold,
+            &subagent.tool_use_id,
+        ) else {
             continue;
         };
         out.raw_set(
@@ -855,6 +967,7 @@ async fn subagents_table(
                 &subagent.tool_use_id,
                 position + 1,
                 &subagent.name,
+                subagent.sealed,
                 messages,
             )
             .await?,
@@ -868,7 +981,7 @@ async fn subagents_table(
         .collect();
     unlisted.sort_unstable();
     for (position, id) in unlisted.into_iter().enumerate() {
-        let Some(messages) = window.and_then(|s| s.subagent_messages().get(id)) else {
+        let Some(messages) = transcript(window, archived, false, cold, id) else {
             continue;
         };
         out.raw_set(
@@ -878,6 +991,7 @@ async fn subagents_table(
                 id,
                 meta.len() + position + 1,
                 FALLBACK_SUBAGENT_NAME,
+                false,
                 messages,
             )
             .await?,
@@ -893,12 +1007,14 @@ async fn subagent_table(
     id: &str,
     nr: usize,
     name: &str,
+    sealed: bool,
     messages: &[Message],
 ) -> LuaResult<Table> {
-    let table = lua.create_table_with_capacity(0, 4)?;
+    let table = lua.create_table_with_capacity(0, 5)?;
     table.set(ID_KEY, id)?;
     table.set(NR_KEY, nr)?;
     table.set(NAME_KEY, name)?;
+    table.set(SEALED_KEY, sealed)?;
     table.set(MESSAGES_KEY, messages_table(lua, messages).await?)?;
     Ok(table)
 }
@@ -2037,15 +2153,12 @@ mod tests {
             cost: None,
             started_at: None,
             ended_at: None,
+            sealed: false,
         }
     }
 
     fn with_subagent(mut session: StoredSession, id: &str, name: &str) -> StoredSession {
-        session.set_subagent_messages(
-            id.into(),
-            vec![Message::user(format!("{name} task"))],
-            |_| Vec::new(),
-        );
+        session.set_subagent_messages(id.into(), vec![Message::user(format!("{name} task"))]);
         session.set_subagents(vec![subagent_meta(id, name)]);
         session
     }
@@ -2067,7 +2180,7 @@ mod tests {
             .map(|messages| messages.as_ref().clone())
             .unwrap_or_default();
         messages.push(Message::user(said.into()));
-        session.set_subagent_messages(PLUGIN_ID.into(), messages, |_| Vec::new());
+        session.set_subagent_messages(PLUGIN_ID.into(), messages);
         session.set_subagents(vec![StoredSubagent {
             plugin: Some(PLUGIN.into()),
             ..subagent_meta(PLUGIN_ID, "beside")
@@ -2213,6 +2326,45 @@ mod tests {
         id
     }
 
+    /// One task a seal retired and one the live window still holds the
+    /// transcript of. The retired one's parent `tool_use` ends up in an archive
+    /// too old to be loaded beside the current window, so the current window is
+    /// the one left answering for its row.
+    fn stored_with_a_sealed_and_a_live_task(lua: &Lua) -> MakiId {
+        let dir = storage(lua);
+        let mut session = StoredSession::new(MODEL, FACTS_CWD);
+        session.replace_messages(vec![
+            Message::user("start".into()),
+            assistant(vec![ContentBlock::tool_use(TOOL_ID, TOOL_NAME, json!({}))]),
+            assistant(vec![ContentBlock::tool_use(
+                TOOL_ID_2,
+                TOOL_NAME,
+                json!({}),
+            )]),
+        ]);
+        session.set_subagent_messages(TOOL_ID.into(), vec![Message::user("worker task".into())]);
+        session.set_subagent_messages(TOOL_ID_2.into(), vec![Message::user("keeper task".into())]);
+        session.set_subagents(vec![
+            subagent_meta(TOOL_ID, "worker"),
+            subagent_meta(TOOL_ID_2, "keeper"),
+        ]);
+        let id = store_new(session, &dir).unwrap();
+
+        for summary in ["summary", "second summary"] {
+            let mut session = StoredSession::load(id, &dir).unwrap();
+            session.replace_messages(vec![
+                Message::user(summary.into()),
+                assistant(vec![ContentBlock::tool_use(
+                    TOOL_ID_2,
+                    TOOL_NAME,
+                    json!({}),
+                )]),
+            ]);
+            save_again(lua, session);
+        }
+        id
+    }
+
     async fn subagents_of(lua: &Lua, id: MakiId, window: Option<&str>) -> Vec<(String, usize)> {
         let window = window.map_or_else(String::new, |window| format!(", window = '{window}'"));
         let table: Table = eval(
@@ -2224,6 +2376,24 @@ mod tests {
             .map(|index| {
                 let row: Table = table.get(index).unwrap();
                 (row.get("id").unwrap(), row.get("nr").unwrap())
+            })
+            .collect()
+    }
+
+    /// The rows of one window as `(id, messages)`, in the shape Lua was handed.
+    async fn subagents_payloads(lua: &Lua, id: MakiId, window: &str) -> Vec<(String, JsonValue)> {
+        let table: Table = eval(
+            lua,
+            &format!("return session.subagents({{ session = '{id}', window = '{window}' }})"),
+        )
+        .await;
+        (1..=table.raw_len())
+            .map(|index| {
+                let row: Table = table.get(index).unwrap();
+                (
+                    row.get(ID_KEY).unwrap(),
+                    json_of(lua, row.get(MESSAGES_KEY).unwrap()),
+                )
             })
             .collect()
     }
@@ -2452,6 +2622,48 @@ mod tests {
         );
     }
 
+    /// An archived window answers with its transcript again: the bytes its seal
+    /// moved to cold storage are read back on request, so a plugin reading an
+    /// archived task gets what it got before the archive stopped carrying them.
+    #[tokio::test]
+    async fn subagents_of_an_archived_window_read_their_transcripts_back() {
+        let (lua, _dir) = headless();
+        let id = stored_with_archived_subagent(&lua);
+
+        assert_eq!(
+            subagents_payloads(&lua, id, "1").await,
+            [(
+                TOOL_ID.to_owned(),
+                serde_json::to_value([Message::user("worker task".into())]).unwrap()
+            )],
+            "the window that sealed the transcript reads it back"
+        );
+    }
+
+    /// The archived and the live window answer through one shape: the first reads
+    /// its transcript out of cold storage, the second out of its own files, and
+    /// both hand back the same `messages` the task wrote.
+    #[tokio::test]
+    async fn an_archived_and_a_live_window_answer_with_their_own_transcripts() {
+        let (lua, _dir) = headless();
+        let id = stored_with_two_subagent_windows(&lua);
+
+        assert_eq!(
+            subagents_payloads(&lua, id, "1").await,
+            [(
+                TOOL_ID.to_owned(),
+                serde_json::to_value([Message::user("worker task".into())]).unwrap()
+            )]
+        );
+        assert_eq!(
+            subagents_payloads(&lua, id, CURRENT_WINDOW_ID).await,
+            [(
+                TOOL_ID_2.to_owned(),
+                serde_json::to_value([Message::user("helper task".into())]).unwrap()
+            )]
+        );
+    }
+
     #[tokio::test]
     async fn subagents_attach_to_the_window_that_spawned_them() {
         let (lua, _dir) = headless();
@@ -2530,6 +2742,51 @@ mod tests {
                 Message::user("finished".into()),
             ])
             .unwrap()
+        );
+    }
+
+    /// A seal retires a task's payload, not the task: the live window keeps
+    /// listing it, with an empty transcript and the flag that says so, beside a
+    /// task whose transcript is still in reach.
+    #[tokio::test]
+    async fn a_live_window_lists_a_sealed_task_with_nothing_to_show() {
+        let (lua, _dir) = headless();
+        let id = stored_with_a_sealed_and_a_live_task(&lua);
+
+        assert_eq!(
+            subagents_of(&lua, id, None).await,
+            [(TOOL_ID.to_owned(), 1), (TOOL_ID_2.to_owned(), 2)]
+        );
+
+        let subagents: Table = eval(
+            &lua,
+            &format!("return session.subagents({{ session = '{id}' }})"),
+        )
+        .await;
+        for (index, id, sealed, transcript) in [
+            (1, TOOL_ID, true, Vec::new()),
+            (
+                2,
+                TOOL_ID_2,
+                false,
+                vec![Message::user("keeper task".into())],
+            ),
+        ] {
+            let subagent: Table = subagents.get(index).unwrap();
+            assert_eq!(subagent.get::<String>(ID_KEY).unwrap(), id);
+            assert_eq!(subagent.get::<bool>(SEALED_KEY).unwrap(), sealed);
+            let messages: Value = subagent.get(MESSAGES_KEY).unwrap();
+            assert_eq!(
+                json_of(&lua, messages),
+                serde_json::to_value(transcript).unwrap(),
+                "task {id}"
+            );
+        }
+        let sealed_row: Table = subagents.get(1).unwrap();
+        assert_eq!(
+            sealed_row.get::<String>(NAME_KEY).unwrap(),
+            "worker",
+            "the row is all the seal left of the task, so it is what names it"
         );
     }
 
