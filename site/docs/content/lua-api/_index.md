@@ -8807,6 +8807,52 @@ maki.ui.status_segment({ id = "jobs", remove = true })
 maki.ui.status_segment(nil) -- remove all of this plugin's
 ```
 
+---
+
+### `maki.ui.status_override()` {#maki-ui-status_override}
+
+```lua
+maki.ui.status_override({opts?})
+```
+
+Hides or replaces one built-in status bar segment, in every tab or in one
+session's tab.
+
+The target names the segment: `mode`, `thinking`, `fast`, `workflow`,
+`restricted`, `yolo`, `context`, `cost`, `global_cost`, `cwd`, `model`.
+With `hide = true` the segment renders nowhere; with `text` it renders in
+place of the built-in one, verbatim, styled with `style` (default
+`"status_dim"` on every set).
+
+With `session` the override applies only to that session's tab; there it
+takes the place of the every-tab override of the same target, and removing
+it reveals the every-tab one again.
+
+Pass `remove = true` to drop one target, or `status_override(nil)` to drop
+all of the plugin's overrides. Overrides go away when the plugin unloads.
+Without a UI there is no status bar, so the call does nothing in headless
+modes.
+
+**Parameters:**
+
+- `{opts?}` (`table|nil`) Options:
+  - `target` (`string`) one of the built-in segment names above.
+  - `text` (`string`) replacement text, rendered verbatim. Required unless `hide` or `remove`; empty is allowed.
+  - `style` (`string`) theme style name. Default `"status_dim"` on every set.
+  - `session` (`string?`) the session whose tab shows the override. Default: every tab.
+  - `hide` (`boolean?`) render the target nowhere instead. Default false.
+  - `remove` (`boolean?`) drop this target instead of setting it. Default false.
+
+**Example:**
+
+```lua
+maki.ui.status_override({ target = "cost", text = "~$0.12 today" })
+maki.ui.status_override({ target = "thinking", hide = true })
+maki.ui.status_override({ target = "model", text = "my-model", session = session_id })
+maki.ui.status_override({ target = "cost", remove = true })
+maki.ui.status_override(nil) -- remove all of this plugin's
+```
+
 
 ## maki.ui.Win {#maki-ui-Win}
 

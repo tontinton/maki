@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::env;
 use std::path::Path;
@@ -11,6 +12,7 @@ use super::{RetryInfo, Status};
 use crate::animation::spinner_frame;
 use crate::theme;
 
+use maki_lua::{BuiltinSegment, OverrideEntry};
 use maki_providers::format_tokens;
 use notify::{Config, Error, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Frame;
@@ -74,6 +76,7 @@ pub struct StatusBarContext<'a> {
     pub restricted: bool,
     pub yolo: bool,
     pub plugin_segments: Vec<(String, String)>,
+    pub builtin_overrides: BTreeMap<BuiltinSegment, OverrideEntry>,
 }
 
 pub struct StatusBar {
@@ -194,7 +197,8 @@ impl StatusBar {
             ));
         }
 
-        left_spans.push(Span::styled(format!(" {}", ctx.mode_label), ctx.mode_style));
+        let mode_span = Span::styled(format!(" {}", ctx.mode_label), ctx.mode_style);
+        push_builtin(&mut left_spans, ctx, BuiltinSegment::Mode, Some(mode_span));
 
         if let Some(name) = ctx.chat_name {
             left_spans.push(Span::styled(
@@ -267,22 +271,27 @@ impl StatusBar {
 
                 let mut rest_spans = Vec::new();
 
-                if let Some(ref label) = ctx.thinking_label {
-                    rest_spans.push(Span::styled(
-                        format!(" [{label}]"),
-                        theme::current().status_dim,
-                    ));
-                }
+                let thinking = ctx
+                    .thinking_label
+                    .as_ref()
+                    .map(|label| Span::styled(format!(" [{label}]"), theme::current().status_dim));
+                push_builtin(&mut rest_spans, ctx, BuiltinSegment::Thinking, thinking);
 
-                if ctx.fast {
-                    rest_spans.push(Span::styled(FAST_LABEL, theme::current().status_dim));
-                }
-                if ctx.workflow {
-                    rest_spans.push(Span::styled(WORKFLOW_LABEL, theme::current().status_dim));
-                }
-                if ctx.restricted {
-                    rest_spans.push(Span::styled(RESTRICTED_LABEL, theme::current().status_dim));
-                }
+                let fast = ctx
+                    .fast
+                    .then(|| Span::styled(FAST_LABEL, theme::current().status_dim));
+                push_builtin(&mut rest_spans, ctx, BuiltinSegment::Fast, fast);
+
+                let workflow = ctx
+                    .workflow
+                    .then(|| Span::styled(WORKFLOW_LABEL, theme::current().status_dim));
+                push_builtin(&mut rest_spans, ctx, BuiltinSegment::Workflow, workflow);
+
+                let restricted = ctx
+                    .restricted
+                    .then(|| Span::styled(RESTRICTED_LABEL, theme::current().status_dim));
+                push_builtin(&mut rest_spans, ctx, BuiltinSegment::Restricted, restricted);
+
                 for (text, style) in &ctx.plugin_segments {
                     rest_spans.push(Span::styled(
                         format!(" [{text}]"),
@@ -297,29 +306,35 @@ impl StatusBar {
                     format_tokens(ctx.stats.context_window),
                     pct,
                 );
-                let rest_text = match (
+                let context =
+                    Span::styled(context_text, Style::new().fg(theme::current().foreground));
+                push_builtin(&mut rest_spans, ctx, BuiltinSegment::Context, Some(context));
+
+                let cost = match (
                     ctx.stats.cost,
                     ctx.stats.list_cost,
                     &ctx.stats.subsidy_source,
                 ) {
                     (Some(cost), Some(list), Some(source)) if list > 0.0 => {
-                        format!("{context_text} ${cost:.3} (~${list:.3} {source}) ")
+                        Some(format!(" ${cost:.3} (~${list:.3} {source}) "))
                     }
-                    (Some(cost), _, _) => format!("{context_text} ${cost:.3} "),
-                    (None, _, _) => format!("{context_text} "),
-                };
-                rest_spans.push(Span::styled(
-                    rest_text,
-                    Style::new().fg(theme::current().foreground),
-                ));
-
-                if let Some(global) = ctx.stats.global_cost.filter(|_| ctx.stats.show_global) {
-                    let global_text = format!(" \u{03a3}${global:.3} ");
-                    rest_spans.push(Span::styled(
-                        global_text,
-                        Style::new().fg(theme::current().foreground),
-                    ));
+                    (Some(cost), _, _) => Some(format!(" ${cost:.3} ")),
+                    (None, _, _) => None,
                 }
+                .map(|text| Span::styled(text, Style::new().fg(theme::current().foreground)));
+                push_builtin(&mut rest_spans, ctx, BuiltinSegment::Cost, cost);
+
+                let global =
+                    ctx.stats
+                        .global_cost
+                        .filter(|_| ctx.stats.show_global)
+                        .map(|global| {
+                            Span::styled(
+                                format!(" \u{03a3}${global:.3} "),
+                                Style::new().fg(theme::current().foreground),
+                            )
+                        });
+                push_builtin(&mut rest_spans, ctx, BuiltinSegment::GlobalCost, global);
 
                 let reserved = left_spans
                     .iter()
@@ -329,12 +344,30 @@ impl StatusBar {
                     .sum::<usize>()
                     + CWD_MODEL_SEPARATOR.width();
                 let available = (area.width as usize).saturating_sub(reserved);
-                let model = truncate_tail(ctx.model_id, available / 2);
-                let cwd = truncate_tail(&self.cwd_branch, available.saturating_sub(model.width()));
 
-                right_spans.push(Span::styled(cwd, theme::current().status_dim));
-                right_spans.push(Span::raw(CWD_MODEL_SEPARATOR));
-                right_spans.push(Span::styled(model, theme::current().status_dim));
+                let model = builtin_or(
+                    ctx,
+                    BuiltinSegment::Model,
+                    truncate_tail(ctx.model_id, available / 2),
+                    theme::current().status_dim,
+                );
+                let model_width = if model.width() == 0 {
+                    0
+                } else {
+                    model.width() + CWD_MODEL_SEPARATOR.width()
+                };
+                let cwd = builtin_or(
+                    ctx,
+                    BuiltinSegment::Cwd,
+                    truncate_tail(&self.cwd_branch, available.saturating_sub(model_width)),
+                    theme::current().status_dim,
+                );
+                let separator =
+                    (model.width() > 0 || cwd.width() > 0).then(|| Span::raw(CWD_MODEL_SEPARATOR));
+
+                right_spans.push(cwd);
+                right_spans.extend(separator);
+                right_spans.push(model);
                 right_spans.append(&mut rest_spans);
             }
         }
@@ -352,6 +385,39 @@ impl StatusBar {
             Paragraph::new(Line::from(right_spans)).right_aligned(),
             right_area,
         );
+    }
+}
+
+/// Pushes a built-in segment's span unless a plugin override hides it or
+/// replaces it with the plugin's own text, styled verbatim.
+fn push_builtin<'a>(
+    spans: &mut Vec<Span<'a>>,
+    ctx: &StatusBarContext<'_>,
+    target: BuiltinSegment,
+    built: Option<Span<'a>>,
+) {
+    match ctx.builtin_overrides.get(&target) {
+        Some(entry) if entry.hidden => {}
+        Some(entry) => spans.push(Span::styled(
+            entry.text.clone(),
+            theme::style_by_name(&entry.style),
+        )),
+        None => spans.extend(built),
+    }
+}
+
+/// The built-in `cwd`/`model` span, or the plugin's replacement text rendered
+/// verbatim; hidden renders nothing.
+fn builtin_or<'a>(
+    ctx: &StatusBarContext<'_>,
+    target: BuiltinSegment,
+    built: Cow<'a, str>,
+    style: Style,
+) -> Span<'a> {
+    match ctx.builtin_overrides.get(&target) {
+        Some(entry) if entry.hidden => Span::raw(""),
+        Some(entry) => Span::styled(entry.text.clone(), theme::style_by_name(&entry.style)),
+        None => Span::styled(built, style),
     }
 }
 
@@ -474,6 +540,7 @@ mod tests {
         "a plugin wrote part of this shell line: retype it yourself in a fresh input";
     const BAR_WIDTH: u16 = 120;
     const MODEL_ID: &str = "test-model";
+    const LONG_MODEL: &str = "a-very-long-model-name-that-no-terminal-would-ever-fit-without-a-cut";
     const CONTEXT_SIZE: u32 = 12_000;
     const CHAT_COST: f64 = 0.25;
     const CHAT_COST_TEXT: &str = "$0.250";
@@ -544,6 +611,7 @@ mod tests {
             restricted: false,
             yolo,
             plugin_segments: Vec::new(),
+            builtin_overrides: BTreeMap::new(),
         }
     }
 
@@ -566,6 +634,113 @@ mod tests {
 
         let text = draw(&ctx);
         assert!(text.contains("[2 running]"), "{text}");
+    }
+
+    fn override_entry(target: BuiltinSegment, hidden: bool, text: &str) -> OverrideEntry {
+        OverrideEntry {
+            plugin: Arc::from("plug"),
+            target,
+            session: None,
+            hidden,
+            text: text.into(),
+            style: "status_dim".into(),
+        }
+    }
+
+    #[test]
+    fn a_hidden_segment_renders_nowhere() {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.builtin_overrides.insert(
+            BuiltinSegment::Cost,
+            override_entry(BuiltinSegment::Cost, true, ""),
+        );
+
+        let text = draw(&ctx);
+        assert!(!text.contains(CHAT_COST_TEXT), "{text}");
+        assert!(!text.contains(SIGMA), "{text}");
+    }
+
+    #[test]
+    fn mode_override_hides_the_mode_label() {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.builtin_overrides.insert(
+            BuiltinSegment::Mode,
+            override_entry(BuiltinSegment::Mode, true, ""),
+        );
+
+        let text = draw(&ctx);
+        assert!(!text.contains("[BUILD]"), "{text}");
+    }
+
+    #[test]
+    fn mode_override_replaces_the_mode_label() {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.builtin_overrides.insert(
+            BuiltinSegment::Mode,
+            override_entry(BuiltinSegment::Mode, false, "[B]"),
+        );
+
+        let text = draw(&ctx);
+        assert!(text.contains("[B]"), "{text}");
+        assert!(!text.contains("[BUILD]"), "{text}");
+    }
+
+    #[test]
+    fn a_replaced_segment_renders_the_plugin_text_verbatim() {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.builtin_overrides.insert(
+            BuiltinSegment::Cost,
+            override_entry(BuiltinSegment::Cost, false, "~$0.12 today"),
+        );
+
+        let text = draw(&ctx);
+        assert!(text.contains("~$0.12 today"), "{text}");
+        assert!(!text.contains(CHAT_COST_TEXT), "{text}");
+    }
+
+    #[test]
+    fn a_replaced_model_still_fits_the_truncation_budget() {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.builtin_overrides.insert(
+            BuiltinSegment::Model,
+            override_entry(BuiltinSegment::Model, false, MODEL_ID),
+        );
+
+        let text = draw(&ctx);
+        assert!(text.contains(MODEL_ID), "{text}");
+        assert!(!text.contains(TRUNCATE_PREFIX), "{text}");
+    }
+
+    #[test]
+    fn a_long_replaced_model_is_tail_truncated() {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.builtin_overrides.insert(
+            BuiltinSegment::Model,
+            override_entry(BuiltinSegment::Model, false, LONG_MODEL),
+        );
+
+        let text = draw(&ctx);
+        assert!(text.contains(TRUNCATE_PREFIX), "{text}");
+    }
+
+    #[test]
+    fn a_no_override_frame_renders_the_built_ins() {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.fast = true;
+        ctx.workflow = true;
+        ctx.restricted = true;
+        ctx.thinking_label = Some("thinking".into());
+
+        let text = draw(&ctx);
+        for expected in [
+            FAST_LABEL.trim(),
+            WORKFLOW_LABEL.trim(),
+            RESTRICTED_LABEL.trim(),
+            CHAT_COST_TEXT,
+            MODEL_ID,
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
     }
 
     /// The sigma is the whole session's bill, and only the session can hand it

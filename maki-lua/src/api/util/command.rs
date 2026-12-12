@@ -125,14 +125,85 @@ pub struct SegmentEntry {
     pub style: String,
 }
 
+/// A built-in status bar segment, named so a plugin can target it with an
+/// override.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum BuiltinSegment {
+    Mode,
+    Thinking,
+    Fast,
+    Workflow,
+    Restricted,
+    Yolo,
+    Context,
+    Cost,
+    GlobalCost,
+    Cwd,
+    Model,
+}
+
+impl BuiltinSegment {
+    const ALL: [Self; 11] = [
+        Self::Mode,
+        Self::Thinking,
+        Self::Fast,
+        Self::Workflow,
+        Self::Restricted,
+        Self::Yolo,
+        Self::Context,
+        Self::Cost,
+        Self::GlobalCost,
+        Self::Cwd,
+        Self::Model,
+    ];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mode => "mode",
+            Self::Thinking => "thinking",
+            Self::Fast => "fast",
+            Self::Workflow => "workflow",
+            Self::Restricted => "restricted",
+            Self::Yolo => "yolo",
+            Self::Context => "context",
+            Self::Cost => "cost",
+            Self::GlobalCost => "global_cost",
+            Self::Cwd => "cwd",
+            Self::Model => "model",
+        }
+    }
+}
+
+/// One hidden or replaced built-in status bar segment a plugin asked for.
+/// The target names it, so a plugin updates and removes its own overrides
+/// exactly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverrideEntry {
+    pub plugin: Arc<str>,
+    pub target: BuiltinSegment,
+    /// `None` applies in every tab.
+    pub session: Option<MakiId>,
+    pub hidden: bool,
+    pub text: String,
+    pub style: String,
+}
+
 /// One snapshot of what plugins asked the status bar to show: their key
-/// hints and their segments. Plugin-keyed on the way in, flattened here in
-/// plugin order, so every tab renders the same spans.
+/// hints, their segments, and their overrides of the built-in segments.
+/// Plugin-keyed on the way in, flattened here in plugin order, so every tab
+/// renders the same spans.
 #[derive(Clone, Default)]
 pub struct HintSnapshot {
     pub entries: HintEntries,
     /// The segments, rendered as `[ text ]` on the right of the bar.
     pub segments: Vec<SegmentEntry>,
+    /// The built-in segments plugins hide or replace, applied over the
+    /// built-in rendering.
+    pub overrides: Vec<OverrideEntry>,
 }
 
 impl HintSnapshot {
@@ -162,6 +233,22 @@ impl HintSnapshot {
                 None => !self.segments.iter().any(|other| {
                     other.plugin == entry.plugin
                         && other.id == entry.id
+                        && other.session == Some(session)
+                }),
+            })
+    }
+
+    /// The overrides of this session, with the every-tab ones of a plugin
+    /// left out when that plugin overrides the same target for this session:
+    /// the same rule the segments follow.
+    pub fn visible_overrides(&self, session: MakiId) -> impl Iterator<Item = &OverrideEntry> {
+        self.overrides
+            .iter()
+            .filter(move |entry| match entry.session {
+                Some(owner) => owner == session,
+                None => !self.overrides.iter().any(|other| {
+                    other.plugin == entry.plugin
+                        && other.target == entry.target
                         && other.session == Some(session)
                 }),
             })
@@ -199,9 +286,17 @@ impl HintWriter {
         )
     }
 
-    pub fn publish(&self, entries: HintEntries, segments: Vec<SegmentEntry>) {
-        self.store
-            .store(Arc::new(HintSnapshot { entries, segments }));
+    pub fn publish(
+        &self,
+        entries: HintEntries,
+        segments: Vec<SegmentEntry>,
+        overrides: Vec<OverrideEntry>,
+    ) {
+        self.store.store(Arc::new(HintSnapshot {
+            entries,
+            segments,
+            overrides,
+        }));
     }
 }
 
@@ -1258,6 +1353,13 @@ mod tests {
         writer.publish(
             vec![hint(OTHER_PLUGIN, None, EVERY_TAB_HINT)],
             vec![segment(OTHER_PLUGIN, "2 running")],
+            vec![override_entry(
+                OTHER_PLUGIN,
+                BuiltinSegment::Cost,
+                None,
+                false,
+                "$0.25",
+            )],
         );
 
         let snap = reader.load_full();
@@ -1265,6 +1367,83 @@ mod tests {
         assert_eq!(snap.segments.len(), 1);
         assert_eq!(snap.segments[0].text, "2 running");
         assert_eq!(snap.segments[0].style, "status_dim");
+        assert_eq!(snap.overrides.len(), 1);
+        assert_eq!(snap.overrides[0].target, BuiltinSegment::Cost);
+    }
+
+    #[test_case(BuiltinSegment::Mode, "mode")]
+    #[test_case(BuiltinSegment::Thinking, "thinking")]
+    #[test_case(BuiltinSegment::Fast, "fast")]
+    #[test_case(BuiltinSegment::Workflow, "workflow")]
+    #[test_case(BuiltinSegment::Restricted, "restricted")]
+    #[test_case(BuiltinSegment::Yolo, "yolo")]
+    #[test_case(BuiltinSegment::Context, "context")]
+    #[test_case(BuiltinSegment::Cost, "cost")]
+    #[test_case(BuiltinSegment::GlobalCost, "global_cost")]
+    #[test_case(BuiltinSegment::Cwd, "cwd")]
+    #[test_case(BuiltinSegment::Model, "model")]
+    fn builtin_segment_names_round_trip(segment: BuiltinSegment, name: &str) {
+        assert_eq!(segment.name(), name);
+        assert_eq!(BuiltinSegment::parse(name), Some(segment));
+    }
+
+    #[test_case("" ; "blank")]
+    #[test_case("   " ; "whitespace")]
+    #[test_case("nonexistent" ; "unknown")]
+    #[test_case("Cost" ; "wrong_case")]
+    fn unknown_names_are_rejected(name: &str) {
+        assert_eq!(BuiltinSegment::parse(name), None);
+    }
+
+    fn override_entry(
+        plugin: &str,
+        target: BuiltinSegment,
+        session: Option<MakiId>,
+        hidden: bool,
+        text: &str,
+    ) -> OverrideEntry {
+        OverrideEntry {
+            plugin: Arc::from(plugin),
+            target,
+            session,
+            hidden,
+            text: text.into(),
+            style: "status_dim".into(),
+        }
+    }
+
+    #[test_case(true, "session" ; "own_tab_swaps_in_the_session_override")]
+    #[test_case(false, "every tab" ; "other_tab_keeps_the_every_tab_override")]
+    fn session_override_shadows_the_plugins_every_tab_override(own_tab: bool, expected: &str) {
+        let owner = MakiId::generate();
+        let snap = HintSnapshot {
+            overrides: vec![
+                override_entry(OTHER_PLUGIN, BuiltinSegment::Cost, None, false, "every tab"),
+                override_entry(
+                    SHADOWED_PLUGIN,
+                    BuiltinSegment::Cost,
+                    None,
+                    false,
+                    "every tab",
+                ),
+                override_entry(
+                    SHADOWED_PLUGIN,
+                    BuiltinSegment::Cost,
+                    Some(owner),
+                    false,
+                    "session",
+                ),
+            ],
+            ..HintSnapshot::default()
+        };
+        let tab = if own_tab { owner } else { MakiId::generate() };
+
+        let shown: Vec<_> = snap
+            .visible_overrides(tab)
+            .map(|entry| entry.text.as_str())
+            .collect();
+
+        assert_eq!(shown, vec!["every tab", expected]);
     }
 
     const SHADOWED_PLUGIN: &str = "shadowed";
@@ -1301,6 +1480,7 @@ mod tests {
                 hint(SHADOWED_PLUGIN, Some(owner), SESSION_HINT),
             ],
             segments: Vec::new(),
+            overrides: Vec::new(),
         };
         let tab = if own_tab { owner } else { MakiId::generate() };
 

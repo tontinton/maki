@@ -53,11 +53,12 @@ use maki_lua::test_support::{
     probed_event_handle, runtime, set_mode,
 };
 use maki_lua::{
-    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
-    InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
-    LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
-    Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
-    Split, TextEdit, UiAction, WinCommand, WinEvent,
+    Border, BuiltinAction, BuiltinSegment, ChatItem, ChatItemStatus, Dimension, FloatConfig,
+    HintEntry, HintReader, InputRequest, InputRulesReader, InputSubmit, KeybindTicket,
+    KeymapReader, LuaCommandInfo, LuaCommandReader, Missing, OverrideEntry, PASTE, PackCommand,
+    PackPlan, PackPreparation, PackReport, Permission, PlanActionOutcome, PluginHost,
+    PluginPermissions, SegmentEntry, SessionEndReason, Split, TextEdit, UiAction, WinCommand,
+    WinEvent,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -3363,7 +3364,7 @@ fn tick_drains_live_bufs_of_background_chats() {
 #[test]
 fn status_hints_published_by_a_plugin_reach_the_screen() {
     let (mut app, plugin) = app_with_hints();
-    plugin.publish(vec![hint_for(None)], Vec::new());
+    plugin.publish(vec![hint_for(None)], Vec::new(), Vec::new());
 
     assert!(
         !rendered(&mut app).contains(HINT_TEXT),
@@ -3372,7 +3373,7 @@ fn status_hints_published_by_a_plugin_reach_the_screen() {
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     assert!(rendered(&mut app).contains(HINT_TEXT));
 
-    plugin.publish(Vec::new(), Vec::new());
+    plugin.publish(Vec::new(), Vec::new(), Vec::new());
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     assert!(!rendered(&mut app).contains(HINT_TEXT));
 }
@@ -3394,7 +3395,7 @@ fn session_hint_shows_only_in_its_tab(own: bool) {
     } else {
         MakiId::generate()
     };
-    plugin.publish(vec![hint_for(Some(owner))], Vec::new());
+    plugin.publish(vec![hint_for(Some(owner))], Vec::new(), Vec::new());
 
     let _ = app.tick();
 
@@ -3422,11 +3423,44 @@ fn session_segment_shows_only_in_its_tab(own: bool) {
     } else {
         MakiId::generate()
     };
-    plugin.publish(Vec::new(), vec![segment_for(Some(owner))]);
+    plugin.publish(Vec::new(), vec![segment_for(Some(owner))], Vec::new());
 
     let _ = app.tick();
 
     assert_eq!(rendered(&mut app).contains(SEGMENT_TEXT), own);
+}
+
+const OVERRIDE_TEXT: &str = "my-model";
+
+fn override_for(target: BuiltinSegment, session: Option<MakiId>, hidden: bool) -> OverrideEntry {
+    OverrideEntry {
+        plugin: Arc::from(HINT_PLUGIN),
+        target,
+        session,
+        hidden,
+        text: OVERRIDE_TEXT.into(),
+        style: "status_dim".into(),
+    }
+}
+
+#[test_case(true ; "own_session")]
+#[test_case(false ; "other_session")]
+fn session_override_reaches_the_bar_only_in_its_tab(own: bool) {
+    let (mut app, plugin) = app_with_hints();
+    let owner = if own {
+        app.state.session.id
+    } else {
+        MakiId::generate()
+    };
+    plugin.publish(
+        Vec::new(),
+        Vec::new(),
+        vec![override_for(BuiltinSegment::Model, Some(owner), false)],
+    );
+
+    let _ = app.tick();
+
+    assert_eq!(rendered(&mut app).contains(OVERRIDE_TEXT), own);
 }
 
 const RENDERED_WIDTH: u16 = 80;
