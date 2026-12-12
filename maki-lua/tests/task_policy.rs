@@ -46,6 +46,12 @@ const UNKNOWN_SUBAGENT_ERR: &str = "unknown subagent type: bogus";
 const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
 
 const TASK_TOOL: &str = "task";
+const CONTINUE_PROMPT: &str = "Continue the original task from where you stopped.";
+const NEW_TASK_FIELDS: &str = "A new task requires description and prompt.";
+const RESUME_FIELDS: &str = "A resumed task only accepts resume, prompt and background.";
+const RESUME_PROMPT: &str = "Report the result you already found.";
+const PEEK_RESULT: &str = "peeked";
+const NO_CHECKPOINT: &str = "No failed task to resume";
 const PROBE_TOOL: &str = "probe";
 const WAIT_TOOL: &str = "wait";
 const RELEASE_TOOL: &str = "release";
@@ -586,6 +592,17 @@ fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
     assert_eq!(snap["prompt_count"], json!(0));
 }
 
+#[test_case::test_case(json!({"description": SCENARIO_PLAIN}) ; "missing_prompt")]
+#[test_case::test_case(json!({"prompt": TASK_PROMPT}) ; "missing_description")]
+fn new_task_requires_assignment(input: Value) {
+    let (reg, _host) = load_task_host();
+    assert_eq!(
+        exec_tool(&reg, TASK_TOOL, input).unwrap_err(),
+        NEW_TASK_FIELDS
+    );
+    assert_eq!(probe(&reg)["sessions"], json!(0));
+}
+
 fn typeless_answer_schema() -> Value {
     let mut schema = answer_schema();
     schema.as_object_mut().unwrap().remove("type");
@@ -973,13 +990,14 @@ maki.api.register_tool({
     return buf
   end,
   handler = function()
-    return "peeked"
+    return "@PEEK_RESULT@"
   end,
 })
 "#;
 
 fn peek_src() -> String {
     PEEK_SRC
+        .replace("@PEEK_RESULT@", PEEK_RESULT)
         .replace("@PEEK_PREFIX@", PEEK_PREFIX)
         .replace("@DRAWN_SPAN_STYLE@", DRAWN_SPAN_STYLE)
         .replace("@DRAWN_STYLE@", DRAWN_STYLE)
@@ -1096,6 +1114,8 @@ enum Turn {
     Call(ContentBlock),
     Answer(&'static str),
     Fault(&'static str),
+    RateLimit,
+    Resume(&'static str),
 }
 
 struct Scripted(Mutex<Vec<Turn>>);
@@ -1104,7 +1124,7 @@ impl Provider for Scripted {
     fn stream_message<'a>(
         &'a self,
         _: &'a Model,
-        _: &'a [Message],
+        messages: &'a [Message],
         _: &'a str,
         _: &'a Value,
         _: &'a UnboundedSender<ProviderEvent>,
@@ -1119,6 +1139,26 @@ impl Provider for Scripted {
                     vec![ContentBlock::Text { text: text.into() }],
                     StopReason::EndTurn,
                 ),
+                Turn::RateLimit => return Err(AgentError::api(429, FAULT_MSG)),
+                Turn::Resume(prompt) => {
+                    assert!(
+                        messages
+                            .iter()
+                            .any(|m| m.first_text_content() == Some(TASK_PROMPT))
+                    );
+                    let result = ContentBlock::tool_result(SUB_CALL_ID, PEEK_RESULT, false);
+                    assert!(messages.iter().any(|m| m.content.contains(&result)));
+                    assert_eq!(
+                        messages.last().and_then(Message::first_text_content),
+                        Some(prompt)
+                    );
+                    (
+                        vec![ContentBlock::Text {
+                            text: LIVE_ANSWER.into(),
+                        }],
+                        StopReason::EndTurn,
+                    )
+                }
                 Turn::Fault(why) => {
                     return Err(AgentError::Tool {
                         tool: FAULT_TOOL.into(),
@@ -1142,6 +1182,68 @@ impl Provider for Scripted {
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+}
+
+#[test_case::test_case(false, None ; "foreground_with_id_only")]
+#[test_case::test_case(true, Some(RESUME_PROMPT) ; "background_with_new_instructions")]
+fn rate_limited_task_resumes_after_its_completed_tool_call(
+    background: bool,
+    prompt: Option<&'static str>,
+) {
+    let (reg, mut host) = load_live_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let script = Arc::new(Scripted(Mutex::new(vec![
+        Turn::Call(peek_call()),
+        Turn::RateLimit,
+        Turn::Resume(prompt.unwrap_or(CONTINUE_PROMPT)),
+    ])));
+    let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    first.timeouts.retry.max_retries = 0;
+    first.provider = script.clone();
+    let mut input = task_input(LIVE_NAME, None);
+    input["background"] = json!(background);
+    let mut finish = |done: ToolDoneEvent| {
+        if !background {
+            return done;
+        }
+        assert!(done.backgrounded);
+        loop {
+            let result = next_task_done(&mut ui);
+            if result.id == done.id {
+                return result;
+            }
+        }
+    };
+    let done = finish(exec(&reg, TASK_TOOL, input, &first));
+    let (failure, failed) = done_text(&done);
+    assert!(
+        failed && failure.contains("429") && failure.contains(FIRST_CALL_ID),
+        "{failure}"
+    );
+
+    let mut resume = json!({"resume": FIRST_CALL_ID});
+    if let Some(prompt) = prompt {
+        resume["prompt"] = json!(prompt);
+    }
+    if background {
+        resume["background"] = json!(true);
+    }
+    let other = Chat::live();
+    let (foreign, _events) = call_ctx(&reg, other.id, &run, SECOND_CALL_ID);
+    let refused = exec(&reg, TASK_TOOL, resume.clone(), &foreign);
+    assert!(refused.is_error && refused.output.as_text().contains(NO_CHECKPOINT));
+    let (mut second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    second.provider = script;
+    let mut invalid = resume.clone();
+    invalid["subagent_type"] = json!("general");
+    let refused = exec(&reg, TASK_TOOL, invalid, &second);
+    assert!(refused.is_error && refused.output.as_text().contains(RESUME_FIELDS));
+    let done = finish(exec(&reg, TASK_TOOL, resume.clone(), &second));
+    assert_eq!(reply_text(done), LIVE_ANSWER);
+    let reused = exec(&reg, TASK_TOOL, resume, &second);
+    assert!(reused.is_error && reused.output.as_text().contains(NO_CHECKPOINT));
 }
 
 /// The host writes a failed call's error under its row, so a failed task must

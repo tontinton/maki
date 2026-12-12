@@ -234,6 +234,8 @@ With `background = true` the tool answers right away and the parent keeps workin
 
 The receipt names the task id. The parent can pass it to `task_message` to tell a running task something new, like a fresh lead or "wrap up now". The task reads it after its current step as a message from its parent, not the user, and a task still waiting for a slot reads it with its first prompt. Only the chat that started a task can reach it, and a stopped or finished task refuses.
 
+If a failed task has a checkpoint, its error gives a resume id. Once the problem clears, the parent can call `task` with `{"resume":"<id>"}` to continue from the saved messages and tool results. Add `prompt` for new instructions or `background: true` to let the parent keep working. Each attempt gets a new task id. Only the original parent can use the checkpoint, and only once. Unused checkpoints expire when you leave the session or reload Maki.
+
 Tasks started in one `batch` move together. The batch id reaches all of them at once, and each task also has an id of its own. See [Background Tasks](/docs/background-tasks/#let-the-model-start-tasks).
 
 To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still gets the result on its next turn, but the notice does not wake it.

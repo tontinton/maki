@@ -22,6 +22,17 @@ local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
 local MOVED_RECEIPT = "Subagent %s"
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 
+local failed = {}
+local CONTINUE = "Continue the original task from where you stopped."
+local RESUME_HINT = '\n\nAfter the problem clears, call task with {"resume":%q}. Add a prompt for new instructions.'
+local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
+
+maki.api.create_autocmd("SessionEnd", {
+  callback = function(ev)
+    failed[ev.data.session_id] = nil
+  end,
+})
+
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
 Subagent types (set via `subagent_type`):
@@ -31,7 +42,7 @@ Subagent types (set via `subagent_type`):
 Notes:
 1. Launch multiple tasks concurrently when possible.
 2. The agent's result is not visible to the user. Summarize it in your response.
-3. Each invocation starts fresh - inline any needed context into the prompt.
+3. New tasks start fresh. Include any context they need in the prompt.
 4. Tell it to return concise summaries with file:line refs, not full file contents.
 ]]
 
@@ -55,7 +66,23 @@ local function result_body(output, is_error, ctx)
 end
 
 local function handler(input, ctx)
-  local prepared, prepare_err = Runner.prepare(input, ctx)
+  local sid = ctx:session_id()
+  local previous
+  if input.resume then
+    previous = failed[sid] and failed[sid][input.resume]
+    if not previous or previous.owner ~= ctx:task_id() then
+      return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
+    end
+    for key in pairs(input) do
+      if key ~= "resume" and key ~= "prompt" and key ~= "background" then
+        return { llm_output = "A resumed task only accepts resume, prompt and background.", is_error = true }
+      end
+    end
+  elseif not input.description or not input.prompt then
+    return { llm_output = "A new task requires description and prompt.", is_error = true }
+  end
+  local assignment = previous and previous.input or input
+  local prepared, prepare_err = Runner.prepare(assignment, ctx)
   if prepare_err then
     return { llm_output = prepare_err, is_error = true }
   end
@@ -66,9 +93,23 @@ local function handler(input, ctx)
 
   -- Opened before the slot wait, so a moved task waiting for a slot can
   -- already take messages: they ride with its first prompt.
+  if previous then
+    prepared.options.checkpoint = previous.checkpoint
+    prepared.message = input.prompt or CONTINUE
+    if prepared.capture then
+      prepared.capture.value = previous.value
+    end
+  end
   local sess, sess_err = maki.agent.session(ctx, prepared.options)
   if sess_err then
     return { llm_output = prepared.error_context .. sess_err, is_error = true }
+  end
+  if previous then
+    if not failed[sid] or failed[sid][input.resume] ~= previous then
+      sess:close()
+      return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
+    end
+    failed[sid][input.resume] = nil
   end
   local function receipt()
     return string.format(MOVED_RECEIPT, prepared.options.name)
@@ -109,6 +150,20 @@ local function handler(input, ctx)
     return Runner.run(sess, prepared, card)
   end)
 
+  if ok and out.is_error and sid and not ctx:cancelled() then
+    local checkpoint = sess:checkpoint()
+    if checkpoint then
+      local id = sess:id()
+      failed[sid] = failed[sid] or {}
+      failed[sid][id] = {
+        owner = ctx:task_id(),
+        checkpoint = checkpoint,
+        input = assignment,
+        value = prepared.capture and prepared.capture.value,
+      }
+      out.llm_output = out.llm_output .. RESUME_HINT:format(id)
+    end
+  end
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
   if permit then
     permit:release()
@@ -129,7 +184,7 @@ local function handler(input, ctx)
 end
 
 local function header(input)
-  return input.description
+  return input.description or input.resume
 end
 
 local function restore(_input, output, is_error, ctx)
