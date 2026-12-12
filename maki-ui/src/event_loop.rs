@@ -1114,6 +1114,7 @@ impl<'t> EventLoop<'t> {
         let app = &mut self.sessions[self.focused].app;
         present(self.terminal, |frame| {
             let position = app.view(frame);
+            app.mark_hyperlinks(frame.buffer_mut());
             color_compat::downgrade_if_needed(frame.buffer_mut());
             position.map(|position| Caret {
                 position,

@@ -23,7 +23,8 @@ use super::{
 };
 use crate::animation::spinner_str;
 use crate::components::keybindings::key;
-use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
+use crate::hyperlinks::ScreenLink;
+use crate::markdown::{LinkRun, hr_line, plain_lines, text_to_lines_with_links, truncate_output};
 use crate::render_worker::RenderWorker;
 use crate::selection::{DocPos, RowPos, Selection};
 use crate::splash::{ColorTransition, Splash};
@@ -73,6 +74,8 @@ pub enum ClickOutcome {
     OpenTask(String),
     /// A running row's hint: move only this call.
     MoveCall(String),
+    /// A link's cells: open the URL.
+    OpenUrl(String),
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +98,10 @@ pub struct MessagesPanel {
     hl_worker: RenderWorker,
     image_picker: Option<Picker>,
     inline_images: bool,
+    hyperlinks: bool,
+    /// Screen rects of the links painted in the last frame, for the OSC 8
+    /// mark pass and click hit-testing.
+    link_hitmap: Vec<ScreenLink>,
     image_generation: u64,
     theme_generation: u64,
     highlight_segment: Option<usize>,
@@ -165,6 +172,8 @@ impl MessagesPanel {
             hl_worker: RenderWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
             inline_images: ui_config.inline_images,
+            hyperlinks: ui_config.hyperlinks,
+            link_hitmap: Vec::new(),
             image_generation: terminal_image::generation(),
             theme_generation: theme::generation(),
             highlight_segment: None,
@@ -885,8 +894,21 @@ impl MessagesPanel {
 
     /// {col} is the screen column, for the right-aligned move hint.
     pub fn handle_click(&mut self, row: u16, col: u16, area: Rect) -> ClickOutcome {
+        if self.hyperlinks
+            && let Some(url) = self
+                .link_hitmap
+                .iter()
+                .find(|l| l.contains(row, col))
+                .map(|l| l.url.clone())
+        {
+            return ClickOutcome::OpenUrl(url);
+        }
         self.tool_target_at(row, col, area)
             .unwrap_or_else(|| self.toggle_click(row, area))
+    }
+
+    pub fn link_hitmap(&self) -> &[ScreenLink] {
+        &self.link_hitmap
     }
 
     /// The click a row takes when it targets no task, for a moved row whose
@@ -1123,6 +1145,7 @@ impl MessagesPanel {
         // Last frame's streaming segments go first. Otherwise a message that
         // `flush` just committed would be built after them and show up twice.
         self.cache.truncate(self.live_start);
+        self.link_hitmap.clear();
         if self.show_idle_splash() {
             let accent = self.accent.resolve();
             self.idle_splash
@@ -1191,6 +1214,7 @@ impl MessagesPanel {
             }
             last_drawn = i;
         }
+        self.link_hitmap = cursor.take_hitmap();
         self.release_images_outside(last_drawn);
 
         if let Some(pp) = self.prompt_progress
@@ -1249,17 +1273,24 @@ impl MessagesPanel {
             let drawn_collapsed = collapsed.is_some();
             let lines =
                 collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(width).to_vec());
-            self.push_live_segment(lines, drawn_collapsed);
+            self.push_live_segment(lines, Vec::new(), drawn_collapsed);
         }
         if !self.streaming_text.is_empty() {
-            let lines = self.streaming_text.render_lines(width).to_vec();
-            self.push_live_segment(lines, false);
+            let (lines, links) = self.streaming_text.render_lines_and_links(width);
+            let (lines, links) = (lines.to_vec(), links.to_vec());
+            self.push_live_segment(lines, links, false);
         }
     }
 
-    fn push_live_segment(&mut self, lines: Vec<Line<'static>>, collapsed: bool) {
+    fn push_live_segment(
+        &mut self,
+        lines: Vec<Line<'static>>,
+        links: Vec<LinkRun>,
+        collapsed: bool,
+    ) {
         self.cache.push_spacer_if_needed();
         let mut seg = Segment::with_lines(lines, None);
+        seg.links = links;
         seg.truncation.output = collapsed;
         self.cache.push(seg);
     }
@@ -1751,6 +1782,7 @@ impl MessagesPanel {
                 let view = message_view(msg, self.thinking_lines, self.viewport_width);
                 self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_lines(view.lines, Some(i));
+                seg.links = view.links;
                 seg.gutter = view.gutter;
                 seg.truncation.output = view.collapsed;
                 seg.set_images(message_images(msg));
@@ -1866,6 +1898,7 @@ impl MessagesPanel {
         };
         seg.gutter = view.gutter;
         seg.set_lines(view.lines);
+        seg.links = view.links;
         seg.truncation.output = view.collapsed;
     }
 }
@@ -1943,6 +1976,7 @@ fn message_search_text(msg: &DisplayMessage) -> String {
 
 struct MessageView {
     lines: Vec<Line<'static>>,
+    links: Vec<LinkRun>,
     gutter: Option<Span<'static>>,
     /// Thinking drawn collapsed, which is what makes a click on it expand it.
     collapsed: bool,
@@ -1967,6 +2001,7 @@ fn message_view(msg: &DisplayMessage, mode: ThinkingLines, width: u16) -> Messag
                 style.text_style,
                 theme::current().tool_dim,
             ),
+            links: Vec::new(),
             gutter,
             collapsed: false,
         };
@@ -1981,18 +2016,20 @@ fn message_view(msg: &DisplayMessage, mode: ThinkingLines, width: u16) -> Messag
     {
         return MessageView {
             lines,
+            links: Vec::new(),
             gutter,
             collapsed: true,
         };
     }
-    let mut lines = build_message_lines(msg, &style, body, width);
+    let (mut lines, mut links) = build_message_lines(msg, &style, body, width);
     if matches!(msg.role, DisplayRole::Notice)
         && let Some(detail) = &msg.detail
     {
-        push_notice_detail(&mut lines, detail, msg.detail_expanded, body);
+        push_notice_detail(&mut lines, &mut links, detail, msg.detail_expanded, body);
     }
     MessageView {
         lines,
+        links,
         gutter,
         collapsed: false,
     }
@@ -2000,6 +2037,7 @@ fn message_view(msg: &DisplayMessage, mode: ThinkingLines, width: u16) -> Messag
 
 fn push_notice_detail(
     lines: &mut Vec<Line<'static>>,
+    links: &mut Vec<LinkRun>,
     detail: &NoticeDetail,
     expanded: bool,
     width: u16,
@@ -2014,25 +2052,34 @@ fn push_notice_detail(
             .push(Span::styled(mark, notice_style().text_style));
     }
     if expanded {
-        lines.extend(notice_detail_lines(detail, width));
+        let (detail_lines, detail_links) = notice_detail_lines(detail, width);
+        let offset = lines.len();
+        lines.extend(detail_lines);
+        links.extend(detail_links.into_iter().map(|mut l| {
+            l.line += offset;
+            l
+        }));
     }
 }
 
 /// Fading every span, highlights too, keeps the output quieter than the
 /// conversation while it stays easy to read.
-fn notice_detail_lines(detail: &NoticeDetail, width: u16) -> impl Iterator<Item = Line<'static>> {
+fn notice_detail_lines(detail: &NoticeDetail, width: u16) -> (Vec<Line<'static>>, Vec<LinkRun>) {
     let text_style = theme::current().assistant;
-    let lines = if detail.markdown {
-        text_to_lines(&detail.text, "", text_style, text_style, width, None)
+    let (mut lines, links) = if detail.markdown {
+        text_to_lines_with_links(&detail.text, "", text_style, text_style, width, None)
     } else {
-        plain_lines(&detail.text, "", text_style, text_style)
+        (
+            plain_lines(&detail.text, "", text_style, text_style),
+            Vec::new(),
+        )
     };
-    lines.into_iter().map(|mut line| {
+    for line in &mut lines {
         for span in &mut line.spans {
             span.style = theme::dim_style(span.style, NOTICE_DETAIL_DIM);
         }
-        line
-    })
+    }
+    (lines, links)
 }
 
 /// Builds ratatui lines for a non-Tool message shown in full at the given
@@ -2044,15 +2091,15 @@ fn build_message_lines(
     style: &RoleStyle,
     body: u16,
     width: u16,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<LinkRun>) {
     let prefix = message_label(msg, style);
     let text = if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
         ""
     } else {
         &msg.text
     };
-    let mut lines = if style.use_markdown {
-        text_to_lines(
+    let (mut lines, mut links) = if style.use_markdown {
+        text_to_lines_with_links(
             text,
             prefix,
             style.text_style,
@@ -2061,15 +2108,23 @@ fn build_message_lines(
             style.max_line_bytes,
         )
     } else {
-        plain_lines(text, prefix, style.text_style, style.label_style())
+        (
+            plain_lines(text, prefix, style.text_style, style.label_style()),
+            Vec::new(),
+        )
     };
     if let Some(pp) = &msg.plan_path {
         if !msg.text.is_empty() {
             let rule = hr_line(width, theme::current().plan_rule);
             lines.insert(0, rule.clone());
+            // The rule shifts every source line down by one.
+            for link in &mut links {
+                link.line += 1;
+            }
             lines.push(rule);
         } else {
             lines.clear();
+            links.clear();
         }
         if !msg.text.is_empty() {
             lines.push(Line::from(""));
@@ -2086,5 +2141,5 @@ fn build_message_lines(
             theme::current().tool_dim,
         )));
     }
-    lines
+    (lines, links)
 }
