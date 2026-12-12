@@ -1074,9 +1074,16 @@ impl Provider for CatalogProvider {
     }
 }
 
+/// Seeded through the cell's own initializer rather than `set`, so a test whose
+/// fixture another test's seed displaced still reads its own index. Test-only:
+/// the real version warms the catalog at first use and never reseeds.
 #[cfg(test)]
 pub(crate) fn seed_catalog_for_tests(index: schema::CatalogIndex, state_dir: StateDir) {
-    let _ = SHARED_CATALOG.set(CatalogData::from_index(index, &state_dir));
+    futures::executor::block_on(async {
+        SHARED_CATALOG
+            .get_or_init(|| async { CatalogData::from_index(index, &state_dir) })
+            .await;
+    });
 }
 
 #[cfg(test)]

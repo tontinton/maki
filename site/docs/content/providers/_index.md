@@ -227,6 +227,7 @@ Connects to any OpenAI-compatible `/v1` endpoint. Point `LLAMA_CPP_HOST` to your
 | Medium | glm-4.7, glm-4.6 | $0.60 / $2.20 | 200K ctx / 131K out |
 | Medium | glm-4.5 | $0.60 / $2.20 | 131K ctx / 98K out |
 | Strong | glm-5-code | $1.20 / $5.00 | 200K ctx / 131K out |
+| Strong | glm-5. | unknown | 1000K ctx / 131K out |
 | Strong | glm-5.4 | unknown | 1000K ctx / 131K out |
 | Strong | **glm-5.3** (default) | $1.40 / $4.40 | 1000K ctx / 131K out |
 | Strong | glm-5.2 | $1.40 / $4.40 | 1000K ctx / 131K out |
@@ -235,7 +236,7 @@ Connects to any OpenAI-compatible `/v1` endpoint. Point `LLAMA_CPP_HOST` to your
 
 Defaults: glm-5.3 (strong), glm-5.3-flash (medium), glm-4.7-flash (weak)
 
-The model list comes from the `/models` endpoint of the plan you log in with, so a model Z.AI adds shows up without a Maki update. A model missing from the table above reads its limits, vision and rates from models.dev, and its tier from the closest row (`glm-5.5` is strong like `glm-5`). The coding plan's models.dev entry lends limits and vision to a model only that plan serves so far, and never its zero rates.
+The model list comes from the `/models` endpoint of the plan you log in with, so a model Z.AI adds shows up without a Maki update. A model missing from the table above reads its limits, vision and rates from models.dev, and its tier from the closest row (`glm-5.5` is strong like `glm-5`). A `glm-5.x` the table never named gets the `glm-5.` row's limits; anything newer gets the provider defaults (1M context, 131k output). Tiers still come from the closest row, and a release stays unpriced - unknown, never free - until models.dev prices it. The coding plan's models.dev entry lends limits and vision to a model only that plan serves so far, and never its zero rates.
 
 ### Opencode Zen
 

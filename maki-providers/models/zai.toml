@@ -1,12 +1,19 @@
 # Curated model table for Z.AI. Rates are USD per 1M tokens.
 #
 # Rates come from the pay as you go table on docs.z.ai, not models.dev, which
-# carries a launch promo past its expiry and so halves the GLM-5 line. A later
-# `glm-5.x` nobody has curated yet still reads models.dev: a promo rate is the
-# wrong number, but it beats the zero an unpriced model gets, which renders as
-# free. GLM-5.4 has no published per-token API price yet (coding plan only),
-# so its row states none: models.dev supplies the rate once pay-as-you-go
-# lists it, and until then its price is unknown.
+# carries a launch promo past its expiry and so halves the GLM-5 line. GLM-5.4
+# has no published per-token API price yet (coding plan only), so its row
+# states none - and so does the `glm-5.` catch-all below, which a release the
+# table never named rides: models.dev supplies the rate once pay-as-you-go
+# lists it, and until then its price is unknown, never free.
+#
+# A later `glm-5.x` nobody curated yet rides the `glm-5.` row, which holds the
+# whole line's real limits instead of `glm-5`'s 200k. A `glm-6` matches nothing,
+# so it takes the spec's defaults (1M context, 131k output). Rates are the hard
+# part: the row stays unpriced, because a stated rate on a prefix row wins over
+# models.dev forever, and the next minor will not bill at 5.3's rate. So a
+# release ahead of the catalog is unpriced - unknown, never free - until
+# models.dev lists it.
 #
 # Defaults: glm-5.3 strong, the multimodal glm-5.3-flash medium, the free
 # glm-4.7-flash weak. glm-5.4 is coding-plan only for now, so it is that
@@ -26,6 +33,20 @@ default = false
 max_output_tokens = 131072
 context_window = 200000
 pricing = { input = 1.2, output = 5.0, cache_write = 0.0, cache_read = 0.3 }
+
+# The whole 5.x line ships 1M and 131k, whatever the minor. A row for the
+# prefix rather than per release, so glm-5.5 lands here instead of inheriting
+# glm-5's 200k. Vision is the line's rule since 5.3-flash; a text-only minor
+# gets corrected when models.dev lists it. Deliberately unpriced, per the
+# header: a rate here would outlive its accuracy.
+[[model]]
+prefixes = ["glm-5."]
+tier = "strong"
+family = "glm"
+vision = true
+default = false
+max_output_tokens = 131072
+context_window = 1000000
 
 [[model]]
 prefixes = ["glm-5.4"]
