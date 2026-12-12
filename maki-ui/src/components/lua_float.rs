@@ -726,7 +726,8 @@ impl FloatManager {
     }
 
     pub fn contains(&self, pos: ratatui::layout::Position) -> bool {
-        self.focused_rect.is_some_and(|r| r.contains(pos))
+        // `focused_rect` outlives `win:hide()`, and the chat now fills those cells.
+        self.focused_on_screen() && self.focused_rect.is_some_and(|r| r.contains(pos))
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -1002,9 +1003,10 @@ impl Overlay for FloatManager {
     }
 
     // Unlike the inherent `is_open`, which counts any window, this asks for focus:
-    // an unfocused popup never holds the keys.
+    // an unfocused popup never holds the keys. A hidden window keeps the focus but
+    // covers nothing, so the chat input stays editable while it is hidden.
     fn is_open(&self) -> bool {
-        self.focused_id.is_some()
+        self.focused_on_screen()
     }
 
     fn is_modal(&self) -> bool {
@@ -2990,6 +2992,43 @@ mod tests {
         assert_eq!(mgr.focused_id, None, "{EXPECT_NO_PROMOTION}");
         assert!(!mgr.handle_focused_key(press("a")));
         assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
+    }
+
+    const EXPECT_HIDDEN_NO_MOUSE: &str =
+        "a hidden window must leave its old cells to the chat's mouse wheel";
+
+    #[test]
+    fn a_hidden_focused_split_gives_up_the_mouse() {
+        let mut mgr = FloatManager::new();
+        let (_events, cmd_tx) = open_split(&mut mgr, Split::Below, 10, true);
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        let inside = ratatui::layout::Position::new(rect.x + 1, rect.y + 1);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+        assert!(mgr.contains(inside));
+
+        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+        let _ = mgr.drain_commands();
+
+        assert!(!mgr.contains(inside), "{EXPECT_HIDDEN_NO_MOUSE}");
+    }
+
+    const EXPECT_HIDDEN_NOT_OVERLAY: &str =
+        "a hidden focused window must not count as an open overlay over the chat input";
+
+    #[test]
+    fn a_hidden_focused_split_is_not_an_open_overlay() {
+        let mut mgr = FloatManager::new();
+        let (_events, cmd_tx) = open_split(&mut mgr, Split::Below, 10, true);
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+        assert!(Overlay::is_open(&mgr), "{EXPECT_OPEN}");
+
+        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+        let _ = mgr.drain_commands();
+
+        assert!(!Overlay::is_open(&mgr), "{EXPECT_HIDDEN_NOT_OVERLAY}");
     }
 
     const EXPECT_ZERO_RECT_NOOP: &str =
