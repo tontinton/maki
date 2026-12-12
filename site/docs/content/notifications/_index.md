@@ -93,8 +93,9 @@ set -g allow-passthrough all
 
 Use `allow-passthrough all`, not `allow-passthrough on`. The `on` value permits
 passthrough only while the Maki pane is visible. tmux drops the notification
-or status report after you change to another tmux window. Each pane reports
-its own status, so several Maki panes do not overwrite each other.
+or status report after you change to another tmux window. Maki reports the
+status on the terminal's root record, which is what a terminal shows on the
+tab, and adds a record for the pane.
 
 Focus events are a separate setting:
 
