@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use arc_swap::{ArcSwap, Guard};
-use maki_agent::SpanColor;
+use maki_agent::types::InlineStyle;
+use maki_agent::{SpanColor, SpanStyle};
 use maki_highlight::SegmentColor;
 use maki_storage::StateDir;
 use ratatui::style::{Color, Modifier, Style};
@@ -280,11 +281,105 @@ static THEME: LazyLock<ArcSwap<Theme>> = LazyLock::new(|| {
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// The theme as its file describes it, before any plugin override. A rebuild
+/// starts here, so a cleared override cannot stay baked into the running one.
+static BASE: LazyLock<ArcSwap<Theme>> = LazyLock::new(|| ArcSwap::from(THEME.load_full()));
+
+/// `[ui]` key to the style a plugin asked for, with the plugin that asked. A
+/// theme switch re-applies them, and an unload drops them.
+static STYLE_OVERRIDES: Mutex<BTreeMap<String, (String, SpanStyle)>> = Mutex::new(BTreeMap::new());
+
+/// Names a plugin may override: every style with a field behind it.
+pub(crate) fn is_settable_style(name: &str) -> bool {
+    STYLE_FIELDS.contains(&name)
+}
+
+fn overrides_lock() -> MutexGuard<'static, BTreeMap<String, (String, SpanStyle)>> {
+    STYLE_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn overrides() -> BTreeMap<String, (String, SpanStyle)> {
+    overrides_lock().clone()
+}
+
+/// Gives `[ui] {name}` the style {style} asks for, until {plugin} clears it.
+/// A name the theme cannot paint is refused, so a typo never reads back as a
+/// style the screen does not have.
+pub fn set_style_override(
+    plugin: &str,
+    name: &str,
+    style: Option<SpanStyle>,
+) -> Result<(), String> {
+    if style.is_some() && !is_settable_style(name) {
+        return Err(format!("{name} is not a style a theme can paint"));
+    }
+    if let Some(SpanStyle::Named(named)) = &style
+        && !STYLE_NAMES.contains(&named.as_str())
+    {
+        return Err(format!("{named} is not a style name"));
+    }
+    let key = canonical_style_name(name).unwrap_or(name);
+    let mut overrides = overrides_lock();
+    // A repaint of the same plugin and style is not repeated: a publish
+    // rebuilds the theme and rebakes the transcript, and a plugin may map a
+    // key or a tick to one colour.
+    let unchanged = match (&style, overrides.get(key)) {
+        (None, None) => true,
+        // A clear only removes the caller's own override, so another plugin's
+        // paint of the same style survives it.
+        (None, Some((owner, _))) => owner != plugin,
+        (Some(style), Some((owner, current))) => owner == plugin && current == style,
+        _ => false,
+    };
+    if unchanged {
+        return Ok(());
+    }
+    match style {
+        Some(style) => {
+            overrides.insert(key.to_owned(), (plugin.to_owned(), style));
+        }
+        None => {
+            overrides.remove(key);
+        }
+    }
+    patch_running_theme(&overrides);
+    Ok(())
+}
+
+/// Drops every override a plugin left behind.
+pub fn clear_style_overrides(plugin: &str) {
+    let mut overrides = overrides_lock();
+    let before = overrides.len();
+    overrides.retain(|_, (owner, _)| owner != plugin);
+    if overrides.len() != before {
+        patch_running_theme(&overrides);
+    }
+}
+
 pub fn current() -> Guard<Arc<Theme>> {
     THEME.load()
 }
 
 pub fn set(theme: Theme) {
+    BASE.store(Arc::new(theme.clone()));
+    publish(Theme::from_theme(&theme, &overrides()));
+}
+
+/// Repaints the running theme after a plugin changed an override, starting
+/// from the theme its file describes so a cleared one cannot stay baked in.
+fn patch_running_theme(overrides: &BTreeMap<String, (String, SpanStyle)>) {
+    publish_ui(Theme::from_theme(&BASE.load(), overrides));
+}
+
+/// A style override never changes the syntax theme, so this keeps the block
+/// cache. Only the UI styles and the theme generation move.
+fn publish_ui(theme: Theme) {
+    THEME.store(Arc::new(theme));
+    crate::highlight::refresh_ui_styles();
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+fn publish(theme: Theme) {
     // Order matters: install colors before bumping the counter, otherwise a
     // reader could see the new generation but bake with the old palette.
     THEME.store(Arc::new(theme));
@@ -367,14 +462,50 @@ pub fn current_theme_name() -> String {
 /// One list of names feeds both the span lookup and what Lua sees, so a name a
 /// plugin can write in a span is always one it can look up too.
 macro_rules! named_styles {
-    ($t:ident => { $($($name:literal)|+ => $style:expr),+ $(,)? }) => {
-        pub const STYLE_NAMES: &[&str] = &[$($($name),+),+];
+    ($t:ident => { $($first:literal $(| $alias:literal)* => $style:expr),+ $(,)? }
+     ; derived: { $($($derived:literal)|+ => $derived_style:expr),+ $(,)? }) => {
+        pub const STYLE_NAMES: &[&str] = &[$($first $(, $alias)*,)+ $($($derived),+,)+];
+
+        /// The names a plugin may override: the ones with a field to write.
+        pub(crate) const STYLE_FIELDS: &[&str] = &[$($first $(, $alias)*,)+];
 
         pub fn style_by_name(name: &str) -> Style {
             let $t = current();
             match name {
-                $($($name)|+ => $style,)+
+                $($first $(| $alias)* => $style,)+
+                $($($derived)|+ => $derived_style,)+
                 _ => Style::default(),
+            }
+        }
+
+        /// The same lookup against a theme the caller holds, so an override
+        /// resolves a name without reading the running theme.
+        pub(crate) fn style_in($t: &Theme, name: &str) -> Style {
+            match name {
+                $($first $(| $alias)* => $style,)+
+                $($($derived)|+ => $derived_style,)+
+                _ => Style::default(),
+            }
+        }
+
+        /// The one field a name owns. A derived name owns none, because it is
+        /// built from a bare color.
+        pub(crate) fn style_field_mut<'a>(
+            $t: &'a mut Theme,
+            name: &str,
+        ) -> Option<&'a mut Style> {
+            match name {
+                $($first $(| $alias)* => Some(&mut $style),)+
+                _ => None,
+            }
+        }
+
+        /// The name an alias shares a field with, so two aliases cannot hold
+        /// two overrides at once.
+        pub(crate) fn canonical_style_name(name: &str) -> Option<&'static str> {
+            match name {
+                $($first $(| $alias)* => Some($first),)+
+                _ => None,
             }
         }
     };
@@ -390,17 +521,27 @@ named_styles!(t => {
     "tool_annotation" => t.tool_annotation,
     "spinner" => t.spinner,
     "thinking" => t.thinking,
+    "user" => t.user,
     "user_bg" => t.user_bg,
     "user_text" => t.user_text,
+    "assistant" => t.assistant,
+    "assistant_prefix" => t.assistant_prefix,
+    "tool_bg" => t.tool_bg,
+    "status_dim" => t.status_dim,
     "error" => t.error,
+    "mode_build" => t.mode_build,
+    "mode_plan" => t.mode_plan,
+    "mode_bash" => t.mode_bash,
     "bold" => t.bold,
     "italic" => t.italic,
     "bold_italic" => t.bold_italic,
     "inline_code" => t.inline_code,
+    "code_block" => t.code_block,
     "strikethrough" => t.strikethrough,
     "heading" => t.heading,
     "list_marker" => t.list_marker,
     "horizontal_rule" => t.horizontal_rule,
+    "plan_rule" => t.plan_rule,
     "code_gutter" => t.code_gutter,
     "table_border" => t.table_border,
     "keyword" | "index_keyword" => t.index_keyword,
@@ -410,6 +551,8 @@ named_styles!(t => {
     "diff_new" => t.diff_new,
     "diff_old_sign" => t.diff_old_sign,
     "diff_new_sign" => t.diff_new_sign,
+    "diff_old_emphasis" => t.diff_old_emphasis,
+    "diff_new_emphasis" => t.diff_new_emphasis,
     "diff_line_nr" => t.diff_line_nr,
     "diff_old_line_nr" => t.diff_old_line_nr,
     "diff_new_line_nr" => t.diff_new_line_nr,
@@ -419,8 +562,20 @@ named_styles!(t => {
     "item_match" | "match" => t.item_match,
     "item_match_selected" | "match_selected" => t.item_match_selected,
     "cursor" => t.cursor,
-    "background" => Style::new().bg(t.background),
-    "foreground" => Style::new().fg(t.foreground),
+    "panel_border" => t.panel_border,
+    "panel_title" => t.panel_title,
+    "input_border" => t.input_border,
+    "separator" => t.separator,
+    "queue" => t.queue,
+    "plan_path" => t.plan_path,
+    "status_notice" => t.status_notice,
+    "status_retry_error" => t.status_retry_error,
+    "status_retry_info" => t.status_retry_info,
+    "input_placeholder" => t.input_placeholder,
+    "queue_delete" => t.queue_delete,
+    "timestamp" => t.timestamp,
+    "progress_bar" => t.progress_bar,
+    "scrollbar_thumb" => t.scrollbar_thumb,
     "accent" => t.accent,
     "shell_prefix" => t.shell_prefix,
     "active" => t.active,
@@ -431,9 +586,13 @@ named_styles!(t => {
     "warning" | "todo_in_progress" => t.todo_in_progress,
     "todo_pending" | "pending" => t.todo_pending,
     "todo_cancelled" | "cancelled" => t.todo_cancelled,
+}
+; derived: {
+    "background" => Style::new().bg(t.background),
+    "foreground" => Style::new().fg(t.foreground),
 });
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Theme {
     name: String,
     pub background: Color,
@@ -488,15 +647,27 @@ pub struct Theme {
     pub panel_border: Style,
     pub panel_title: Style,
     pub cursor: Style,
+    /// Every `[palette]` entry as the theme file spells it, so a plugin can
+    /// offer the theme's own colours. Untouched by a plugin style override.
+    pub palette: HashMap<String, String>,
     pub input_border: Style,
+    /// The rule under the transcript and around the input box. Unset keeps
+    /// the mode colour at rest and `input_border` while the agent works. Set,
+    /// it wins in both states, so the busy dim no longer shows. A style with
+    /// no field set reads as unset, because that is what `style()` returns for
+    /// a key the theme leaves out.
+    pub separator: Style,
     pub accent: Style,
     pub active: Style,
     pub keybind_key: Style,
     pub keybind_desc: Style,
     pub keybind_section: Style,
-    pub mode_build: Color,
-    pub mode_plan: Color,
-    pub mode_bash: Color,
+    /// The `[BUILD]` / `[PLAN]` / `[BASH]` label colour. A theme can name a
+    /// whole style in `[ui] mode_build`; without one it derives from the
+    /// syntax theme, as before.
+    pub mode_build: Style,
+    pub mode_plan: Style,
+    pub mode_bash: Style,
     pub queue: Style,
     pub plan_path: Style,
     pub status_notice: Style,
@@ -758,6 +929,27 @@ fn build_syntax_theme(
 }
 
 impl Theme {
+    /// The theme with plugin overrides written into the fields they name, so
+    /// every reader of that style sees the same value. {base} is left alone: a
+    /// rebuild always starts from the theme its file describes.
+    pub(crate) fn from_theme(
+        base: &Theme,
+        overrides: &BTreeMap<String, (String, SpanStyle)>,
+    ) -> Theme {
+        let mut theme = base.clone();
+        for (name, (_, asked)) in overrides {
+            let style = match asked {
+                SpanStyle::Default => Style::default(),
+                SpanStyle::Named(named) => style_in(base, named),
+                SpanStyle::Inline(inline) => inline_style(inline),
+            };
+            if let Some(field) = style_field_mut(&mut theme, name) {
+                *field = style;
+            }
+        }
+        theme
+    }
+
     pub(crate) fn from_toml(toml_str: &str) -> Result<Self, String> {
         let full_table: toml::Table = toml::from_str(toml_str).map_err(|e| e.to_string())?;
 
@@ -937,6 +1129,7 @@ impl Theme {
             panel_title: style("panel_title"),
             cursor,
             input_border: style("input_border"),
+            separator: style("separator"),
             accent: style("accent"),
             active: {
                 let s = style("active");
@@ -949,9 +1142,39 @@ impl Theme {
             keybind_key: style("keybind_key"),
             keybind_desc: style("keybind_desc"),
             keybind_section: style("keybind_section"),
-            mode_build: derived_color("mode_build", &["keyword.storage.type", "keyword"]),
-            mode_plan: derived_color("mode_plan", &["keyword", "keyword.storage.type"]),
-            mode_bash: derived_color("mode_bash", &["function.builtin", "function"]),
+            mode_build: {
+                let s = style("mode_build");
+                if s == Style::default() {
+                    Style::new().fg(derived_color(
+                        "mode_build",
+                        &["keyword.storage.type", "keyword"],
+                    ))
+                } else {
+                    s
+                }
+            },
+            mode_plan: {
+                let s = style("mode_plan");
+                if s == Style::default() {
+                    Style::new().fg(derived_color(
+                        "mode_plan",
+                        &["keyword", "keyword.storage.type"],
+                    ))
+                } else {
+                    s
+                }
+            },
+            mode_bash: {
+                let s = style("mode_bash");
+                if s == Style::default() {
+                    Style::new().fg(derived_color(
+                        "mode_bash",
+                        &["function.builtin", "function"],
+                    ))
+                } else {
+                    s
+                }
+            },
             queue: style("queue"),
             plan_path: style("plan_path"),
             status_notice: style("status_notice"),
@@ -985,6 +1208,7 @@ impl Theme {
                 s.fg(s.fg.unwrap_or(color("foreground")))
                     .bg(s.bg.unwrap_or(color("background")))
             },
+            palette: raw_palette.clone(),
             syntax,
         })
     }
@@ -999,6 +1223,39 @@ impl Theme {
 
 pub(crate) fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)) as u8
+}
+
+/// A plugin style table as a theme style. A color the terminal owns stays
+/// symbolic: an ANSI index stays an ANSI index, and the default leaves the
+/// slot unset so the enclosing style shows through.
+pub(crate) fn inline_style(inline: &InlineStyle) -> Style {
+    let mut style = Style::default();
+    if let Some(fg) = inline
+        .fg
+        .and_then(|c| segment_slot(segment_color_from_span(c)))
+    {
+        style = style.fg(fg);
+    }
+    if let Some(bg) = inline
+        .bg
+        .and_then(|c| segment_slot(segment_color_from_span(c)))
+    {
+        style = style.bg(bg);
+    }
+    let modifiers = [
+        (inline.bold, Modifier::BOLD),
+        (inline.italic, Modifier::ITALIC),
+        (inline.underline, Modifier::UNDERLINED),
+        (inline.dim, Modifier::DIM),
+        (inline.strikethrough, Modifier::CROSSED_OUT),
+        (inline.reversed, Modifier::REVERSED),
+    ];
+    for (on, modifier) in modifiers {
+        if on {
+            style = style.add_modifier(modifier);
+        }
+    }
+    style
 }
 
 /// A palette color has no numeric value to blend toward the background, so
@@ -1084,8 +1341,8 @@ mod tests {
     #[test]
     fn dracula_derivations() {
         let t = dracula();
-        assert_eq!(t.mode_build, Color::Rgb(0x8b, 0xe9, 0xfd));
-        assert_eq!(t.mode_plan, Color::Rgb(0xff, 0x79, 0xc6));
+        assert_eq!(t.mode_build.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
+        assert_eq!(t.mode_plan.fg, Some(Color::Rgb(0xff, 0x79, 0xc6)));
         assert_eq!(t.heading.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
         assert!(t.heading.add_modifier.contains(Modifier::BOLD));
         assert_eq!(t.inline_code.fg, Some(Color::Rgb(0x50, 0xfa, 0x7b)));
@@ -1250,9 +1507,186 @@ scrollbar_thumb = { fg = "magenta", bg = "default" }
         }
     }
 
+    /// Every `[ui]` key with a field behind it must reach a plugin, or a
+    /// documented name like `panel_border` is refused at run time.
+    #[test]
+    fn every_style_field_is_settable() {
+        const NAMES: &[&str] = &[
+            "user",
+            "assistant",
+            "assistant_prefix",
+            "tool_bg",
+            "status_dim",
+            "code_block",
+            "plan_rule",
+            "diff_old_emphasis",
+            "diff_new_emphasis",
+            "panel_border",
+            "panel_title",
+            "queue",
+            "plan_path",
+            "status_notice",
+            "status_retry_error",
+            "status_retry_info",
+            "input_placeholder",
+            "queue_delete",
+            "timestamp",
+            "progress_bar",
+            "scrollbar_thumb",
+        ];
+        for name in NAMES {
+            assert!(is_settable_style(name), "{name} must be settable");
+            assert!(
+                STYLE_NAMES.contains(name),
+                "{name} must be readable from Lua"
+            );
+        }
+    }
+
     #[test]
     fn load_by_name_unknown() {
         assert!(load_by_name(UNKNOWN_THEME).is_err());
+    }
+
+    /// A mode colour is a style like any other, so a modifier a plugin asks
+    /// for lands too.
+    #[test]
+    fn a_mode_colour_takes_a_whole_style() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "mode_build".to_owned(),
+            (
+                "test".to_owned(),
+                SpanStyle::Inline(InlineStyle {
+                    fg: Some(SpanColor::Rgb((1, 2, 3))),
+                    bold: true,
+                    ..Default::default()
+                }),
+            ),
+        );
+        let painted = Theme::from_theme(&dracula(), &overrides);
+        assert_eq!(painted.mode_build.fg, Some(Color::Rgb(1, 2, 3)));
+        assert!(painted.mode_build.add_modifier.contains(Modifier::BOLD));
+    }
+
+    /// The theme and its overrides are global and the suite runs in parallel,
+    /// so this test builds its own themes instead of installing one.
+    #[test]
+    fn a_plugin_override_writes_the_field_it_names() {
+        let base = dracula();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "separator".to_owned(),
+            ("test".to_owned(), SpanStyle::Named("error".into())),
+        );
+        let painted = Theme::from_theme(&base, &overrides);
+        assert_eq!(painted.separator.fg, painted.error.fg);
+        assert_eq!(base.separator, Style::default(), "the base is untouched");
+
+        overrides.insert(
+            "mode_build".to_owned(),
+            (
+                "test".to_owned(),
+                SpanStyle::Inline(InlineStyle {
+                    fg: Some(SpanColor::Rgb((1, 2, 3))),
+                    ..Default::default()
+                }),
+            ),
+        );
+        let painted = Theme::from_theme(&base, &overrides);
+        assert_eq!(painted.mode_build.fg, Some(Color::Rgb(1, 2, 3)));
+
+        assert!(is_settable_style("separator"), "a field is settable");
+        assert!(is_settable_style("mode_build"), "a mode colour is settable");
+        assert!(!is_settable_style("background"), "a derived style is not");
+        assert!(!is_settable_style("nope"));
+    }
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock() -> MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn rgb(r: u8) -> SpanStyle {
+        SpanStyle::Inline(InlineStyle {
+            fg: Some(SpanColor::Rgb((r, 0, 0))),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_cleared_override_gives_the_theme_value_back() {
+        let _lock = lock();
+        set(dracula());
+        set_style_override("plugin", "separator", Some(rgb(1))).unwrap();
+        assert_eq!(current().separator.fg, Some(Color::Rgb(1, 0, 0)));
+
+        set_style_override("plugin", "separator", None).unwrap();
+        assert_eq!(current().separator, Style::default());
+    }
+
+    #[test]
+    fn a_foreign_clear_keeps_the_owners_override() {
+        let _lock = lock();
+        set(dracula());
+        set_style_override("a", "separator", Some(rgb(1))).unwrap();
+
+        set_style_override("b", "separator", None).unwrap();
+        assert_eq!(current().separator.fg, Some(Color::Rgb(1, 0, 0)));
+
+        set_style_override("a", "separator", None).unwrap();
+        assert_eq!(current().separator, Style::default());
+    }
+
+    #[test]
+    fn the_last_plugin_to_set_a_name_wins() {
+        let _lock = lock();
+        set(dracula());
+        set_style_override("a", "separator", Some(rgb(1))).unwrap();
+        set_style_override("b", "separator", Some(rgb(2))).unwrap();
+        assert_eq!(current().separator.fg, Some(Color::Rgb(2, 0, 0)));
+    }
+
+    #[test]
+    fn an_alias_uses_the_field_it_shares() {
+        let _lock = lock();
+        set(dracula());
+        set_style_override("a", "tool_dim", Some(rgb(2))).unwrap();
+        set_style_override("a", "dim", Some(rgb(1))).unwrap();
+        assert_eq!(current().tool_dim.fg, Some(Color::Rgb(1, 0, 0)));
+    }
+
+    #[test]
+    fn unloading_a_plugin_drops_only_its_overrides() {
+        let _lock = lock();
+        set(dracula());
+        set_style_override("a", "separator", Some(rgb(1))).unwrap();
+        set_style_override("b", "accent", Some(rgb(2))).unwrap();
+
+        clear_style_overrides("a");
+        assert_eq!(current().separator, Style::default());
+        assert_eq!(current().accent.fg, Some(Color::Rgb(2, 0, 0)));
+    }
+
+    #[test]
+    fn an_identical_override_does_not_publish() {
+        let _lock = lock();
+        set(dracula());
+        set_style_override("a", "separator", Some(rgb(1))).unwrap();
+        let before = generation();
+        set_style_override("a", "separator", Some(rgb(1))).unwrap();
+        assert_eq!(generation(), before);
+    }
+
+    #[test]
+    fn a_bad_name_or_style_is_refused() {
+        let _lock = lock();
+        set(dracula());
+        assert!(set_style_override("a", "nope", Some(rgb(1))).is_err());
+        assert!(
+            set_style_override("a", "separator", Some(SpanStyle::Named("nope".into()))).is_err()
+        );
     }
 
     #[test]
@@ -1333,7 +1767,7 @@ heading = { fg = "custom", modifiers = ["bold"] }
 "##;
         let theme = Theme::from_toml(toml).unwrap();
         assert_eq!(theme.heading.fg, Some(Color::Rgb(0xaa, 0xbb, 0xcc)));
-        assert_eq!(theme.mode_build, Color::Rgb(0x8b, 0xe9, 0xfd));
+        assert_eq!(theme.mode_build.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
     }
 
     #[test]
@@ -1351,8 +1785,8 @@ foreground = "#f8f8f2"
 background = "#282a36"
 "##;
         let theme = Theme::from_toml(toml).unwrap();
-        assert_eq!(theme.mode_build, Color::Rgb(0x8b, 0xe9, 0xfd));
-        assert_eq!(theme.mode_plan, Color::Rgb(0xff, 0x79, 0xc6));
+        assert_eq!(theme.mode_build.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
+        assert_eq!(theme.mode_plan.fg, Some(Color::Rgb(0xff, 0x79, 0xc6)));
         assert_eq!(theme.heading.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
         assert!(theme.heading.add_modifier.contains(Modifier::BOLD));
         assert_eq!(theme.inline_code.fg, Some(Color::Rgb(0x50, 0xfa, 0x7b)));
@@ -1370,7 +1804,7 @@ background = "#282a36"
 mode_build = "#112233"
 "##;
         let theme = Theme::from_toml(toml).unwrap();
-        assert_eq!(theme.mode_build, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme.mode_build.fg, Some(Color::Rgb(0x11, 0x22, 0x33)));
     }
 
     #[test]

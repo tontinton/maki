@@ -112,6 +112,8 @@ user_bg = { bg = "#1d2021" }
 
 Diff signs use `diff_old_sign` and `diff_new_sign`, which default to `diff_old` and `diff_new`. These styles are applied after `code_block`, so their properties take precedence. Diff gutters use `diff_old_line_nr` and `diff_new_line_nr`, which default to `diff_line_nr`.
 
+A theme can set `[ui] separator` to paint the rule under the transcript and around the input box. Without it, the rule follows the mode colour at rest and `input_border` while the agent works. A set `separator` wins in both states. The mode colours `mode_build`, `mode_plan` and `mode_bash` are `[ui]` styles, so they can carry a background and modifiers.
+
 The chat input uses your terminal's own cursor, in its shape and colors. The search, file, list and login pickers paint their caret with `cursor`.
 
 Themes use 24-bit colors by default, but not every terminal can show them. Maki checks the environment, terminfo, and the terminal itself, and when truecolor is missing it quietly falls back to the closest of the 256 classic terminal colors. If detection gets it wrong, set `MAKI_TRUECOLOR=1` to force truecolor or `MAKI_TRUECOLOR=0` to force the fallback.

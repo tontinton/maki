@@ -126,6 +126,7 @@ pub fn ansi_color_index(name: &str) -> Option<u8> {
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME: LazyLock<ArcSwap<Theme>> = LazyLock::new(ArcSwap::default);
 static UI_STYLES: LazyLock<ArcSwap<HashMap<String, UiStyle>>> = LazyLock::new(ArcSwap::default);
+static UI_PALETTE: LazyLock<ArcSwap<HashMap<String, String>>> = LazyLock::new(ArcSwap::default);
 static BLOCK_CACHE: LazyLock<RwLock<BlockCache>> = LazyLock::new(RwLock::default);
 static THEME_GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -245,6 +246,16 @@ pub fn theme() -> Arc<Theme> {
 
 pub fn set_ui_styles(styles: HashMap<String, UiStyle>) {
     UI_STYLES.store(Arc::new(styles));
+}
+
+/// The running theme's `[palette]`: each name and the colour the file spells
+/// for it, so a plugin can offer the theme's own colours instead of guessing.
+pub fn set_ui_palette(palette: HashMap<String, String>) {
+    UI_PALETTE.store(Arc::new(palette));
+}
+
+pub fn ui_palette() -> Arc<HashMap<String, String>> {
+    UI_PALETTE.load_full()
 }
 
 pub fn ui_style(name: &str) -> Option<UiStyle> {

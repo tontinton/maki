@@ -7684,7 +7684,7 @@ still work. The calls that need a screen behave like this:
   Plugin actions still run.
 - `open_editor` returns -1.
 - `flash` writes to the log.
-- `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
+- `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape`, `set_theme_style` and `input_rules` have no effect.
   `input_rules` still throws on a bad rule, so a plugin's tests catch it.
 
 ### Chat input
@@ -7929,6 +7929,30 @@ the caret of a focused window, see the `focus` option of `maki.ui.open_win`.
 local sel = maki.ui.theme_style("item_selected")
 local dim = maki.ui.theme_style("dim")
 buf:line({ { "note", { fg = dim.fg, bg = sel.bg } } })
+```
+
+---
+
+### `maki.ui.get_theme_palette()` {#maki-ui-get_theme_palette}
+
+```lua
+maki.ui.get_theme_palette()
+```
+
+The running theme's `[palette]`: the names a theme file defines and the
+colours they stand for. A picker can offer the user's own colours first
+instead of a fixed list.
+
+**Returns:** (`table`) Name to colour. Each value is the raw string the theme file
+  spells, unresolved: "#rrggbb", an ANSI name or index, "default", or
+  another palette key. Empty when the theme has no `[palette]`.
+
+**Example:**
+
+```lua
+for name, color in pairs(maki.ui.get_theme_palette()) do
+  print(name, color)
+end
 ```
 
 ---
@@ -8370,6 +8394,29 @@ maki.api.create_autocmd("TurnEnd", {
     maki.ui.set_status_hint(nil, { session = ev.data.session_id })
   end,
 })
+```
+
+---
+
+### `maki.ui.set_theme_style()` {#maki-ui-set_theme_style}
+
+```lua
+maki.ui.set_theme_style({name}, {style})
+```
+
+Repaints one theme style, such as `"separator"` or `"panel_border"`, and keeps it painted across a theme switch. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `"background"`, is logged and ignored. Each call repaints the transcript, so do not call it for every frame.
+
+**Parameters:**
+
+- `{name}` (`string`) The `[ui]` key to paint, e.g. `"separator"` for the rule under the transcript and around the input box. A name the theme does not paint changes nothing.
+- `{style}` (`string|table|nil`) A theme style name like `"error"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.
+
+**Example:**
+
+```lua
+maki.ui.set_theme_style("separator", { fg = "#ff79c6" })
+-- back to the theme:
+maki.ui.set_theme_style("separator", nil)
 ```
 
 ---
