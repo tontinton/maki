@@ -3172,6 +3172,18 @@ mod bundled_manifests {
     use crate::plugin_permissions::{Permission, SENDS_PROMPT};
 
     const TEST_DIR: &str = "tests";
+    const BUNDLED_PARALLEL_TOOLS: [&str; 10] = [
+        "glob",
+        "grep",
+        "index",
+        "list",
+        "read",
+        "skill",
+        "task",
+        "view_image",
+        "webfetch",
+        "websearch",
+    ];
     const READS_FILES: Option<ToolReach> = Some(ToolReach::Capability {
         permission: Permission::FsRead,
         prompted: false,
@@ -3229,6 +3241,23 @@ mod bundled_manifests {
                 )
             })
             .collect()
+    }
+
+    /// A bundled tool runs beside its neighbours only by choice: one that
+    /// writes and lands here races the call the model issued after it.
+    #[test]
+    fn bundled_parallel_tools_are_the_listed_ones() {
+        let registry = Arc::new(ToolRegistry::new());
+        let mut host = PluginHost::new(Arc::clone(&registry)).expect("host starts");
+        host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
+            .expect("every bundled plugin loads");
+        let tools = registry.iter();
+        let parallel: BTreeSet<&str> = tools
+            .iter()
+            .filter(|tool| tool.tool.parallel())
+            .map(|tool| tool.name())
+            .collect();
+        assert_eq!(parallel, BTreeSet::from(BUNDLED_PARALLEL_TOOLS));
     }
 
     fn tool_permissions() -> BTreeMap<String, BTreeSet<Permission>> {

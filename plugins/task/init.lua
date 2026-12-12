@@ -140,6 +140,7 @@ maki.api.register_tool({
   name = "task",
   description = description,
   kind = "execute",
+  parallel = true,
   audiences = { "main", "workflow" },
   examples = examples,
   schema = Runner.schema,

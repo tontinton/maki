@@ -103,6 +103,23 @@ struct McpToolDef {
     raw_name: String,
     description: String,
     input_schema: Value,
+    read_only: bool,
+}
+
+impl McpToolDef {
+    /// A server that says nothing about a tool has not called it read-only.
+    fn from_info(server_name: &str, info: Tool) -> Self {
+        Self {
+            qualified_name: Arc::from(format!("{server_name}{SEPARATOR}{}", info.name)),
+            raw_name: info.name.into_owned(),
+            description: info.description.unwrap_or_default().into_owned(),
+            input_schema: Value::Object(Arc::unwrap_or_clone(info.input_schema)),
+            read_only: info
+                .annotations
+                .and_then(|annotations| annotations.read_only_hint)
+                .unwrap_or(false),
+        }
+    }
 }
 
 struct McpPromptDef {
@@ -189,12 +206,7 @@ impl ServerEntry {
                 }
                 true
             })
-            .map(|info| McpToolDef {
-                qualified_name: Arc::from(format!("{}{SEPARATOR}{}", self.name, info.name)),
-                raw_name: info.name.into_owned(),
-                description: info.description.unwrap_or_default().into_owned(),
-                input_schema: Value::Object(Arc::unwrap_or_clone(info.input_schema)),
-            })
+            .map(|info| McpToolDef::from_info(&self.name, info))
             .collect();
         self.prompts = prompt_infos
             .into_iter()
@@ -234,6 +246,7 @@ impl ToolDescriptor {
 
 struct ToolRef {
     raw_name: String,
+    read_only: bool,
     transport: Arc<dyn McpTransport>,
 }
 
@@ -732,6 +745,15 @@ impl McpHandle {
                 .then(|| interned(&internal_tool_name(name)))
                 .flatten()
         })
+    }
+
+    /// Whether the server marked {qualified_name} with `readOnlyHint`.
+    pub fn is_read_only(&self, qualified_name: &str) -> bool {
+        self.index
+            .load()
+            .tools
+            .get(qualified_name)
+            .is_some_and(|tool| tool.read_only)
     }
 
     pub async fn call_tool(
@@ -1239,6 +1261,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
                     Arc::clone(&t.qualified_name),
                     ToolRef {
                         raw_name: t.raw_name.clone(),
+                        read_only: t.read_only,
                         transport: Arc::clone(transport),
                     },
                 );
@@ -1333,6 +1356,7 @@ pub mod test_support {
                         .into(),
                     description: (*description).into(),
                     input_schema: json!({}),
+                    read_only: false,
                 })
                 .collect(),
             prompts: Vec::new(),
@@ -1484,6 +1508,7 @@ mod tests {
         DEFAULT_TIMEOUT_MS, RawHttpFields, RawServerConfig, RawStdioFields, RawTransport,
     };
     use maki_providers::Role;
+    use rmcp::model::ToolAnnotations;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(unix)]
@@ -1592,6 +1617,7 @@ mod tests {
                 raw_name: "tool".into(),
                 description: String::new(),
                 input_schema: json!({}),
+                read_only: false,
             }],
             prompts: Vec::new(),
         }
@@ -1876,6 +1902,7 @@ mod tests {
                 raw_name: format!("tool-{i}"),
                 description: String::new(),
                 input_schema: json!({}),
+                read_only: false,
             })
             .collect();
         let (_inner, handle) = setup(vec![entry]);
@@ -1899,6 +1926,19 @@ mod tests {
         assert_eq!(tools.as_array().unwrap().len(), MAX_SEARCH_LOADS + 1);
     }
 
+    #[test_case(Some(true),  true  ; "hinted_read_only")]
+    #[test_case(Some(false), false ; "hinted_writing")]
+    #[test_case(None,        false ; "no_hint")]
+    fn only_a_read_only_hint_makes_a_tool_read_only(hint: Option<bool>, expected: bool) {
+        let mut info = Tool::new("tool", "", serde_json::Map::new());
+        info.annotations = hint.map(|read_only| ToolAnnotations::new().read_only(read_only));
+        let def = McpToolDef::from_info("srv", info);
+        let qualified = Arc::clone(&def.qualified_name);
+        let (_inner, handle) = setup(vec![entry_with_tools("srv", vec![def])]);
+
+        assert_eq!(handle.is_read_only(&qualified), expected);
+    }
+
     fn entry_with_tools(name: &str, tools: Vec<McpToolDef>) -> ServerEntry {
         let mut entry = fake_entry(name, FakeTransport::new());
         entry.tools = tools;
@@ -1911,6 +1951,7 @@ mod tests {
             raw_name: raw.into(),
             description: description.into(),
             input_schema: schema,
+            read_only: false,
         }
     }
 
