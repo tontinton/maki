@@ -81,3 +81,35 @@ end
   local text, meta = idx_with_meta(src, "ruby")
   helpers.assert_ranged_meta(text, meta, { "hello", "goodbye" })
 end)
+
+case("ruby_nested_modules_and_bare_parameters", function()
+  local src = [==[
+module Outer
+  module Inner
+    require "inner/dep"
+    LIMIT = 5
+
+    class Worker
+      def run
+      end
+    end
+
+    def helper value, other
+    end
+
+    def Inner.build(options)
+    end
+  end
+end
+]==]
+  local out = idx(src, "ruby")
+  has(out, {
+    "inner/dep",
+    "Outer, Inner",
+    "LIMIT = 5 [4]",
+    "Worker [6-9]",
+    "    run() [7-8]",
+    "helper value, other [11-12]",
+    "Inner.build(options) [14-15]",
+  })
+end)

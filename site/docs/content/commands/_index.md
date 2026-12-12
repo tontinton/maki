@@ -31,6 +31,7 @@ Type `/` in the input box to open the command palette.
 | `/exit` | Exit the application |
 | `/reload` | Reload plugins and config (! stops background tasks) |
 | `/trust` | Trust this folder: load its project config and save project answers |
+| `/permissions` | View and remove permission rules |
 | `/packupdate` | Update packages (++lockfile, ! skips review) |
 | `/packdel` | Remove undeclared packages (++all, or a name) |
 | `/memory` | View, edit, and delete memory files |
@@ -127,7 +128,7 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 - Needs `session_write`, `session_settings`: `/rename`, `/sessions`.
 - Needs `session_settings`: `/model`, `/cd`, `/fast`, `/workflow`, `/thinking`.
 - Needs what its owner holds: every other plugin command, as described below.
-- Only when you type it: `/yolo`, `/trust`, `/packupdate`, `/packdel`. These change permissions, folder trust, or installed packages.
+- Only when you type it: `/yolo`, `/trust`, `/permissions`, `/packupdate`, `/packdel`. These change permissions, folder trust, or installed packages.
 
 A plugin command's handler runs with the grants of the plugin that registered it. The caller picks the arguments, so it must hold at least the same reach:
 

@@ -97,6 +97,13 @@ maki.api.register_tool({
     local byte_count = #content
     local rel = shorten_path(path)
     local llm_output = string.format("wrote %d bytes to %s", byte_count, rel)
+    if input.append then
+      llm_output = string.format("appended %d bytes to %s", byte_count, rel)
+      local meta = maki.fs.metadata(path)
+      if meta then
+        llm_output = string.format("%s (file now %d bytes)", llm_output, meta.size)
+      end
+    end
     local annotation = string.format("%d bytes", byte_count)
 
     return {

@@ -121,3 +121,29 @@ int plain() => 2;
     "plain() int [9]",
   })
 end)
+
+case("dart_extensions_enums_and_field_lists", function()
+  local src = [==[
+extension on int {
+  int twice() => this * 2;
+}
+
+enum Slot<T> { first, second }
+
+class Pair {
+  static const int low = 1, high = 2;
+  Pair.of(this.left) : right = 0;
+  bool operator ==(Object other) => true;
+}
+]==]
+  local out = idx(src, "dart")
+  has(out, {
+    "  extension _ [1-3]",
+    "    twice() int [2]",
+    "  enum Slot<T> [5]",
+    "    low int [8]",
+    "    high int [8]",
+    "    Pair.of(this.left) [9]",
+    "    bool operator ==(Object other) [10]",
+  })
+end)

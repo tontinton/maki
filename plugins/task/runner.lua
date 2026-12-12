@@ -26,6 +26,9 @@ local ASSIGNED_MODEL_CONTEXT = "model `%s`, assigned to the %s tier: "
 local INVALID_INPUT_PREFIX =
   "Input does not match the required schema. Fix the errors and call structured_output again:\n"
 
+local TIERS = { strong = true, medium = true, weak = true }
+local INVALID_DEFAULT_TIER = 'plugins.task.default_tier: invalid model tier "%s" (expected: strong, medium, weak)'
+
 local Runner = {}
 
 local opts = maki.api.register_options({
@@ -44,7 +47,17 @@ local opts = maki.api.register_options({
     default = false,
     desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
   },
+  default_tier = {
+    type = "string",
+    desc = "Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model.",
+  },
 })
+
+if opts.default_tier and not TIERS[opts.default_tier] then
+  error(string.format(INVALID_DEFAULT_TIER, opts.default_tier), 0)
+end
+
+local tier_when_omitted = opts.default_tier and string.format('the "%s" tier', opts.default_tier) or "current model"
 
 local schema = {
   type = "object",
@@ -65,7 +78,9 @@ local schema = {
     },
     model_tier = {
       type = "string",
-      description = 'Model tier (optional, omit to use current model, capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
+      description = "Model tier (optional, omit to use "
+        .. tier_when_omitted
+        .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
     },
     thinking = {
       description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
@@ -89,7 +104,7 @@ end
 if opts.allow_background then
   schema.properties.background = {
     type = "boolean",
-    description = "Run in the background. The result arrives as a message. Default to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
+    description = "Run in the background. The result arrives as a message. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
     needs_background = true,
   }
 end
@@ -144,7 +159,7 @@ function Runner.prepare(input, ctx)
   end
 
   local model, model_err = maki.agent.resolve_model(ctx, {
-    tier = input.model_tier,
+    tier = input.model_tier or opts.default_tier,
     spec = opts.allow_model and input.model or nil,
   })
   if model_err then

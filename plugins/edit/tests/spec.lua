@@ -482,6 +482,9 @@ case("replace_lines_refuses_stale_line_numbers", function()
   local _, nearest_wins = replace_lines(content, 5, 5, "XXX", "bbb")
   has(nearest_wins, "at line 4")
 
+  local _, moved_past_a_prefix = replace_lines("})\nxxx\n}\n", 1, 1, "XXX", "}")
+  has(moved_past_a_prefix, "at line 3")
+
   local _, gone = replace_lines(content, 1, 1, "XXX", "zzz")
   has(gone, STALE_MSG)
   has(gone, "read the file again")
@@ -491,6 +494,22 @@ case("replace_lines_refuses_stale_line_numbers", function()
 
   local _, range_first = replace_lines(content, 9, 9, "XXX", "bbb")
   has(range_first, "out of range")
+end)
+
+case("replace_lines_mismatch_shows_where_long_lines_differ", function()
+  local shared = "- [ ] `ci/affected.sh` treats any `Cargo.lock` change"
+  local content = shared .. " as affecting everything\n" .. shared .. " às affecting nothing\n"
+
+  local _, prefix = replace_lines(content, 1, 1, "XXX", shared)
+  has(prefix, 'line 1 is "…` change as affecting everything", not "…` change"')
+  has(prefix, "only the start of that line")
+
+  local _, later = replace_lines(content, 1, 1, "XXX", shared .. " as affecting nothing")
+  has(later, 'is "…fecting everything", not "…fecting nothing"')
+  has(later, STALE_MSG)
+
+  local _, inside_a_char = replace_lines(content, 2, 2, "XXX", shared .. " ás affecting nothing")
+  has(inside_a_char, 'is "… change às affecting nothing", not "… change ás affecting nothing"')
 end)
 
 case("replace_lines_insert_mode", function()

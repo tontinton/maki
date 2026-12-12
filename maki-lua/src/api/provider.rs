@@ -853,7 +853,8 @@ fn usage_value(usage: &maki_providers::ProviderUsage) -> Result<Value, String> {
 ///            `"resolve"` before the first request, `"refresh"` after a 401
 ///            on the newest credentials, or `"reload"` to re-read stored
 ///            credentials after a login or another maki process changed them.
-///            Spend a refresh token only on `"refresh"`.
+///            Spend a refresh token only on `"refresh"`. Failing with a 400
+///            or 401 asks the user to log in again.
 ///            Omitting `base_url` keeps the current one. A returned header
 ///            replaces one maki or `openai.headers` sets.
 ///   `list_models` (function) `function(ctx)` returning model rows for a

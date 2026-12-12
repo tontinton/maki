@@ -198,6 +198,13 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         plugin_access: PluginAccess::UserOnly,
     },
     BuiltinCommand {
+        name: "/permissions",
+        description: "View and remove permission rules",
+        max_args: 0,
+        bang: false,
+        plugin_access: PluginAccess::UserOnly,
+    },
+    BuiltinCommand {
         name: "/packupdate",
         description: "Update packages (++lockfile, ! skips review)",
         max_args: 2,

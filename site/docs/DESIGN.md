@@ -15,7 +15,7 @@
 - Mono (`--font-mono`, JetBrains Mono) is the machine voice: nav, h3 (mostly API names), labels, `th`, code.
 - h1 Nunito 800 `clamp(2.1rem, 4vw, 2.75rem)`, `-0.03em`, like the plugins title. The paragraph right after it is the lede: 1.1rem, `--ink-2`.
 - h2 Nunito 800 1.55rem with a hairline rule above, like the landing's sections. h3 mono 700 ~1rem, like the landing's item labels. Max 3 levels.
-- Labels (sidebar groups, toc, eyebrow, pn-dir, th): mono, lowercase, `--ink-3`, no letter-spacing. Uppercase tracked eyebrows are gone with the old system.
+- Labels (sidebar groups, toc, pn-dir, th): mono, lowercase, `--ink-3`, no letter-spacing. No eyebrow over the h1: the sidebar already names the page's group, so a label restating it is furniture.
 - Both faces are self-hosted in `static/fonts/` and preloaded, so the landing, plugins and docs share one cached copy.
 
 ## Color

@@ -60,3 +60,39 @@ enum Status
     "enum Status",
   })
 end)
+
+case("php_use_forms_and_declaration_lists", function()
+  local src = [==[<?php
+use App\Models\Post as P, App\Other;
+use function /**/ App\helpers\fmt;
+use App\Group\{First, Second as S};
+
+const LOW = 1, HIGH = OTHER;
+
+interface Store extends Readable, Writable
+{
+}
+
+final class Point extends /* base */ Shape implements Countable, Stringable
+{
+    public int $x = 0, $y = 0;
+}
+
+enum Suit: string implements HasLabel
+{
+    case Hearts = 'h';
+    case Spades = 's';
+}
+]==]
+  local out = idx(src, "php")
+  has(out, {
+    "  App\\{Group\\{First, Second}, Models\\Post, Other, helpers\\fmt}",
+    "  LOW [6]",
+    "  HIGH [6]",
+    "  Store extends Readable, Writable [8-10]",
+    "  final Point extends Shape implements Countable, Stringable [12-15]",
+    "    public int $x $y [14]",
+    "  enum Suit: string implements HasLabel [17-21]",
+    "    Hearts, Spades",
+  })
+end)

@@ -14,6 +14,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use maki_config::ThinkingDisplay;
 use maki_config::providers::ProvidersConfig;
 use reqwest::Client;
 use reqwest::header::HeaderMap;
@@ -879,6 +880,7 @@ impl CatalogTransport {
                     &system_blocks,
                     tools,
                     opts.thinking,
+                    ThinkingDisplay::Summarized,
                     auth.top_p,
                 );
                 body["model"] = serde_json::json!(model.id);
@@ -897,7 +899,7 @@ impl CatalogTransport {
                 )?;
                 debug!(model = %model.id, "sending Anthropic-format request via catalog");
                 ok_sse(client, request, self.chat_compat.stream_timeout(), |body| {
-                    anthropic::parse_sse(body, event_tx)
+                    anthropic::parse_sse(body, event_tx, ThinkingDisplay::Summarized)
                 })
                 .await
             }

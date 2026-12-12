@@ -677,6 +677,7 @@ impl StreamedText {
                 thinking: self.reasoning,
                 signature: None,
                 reasoning_id: self.reasoning_id,
+                progress_update: false,
             });
         }
         if !self.text.is_empty() {
@@ -1086,8 +1087,9 @@ data: [DONE]\n\n";
             match e {
                 ProviderEvent::ThinkingDelta { text } => thinking.push(text),
                 ProviderEvent::TextDelta { text } => text_deltas.push(text),
-                ProviderEvent::ToolUseStart { .. } => {}
-                ProviderEvent::PromptProgress { .. } => {}
+                ProviderEvent::ProgressUpdate { .. }
+                | ProviderEvent::ToolUseStart { .. }
+                | ProviderEvent::PromptProgress { .. } => {}
             }
         }
         assert_eq!(thinking, vec!["Let me think", "..."]);
@@ -1500,6 +1502,7 @@ data: [DONE]\n\n";
                     thinking: "Let me think...".into(),
                     signature: None,
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 ContentBlock::Text {
                     text: "Hello".into(),
@@ -1522,6 +1525,7 @@ data: [DONE]\n\n";
                 thinking: "Just thinking...".into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             }],
             ..Default::default()
         }];

@@ -912,6 +912,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                     thinking: "weighing it".to_string(),
                     signature: None,
                     reasoning_id,
+                    progress_update: false,
                 },
                 ContentBlock::Text {
                     text: "answer".to_string(),

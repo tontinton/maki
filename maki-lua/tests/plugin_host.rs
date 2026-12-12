@@ -28,7 +28,7 @@ use maki_agent::{
 };
 use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
-    ThinkingLines, ToolKey, ToolOutputLines,
+    ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
 };
 use maki_lua::test_support::{fire_autocmd, runtime};
 use maki_lua::{
@@ -6135,6 +6135,35 @@ fn restore_tool_async_ordering_and_delivery() {
     );
 }
 
+#[test]
+fn write_tool_append_reports_appended_bytes_and_file_size() {
+    const EXISTING: &str = "alpha\n";
+    const APPENDED: &str = "beta\n";
+
+    let (reg, _host) = builtins_host();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("notes.txt");
+    std::fs::write(&path, EXISTING).unwrap();
+
+    let output = exec_tool(
+        &reg,
+        "write",
+        serde_json::json!({"path": path, "content": APPENDED, "append": true}),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{EXISTING}{APPENDED}")
+    );
+    let appended = format!("appended {} bytes to ", APPENDED.len());
+    let total = format!("(file now {} bytes)", EXISTING.len() + APPENDED.len());
+    assert!(
+        output.starts_with(&appended) && output.ends_with(&total),
+        "got: {output}"
+    );
+}
+
 /// The paths are not `.md`: compiling the markdown syntax costs seconds of
 /// CPU in a debug build, which a loaded CI runner stretches past the 30s
 /// restore barrier, and the assertions only read plain text.
@@ -8857,10 +8886,12 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
     const OPENED_UNDER: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Adaptive,
         fast: false,
+        display: ThinkingDisplay::Summarized,
     };
     const LOWERED_TO: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Off,
         fast: false,
+        display: ThinkingDisplay::Summarized,
     };
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();

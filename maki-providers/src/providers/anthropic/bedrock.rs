@@ -17,6 +17,7 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_sigv4::http_request::{self as sigv4, SignableBody, SignableRequest, SigningSettings};
 use aws_sigv4::sign::v4;
 use base64::Engine;
+use maki_config::ThinkingDisplay;
 use maki_storage::id::SessionRef;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, Request};
@@ -448,6 +449,7 @@ impl Provider for Bedrock {
                 }],
                 tools,
                 opts.thinking,
+                ThinkingDisplay::Summarized,
                 self.top_p,
             );
             // Fast mode lives only on the direct API, so Bedrock skips `opts.fast`
@@ -495,7 +497,7 @@ impl Provider for Bedrock {
                 return Err(AgentError::from_response(response).await);
             }
 
-            let mut parser = shared::EventParser::new();
+            let mut parser = shared::EventParser::new(ThinkingDisplay::Summarized);
             let mut frame_buf = Vec::new();
 
             while let Some(chunk) = response.chunk().await? {
@@ -862,7 +864,7 @@ mod tests {
     #[tokio::test]
     async fn event_parser_text_stream() {
         let (tx, mut rx) = unbounded_channel();
-        let mut parser = shared::EventParser::new();
+        let mut parser = shared::EventParser::new(ThinkingDisplay::Summarized);
 
         let steps: &[(&str, &str)] = &[
             (

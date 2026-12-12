@@ -738,6 +738,10 @@ pub enum AgentEvent {
     ThinkingDelta {
         text: String,
     },
+    /// A note the model wrote to the user between tool calls.
+    ProgressUpdate {
+        text: String,
+    },
     ToolPending {
         id: String,
         name: String,

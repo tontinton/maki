@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
+use maki_config::ThinkingDisplay;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -35,6 +36,7 @@ pub(crate) const LONG_CONTEXT_BETA: &str = "context-1m-2025-08-07";
 pub(crate) const LONG_CONTEXT_WINDOW: u32 = 1_000_000;
 
 pub(crate) const DISPLACED_ERROR_PREFIX: &str = "Tool call failed: ";
+const THINKING_TYPE: &str = "thinking";
 
 pub(crate) fn strip_long_context(model_id: &str) -> &str {
     model_id
@@ -191,18 +193,28 @@ pub(crate) struct WireContentBlock<'a> {
     pub cache_control: Option<CacheControl>,
 }
 
-/// Only a tool result that loaded tools is rebuilt: `loaded_tools` is not a
-/// wire field, and the loads become `tool_reference` parts.
+/// Two blocks hold fields the API does not know. A tool result that loaded
+/// tools turns its loads into `tool_reference` parts, and thinking goes out
+/// without its `progress_update` flag.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum WireBlock<'a> {
     Verbatim(&'a ContentBlock),
+    Thinking {
+        r#type: &'static str,
+        thinking: &'a str,
+        signature: Option<&'a str>,
+    },
     Rebuilt(Value),
 }
 
 impl WireBlock<'_> {
     fn is_thinking(&self) -> bool {
-        matches!(self, Self::Verbatim(block) if block.is_thinking())
+        match self {
+            Self::Verbatim(block) => block.is_thinking(),
+            Self::Thinking { .. } => true,
+            Self::Rebuilt(_) => false,
+        }
     }
 }
 
@@ -232,6 +244,19 @@ fn wire_block<'a>(
     block: &'a ContentBlock,
     unreferenced: &mut HashSet<&str>,
 ) -> (WireBlock<'a>, Option<Value>) {
+    if let ContentBlock::Thinking {
+        thinking,
+        signature,
+        ..
+    } = block
+    {
+        let wire = WireBlock::Thinking {
+            r#type: THINKING_TYPE,
+            thinking,
+            signature: signature.as_deref(),
+        };
+        return (wire, None);
+    }
     let ContentBlock::ToolResult {
         tool_use_id,
         content,
@@ -384,6 +409,7 @@ pub(crate) fn build_request_body_with_system(
     system_blocks: &[SystemBlock<'_>],
     tools: &Value,
     thinking: ThinkingConfig,
+    display: ThinkingDisplay,
     top_p: Option<f64>,
 ) -> Value {
     let wire_messages = build_wire_messages(messages, tools);
@@ -402,7 +428,7 @@ pub(crate) fn build_request_body_with_system(
         body["top_p"] = json!(top_p);
     }
 
-    thinking.apply_to_body(&mut body, model);
+    thinking.apply_to_body(&mut body, model, display);
     body
 }
 
@@ -413,10 +439,13 @@ pub(super) struct EventParser {
     usage: TokenUsage,
     stop_reason: Option<StopReason>,
     input_transformations: Vec<InputTransformation>,
+    /// Under `display: "updates"` reasoning comes back empty, so any thinking
+    /// text is a progress update.
+    progress_updates: bool,
 }
 
 impl EventParser {
-    pub fn new() -> Self {
+    pub fn new(display: ThinkingDisplay) -> Self {
         Self {
             content_blocks: Vec::new(),
             current_tool_json: String::new(),
@@ -424,6 +453,7 @@ impl EventParser {
             usage: TokenUsage::default(),
             stop_reason: None,
             input_transformations: Vec::new(),
+            progress_updates: display == ThinkingDisplay::Updates,
         }
     }
 
@@ -458,6 +488,7 @@ impl EventParser {
                                 thinking: String::new(),
                                 signature: None,
                                 reasoning_id: None,
+                                progress_update: false,
                             });
                         }
                         SseContentBlock::RedactedThinking { data } => {
@@ -495,7 +526,10 @@ impl EventParser {
                                 if let Some(ContentBlock::Thinking { thinking: t, .. }) = block {
                                     t.push_str(&thinking);
                                 }
-                                event_tx.send(ProviderEvent::ThinkingDelta { text: thinking })?;
+                                if !self.progress_updates {
+                                    event_tx
+                                        .send(ProviderEvent::ThinkingDelta { text: thinking })?;
+                                }
                             }
                         }
                         Delta::Signature { signature } => {
@@ -510,14 +544,23 @@ impl EventParser {
                 }
                 Err(e) => warn!(error = %e, "failed to parse content_block_delta"),
             },
-            "content_block_stop" => {
-                if let Some(ContentBlock::ToolUse {
+            "content_block_stop" => match self.content_blocks.get_mut(self.current_block_idx) {
+                Some(ContentBlock::Thinking {
+                    thinking,
+                    progress_update,
+                    ..
+                }) if self.progress_updates && !thinking.is_empty() => {
+                    *progress_update = true;
+                    event_tx.send(ProviderEvent::ProgressUpdate {
+                        text: thinking.clone(),
+                    })?;
+                }
+                Some(ContentBlock::ToolUse {
                     name,
                     input,
                     input_error,
                     ..
-                }) = self.content_blocks.get_mut(self.current_block_idx)
-                {
+                }) => {
                     match parse_tool_input(name, &self.current_tool_json) {
                         Ok(v) => *input = v,
                         Err(error) => {
@@ -527,7 +570,8 @@ impl EventParser {
                     }
                     self.current_tool_json.clear();
                 }
-            }
+                _ => {}
+            },
             "message_delta" => {
                 if let Ok(ev) = serde_json::from_str::<MessageDeltaEvent>(data) {
                     if let Some(u) = ev.usage {
@@ -596,6 +640,7 @@ impl EventParser {
 mod tests {
     use std::sync::Arc;
 
+    use maki_config::ThinkingDisplay;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -666,6 +711,7 @@ mod tests {
             }],
             &json!([]),
             thinking,
+            ThinkingDisplay::Summarized,
             Some(0.8),
         );
         assert_eq!(body.get("top_p") == Some(&json!(0.8)), sent);
@@ -693,6 +739,7 @@ mod tests {
             }],
             tools,
             ThinkingConfig::Adaptive,
+            ThinkingDisplay::Summarized,
             None,
         );
         strip_cache_control(&mut body);
@@ -753,6 +800,7 @@ mod tests {
             }],
             &tools(),
             ThinkingConfig::Adaptive,
+            ThinkingDisplay::Summarized,
             None,
         );
         insta::with_settings!({sort_maps => true}, {

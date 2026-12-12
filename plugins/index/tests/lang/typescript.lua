@@ -4,6 +4,7 @@ local case = th.case
 local idx = helpers.idx
 local idx_with_meta = helpers.idx_with_meta
 local has = helpers.has
+local lacks = helpers.lacks
 
 case("ts_all_sections", function()
   local src = [==[/** Function docs */
@@ -54,4 +55,32 @@ case("ts_class_members_have_ranged_meta", function()
 ]==]
   local text, meta = idx_with_meta(src, "typescript")
   helpers.assert_ranged_meta(text, meta, { "add(", "match(" })
+end)
+
+case("ts_folds_lines_and_keeps_type_parameters", function()
+  local src = [==[import {
+  first,
+  second,
+} from "./both";
+
+export function pick<T>(
+  items: T[],
+): T {
+  return items[0];
+}
+
+export class Box {
+  value = 1;
+  get?<K>(key: K): K { return key; }
+}
+]==]
+  local out = idx(src, "typescript")
+  has(out, {
+    '  { first, second, } from "./both"',
+    "  export pick<T>( items: T[], ): T [6-10]",
+    "  export Box [12-15]",
+    "    value [13]",
+    "    get?<K>(key: K): K [14]",
+  })
+  lacks(out, { "export value", "export get" })
 end)

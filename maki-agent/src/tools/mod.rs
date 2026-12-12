@@ -728,7 +728,11 @@ pub fn cli_tool_ctx() -> ToolContext {
 pub mod test_support {
     use std::borrow::Cow;
     #[cfg(test)]
+    use std::fs;
+    #[cfg(test)]
     use std::io::Write;
+    #[cfg(test)]
+    use std::time::{Duration, SystemTime};
 
     use arc_swap::ArcSwap;
     use maki_providers::Timeouts;
@@ -738,7 +742,11 @@ pub mod test_support {
     use crate::live_session::AgentSeed;
     use crate::{Envelope, EventSender, ModelSlot, ToolOutput};
 
-    use super::*;
+    use super::{
+        AgentConfig, AgentMode, Arc, CancelToken, DescriptionContext, FileAccess, LazyLock, Path,
+        PermissionManager, ProjectConfig, SessionRef, ToolAudience, ToolContext, ToolOutputLines,
+        ToolOutputMode, ToolRegistry, Value, interpreter_ctx, registry,
+    };
 
     pub const GUARDED_TOOL_NAME: &str = "guarded_mock";
 

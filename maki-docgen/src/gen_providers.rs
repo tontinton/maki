@@ -430,7 +430,7 @@ Every hook is optional. Without any, the provider reads its key from `api_key_en
 | `login(ctx)` | `maki auth login <slug>` |
 | `logout(ctx)` | `maki auth logout <slug>` |
 
-Each hook gets a [`ctx`](/docs/lua-api/#maki-provider-register) table first, with the slug, the current origin and headers, and a `ctx.get_json` helper. Build URLs from `ctx.base_url` so side calls follow a user who points the slug at a gateway. To fail, return `nil, err` with an error from `ctx.get_json` or `maki.provider.http_error`, and Maki retries as it would for a built-in provider.
+Each hook gets a [`ctx`](/docs/lua-api/#maki-provider-register) table first, with the slug, the current origin and headers, and a `ctx.get_json` helper. Build URLs from `ctx.base_url` so side calls follow a user who points the slug at a gateway. To fail, return `nil, err` with an error from `ctx.get_json` or `maki.provider.http_error`, and Maki retries as it would for a built-in provider. An `auth` hook that fails with a 400 or 401, which is how a token endpoint refuses an expired refresh token, makes Maki ask the user to log in again.
 
 Credentials resolve on the first request. A provider with missing or expired credentials stays in the picker and fails when you send a message, like a built-in provider with no API key.
 

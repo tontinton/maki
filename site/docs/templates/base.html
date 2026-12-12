@@ -257,12 +257,11 @@
     .page-head {
       display: flex;
       align-items: center;
-      justify-content: space-between;
+      justify-content: flex-end;
       gap: 1rem;
       min-height: 1.6rem;
       margin-bottom: 0.6rem;
     }
-    .eyebrow { font-family: var(--font-mono); font-size: 0.82rem; color: var(--ink-3); text-transform: lowercase; }
     .page-actions { display: flex; align-items: center; gap: 0.6rem; }
     .page-tokens { font-family: var(--font-mono); font-size: 0.74rem; color: var(--ink-3); white-space: nowrap; }
     .page-tokens:empty { display: none; }
@@ -455,7 +454,7 @@
     /* ── docs index ── */
     .doc-group { margin-block: 2.25rem; }
     .doc-group-head { display: flex; align-items: baseline; gap: 0.75rem; margin-bottom: 0.6rem; }
-    .doc-group-head .eyebrow { text-transform: none; font-family: var(--font-body); font-size: 1.2rem; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); }
+    .doc-group-head .eyebrow { font-size: 1.2rem; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); }
     .doc-group-head .tagline { font-family: var(--font-mono); font-size: 0.8rem; color: var(--ink-3); }
     .card-grid { overflow: hidden; border: 1px solid var(--rule); border-radius: 10px; }
     a.card {

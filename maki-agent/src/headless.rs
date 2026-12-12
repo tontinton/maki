@@ -95,6 +95,7 @@ fn adopt_chat_settings(seed: Option<&AgentSeed>, input: &AgentInput) {
         let opts = RequestOptions {
             thinking: input.thinking,
             fast: input.fast,
+            ..Default::default()
         };
         seed.set_chat_settings(opts, &input.mode);
     }

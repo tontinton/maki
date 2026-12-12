@@ -95,7 +95,7 @@ fn symbol(_lua: &Lua, this: &LuaNode) -> LuaResult<i64> {
 /// @return (string) Node identity string.
 #[lua_fn]
 fn id(_lua: &Lua, this: &LuaNode) -> LuaResult<String> {
-    Ok(format!("{}", this.ts_node()?.id()))
+    Ok(this.id.to_string())
 }
 
 /// Returns the range of this node as multiple return values.

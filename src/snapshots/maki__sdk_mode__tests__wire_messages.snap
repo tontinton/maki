@@ -4,13 +4,18 @@ expression: messages
 ---
 [
   {
+    "apiKeySource": "none",
     "cwd": "/tmp",
+    "mcp_servers": [],
     "model": "test",
+    "output_style": "default",
     "permissionMode": "default",
     "session_id": "01965087-4c71-7f00-8000-000000000000",
+    "slash_commands": [],
     "subtype": "init",
     "tools": [
-      "Read"
+      "Read",
+      "mcp__docs__search"
     ],
     "type": "system",
     "uuid": "u"

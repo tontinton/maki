@@ -60,6 +60,7 @@ async fn forward_provider_events(
                 AgentEvent::TextDelta { text }
             }
             ProviderEvent::ThinkingDelta { text } => AgentEvent::ThinkingDelta { text },
+            ProviderEvent::ProgressUpdate { text } => AgentEvent::ProgressUpdate { text },
             ProviderEvent::ToolUseStart { id, name } => AgentEvent::ToolPending {
                 id,
                 name: canonical_tool_name(&name).to_owned(),
@@ -438,7 +439,7 @@ mod tests {
     fn opts_with(thinking: ThinkingConfig) -> RequestOptions {
         RequestOptions {
             thinking,
-            fast: false,
+            ..Default::default()
         }
     }
 

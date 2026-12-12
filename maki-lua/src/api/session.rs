@@ -1937,6 +1937,7 @@ mod tests {
                     thinking: THOUGHT.into(),
                     signature: Some(SIGNATURE.into()),
                     reasoning_id: None,
+                    progress_update: false,
                 },
                 ContentBlock::RedactedThinking {
                     data: SIGNATURE.into(),

@@ -53,3 +53,42 @@ type Callback = String => Unit
     "type Callback",
   })
 end)
+
+case("scala_signatures_follow_the_source", function()
+  local src = [==[
+import cats.{Eq, syntax.eq.*}
+
+final case class Point[A](x: A, y: A)(implicit ev: Eq[A]) extends Shape
+
+trait Monoid[A] {
+  def zero: A
+  def combine(x: A, y: A): A
+  val name: String
+  protected lazy val cache = Map.empty[A, A]
+}
+
+object Monoid {
+  inline def apply[A](using m: Monoid[A])(x: A): Monoid[A] = m
+}
+
+enum Color(val rgb: Int) extends Paint:
+  case Red extends Color(0xff0000)
+  case Green, Blue
+
+opaque type Id = Long
+]==]
+  local out = idx(src, "scala")
+  has(out, {
+    "cats.{Eq, syntax.eq.*}",
+    "final case class Point[A](x: A, y: A)(implicit ev: Eq[A]) extends Shape [3]",
+    "trait Monoid[A] [5-10]",
+    "def zero: A [6]",
+    "def combine(x: A, y: A): A [7]",
+    "val name: String [8]",
+    "protected lazy val cache [9]",
+    "inline def apply[A](using m: Monoid[A])(x: A): Monoid[A] [13]",
+    "enum Color(val rgb: Int) extends Paint",
+    "Red, Green, Blue",
+    "opaque type Id = Long [20]",
+  })
+end)

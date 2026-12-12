@@ -463,8 +463,7 @@
     .install:hover { background: var(--soft-hover); }
     .install-note {
       margin-top: 0.45rem;
-      font-family: var(--font-mono);
-      font-size: 0.84rem;
+      font-size: 0.9rem;
       color: var(--ink-3);
     }
     .os-swap {
@@ -717,12 +716,13 @@
     .feature { max-width: 54ch; }
     .feature strong {
       display: block;
-      font-family: var(--font-mono);
-      font-weight: 700;
-      font-size: 1.05rem;
+      font-weight: 800;
+      font-size: 1.1rem;
       letter-spacing: -0.01em;
       margin-bottom: 0.6rem;
     }
+    /* mono is the machine voice: only a label that is a tool's name gets it */
+    .feature strong.tool { font-family: var(--font-mono); font-weight: 700; font-size: 1.05rem; }
     .feature p + p { margin-top: 0.5rem; }
     .feature p, .feature-rest {
       font-size: 1.06rem;
@@ -852,8 +852,7 @@
       margin: clamp(2.5rem, 5vw, 3.5rem) auto 0;
     }
     .doom-line {
-      font-family: var(--font-mono);
-      font-size: 1.05rem;
+      font-size: 1.06rem;
       color: var(--ink-2);
       text-align: center;
       margin-bottom: 0.85rem;
@@ -888,8 +887,8 @@
       padding: 0.62rem 0.95rem;
       border-radius: 8px;
       background: var(--soft);
-      font-family: var(--font-mono);
-      font-size: 0.96rem;
+      font-size: 1rem;
+      font-weight: 600;
       color: var(--ink-2);
       transition: background 0.1s, color 0.1s;
     }
@@ -929,8 +928,7 @@
     footer {
       padding: clamp(4rem, 9vw, 7rem) 1.5rem clamp(1.5rem, 3vw, 2rem);
       text-align: center;
-      font-family: var(--font-mono);
-      font-size: 0.88rem;
+      font-size: 0.92rem;
       color: var(--ink-3);
     }
     footer a { color: var(--ink-2); }
@@ -987,26 +985,6 @@
       text-align: center;
       color: var(--t-ink);
     }
-
-    /* the sandbox prints its result when you reach it */
-    .exec-out .l {
-      opacity: 0;
-      transform: translateY(3px);
-      transition: opacity 0.18s ease, transform 0.18s ease;
-    }
-    .exec-out .l:nth-child(2) { transition-delay: 0.12s; }
-    .exec-out .l:nth-child(3) { transition-delay: 0.24s; }
-    .ran .exec-out .l { opacity: 1; transform: none; }
-    .run-caret {
-      display: inline-block;
-      width: 0.55em;
-      height: 1em;
-      vertical-align: text-bottom;
-      background: var(--t-fn);
-      animation: blink 1.15s steps(1) infinite;
-    }
-    .ran .run-caret { display: none; }
-    @keyframes blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0; } }
 
     /* the hero borrows the same entrance, but from CSS: it starts on the first paint instead of
        waiting for the parser to reach the script at the end of the body */
@@ -1153,7 +1131,7 @@
   <section class="block" id="benchmark" data-section="benchmark">
     <figure class="bench">
       <a href="bench.svg" target="_blank" rel="noopener"><img src="bench.svg" width="1344" height="940" alt="Maki 0.5.5 at 70% pass rate and $2.06 per pass, against the FrontierHarness Eval baselines (Codex 66.7% at $3.47, Claude Code 63.3% at $18.34)"></a>
-      <figcaption><a href="https://frontierharness.org/" target="_blank" rel="noopener">FrontierHarness Eval</a> benchmark result, <a href="https://github.com/tontinton/maki/releases/download/v0.5.5/frontierharness-report-2026-09-21.zip">click here to download report.zip</a></figcaption>
+      <figcaption><a href="https://frontierharness.org/" target="_blank" rel="noopener">FrontierHarness Eval</a> benchmark result. Full report: <a href="https://github.com/tontinton/maki/releases/download/v0.5.5/frontierharness-report-2026-09-21.zip">report.zip</a></figcaption>
     </figure>
   </section>
 
@@ -1164,22 +1142,22 @@
 
     <div class="features">
       <div class="feature">
-        <strong><a href="#index">index</a></strong>
+        <strong class="tool"><a href="#index">index</a></strong>
         <p>Parses 15 languages into skeletons: imports, type defs, function signatures with their line ranges.</p>
         <p>Costs 59 tok/turn, saves 224 on reads. Reads were ~65% of my tokens, so this one is big.</p>
       </div>
       <div class="feature">
-        <strong><a href="#exec">code_execution</a></strong>
+        <strong class="tool"><a href="#exec">code_execution</a></strong>
         <p>A sandboxed Python interpreter where every tool is an <code>async</code> function.</p>
         <p>The model gathers 50 reads, greps them, prints the 3 lines that matter. The rest never touches your context.</p>
       </div>
       <div class="feature">
-        <strong><a href="/docs/mcp/#tool-search" target="_blank" rel="noopener">tool_search</a></strong>
+        <strong class="tool"><a href="/docs/mcp/#tool-search" target="_blank" rel="noopener">tool_search</a></strong>
         <p>Datadog's MCP server has over 100 tools. Every definition sits in your context on every request, used or not.</p>
         <p>Maki hides them behind one search tool and loads what the model asks for.</p>
       </div>
       <div class="feature">
-        <strong>task</strong>
+        <strong class="tool">task</strong>
         <p>The model picks weak, medium, or strong for each subagent. Haiku-tier for grep-heavy research, opus-tier for architecture.</p>
         <p>You get a summary, not the transcript.</p>
       </div>
@@ -1194,7 +1172,7 @@
 
   <section class="block reveal" id="index" data-section="index">
     <div class="sec-head">
-      <h2>index: read less, know more</h2>
+      <h2>index: skeletons instead of whole files</h2>
       <p>Instead of reading full files, <code>index</code> parses with tree-sitter and returns a compact skeleton.</p>
       <p>The model sees the structure, then reads only the lines it needs.</p>
     </div>
@@ -1230,7 +1208,7 @@
 
   <section class="block reveal" id="exec" data-section="code_execution">
     <div class="sec-head">
-      <h2>code_execution: think inside the sandbox</h2>
+      <h2>code_execution: tools as Python functions</h2>
       <p>Tools are exposed as <code>async</code> Python functions.</p>
       <p>The model writes a script, runs it sandboxed, and only the <code>print()</code> output enters your context.</p>
     </div>
@@ -1258,7 +1236,7 @@ imports = <span class="fn">set</span>()
       </div>
       <div class="pane">
         <div class="pane-label"><b>output</b><span>3 lines</span></div>
-        <pre class="exec-out"><span class="l out">src/lib/csv.ts       parseCsvLegacy</span><span class="l out">src/auth/jwt.ts      signV1</span><span class="l out">src/utils/phone.ts   formatE164</span><span class="run-caret"></span></pre>
+        <pre class="exec-out"><span class="l out">src/lib/csv.ts       parseCsvLegacy</span><span class="l out">src/auth/jwt.ts      signV1</span><span class="l out">src/utils/phone.ts   formatE164</span></pre>
       </div>
     </div>
 
@@ -1291,7 +1269,7 @@ imports = <span class="fn">set</span>()
       <p><code>/btw</code> runs a side query without touching the current session. <code>!</code> runs shell commands, <code>!!</code> runs them silently.</p>
     </div>
     <div class="feature">
-      <strong>Sensible permissions</strong>
+      <strong>Bash-aware permissions</strong>
       <p>Bash commands are parsed with tree-sitter so maki knows what's actually being run.</p>
       <p><code>git diff &amp;&amp; rm -rf /</code> correctly flags both <code>git</code> and <code>rm</code>. Most agents only see <code>git</code>. Handles subshells, command substitution, pipes.</p>
       <p>Per-tool allow/deny rules, or <code>--yolo</code> to skip it all.</p>
@@ -1303,7 +1281,7 @@ imports = <span class="fn">set</span>()
 
   <section class="block reveal" id="lua" data-section="lua">
     <div class="sec-head">
-      <h2>Lua plugins: hackable all the way down</h2>
+      <h2>Lua plugins</h2>
       <p>Every built-in tool, <code>read</code>, <code>bash</code>, <code>edit</code>, even <code>batch</code>, is itself a Lua plugin. Read them in <a href="https://github.com/tontinton/maki/tree/main/plugins" target="_blank" rel="noopener"><code>./plugins</code></a>.</p>
       <p>The <a href="/docs/lua-api/">API</a> mirrors Neovim (<code>maki.fs</code>, <code>maki.uv</code>, <code>maki.keymap</code>, <code>maki.treesitter</code>), so it feels familiar.</p>
       <p>Drop a file in <code>~/.config/maki/lua/</code> and <code>require</code> it from <code>init.lua</code> to add tools, slash commands, keymaps, UI, or a whole <a href="#providers">provider</a>.</p>
@@ -1525,9 +1503,8 @@ imports = <span class="fn">set</span>()
   document.querySelectorAll('.reveal').forEach(el =>
     onceVisible(el, 'visible', { threshold: 0.08, rootMargin: '0px 0px -40px 0px' }));
 
-  // the file fades down to what index actually keeps, and the sandbox prints its result
+  // the file fades down to what index actually keeps
   onceVisible(document.getElementById('index-demo'), 'dissolved', { threshold: 0.3 });
-  onceVisible(document.getElementById('exec'), 'ran', { threshold: 0.3 });
 
   // on phones the terminal is scaled down to fit, so the transport moves out of it
   if (matchMedia('(max-width: 768px)').matches) {

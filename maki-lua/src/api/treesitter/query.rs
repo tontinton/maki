@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
-use mlua::{Lua, MultiValue, Value as LuaValue};
+use mlua::{Lua, LuaString, MultiValue, Value as LuaValue};
 use regex::{Error as RegexError, Regex};
 use tree_sitter::{Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
+use crate::api::util::convert::TableExt;
 use crate::docs::{FnDoc, ParamDoc};
 use crate::language::Language;
 
 use super::node::LuaNode;
+
+const OPT_MAX_START_DEPTH: &str = "max_start_depth";
 
 const KNOWN_PREDICATES: &[&str] = &[
     "eq?",
@@ -23,7 +26,7 @@ const KNOWN_PREDICATES: &[&str] = &[
 #[allow(non_upper_case_globals)]
 const iter_captures__doc: FnDoc = FnDoc {
     name: "iter_captures",
-    args: "{node}, {source}, {start_row?}, {stop_row?}",
+    args: "{node}, {source}, {start_row?}, {stop_row?}, {opts?}",
     desc: "Iterates over every capture matched by this query. Each call to the returned iterator yields `(capture_index, node, metadata, match, active)`. Use this when you care about individual captures rather than whole pattern matches.",
     params: &[
         ParamDoc {
@@ -46,6 +49,11 @@ const iter_captures__doc: FnDoc = FnDoc {
             ty: "integer",
             desc: "Only match rows < this value (0-based).",
         },
+        ParamDoc {
+            name: "{opts?}",
+            ty: "table",
+            desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
+        },
     ],
     returns: "(function) Iterator yielding (integer, Node, table, table, integer).",
     guard: None,
@@ -56,7 +64,7 @@ const iter_captures__doc: FnDoc = FnDoc {
 #[allow(non_upper_case_globals)]
 const iter_matches__doc: FnDoc = FnDoc {
     name: "iter_matches",
-    args: "{node}, {source}, {start_row?}, {stop_row?}",
+    args: "{node}, {source}, {start_row?}, {stop_row?}, {opts?}",
     desc: "Iterates over every full pattern match in this query. Each call to the returned iterator yields `(pattern_index, captures, metadata, active)` where captures is a table keyed by capture index. Use this when you need all captures for a pattern together.",
     params: &[
         ParamDoc {
@@ -78,6 +86,11 @@ const iter_matches__doc: FnDoc = FnDoc {
             name: "{stop_row?}",
             ty: "integer",
             desc: "Only match rows < this value (0-based).",
+        },
+        ParamDoc {
+            name: "{opts?}",
+            ty: "table",
+            desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
         },
     ],
     returns: "(function) Iterator yielding (integer, table, table, integer).",
@@ -176,9 +189,10 @@ lua_table! {
 
 struct IterArgs {
     lua_node: LuaNode,
-    source: String,
+    source: LuaString,
     start_row: Option<usize>,
     stop_row: Option<usize>,
+    max_start_depth: Option<u32>,
 }
 
 impl IterArgs {
@@ -194,19 +208,24 @@ impl IterArgs {
         let source = args_iter
             .next()
             .and_then(|v| match v {
-                LuaValue::String(s) => s.to_str().ok().map(|s| s.to_owned()),
+                LuaValue::String(s) => Some(s),
                 _ => None,
             })
             .ok_or_else(|| mlua::Error::runtime(format!("{fn_name}: expected source as arg 2")))?;
 
         let start_row = args_iter.next().and_then(lua_to_usize);
         let stop_row = args_iter.next().and_then(lua_to_usize);
+        let max_start_depth = match args_iter.next() {
+            Some(LuaValue::Table(opts)) => opts.opt(OPT_MAX_START_DEPTH)?,
+            _ => None,
+        };
 
         Ok(Self {
             lua_node: lua_node.clone(),
             source,
             start_row,
             stop_row,
+            max_start_depth,
         })
     }
 }
@@ -275,18 +294,20 @@ fn stateful_iter<E: IterEntry>(lua: &mlua::Lua, results: Vec<E>) -> mlua::Result
     })
 }
 
-fn new_cursor(start_row: Option<usize>, stop_row: Option<usize>) -> QueryCursor {
+fn new_cursor(args: &IterArgs) -> QueryCursor {
     let mut cursor = QueryCursor::new();
-    if let Some(start) = start_row {
-        let end = stop_row.unwrap_or(usize::MAX);
+    if let Some(start) = args.start_row {
+        let end = args.stop_row.unwrap_or(usize::MAX);
         cursor.set_point_range(tree_sitter::Point::new(start, 0)..tree_sitter::Point::new(end, 0));
     }
+    cursor.set_max_start_depth(args.max_start_depth);
     cursor
 }
 
 fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureEntry>> {
-    let source_bytes = args.source.as_bytes();
-    let mut cursor = new_cursor(args.start_row, args.stop_row);
+    let source = args.source.as_bytes();
+    let source_bytes: &[u8] = &source;
+    let mut cursor = new_cursor(args);
     let mut regex_cache = HashMap::new();
     let mut results = Vec::new();
 
@@ -315,8 +336,9 @@ fn collect_captures(query: &Query, args: &IterArgs) -> mlua::Result<Vec<CaptureE
 }
 
 fn collect_matches(query: &Query, args: &IterArgs) -> mlua::Result<Vec<MatchEntry>> {
-    let source_bytes = args.source.as_bytes();
-    let mut cursor = new_cursor(args.start_row, args.stop_row);
+    let source = args.source.as_bytes();
+    let source_bytes: &[u8] = &source;
+    let mut cursor = new_cursor(args);
     let mut regex_cache = HashMap::new();
     let mut results = Vec::new();
 

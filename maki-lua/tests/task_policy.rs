@@ -20,7 +20,7 @@ use maki_agent::{
     ToolDoneEvent, ToolOutput,
 };
 use maki_lua::test_support::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK, runtime};
-use maki_lua::{MoveOutcome, PluginHost};
+use maki_lua::{MoveOutcome, PluginError, PluginHost};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -60,6 +60,10 @@ const PARTIAL_TEXT: &str = "half a transcript";
 const CANCELLED_ERR: &str = "cancelled";
 const SESSION_OPEN_ERR: &str = "session admission failed";
 const ASSIGNED_TIER: &str = "weak";
+const DEFAULT_TIER: &str = "medium";
+const UNKNOWN_TIER: &str = "mediums";
+const INVALID_DEFAULT_TIER: &str =
+    r#"plugins.task.default_tier: invalid model tier "mediums" (expected: strong, medium, weak)"#;
 /// Mirrors the task plugin's `ASSIGNED_MODEL_CONTEXT` for the stub's model.
 const ASSIGNED_MODEL_CONTEXT: &str = "model `test/model`, assigned to the weak tier: ";
 /// Mirrors the task plugin's `max_concurrent` default.
@@ -355,6 +359,12 @@ fn load_background_host() -> (Arc<ToolRegistry>, PluginHost) {
 fn load_task_host_with_opts(
     opts: serde_json::Map<String, serde_json::Value>,
 ) -> (Arc<ToolRegistry>, PluginHost) {
+    try_load_task_host_with_opts(opts).unwrap()
+}
+
+fn try_load_task_host_with_opts(
+    opts: serde_json::Map<String, serde_json::Value>,
+) -> Result<(Arc<ToolRegistry>, PluginHost), PluginError> {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
@@ -385,9 +395,8 @@ end
 {TASK_PLUGIN_SRC}
 "#
     );
-    host.load_source_with_opts("task_policy", &source, opts)
-        .unwrap();
-    (reg, host)
+    host.load_source_with_opts("task_policy", &source, opts)?;
+    Ok((reg, host))
 }
 
 fn exec_tool(reg: &ToolRegistry, name: &str, input: Value) -> Result<String, String> {
@@ -483,6 +492,40 @@ fn model_spec_forwards_full_spec_to_resolve_model() {
         opts.get("tier").is_none_or(Value::is_null),
         "tier should be unset when only model spec is given"
     );
+}
+
+#[test_case::test_case(None, DEFAULT_TIER ; "fills_in_for_an_omitted_tier")]
+#[test_case::test_case(Some(ASSIGNED_TIER), ASSIGNED_TIER ; "yields_to_the_tier_the_task_names")]
+fn default_tier_option(model_tier: Option<&str>, expected: &str) {
+    let mut opts = serde_json::Map::new();
+    opts.insert("default_tier".into(), json!(DEFAULT_TIER));
+    let (reg, _host) = load_task_host_with_opts(opts);
+    let entry = reg.get(TASK_TOOL).expect("task tool missing");
+    let description = entry.tool.schema()["properties"]["model_tier"]["description"].clone();
+    assert!(
+        description
+            .as_str()
+            .is_some_and(|d| d.contains(&format!("omit to use the \"{DEFAULT_TIER}\" tier"))),
+        "got: {description}"
+    );
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    if let Some(tier) = model_tier {
+        input["model_tier"] = json!(tier);
+    }
+
+    exec_tool(&reg, TASK_TOOL, input).expect("task failed");
+    assert_eq!(probe(&reg)["resolve_opts"]["tier"], json!(expected));
+}
+
+#[test]
+fn unknown_default_tier_fails_the_plugin_load() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("default_tier".into(), json!(UNKNOWN_TIER));
+    let err = try_load_task_host_with_opts(opts)
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(INVALID_DEFAULT_TIER), "got: {err}");
 }
 
 #[test]

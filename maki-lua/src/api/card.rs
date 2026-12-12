@@ -77,6 +77,8 @@ impl SessionActivity {
     pub(crate) fn of(event: &AgentEvent) -> Option<Self> {
         Some(match event {
             AgentEvent::TextDelta { text } => Self::Text(text.clone()),
+            // Whatever streams next is the reply, so the update ends its own line.
+            AgentEvent::ProgressUpdate { text } => Self::Text(format!("{text}\n")),
             AgentEvent::ToolStart(start) => Self::ToolStart {
                 id: start.id.clone(),
                 header: drawn_header(start),
@@ -620,6 +622,8 @@ mod tests {
     const PLUGIN_FRAME: &str = "the plugin's own frame";
     const DRAWN: &str = "save the frame";
     const DRAWN_STYLE: &str = "string";
+    const UPDATE: &str = "Found the config loader, checking the callers next.";
+    const REPLY: &str = "It reads init.lua";
 
     fn card(lines: usize) -> Card {
         let view = View {
@@ -664,6 +668,18 @@ mod tests {
 
     fn text(card: &mut Card, piece: &str) {
         card.apply(SessionActivity::Text(piece.into()));
+    }
+
+    #[test]
+    fn a_progress_update_keeps_its_own_line() {
+        let mut card = card(DEFAULT_LINES);
+        let update = AgentEvent::ProgressUpdate {
+            text: UPDATE.into(),
+        };
+        card.apply(SessionActivity::of(&update).unwrap());
+        assert_eq!(card.shown_text(), Some(UPDATE));
+        text(&mut card, REPLY);
+        assert_eq!(card.shown_text(), Some(REPLY));
     }
 
     #[test_case(0, 1, "running · turn 1" ; "turns_only")]
