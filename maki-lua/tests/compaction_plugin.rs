@@ -63,6 +63,10 @@ const CHECKPOINT_UPDATE: &str = "Update the checkpoint with what happened since.
 const CHECKPOINT_HEADER: &str = "Checkpoint from the previous context:";
 const CHECKPOINT_RESUME: &str = "Continue from the checkpoint.";
 const CHECKPOINT_LEAD: &str = "Current checkpoint:\n";
+/// The built-in plugin every test host loads from `plugins/compaction`.
+const BUILTIN_PLUGIN: &str = "compaction";
+const BUILTIN_HEADER_PREFIX: &str = "Context checkpoint from a previous compaction.";
+const BUILTIN_LEAD: &str = "Current checkpoint (authoritative; carry forward every accepted decision and the next action):";
 
 /// The example waits this long for an idle session. `defer_fn` with 0 fires
 /// on the runtime's next tick, so the test swaps it in.
@@ -332,11 +336,14 @@ fn glued(prompt: &str) -> Option<&str> {
     prompt.split_once(ADDITIONAL).map(|(_, extra)| extra)
 }
 
-/// The built-in never reads the instructions, so maki appends them, and it
-/// only sets `resume` on the summary, which leaves the credit with maki.
+/// The built-in writes the checkpoint prompts and leaves the instructions to
+/// maki when there is nothing to anchor. It owns the result, so it takes the
+/// credit.
 #[test_case(None ; "no_instructions")]
 #[test_case(Some(INSTRUCTIONS) ; "with_instructions")]
-fn the_plugin_writes_the_prompts_and_leaves_the_instructions_to_maki(instructions: Option<&str>) {
+fn the_builtin_writes_the_checkpoint_and_leaves_the_instructions_to_maki(
+    instructions: Option<&str>,
+) {
     let (reg, _host) = builtins();
 
     let Fired { answer, served, .. } = compact(
@@ -357,16 +364,105 @@ fn the_plugin_writes_the_prompts_and_leaves_the_instructions_to_maki(instruction
     assert_eq!(served.placed_instructions, None);
     assert_eq!(served.instructions.as_deref(), instructions);
 
-    let answer = answer.expect("the summary stands");
-    assert_eq!(answer.plugin, None);
-    assert_eq!(answer.result.messages, served_pair());
+    let answer = answer.expect("the checkpoint stands");
+    assert_eq!(answer.plugin.as_deref(), Some(BUILTIN_PLUGIN));
     assert_eq!(answer.result.summary, SUMMARY);
+    assert_checkpoint_pair(&answer.result.messages);
     assert!(
         answer
             .result
             .resume
             .is_some_and(|resume| !resume.is_empty())
     );
+}
+
+fn assert_checkpoint_pair(messages: &[Message]) {
+    assert_eq!(messages.len(), 2);
+    let header = &messages[0];
+    assert_eq!(header.role, Role::User);
+    assert_eq!(header.display_text.as_deref(), Some(""));
+    assert!(
+        text_of(header).starts_with(BUILTIN_HEADER_PREFIX),
+        "{}",
+        text_of(header)
+    );
+    assert_eq!(messages[1], text(Role::Assistant, SUMMARY));
+}
+
+/// A later compaction anchors the checkpoint it wrote, slices the pair out of
+/// the input and places the instructions last, so maki appends nothing.
+#[test]
+fn the_builtin_anchors_the_previous_checkpoint() {
+    let (reg, _host) = builtins();
+    let first = compact(&reg, Firing::manual(first_turn()));
+    let checkpoint = first.answer.expect("the first compaction answers").result;
+    let previous = checkpoint.messages.len();
+    let since = [
+        text(Role::User, "Add a test."),
+        text(Role::Assistant, "Added."),
+    ];
+    let transcript = [checkpoint.messages, since.to_vec()].concat();
+
+    let Fired { answer, served, .. } = compact(
+        &reg,
+        Firing {
+            instructions: Some(INSTRUCTIONS),
+            previous: Some(CompactionMark {
+                len: previous,
+                plugin: Some(BUILTIN_PLUGIN.to_owned()),
+            }),
+            ..Firing::manual(transcript)
+        },
+    );
+
+    assert_eq!(
+        served.input,
+        Some(
+            (previous..previous + since.len())
+                .map(Given::Transcript)
+                .collect::<Vec<_>>()
+        )
+    );
+    let prompt = served.prompt.expect("the plugin sets the prompt");
+    assert!(prompt.starts_with(BUILTIN_LEAD), "{prompt}");
+    assert!(prompt.contains(SUMMARY), "{prompt}");
+    assert!(
+        prompt.ends_with(&format!("{ADDITIONAL}{INSTRUCTIONS}")),
+        "{prompt}"
+    );
+    assert_eq!(served.placed_instructions.as_deref(), Some(INSTRUCTIONS));
+    let answer = answer.expect("the checkpoint stands");
+    assert_eq!(answer.plugin.as_deref(), Some(BUILTIN_PLUGIN));
+    assert_checkpoint_pair(&answer.result.messages);
+}
+
+/// A checkpoint too large for the summary prompt stays in the transcript, so
+/// the summarizer reads it as conversation instead of failing every retry.
+#[test]
+fn the_builtin_drops_an_anchor_that_does_not_fit() {
+    let (reg, _host) = builtins();
+    let huge = "x".repeat(4 * USABLE as usize);
+    let previous = [
+        hidden("Context checkpoint from a previous compaction."),
+        text(Role::Assistant, &huge),
+    ];
+
+    let Fired { served, .. } = compact(
+        &reg,
+        Firing {
+            instructions: Some(INSTRUCTIONS),
+            previous: Some(CompactionMark {
+                len: previous.len(),
+                plugin: Some(BUILTIN_PLUGIN.to_owned()),
+            }),
+            ..Firing::manual(previous.to_vec())
+        },
+    );
+
+    assert_eq!(served.input, None);
+    let prompt = served.prompt.expect("the plugin sets the prompt");
+    assert!(!prompt.contains(BUILTIN_LEAD), "{prompt}");
+    assert_eq!(served.placed_instructions, None);
 }
 
 /// Instructions an outer layer edits reach maki as edited, and blank ones
@@ -484,10 +580,10 @@ fn checkpoint_example_updates_the_previous_checkpoint(since: Vec<Message>) {
 /// Credit names the layer that replaced `messages` or `summary`. Passing
 /// maki's summary up, or only setting `resume` on it, is no credit. The
 /// author is whoever wrote `messages`.
-#[test_case(Outer::Nothing, None ; "builtin_only")]
-#[test_case(Outer::Source(LOGGING_LAYER), None ; "logging_pass_through")]
+#[test_case(Outer::Nothing, Some(BUILTIN_PLUGIN) ; "builtin_only")]
+#[test_case(Outer::Source(LOGGING_LAYER), Some(BUILTIN_PLUGIN) ; "logging_pass_through")]
 #[test_case(Outer::Fixture(PROMPTS), Some(USER_PLUGIN) ; "example_1")]
-#[test_case(Outer::Source(RESUME_LAYER), None ; "resume_only")]
+#[test_case(Outer::Source(RESUME_LAYER), Some(BUILTIN_PLUGIN) ; "resume_only")]
 fn credit_goes_to_the_layer_that_replaced_messages(outer: Outer, credited: Option<&str>) {
     let (reg, _host) = layered(outer);
 
@@ -678,7 +774,10 @@ fn always_on_example_compacts_an_idle_session_in_the_background() {
     let Fired { answer, served, .. } = compact_now(CompactReason::Auto);
 
     assert_eq!(served.input, None);
-    assert_eq!(answer.expect("the summary stands").plugin, None);
+    assert_eq!(
+        answer.expect("the summary stands").plugin.as_deref(),
+        Some(BUILTIN_PLUGIN)
+    );
 
     let Fired { answer, served, .. } = compact_now(CompactReason::Requested);
 
@@ -712,7 +811,10 @@ fn always_on_example_compacts_an_idle_session_in_the_background() {
     let Fired { answer, served, .. } = compact_now(CompactReason::Requested);
 
     assert_eq!(served.input, None);
-    assert_eq!(answer.expect("the summary stands").plugin, None);
+    assert_eq!(
+        answer.expect("the summary stands").plugin.as_deref(),
+        Some(BUILTIN_PLUGIN)
+    );
 }
 
 #[test]
