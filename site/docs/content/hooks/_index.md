@@ -557,10 +557,11 @@ ones included. A compaction a plugin requested answers no prompt, so any
 cancel during it ends it. A prompt sent during that compaction waits for it
 to end.
 
-The built-in `compaction` plugin is a layer on this slot. It sets the summary
-prompt and template and the resume message that asks the model to restore its
-todo list. Turn it off with `plugins.compaction = { enabled = false }` and maki
-uses a short built-in prompt instead. Compaction stays on either way.
+The built-in `compaction` plugin is a layer on this slot. It writes a handoff
+checkpoint, updates the previous checkpoint on a later compaction instead of
+re-summarizing it, and owns the header of the rebuilt transcript and the resume
+message. Turn it off with `plugins.compaction = { enabled = false }` and maki
+uses a short built-in summary instead. Compaction stays on either way.
 
 This layer adds a request to every summary and keeps the result as it comes
 back:
@@ -574,11 +575,11 @@ end)
 ```
 
 User plugins load after the built-in ones, so this layer runs before the
-built-in plugin. That plugin sets `prompt` without reading
-`req.instructions`, so maki appends them, the new line included. With the
-plugin off, maki appends them to its short prompt, so the layer works either
-way. Below a layer that places the instructions itself, such as the first
-example, maki appends only the new line.
+built-in plugin. That plugin places the instructions itself when it anchors a
+previous checkpoint, and otherwise leaves them to maki, which appends them, the
+new line included. With the plugin off, maki appends them to its short prompt,
+so the layer works either way. Below a layer that places the instructions
+itself, such as the first example, maki appends only the new line.
 
 #### Fork mode
 
