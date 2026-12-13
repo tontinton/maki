@@ -37,6 +37,8 @@ const QUOTA_CONT: &str = "          ";
 const MODEL_COL_MIN: usize = 16;
 const NUM_COL: usize = 7;
 const COL_GAP: usize = 2;
+/// Space between a quota line's columns: label, share, detail, reset.
+const QUOTA_GAP: usize = 4;
 const NO_USAGE_ENDPOINT: &str = "no usage endpoint";
 const HIT_LABEL: &str = "hit";
 const NO_RATE: &str = "-";
@@ -289,10 +291,9 @@ fn quota_block(
     if let Some(first) = block.first_mut() {
         let spans = std::mem::take(&mut first.spans);
         if let Some(head) = spans.first() {
-            let rest = head.content.strip_prefix(PREFIX).unwrap_or(&head.content);
             let mut labelled = vec![
                 Span::styled(format!("{PREFIX}{QUOTA_LABEL}"), theme.status_dim),
-                Span::styled(format!("{SUB_LABEL_GAP}{rest}"), head.style),
+                Span::styled(format!("{SUB_LABEL_GAP}{}", head.content), head.style),
             ];
             labelled.extend(spans.into_iter().skip(1));
             *first = Line::from(labelled);
@@ -503,22 +504,16 @@ fn quota_lines(
     let dim = theme.status_dim;
     match state {
         UsageFetchState::Loading => {
-            vec![Line::from(Span::styled(format!("{PREFIX}loading…"), dim))]
+            vec![Line::from(Span::styled("loading…", dim))]
         }
-        UsageFetchState::Unsupported => vec![Line::from(Span::styled(
-            format!("{PREFIX}{NO_USAGE_ENDPOINT}"),
-            dim,
-        ))],
+        UsageFetchState::Unsupported => vec![Line::from(Span::styled(NO_USAGE_ENDPOINT, dim))],
         UsageFetchState::Error(msg) => {
-            vec![Line::from(Span::styled(format!("{PREFIX}{msg}"), dim))]
+            vec![Line::from(Span::styled(msg.clone(), dim))]
         }
         UsageFetchState::Ready(usage) => {
             let mut out = Vec::with_capacity(usage.limits.len() + 1);
             if let Some(plan) = &usage.plan {
-                out.push(Line::from(Span::styled(
-                    format!("{PREFIX}plan: {plan}"),
-                    fg,
-                )));
+                out.push(Line::from(Span::styled(format!("plan: {plan}"), fg)));
             }
             let tz = TimeZone::system();
             let label_w = usage
@@ -527,21 +522,55 @@ fn quota_lines(
                 .map(|l| l.label.chars().count())
                 .max()
                 .unwrap_or(0);
+            // The share column is as wide as the widest share any row of the
+            // list renders, and rows without one pad across it: a quota line
+            // that only carries a detail (credits with no percentage, say)
+            // still reads its detail under the rows that share a percentage.
+            // The share number keeps its {pct:>3} padding so "used" stays a
+            // column of its own down the list, whatever the digit count.
+            let share_w = usage
+                .limits
+                .iter()
+                .filter_map(|l| {
+                    l.percentage
+                        .map(|p| format!("{p:>3}% used").chars().count())
+                })
+                .max()
+                .unwrap_or(0);
+            let pad = |n: usize| Span::raw(" ".repeat(n));
             for limit in &usage.limits {
-                let mut spans = vec![Span::styled(
-                    format!("{PREFIX}{:<label_w$}", limit.label),
-                    fg,
-                )];
+                let mut spans = vec![Span::styled(format!("{:<label_w$}", limit.label), fg)];
                 if let Some(pct) = limit.percentage {
+                    spans.push(pad(QUOTA_GAP));
                     spans.push(Span::styled(format!("{pct:>3}%"), theme.accent));
                     spans.push(Span::styled(" used", dim));
                 }
+                let share_pad = limit
+                    .percentage
+                    .map(|p| QUOTA_GAP + share_w - format!("{p:>3}% used").chars().count())
+                    .unwrap_or(if share_w > 0 {
+                        QUOTA_GAP + share_w + QUOTA_GAP
+                    } else {
+                        QUOTA_GAP
+                    });
+                // Only rows that continue past the share column carry the
+                // pad, so a share-only line ends at "used" without trailing
+                // spaces widening the modal.
+                if limit.detail.is_some() || limit.reset_at.is_some() {
+                    spans.push(pad(share_pad));
+                }
                 if let Some(detail) = &limit.detail {
-                    spans.push(Span::styled(format!("  {detail}"), dim));
+                    spans.push(Span::styled(detail.clone(), dim));
                 }
                 if let Some(ms) = limit.reset_at {
+                    // A row without a detail is already parked in the detail
+                    // column by the share pad; the reset rides there rather
+                    // than taking a second gap past it.
+                    if limit.detail.is_some() {
+                        spans.push(pad(QUOTA_GAP));
+                    }
                     spans.push(Span::styled(
-                        format!("  Resets {}", format_reset(ms, &tz, clock)),
+                        format!("Resets {}", format_reset(ms, &tz, clock)),
                         dim,
                     ));
                 }
@@ -693,6 +722,170 @@ mod tests {
                 .spans
                 .iter()
                 .any(|s| s.content.contains("$2.33 spent"))
+        );
+    }
+
+    /// The detail column is shared by every row of one provider's quota: a
+    /// row without a percentage pads across the share column, so its detail
+    /// lands under the rows that carry one, right of the widest label. A row
+    /// that ends at its share leaves no trailing pad behind, which would
+    /// widen the modal for nothing.
+    #[test]
+    fn quota_rows_share_their_detail_column_with_or_without_a_percentage() {
+        let theme = crate::theme::current();
+        let usage = ProviderUsage {
+            plan: None,
+            limits: vec![
+                UsageLimit {
+                    label: "Monthly allowance".into(),
+                    percentage: Some(63),
+                    reset_at: None,
+                    detail: Some("$9.50 spent of $15.00".into()),
+                },
+                UsageLimit {
+                    label: "Credit packs".into(),
+                    percentage: None,
+                    reset_at: None,
+                    detail: Some("$0.00 spent this cycle, $10.50 left".into()),
+                },
+                UsageLimit {
+                    label: "Window".into(),
+                    percentage: Some(100),
+                    reset_at: None,
+                    detail: None,
+                },
+            ],
+            by_model_today: vec![],
+        };
+        let lines = quota_lines(&UsageFetchState::Ready(usage), &theme, ClockFormat::Hour24);
+        let rows = line_texts(&lines);
+
+        assert!(rows[1].starts_with("Credit packs"), "{rows:?}");
+        let detail_a = rows[0].find("$9.50 spent of $15.00").unwrap();
+        let detail_b = rows[1].find("$0.00 spent this cycle").unwrap();
+        assert_eq!(detail_a, detail_b, "{rows:?}");
+        // The share keeps its {pct:>3} padding, so the number reads one cell
+        // into the column: a visible gap plus one before the digits.
+        assert_eq!(
+            rows[0].find("Monthly allowance     63%"),
+            Some(0),
+            "{rows:?}"
+        );
+        assert!(rows[1].ends_with("$10.50 left"), "{rows:?}");
+        assert!(rows[2].ends_with("100% used"), "{rows:?}");
+    }
+
+    /// The quota block aligns its rows under the `quota` sub-label: the rows
+    /// of [`quota_lines`] carry no indent, and `quota_block` labels the
+    /// first as `quota` while indenting the rest by [`QUOTA_CONT`], whose
+    /// width already counts the label cell - or a later label and its detail
+    /// along with it lands right of the first row's columns.
+    #[test]
+    fn quota_block_indents_continuation_rows_under_the_first_row() {
+        let theme = crate::theme::current();
+        let usage = ProviderUsage {
+            plan: None,
+            limits: vec![
+                UsageLimit {
+                    label: "Monthly allowance".into(),
+                    percentage: Some(64),
+                    reset_at: Some(0),
+                    detail: Some("$9.62 spent of $15.00".into()),
+                },
+                UsageLimit {
+                    label: "Credit packs".into(),
+                    percentage: None,
+                    reset_at: None,
+                    detail: Some("$0.00 spent this cycle, $10.50 left".into()),
+                },
+            ],
+            by_model_today: vec![],
+        };
+        let rows = line_texts(&quota_block(
+            &UsageFetchState::Ready(usage),
+            &theme,
+            ClockFormat::Hour24,
+        ));
+
+        assert!(rows[0].starts_with("  quota   "), "{rows:?}");
+        assert_eq!(
+            rows[0].find("Monthly allowance"),
+            rows[1].find("Credit packs"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[0].find("$9.62 spent of $15.00"),
+            rows[1].find("$0.00 spent this cycle"),
+            "{rows:?}"
+        );
+    }
+
+    /// A reset with nothing after the share sits in the detail column: the
+    /// share pad already parked it there, so session-and-week style rows line
+    /// their Resets up with the credits row's detail instead of overshooting
+    /// the whole column by a gap.
+    #[test]
+    fn quota_resets_of_detail_less_rows_own_the_detail_column() {
+        let theme = crate::theme::current();
+        let usage = ProviderUsage {
+            plan: None,
+            limits: vec![
+                UsageLimit {
+                    label: "Current session".into(),
+                    percentage: Some(14),
+                    reset_at: Some(0),
+                    detail: None,
+                },
+                UsageLimit {
+                    label: "Usage credits".into(),
+                    percentage: Some(2),
+                    reset_at: None,
+                    detail: Some("$2.33 spent".into()),
+                },
+            ],
+            by_model_today: vec![],
+        };
+        let rows = line_texts(&quota_block(
+            &UsageFetchState::Ready(usage),
+            &theme,
+            ClockFormat::Hour24,
+        ));
+
+        assert_eq!(
+            rows[0].find("Resets"),
+            rows[1].find("$2.33 spent"),
+            "{rows:?}"
+        );
+    }
+
+    /// The plan line is a row like any other: `quota_block` indents whatever
+    /// quota_lines hands it, so `plan: …` starts where the limit rows' labels
+    /// start - with a prefix left in the rows, the drift this PR set out to
+    /// fix would simply move up a line to the one above them.
+    #[test]
+    fn quota_block_indents_the_plan_line_with_the_limit_rows() {
+        let theme = crate::theme::current();
+        let usage = ProviderUsage {
+            plan: Some("member".into()),
+            limits: vec![UsageLimit {
+                label: "Monthly allowance".into(),
+                percentage: Some(64),
+                reset_at: None,
+                detail: None,
+            }],
+            by_model_today: vec![],
+        };
+        let rows = line_texts(&quota_block(
+            &UsageFetchState::Ready(usage),
+            &theme,
+            ClockFormat::Hour24,
+        ));
+
+        assert!(rows[0].starts_with("  quota   "), "{rows:?}");
+        assert_eq!(
+            rows[0].find("plan: member"),
+            rows[1].find("Monthly allowance"),
+            "{rows:?}"
         );
     }
 
