@@ -754,8 +754,8 @@ fn usage_value(usage: &maki_providers::ProviderUsage) -> Result<Value, String> {
 ///           plus an error the hook can return as its own.
 ///
 /// A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
-/// `maki.provider.http_error`. Maki then retries and honours `retry-after` as
-/// it does for a built-in provider.
+/// `maki.provider.http_error`. Maki then retries and honours `retry-after` and
+/// `x-should-retry` as it does for a built-in provider.
 ///
 /// {spec} fields:
 ///   `slug` (string) Required. Letters, digits, `_` and `-`, starting with a
@@ -1008,13 +1008,15 @@ fn hook_slot(name: &str) -> Option<HookSlot> {
 
 /// Turn a failed `maki.net.request` response into a provider error. A hook
 /// returns it as `return nil, err`, and Maki handles it like a built-in
-/// provider's failure: a 429 or 5xx is retried and `retry-after` sets the
-/// wait. A hook that raises instead fails as a broken hook.
+/// provider's failure: a 429 or 5xx is retried, `retry-after` sets the wait
+/// and `x-should-retry: false` skips it. A hook that raises instead fails as
+/// a broken hook.
 ///
 /// {res} fields:
 ///   `status` (integer) Required. The HTTP status.
 ///   `body` (string) Required. Becomes the error message.
-///   `headers` (table) Only `retry-after` is read, case-insensitively.
+///   `headers` (table) Only `retry-after` and `x-should-retry` are read,
+///           case-insensitively.
 ///
 /// @param res table A response from `maki.net.request`.
 /// @return (userdata) A `ProviderError`. Opaque, but `tostring` renders it.
@@ -1238,6 +1240,8 @@ mod tests {
     const BINARY_ERROR_TEXT: &str = "bad\u{fffd}\0response";
     const RETRY_AFTER: &str = "Retry-After";
     const RETRY_AFTER_SECS: &str = "7";
+    const SHOULD_RETRY: &str = "X-Should-Retry";
+    const SHOULD_RETRY_NO: &str = "false";
     const UNAUTHORIZED: u16 = 401;
     const RATE_LIMITED: u16 = 429;
     const HOOK_ERROR: &str = "balance unavailable";
@@ -1447,17 +1451,21 @@ mod tests {
         assert!(usage.limits.is_empty());
     }
 
-    fn lua_response(status: u16, retry_after: Option<&str>) -> String {
-        let headers = retry_after
-            .map(|secs| format!(r#", headers = {{ ["{RETRY_AFTER}"] = "{secs}" }}"#))
+    fn lua_response(status: u16, header: Option<(&str, &str)>) -> String {
+        let headers = header
+            .map(|(name, value)| format!(r#", headers = {{ ["{name}"] = "{value}" }}"#))
             .unwrap_or_default();
         format!("{{ status = {status}, body = [[{FAILED_BODY}]]{headers} }}")
     }
 
-    fn native_error(status: u16, retry_after: Option<&str>) -> AgentError {
+    fn native_error(status: u16, header: Option<(&str, &str)>) -> AgentError {
         AgentError::from_parts(
             status,
-            |name| retry_after.filter(|_| name.eq_ignore_ascii_case(RETRY_AFTER)),
+            |wanted| {
+                header
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                    .map(|(_, value)| value)
+            },
             FAILED_BODY.to_owned(),
         )
     }
@@ -1498,20 +1506,21 @@ mod tests {
         tokio::join!(bridge.call(()), host).0
     }
 
-    /// The header is spelled `Retry-After`, the way servers send it, to show
-    /// that `http_error` still finds it.
+    /// The headers are spelled the way servers send them, to show that
+    /// `http_error` still finds them.
     #[test_case(UNAUTHORIZED, None ; "unauthorized")]
-    #[test_case(RATE_LIMITED, Some(RETRY_AFTER_SECS) ; "rate_limited_with_retry_after")]
+    #[test_case(RATE_LIMITED, Some((RETRY_AFTER, RETRY_AFTER_SECS)) ; "rate_limited_with_retry_after")]
+    #[test_case(RATE_LIMITED, Some((SHOULD_RETRY, SHOULD_RETRY_NO)) ; "rate_limited_with_a_refused_retry")]
     #[tokio::test]
-    async fn a_returned_http_error_is_the_native_error(status: u16, retry_after: Option<&str>) {
+    async fn a_returned_http_error_is_the_native_error(status: u16, header: Option<(&str, &str)>) {
         let source = format!(
             "return function() return nil, provider.http_error({}) end",
-            lua_response(status, retry_after)
+            lua_response(status, header)
         );
 
         let error = call_usage_hook(&source).await.unwrap_err();
 
-        assert_same_error(&error, &native_error(status, retry_after));
+        assert_same_error(&error, &native_error(status, header));
     }
 
     #[test]

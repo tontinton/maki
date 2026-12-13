@@ -5104,8 +5104,8 @@ Every hook is optional and gets a `ctx` table as its first argument:
   plus an error the hook can return as its own.
 
 A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
-`maki.provider.http_error`. Maki then retries and honours `retry-after` as
-it does for a built-in provider.
+`maki.provider.http_error`. Maki then retries and honours `retry-after` and
+`x-should-retry` as it does for a built-in provider.
 
 {spec} fields:
 - `slug` (`string`) Required. Letters, digits, `_` and `-`, starting with a
@@ -5330,13 +5330,15 @@ maki.provider.http_error({res})
 
 Turn a failed `maki.net.request` response into a provider error. A hook
 returns it as `return nil, err`, and Maki handles it like a built-in
-provider's failure: a 429 or 5xx is retried and `retry-after` sets the
-wait. A hook that raises instead fails as a broken hook.
+provider's failure: a 429 or 5xx is retried, `retry-after` sets the wait
+and `x-should-retry: false` skips it. A hook that raises instead fails as
+a broken hook.
 
 {res} fields:
 - `status` (`integer`) Required. The HTTP status.
 - `body` (`string`) Required. Becomes the error message.
-- `headers` (`table`) Only `retry-after` is read, case-insensitively.
+- `headers` (`table`) Only `retry-after` and `x-should-retry` are read,
+  case-insensitively.
 
 **Parameters:**
 

@@ -22,7 +22,7 @@
   ],
   "expected": {
     "outcome": {
-      "error": "Api { status: 401, retry_after: None, overflow: None, quota_exhausted: false, auth_error: true, thinking_unbound: false }",
+      "error": "Api { status: 401, retry_after: None, overflow: None, quota_exhausted: false, auth_error: true, thinking_unbound: false, retry_refused: false }",
       "message": "API error (401): {\"error\":{\"message\":\"Authentication Error, Invalid proxy server token passed.\"}}"
     },
     "requests": [

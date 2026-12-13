@@ -293,7 +293,7 @@ pub(crate) async fn stream_with_retry(
                 // the one tail after them is the only way round the loop.
                 let (message, delay) = if rotated {
                     (e.retry_message(), Duration::ZERO)
-                } else if let Some(kind) = e.retry_kind() {
+                } else if let Some(kind) = e.backoff_kind() {
                     let Some(delay) = retry.next_delay(kind, e.retry_after()) else {
                         return Err(e.into());
                     };
@@ -832,6 +832,7 @@ mod tests {
     const POOL_KEYS: [&str; 3] = ["sk-first", "sk-second", "sk-third"];
     const FULL_POOL: usize = POOL_KEYS.len();
     const SINGLE_KEY: usize = 1;
+    const ONE_RETRY: u32 = 1;
     const RATE_LIMITED: u16 = 429;
     const UNAUTHORIZED: u16 = 401;
     const FORBIDDEN: u16 = 403;
@@ -858,6 +859,7 @@ mod tests {
         auth: Mutex<ResolvedAuth>,
         status: u16,
         relents_for: Option<&'static str>,
+        retry_refused: bool,
         seen: Mutex<Vec<String>>,
     }
 
@@ -870,6 +872,7 @@ mod tests {
                 auth: Mutex::new(auth),
                 status,
                 relents_for,
+                retry_refused: false,
                 seen: Mutex::default(),
             }
         }
@@ -895,7 +898,12 @@ mod tests {
                 let relents = self.relents_for == Some(key.as_str());
                 self.seen.lock().unwrap().push(key);
                 if !relents {
-                    return Err(AgentError::api(self.status, REJECTED_BODY));
+                    return Err(AgentError::Api {
+                        status: self.status,
+                        message: REJECTED_BODY.into(),
+                        retry_after: None,
+                        retry_refused: self.retry_refused,
+                    });
                 }
                 Ok(StreamResponse {
                     message: Message::user("ok".into()),
@@ -960,19 +968,49 @@ mod tests {
 
     /// A 401 and a 403 carry no retry kind at all, which is why rotation is
     /// decided above `retry_kind()`: the key that produced one is dead and the
-    /// next one may be fine. Whatever the status, the walk ends when the pool
-    /// does.
-    #[test_case(RATE_LIMITED, FULL_POOL  ; "a_rate_limit_walks_the_whole_pool")]
-    #[test_case(UNAUTHORIZED, FULL_POOL  ; "unauthorized_walks_the_whole_pool")]
-    #[test_case(FORBIDDEN, FULL_POOL     ; "forbidden_walks_the_whole_pool")]
-    #[test_case(UNAUTHORIZED, SINGLE_KEY ; "a_lone_key_is_tried_once")]
+    /// next one may be fine. `x-should-retry: false` is about the same request,
+    /// and another key makes another request, so it does not stop the walk.
+    /// Whatever the status, the walk ends when the pool does.
+    #[test_case(RATE_LIMITED, FULL_POOL, false  ; "a_rate_limit_walks_the_whole_pool")]
+    #[test_case(UNAUTHORIZED, FULL_POOL, false  ; "unauthorized_walks_the_whole_pool")]
+    #[test_case(FORBIDDEN, FULL_POOL, false     ; "forbidden_walks_the_whole_pool")]
+    #[test_case(UNAUTHORIZED, SINGLE_KEY, false ; "a_lone_key_is_tried_once")]
+    #[test_case(RATE_LIMITED, FULL_POOL, true   ; "a_refused_rate_limit_walks_the_whole_pool")]
+    #[test_case(UNAUTHORIZED, FULL_POOL, true   ; "a_refused_unauthorized_walks_the_whole_pool")]
     #[tokio::test]
-    async fn a_spent_pool_is_walked_once_and_then_gives_up(status: u16, keys: usize) {
-        let server = PooledServer::new(keys, status, None);
+    async fn a_spent_pool_is_walked_once_and_then_gives_up(
+        status: u16,
+        keys: usize,
+        retry_refused: bool,
+    ) {
+        let server = PooledServer {
+            retry_refused,
+            ..PooledServer::new(keys, status, None)
+        };
 
         let result = send_pooled(&server).await;
 
         assert!(result.is_err(), "no key in the pool is accepted");
         assert_eq!(server.keys_seen().len(), keys, "and no key is tried twice");
+    }
+
+    #[test_case(false, FIRST_ATTEMPT + ONE_RETRY ; "an_unrefused_rate_limit_is_waited_out")]
+    #[test_case(true, FIRST_ATTEMPT              ; "a_refused_rate_limit_is_not_waited_out")]
+    #[tokio::test]
+    async fn x_should_retry_false_skips_the_backoff(retry_refused: bool, requests: u32) {
+        let server = PooledServer {
+            retry_refused,
+            ..PooledServer::new(SINGLE_KEY, RATE_LIMITED, None)
+        };
+        let budget = RetryPolicy {
+            base_delay: Duration::ZERO,
+            max_retries: ONE_RETRY,
+            ..no_budget()
+        };
+
+        let (result, _) = send(&server, &strict_model(STRICT_WINDOW), None, budget).await;
+
+        assert!(result.is_err(), "the lone key is never accepted");
+        assert_eq!(server.keys_seen().len(), requests as usize);
     }
 }
