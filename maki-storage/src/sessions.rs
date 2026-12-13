@@ -2235,15 +2235,13 @@ where
         }
         session.set_meta(meta);
         session.set_token_usage(token_usage);
-        // Only a compaction or a rewind loses ids, and the state those turns
-        // held has to go with them, or it rides every later rewrite and lands
-        // in each archive again. Nothing lost means nothing is pruned: a run
-        // beside the chat keeps writing state under ids the transcript has not
-        // seen yet, and an ordinary append must leave it alone. The prune runs
-        // after the meta lands, so a task that moved to the background in this
-        // same checkpoint is already exempt.
+        // Only a compaction loses ids here, and the state those turns held
+        // has to go with them, or it rides every later rewrite and lands in
+        // each archive again. Nothing lost means nothing is pruned. The drop
+        // runs after the meta lands, so a task that moved to the background
+        // in this same checkpoint is already exempt.
         if !dropped.is_empty() {
-            session.prune_unreachable(tool_ids);
+            session.drop_tool_state_of(&dropped, tool_ids);
         }
     }
 
@@ -2351,9 +2349,73 @@ where
 
     /// The tool ids the turns behind `new` lose against this log, which is how
     /// [`Self::checkpoint`] learns a compaction happened and so when to run
-    /// [`Self::prune_unreachable`]. A pure append loses none.
+    /// [`Self::drop_tool_state_of`]. A pure append loses none.
     fn dropped_tool_ids(&self, new: &[M], tool_ids: impl Fn(&M) -> Vec<String>) -> HashSet<String> {
         Self::lost_ids(&self.messages, new, &tool_ids)
+    }
+
+    /// Drops the state the dropped turns owned and nothing else: their
+    /// transcripts, the receipts keyed by their ids, and the outputs those
+    /// swallowed transcripts named, unless a record that survives still names
+    /// them. A task owed a background result or run by a plugin is exempt
+    /// whole, its result or transcript still to come.
+    ///
+    /// The drop stays narrow on purpose. A run beside the chat is unfinished:
+    /// its tool outputs land the moment the tools end, its transcript only
+    /// when its prompt does, so an output can exist that nothing in the log
+    /// names and only that running transcript will. The log cannot judge it,
+    /// so it stays; full reachability belongs to [`Self::prune_unreachable`],
+    /// which a fresh start runs when no process can still be writing state
+    /// under ids the transcript has not seen yet.
+    fn drop_tool_state_of(
+        &mut self,
+        dropped: &HashSet<String>,
+        tool_ids: impl Fn(&M) -> Vec<String>,
+    ) {
+        if dropped.is_empty() {
+            return;
+        }
+        let exempt: HashSet<String> = self
+            .meta
+            .pending_background
+            .iter()
+            .chain(
+                self.subagents
+                    .iter()
+                    .filter(|sa| sa.plugin.is_some())
+                    .map(|sa| &sa.tool_use_id),
+            )
+            .cloned()
+            .collect();
+        let mut swallowed: HashSet<String> = dropped
+            .iter()
+            .filter(|id| !exempt.contains(*id))
+            .cloned()
+            .collect();
+        for id in dropped {
+            if exempt.contains(id) {
+                continue;
+            }
+            if let Some(msgs) = self.subagent_messages.remove(id) {
+                swallowed.extend(msgs.iter().flat_map(&tool_ids));
+            }
+        }
+        self.subagents
+            .retain(|sa| !dropped.contains(&sa.tool_use_id) || exempt.contains(&sa.tool_use_id));
+        let named: HashSet<String> = self
+            .messages
+            .iter()
+            .flat_map(&tool_ids)
+            .chain(
+                self.subagent_messages
+                    .values()
+                    .flat_map(|msgs| msgs.iter())
+                    .flat_map(&tool_ids),
+            )
+            .chain(exempt)
+            .collect();
+        self.tool_outputs
+            .retain(|id, _| !swallowed.contains(id) || named.contains(id));
     }
 
     pub fn usage_by_spec(&self) -> &HashMap<String, StoredTokenUsage> {
@@ -2408,7 +2470,8 @@ where
     /// compaction drops the message while the transcript and outputs it held
     /// stay in the log, and every later rewrite and archive carries them
     /// again. This drops what the live transcript no longer reaches, which is
-    /// what a rewind, a compaction and a fresh start all need to agree on:
+    /// what a rewind and a fresh start need to agree on (a compaction drops
+    /// narrower still, see [`Self::drop_tool_state_of`]):
     ///
     /// - A task's transcript is live when a main message names its id, when
     ///   [`SessionMeta::pending_background`] still waits for its result, or
@@ -2450,7 +2513,12 @@ where
     }
 
     /// [`Self::prune_unreachable`] plus the rewrite that lands it, for a
-    /// session whose messages just lost turns.
+    /// session whose messages just lost turns. This is the full pass even
+    /// mid-run, accepted as it stands on main: a task whose transcript has
+    /// not landed yet can lose outputs here too, and what a rewind cut has
+    /// never been parkable until per-window archives. A compaction happens
+    /// with no user decision in front of it, so it uses the narrow
+    /// [`Self::drop_tool_state_of`] instead.
     pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
         self.prune_unreachable(tool_ids);
         self.rewrite();
@@ -3127,6 +3195,60 @@ mod tests {
                 vec!["task-running".to_owned()],
             ),
             "the rewritten log keeps only what the summary still reaches"
+        );
+    }
+
+    /// A background task's tool outputs land the moment its tools end; its
+    /// transcript only when its prompt does. A compaction running while the
+    /// task is mid-prompt therefore sees outputs nothing names yet, and must
+    /// spare them: the only record that ever will name them is still being
+    /// written, and a restart assembles the task's tab from log alone. The
+    /// summary swallowing the task's own call changes nothing, exempt or not.
+    #[test_case(true ; "owed_a_background_result")]
+    #[test_case(false ; "run_by_a_plugin")]
+    fn compaction_spares_tools_whose_transcript_has_not_landed(owed: bool) {
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = state.ensure_subdir(SESSIONS_DIR).unwrap();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message("the turn a summary replaced".into());
+        session.push_message("task".into());
+        session.insert_tool_output("task-tool".into(), Arc::new(Value::Null));
+        session
+            .subagents
+            .push(subagent("task", (!owed).then_some("ci")));
+        if owed {
+            session.meta.pending_background = vec!["task".to_owned()];
+        }
+        let mut session = Arc::new(session);
+        let claim = claim_id(&dir, session.id);
+        claim.persist(&*session).unwrap();
+
+        let summary = HistorySnapshot::new(vec![user_message("so far")]);
+        let meta = session.meta.clone();
+        Session::checkpoint(&mut session, Some(&summary), meta, Value::Null, named_ids);
+        claim.persist(&*session).unwrap();
+
+        let loaded = TestSession::load_from(session.id, &dir).unwrap();
+        assert_eq!(loaded.messages().len(), 1, "the summary landed");
+        assert_eq!(
+            reachable(&loaded),
+            (
+                vec![],
+                vec!["task-tool".to_owned()],
+                vec!["task".to_owned()]
+            ),
+            "the compaction swallowed the task's call yet left its unnamed tool alone"
+        );
+
+        // The prompt ends and the transcript lands: the full pass a fresh
+        // start runs now names the output, so keeping it was reachability,
+        // not cruft.
+        let mut session = Arc::into_inner(session).expect("the writer is the only holder");
+        session.set_subagent_messages("task".to_owned(), vec!["task-tool".into()], named_ids);
+        assert!(
+            session.prune_unreachable(named_ids).is_empty(),
+            "the pass that could now drop it keeps it"
         );
     }
 
