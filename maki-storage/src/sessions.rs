@@ -896,7 +896,7 @@ where
 {
     let path = jsonl_path(dir, session.id);
     if log_holds_dropped_messages(&path, &session.messages) {
-        park_log(dir, session.id, session.sealed_by, session.updated_at);
+        let _ = park_log(dir, session.id, session.sealed_by, session.updated_at);
     }
 }
 
@@ -905,12 +905,15 @@ where
 /// as an archived window. [`archive_if_dropping`] calls it for a rewrite that
 /// drops messages. A caller dropping records no message names, which that check
 /// cannot see, calls it directly. Failure only warns, since keeping the
-/// conversation outranks keeping the history of it.
-fn park_log(dir: &Path, id: MakiId, sealed_by: SealedBy, sealed_at: u64) {
+/// conversation outranks keeping the history of it, but it answers with the
+/// window it parked, or with nothing when it could not: a rewrite forced by its
+/// own reason proceeds either way, while a cleanup that cannot preserve has
+/// nothing it may drop.
+fn park_log(dir: &Path, id: MakiId, sealed_by: SealedBy, sealed_at: u64) -> Option<PathBuf> {
     let archive_dir = dir.join(ARCHIVE_DIR).join(id.to_string());
     if let Err(e) = fs::create_dir_all(&archive_dir) {
         warn!(error = %e, session_id = %id, "cannot create session archive dir");
-        return;
+        return None;
     }
     let next = next_archive_seq(&archive_dir);
     let archive_path = archive_dir.join(format!("{next}.jsonl"));
@@ -920,7 +923,7 @@ fn park_log(dir: &Path, id: MakiId, sealed_by: SealedBy, sealed_at: u64) {
             session_id = %id,
             "cannot archive session log before dropping rewrite"
         );
-        return;
+        return None;
     }
     // The live log is about to be renamed away. If the archive's directory
     // entry is not durable by then, a crash frees the only inode holding the
@@ -933,6 +936,23 @@ fn park_log(dir: &Path, id: MakiId, sealed_by: SealedBy, sealed_at: u64) {
         archive = %archive_path.display(),
         "archived session log before dropping rewrite"
     );
+    Some(archive_path)
+}
+
+/// Takes back a window whose rewrite never landed, so opens that keep failing
+/// cannot stack windows that all mirror the same live log. Only the extra name
+/// goes, since the log still holds the same inode. Best effort: a file that
+/// will not leave costs a stale window and nothing else.
+fn un_park(archive: &Path) {
+    for path in [archive.to_path_buf(), archive_meta_path(archive)] {
+        if let Err(e) = try_remove(&path) {
+            warn!(
+                error = %e,
+                archive = %path.display(),
+                "cannot remove an archive a failed rewrite left unused"
+            );
+        }
+    }
 }
 
 /// Whether `next` lacks messages `prev` holds: it is shorter, or its head
@@ -1071,9 +1091,18 @@ pub struct Pruned {
     pub outputs: usize,
 }
 
-impl Pruned {
+/// What the reachability pass finds unreachable, before anything drops it. A
+/// caller that must preserve first decides with this and applies only after
+/// the preservation landed.
+struct Doomed {
+    transcripts: HashSet<String>,
+    rows: HashSet<String>,
+    outputs: HashSet<String>,
+}
+
+impl Doomed {
     fn is_empty(&self) -> bool {
-        self.transcripts == 0 && self.outputs == 0
+        self.transcripts.is_empty() && self.rows.is_empty() && self.outputs.is_empty()
     }
 }
 
@@ -2486,7 +2515,15 @@ where
     ///
     /// If you add another field keyed by tool_use_id, prune it here too.
     pub fn prune_unreachable(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) -> Pruned {
-        let mut live: HashSet<String> = self.messages.iter().flat_map(&tool_ids).collect();
+        let doomed = self.doomed(&tool_ids);
+        self.apply_doomed(&doomed)
+    }
+
+    /// The doomed sets without dropping: [`Self::prune_unreachable`] is this
+    /// plus the retain, so the fresh start can count, park, and only then
+    /// drop what it copied, in memory included.
+    fn doomed(&self, tool_ids: &impl Fn(&M) -> Vec<String>) -> Doomed {
+        let mut live: HashSet<String> = self.messages.iter().flat_map(tool_ids).collect();
         live.extend(self.meta.pending_background.iter().cloned());
         live.extend(
             self.subagents
@@ -2494,21 +2531,46 @@ where
                 .filter(|sa| sa.plugin.is_some())
                 .map(|sa| sa.tool_use_id.clone()),
         );
-        let (transcripts, outputs) = (self.subagent_messages.len(), self.tool_outputs.len());
-        self.subagent_messages.retain(|id, _| live.contains(id));
-        self.subagents.retain(|sa| live.contains(&sa.tool_use_id));
-
         let named: HashSet<String> = self
             .subagent_messages
-            .values()
-            .flat_map(|msgs| msgs.iter())
-            .flat_map(&tool_ids)
-            .chain(live)
+            .iter()
+            .filter(|(id, _)| live.contains(*id))
+            .flat_map(|(_, msgs)| msgs.iter())
+            .flat_map(tool_ids)
+            .chain(live.iter().cloned())
             .collect();
-        self.tool_outputs.retain(|id, _| named.contains(id));
+        Doomed {
+            transcripts: self
+                .subagent_messages
+                .keys()
+                .filter(|id| !live.contains(*id))
+                .cloned()
+                .collect(),
+            rows: self
+                .subagents
+                .iter()
+                .map(|sa| sa.tool_use_id.clone())
+                .filter(|id| !live.contains(id))
+                .collect(),
+            outputs: self
+                .tool_outputs
+                .keys()
+                .filter(|id| !named.contains(*id))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn apply_doomed(&mut self, doomed: &Doomed) -> Pruned {
+        self.subagent_messages
+            .retain(|id, _| !doomed.transcripts.contains(id));
+        self.subagents
+            .retain(|sa| !doomed.rows.contains(&sa.tool_use_id));
+        self.tool_outputs
+            .retain(|id, _| !doomed.outputs.contains(id));
         Pruned {
-            transcripts: transcripts - self.subagent_messages.len(),
-            outputs: outputs - self.tool_outputs.len(),
+            transcripts: doomed.transcripts.len(),
+            outputs: doomed.outputs.len(),
         }
     }
 
@@ -2528,10 +2590,14 @@ where
     /// any more: park the log as an archived window sealed by
     /// [`SealedBy::Pruning`], then write the filtered session as the whole
     /// file. The link comes first, so the records this drops are readable
-    /// through `archive/<id>/` before the rewrite can reach them. Nothing was
+    /// through `archive/<id>/` before the rewrite can reach them. Pruning is a
+    /// convenience and the window is its guarantee: when the park fails, this
+    /// does nothing at all, memory included, because a cleanup is never worth
+    /// the loss a rewrite forced by its own reason accepts. Nothing was
     /// dropped, nothing is touched: opening a clean session writes no bytes.
     /// A rewrite that fails only warns, because the filtered session in memory
-    /// is what the run goes on with either way.
+    /// is what the run goes on with either way, and the window it parked is
+    /// taken back so a run of failing opens cannot stack mirrors of one log.
     pub fn prune_at_open(
         &mut self,
         claim: &SessionClaim,
@@ -2542,18 +2608,23 @@ where
         U: Serialize,
         T: Serialize,
     {
-        let pruned = self.prune_unreachable(tool_ids);
-        if pruned.is_empty() {
+        let doomed = self.doomed(&tool_ids);
+        if doomed.is_empty() {
             return;
         }
         let Ok(sessions) = dir.ensure_subdir(SESSIONS_DIR) else {
             warn!(session_id = %self.id, "cannot open the sessions dir to prune a session");
             return;
         };
-        park_log(&sessions, self.id, SealedBy::Pruning, self.updated_at);
+        let Some(parked) = park_log(&sessions, self.id, SealedBy::Pruning, self.updated_at) else {
+            warn!(session_id = %self.id, "a session whose log cannot park is not pruned");
+            return;
+        };
+        let pruned = self.apply_doomed(&doomed);
         self.updated_at = now_epoch();
         if let Err(e) = claim.persist(self) {
             warn!(error = %e, session_id = %self.id, "cannot write the pruned session");
+            un_park(&parked);
         } else {
             info!(
                 session_id = %self.id,
@@ -3246,8 +3317,9 @@ mod tests {
         // not cruft.
         let mut session = Arc::into_inner(session).expect("the writer is the only holder");
         session.set_subagent_messages("task".to_owned(), vec!["task-tool".into()], named_ids);
-        assert!(
-            session.prune_unreachable(named_ids).is_empty(),
+        assert_eq!(
+            session.prune_unreachable(named_ids),
+            Pruned::default(),
             "the pass that could now drop it keeps it"
         );
     }
@@ -4349,6 +4421,54 @@ mod tests {
             "opening a session that holds nothing unreachable writes no bytes"
         );
         assert!(!archive_dir_for(&dir, session.id).exists());
+    }
+
+    /// Pruning is a convenience, and the parked window is its guarantee: when
+    /// the archive cannot be written the session opens whole, in memory and on
+    /// disk, exactly as a build without any pruning would open it. A cleanup
+    /// that could not copy drops nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_whose_log_cannot_park_opens_unpruned() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = state.ensure_subdir(SESSIONS_DIR).unwrap();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("the only turn the summary left"));
+        session
+            .subagent_messages
+            .insert("task-dead".into(), Arc::new(vec!["dead-tool".into()]));
+        session.set_subagents(vec![subagent("task-dead", None)]);
+        session.insert_tool_output("dead-tool".into(), Arc::new(Value::Null));
+        let claim = claim_for(&dir, &session);
+        session.save_to(&claim, &dir).unwrap();
+        drop(claim);
+        let path = jsonl_path(&dir, session.id);
+        let untouched = (
+            fs::read(&path).unwrap(),
+            fs::metadata(&path).unwrap().modified().unwrap(),
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (mut loaded, claim) = TestSession::claim_and_load_from(session.id, &dir).unwrap();
+        loaded.prune_at_open(&claim, &state, named_ids);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            loaded.subagent_messages().contains_key("task-dead")
+                && loaded.tool_outputs().contains_key("dead-tool"),
+            "the run keeps what the failed park could not copy"
+        );
+        assert_eq!(
+            (
+                fs::read(&path).unwrap(),
+                fs::metadata(&path).unwrap().modified().unwrap()
+            ),
+            untouched,
+            "and the log waits for a pruning it can park behind"
+        );
+        assert!(!dir.join(ARCHIVE_DIR).exists());
     }
 
     /// An archive written before the sidecar existed still lists, with the
