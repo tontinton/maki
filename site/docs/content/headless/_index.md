@@ -126,7 +126,7 @@ Parallel subagents interleave their messages in `--verbose`, `stream-json` and S
 |-----------|------|
 | `task_started` | Right before the subagent's first message |
 | `task_progress` | After each of its turns that called tools |
-| `task_notification` | Once, when it ends. It comes right before the result of the call that opened the subagent, or for a call moved to the [background](/docs/background-tasks/), before the first result after the subagent ended |
+| `task_notification` | Once, when it ends. It comes right before the result of the call that opened the subagent, or for a call moved to the [background](/docs/background-tasks/), as soon as the subagent ends |
 
 ```json
 {"type":"system","subtype":"task_started","task_id":"toolu_01...","tool_use_id":"toolu_01...","description":"Find the auth middleware","task_type":"local_agent","prompt":"...","session_id":"..."}
