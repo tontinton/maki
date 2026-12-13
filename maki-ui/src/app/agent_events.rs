@@ -214,6 +214,7 @@ impl App {
                 attempt,
                 message: message.clone(),
                 deadline: Instant::now() + Duration::from_millis(delay_ms),
+                chat: chat_idx,
             });
             // A wait long enough to outlive the user's attention has to land
             // in the transcript, not just the status bar, or a scheduled
@@ -229,8 +230,13 @@ impl App {
             return;
         }
 
-        // A plugin task streams while the main chat may be mid-retry.
-        if chat_idx == MAIN_CHAT {
+        // Any other event from the chat that set the banner means its wait is
+        // over; other chats' events leave it up.
+        if self
+            .retry_info
+            .as_ref()
+            .is_some_and(|info| info.chat == chat_idx)
+        {
             self.retry_info = None;
         }
 

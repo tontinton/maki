@@ -13,12 +13,6 @@ use tracing::warn;
 /// option.
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(60 * 60);
 
-/// Ceiling for a reset moment the failure quoted in its body. Z.AI's plan
-/// windows run 5 hours and a week, and missing one drops the run that needed
-/// it, so a day and a half covers the weekly rolling window. The budget stays
-/// unbounded, as for any hinted 429, and Esc still ends the wait.
-const QUOTED_RESET_CAP: Duration = Duration::from_secs(36 * 60 * 60);
-
 /// What kind of failure a retry is paying for. The ways out of here are not
 /// the same: some errors say "the provider is having a bad day", one says "you
 /// are out of money until next month", one says "we may already have billed
@@ -46,10 +40,9 @@ enum Budget {
     /// Unbounded: a provider outage can outlast any attempt count, and an agent
     /// left running overnight should still be there in the morning.
     Transient,
-    /// Unbounded: the server named the moment to come back, in a header or in
-    /// the body, so waiting it out is what it asked for. Anthropic's Claude
-    /// Code workspace limits and Z.AI's plan windows arrive this way and clear
-    /// on their own.
+    /// Unbounded: the server named the moment to come back, so waiting it out
+    /// is what it asked for. Anthropic's Claude Code workspace limits arrive
+    /// this way and clear on their own.
     HintedRateLimit,
     /// Bounded: a 429 with no `Retry-After` is how a spend cap reads, and that
     /// one does not clear until the next billing period, so retrying is
@@ -202,15 +195,6 @@ impl RetryState {
         Some(after.clamp(self.policy.base_delay.min(RETRY_AFTER_CAP), RETRY_AFTER_CAP))
     }
 
-    /// The wait a quoted reset asks for, honouring the moment itself rather
-    /// than backing off towards it. Priced like any other hinted 429, and the
-    /// same range keeps a quote the provider's clock scrambled from spinning.
-    pub fn reset_delay(&mut self, until: Duration) -> Duration {
-        self.spent[Budget::HintedRateLimit as usize] += 1;
-        let floor = self.policy.base_delay.min(QUOTED_RESET_CAP);
-        until.clamp(floor, QUOTED_RESET_CAP)
-    }
-
     /// Half the backoff, plus jitter on top, so a fleet of clients knocked back
     /// by the same 429 does not all come back at the same moment.
     fn backoff(&self, attempt: u32) -> Duration {
@@ -345,15 +329,6 @@ mod tests {
             walk(&mut RetryState::new(RetryPolicy::default(), key_count)),
             expected
         );
-    }
-
-    /// A plan window is hours long, far past every backoff, so the quoted
-    /// moment is waited out as written. The range still holds.
-    #[test_case(Duration::from_secs(5 * 60 * 60), Duration::from_secs(5 * 60 * 60) ; "a_five_hour_window")]
-    #[test_case(Duration::from_secs(60 * 60 * 24 * 30), QUOTED_RESET_CAP        ; "a_month_is_above_the_cap")]
-    #[test_case(Duration::ZERO, BASE                                            ; "a_due_reset_waits_the_floor")]
-    fn a_quoted_reset_is_waited_out_as_written(until: Duration, expected: Duration) {
-        assert_eq!(state(1, 1).reset_delay(until), expected);
     }
 
     /// Rotating is a different remedy than waiting, so a walked out pool has to

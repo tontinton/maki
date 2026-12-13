@@ -813,6 +813,7 @@ mod tests {
             attempt: RETRY_ATTEMPT,
             message: RETRY_MESSAGE.into(),
             deadline: Instant::now() + delay,
+            chat: 0,
         };
         let mut ctx = context(&Status::Streaming, None, false, false);
         ctx.motion.retry = Some(&retry);

@@ -7,11 +7,9 @@
 
 use std::{io, time::Duration};
 
-use jiff::{Zoned, tz::TimeZone};
 use reqwest::Response;
 use serde_json::Value;
 use tokio::sync::mpsc::error::SendError;
-use tracing::warn;
 
 use crate::{
     headers::HeaderError,
@@ -44,21 +42,6 @@ const REASONING_SUMMARY_PARAM: &str = "reasoning.summary";
 /// and nothing in the body causes them. There is no 413 here because every
 /// 413 reads as an overflow.
 const BODY_REFUSED_STATUSES: [u16; 2] = [400, 422];
-/// What the retry event appends after the API error it waits out a reset for.
-pub const RESET_MESSAGE_PREFIX: &str = " · retrying at ";
-/// Before the wall clock a provider quotes in its refusal. Z.AI spells its
-/// plan resets out in Beijing time without saying so, which China keeps at a
-/// fixed `+08:00` year round.
-const RESET_MARKERS: [&str; 2] = ["reset at ", "reset in "];
-const QUOTED_ZONE: &str = "Asia/Shanghai";
-/// What [`TimeZone::get`] answers when it knows no database: UTC, which would
-/// read every quote eight hours late.
-const QUOTED_FIXED_ZONE: &str = "UTC";
-const QUOTED_ZONE_OFFSET_SECS: i32 = 8 * 3600;
-/// A quoted moment already behind us is the clock the reset runs on, not the
-/// provider's, so it means "now". Past this the quote belongs to another
-/// billing period and the window in it is wrong.
-const QUOTED_RESET_CEILING: Duration = Duration::from_secs(45 * 24 * 3600);
 
 /// Why a provider refused a request for size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,40 +456,6 @@ impl AgentError {
         }
     }
 
-    /// When a refusal says when it will clear, in a time no header carries.
-    /// Z.AI's code lite plan answers a 429 with
-    /// `Usage limit reached for 5 hour. Your limit will reset at 2026-12-01
-    /// 03:22:00`, at which point the key works again and asking sooner only
-    /// draws another 429. Returns `None` for anything that does not quote a
-    /// parseable moment.
-    pub fn quoted_reset_at(&self) -> Option<Zoned> {
-        let Self::Api {
-            status: 429,
-            message,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let zone = quoted_zone()?;
-        let marker = RESET_MARKERS
-            .iter()
-            .find(|marker| message.contains(**marker))?;
-        let after = &message[message.find(marker)? + marker.len()..];
-        let quoted: String = after
-            .trim()
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | ' ' | 'T'))
-            .collect();
-        // Z.AI omits the offset it means, so the quote is civil time there.
-        let civil: jiff::civil::DateTime = quoted.trim_end().trim_end_matches('T').parse().ok()?;
-        let deadline = civil.to_zoned(zone).ok()?;
-        let wait = jiff::Timestamp::now().until(&deadline).ok()?.get_seconds();
-        (0..=QUOTED_RESET_CEILING.as_secs().try_into().ok()?)
-            .contains(&wait)
-            .then_some(deadline)
-    }
-
     pub fn retry_message(&self) -> String {
         if let Some(error) = self.non_login_error() {
             return error.message;
@@ -536,22 +485,6 @@ impl From<maki_storage::StorageError> for AgentError {
             other => Self::api(0, other.to_string()),
         }
     }
-}
-
-/// The zone a provider quotes its reset in, or `None` when this build cannot
-/// resolve it. China has kept one offset since 1991, so a failed lookup falls
-/// back to a fixed `+08:00` rather than UTC: reading every quote eight hours
-/// late parks the run inside the window that just refused it, and it draws
-/// another 429 instead of a reset.
-fn quoted_zone() -> Option<TimeZone> {
-    let tz = TimeZone::get(QUOTED_ZONE)
-        .ok()
-        .filter(|tz| tz.iana_name() != Some(QUOTED_FIXED_ZONE));
-    if tz.is_none() {
-        warn!("no tz database, reading quoted resets as a fixed +08:00");
-    }
-    let fallback = jiff::tz::Offset::from_seconds(QUOTED_ZONE_OFFSET_SECS).ok()?;
-    Some(tz.unwrap_or_else(|| TimeZone::fixed(fallback)))
 }
 
 /// A header someone wrote that cannot go on a request, named in the message.
@@ -692,14 +625,6 @@ mod tests {
     fn api_msg(status: u16, message: &str) -> AgentError {
         AgentError::api(status, message)
     }
-
-    const QUOTED_RESET_BODY: &str =
-        r#"{"error":{"code":"1308","message":"Your limit will reset at 2099-12-01 03:22:00"}}"#;
-    const NO_RESET_BODY: &str = r#"{"error":{"code":"1113","message":"Insufficient balance"}}"#;
-    const BAD_RESET_BODY: &str =
-        r#"{"error":{"code":"1308","message":"Your limit will reset at soon"}}"#;
-    const STALE_RESET_BODY: &str =
-        r#"{"error":{"code":"1308","message":"Your limit will reset at 2001-12-01 03:22:00"}}"#;
 
     const SUMMARY_BODY: &str = r#"{"error":{"message":"Your organization must be verified to generate reasoning summaries.","param":"reasoning.summary","code":"unsupported_value"}}"#;
     const UNKNOWN_PARAMETER_BODY: &str = r#"{"error":{"message":"Unknown parameter: 'reasoning.summary'.","param":"reasoning.summary","code":"unknown_parameter"}}"#;
@@ -930,63 +855,6 @@ mod tests {
     #[test_case("0", None                            ; "zero")]
     fn retry_after_header_is_read_as_seconds(value: &str, expected: Option<Duration>) {
         assert_eq!(parse_retry_after(value), expected);
-    }
-
-    /// Z.AI's plan windows: the body names the moment in Beijing time, and the
-    /// next attempt is worth making at it and not before. An hour out, read in
-    /// the zone it was written in.
-    #[test]
-    fn a_quoted_reset_is_read_in_the_provider_clock() {
-        let until = jiff::Timestamp::now()
-            .checked_add(jiff::Span::new().hours(2))
-            .unwrap()
-            .to_zoned(quoted_zone().expect("the provider zone resolves"))
-            .strftime("%Y-%m-%d %H:%M:%S")
-            .to_string();
-        let quoted = api_msg(
-            429,
-            &format!(
-                r#"{{"error":{{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at {until}"}}}}"#
-            ),
-        );
-        let reset = quoted.quoted_reset_at().expect("the body names a moment");
-        assert_eq!(reset.strftime("%Y-%m-%d %H:%M:%S").to_string(), until);
-        let seconds = jiff::Timestamp::now().until(&reset).unwrap().get_seconds();
-        let minutes = seconds / 60;
-        assert!(
-            (115..=120).contains(&minutes),
-            "{minutes} minutes is not two hours"
-        );
-    }
-
-    /// The parser once answered UTC because this build had no zone data, so
-    /// every reset landed eight hours late and the retry drew another 429. The
-    /// conversion itself is what has to be right, whatever the host has.
-    #[test]
-    fn a_quoted_reset_converts_through_the_provider_offset() {
-        let quoted = api_msg(
-            429,
-            r#"{"error":{"code":"1308","message":"will reset at 2026-12-05 03:59:30"}}"#,
-        );
-        let reset = quoted.quoted_reset_at().expect("the body names a moment");
-        assert_eq!(
-            reset.strftime("%Y-%m-%d %H:%M:%S").to_string(),
-            "2026-12-05 03:59:30",
-            "the wall clock is what Z.AI wrote"
-        );
-        assert_eq!(
-            reset.timestamp().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            "2026-12-04T19:59:30Z",
-            "03:59:30 in Beijing is the evening before in UTC, not midday"
-        );
-    }
-
-    #[test_case(400, QUOTED_RESET_BODY ; "only_a_rate_limit_quotes_a_reset")]
-    #[test_case(429, NO_RESET_BODY    ; "a_body_without_a_moment_says_nothing")]
-    #[test_case(429, BAD_RESET_BODY   ; "a_moment_that_does_not_parse_says_nothing")]
-    #[test_case(429, STALE_RESET_BODY ; "a_moment_long_past_is_not_this_window")]
-    fn a_refusal_without_a_reset_quotes_nothing(status: u16, body: &str) {
-        assert!(api_msg(status, body).quoted_reset_at().is_none());
     }
 
     #[test_case(Some("7"), Some(Duration::from_secs(7)) ; "retry_after_read")]

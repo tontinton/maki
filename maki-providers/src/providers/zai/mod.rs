@@ -1,5 +1,8 @@
-use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use maki_config::providers::{Protocol, ProviderPlan};
 use maki_storage::id::SessionRef;
@@ -33,6 +36,13 @@ const CODING_MODEL: &str = "zai/glm-5.4";
 const LOGIN_URL: &str = "https://z.ai/manage-apikey/apikey-list";
 const MAX_TOKENS_FIELD: &str = "max_tokens";
 const AUTH_NOTE: &str = "(shared across both endpoints)";
+const RESET_AT_MARKER: &str = "reset at ";
+/// What Z.AI quotes a plan reset in: Beijing civil time, with the offset it
+/// means left out. China has kept a single `+08:00` since 1991.
+const QUOTED_ZONE_OFFSET_SECS: i32 = 8 * 3600;
+/// A quoted moment this far out belongs to another billing period, so the
+/// window it names is not the one that refused the request.
+const QUOTED_RESET_CEILING: Duration = Duration::from_secs(45 * 24 * 3600);
 const MODELS_NOTE: &str = "The model list comes from the `/models` endpoint of the plan you log in with, so a model Z.AI adds shows up without a Maki update. A model missing from the table above reads its limits, vision and rates from models.dev, and its tier from the closest row (`glm-5.5` is strong like `glm-5`). The coding plan's models.dev entry lends limits and vision to a model only that plan serves so far, and never its zero rates.";
 
 static CONFIG_STANDARD: OpenAiCompatConfig = OpenAiCompatConfig {
@@ -256,6 +266,22 @@ impl Provider for Zai {
                     warn!(status, "insufficient funds, bailing out");
                     Err(AgentError::api(402, message))
                 }
+                Err(AgentError::Api {
+                    status: 429,
+                    message,
+                    ..
+                }) if message.contains(RESET_AT_MARKER) => {
+                    let wait = quoted_reset_after(&message, jiff::Timestamp::now());
+                    warn!(
+                        wait_secs = wait.map(|d| d.as_secs()),
+                        "plan reset quoted in the body, handing it to the retry loop"
+                    );
+                    Err(AgentError::Api {
+                        status: 429,
+                        message,
+                        retry_after: wait,
+                    })
+                }
                 result => result,
             }
         })
@@ -284,6 +310,36 @@ impl Provider for Zai {
     fn adjust_model(&self, model: &mut Model) {
         adjust_model(model);
     }
+}
+
+/// The plan reset a refusal quotes in its body, as a wait from `now`. Z.AI's
+/// 1308 code answers a rate limit with `... Your limit will reset at
+/// 2026-12-01 18:34:23`, at which point the key works again and asking sooner
+/// only draws another 429. Returns `None` when the body quotes nothing
+/// parseable, or a moment already past - that one waits the ordinary backoff
+/// instead.
+fn quoted_reset_after(message: &str, now: jiff::Timestamp) -> Option<Duration> {
+    let reset = parse_reset_at(message)?;
+    let wait = now.until(reset).ok()?.get_seconds();
+    u64::try_from(wait)
+        .ok()
+        .filter(|secs| *secs <= QUOTED_RESET_CEILING.as_secs())
+        .map(Duration::from_secs)
+}
+
+/// The moment a body names after `reset at `, read in the zone it was written
+/// in. A pure conversion, so a fixed date pins it in tests.
+fn parse_reset_at(message: &str) -> Option<jiff::Timestamp> {
+    let after = message.split_once(RESET_AT_MARKER)?.1;
+    let quoted: String = after
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | ' ' | 'T'))
+        .collect();
+    let civil: jiff::civil::DateTime = quoted.trim_end_matches('T').parse().ok()?;
+    let zone =
+        jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(QUOTED_ZONE_OFFSET_SECS).ok()?);
+    Some(civil.to_zoned(zone).ok()?.timestamp())
 }
 
 /// `glm-5.3-flash` -> `(5, 3)`, `glm-5-code` -> `(5, 0)`, `glm-5.4v` ->
@@ -340,6 +396,56 @@ mod tests {
         let mut model = Model::from_spec(spec).unwrap();
         adjust_model(&mut model);
         assert_eq!(model.thinking_override, expected);
+    }
+
+    const QUOTED_RESET_BODY: &str = r#"{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-12-05 03:59:30"}}"#;
+    const NO_RESET_BODY: &str = r#"{"error":{"code":"1308","message":"Insufficient balance"}}"#;
+    const BAD_RESET_BODY: &str =
+        r#"{"error":{"code":"1308","message":"Your limit will reset at soon"}}"#;
+    const STALE_RESET_BODY: &str =
+        r#"{"error":{"code":"1308","message":"Your limit will reset at 2001-12-01 03:22:00"}}"#;
+
+    /// The conversion itself is what has to be right, whatever the host has:
+    /// 03:59:30 in Beijing is the evening before in UTC, not midday. Reading
+    /// the quote as UTC once parked a run eight hours inside the window that
+    /// just refused it.
+    #[test]
+    fn a_quoted_reset_converts_through_the_provider_offset() {
+        let reset = parse_reset_at(QUOTED_RESET_BODY).expect("the body names a moment");
+        assert_eq!(
+            reset.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "2026-12-04T19:59:30Z"
+        );
+    }
+
+    #[test_case(NO_RESET_BODY ; "a_body_without_a_moment_says_nothing")]
+    #[test_case(BAD_RESET_BODY ; "a_moment_that_does_not_parse_says_nothing")]
+    #[test_case(STALE_RESET_BODY ; "a_moment_long_past_is_not_this_window")]
+    fn a_refusal_without_a_future_reset_waits_no_reset(body: &str) {
+        assert!(quoted_reset_after(body, jiff::Timestamp::now()).is_none());
+    }
+
+    /// A reset two hours out, written the way Z.AI writes one: civil time in
+    /// Beijing. The wait is the time left, not the offset error.
+    #[test]
+    fn a_future_reset_is_waited_out_to_the_moment() {
+        let until = jiff::Timestamp::now()
+            .checked_add(jiff::Span::new().hours(2))
+            .unwrap()
+            .to_zoned(jiff::tz::TimeZone::fixed(
+                jiff::tz::Offset::from_seconds(QUOTED_ZONE_OFFSET_SECS).unwrap(),
+            ))
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let body = format!(
+            r#"{{"error":{{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at {until}"}}}}"#
+        );
+        let wait = quoted_reset_after(&body, jiff::Timestamp::now()).expect("the reset is ahead");
+        let minutes = wait.as_secs() / 60;
+        assert!(
+            (115..=120).contains(&minutes),
+            "{minutes} minutes is not two hours"
+        );
     }
 
     #[test_case("glm-5.3", Some((5, 3)) ; "main_line")]
