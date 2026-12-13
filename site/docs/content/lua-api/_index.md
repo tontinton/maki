@@ -5710,6 +5710,12 @@ Each window is:
 }
 ```
 
+A window sealed by `pruning` holds the turns the live session holds, and
+keeps holding them until the next rewrite that drops messages, so a plugin
+that walks every window can meet one record twice. The current window's
+`created_at` ignores those seals, because a pruning window closes the
+present instead of an older generation.
+
 Requires the `session_read` [plugin permission](#plugin-permissions).
 
 **Parameters:**

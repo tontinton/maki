@@ -301,9 +301,14 @@ fn format_row(cells: [&str; 4], widths: &[usize; 4]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use maki_agent::ToolOutput;
     use maki_agent::agent::NEWER_FORMAT;
     use maki_agent::session::NOTHING_TO_STORE;
     use maki_providers::Message;
+    use maki_storage::sessions::{SESSIONS_DIR, StoredSubagent};
     use serde_json::{Value, json};
     use tempfile::{TempDir, tempdir};
 
@@ -314,6 +319,10 @@ mod tests {
     const IMPORT_CWD: &str = "/imported";
     const MODEL: &str = "anthropic/claude-opus-5";
     const PROMPT: &str = "fix the bug";
+    const ORPHAN_TASK: &str = "toolu_task_orphan";
+    const ORPHAN_TRANSCRIPT: &str = "a transcript no main message names";
+    const ORPHAN_TOOL: &str = "toolu_output_orphan";
+    const ORPHAN_OUTPUT: &str = "an output no surviving transcript names";
     const NEWER_FORMAT_VERSION: u32 = u32::MAX;
     const NOT_JSON: &str = "{ not json";
     const TABLE_NOW: u64 = 1_000_000;
@@ -397,6 +406,67 @@ mod tests {
         let error = export_json(MakiId::generate(), &storage).unwrap_err();
 
         assert!(error.to_string().contains(NOT_FOUND), "{error}");
+    }
+
+    /// What a summary leaves behind: the transcript of a task its dropped
+    /// turns owned, and an output that transcript named.
+    fn seed_bloated(storage: &StateDir) -> MakiId {
+        let mut session = AppSession::new(MODEL, ORIGIN_CWD);
+        session.push_message(Message::user(PROMPT.into()));
+        session.set_subagent_messages(
+            ORPHAN_TASK.into(),
+            vec![Message::user(ORPHAN_TRANSCRIPT.into())],
+            |_| Vec::new(),
+        );
+        session.set_subagents(vec![StoredSubagent {
+            tool_use_id: ORPHAN_TASK.into(),
+            name: "worker".into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: None,
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        }]);
+        session.insert_tool_output(
+            ORPHAN_TOOL.into(),
+            Arc::new(ToolOutput::Plain(ORPHAN_OUTPUT.into())),
+        );
+        let claim = SessionClaim::acquire(session.id, storage).unwrap();
+        session.save(&claim, storage).unwrap();
+        session.id
+    }
+
+    /// Export is a reader: it answers the transcript a session reaches, so the
+    /// weight nothing reaches stays out of the document, and the file it read
+    /// keeps every byte it had.
+    #[test]
+    fn export_of_a_bloated_session_answers_without_the_unreachable_and_writes_nothing() {
+        let (_dir, storage) = storage();
+        let id = seed_bloated(&storage);
+        let path = storage
+            .path()
+            .join(SESSIONS_DIR)
+            .join(format!("{id}.jsonl"));
+        let before = fs::read(&path).unwrap();
+        let log = String::from_utf8_lossy(&before);
+        assert!(
+            log.contains(ORPHAN_TRANSCRIPT) && log.contains(ORPHAN_OUTPUT),
+            "the file holds the weight the export has to skip"
+        );
+
+        let (json, live) = export_json(id, &storage).unwrap();
+
+        assert!(!live);
+        assert!(json.contains(PROMPT), "{json}");
+        assert!(!json.contains(ORPHAN_TRANSCRIPT), "{json}");
+        assert!(!json.contains(ORPHAN_OUTPUT), "{json}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "exporting a session leaves its log alone"
+        );
     }
 
     #[test_case(NOT_JSON, None ; "malformed json")]
