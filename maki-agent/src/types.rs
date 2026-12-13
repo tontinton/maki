@@ -1543,6 +1543,13 @@ impl Envelope {
         }
         origin?.input()
     }
+
+    /// Whether this is the chat's own turn speaking: not a subagent, and not
+    /// a finished subagent's transcript, which a moved task hands over
+    /// between turns.
+    pub fn is_chat_turn(&self) -> bool {
+        self.subagent.is_none() && !matches!(self.event, AgentEvent::SubagentHistory { .. })
+    }
 }
 
 /// Every run opens with [`AgentEvent::RunStarted`], so the newest one is all

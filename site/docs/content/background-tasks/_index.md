@@ -257,4 +257,4 @@ These modes have no `Ctrl+B`. Where moves are on, the model can still move work 
 | `-p` / `--print`, SDK | Off unless you pass `--background-timeout` | See [Headless Mode](/docs/headless/#background-tasks), which also explains why moves are off. |
 | ACP | On unless you pass `--background-timeout 0` | Arrive with the next prompt. No turn starts on its own. Closing the session stops the work. See [ACP](/docs/acp/#background-tasks). |
 
-Nobody answers a moved subagent's prompts here, so they are denied and its tools need [allow rules](/docs/permissions/).
+A moved subagent reports to the client as a foreground one does, and its permission prompts reach ACP and SDK clients the same way. `-p` answers no prompts, so they are denied there and its tools need [allow rules](/docs/permissions/).

@@ -200,6 +200,8 @@ struct ResultPayload {
 #[derive(Serialize)]
 struct StreamEventPayload {
     event: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_tool_use_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -686,6 +688,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         shared: Arc::clone(&shared),
         include_partial_messages: cli.include_partial_messages,
         synth: StreamSynth::new(),
+        subagent_synths: HashMap::new(),
         tool_inputs: HashMap::new(),
         tasks: SubagentTasks::new(maki_to_claude_tool_name),
         result_text: String::new(),
@@ -1004,6 +1007,9 @@ struct EventPump {
     shared: Arc<Mutex<Shared>>,
     include_partial_messages: bool,
     synth: StreamSynth,
+    /// A subagent streams its own message, and a background one can do so
+    /// while the chat streams another.
+    subagent_synths: HashMap<String, StreamSynth>,
     tool_inputs: HashMap<String, (String, Value)>,
     tasks: SubagentTasks,
     result_text: String,
@@ -1043,11 +1049,23 @@ impl EventPump {
         self.shared.lock().unwrap().model.id.clone()
     }
 
-    fn emit_stream(&self, events: Vec<Value>) -> Result<()> {
+    fn emit_stream(&self, parent_tool_use_id: &Option<String>, events: Vec<Value>) -> Result<()> {
         events.into_iter().try_for_each(|event| {
-            self.writer
-                .emit(WireInner::StreamEvent(StreamEventPayload { event }))
+            self.writer.emit(WireInner::StreamEvent(StreamEventPayload {
+                event,
+                parent_tool_use_id: parent_tool_use_id.clone(),
+            }))
         })
+    }
+
+    fn synth_for(&mut self, parent_tool_use_id: &Option<String>) -> &mut StreamSynth {
+        match parent_tool_use_id {
+            None => &mut self.synth,
+            Some(id) => self
+                .subagent_synths
+                .entry(id.clone())
+                .or_insert_with(StreamSynth::new),
+        }
     }
 
     fn reset_turn(&mut self) {
@@ -1152,15 +1170,17 @@ impl EventPump {
             AgentEvent::TextDelta { text } => {
                 if self.include_partial_messages {
                     let model = self.model_id();
-                    let events = self.synth.text_delta(&model, text);
-                    self.emit_stream(events)?;
+                    let events = self.synth_for(&parent_tool_use_id).text_delta(&model, text);
+                    self.emit_stream(&parent_tool_use_id, events)?;
                 }
             }
             AgentEvent::ThinkingDelta { text } | AgentEvent::ProgressUpdate { text } => {
                 if self.include_partial_messages {
                     let model = self.model_id();
-                    let events = self.synth.thinking_delta(&model, text);
-                    self.emit_stream(events)?;
+                    let events = self
+                        .synth_for(&parent_tool_use_id)
+                        .thinking_delta(&model, text);
+                    self.emit_stream(&parent_tool_use_id, events)?;
                 }
             }
             AgentEvent::ToolStart(ts) => {
@@ -1169,23 +1189,28 @@ impl EventPump {
 
                 if self.include_partial_messages {
                     let model = self.model_id();
-                    let events = self.synth.tool_use(
+                    let input_json = serde_json::to_string(&input)?;
+                    let events = self.synth_for(&parent_tool_use_id).tool_use(
                         &model,
                         &ts.id,
                         maki_to_claude_tool_name(&name),
-                        &serde_json::to_string(&input)?,
+                        &input_json,
                     );
-                    self.emit_stream(events)?;
+                    self.emit_stream(&parent_tool_use_id, events)?;
                 }
                 self.tool_inputs.insert(ts.id.clone(), (name, input));
             }
-            // A woken turn has no prompt to time it from.
+            // A woken turn has no prompt to time it from. A background task
+            // moved to the chat reports on this stream too, so only the
+            // chat's own run start says a turn began.
             AgentEvent::RunStarted { .. } => {
-                self.shared
-                    .lock()
-                    .unwrap()
-                    .turn_start
-                    .get_or_insert_with(Instant::now);
+                if envelope.is_chat_turn() {
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .turn_start
+                        .get_or_insert_with(Instant::now);
+                }
             }
             AgentEvent::ToolPending { .. }
             | AgentEvent::ToolOutput { .. }
@@ -1199,7 +1224,6 @@ impl EventPump {
             | AgentEvent::CompactionDone { .. }
             | AgentEvent::AuthRequired
             | AgentEvent::AllowedByPlugin { .. }
-            | AgentEvent::SubagentHistory { .. }
             | AgentEvent::ToolSnapshot { .. }
             | AgentEvent::ToolHeaderSnapshot { .. }
             | AgentEvent::LiveToolBuf { .. }
@@ -1207,6 +1231,14 @@ impl EventPump {
             | AgentEvent::Notice { .. }
             | AgentEvent::PromptProgress { .. }
             | AgentEvent::StreamClosed => {}
+            // A subagent that failed or was cancelled mid-message never
+            // completed its turn, so its open message is closed here.
+            AgentEvent::SubagentHistory { tool_use_id, .. } => {
+                if let Some(mut synth) = self.subagent_synths.remove(tool_use_id) {
+                    let events = synth.finish_message(&TokenUsage::default());
+                    self.emit_stream(&Some(tool_use_id.clone()), events)?;
+                }
+            }
             // A later kept message overwrites this with its own answer, so the
             // reason is the result only when every message was dropped.
             AgentEvent::Steered {
@@ -1235,8 +1267,10 @@ impl EventPump {
             }
             AgentEvent::TurnComplete(tc) => {
                 if self.include_partial_messages {
-                    let events = self.synth.finish_message(&tc.usage);
-                    self.emit_stream(events)?;
+                    let events = self
+                        .synth_for(&parent_tool_use_id)
+                        .finish_message(&tc.usage);
+                    self.emit_stream(&parent_tool_use_id, events)?;
                 }
 
                 let content_value = serde_json::to_value(&tc.message.content)?;
@@ -1651,6 +1685,7 @@ mod tests {
             }),
             WireInner::StreamEvent(StreamEventPayload {
                 event: serde_json::json!({"type": "message_stop"}),
+                parent_tool_use_id: None,
             }),
             WireInner::ControlResponse(ControlResponsePayload {
                 response: ControlResponseInner {
@@ -1774,6 +1809,7 @@ mod tests {
     const SYSTEM_TYPE: &str = "system";
     const RESULT_TYPE: &str = "result";
     const USER_TYPE: &str = "user";
+    const STREAM_EVENT_TYPE: &str = "stream_event";
     const TASK_STARTED: &str = "task_started";
     const TASK_NOTIFICATION: &str = "task_notification";
     const TASK_A: &str = "session-a";
@@ -1786,6 +1822,7 @@ mod tests {
     const NO_ANSWER: &str = "answer sent with nobody parked on it";
     const STALE_PROMPT_AGE: Duration = Duration::from_secs(10);
     const WOKEN_RUN: u64 = 1;
+    const LAST_TURN_RUN: u64 = 2;
     const TIMED_FROM_PROMPT: &str = "a prompted turn is timed from its prompt";
     const TIMED_FROM_WAKE: &str = "a woken turn must not be timed from the last prompt";
     const ANSWER_OUTLIVES_TURN: &str =
@@ -1833,6 +1870,7 @@ mod tests {
             })),
             include_partial_messages: false,
             synth: StreamSynth::new(),
+            subagent_synths: HashMap::new(),
             tool_inputs: HashMap::new(),
             tasks: SubagentTasks::new(maki_to_claude_tool_name),
             result_text: String::new(),
@@ -2389,6 +2427,106 @@ mod tests {
         assert!(
             durations[1] < STALE_PROMPT_AGE.as_millis(),
             "{TIMED_FROM_WAKE}"
+        );
+    }
+
+    /// A background task reports between turns under the run that started it,
+    /// and hands its transcript to the chat on no run. Neither is a turn of
+    /// the chat's, so the next prompt is still timed from when it was sent.
+    #[test_case(false ; "its_events")]
+    #[test_case(true ; "its_transcript")]
+    fn a_background_task_between_turns_starts_no_turn(transcript: bool) {
+        let (mut pump, _out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        pump.handle(Envelope {
+            run_id: LAST_TURN_RUN,
+            ..top_level(run_done(RunTotals::default()))
+        })
+        .unwrap();
+
+        let envelope = if transcript {
+            top_level(AgentEvent::SubagentHistory {
+                tool_use_id: TASK_A.into(),
+                messages: Vec::new(),
+            })
+        } else {
+            Envelope {
+                run_id: WOKEN_RUN,
+                ..from_subagent(
+                    TASK_A,
+                    AgentEvent::TextDelta {
+                        text: String::new(),
+                    },
+                )
+            }
+        };
+        pump.handle(envelope).unwrap();
+
+        assert!(
+            pump.shared.lock().unwrap().turn_start.is_none(),
+            "{TIMED_FROM_PROMPT}"
+        );
+    }
+
+    /// A background task streams its messages while the chat streams its
+    /// own. Each stays whole and says whose it is, and a task that ends
+    /// mid-message still closes it.
+    #[test]
+    fn a_background_task_streams_its_own_messages_beside_the_chats() {
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        pump.include_partial_messages = true;
+        let text = |text: &str| AgentEvent::TextDelta { text: text.into() };
+
+        pump.handle(top_level(text("chat"))).unwrap();
+        pump.handle(from_subagent(TASK_A, text("task"))).unwrap();
+        pump.handle(from_subagent(
+            TASK_A,
+            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+                message: Message::user("task".into()),
+                usage: TokenUsage::default(),
+                model: String::new(),
+                provider: Default::default(),
+                cost: None,
+                subsidised_list_cost: None,
+                context_size: None,
+                context_window: 0,
+            })),
+        ))
+        .unwrap();
+        pump.handle(top_level(text("more"))).unwrap();
+        pump.handle(from_subagent(TASK_A, text("cut short")))
+            .unwrap();
+        pump.handle(top_level(AgentEvent::SubagentHistory {
+            tool_use_id: TASK_A.into(),
+            messages: Vec::new(),
+        }))
+        .unwrap();
+
+        let mut streams: HashMap<String, Vec<String>> = HashMap::new();
+        for line in iter::from_fn(|| out_rx.try_recv().ok()) {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["type"] != STREAM_EVENT_TYPE {
+                continue;
+            }
+            let owner = message["parent_tool_use_id"].as_str().unwrap_or_default();
+            streams
+                .entry(owner.to_owned())
+                .or_default()
+                .push(message["event"]["type"].as_str().unwrap().to_owned());
+        }
+        let opened = [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+        ];
+        let closed = ["content_block_stop", "message_delta", "message_stop"];
+        let task_message = [&opened[..], &closed[..]].concat();
+        assert_eq!(
+            streams[TASK_A],
+            [&task_message[..], &task_message[..]].concat()
+        );
+        assert_eq!(
+            streams[""],
+            [&opened[..], &["content_block_delta"]].concat()
         );
     }
 

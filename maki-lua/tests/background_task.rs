@@ -14,15 +14,19 @@ use common::{
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::ToolRegistry;
-use maki_agent::{AgentEvent, CancelToken, PermissionsConfig, SessionMailbox, ToolDoneEvent};
+use maki_agent::{
+    AgentEvent, CancelToken, Cutter, EndReason, Envelope, PermissionsConfig, SessionMailbox,
+    ToolDoneEvent,
+};
 use maki_config::ProjectConfig;
-use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
-use maki_lua::{MoveOutcome, Permission, PluginHost, PluginPermissions, UiAction};
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, wait_next};
+use maki_lua::{Interaction, MoveOutcome, Permission, PluginHost, PluginPermissions, UiAction};
 use maki_providers::ContentBlock;
 use maki_storage::id::MakiId;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -139,7 +143,21 @@ impl Host {
     }
 
     fn task_with_opts(reg: Arc<ToolRegistry>, allow_background: bool, slots: u64) -> Self {
-        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        Self::task_on(reg, Interaction::Tty, allow_background, slots)
+    }
+
+    /// The task plugin under a headless driver (ACP, `-p`): no tabs.
+    fn headless_task(reg: Arc<ToolRegistry>) -> Self {
+        Self::task_on(reg, Interaction::None, true, DEFAULT_SLOTS)
+    }
+
+    fn task_on(
+        reg: Arc<ToolRegistry>,
+        interaction: Interaction,
+        allow_background: bool,
+        slots: u64,
+    ) -> Self {
+        let host = PluginHost::start(Arc::clone(&reg), interaction, true).unwrap();
         load_source_as_bundled(
             &host,
             TASK_PLUGIN,
@@ -331,7 +349,7 @@ fn a_subagent_asks_for_permission_only_where_the_answer_comes_back(nested: bool)
         Arc::default(),
     ));
     let (_answer_tx, answer_rx) = unbounded_channel::<String>();
-    ctx.user_response_rx = Some(Arc::new(tokio::sync::Mutex::new(answer_rx)));
+    ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(answer_rx)));
     if nested {
         ctx.task_id = Some(Arc::from(SUBAGENT_TASK_ID));
     }
@@ -697,4 +715,174 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
         last.contains(&format!("{NAMED_SECTION}{first})")),
         "the last subagent's section names its id: {last}"
     );
+}
+
+/// Every envelope of the chat's stream up to the moved task's transcript,
+/// which is the last thing it says there.
+fn until_history(events: &mut UnboundedReceiver<Envelope>) -> Vec<Envelope> {
+    let mut seen = Vec::new();
+    loop {
+        let envelope = wait_next(events, WAIT).expect("the task reports to the chat's stream");
+        let last = matches!(
+            &envelope.event,
+            AgentEvent::SubagentHistory { tool_use_id, .. } if tool_use_id == CALL_ID
+        );
+        seen.push(envelope);
+        if last {
+            return seen;
+        }
+    }
+}
+
+/// What a headless driver gets of a moved task: its events stamped with
+/// the call's id, as a foreground task's are, and never a `Done`, an `Error`
+/// or a `StreamClosed`, which would read as the chat's own.
+fn assert_reported_as_a_task(seen: &[Envelope]) {
+    let stamped: Vec<_> = seen
+        .iter()
+        .filter_map(|envelope| envelope.subagent.as_ref())
+        .collect();
+    assert!(!stamped.is_empty(), "no subagent event reached the chat");
+    assert!(
+        stamped
+            .iter()
+            .all(|info| info.parent_tool_use_id == CALL_ID),
+        "every event carries the task id"
+    );
+    assert!(
+        !seen.iter().any(|envelope| matches!(
+            envelope.event,
+            AgentEvent::Done { .. } | AgentEvent::Error { .. } | AgentEvent::StreamClosed
+        ) && envelope.subagent.is_some()),
+        "a run end of the task reached the chat"
+    );
+}
+
+#[test_case(true ; "started_in_the_background")]
+#[test_case(false ; "moved_mid_run")]
+fn a_headless_background_task_reports_to_its_chats_stream(background: bool) {
+    let host = Host::headless_task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let parked = Parked::new(RESULT);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, mut events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+
+    let reg = Arc::clone(&host.reg);
+    let input = json!({ "description": NAME, "prompt": PROMPT, "background": background });
+    let call = thread::spawn(move || exec(&reg, TASK_TOOL, input, &ctx));
+    parked.wait_started();
+    if !background {
+        assert_eq!(
+            request_move(&host.host.event_handle(), CALL_ID),
+            MoveOutcome::Moved
+        );
+    }
+    assert!(call.join().expect("task call").backgrounded);
+    parked.release.send(()).unwrap();
+
+    let seen = until_history(&mut events);
+    assert_reported_as_a_task(&seen);
+    let AgentEvent::SubagentHistory { messages, .. } = &seen.last().unwrap().event else {
+        unreachable!()
+    };
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.first_text_content() == Some(RESULT)),
+        "the transcript holds the answer"
+    );
+}
+
+/// The control a headless driver took from the task's events stops it. Its
+/// first turn calls a tool, so it has spoken before it parks on the second.
+#[test]
+fn a_headless_background_task_stops_through_its_reported_control() {
+    let host = Host::headless_task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let parked = Parked::with_first_turn(
+        RESULT,
+        Some(ContentBlock::tool_use(
+            GUARDED_CALL_ID,
+            GUARDED_TOOL,
+            json!({ "target": "x" }),
+        )),
+    );
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, mut events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+    parked.wait_started();
+    parked.release.send(()).unwrap();
+    parked.wait_started();
+    let control = loop {
+        let envelope = wait_next(&mut events, WAIT).expect("the task reports to the chat's stream");
+        if let Some(info) = envelope.subagent {
+            break info.control;
+        }
+    };
+    control.end(EndReason::Stopped(Cutter::User));
+
+    assert_reported_as_a_task(&until_history(&mut events));
+    assert!(control.ended().is_some());
+}
+
+/// With no tab to ask in, a moved task's prompt goes to the chat's stream,
+/// like a foreground task's, for a driver that answers prompts (ACP, the
+/// SDK) to answer on the task's own channel. A driver that cannot answer
+/// (`-p`) never sees it, and the prompt is denied as before.
+#[test_case(true ; "a_driver_that_answers_is_asked")]
+#[test_case(false ; "a_driver_that_cannot_answer_is_not")]
+fn a_headless_background_task_asks_on_its_chats_stream(answerable: bool) {
+    let reg = Arc::clone(ToolRegistry::global_arc());
+    let host = Host::headless_task(Arc::clone(&reg));
+    host.host.load_source(GUARDED_PLUGIN, GUARDED_SRC).unwrap();
+    let chat = Chat::live();
+    let project = TempDir::new().unwrap();
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, mut events) = call_ctx(&reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Parked::with_first_turn(
+        RESULT,
+        Some(ContentBlock::tool_use(
+            GUARDED_CALL_ID,
+            GUARDED_TOOL,
+            json!({ "target": "x" }),
+        )),
+    )
+    .provider;
+    ctx.permissions = Arc::new(PermissionManager::new(
+        PermissionsConfig::default(),
+        project.path().to_owned(),
+        ProjectConfig::discover(project.path()),
+        Arc::default(),
+    ));
+    let (_answer_tx, answer_rx) = unbounded_channel::<String>();
+    if answerable {
+        ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(answer_rx)));
+    }
+
+    assert!(exec(&reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+
+    if !answerable {
+        let seen = until_history(&mut events);
+        assert!(
+            !seen
+                .iter()
+                .any(|envelope| matches!(envelope.event, AgentEvent::PermissionRequest { .. })),
+            "nobody could answer the prompt"
+        );
+        return;
+    }
+
+    let asked = loop {
+        let envelope = wait_next(&mut events, WAIT).expect("the task asks on the chat's stream");
+        if let AgentEvent::PermissionRequest { .. } = envelope.event {
+            break envelope.subagent;
+        }
+    };
+    let info = asked.expect("the ask names its task");
+    assert_eq!(info.parent_tool_use_id, CALL_ID);
+    assert!(info.answer_tx.is_some(), "the driver can answer it");
+    host.host.event_handle().cancel_plugin_session(CALL_ID);
 }
