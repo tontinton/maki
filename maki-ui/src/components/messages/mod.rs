@@ -27,11 +27,10 @@ use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
 use crate::selection::{DocPos, RowPos, Selection};
 use crate::splash::{ColorTransition, Splash};
-use crate::terminal_image;
+use crate::terminal_image::{self, ImagePicker};
 use crate::theme;
 use crate::update;
 use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
-use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
@@ -93,7 +92,7 @@ pub struct MessagesPanel {
     viewport_width: u16,
     cache: SegmentCache,
     hl_worker: RenderWorker,
-    image_picker: Option<Picker>,
+    image_picker: Option<ImagePicker>,
     inline_images: bool,
     image_generation: u64,
     theme_generation: u64,
@@ -1118,6 +1117,10 @@ impl MessagesPanel {
         }
         if theme_changed {
             self.rebake_stale_snapshots(theme_gen);
+            // Cached image canvases bake the theme background in for opaque compositing.
+            for seg in self.cache.segments_mut() {
+                seg.release_images();
+            }
         }
 
         // Last frame's streaming segments go first. Otherwise a message that
@@ -1161,6 +1164,7 @@ impl MessagesPanel {
 
         let viewport = Rect::new(area.x, area.y, width, area.height);
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
+        let images_visible = images_visible && !self.prompt_progress.is_some_and(|pp| pp.total > 0);
 
         let mut last_drawn = self.scroll.seg;
         for (i, seg) in self

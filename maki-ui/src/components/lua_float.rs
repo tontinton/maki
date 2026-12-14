@@ -743,6 +743,10 @@ impl FloatManager {
         !self.windows.is_empty()
     }
 
+    pub fn has_floating(&self) -> bool {
+        self.laid_out().any(|(_, w)| w.config.split == Split::None)
+    }
+
     pub fn close_all(&mut self) {
         self.remove_windows(|_| true);
     }
