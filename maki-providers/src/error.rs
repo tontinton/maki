@@ -426,9 +426,21 @@ impl AgentError {
         }
         match self {
             Self::Config { message } => message.clone(),
-            Self::Api { status: 429, .. } => "rate limited, try again in a moment".into(),
-            Self::Api { status: 529, .. } => "provider is overloaded, try again later".into(),
-            Self::Api { status, .. } if *status >= 500 => format!("server error ({status})"),
+            Self::Api {
+                status: 429,
+                retry_refused: false,
+                ..
+            } => "rate limited, try again in a moment".into(),
+            Self::Api {
+                status: 529,
+                retry_refused: false,
+                ..
+            } => "provider is overloaded, try again later".into(),
+            Self::Api {
+                status,
+                retry_refused: false,
+                ..
+            } if *status >= 500 => format!("server error ({status})"),
             Self::Api { status: 401, .. } => {
                 "authentication failed, run `maki auth login` or check your API key".into()
             }
@@ -590,6 +602,7 @@ mod tests {
 
     const QUOTA_MESSAGE: &str = "Weekly usage limit reached. Resets in 3 hours.";
     const MODEL_MESSAGE: &str = "Your trial has ended.";
+    const SPEND_CAP: &str = "monthly spend cap reached";
     const RATE_LIMITED_RETRY_MESSAGE: &str = "Rate limited";
     /// More rounds than any bounded budget allows, so a budget that survives
     /// all of them is the unbounded one.
@@ -800,6 +813,23 @@ mod tests {
     fn user_message_api(status: u16, expected: &str) {
         let err = AgentError::api(status, "bad input");
         assert_eq!(err.user_message(), expected);
+    }
+
+    /// Waiting will not help, so the server's own words are all the user can
+    /// act on.
+    #[test_case(429 ; "rate_limited")]
+    #[test_case(529 ; "overloaded")]
+    #[test_case(500 ; "server_error")]
+    fn a_refused_retry_shows_the_servers_message(status: u16) {
+        let err = AgentError::from_parts(
+            status,
+            |name| (name == SHOULD_RETRY_HEADER).then_some(SHOULD_RETRY_NO),
+            SPEND_CAP.into(),
+        );
+        assert_eq!(
+            err.user_message(),
+            format!("API error ({status}): {SPEND_CAP}")
+        );
     }
 
     #[test_case(429, RetryKind::RateLimit ; "rate_limit")]
