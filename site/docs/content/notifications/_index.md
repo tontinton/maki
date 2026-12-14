@@ -59,7 +59,8 @@ visual alert.
 
 Maki also recognizes `xterm-ghostty`, `xterm-kitty`, and `xterm-rio` from
 `TERM`. This lets OSC 777 work when an SSH connection does not preserve
-`TERM_PROGRAM`.
+`TERM_PROGRAM`. iTerm2 is recognized from `LC_TERMINAL=iTerm2`, which many SSH
+setups forward.
 
 `notify` works on Linux, macOS, BSD, and Windows. On Linux it needs a D-Bus
 session bus. The notification appears on the machine that runs Maki, so it

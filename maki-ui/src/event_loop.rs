@@ -92,6 +92,7 @@ use crate::{AppSession, OpenSession};
 
 use crate::storage_writer::StorageWriter;
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
+use crate::terminal_image;
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
@@ -2395,7 +2396,10 @@ impl<'t> EventLoop<'t> {
                 self.focus.note_input();
                 self.translate_mouse(mouse)
             }
-            _ => (None, None),
+            Event::Resize(..) => {
+                terminal_image::invalidate_if_font_changed();
+                (None, None)
+            }
         }
     }
 
