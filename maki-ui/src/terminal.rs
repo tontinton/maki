@@ -1,11 +1,12 @@
 use shell_words::split;
 use std::env;
+use std::future::Future;
 use std::io::{Write, stdout};
 use std::panic;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -27,9 +28,11 @@ use crossterm::terminal::{
 use maki_agent::UiWaker;
 use maki_config::NotificationMethod;
 use maki_lua::{CursorShape, CursorStyle};
+use ratatui_image::picker::ProtocolType;
 use tokio::process::Command as ProcessCommand;
-use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::time::timeout;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::terminal_image;
 
@@ -42,7 +45,7 @@ const BELL_SEQUENCE: &str = "\u{7}";
 const PUSH_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[22;2t";
 const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
 /// Clears inline graphics before leaving the alternate screen so OSC 1337
-/// images do not linger or bleed into scrollback on exit.
+/// images do not linger or bleed into scrollback on exit or suspend.
 const CLEAR_SCREEN_SEQUENCE: &str = "\u{1b}[0m\u{1b}[2J\u{1b}[H";
 /// Raw mode is already on when the tmux query runs, so a wedged tmux server
 /// must not be able to hang startup with Ctrl-C disabled.
@@ -56,28 +59,13 @@ const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
 const TMUX_PANE_VAR: &str = "TMUX_PANE";
 const SCREEN_WINDOW_VAR: &str = "WINDOW";
 const HERDR_TERM_PROGRAM: &str = "herdr";
-const ITERM2_LC_TERMINAL: &str = "iTerm2";
-/// iTerm2 added Kitty Unicode placeholder virtual placements in 3.7.
-const ITERM2_KITTY_MIN_VERSION: (u32, u32) = (3, 7);
 const TMUX_CLIENT_FORMAT: &str = "#{client_control_mode}\t#{client_termtype}\t#{client_termname}";
 const TMUX_CONTROL_MODE_ON: &str = "1";
-const IMAGE_PROTOCOL_UNSET: u8 = u8::MAX;
-const IMAGE_PROTOCOL_NONE: u8 = 0;
-const IMAGE_PROTOCOL_KITTY: u8 = 1;
-const IMAGE_PROTOCOL_ITERM2: u8 = 2;
-const IMAGE_PROTOCOL_KITTY_VIRTUAL: u8 = 3;
-/// Lock-free coalescing states for `schedule_mux_refresh`: a resize burst while
-/// a probe is in flight marks `DIRTY` so the worker runs one follow-up pass.
-const MUX_REFRESH_IDLE: u8 = 0;
-const MUX_REFRESH_RUNNING: u8 = 1;
-const MUX_REFRESH_DIRTY: u8 = 2;
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
 });
-static DYNAMIC_IMAGE_PROTOCOL: DynamicProtocol = DynamicProtocol::new();
 static TMUX_CONTROL_MODE: AtomicBool = AtomicBool::new(false);
-static MUX_REFRESH_STATE: AtomicU8 = AtomicU8::new(MUX_REFRESH_IDLE);
 
 pub(crate) struct TerminalGuard;
 
@@ -100,23 +88,11 @@ pub(crate) enum ClipboardRoute {
     NativeAndOsc52,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImageProtocol {
-    Kitty,
-    /// Kitty virtual placements (`a=T,U=1,f=100,c=cols,r=rows`) for direct
-    /// iTerm2 >= 3.7: transmitted once and scrolled via Unicode placeholders
-    /// without main-thread download pauses. Not used inside `tmux -CC` because
-    /// iTerm2 sets `_tmuxMode` on control-mode panes and swallows APC as a
-    /// window title before `KittyImageController` sees it.
-    KittyVirtual,
-    Iterm2,
-}
-
 /// What the terminal Maki writes to can do, read once from the environment.
 /// A multiplexer is that terminal, so its entry wins over the one it runs in.
 pub(crate) struct TerminalCaps {
     mux: TerminalMux,
-    pub(crate) image_protocol: Option<ImageProtocol>,
+    pub(crate) image_protocol: Option<ProtocolType>,
     pub(crate) clipboard: ClipboardRoute,
 }
 
@@ -136,35 +112,16 @@ struct TmuxClient {
     term_name: String,
 }
 
-/// Starts unset so non-tmux terminals keep their static `TerminalCaps` choice;
-/// inside tmux, client probes override this whenever clients attach or detach.
-struct DynamicProtocol(AtomicU8);
+/// Coalesces resize/resume wakeups through `Notify` so a burst of resize events
+/// re-probes attached tmux clients off the UI thread at most once per burst.
+pub(crate) struct MuxProbe {
+    notify: Arc<Notify>,
+    _task: AbortOnDropHandle<()>,
+}
 
-impl DynamicProtocol {
-    const fn new() -> Self {
-        Self(AtomicU8::new(IMAGE_PROTOCOL_UNSET))
-    }
-
-    fn get(&self, default: Option<ImageProtocol>) -> Option<ImageProtocol> {
-        match self.0.load(Ordering::Relaxed) {
-            IMAGE_PROTOCOL_NONE => None,
-            IMAGE_PROTOCOL_KITTY => Some(ImageProtocol::Kitty),
-            IMAGE_PROTOCOL_ITERM2 => Some(ImageProtocol::Iterm2),
-            IMAGE_PROTOCOL_KITTY_VIRTUAL => Some(ImageProtocol::KittyVirtual),
-            _ => default,
-        }
-    }
-
-    fn set(&self, default: Option<ImageProtocol>, next: Option<ImageProtocol>) -> bool {
-        let previous = self.get(default);
-        let encoded = match next {
-            None => IMAGE_PROTOCOL_NONE,
-            Some(ImageProtocol::Kitty) => IMAGE_PROTOCOL_KITTY,
-            Some(ImageProtocol::Iterm2) => IMAGE_PROTOCOL_ITERM2,
-            Some(ImageProtocol::KittyVirtual) => IMAGE_PROTOCOL_KITTY_VIRTUAL,
-        };
-        self.0.store(encoded, Ordering::Relaxed);
-        previous != next
+impl MuxProbe {
+    pub(crate) fn refresh(&self) {
+        self.notify.notify_one();
     }
 }
 
@@ -198,104 +155,69 @@ impl TerminalNotifier {
     }
 }
 
+pub(crate) fn tmux_control_mode() -> bool {
+    caps().mux == TerminalMux::Tmux && TMUX_CONTROL_MODE.load(Ordering::Relaxed)
+}
+
 pub(crate) async fn probe_mux_and_notifier(
     configured: NotificationMethod,
-) -> Option<TerminalNotifier> {
-    let tmux_clients = if caps().mux == TerminalMux::Tmux {
+    waker: &UiWaker,
+) -> (Option<TerminalNotifier>, Option<MuxProbe>) {
+    let (tmux_clients, mux_probe) = if caps().mux == TerminalMux::Tmux {
         let clients = query_tmux_clients().await;
         if let Some(clients) = clients.as_deref() {
             update_mux_clients(clients);
         }
-        clients
+        let notify = Arc::new(Notify::new());
+        let loop_notify = Arc::clone(&notify);
+        let waker = waker.clone();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            mux_refresh_loop(loop_notify, query_tmux_clients, move |clients| {
+                if update_mux_clients(&clients) {
+                    waker.wake();
+                }
+            })
+            .await;
+        }));
+        (
+            clients,
+            Some(MuxProbe {
+                notify,
+                _task: task,
+            }),
+        )
     } else {
-        None
+        (None, None)
     };
-    let notifier =
-        resolve_notifier(configured, || detect_osc9_support(tmux_clients.as_deref())).await?;
-    Some(TerminalNotifier {
-        notifier,
-        mux: caps().mux,
-    })
+    let notifier = resolve_notifier(configured, || detect_osc9_support(tmux_clients.as_deref()))
+        .await
+        .map(|notifier| TerminalNotifier {
+            notifier,
+            mux: caps().mux,
+        });
+    (notifier, mux_probe)
 }
 
-pub(crate) fn image_protocol() -> Option<ImageProtocol> {
-    DYNAMIC_IMAGE_PROTOCOL.get(caps().image_protocol)
+async fn mux_refresh_loop<T, F, Fut>(notify: Arc<Notify>, mut probe: F, mut apply: impl FnMut(T))
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    loop {
+        notify.notified().await;
+        if let Some(value) = probe().await {
+            apply(value);
+        }
+    }
 }
 
 fn update_mux_clients(clients: &[TmuxClient]) -> bool {
-    let control_mode = tmux_clients_in_control_mode(clients);
-    TMUX_CONTROL_MODE.store(control_mode, Ordering::Relaxed);
-    let protocol = tmux_image_protocol(clients);
-    let changed = DYNAMIC_IMAGE_PROTOCOL.set(caps().image_protocol, protocol);
+    let next = tmux_clients_in_control_mode(clients);
+    let changed = TMUX_CONTROL_MODE.swap(next, Ordering::Relaxed) != next;
     if changed {
         terminal_image::invalidate();
     }
     changed
-}
-
-/// Re-probes attached tmux clients off the UI thread so switching between
-/// `tmux -CC` and a regular tmux attach flips inline images without stalling
-/// a resize burst.
-pub(crate) fn schedule_mux_refresh(waker: &UiWaker) {
-    if caps().mux != TerminalMux::Tmux {
-        return;
-    }
-    let Ok(handle) = Handle::try_current() else {
-        return;
-    };
-    loop {
-        match MUX_REFRESH_STATE.load(Ordering::Acquire) {
-            MUX_REFRESH_IDLE => {
-                if MUX_REFRESH_STATE
-                    .compare_exchange(
-                        MUX_REFRESH_IDLE,
-                        MUX_REFRESH_RUNNING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    let waker = waker.clone();
-                    handle.spawn(async move {
-                        loop {
-                            if let Some(clients) = query_tmux_clients().await
-                                && update_mux_clients(&clients)
-                            {
-                                waker.wake();
-                            }
-                            if MUX_REFRESH_STATE
-                                .compare_exchange(
-                                    MUX_REFRESH_RUNNING,
-                                    MUX_REFRESH_IDLE,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_ok()
-                            {
-                                break;
-                            }
-                            MUX_REFRESH_STATE.store(MUX_REFRESH_RUNNING, Ordering::Release);
-                        }
-                    });
-                    return;
-                }
-            }
-            MUX_REFRESH_RUNNING => {
-                if MUX_REFRESH_STATE
-                    .compare_exchange(
-                        MUX_REFRESH_RUNNING,
-                        MUX_REFRESH_DIRTY,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    return;
-                }
-            }
-            _ => return,
-        }
-    }
 }
 
 async fn detect_osc9_support(probed_tmux: Option<&[TmuxClient]>) -> bool {
@@ -306,8 +228,7 @@ async fn detect_osc9_support(probed_tmux: Option<&[TmuxClient]>) -> bool {
         wezterm: env::var_os("WEZTERM_VERSION").is_some(),
         iterm: env::var_os("ITERM_SESSION_ID").is_some()
             || env::var_os("ITERM_PROFILE").is_some()
-            || env::var_os("ITERM_PROFILE_NAME").is_some()
-            || env::var("LC_TERMINAL").ok().as_deref() == Some(ITERM2_LC_TERMINAL),
+            || env::var_os("ITERM_PROFILE_NAME").is_some(),
         kitty: env::var_os("KITTY_WINDOW_ID").is_some(),
         term: term.as_deref(),
     };
@@ -380,55 +301,16 @@ fn tmux_client_supports_osc9(client: &TmuxClient) -> bool {
         || supports_osc9(&client.term_name)
 }
 
-fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
-    let mut parts = version.trim().split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor_raw = parts.next()?;
-    let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
-    let minor: u32 = minor_digits.parse().ok()?;
-    Some((major, minor))
-}
-
-fn iterm2_version_from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    if get("LC_TERMINAL").as_deref() == Some(ITERM2_LC_TERMINAL)
-        && let Some(version) = get("LC_TERMINAL_VERSION").filter(|v| !v.trim().is_empty())
-    {
-        return Some(version);
-    }
-    if get("TERM_PROGRAM").as_deref() == Some("iTerm.app") {
-        return get("TERM_PROGRAM_VERSION").filter(|v| !v.trim().is_empty());
-    }
-    None
-}
-
-fn iterm2_protocol_for_version(version: Option<&str>) -> ImageProtocol {
-    if version
-        .and_then(parse_major_minor)
-        .is_some_and(|v| v >= ITERM2_KITTY_MIN_VERSION)
-    {
-        ImageProtocol::KittyVirtual
-    } else {
-        ImageProtocol::Iterm2
-    }
-}
-
 fn tmux_clients_in_control_mode(clients: &[TmuxClient]) -> bool {
     !clients.is_empty() && clients.iter().all(|client| client.control_mode)
-}
-
-/// iTerm2 sets `_tmuxMode` on `tmux -CC` panes and intercepts APC (`ESC _ G`)
-/// as a legacy window title, so Kitty graphics cannot work inside `tmux -CC`;
-/// use OSC 1337 (`Iterm2`) instead.
-fn tmux_image_protocol(clients: &[TmuxClient]) -> Option<ImageProtocol> {
-    tmux_clients_in_control_mode(clients).then_some(ImageProtocol::Iterm2)
 }
 
 /// Under `tmux -CC`, tmux forwards raw OSC and CSI title sequences verbatim in
 /// `%output` regardless of `allow-passthrough`, whereas DCS `tmux;` wrappers
 /// pass through unstripped and trigger parser corruption in iTerm2 <= 3.7.9
 /// when mixed with plain frame output.
-fn effective_mux_for(mux: TerminalMux, tmux_control_mode: bool) -> TerminalMux {
-    if mux == TerminalMux::Tmux && tmux_control_mode {
+fn effective_mux_for(mux: TerminalMux, control_mode: bool) -> TerminalMux {
+    if mux == TerminalMux::Tmux && control_mode {
         TerminalMux::None
     } else {
         mux
@@ -706,7 +588,7 @@ pub(crate) fn caps() -> &'static TerminalCaps {
 impl TerminalCaps {
     /// GNU screen, Zellij and regular tmux pass no graphics through, so images
     /// there would paint escape bytes. Tmux starts disabled here and enables
-    /// iTerm2 graphics dynamically once `probe_mux_and_notifier` confirms every
+    /// OSC 1337 dynamically once `probe_mux_and_notifier` confirms every
     /// attached client is in control mode (`tmux -CC`). Herdr draws kitty
     /// images placed with unicode placeholders, which is what ratatui-image
     /// sends, and leaves the cells blank on an outer terminal without graphics.
@@ -716,7 +598,7 @@ impl TerminalCaps {
             TerminalMux::Zellij | TerminalMux::Tmux | TerminalMux::Screen => {
                 (None, ClipboardRoute::NativeElseOsc52)
             }
-            TerminalMux::Herdr => (Some(ImageProtocol::Kitty), ClipboardRoute::NativeAndOsc52),
+            TerminalMux::Herdr => (Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52),
             TerminalMux::None => (outer_image_protocol(&get), ClipboardRoute::NativeElseOsc52),
         };
         Self {
@@ -731,29 +613,17 @@ impl TerminalCaps {
 /// claims graphics it does not have paints escape bytes all over the UI. When
 /// the guess is wrong anyway, `ui.inline_images = false` is the way out. An
 /// unrecognized `TERM_PROGRAM` (some shell configs set it) falls through to
-/// `TERM` (forwarded over ssh by kitty/ghostty), and an unset `TERM_PROGRAM`
-/// falls through to `LC_TERMINAL=iTerm2` (forwarded over ssh by iTerm2).
-fn outer_image_protocol(get: impl Fn(&str) -> Option<String>) -> Option<ImageProtocol> {
-    let term_program = get("TERM_PROGRAM");
-    match term_program.as_deref() {
-        Some("ghostty" | "kitty") => return Some(ImageProtocol::Kitty),
-        Some("WezTerm") => return Some(ImageProtocol::Iterm2),
-        Some("iTerm.app") => {
-            let version = iterm2_version_from_env(&get);
-            return Some(iterm2_protocol_for_version(version.as_deref()));
-        }
+/// `TERM`, which kitty sets itself and forwards over ssh.
+fn outer_image_protocol(get: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
+    match get("TERM_PROGRAM").as_deref() {
+        Some("ghostty" | "kitty") => return Some(ProtocolType::Kitty),
+        Some("iTerm.app" | "WezTerm") => return Some(ProtocolType::Iterm2),
         _ => {}
     }
-    if let Some("xterm-kitty" | "xterm-ghostty") = get("TERM").as_deref() {
-        return Some(ImageProtocol::Kitty);
+    match get("TERM").as_deref() {
+        Some("xterm-kitty" | "xterm-ghostty") => Some(ProtocolType::Kitty),
+        _ => None,
     }
-    if term_program.is_none_or(|value| value.trim().is_empty())
-        && get("LC_TERMINAL").as_deref() == Some(ITERM2_LC_TERMINAL)
-    {
-        let version = iterm2_version_from_env(&get);
-        return Some(iterm2_protocol_for_version(version.as_deref()));
-    }
-    None
 }
 
 impl TerminalMux {
@@ -1187,25 +1057,18 @@ mod tests {
         assert_eq!(TerminalMux::from_env(env_lookup(env)), expected);
     }
 
-    #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TERM", "xterm-256color")], Some(ImageProtocol::Kitty), ClipboardRoute::NativeAndOsc52 ; "herdr_draws_kitty_and_forwards_osc52")]
+    #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TERM", "xterm-256color")], Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52 ; "herdr_draws_kitty_and_forwards_osc52")]
     #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "tmux_inside_herdr_passes_no_graphics")]
     #[test_case(&[("TERM_PROGRAM", "kitty"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "multiplexer_hides_outer_graphics")]
-    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "tmux_ignores_stale_lc_terminal")]
     #[test_case(&[("TERM_PROGRAM", "kitty"), ("ZELLIJ", "0")], None, ClipboardRoute::NativeElseOsc52 ; "zellij_passes_no_graphics")]
-    #[test_case(&[("TERM_PROGRAM", "WezTerm")], Some(ImageProtocol::Iterm2), ClipboardRoute::NativeElseOsc52 ; "wezterm_uses_iterm2")]
-    #[test_case(&[("TERM_PROGRAM", "iTerm.app")], Some(ImageProtocol::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_without_version_uses_osc1337")]
-    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("LC_TERMINAL", "OtherTerm"), ("LC_TERMINAL_VERSION", "9.0.0")], Some(ImageProtocol::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_ignores_foreign_lc_terminal_version")]
-    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("TERM_PROGRAM_VERSION", "3.7.10")], Some(ImageProtocol::KittyVirtual), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_uses_kitty_virtual")]
-    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color")], Some(ImageProtocol::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_over_ssh_via_lc_terminal")]
-    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("LC_TERMINAL_VERSION", "3.7.10"), ("TERM", "xterm-256color")], Some(ImageProtocol::KittyVirtual), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_over_ssh_uses_kitty_virtual")]
-    #[test_case(&[("TERM_PROGRAM", "Alacritty"), ("LC_TERMINAL", "iTerm2")], None, ClipboardRoute::NativeElseOsc52 ; "term_program_overrides_leaked_lc_terminal")]
-    #[test_case(&[("TERM", "xterm-kitty")], Some(ImageProtocol::Kitty), ClipboardRoute::NativeElseOsc52 ; "known_term")]
-    #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-kitty")], Some(ImageProtocol::Kitty), ClipboardRoute::NativeElseOsc52 ; "unsupported_program_falls_back_to_term")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "known_terminal")]
+    #[test_case(&[("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "known_term")]
+    #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "unsupported_program_falls_back_to_term")]
     #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-256color")], None, ClipboardRoute::NativeElseOsc52 ; "unsupported_program_and_term")]
     #[test_case(&[], None, ClipboardRoute::NativeElseOsc52 ; "missing_env")]
     fn caps_from_env(
         env: &[(&str, &str)],
-        image_protocol: Option<ImageProtocol>,
+        image_protocol: Option<ProtocolType>,
         clipboard: ClipboardRoute,
     ) {
         let caps = TerminalCaps::from_env(env_lookup(env));
@@ -1314,14 +1177,14 @@ mod tests {
         assert!(!auto_supports_osc9(&terminal, None));
     }
 
-    #[test_case("1\t\txterm-256color\n", Some(ImageProtocol::Iterm2) ; "single_control_mode_client")]
-    #[test_case("1\t\txterm-256color\n1\t\txterm-256color\n", Some(ImageProtocol::Iterm2) ; "multiple_control_mode_clients")]
-    #[test_case("1\t\txterm-256color\n0\tghostty 1.2\txterm-ghostty\n", None ; "mixed_control_and_regular_clients")]
-    #[test_case("0\tiTerm2 3.7.9\txterm-256color\n", None ; "regular_tmux_client")]
-    #[test_case("", None ; "detached_session")]
-    fn tmux_clients_resolve_image_protocol(listing: &str, expected: Option<ImageProtocol>) {
+    #[test_case("1\t\txterm-256color\n", true ; "single_control_mode_client")]
+    #[test_case("1\t\txterm-256color\n1\t\txterm-256color\n", true ; "multiple_control_mode_clients")]
+    #[test_case("1\t\txterm-256color\n0\tghostty 1.2\txterm-ghostty\n", false ; "mixed_control_and_regular_clients")]
+    #[test_case("0\tiTerm2 3.7.9\txterm-256color\n", false ; "regular_tmux_client")]
+    #[test_case("", false ; "detached_session")]
+    fn tmux_clients_control_mode_cases(listing: &str, expected: bool) {
         let clients = parse_tmux_clients(listing);
-        assert_eq!(tmux_image_protocol(&clients), expected);
+        assert_eq!(tmux_clients_in_control_mode(&clients), expected);
     }
 
     #[test_case(TerminalMux::Tmux, true, TerminalMux::None ; "tmux_control_mode_emits_raw_sequences")]
@@ -1335,18 +1198,51 @@ mod tests {
         assert_eq!(effective_mux_for(mux, control_mode), expected);
     }
 
-    #[test]
-    fn dynamic_protocol_reports_only_real_transitions() {
-        let state = DynamicProtocol::new();
-        assert_eq!(state.get(None), None);
-        assert!(!state.set(None, None));
-        assert!(state.set(None, Some(ImageProtocol::Iterm2)));
-        assert_eq!(state.get(None), Some(ImageProtocol::Iterm2));
-        assert!(!state.set(None, Some(ImageProtocol::Iterm2)));
-        assert!(state.set(None, Some(ImageProtocol::KittyVirtual)));
-        assert_eq!(state.get(None), Some(ImageProtocol::KittyVirtual));
-        assert!(state.set(None, None));
-        assert_eq!(state.get(None), None);
+    #[tokio::test]
+    async fn mux_refresh_coalesces_bursts_while_probe_is_in_flight() {
+        use tokio::sync::{mpsc, oneshot};
+
+        let notify = Arc::new(Notify::new());
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (gate_tx, mut gate_rx) = mpsc::unbounded_channel::<oneshot::Receiver<u32>>();
+        let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
+
+        let loop_notify = Arc::clone(&notify);
+        let _task = AbortOnDropHandle::new(tokio::spawn(async move {
+            mux_refresh_loop(
+                loop_notify,
+                move || {
+                    let _ = started_tx.send(());
+                    let rx = gate_rx.try_recv().expect("gate queued before wake");
+                    async move { rx.await.ok() }
+                },
+                move |val| {
+                    let _ = applied_tx.send(val);
+                },
+            )
+            .await;
+        }));
+
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        gate_tx.send(rx1).unwrap();
+        gate_tx.send(rx2).unwrap();
+
+        notify.notify_one();
+        started_rx.recv().await.unwrap();
+
+        // Five resize notifications while probe 1 is parked must coalesce into
+        // one stored permit (a single follow-up probe, not five).
+        for _ in 0..5 {
+            notify.notify_one();
+        }
+        tx1.send(10).unwrap();
+        assert_eq!(applied_rx.recv().await, Some(10));
+
+        started_rx.recv().await.unwrap();
+        tx2.send(20).unwrap();
+        assert_eq!(applied_rx.recv().await, Some(20));
+        assert!(started_rx.try_recv().is_err());
     }
 
     #[test_case(None, ProgramState::Working, "", None, "state=working:app=maki" ; "empty_title_omitted")]

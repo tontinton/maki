@@ -59,9 +59,9 @@ impl RenderCursor {
             self.skip -= height;
             return;
         }
-        let Some(protocol) = visible
-            .then(|| image.protocol(self.viewport.width))
-            .flatten()
+        let Some(protocol) = image
+            .protocol(self.viewport.width)
+            .filter(|protocol| visible || !protocol.uses_skip_cells())
         else {
             let fallback = image.fallback().map(Line::from);
             self.render(
@@ -79,10 +79,7 @@ impl RenderCursor {
             .min(self.bottom.saturating_sub(self.y));
         let area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_rows);
         match protocol {
-            InlineProtocol::KittyVirtual(kitty) => {
-                kitty.render(self.skip, area, frame.buffer_mut());
-            }
-            InlineProtocol::Iterm2(iterm2) => {
+            InlineProtocol::TmuxIterm2(iterm2) => {
                 iterm2.render(self.skip, area, frame.buffer_mut());
             }
             InlineProtocol::Ratatui(SlicedProtocol::Sliced(rows)) => {
@@ -224,8 +221,11 @@ mod tests {
     const OVERDRAW: &str = "a clipped image must not paint outside the viewport";
     const BLANK_ROW: &str = "every viewport row must get some of the image";
     const WRONG_ROW: &str = "the clipped rows must be the ones the full draw put there";
-    const HIDDEN_SKIP_CELL: &str = "hidden image must not leave Skip cells under an overlay";
-    const HIDDEN_ESCAPE_CELL: &str = "hidden image must not emit graphics escape sequences";
+    const HIDDEN_SKIP_CELL: &str =
+        "hidden OSC 1337 image must not leave Skip cells under an overlay";
+    const HIDDEN_ESCAPE_CELL: &str =
+        "hidden OSC 1337 image must not emit graphics escape sequences";
+    const KITTY_BLANKED: &str = "non-Skip protocols must keep drawing under overlays";
     const GUTTER_VIEWPORT: Rect = Rect::new(0, 0, 8, 4);
 
     fn test_image_source() -> Result<ImageSource> {
@@ -238,14 +238,18 @@ mod tests {
         ))
     }
 
-    #[test_case(ProtocolType::Iterm2; "iterm2")]
-    #[test_case(ProtocolType::Kitty; "kitty")]
-    #[test_case(ProtocolType::Halfblocks; "halfblocks")]
-    fn image_clips_top_and_bottom(protocol: ProtocolType) -> Result<()> {
+    fn ratatui_picker(protocol: ProtocolType) -> ImagePicker {
         #[allow(deprecated)]
-        let mut raw_picker = Picker::from_fontsize(FontSize::new(2, 2));
-        raw_picker.set_protocol_type(protocol);
-        let picker = ImagePicker::from_ratatui(raw_picker);
+        let mut picker = Picker::from_fontsize(FontSize::new(2, 2));
+        picker.set_protocol_type(protocol);
+        ImagePicker::Ratatui(picker)
+    }
+
+    #[test_case(ratatui_picker(ProtocolType::Iterm2), false; "iterm2")]
+    #[test_case(ImagePicker::TmuxControl(FontSize::new(2, 2)), false; "tmux_control_iterm2")]
+    #[test_case(ratatui_picker(ProtocolType::Kitty), true; "kitty")]
+    #[test_case(ratatui_picker(ProtocolType::Halfblocks), false; "halfblocks")]
+    fn image_clips_top_and_bottom(picker: ImagePicker, is_kitty: bool) -> Result<()> {
         let mut image = InlineImage::new_prepared(test_image_source()?, &picker, VIEWPORT.width)?;
         assert_eq!(image.height(), IMAGE_HEIGHT);
         let mut terminal = Terminal::new(TestBackend::new(8, 8))?;
@@ -286,28 +290,7 @@ mod tests {
                     // the cursor to the far corner of the area it drew into, so
                     // that tail differs between a 6 row draw and a 2 row one.
                     // Everything before it describes the image.
-                    if protocol == ProtocolType::Iterm2 {
-                        if x == VIEWPORT.x && y == VIEWPORT.y {
-                            assert!(
-                                after[(x, y)]
-                                    .symbol()
-                                    .contains(";width=4;height=2;preserveAspectRatio=0;"),
-                                "{WRONG_ROW}"
-                            );
-                            assert!(
-                                full[(VIEWPORT.x, VIEWPORT.y)]
-                                    .symbol()
-                                    .contains(";width=4;height=6;preserveAspectRatio=0;"),
-                                "{WRONG_ROW}"
-                            );
-                        } else {
-                            assert_eq!(
-                                after[(x, y)].diff_option,
-                                CellDiffOption::Skip,
-                                "{WRONG_ROW}"
-                            );
-                        }
-                    } else if protocol == ProtocolType::Kitty && x == VIEWPORT.x {
+                    if is_kitty && x == VIEWPORT.x {
                         assert_eq!(
                             after[(x, y)].symbol().split(KITTY_RESTORE_CURSOR).next(),
                             full[(x, y + TOP_SKIP)]
@@ -328,47 +311,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn kitty_virtual_clips_top_and_bottom_without_skip_cells() -> Result<()> {
-        let picker = ImagePicker::kitty_virtual(FontSize::new(2, 2));
-        let mut image = InlineImage::new_prepared(test_image_source()?, &picker, VIEWPORT.width)?;
-        assert_eq!(image.height(), IMAGE_HEIGHT);
-        let mut terminal = Terminal::new(TestBackend::new(8, 8))?;
-        let mut cursor = RenderCursor::new(TOP_SKIP, VIEWPORT);
-        terminal.draw(|frame| {
-            let before = frame.buffer_mut().clone();
-            cursor.render_image(&mut image, Some(&picker), true, frame);
-            let after = frame.buffer_mut();
-            for y in before.area.y..before.area.bottom() {
-                for x in before.area.x..before.area.right() {
-                    if !VIEWPORT.contains((x, y).into()) {
-                        assert_eq!(after[(x, y)], before[(x, y)], "{OVERDRAW}");
-                    }
-                }
-            }
-            for y in VIEWPORT.y..VIEWPORT.bottom() {
-                for x in VIEWPORT.x..VIEWPORT.right() {
-                    assert_ne!(
-                        after[(x, y)].diff_option,
-                        CellDiffOption::Skip,
-                        "{WRONG_ROW}"
-                    );
-                    assert!(after[(x, y)].symbol().contains('\u{10EEEE}'), "{WRONG_ROW}");
-                }
-            }
-        })?;
-        assert_eq!(cursor.skip, 0);
-        assert_eq!(cursor.y, VIEWPORT.bottom());
-        assert!(cursor.past_bottom());
-        Ok(())
-    }
-
-    #[test]
-    fn hidden_image_keeps_height_without_emitting_skip_cells() -> Result<()> {
-        #[allow(deprecated)]
-        let mut raw_picker = Picker::from_fontsize(FontSize::new(2, 2));
-        raw_picker.set_protocol_type(ProtocolType::Iterm2);
-        let picker = ImagePicker::from_ratatui(raw_picker);
+    #[test_case(ImagePicker::TmuxControl(FontSize::new(2, 2)); "tmux_control_iterm2")]
+    #[test_case(ratatui_picker(ProtocolType::Iterm2); "ratatui_iterm2")]
+    fn hidden_skip_cell_image_clears_skip_cells(picker: ImagePicker) -> Result<()> {
         let mut image = InlineImage::new_prepared(test_image_source()?, &picker, VIEWPORT.width)?;
         let mut terminal = Terminal::new(TestBackend::new(8, 8))?;
         let full_viewport = Rect {
@@ -394,6 +339,35 @@ mod tests {
             }
         })?;
         assert_eq!(cursor.y, full_viewport.bottom());
+        Ok(())
+    }
+
+    #[test]
+    fn kitty_image_keeps_drawing_when_overlay_is_open() -> Result<()> {
+        let picker = ratatui_picker(ProtocolType::Kitty);
+        let mut image = InlineImage::new_prepared(test_image_source()?, &picker, VIEWPORT.width)?;
+        let mut terminal = Terminal::new(TestBackend::new(8, 8))?;
+        let full_viewport = Rect {
+            height: IMAGE_HEIGHT,
+            ..VIEWPORT
+        };
+        terminal.draw(|frame| {
+            RenderCursor::new(0, full_viewport).render_image(
+                &mut image,
+                Some(&picker),
+                false,
+                frame,
+            );
+            let buf = frame.buffer_mut();
+            for y in full_viewport.y..full_viewport.bottom() {
+                for x in full_viewport.x..full_viewport.right() {
+                    assert!(
+                        buf[(x, y)].symbol().contains('\u{10EEEE}'),
+                        "{KITTY_BLANKED}"
+                    );
+                }
+            }
+        })?;
         Ok(())
     }
 
