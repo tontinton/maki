@@ -542,20 +542,10 @@ fn composite_opaque(image: &DynamicImage, width: u32, height: u32, bg: [u8; 3]) 
     canvas
 }
 
-fn encode_rgb_png(
-    raw: &[u8],
-    width: u32,
-    height: u32,
-    compression: CompressionType,
-    filter: PngFilter,
-) -> Result<Vec<u8>> {
+fn encode_rgb_png(raw: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let mut png = Vec::new();
-    PngEncoder::new_with_quality(&mut png, compression, filter).write_image(
-        raw,
-        width,
-        height,
-        ColorType::Rgb8.into(),
-    )?;
+    PngEncoder::new_with_quality(&mut png, CompressionType::Default, PngFilter::Adaptive)
+        .write_image(raw, width, height, ColorType::Rgb8.into())?;
     Ok(png)
 }
 
@@ -607,11 +597,11 @@ fn next_kitty_id() -> u32 {
 }
 
 fn format_kitty_transmit(png: &[u8], id: u32, cols: u16, rows: u16) -> String {
-    let chunks: Vec<&[u8]> = png.chunks(KITTY_CHUNK_BYTES).collect();
+    let chunk_count = png.len().div_ceil(KITTY_CHUNK_BYTES);
     let mut seq =
-        String::with_capacity(png.len().div_ceil(3) * 4 + chunks.len() * KITTY_CHUNK_OVERHEAD);
-    for (i, chunk) in chunks.iter().enumerate() {
-        let more = u8::from(i + 1 < chunks.len());
+        String::with_capacity(png.len().div_ceil(3) * 4 + chunk_count * KITTY_CHUNK_OVERHEAD);
+    for (i, chunk) in png.chunks(KITTY_CHUNK_BYTES).enumerate() {
+        let more = u8::from(i + 1 < chunk_count);
         if i == 0 {
             let _ = write!(
                 seq,
@@ -632,13 +622,7 @@ fn encode_kitty_virtual(
     max_width: u16,
 ) -> Result<KittyVirtualImage> {
     let (cols, rows, canvas) = fit_canvas(image, font, max_width);
-    let png = encode_rgb_png(
-        canvas.as_raw(),
-        canvas.width(),
-        canvas.height(),
-        CompressionType::Default,
-        PngFilter::Adaptive,
-    )?;
+    let png = encode_rgb_png(canvas.as_raw(), canvas.width(), canvas.height())?;
     let id = next_kitty_id();
     let [_, r, g, b] = id.to_be_bytes();
     let transmit = format_kitty_transmit(&png, id, cols, rows);

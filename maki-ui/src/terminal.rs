@@ -815,7 +815,6 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let started = Instant::now();
-        let _ = write_sequence(CLEAR_SCREEN_SEQUENCE);
         pop_terminal_modes();
         stderr::unmute();
         ratatui::restore();
@@ -884,6 +883,7 @@ fn pop_terminal_modes() {
     // An error or panic mid-frame leaves the synchronized update open, and the
     // terminal would hold its output until its own timeout.
     stdout().execute(EndSynchronizedUpdate).ok();
+    let _ = write_sequence(CLEAR_SCREEN_SEQUENCE);
     if CURSOR_STYLED.load(Ordering::Relaxed) {
         stdout().execute(SetCursorStyle::DefaultUserShape).ok();
     }
