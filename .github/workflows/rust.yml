@@ -90,7 +90,7 @@ jobs:
       # renovate: datasource=github-releases depName=luau-lang/lute versioning=semver
       LUTE_VERSION: v1.0.1-nightly.20261120
       # renovate: datasource=github-releases depName=luau-lang/luau versioning=loose
-      LUAU_VERSION: "0.748"
+      LUAU_VERSION: "0.749"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
