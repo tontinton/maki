@@ -1,5 +1,6 @@
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Rect, Size};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
@@ -12,6 +13,8 @@ use ratatui_image::{
 use crate::terminal_image::InlineImage;
 
 use super::segment::Segment;
+
+const KITTY_VIRTUAL_FLAG: &str = "a=T,U=1,";
 
 pub(super) struct RenderCursor {
     skip: u16,
@@ -95,6 +98,9 @@ impl RenderCursor {
         } else {
             let position = SignedPosition::from((0, -(self.skip as i16)));
             frame.render_widget(SlicedImage::new(protocol, position), area);
+            if matches!(protocol, SlicedProtocol::Kitty(_)) {
+                stamp_kitty_virtual_cell_size(frame.buffer_mut(), area, protocol.size());
+            }
         }
         self.skip = 0;
         self.y += visible_rows;
@@ -181,6 +187,24 @@ impl RenderCursor {
     }
 }
 
+/// `ratatui-image` sends `a=T,U=1` with pixel dimensions (`s=`, `v=`) only.
+/// Released iTerm2 3.7.x leaves a virtual placement's grid size at 0x0 and
+/// skips drawing placeholders unless `c=` and `r=` are present, and over SSH a
+/// 0x0 `TIOCGWINSZ` pixel report would mis-scale without explicit cell counts.
+fn stamp_kitty_virtual_cell_size(buf: &mut Buffer, area: Rect, size: Size) {
+    let Some(cell) = buf.cell_mut((area.x, area.y)) else {
+        return;
+    };
+    if cell.symbol().contains(KITTY_VIRTUAL_FLAG) {
+        let patched = cell.symbol().replacen(
+            KITTY_VIRTUAL_FLAG,
+            &format!("{KITTY_VIRTUAL_FLAG}c={},r={},", size.width, size.height),
+            1,
+        );
+        cell.set_symbol(&patched);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -212,6 +236,8 @@ mod tests {
     const OVERDRAW: &str = "a clipped image must not paint outside the viewport";
     const BLANK_ROW: &str = "every viewport row must get some of the image";
     const WRONG_ROW: &str = "the clipped rows must be the ones the full draw put there";
+    const MISSING_CELL_SIZE: &str =
+        "first Kitty draw must stamp full cell dimensions on the virtual placement";
     const GUTTER_VIEWPORT: Rect = Rect::new(0, 0, 8, 4);
 
     #[test_case(ProtocolType::Iterm2; "iterm2")]
@@ -246,6 +272,14 @@ mod tests {
             })?
             .buffer
             .clone();
+        if protocol == ProtocolType::Kitty {
+            assert!(
+                full[(VIEWPORT.x, VIEWPORT.y)]
+                    .symbol()
+                    .contains(&format!("a=T,U=1,c={},r={IMAGE_HEIGHT},", VIEWPORT.width)),
+                "{MISSING_CELL_SIZE}"
+            );
+        }
         let mut cursor = RenderCursor::new(TOP_SKIP, VIEWPORT);
         terminal.draw(|frame| {
             let before = frame.buffer_mut().clone();

@@ -50,6 +50,9 @@ const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
 const TMUX_PANE_VAR: &str = "TMUX_PANE";
 const SCREEN_WINDOW_VAR: &str = "WINDOW";
 const HERDR_TERM_PROGRAM: &str = "herdr";
+const ITERM2_LC_TERMINAL: &str = "iTerm2";
+/// iTerm2 added Kitty Unicode placeholder virtual placements in 3.7.
+const ITERM2_KITTY_MIN_VERSION: (u32, u32) = (3, 7);
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
@@ -140,7 +143,8 @@ async fn detect_osc9_support() -> bool {
         wezterm: env::var_os("WEZTERM_VERSION").is_some(),
         iterm: env::var_os("ITERM_SESSION_ID").is_some()
             || env::var_os("ITERM_PROFILE").is_some()
-            || env::var_os("ITERM_PROFILE_NAME").is_some(),
+            || env::var_os("ITERM_PROFILE_NAME").is_some()
+            || env::var("LC_TERMINAL").ok().as_deref() == Some(ITERM2_LC_TERMINAL),
         kitty: env::var_os("KITTY_WINDOW_ID").is_some(),
         term: term.as_deref(),
     };
@@ -476,16 +480,60 @@ impl TerminalCaps {
 /// claims graphics it does not have paints escape bytes all over the UI. When
 /// the guess is wrong anyway, `ui.inline_images = false` is the way out. An
 /// unrecognized `TERM_PROGRAM` (some shell configs set it) falls through to
-/// `TERM`, which kitty sets itself and forwards over ssh.
+/// `TERM` (forwarded over ssh by kitty/ghostty), and an unset `TERM_PROGRAM`
+/// falls through to `LC_TERMINAL=iTerm2` (forwarded over ssh by iTerm2).
 fn outer_image_protocol(get: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
-    match get("TERM_PROGRAM").as_deref() {
+    let term_program = get("TERM_PROGRAM");
+    match term_program.as_deref() {
         Some("ghostty" | "kitty") => return Some(ProtocolType::Kitty),
-        Some("iTerm.app" | "WezTerm") => return Some(ProtocolType::Iterm2),
+        Some("WezTerm") => return Some(ProtocolType::Iterm2),
+        Some("iTerm.app") => {
+            let version = iterm2_version_from_env(&get);
+            return Some(iterm2_protocol_for_version(version.as_deref()));
+        }
         _ => {}
     }
-    match get("TERM").as_deref() {
-        Some("xterm-kitty" | "xterm-ghostty") => Some(ProtocolType::Kitty),
-        _ => None,
+    if let Some("xterm-kitty" | "xterm-ghostty") = get("TERM").as_deref() {
+        return Some(ProtocolType::Kitty);
+    }
+    if term_program.is_none_or(|value| value.trim().is_empty())
+        && get("LC_TERMINAL").as_deref() == Some(ITERM2_LC_TERMINAL)
+    {
+        let version = iterm2_version_from_env(&get);
+        return Some(iterm2_protocol_for_version(version.as_deref()));
+    }
+    None
+}
+
+fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.trim().split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+    let minor: u32 = minor_digits.parse().ok()?;
+    Some((major, minor))
+}
+
+fn iterm2_version_from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if get("LC_TERMINAL").as_deref() == Some(ITERM2_LC_TERMINAL)
+        && let Some(version) = get("LC_TERMINAL_VERSION").filter(|v| !v.trim().is_empty())
+    {
+        return Some(version);
+    }
+    if get("TERM_PROGRAM").as_deref() == Some("iTerm.app") {
+        return get("TERM_PROGRAM_VERSION").filter(|v| !v.trim().is_empty());
+    }
+    None
+}
+
+fn iterm2_protocol_for_version(version: Option<&str>) -> ProtocolType {
+    if version
+        .and_then(parse_major_minor)
+        .is_some_and(|v| v >= ITERM2_KITTY_MIN_VERSION)
+    {
+        ProtocolType::Kitty
+    } else {
+        ProtocolType::Iterm2
     }
 }
 
@@ -922,8 +970,15 @@ mod tests {
     #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TERM", "xterm-256color")], Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52 ; "herdr_draws_kitty_and_forwards_osc52")]
     #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "tmux_inside_herdr_passes_no_graphics")]
     #[test_case(&[("TERM_PROGRAM", "kitty"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "multiplexer_hides_outer_graphics")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "tmux_ignores_stale_lc_terminal")]
     #[test_case(&[("TERM_PROGRAM", "kitty"), ("ZELLIJ", "0")], None, ClipboardRoute::NativeElseOsc52 ; "zellij_passes_no_graphics")]
-    #[test_case(&[("TERM_PROGRAM", "iTerm.app")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "known_terminal")]
+    #[test_case(&[("TERM_PROGRAM", "WezTerm")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "wezterm_uses_iterm2")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_without_version_uses_osc1337")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("LC_TERMINAL", "OtherTerm"), ("LC_TERMINAL_VERSION", "9.0.0")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_ignores_foreign_lc_terminal_version")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("TERM_PROGRAM_VERSION", "3.7.10")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_uses_kitty")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_over_ssh_via_lc_terminal")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("LC_TERMINAL_VERSION", "3.7.10"), ("TERM", "xterm-256color")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_over_ssh_uses_kitty")]
+    #[test_case(&[("TERM_PROGRAM", "Alacritty"), ("LC_TERMINAL", "iTerm2")], None, ClipboardRoute::NativeElseOsc52 ; "term_program_overrides_leaked_lc_terminal")]
     #[test_case(&[("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "known_term")]
     #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "unsupported_program_falls_back_to_term")]
     #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-256color")], None, ClipboardRoute::NativeElseOsc52 ; "unsupported_program_and_term")]
