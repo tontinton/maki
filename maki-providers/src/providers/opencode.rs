@@ -17,7 +17,8 @@ use crate::model::{Model, ModelFamily, ModelInfo, ModelPricing};
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::catalog::{
     CatalogAuth, CatalogData, CatalogMeta, CatalogTransport, EndpointType, FreeTier, ProviderData,
-    ProviderQuirks, UsageEndpoint, sends_if_available, shared_catalog,
+    ProviderQuirks, UsageEndpoint, has_image_modality, published_limit, sends_if_available,
+    shared_catalog,
 };
 use crate::spec::{
     AuthDoc, Build, CatalogDoc, GENERIC_DISCOVERY_NOTE, GeneratedDocs, NO_CURATED_MODELS, Native,
@@ -51,8 +52,6 @@ const CONSOLE_PROVIDER_PREFIX: &str = "console-";
 const CHAT_COMPLETIONS_PROTOCOL: &str = "chat-completions";
 const MESSAGES_PROTOCOL: &str = "messages";
 const CHAT_TYPE: &str = "chat";
-const IMAGE_MODALITY: &str = "image";
-const IMAGE_MODALITY_PREFIX: &str = "image/";
 
 const FREE_MODELS_NOTE: &str = r#"By default Maki hides free models from the Opencode catalog. To list free models (they use a public fallback, no API key needed), add this to `~/.config/maki/providers.toml`:
 
@@ -314,16 +313,8 @@ impl ConsoleModel {
         let input = text.and_then(|text| text.input.as_ref());
         let cache = input.and_then(|input| input.cache.as_ref());
         CatalogMeta {
-            context: self
-                .limit
-                .as_ref()
-                .and_then(|limit| limit.context)
-                .filter(|tokens| *tokens > 0),
-            output: self
-                .limit
-                .as_ref()
-                .and_then(|limit| limit.output)
-                .filter(|tokens| *tokens > 0),
+            context: published_limit(self.limit.as_ref().and_then(|limit| limit.context)),
+            output: published_limit(self.limit.as_ref().and_then(|limit| limit.output)),
             pricing: text.map(|text| {
                 ModelPricing::per_million(
                     input.and_then(|input| input.price).unwrap_or(0.0),
@@ -343,27 +334,10 @@ impl ConsoleModel {
                 .as_ref()
                 .and_then(|capabilities| capabilities.reasoning.as_ref())
                 .and_then(|reasoning| reasoning.supported),
-            supports_vision: self.modalities.as_ref().map(|modalities| {
-                modalities.input.iter().any(|input| {
-                    input == IMAGE_MODALITY || input.starts_with(IMAGE_MODALITY_PREFIX)
-                })
-            }),
-        }
-    }
-
-    fn model_info(&self, id: String) -> ModelInfo {
-        let meta = self.meta();
-        ModelInfo {
-            id,
-            context_window: meta.context,
-            max_output_tokens: meta.output,
-            pricing: meta.pricing,
-            supports_thinking: meta.supports_thinking,
-            supports_vision: meta.supports_vision,
-            tier: None,
-            provider_info: None,
-            extra: None,
-            effort: None,
+            supports_vision: self
+                .modalities
+                .as_ref()
+                .map(|modalities| has_image_modality(&modalities.input)),
         }
     }
 }
@@ -394,7 +368,10 @@ fn console_models_info(console: &ConsoleCatalog) -> Vec<ModelInfo> {
                 .models
                 .iter()
                 .filter(move |(_, model)| model.is_chat() && model.route().is_some())
-                .map(move |(model_id, model)| model.model_info(format!("{provider_id}/{model_id}")))
+                .map(move |(model_id, model)| {
+                    let id = format!("{provider_id}/{model_id}");
+                    model.meta().model_info(&id)
+                })
         })
         .collect()
 }
