@@ -457,16 +457,25 @@ fn handler_reads_the_calling_session() {
     ctx.session_id = Some(session.clone());
 
     let out = exec_with_ctx(&reg, "whoami", json!({}), &ctx).unwrap();
-    assert_eq!(
-        out,
-        format!("id:{}", session.id()),
-        "lua sees the canonical form, so it compares equal to maki.session.current()"
-    );
-    assert_ne!(
-        out,
-        format!("id:{}", session.as_str()),
-        "the verbatim form would not match ids from maki.session.live()"
-    );
+    assert_eq!(out, format!("id:{}", session.as_str()));
+}
+
+/// A legacy hex session reads back in the spelling it was stored with, same as
+/// `maki.session.current()`, not in the canonical base58.
+#[test]
+fn handler_reads_a_legacy_hex_session_as_stored() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("session_plugin", SESSION_PLUGIN).unwrap();
+
+    let hex = "01965087".repeat(4);
+    let session: SessionRef = hex.parse().expect("valid hex session id");
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.session_id = Some(session.clone());
+
+    let out = exec_with_ctx(&reg, "whoami", json!({}), &ctx).unwrap();
+    assert_eq!(out, format!("id:{hex}"));
+    assert_ne!(out, format!("id:{}", session.id()));
 }
 
 const TASK_PLUGIN: &str = r#"

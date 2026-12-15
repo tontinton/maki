@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolDoneEvent};
 use maki_providers::{TokenUsage, add_cost};
+use maki_storage::id::SessionRef;
 use maki_storage::sessions::StoredTokenUsage;
 
 use super::{
@@ -174,7 +175,7 @@ impl App {
 
         maki_lua::agent_autocmd::dispatch(
             &self.lua_event_handle,
-            &self.state.session.id,
+            &SessionRef::from(self.state.session.id),
             &envelope,
         );
 

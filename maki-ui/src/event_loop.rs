@@ -52,7 +52,7 @@ use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::normalize_title;
+use maki_storage::sessions::{SessionError, normalize_title};
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -1559,7 +1559,7 @@ impl<'t> EventLoop<'t> {
             }
             rt.last_status = status;
             handle.fire(
-                Some(&rt.id()),
+                Some(&SessionRef::from(rt.id())),
                 HostEvent::SessionStatusChanged {
                     title: &rt.app.state.session.title,
                     status: rt.last_status.as_str(),
@@ -1580,7 +1580,7 @@ impl<'t> EventLoop<'t> {
             }
             rt.last_title = rt.app.state.session.title.clone();
             handle.fire(
-                Some(&rt.id()),
+                Some(&SessionRef::from(rt.id())),
                 HostEvent::SessionTitleChanged {
                     title: &rt.last_title,
                     focused: i == self.focused,
@@ -1598,7 +1598,7 @@ impl<'t> EventLoop<'t> {
             rt.last_tasks
                 .diff(session_id, rt.app.task_states(), |task| {
                     handle.fire(
-                        Some(&session_id),
+                        Some(&SessionRef::from(session_id)),
                         HostEvent::TaskStatusChanged {
                             id: task.id,
                             name: task.name,
@@ -1614,7 +1614,7 @@ impl<'t> EventLoop<'t> {
     /// `maki.agent.list()` already finds a stopped plugin task gone.
     fn emit_task_stopped(&self, idx: usize, id: &str, plugin: Option<&str>) {
         self.ctx.lua_event_handle.fire(
-            Some(&self.sessions[idx].app.state.session.id),
+            Some(&SessionRef::from(self.sessions[idx].app.state.session.id)),
             HostEvent::TaskStopped { id, plugin },
         );
     }
@@ -1687,14 +1687,14 @@ impl<'t> EventLoop<'t> {
         let eh = &self.ctx.lua_event_handle;
         if previous_session != Some(session_id) {
             eh.fire(
-                Some(&session_id),
+                Some(&SessionRef::from(session_id)),
                 HostEvent::SessionFocusChanged {
                     previous_session_id: previous_session.map(|id| id.to_string()),
                 },
             );
         }
         eh.fire(
-            Some(&session_id),
+            Some(&SessionRef::from(session_id)),
             HostEvent::TaskFocusChanged { id: &task_id },
         );
         if switched {
@@ -1757,26 +1757,37 @@ impl<'t> EventLoop<'t> {
                     }
                 };
                 let mut claim = None;
+                let mut ended = false;
                 if let Some(i) = self.position(id) {
                     if i == self.focused {
                         let _ = reply_tx.send(Err(DELETE_FOCUSED_ERR.into()));
                         return;
                     }
                     let rt = self.remove_runtime(i);
-                    self.ctx
-                        .lua_event_handle
-                        .end_session(rt.id(), SessionEndReason::Delete);
                     rt.handles.cancel_all();
                     claim = Some(rt.app.state.claim.clone());
+                    ended = true;
                 }
-                self.ctx.storage_writer.delete(id, claim, move |res| {
+                let done = move |res: Result<(), SessionError>| {
                     let reply = match res {
                         Ok(()) => Ok(json!(true)),
                         Err(e) if e.is_not_found() => Ok(json!(true)),
                         Err(e) => Err(e.to_string()),
                     };
                     let _ = reply_tx.send(reply);
-                });
+                };
+                if ended {
+                    // A `SessionEnd` handler reads the session it ends, so the
+                    // files stay until the handlers return or time out.
+                    let events = self.ctx.lua_event_handle.clone();
+                    let writer = Arc::clone(&self.ctx.storage_writer);
+                    tokio::spawn(async move {
+                        events.end_sessions([id], SessionEndReason::Delete).await;
+                        writer.delete(id, claim, done);
+                    });
+                } else {
+                    self.ctx.storage_writer.delete(id, claim, done);
+                }
             }
             SessionRequest::Live => {
                 let list: Vec<_> = self
