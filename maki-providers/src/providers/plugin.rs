@@ -45,7 +45,7 @@ const OPENAI_OPTION: &str = "openai";
 const SESSION_ID_OPTION: &str = "session_id";
 const REPLAY_REASONING_OPTION: &str = "replay_reasoning";
 const BASE_URL_OPTION: &str = "base_url";
-const HTTPS_SCHEME: &str = "https";
+pub(super) const HTTPS_SCHEME: &str = "https";
 const HTTP_SCHEME: &str = "http";
 const LOCALHOST: &str = "localhost";
 /// The first recovery after a 401 often just picks up a token that a peer
