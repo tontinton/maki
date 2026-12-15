@@ -222,9 +222,13 @@ impl ToolLines {
     }
 }
 
-pub fn format_timestamp_now(format: ClockFormat) -> String {
-    let zoned = Timestamp::now().to_zoned_datetime(TimeZone::system());
+pub fn format_timestamp(at: Timestamp, format: ClockFormat) -> String {
+    let zoned = at.to_zoned_datetime(TimeZone::system());
     zoned.strftime(crate::clock::hms(format)).to_string()
+}
+
+pub fn format_timestamp_now(format: ClockFormat) -> String {
+    format_timestamp(Timestamp::now(), format)
 }
 
 type RightPart<'a> = Option<(&'a str, Style)>;

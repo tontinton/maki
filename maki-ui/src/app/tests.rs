@@ -645,6 +645,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
         &history,
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
 
     let chat = app.main_chat();
@@ -11763,6 +11764,7 @@ fn reset_session_stamps_the_new_main_chat_with_the_new_session() {
         ],
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
 
     app.reset_session();
@@ -12672,6 +12674,7 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
         &[notice],
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
     let restored = restored
         .into_iter()
