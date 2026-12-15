@@ -826,6 +826,14 @@ impl CatalogTransport {
         }
     }
 
+    pub(crate) async fn get_text(
+        &self,
+        auth: &ResolvedAuth,
+        url: &str,
+    ) -> Result<String, AgentError> {
+        self.chat_compat.get_text(auth, url).await
+    }
+
     /// The ids the provider says it serves. Only the ids: the catalog stays the
     /// source of pricing, limits and capabilities.
     async fn list_model_ids(&self, auth: &ResolvedAuth) -> Result<Vec<String>, AgentError> {
