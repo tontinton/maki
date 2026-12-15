@@ -9,7 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{ClickOutcome, MessagesPanel, PromptProgress, ScrollPos};
-use crate::components::tool_display::append_annotation;
+use crate::components::tool_display::{append_annotation, format_timestamp};
 use crate::components::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, NoticeDetail, ToolRole,
     ToolStatus,
@@ -17,13 +17,14 @@ use crate::components::{
 use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
+use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SteerKind, ToolDoneEvent,
     ToolOutput, ToolStartEvent, display_order, observation_detail,
 };
-use maki_config::{ToolOutputLines, UiConfig};
+use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, LuaCommandInfo, WinView};
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
@@ -781,6 +782,7 @@ pub fn history_to_display(
     messages: &[Message],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
+    clock_format: ClockFormat,
 ) -> Vec<DisplayMessage> {
     let results = build_tool_results_map(messages);
     let mut display = Vec::new();
@@ -892,7 +894,7 @@ pub fn history_to_display(
                                 live_output: None,
                                 annotation,
                                 plan_path: None,
-                                timestamp: None,
+                                timestamp: tool_clock(msg, clock_format),
                                 turn_usage: None,
                                 truncated_lines,
                                 render_snapshot: None,
@@ -1016,6 +1018,14 @@ fn user_images(msg: &Message) -> Vec<ImageSource> {
         .collect()
 }
 
+/// Tool rows show the one clock the transcript draws, taken from the assistant
+/// message that made the call. An older message without a stamp draws none.
+fn tool_clock(message: &Message, format: ClockFormat) -> Option<String> {
+    let at = message.created_at?;
+    let at = Timestamp::from_millisecond(i64::try_from(at).ok()?).ok()?;
+    Some(format_timestamp(at, format))
+}
+
 fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
     let mut map = HashMap::new();
     for msg in messages {
@@ -1051,6 +1061,7 @@ mod tests {
     use test_case::test_case;
 
     const IMAGE_DATA: &str = "dGVzdA==";
+    const SAID_AT_MS: u64 = 1_700_003_600_000;
     const COMPACTION_SUMMARY: &str = "summary";
     const COMPACTION_THINKING: &str = "thinking";
     const COMPACTION_ERROR: &str = "compaction failed";
@@ -1096,6 +1107,7 @@ mod tests {
             ],
             &empty_outputs(),
             &ToolOutputLines::default(),
+            ClockFormat::Hour24,
         );
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, DisplayRole::User);
@@ -1281,7 +1293,13 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default()).is_empty()
+            history_to_display(
+                &msgs,
+                &empty_outputs(),
+                &ToolOutputLines::default(),
+                ClockFormat::Hour24
+            )
+            .is_empty()
         );
     }
 
@@ -1289,7 +1307,12 @@ mod tests {
     #[test_case(Message::context_update("<context-update>Date is now tomorrow.</context-update>".into(), Default::default()) ; "context_update")]
     fn history_hides_host_messages_but_keeps_the_prompt(host: Message) {
         let msgs = vec![host, Message::user(USER_TEXT.into())];
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         let shown: Vec<(DisplayRole, &str)> = display
             .iter()
             .map(|d| (d.role.clone(), d.text.as_str()))
@@ -1312,7 +1335,12 @@ mod tests {
         let saved = serde_json::to_string(&[observation, next]).unwrap();
         let restored: Vec<Message> = serde_json::from_str(&saved).unwrap();
 
-        let display = history_to_display(&restored, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &restored,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
 
         let shown: Vec<(DisplayRole, &str)> = display
             .iter()
@@ -1345,6 +1373,7 @@ mod tests {
             &[observation],
             &empty_outputs(),
             &ToolOutputLines::default(),
+            ClockFormat::Hour24,
         );
 
         assert_eq!(
@@ -1377,6 +1406,72 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_restored_tool_row_keeps_its_callers_stamp() {
+        let mut msgs = tool_use_pair(
+            "bash",
+            serde_json::json!({"command": "ls"}),
+            "output",
+            false,
+        );
+        msgs[0].created_at = Some(SAID_AT_MS);
+        let older = tool_use_pair(
+            "bash",
+            serde_json::json!({"command": "pwd"}),
+            "older",
+            false,
+        );
+
+        let display = history_to_display(
+            &[
+                msgs[0].clone(),
+                msgs[1].clone(),
+                older[0].clone(),
+                older[1].clone(),
+            ],
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
+
+        let said = tool_clock(&msgs[0], ClockFormat::Hour24);
+        assert_eq!(display[0].timestamp, said);
+        assert_eq!(display[1].timestamp, None, "an unstamped call has no clock");
+    }
+
+    #[test]
+    fn a_restored_tool_header_shows_its_callers_stamp() {
+        let mut msgs = tool_use_pair(
+            "bash",
+            serde_json::json!({"command": "ls"}),
+            "output",
+            false,
+        );
+        msgs[0].created_at = Some(SAID_AT_MS);
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
+        let mut chat = chat();
+        chat.load_messages(display);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| chat.view(frame, frame.area(), false, true, &[]))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        let said = tool_clock(&msgs[0], ClockFormat::Hour24).unwrap();
+        assert!(screen.contains(&said), "{screen:?}");
+    }
+
     #[test_case(false, ToolStatus::Success ; "success")]
     #[test_case(true,  ToolStatus::Error   ; "error")]
     fn history_tool_result_status(is_error: bool, expected: ToolStatus) {
@@ -1386,7 +1481,12 @@ mod tests {
             "output",
             is_error,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert_eq!(display.len(), 1);
         assert!(matches!(&display[0].role, DisplayRole::Tool(t) if t.status == expected));
     }
@@ -1418,7 +1518,12 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert_eq!(display.len(), 4);
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[1].role, DisplayRole::Assistant);
@@ -1466,7 +1571,12 @@ mod tests {
             let discriminant = std::mem::discriminant(&output);
             let msgs = tool_use_pair(tool_name, input_json, "ok", false);
             let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
-            let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default());
+            let display = history_to_display(
+                &msgs,
+                &outputs,
+                &ToolOutputLines::default(),
+                ClockFormat::Hour24,
+            );
             assert_eq!(
                 std::mem::discriminant(display[0].tool_output.as_deref().unwrap()),
                 discriminant,
@@ -1489,7 +1599,12 @@ mod tests {
             false,
         );
         let outputs = HashMap::from([("t1".into(), Arc::new(write_output))]);
-        let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &outputs,
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert!(display[0].annotation.is_some());
     }
 
@@ -1503,7 +1618,12 @@ mod tests {
             &joined,
             false,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         let line_count = display[0].text.lines().count();
         assert!(
             line_count < long_output.len(),
@@ -1519,7 +1639,12 @@ mod tests {
             "1: fn main() {}",
             false,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert!(matches!(
             display[0].tool_output.as_deref(),
             Some(ToolOutput::Plain(_))
@@ -1546,7 +1671,12 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let display = history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &HashMap::new(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, role);
         assert_eq!(display[0].text, "reasoning");
@@ -1600,7 +1730,7 @@ mod tests {
         let outputs = HashMap::from([("t1".to_owned(), Arc::new(edit_output("a")))]);
         let tol = ToolOutputLines::default();
         let restorable = |outputs| {
-            history_to_display(&msgs, outputs, &tol)
+            history_to_display(&msgs, outputs, &tol, ClockFormat::Hour24)
                 .iter()
                 .filter_map(|msg| restore_item_for(msg, tol, RESTORE_THEME_GEN))
                 .count()
