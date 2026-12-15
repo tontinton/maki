@@ -451,6 +451,13 @@ impl Opencode {
         actual_id: &str,
         session_id: Option<&SessionRef>,
     ) -> Result<(CatalogMeta, EndpointType, ResolvedAuth), AgentError> {
+        if self.auth.is_some() {
+            return Err(AgentError::Config {
+                message: format!(
+                    "OpenCode Console models are only available on the built-in {ZEN_SLUG} provider"
+                ),
+            });
+        }
         let auth = match self.catalog_auth(catalog, zen).await? {
             CatalogAuth::Keyed(auth) => auth,
             CatalogAuth::FreeOnly(_) | CatalogAuth::Gated(_) => {
@@ -494,7 +501,9 @@ impl Opencode {
         let free_models_enabled = data.free_models_enabled();
         let mut models =
             blocking(move || data.available_models(&catalog.state_dir, free_models_enabled)).await;
-        if let Ok(CatalogAuth::Keyed(auth)) = self.catalog_auth(catalog, data).await {
+        if self.auth.is_none()
+            && let Ok(CatalogAuth::Keyed(auth)) = self.catalog_auth(catalog, data).await
+        {
             match self.console_models(data.base_url.as_deref(), &auth).await {
                 Ok(console) => models.extend(console_models_info(console)),
                 Err(error) => warn!(
@@ -711,6 +720,7 @@ mod tests {
     use crate::test_support::{Canned, isolated_home, serve};
 
     const SAVED_KEY: &str = "sk-zen-saved";
+    const PLUGIN_KEY: &str = "sk-plugin";
     const PAID_MODEL: &str = "paid-model";
     const PAID_PRICE: f64 = 1.0;
     const UNSET_KEY_ENV: &str = "MAKI_TEST_UNSET_ZEN_KEY";
@@ -882,6 +892,46 @@ mod tests {
         let request = &requests.lock().unwrap()[0];
         assert_eq!(request.path, CONSOLE_PATH);
         assert_eq!(request.authorization(), SAVED_AUTHORIZATION);
+    }
+
+    #[tokio::test]
+    async fn plugin_auth_never_queries_console() {
+        let _home = isolated_home();
+        let (base_url, console_requests) = serve(CONSOLE_LIST_SCRIPT);
+        save_saved_key();
+        seed_zen_catalog(
+            base_url.clone(),
+            HashMap::from([(PAID_MODEL.into(), paid_model())]),
+        );
+        let auth = ResolvedAuth::bearer(ZEN_SLUG, PLUGIN_KEY)
+            .unwrap()
+            .with_base_url(Some(base_url));
+        let opencode = Opencode::with_auth(Arc::new(Mutex::new(auth)), Timeouts::default());
+
+        let ids: Vec<String> = opencode
+            .list_models()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        assert_eq!(ids, [PAID_MODEL]);
+
+        let model = Model::from_spec(&format!("{ZEN_SLUG}/{CONSOLE_MODEL_ID}")).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = opencode
+            .stream_message(
+                &model,
+                &[],
+                "",
+                &Value::Array(Vec::new()),
+                &tx,
+                RequestOptions::default(),
+                None,
+            )
+            .await;
+        assert!(matches!(result, Err(AgentError::Config { .. })));
+        assert!(console_requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
