@@ -785,6 +785,7 @@ mod tests {
             content: vec![
                 ContentBlock::EncryptedReasoning {
                     reasoning_id: Some("rs_1".into()),
+                    provider: None,
                     data: "rt1.0.opaque".into(),
                 },
                 ContentBlock::Text {

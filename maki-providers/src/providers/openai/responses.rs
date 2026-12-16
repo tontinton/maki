@@ -41,7 +41,7 @@ pub(crate) fn build_body(
     replay_reasoning: bool,
     system_channel: SystemChannel,
 ) -> Value {
-    let mut input = convert_input(messages, replay_reasoning);
+    let mut input = convert_input(messages, replay_reasoning, &model.provider);
     if matches!(system_channel, SystemChannel::DeveloperMessage)
         && !system.is_empty()
         && let Value::Array(items) = &mut input
@@ -97,7 +97,7 @@ pub(crate) fn apply_responses_reasoning(
     }
 }
 
-pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Value {
+pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool, provider: &str) -> Value {
     let mut input = Vec::new();
 
     for msg in messages {
@@ -158,9 +158,14 @@ pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Val
                         ContentBlock::EncryptedReasoning {
                             data,
                             reasoning_id: id,
+                            provider: writer,
                         } => {
-                            encrypted_reasoning = Some(data.as_str());
-                            reasoning_id = reasoning_id.or_else(|| id.clone());
+                            // Only the provider that wrote the blob can read it
+                            // back, so a foreign one is dropped, id included.
+                            if writer.as_deref() == Some(provider) {
+                                encrypted_reasoning = Some(data.as_str());
+                                reasoning_id = reasoning_id.or_else(|| id.clone());
+                            }
                         }
                         ContentBlock::Text { text } => text_parts.push(text.as_str()),
                         ContentBlock::ToolUse {
@@ -344,10 +349,16 @@ async fn post_responses(
         "sending Responses API request"
     );
 
-    ok_sse(client, request, stream_timeout, |body| {
+    let mut response = ok_sse(client, request, stream_timeout, |body| {
         parse_sse(body, event_tx)
     })
-    .await
+    .await?;
+    for block in &mut response.message.content {
+        if let ContentBlock::EncryptedReasoning { provider, .. } = block {
+            *provider = Some(model.provider.to_string());
+        }
+    }
+    Ok(response)
 }
 
 struct ToolAccumulator {
@@ -577,7 +588,14 @@ pub(crate) async fn parse_sse(
 
     let mut content_blocks = streamed.into_blocks();
     if let Some((reasoning_id, data)) = encrypted_reasoning {
-        content_blocks.insert(0, ContentBlock::EncryptedReasoning { data, reasoning_id });
+        content_blocks.insert(
+            0,
+            ContentBlock::EncryptedReasoning {
+                data,
+                reasoning_id,
+                provider: None,
+            },
+        );
     }
 
     for acc in tool_accumulators {
@@ -914,7 +932,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             },
         ];
 
-        let input = convert_input(&messages, false);
+        let input = convert_input(&messages, false, PROVIDER);
         let items = input.as_array().unwrap();
 
         assert_eq!(items[0]["type"], "message");
@@ -937,16 +955,22 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
     }
 
     const ENCRYPTED: &str = "rt1.0.opaque";
+    const PROVIDER: &str = "subq";
+
+    fn encrypted_reasoning(writer: Option<&str>) -> ContentBlock {
+        ContentBlock::EncryptedReasoning {
+            data: ENCRYPTED.to_string(),
+            reasoning_id: Some("rs_1".to_string()),
+            provider: writer.map(str::to_owned),
+        }
+    }
 
     #[test]
     fn convert_input_replays_encrypted_reasoning_verbatim() {
         let assistant = Message {
             role: Role::Assistant,
             content: vec![
-                ContentBlock::EncryptedReasoning {
-                    data: ENCRYPTED.to_string(),
-                    reasoning_id: Some("rs_1".to_string()),
-                },
+                encrypted_reasoning(Some(PROVIDER)),
                 ContentBlock::ToolUse {
                     id: "call_1".to_string(),
                     name: "word_count".to_string(),
@@ -959,7 +983,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         };
         let messages = [Message::user("count".to_string()), assistant];
 
-        let input = convert_input(&messages, true);
+        let input = convert_input(&messages, true, PROVIDER);
         let items = input.as_array().unwrap();
 
         assert_eq!(items[1]["type"], "reasoning");
@@ -969,8 +993,31 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         assert!(items[1].get("content").is_none());
         assert_eq!(items[2]["type"], "function_call");
 
-        let dropped = convert_input(&messages, false);
+        let dropped = convert_input(&messages, false, PROVIDER);
         assert_eq!(dropped[1]["type"], "function_call");
+    }
+
+    /// The blob only decrypts for the provider that wrote it, so a session that
+    /// switched providers must not send it back, id included.
+    #[test_case(Some("xai") ; "another provider")]
+    #[test_case(None ; "written before the provider was kept")]
+    fn convert_input_skips_foreign_encrypted_reasoning(writer: Option<&str>) {
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![
+                encrypted_reasoning(writer),
+                ContentBlock::Text {
+                    text: "answer".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let messages = [Message::user("count".to_string()), assistant];
+
+        let input = convert_input(&messages, true, PROVIDER);
+
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["content"][0]["text"], "answer");
     }
 
     #[tokio::test]
@@ -993,7 +1040,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
         let resp = resp.unwrap();
 
         assert!(
-            matches!(&resp.message.content[0], ContentBlock::EncryptedReasoning { data, reasoning_id } if data == ENCRYPTED && reasoning_id.as_deref() == Some("rs_1")),
+            matches!(&resp.message.content[0], ContentBlock::EncryptedReasoning { data, reasoning_id, .. } if data == ENCRYPTED && reasoning_id.as_deref() == Some("rs_1")),
             "{:?}",
             resp.message.content
         );
@@ -1054,7 +1101,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
         };
         let messages = [Message::user("hello".to_string()), assistant(None)];
 
-        let input = convert_input(&messages, true);
+        let input = convert_input(&messages, true, PROVIDER);
         let items = input.as_array().unwrap();
 
         assert_eq!(items[1]["type"], "reasoning");
@@ -1066,7 +1113,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
         assert_eq!(items[2]["role"], "assistant");
         assert_eq!(items[2]["content"][0]["text"], "answer");
 
-        let dropped = convert_input(&messages, false);
+        let dropped = convert_input(&messages, false, PROVIDER);
         assert_eq!(dropped[1]["type"], "message");
         assert_eq!(dropped[1]["role"], "assistant");
 
@@ -1074,7 +1121,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
             Message::user("hello".to_string()),
             assistant(Some("rs_1".to_string())),
         ];
-        let input = convert_input(&with_id, true);
+        let input = convert_input(&with_id, true, PROVIDER);
         assert_eq!(input[1]["id"], "rs_1");
     }
 
@@ -1086,7 +1133,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
             ..Default::default()
         }];
 
-        let input = convert_input(&messages, false);
+        let input = convert_input(&messages, false, PROVIDER);
         assert_eq!(input[0]["type"], "function_call_output");
         assert_eq!(input[0]["output"], crate::types::EMPTY_RESPONSE_MARKER);
     }
