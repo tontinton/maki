@@ -14076,3 +14076,99 @@ fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
         );
     }
 }
+
+fn seed_history(app: &mut App, entries: &[&str]) {
+    let mut history = InputHistory::default();
+    for entry in entries {
+        history.push((*entry).into());
+    }
+    app.input_box.set_history(history);
+}
+
+#[test]
+fn reverse_search_opens_on_the_newest_entry_and_fills_on_enter() {
+    let mut app = test_app();
+    seed_history(&mut app, &["fix the bug", "add the tests"]);
+
+    app.update(Msg::Key(kb::REVERSE_SEARCH.to_key_event()));
+    assert!(app.reverse_search.is_some());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.reverse_search.is_none());
+    assert_eq!(app.input_box.buffer.value(), "add the tests");
+}
+
+#[test]
+fn reverse_search_narrows_as_you_type() {
+    let mut app = test_app();
+    seed_history(&mut app, &["fix the bug", "add the tests"]);
+
+    app.update(Msg::Key(kb::REVERSE_SEARCH.to_key_event()));
+    for c in "bug".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(app.input_box.buffer.value(), "fix the bug");
+}
+
+#[test]
+fn reverse_search_ctrl_r_walks_to_older_matches() {
+    let mut app = test_app();
+    seed_history(&mut app, &["fix the bug", "add the tests"]);
+
+    app.update(Msg::Key(kb::REVERSE_SEARCH.to_key_event()));
+    for c in "the".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    app.update(Msg::Key(kb::REVERSE_SEARCH.to_key_event()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(app.input_box.buffer.value(), "fix the bug");
+}
+
+#[test]
+fn reverse_search_esc_leaves_the_input_as_it_was() {
+    let mut app = test_app();
+    seed_history(&mut app, &["fix the bug"]);
+
+    app.update(Msg::Key(kb::REVERSE_SEARCH.to_key_event()));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+
+    assert!(app.reverse_search.is_none());
+    assert_eq!(app.input_box.buffer.value(), "");
+}
+
+#[test]
+fn reverse_search_accept_parks_the_draft_so_down_brings_it_back() {
+    let mut app = test_app();
+    seed_history(&mut app, &["fix the bug", "add the tests"]);
+    for c in "draft".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+
+    app.update(Msg::Key(kb::REVERSE_SEARCH.to_key_event()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.input_box.buffer.value(), "add the tests");
+
+    app.update(Msg::Key(key(KeyCode::Down)));
+
+    assert_eq!(app.input_box.buffer.value(), "draft");
+}
+
+#[test]
+fn reverse_search_drops_when_the_chat_stops_taking_input() {
+    let mut app = app_with_subagent();
+    app.focus_task(TASK_ID).unwrap();
+    app.update(Msg::Key(kb::REVERSE_SEARCH.to_key_event()));
+    assert!(app.reverse_search.is_some());
+
+    finish_subagent_task(&mut app, false);
+
+    assert!(!app.chat_accepts_input());
+    app.update(Msg::Key(key(KeyCode::Char('a'))));
+    assert!(app.reverse_search.is_none());
+    // The dropping key falls through, so it lands in the main chat instead of
+    // vanishing into a search nobody can see.
+    assert_eq!(app.input_box.buffer.value(), "a");
+}

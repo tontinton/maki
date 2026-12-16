@@ -535,17 +535,26 @@ impl InputBox {
 
     /// `false` when there is no older entry to recall.
     pub fn history_up(&mut self) -> bool {
+        match self.recall_target(true) {
+            Some(Some(new_index)) => {
+                self.recall_history(new_index);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Lands the entry at {index} through the same recall path as
+    /// [`Self::history_up`]: a first recall parks the draft it covers, so
+    /// [`Self::history_down`] brings the draft back.
+    pub fn recall_history(&mut self, index: usize) {
         self.follow_cursor = true;
-        let Some(Some(new_index)) = self.recall_target(true) else {
-            return false;
-        };
-        let entry = self.history_entry(new_index);
+        let entry = self.history_entry(index);
         let shown = self.buffer.swap_prompt(entry);
-        if self.history_index.replace(new_index).is_none() {
+        if self.history_index.replace(index).is_none() {
             self.draft = shown;
         }
         self.buffer.move_to_end();
-        true
     }
 
     /// History keeps text only, so a recalled entry comes in with no marks,
