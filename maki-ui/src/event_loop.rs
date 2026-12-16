@@ -661,6 +661,7 @@ pub(crate) struct EventLoop<'t> {
     last_mode: InputMode,
     focus: Focus,
     notifier: Option<terminal::TerminalNotifier>,
+    mux_probe: Option<terminal::MuxProbe>,
     program_status: Option<ProgramStatusReporter>,
     ctx: SpawnCtx,
     slots: ModelSlots,
@@ -1022,7 +1023,8 @@ impl<'t> EventLoop<'t> {
         let bg = spawn_model_fetch(Arc::clone(&model_policy));
         let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
 
-        let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
+        let (notifier, mux_probe) =
+            terminal::probe_mux_and_notifier(ui_config.notifications, &ui_waker).await;
         let program_status = ui_config.program_status.then(ProgramStatusReporter::new);
         let recent_models = read_recents(&storage)
             .into_iter()
@@ -1097,6 +1099,7 @@ impl<'t> EventLoop<'t> {
             last_mode: InputMode::Insert,
             focus: Focus::default(),
             notifier,
+            mux_probe,
             program_status,
             ctx,
             slots,
@@ -2355,7 +2358,12 @@ impl<'t> EventLoop<'t> {
                 self.focus.note_input();
                 self.translate_mouse(mouse)
             }
-            _ => (None, None),
+            Event::Resize(..) => {
+                if let Some(probe) = &self.mux_probe {
+                    probe.refresh();
+                }
+                (None, None)
+            }
         }
     }
 
@@ -2635,6 +2643,9 @@ impl<'t> EventLoop<'t> {
                 self.clear_program_status();
                 let _pause = self.input.pause();
                 terminal::suspend(self.terminal);
+                if let Some(probe) = &self.mux_probe {
+                    probe.refresh();
+                }
                 self.focus.on_resume();
             }
             Action::RefreshModels => self.refresh_models(),

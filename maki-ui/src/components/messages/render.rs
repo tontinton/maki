@@ -5,11 +5,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui_image::{
     Image,
-    picker::Picker,
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
-use crate::terminal_image::InlineImage;
+use crate::terminal_image::{ImagePicker, InlineImage, InlineProtocol};
 
 use super::segment::Segment;
 
@@ -42,7 +41,7 @@ impl RenderCursor {
     pub fn render_image(
         &mut self,
         image: &mut InlineImage,
-        picker: Option<&Picker>,
+        picker: Option<&ImagePicker>,
         visible: bool,
         frame: &mut Frame,
     ) {
@@ -60,7 +59,10 @@ impl RenderCursor {
             self.skip -= height;
             return;
         }
-        let Some(protocol) = image.protocol(self.viewport.width) else {
+        let Some(protocol) = image
+            .protocol(self.viewport.width)
+            .filter(|protocol| visible || !protocol.uses_skip_cells())
+        else {
             let fallback = image.fallback().map(Line::from);
             self.render(
                 fallback.as_slice(),
@@ -76,25 +78,31 @@ impl RenderCursor {
             .saturating_sub(self.skip)
             .min(self.bottom.saturating_sub(self.y));
         let area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_rows);
-        if let SlicedProtocol::Sliced(rows) = protocol {
-            // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
-            // rows into `area`, which is `skip` rows too many when an image is
-            // clipped at the top and the bottom at once, so it draws past `area`
-            // into the segments below. Placing each row ourselves cannot overdraw.
-            for (offset, row) in rows
-                .iter()
-                .skip(self.skip as usize)
-                .take(visible_rows as usize)
-                .enumerate()
-            {
-                frame.render_widget(
-                    Image::new(row),
-                    Rect::new(area.x, area.y + offset as u16, area.width, 1),
-                );
+        match protocol {
+            InlineProtocol::TmuxIterm2(iterm2) => {
+                iterm2.render(self.skip, area, frame.buffer_mut());
             }
-        } else {
-            let position = SignedPosition::from((0, -(self.skip as i16)));
-            frame.render_widget(SlicedImage::new(protocol, position), area);
+            InlineProtocol::Ratatui(SlicedProtocol::Sliced(rows)) => {
+                // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
+                // rows into `area`, which is `skip` rows too many when an image is
+                // clipped at the top and the bottom at once, so it draws past `area`
+                // into the segments below. Placing each row ourselves cannot overdraw.
+                for (offset, row) in rows
+                    .iter()
+                    .skip(self.skip as usize)
+                    .take(visible_rows as usize)
+                    .enumerate()
+                {
+                    frame.render_widget(
+                        Image::new(row),
+                        Rect::new(area.x, area.y + offset as u16, area.width, 1),
+                    );
+                }
+            }
+            InlineProtocol::Ratatui(protocol) => {
+                let position = SignedPosition::from((0, -(self.skip as i16)));
+                frame.render_widget(SlicedImage::new(protocol, position), area);
+            }
         }
         self.skip = 0;
         self.y += visible_rows;
@@ -192,6 +200,7 @@ mod tests {
     use ratatui::{
         Terminal,
         backend::TestBackend,
+        buffer::CellDiffOption,
         layout::Rect,
         text::{Line, Span},
     };
@@ -203,7 +212,7 @@ mod tests {
 
     use super::RenderCursor;
     use crate::components::messages::segment::Segment;
-    use crate::terminal_image::InlineImage;
+    use crate::terminal_image::{ImagePicker, InlineImage};
 
     const VIEWPORT: Rect = Rect::new(2, 2, 4, 2);
     const IMAGE_HEIGHT: u16 = 6;
@@ -212,23 +221,36 @@ mod tests {
     const OVERDRAW: &str = "a clipped image must not paint outside the viewport";
     const BLANK_ROW: &str = "every viewport row must get some of the image";
     const WRONG_ROW: &str = "the clipped rows must be the ones the full draw put there";
+    const HIDDEN_SKIP_CELL: &str =
+        "hidden OSC 1337 image must not leave Skip cells under an overlay";
+    const HIDDEN_ESCAPE_CELL: &str =
+        "hidden OSC 1337 image must not emit graphics escape sequences";
+    const KITTY_BLANKED: &str = "non-Skip protocols must keep drawing under overlays";
     const GUTTER_VIEWPORT: Rect = Rect::new(0, 0, 8, 4);
 
-    #[test_case(ProtocolType::Iterm2; "iterm2")]
-    #[test_case(ProtocolType::Kitty; "kitty")]
-    #[test_case(ProtocolType::Halfblocks; "halfblocks")]
-    fn image_clips_top_and_bottom(protocol: ProtocolType) -> Result<()> {
-        #[allow(deprecated)]
-        let mut picker = Picker::from_fontsize(FontSize::new(2, 2));
-        picker.set_protocol_type(protocol);
+    fn test_image_source() -> Result<ImageSource> {
         let pixels = RgbaImage::from_fn(8, 12, |_, y| Rgba([y as u8 * 20, 80, 160, 255]));
         let mut png = Cursor::new(Vec::new());
         DynamicImage::ImageRgba8(pixels).write_to(&mut png, ImageFormat::Png)?;
-        let source = ImageSource::new(
+        Ok(ImageSource::new(
             ImageMediaType::Png,
             STANDARD.encode(png.into_inner()).into(),
-        );
-        let mut image = InlineImage::new_prepared(source, &picker, VIEWPORT.width)?;
+        ))
+    }
+
+    fn ratatui_picker(protocol: ProtocolType) -> ImagePicker {
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(FontSize::new(2, 2));
+        picker.set_protocol_type(protocol);
+        ImagePicker::Ratatui(picker)
+    }
+
+    #[test_case(ratatui_picker(ProtocolType::Iterm2), false; "iterm2")]
+    #[test_case(ImagePicker::TmuxControl(FontSize::new(2, 2)), false; "tmux_control_iterm2")]
+    #[test_case(ratatui_picker(ProtocolType::Kitty), true; "kitty")]
+    #[test_case(ratatui_picker(ProtocolType::Halfblocks), false; "halfblocks")]
+    fn image_clips_top_and_bottom(picker: ImagePicker, is_kitty: bool) -> Result<()> {
+        let mut image = InlineImage::new_prepared(test_image_source()?, &picker, VIEWPORT.width)?;
         assert_eq!(image.height(), IMAGE_HEIGHT);
         let mut terminal = Terminal::new(TestBackend::new(8, 8))?;
         let full_viewport = Rect {
@@ -268,7 +290,7 @@ mod tests {
                     // the cursor to the far corner of the area it drew into, so
                     // that tail differs between a 6 row draw and a 2 row one.
                     // Everything before it describes the image.
-                    if protocol == ProtocolType::Kitty && x == VIEWPORT.x {
+                    if is_kitty && x == VIEWPORT.x {
                         assert_eq!(
                             after[(x, y)].symbol().split(KITTY_RESTORE_CURSOR).next(),
                             full[(x, y + TOP_SKIP)]
@@ -286,6 +308,66 @@ mod tests {
         assert_eq!(cursor.skip, 0);
         assert_eq!(cursor.y, VIEWPORT.bottom());
         assert!(cursor.past_bottom());
+        Ok(())
+    }
+
+    #[test_case(ImagePicker::TmuxControl(FontSize::new(2, 2)); "tmux_control_iterm2")]
+    #[test_case(ratatui_picker(ProtocolType::Iterm2); "ratatui_iterm2")]
+    fn hidden_skip_cell_image_clears_skip_cells(picker: ImagePicker) -> Result<()> {
+        let mut image = InlineImage::new_prepared(test_image_source()?, &picker, VIEWPORT.width)?;
+        let mut terminal = Terminal::new(TestBackend::new(8, 8))?;
+        let full_viewport = Rect {
+            height: IMAGE_HEIGHT,
+            ..VIEWPORT
+        };
+        let mut cursor = RenderCursor::new(0, full_viewport);
+        terminal.draw(|frame| {
+            cursor.render_image(&mut image, Some(&picker), false, frame);
+            let buf = frame.buffer_mut();
+            for y in full_viewport.y..full_viewport.bottom() {
+                for x in full_viewport.x..full_viewport.right() {
+                    assert_eq!(
+                        buf[(x, y)].diff_option,
+                        CellDiffOption::None,
+                        "{HIDDEN_SKIP_CELL}"
+                    );
+                    assert!(
+                        !buf[(x, y)].symbol().contains("1337"),
+                        "{HIDDEN_ESCAPE_CELL}"
+                    );
+                }
+            }
+        })?;
+        assert_eq!(cursor.y, full_viewport.bottom());
+        Ok(())
+    }
+
+    #[test]
+    fn kitty_image_keeps_drawing_when_overlay_is_open() -> Result<()> {
+        let picker = ratatui_picker(ProtocolType::Kitty);
+        let mut image = InlineImage::new_prepared(test_image_source()?, &picker, VIEWPORT.width)?;
+        let mut terminal = Terminal::new(TestBackend::new(8, 8))?;
+        let full_viewport = Rect {
+            height: IMAGE_HEIGHT,
+            ..VIEWPORT
+        };
+        terminal.draw(|frame| {
+            RenderCursor::new(0, full_viewport).render_image(
+                &mut image,
+                Some(&picker),
+                false,
+                frame,
+            );
+            let buf = frame.buffer_mut();
+            for y in full_viewport.y..full_viewport.bottom() {
+                for x in full_viewport.x..full_viewport.right() {
+                    assert!(
+                        buf[(x, y)].symbol().contains('\u{10EEEE}'),
+                        "{KITTY_BLANKED}"
+                    );
+                }
+            }
+        })?;
         Ok(())
     }
 

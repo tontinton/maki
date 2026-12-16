@@ -1,11 +1,12 @@
 use shell_words::split;
 use std::env;
+use std::future::Future;
 use std::io::{Write, stdout};
 use std::panic;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -24,11 +25,16 @@ use crossterm::event::{DisableFocusChange, EnableFocusChange};
 use crossterm::terminal::{
     self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use maki_agent::UiWaker;
 use maki_config::NotificationMethod;
 use maki_lua::{CursorShape, CursorStyle};
 use ratatui_image::picker::ProtocolType;
 use tokio::process::Command as ProcessCommand;
+use tokio::sync::Notify;
 use tokio::time::timeout;
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::terminal_image;
 
 const FALLBACK_NOTIFICATION_MESSAGE: &str = "Maki needs attention";
 const NOTIFICATION_TITLE: &str = "Maki";
@@ -38,6 +44,9 @@ const BELL_SEQUENCE: &str = "\u{7}";
 /// title outlives the session. Terminals without a title stack ignore both.
 const PUSH_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[22;2t";
 const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
+/// Clears inline graphics before leaving the alternate screen so OSC 1337
+/// images do not linger or bleed into scrollback on exit or suspend.
+const CLEAR_SCREEN_SEQUENCE: &str = "\u{1b}[0m\u{1b}[2J\u{1b}[H";
 /// Raw mode is already on when the tmux query runs, so a wedged tmux server
 /// must not be able to hang startup with Ctrl-C disabled.
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -50,10 +59,13 @@ const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
 const TMUX_PANE_VAR: &str = "TMUX_PANE";
 const SCREEN_WINDOW_VAR: &str = "WINDOW";
 const HERDR_TERM_PROGRAM: &str = "herdr";
+const TMUX_CLIENT_FORMAT: &str = "#{client_control_mode}\t#{client_termtype}\t#{client_termname}";
+const TMUX_CONTROL_MODE_ON: &str = "1";
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
 });
+static TMUX_CONTROL_MODE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct TerminalGuard;
 
@@ -93,9 +105,24 @@ struct TerminalEnvironment<'a> {
     term: Option<&'a str>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct TmuxClient {
+    control_mode: bool,
     term_type: String,
     term_name: String,
+}
+
+/// Coalesces resize/resume wakeups through `Notify` so a burst of resize events
+/// re-probes attached tmux clients off the UI thread at most once per burst.
+pub(crate) struct MuxProbe {
+    notify: Arc<Notify>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl MuxProbe {
+    pub(crate) fn refresh(&self) {
+        self.notify.notify_one();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,14 +138,6 @@ pub(crate) struct TerminalNotifier {
 }
 
 impl TerminalNotifier {
-    pub(crate) async fn new(configured: NotificationMethod) -> Option<Self> {
-        let notifier = resolve_notifier(configured, detect_osc9_support).await?;
-        Some(Self {
-            notifier,
-            mux: caps().mux,
-        })
-    }
-
     pub(crate) fn notifier(&self) -> ResolvedNotifier {
         self.notifier
     }
@@ -128,11 +147,80 @@ impl TerminalNotifier {
             desktop_notification(message, reason);
             return Ok(());
         }
-        write_sequence(&notification_sequence(self.notifier, self.mux, message))
+        write_sequence(&notification_sequence(
+            self.notifier,
+            effective_mux(self.mux),
+            message,
+        ))
     }
 }
 
-async fn detect_osc9_support() -> bool {
+pub(crate) fn tmux_control_mode() -> bool {
+    caps().mux == TerminalMux::Tmux && TMUX_CONTROL_MODE.load(Ordering::Relaxed)
+}
+
+pub(crate) async fn probe_mux_and_notifier(
+    configured: NotificationMethod,
+    waker: &UiWaker,
+) -> (Option<TerminalNotifier>, Option<MuxProbe>) {
+    let (tmux_clients, mux_probe) = if caps().mux == TerminalMux::Tmux {
+        let clients = query_tmux_clients().await;
+        if let Some(clients) = clients.as_deref() {
+            update_mux_clients(clients);
+        }
+        let notify = Arc::new(Notify::new());
+        let loop_notify = Arc::clone(&notify);
+        let waker = waker.clone();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            mux_refresh_loop(loop_notify, query_tmux_clients, move |clients| {
+                if update_mux_clients(&clients) {
+                    waker.wake();
+                }
+            })
+            .await;
+        }));
+        (
+            clients,
+            Some(MuxProbe {
+                notify,
+                _task: task,
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let notifier = resolve_notifier(configured, || detect_osc9_support(tmux_clients.as_deref()))
+        .await
+        .map(|notifier| TerminalNotifier {
+            notifier,
+            mux: caps().mux,
+        });
+    (notifier, mux_probe)
+}
+
+async fn mux_refresh_loop<T, F, Fut>(notify: Arc<Notify>, mut probe: F, mut apply: impl FnMut(T))
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    loop {
+        notify.notified().await;
+        if let Some(value) = probe().await {
+            apply(value);
+        }
+    }
+}
+
+fn update_mux_clients(clients: &[TmuxClient]) -> bool {
+    let next = tmux_clients_in_control_mode(clients);
+    let changed = TMUX_CONTROL_MODE.swap(next, Ordering::Relaxed) != next;
+    if changed {
+        terminal_image::invalidate();
+    }
+    changed
+}
+
+async fn detect_osc9_support(probed_tmux: Option<&[TmuxClient]>) -> bool {
     let term_program = env::var("TERM_PROGRAM").ok();
     let term = env::var("TERM").ok();
     let env = TerminalEnvironment {
@@ -144,11 +232,18 @@ async fn detect_osc9_support() -> bool {
         kitty: env::var_os("KITTY_WINDOW_ID").is_some(),
         term: term.as_deref(),
     };
+    let queried_tmux;
     let tmux = match env.term_program {
-        Some(value) if normalize_terminal_id(value) == "tmux" => query_tmux_client().await,
+        Some(value) if normalize_terminal_id(value) == "tmux" => match probed_tmux {
+            Some(clients) => Some(clients),
+            None => {
+                queried_tmux = query_tmux_clients().await;
+                queried_tmux.as_deref()
+            }
+        },
         _ => None,
     };
-    auto_supports_osc9(&env, tmux.as_ref())
+    auto_supports_osc9(&env, tmux)
 }
 
 fn normalize_terminal_id(value: &str) -> String {
@@ -193,16 +288,44 @@ async fn resolve_notifier(
     }
 }
 
-fn auto_supports_osc9(env: &TerminalEnvironment<'_>, tmux: Option<&TmuxClient>) -> bool {
+/// `tmux -CC` clients leave `client_termtype` empty because tmux skips outer
+/// terminal queries in control mode; iTerm2 is the control-mode host and
+/// handles OSC 9 natively.
+fn tmux_client_supports_osc9(client: &TmuxClient) -> bool {
+    client.control_mode
+        || client
+            .term_type
+            .split_whitespace()
+            .next()
+            .is_some_and(supports_osc9)
+        || supports_osc9(&client.term_name)
+}
+
+fn tmux_clients_in_control_mode(clients: &[TmuxClient]) -> bool {
+    !clients.is_empty() && clients.iter().all(|client| client.control_mode)
+}
+
+/// Under `tmux -CC`, tmux forwards raw OSC and CSI title sequences verbatim in
+/// `%output` regardless of `allow-passthrough`, whereas DCS `tmux;` wrappers
+/// pass through unstripped and trigger parser corruption in iTerm2 <= 3.7.9
+/// when mixed with plain frame output.
+fn effective_mux_for(mux: TerminalMux, control_mode: bool) -> TerminalMux {
+    if mux == TerminalMux::Tmux && control_mode {
+        TerminalMux::None
+    } else {
+        mux
+    }
+}
+
+fn effective_mux(mux: TerminalMux) -> TerminalMux {
+    effective_mux_for(mux, TMUX_CONTROL_MODE.load(Ordering::Relaxed))
+}
+
+fn auto_supports_osc9(env: &TerminalEnvironment<'_>, tmux: Option<&[TmuxClient]>) -> bool {
     if let Some(term_program) = env.term_program.filter(|value| !value.trim().is_empty()) {
         if normalize_terminal_id(term_program) == "tmux" {
-            return tmux.is_some_and(|client| {
-                client
-                    .term_type
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(supports_osc9)
-                    || supports_osc9(&client.term_name)
+            return tmux.is_some_and(|clients| {
+                !clients.is_empty() && clients.iter().all(tmux_client_supports_osc9)
             });
         }
         return supports_osc9(term_program);
@@ -210,13 +333,29 @@ fn auto_supports_osc9(env: &TerminalEnvironment<'_>, tmux: Option<&TmuxClient>) 
     env.wezterm || env.iterm || env.kitty || env.term.is_some_and(supports_osc9)
 }
 
-async fn query_tmux_client() -> Option<TmuxClient> {
-    let child = ProcessCommand::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "#{client_termtype}\t#{client_termname}",
-        ])
+fn parse_tmux_clients(output: &str) -> Vec<TmuxClient> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (control_mode, rest) = line.split_once('\t')?;
+            let (term_type, term_name) = rest.split_once('\t')?;
+            Some(TmuxClient {
+                control_mode: control_mode == TMUX_CONTROL_MODE_ON,
+                term_type: term_type.into(),
+                term_name: term_name.into(),
+            })
+        })
+        .collect()
+}
+
+async fn query_tmux_clients() -> Option<Vec<TmuxClient>> {
+    let mut command = ProcessCommand::new("tmux");
+    command.arg("list-clients");
+    if let Some(pane) = env::var_os(TMUX_PANE_VAR).filter(|pane| !pane.is_empty()) {
+        command.arg("-t").arg(pane);
+    }
+    let child = command
+        .args(["-F", TMUX_CLIENT_FORMAT])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -231,11 +370,7 @@ async fn query_tmux_client() -> Option<TmuxClient> {
         return None;
     }
     let output = String::from_utf8(output.stdout).ok()?;
-    let (term_type, term_name) = output.trim_end().split_once('\t')?;
-    Some(TmuxClient {
-        term_type: term_type.into(),
-        term_name: term_name.into(),
-    })
+    Some(parse_tmux_clients(&output))
 }
 
 fn sanitize_notification_message(message: &str) -> String {
@@ -262,7 +397,7 @@ fn window_title_sequence(mux: TerminalMux, title: &str) -> String {
 }
 
 pub(crate) fn set_window_title(title: &str) -> std::io::Result<()> {
-    write_sequence(&window_title_sequence(caps().mux, title))
+    write_sequence(&window_title_sequence(effective_mux(caps().mux), title))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +464,7 @@ impl ProgramStatusReporter {
             return Ok(());
         }
         let body = program_status_body(self.id.as_deref(), state, title, msg);
-        write_sequence(&self.mux.wrap_for_mux(program_status_osc(&body)))?;
+        write_sequence(&effective_mux(self.mux).wrap_for_mux(program_status_osc(&body)))?;
         self.last = Some(ProgramStatusReport {
             state,
             title: title.to_owned(),
@@ -341,7 +476,7 @@ impl ProgramStatusReporter {
     pub(crate) fn clear(&mut self) -> std::io::Result<()> {
         self.last = None;
         let body = program_status_clear_body(self.id.as_deref());
-        write_sequence(&self.mux.wrap_for_mux(program_status_osc(&body)))
+        write_sequence(&effective_mux(self.mux).wrap_for_mux(program_status_osc(&body)))
     }
 }
 
@@ -407,7 +542,7 @@ fn push_program_status_text(body: &mut String, key: &str, text: &str, max_bytes:
 }
 
 fn write_mux_sequence(sequence: &str) {
-    let _ = write_sequence(&caps().mux.wrap_for_mux(sequence.into()));
+    let _ = write_sequence(&effective_mux(caps().mux).wrap_for_mux(sequence.into()));
 }
 
 fn write_sequence(sequence: &str) -> std::io::Result<()> {
@@ -451,10 +586,12 @@ pub(crate) fn caps() -> &'static TerminalCaps {
 }
 
 impl TerminalCaps {
-    /// tmux, GNU screen and Zellij pass no graphics through, so images there
-    /// would paint escape bytes. Herdr draws kitty images placed with unicode
-    /// placeholders, which is what ratatui-image sends, and leaves the cells
-    /// blank on an outer terminal without graphics.
+    /// GNU screen, Zellij and regular tmux pass no graphics through, so images
+    /// there would paint escape bytes. Tmux starts disabled here and enables
+    /// OSC 1337 dynamically once `probe_mux_and_notifier` confirms every
+    /// attached client is in control mode (`tmux -CC`). Herdr draws kitty
+    /// images placed with unicode placeholders, which is what ratatui-image
+    /// sends, and leaves the cells blank on an outer terminal without graphics.
     fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
         let mux = TerminalMux::from_env(&get);
         let (image_protocol, clipboard) = match mux {
@@ -616,6 +753,7 @@ fn pop_terminal_modes() {
     // An error or panic mid-frame leaves the synchronized update open, and the
     // terminal would hold its output until its own timeout.
     stdout().execute(EndSynchronizedUpdate).ok();
+    let _ = write_sequence(CLEAR_SCREEN_SEQUENCE);
     if CURSOR_STYLED.load(Ordering::Relaxed) {
         stdout().execute(SetCursorStyle::DefaultUserShape).ok();
     }
@@ -801,7 +939,7 @@ pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
     CopyToClipboard::to_clipboard_from(text)
         .write_ansi(&mut sequence)
         .map_err(|e| e.to_string())?;
-    let sequence = caps().mux.wrap_for_mux(sequence);
+    let sequence = effective_mux(caps().mux).wrap_for_mux(sequence);
     let mut stdout = stdout().lock();
     stdout
         .write_all(sequence.as_bytes())
@@ -1004,17 +1142,107 @@ mod tests {
     #[test]
     fn auto_inside_tmux_checks_client_terminal() {
         let terminal = env(Some("tmux"));
-        let ghostty = TmuxClient {
+        let ghostty = [TmuxClient {
+            control_mode: false,
             term_type: "ghostty 1.2.3".into(),
             term_name: "xterm-256color".into(),
-        };
+        }];
         assert!(auto_supports_osc9(&terminal, Some(&ghostty)));
-        let ghostty_name = TmuxClient {
+        let ghostty_name = [TmuxClient {
+            control_mode: false,
             term_type: "xterm-256color".into(),
             term_name: "xterm-ghostty".into(),
-        };
+        }];
         assert!(auto_supports_osc9(&terminal, Some(&ghostty_name)));
+        let control_mode = [TmuxClient {
+            control_mode: true,
+            term_type: String::new(),
+            term_name: "xterm-256color".into(),
+        }];
+        assert!(auto_supports_osc9(&terminal, Some(&control_mode)));
+        let mixed = [
+            TmuxClient {
+                control_mode: true,
+                term_type: String::new(),
+                term_name: "xterm-256color".into(),
+            },
+            TmuxClient {
+                control_mode: false,
+                term_type: "Alacritty".into(),
+                term_name: "xterm-256color".into(),
+            },
+        ];
+        assert!(!auto_supports_osc9(&terminal, Some(&mixed)));
+        assert!(!auto_supports_osc9(&terminal, Some(&[])));
         assert!(!auto_supports_osc9(&terminal, None));
+    }
+
+    #[test_case("1\t\txterm-256color\n", true ; "single_control_mode_client")]
+    #[test_case("1\t\txterm-256color\n1\t\txterm-256color\n", true ; "multiple_control_mode_clients")]
+    #[test_case("1\t\txterm-256color\n0\tghostty 1.2\txterm-ghostty\n", false ; "mixed_control_and_regular_clients")]
+    #[test_case("0\tiTerm2 3.7.9\txterm-256color\n", false ; "regular_tmux_client")]
+    #[test_case("", false ; "detached_session")]
+    fn tmux_clients_control_mode_cases(listing: &str, expected: bool) {
+        let clients = parse_tmux_clients(listing);
+        assert_eq!(tmux_clients_in_control_mode(&clients), expected);
+    }
+
+    #[test_case(TerminalMux::Tmux, true, TerminalMux::None ; "tmux_control_mode_emits_raw_sequences")]
+    #[test_case(TerminalMux::Tmux, false, TerminalMux::Tmux ; "regular_tmux_keeps_dcs_passthrough")]
+    #[test_case(TerminalMux::Screen, true, TerminalMux::Screen ; "other_muxes_unaffected")]
+    fn effective_mux_unwraps_only_tmux_control_mode(
+        mux: TerminalMux,
+        control_mode: bool,
+        expected: TerminalMux,
+    ) {
+        assert_eq!(effective_mux_for(mux, control_mode), expected);
+    }
+
+    #[tokio::test]
+    async fn mux_refresh_coalesces_bursts_while_probe_is_in_flight() {
+        use tokio::sync::{mpsc, oneshot};
+
+        let notify = Arc::new(Notify::new());
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (gate_tx, mut gate_rx) = mpsc::unbounded_channel::<oneshot::Receiver<u32>>();
+        let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
+
+        let loop_notify = Arc::clone(&notify);
+        let _task = AbortOnDropHandle::new(tokio::spawn(async move {
+            mux_refresh_loop(
+                loop_notify,
+                move || {
+                    let _ = started_tx.send(());
+                    let rx = gate_rx.try_recv().expect("gate queued before wake");
+                    async move { rx.await.ok() }
+                },
+                move |val| {
+                    let _ = applied_tx.send(val);
+                },
+            )
+            .await;
+        }));
+
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        gate_tx.send(rx1).unwrap();
+        gate_tx.send(rx2).unwrap();
+
+        notify.notify_one();
+        started_rx.recv().await.unwrap();
+
+        // Five resize notifications while probe 1 is parked must coalesce into
+        // one stored permit (a single follow-up probe, not five).
+        for _ in 0..5 {
+            notify.notify_one();
+        }
+        tx1.send(10).unwrap();
+        assert_eq!(applied_rx.recv().await, Some(10));
+
+        started_rx.recv().await.unwrap();
+        tx2.send(20).unwrap();
+        assert_eq!(applied_rx.recv().await, Some(20));
+        assert!(started_rx.try_recv().is_err());
     }
 
     #[test_case(None, ProgramState::Working, "", None, "state=working:app=maki" ; "empty_title_omitted")]

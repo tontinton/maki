@@ -226,7 +226,10 @@ impl App {
     fn render_messages(&mut self, frame: &mut Frame, layout: &ViewLayout, render_chat: usize) {
         let accent = self.effective_mode_color();
         self.chats[render_chat].set_accent(accent);
-        let images_visible = !self.any_overlay_open();
+        // Hide inline graphics whenever any popup or float could overlap the transcript.
+        let images_visible = !self.any_overlay_open()
+            && !self.command_palette.is_active(&self.input_box.buffer)
+            && !self.float_mgr.has_floating();
         self.chats[render_chat].view(
             frame,
             layout.msg_area,
