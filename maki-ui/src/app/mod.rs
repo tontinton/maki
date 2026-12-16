@@ -718,7 +718,8 @@ impl App {
                 custom_commands,
                 mcp_reader.clone(),
                 lua_command_reader,
-            ),
+            )
+            .with_keymaps(keymap_reader.clone()),
             theme_picker: ThemePicker::new(),
             model_picker: ModelPicker::new(available_models).sharing(picker_memory),
             login_picker: LoginPicker::new(),

@@ -6965,6 +6965,7 @@ fn bind_all(app: &mut App, key: Key, binds: &[Bind]) -> RequestProbe {
             modes,
             key,
             buffer,
+            command: None,
         })
         .collect();
     app.keymap_reader = keymap_reader_from(&binds);
@@ -7852,6 +7853,7 @@ fn a_primary_paste_waits_behind_held_keys(paste_bound: bool) {
         modes: INSERT,
         key: plugin_key(KeyCode::Tab, KeyModifiers::NONE),
         buffer: None,
+        command: None,
     };
     let paste = TestBinding { key: PASTE, ..tab };
     let binds = if paste_bound {

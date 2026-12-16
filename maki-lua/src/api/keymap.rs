@@ -14,7 +14,7 @@ use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, pair};
 use crate::key::Key;
-use crate::plugin_permissions::{PluginPermissions, require};
+use crate::plugin_permissions::{PluginPermissions, PluginReach, require};
 use crate::runtime::plugin_loaded;
 
 static NEXT_KEYMAP_ID: AtomicU64 = AtomicU64::new(1);
@@ -274,6 +274,9 @@ pub struct KeymapEntry {
     pub desc: String,
     pub plugin: Arc<str>,
     pub id: u64,
+    /// The slash command this binding runs, set by `maki.api.register_command`
+    /// alone: the one binding that makes a command's key a key.
+    pub command: Option<Arc<str>>,
     buffer: Scope,
     grants: PluginPermissions,
     /// Dropping the last reference hands the registry slot back to mlua, which
@@ -320,6 +323,24 @@ impl KeymapReader {
     /// The plugin actions, sorted by name.
     pub fn actions(&self) -> arc_swap::Guard<Arc<Vec<ActionInfo>>> {
         self.actions.load()
+    }
+
+    /// The key that runs {command}, read off the live bindings: the one
+    /// `maki.api.register_command` made for it, and `None` as soon as a newer
+    /// binding takes every one of them in its place.
+    pub fn key_of_command(&self, command: &str) -> Option<Key> {
+        let snapshot = self.snapshot.load();
+        snapshot
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.command.as_deref() == Some(command))
+            .find_map(|(at, entry)| {
+                let shadowed = snapshot.entries[..at]
+                    .iter()
+                    .any(|topper| topper.is_for(entry.key, entry.mode, scope_ptr(&entry.buffer)));
+                (!shadowed).then_some(entry.key)
+            })
     }
 
     /// Stores whether the chat input has the keyboard and answers the mode a
@@ -406,6 +427,7 @@ pub(crate) struct SetOpts {
     pub desc: String,
     pub unique: bool,
     pub buffer: Scope,
+    pub command: Option<Arc<str>>,
 }
 
 /// What a `set` did. The caller does one thing per variant: nothing, warn,
@@ -518,6 +540,7 @@ impl KeymapStore {
                     desc: opts.desc.clone(),
                     plugin: Arc::clone(&plugin),
                     id: NEXT_KEYMAP_ID.fetch_add(1, Ordering::Relaxed),
+                    command: opts.command.clone(),
                     buffer: buffer.clone(),
                     grants: grants.clone(),
                     callback: Arc::clone(&callback),
@@ -841,9 +864,6 @@ fn set(
     let modes = parse_modes(mode)?;
     let key = accept_key(&lhs)?;
     let buffer = parse_buffer(opts.as_ref())?;
-    if key.types_text() {
-        require(lua, &grants, Permission::SessionRead)?;
-    }
     let opts = SetOpts {
         desc: opts
             .as_ref()
@@ -854,22 +874,81 @@ fn set(
             .and_then(|o| o.opt_bool("unique"))
             .unwrap_or(false),
         buffer,
+        command: None,
     };
+    bind(lua, &plugin, grants, key, &modes, opts, rhs)
+}
+
+/// Stores the binding and republishes the snapshot every reader sees, which is
+/// why `maki.keymap.set` and the binding `register_command`'s `key` makes are
+/// one thing: one binding decides both the key and the hint the palette shows.
+pub(crate) fn bind(
+    lua: &Lua,
+    plugin: &Arc<str>,
+    grants: PluginPermissions,
+    key: Key,
+    modes: &[InputMode],
+    opts: SetOpts,
+    rhs: mlua::Function,
+) -> LuaResult<()> {
+    if key.types_text() {
+        require(lua, &grants, Permission::SessionRead)?;
+    }
     let registry_key = lua.create_registry_value(rhs)?;
-    match store_mut(lua)?.set(key, &modes, registry_key, Arc::clone(&plugin), grants, opts) {
+    match store_mut(lua)?.set(key, modes, registry_key, Arc::clone(plugin), grants, opts) {
         SetOutcome::Free => {}
         SetOutcome::Shadowed(owner) => {
-            tracing::warn!(key = %lhs, plugin = %plugin, shadowed = %owner, "keymap shadowed by plugin");
+            tracing::warn!(key = %key.notation(), plugin = %plugin, shadowed = %owner, "keymap shadowed by plugin");
         }
         SetOutcome::Taken(owner) => {
-            return Err(mlua::Error::runtime(format!("{lhs} {TAKEN_ERR} {owner}")));
+            return Err(mlua::Error::runtime(format!(
+                "{} {TAKEN_ERR} {owner}",
+                key.notation()
+            )));
         }
         SetOutcome::Stale => {
-            tracing::debug!(key = %lhs, plugin = %plugin, "keymap dropped: plugin unloaded");
+            tracing::debug!(key = %key.notation(), plugin = %plugin, "keymap dropped: plugin unloaded");
         }
     }
     publish_keymap_snapshot(lua);
     Ok(())
+}
+
+/// Binds the key a command runs on, in both modes, for `maki.api.register_command`'s
+/// `key`: the binding and the command are one thing, so the key that runs the
+/// command is the key the palette shows and `/help` lists. The handler runs
+/// with no arguments, the way a command picked without any is.
+pub(crate) fn bind_command_key(
+    lua: &Lua,
+    plugin: &Arc<str>,
+    reach: &PluginReach,
+    key: Key,
+    command: &Arc<str>,
+    desc: &str,
+    handler: mlua::Function,
+) -> LuaResult<()> {
+    let callback = lua.create_async_function(move |lua, ()| {
+        let handler = handler.clone();
+        async move {
+            let opts = lua.create_table()?;
+            opts.set("args", "")?;
+            opts.set("fargs", lua.create_sequence_from(Vec::<String>::new())?)?;
+            handler.call_async::<()>(opts).await
+        }
+    })?;
+    bind(
+        lua,
+        plugin,
+        reach.permissions().clone(),
+        key,
+        &[InputMode::Normal, InputMode::Insert],
+        SetOpts {
+            desc: desc.to_string(),
+            command: Some(Arc::clone(command)),
+            ..Default::default()
+        },
+        callback,
+    )
 }
 
 /// Remove your plugin's binding for {lhs} in {mode}, like `vim.keymap.del`.
