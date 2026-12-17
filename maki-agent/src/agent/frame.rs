@@ -228,6 +228,17 @@ impl LiveFrame {
     /// Takes the MCP part from the stored frame, not the live servers. Which
     /// servers are up by now is just timing, and the model already saw the old
     /// list.
+    /// The tools in hand are already the wire, as when a caller seeds a
+    /// request the origin sent. Nothing is appended.
+    pub(crate) fn as_sent(tools: RequestTools, model: &Model) -> Self {
+        let wire = Arc::new(tools.definitions().clone());
+        Self {
+            tools,
+            wire,
+            model: model.spec(),
+        }
+    }
+
     pub(crate) fn restore(tools: RequestTools, stored: &StoredFrame, model: &Model) -> Self {
         let mut wire = tools.definitions().clone();
         if let Some(entries) = wire.as_array_mut() {
@@ -295,6 +306,15 @@ pub(crate) fn fit_frame(
     model: &Model,
 ) -> FrameFit {
     let fingerprint = fingerprint(&context, mcp, model);
+    // A seed brings the tools and messages it was fitted for, so only the
+    // system prompt can drift. The fingerprint is bookkeeping; take this
+    // run's.
+    if let Some(mut frame) = history.take_seeded_frame(&context.system, model) {
+        frame.fingerprint = fingerprint;
+        let live = LiveFrame::as_sent(context.tools, model);
+        history.set_frame(frame, live);
+        return FrameFit::Kept;
+    }
     match history
         .frame()
         .filter(|frame| frame.prefix().is_some())

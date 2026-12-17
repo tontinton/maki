@@ -9,7 +9,7 @@ use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionTools, TitleSource, next_epoch};
 use serde_json::Value;
 use strum::Display;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::frame::LiveFrame;
 use crate::InputSource;
@@ -139,6 +139,9 @@ pub struct History {
     /// because messages only make sense under the prefix they were sent with,
     /// and every frontend already keeps a `History` for the whole session.
     live: Option<LiveFrame>,
+    /// A frame a trusted seed brought, still to be checked against the first
+    /// request's prefix. Only then can its messages keep their thinking.
+    seeded_frame: bool,
 }
 
 impl History {
@@ -148,6 +151,7 @@ impl History {
             mirror: None,
             unsaved: false,
             live: None,
+            seeded_frame: false,
         }
     }
 
@@ -155,6 +159,37 @@ impl History {
     pub fn with_frame(mut self, frame: Option<Arc<StoredFrame>>) -> Self {
         self.snapshot.frame = frame;
         self
+    }
+
+    /// A frame from a session export. Unlike [`Self::with_frame`], the first
+    /// fit may keep it when its prefix and model match, so the messages keep
+    /// their thinking.
+    pub fn with_seeded_frame(mut self, frame: Option<Arc<StoredFrame>>) -> Self {
+        self.seeded_frame = frame.is_some();
+        self.with_frame(frame)
+    }
+
+    /// The seeded frame, taken once and only when its prefix is the system
+    /// prompt this run would send. A mismatch leaves the usual rebuild path
+    /// in charge.
+    pub(crate) fn take_seeded_frame(&mut self, system: &str, model: &Model) -> Option<StoredFrame> {
+        if !self.seeded_frame {
+            return None;
+        }
+        self.seeded_frame = false;
+        let frame = self.snapshot.frame.as_deref()?;
+        let told = self.told().and_then(|told| told.prompt);
+        let same_model = frame
+            .facts
+            .as_ref()
+            .into_iter()
+            .chain(told.as_ref())
+            .any(|facts| facts.model == model.spec());
+        let fits = frame.prefix() == Some(system) && same_model;
+        if !fits {
+            debug!(%system, model = %model.spec(), "dropped a seeded frame");
+        }
+        fits.then(|| StoredFrame::clone(frame))
     }
 
     pub fn frame(&self) -> Option<&Arc<StoredFrame>> {
@@ -607,6 +642,57 @@ mod tests {
     const GO: &str = "go";
     const SIGNATURE: &str = "sig";
     const UNKNOWN_BLOCK_TYPE: &str = "server_tool_use";
+
+    #[test]
+    fn a_seeded_frame_is_taken_once_and_only_for_its_prefix() {
+        let model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+        let facts = maki_storage::frame::PromptFacts {
+            model: model.spec(),
+            ..Default::default()
+        };
+        let frame = StoredFrame::new("sys".into(), "fp".into(), Some(facts), Vec::new());
+        let mut history = History::new(Vec::new()).with_seeded_frame(Some(Arc::new(frame.clone())));
+        assert!(history.take_seeded_frame("other", &model).is_none());
+        assert!(
+            history.take_seeded_frame("sys", &model).is_none(),
+            "a failed check still consumes the seed"
+        );
+
+        let mut history = History::new(Vec::new()).with_seeded_frame(Some(Arc::new(frame)));
+        assert_eq!(
+            history.take_seeded_frame("sys", &model).unwrap().prefix(),
+            Some("sys")
+        );
+        assert!(history.take_seeded_frame("sys", &model).is_none());
+    }
+
+    #[test]
+    fn a_seeded_frame_follows_a_model_switch_told_in_the_transcript() {
+        let old = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+        let new = Model::from_spec("anthropic/claude-opus-5").unwrap();
+        let facts = maki_storage::frame::PromptFacts {
+            model: old.spec(),
+            ..Default::default()
+        };
+        let frame = StoredFrame::new("sys".into(), "fp".into(), Some(facts), Vec::new());
+        let update = Message::context_update(
+            "model changed".into(),
+            maki_storage::frame::FactsUpdate {
+                model: Some(new.spec()),
+                ..Default::default()
+            },
+        );
+        let mut history = History::new(vec![update]).with_seeded_frame(Some(Arc::new(frame)));
+        assert!(history.take_seeded_frame("sys", &new).is_some());
+    }
+
+    #[test]
+    fn a_factless_seeded_frame_is_dropped() {
+        let model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+        let frame = StoredFrame::new("sys".into(), "fp".into(), None, Vec::new());
+        let mut history = History::new(Vec::new()).with_seeded_frame(Some(Arc::new(frame)));
+        assert!(history.take_seeded_frame("sys", &model).is_none());
+    }
 
     #[track_caller]
     fn assert_ends_with_cancel_marker(history: &History) {

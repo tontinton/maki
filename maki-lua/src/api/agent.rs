@@ -23,7 +23,7 @@ use maki_agent::{
     CallScope, Delivery, DoneReason, EMPTY_RESPONSE_MARKER, EndReason, Envelope, EventSender,
     EventStreamGuard, History, InputSource, McpSession, RunContext, RunContextBuilder, RunLedger,
     RunTotals, SessionControl, SessionEvents, SessionMailbox, SessionStub, SubagentInfo, TaskHome,
-    ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream, run_turns,
+    ToolDoneEvent, Transcript, TurnHost, UNAVAILABLE_RESULT, event_stream, run_turns,
 };
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
 use maki_providers::model::ModelTier;
@@ -33,6 +33,7 @@ use maki_providers::{
     AgentError, ContentBlock, ContextGauge, Message, Model, RequestOptions, Role, ThinkingConfig,
     add_cost,
 };
+use maki_storage::frame::StoredFrame;
 use maki_storage::id::MakiId;
 use maki_storage::now_epoch;
 use maki_storage::sessions::StoredThinking;
@@ -44,11 +45,11 @@ use serde_json::Value as JsonValue;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::spawn_blocking;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::api::card::{Card, Ending, Painter, SessionActivity, View, owed_paints};
 use crate::api::model::stale_tier_err;
-use crate::api::session::{not_live, required_session};
+use crate::api::session::{messages_json, not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::command::UiAction;
@@ -157,6 +158,42 @@ fn session_opts(
         ..parent
     }
     .clamped(model)
+}
+
+/// The `messages` option is an export document's list. It parses through
+/// [`Transcript`] so a broken list is refused with the same error a resume
+/// gives, and an open tool call at its end is closed before the first request.
+async fn seed_messages(
+    lua: &Lua,
+    messages: Option<Table>,
+) -> LuaResult<Result<Vec<Message>, String>> {
+    let Some(messages) = messages else {
+        return Ok(Ok(Vec::new()));
+    };
+    let json = match messages_json(lua, &messages).await? {
+        Ok(json) => json,
+        Err(e) => return Ok(Err(e)),
+    };
+    spawn_blocking(move || {
+        serde_json::from_value::<Transcript>(serde_json::json!({ "messages": json }))
+            .map_err(|e| e.to_string())
+            .and_then(|transcript| transcript.into_seeded_messages().map_err(|e| e.to_string()))
+    })
+    .await
+    .map_err(mlua::Error::external)
+}
+
+/// A frame from an export, parsed off the Lua thread. The caller passes it
+/// back unchanged, so the frame it describes is the prefix the messages were
+/// sent under.
+fn seed_frame(lua: &Lua, frame: Option<Table>) -> LuaResult<Result<Option<StoredFrame>, String>> {
+    let Some(frame) = frame else {
+        return Ok(Ok(None));
+    };
+    let json = lua_to_json(lua, &LuaValue::Table(frame))?;
+    Ok(serde_json::from_value::<StoredFrame>(json)
+        .map(Some)
+        .map_err(|e| format!("frame: {e}")))
 }
 
 /// The ctx-less form borrows a live chat session's settings by id. We copy
@@ -1020,8 +1057,17 @@ async fn dispatch_child(
 ///   `scope` (string?) - only without a ctx: `"task"` (default) or
 ///     `"session"`, see above.
 ///   `model_spec` (string?) - model spec string to use instead of the parent model.
-///   `system` (string?) - system prompt. Defaults to empty.
+///   `system` (string?) - system prompt. Defaults to the seeded frame's
+///     prefix, else empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
+///   `messages` (table?) - history to start from, as `maki.session.export`
+///     returns it, repaired like a resume. Pass that document's `system`,
+///     `tools` and `thinking` too to reuse its cache prefix.
+///   `frame` (table?) - that document's `frame`, with the same export's
+///     `tools`. It keeps the prompt frame and its signed thinking. A stored
+///     export has no `tools`, so it cannot keep the frame; without it a
+///     fresh frame rebuilds and drops the signatures. Extra `local_tools` or
+///     `mcp = true` add tools to the wire and drop the frame.
 ///   `local_tools` (table?) - map of `name -> spec` for Lua-backed tools. Each spec
 ///     requires `description` (string), `input_schema` (table), and
 ///     `handler` (function). The handler receives the input table and must return
@@ -1095,6 +1141,16 @@ async fn session(
     };
     let fast: Option<bool> = opts.opt("fast")?;
     let mcp_enabled: bool = opts.opt::<bool>("mcp")?.unwrap_or(false);
+    let messages_tbl: Option<Table> = opts.opt("messages")?;
+    let messages = match seed_messages(&lua, messages_tbl).await? {
+        Ok(messages) => messages,
+        Err(e) => return Ok(err_pair(e)),
+    };
+    let seeded_frame = match seed_frame(&lua, opts.opt("frame")?)? {
+        Ok(frame) => frame,
+        Err(e) => return Ok(err_pair(e)),
+    };
+    let tools_given = tools_val.is_some();
 
     let (model, provider): (Model, Arc<dyn provider::Provider>) = if let Some(ref spec) = model_spec
     {
@@ -1120,6 +1176,31 @@ async fn session(
         },
         None => vec![],
     };
+    let names: HashSet<&str> = tools_json
+        .iter()
+        .filter_map(|def| def["name"].as_str())
+        .collect();
+    let seeded_frame = seeded_frame.filter(|frame| {
+        let keep = tools_given
+            && local_tools_tbl.is_none()
+            && !mcp_enabled
+            && frame.mcp_tools.iter().all(|def| {
+                def["name"]
+                    .as_str()
+                    .is_some_and(|name| names.contains(name))
+            });
+        if !keep {
+            debug!(
+                name = %model.spec(),
+                "a seeded frame needs the export's tools, no local tools or MCP"
+            );
+        }
+        keep
+    });
+    let seeded_system = seeded_frame
+        .as_ref()
+        .and_then(|frame| frame.prefix())
+        .map(str::to_owned);
     let reaches_mcp = mcp_enabled && agent_ctx.mcp.is_some();
     try_pair!(delegated_reach(
         &lua,
@@ -1329,7 +1410,7 @@ async fn session(
     // the caller left out is also a name this session cannot dispatch or bind
     // inside its sandbox.
     let tools = RequestTools::assembled(JsonValue::Array(tools_json), &agent_ctx.config, &model);
-    let system = system.unwrap_or_default();
+    let system = system.or(seeded_system).unwrap_or_default();
     let context: RunContextBuilder =
         Arc::new(move |_, _| Box::pin(ready(RunContext::fixed(system.clone(), tools.clone()))));
 
@@ -1368,7 +1449,8 @@ async fn session(
             .as_ref()
             .filter(|_| mcp_enabled)
             .map(McpSession::fresh),
-        history: History::new(Vec::new())
+        history: History::new(messages)
+            .with_seeded_frame(seeded_frame.map(Arc::new))
             .with_mirror(Arc::clone(cancellation.control.transcript())),
         gauge: ContextGauge::default(),
         loaded_instructions: LoadedInstructions::new(),
@@ -1951,9 +2033,11 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// kept across calls, so you can have a multi-turn conversation.
 ///
 /// The returned table has fields: `text` (string), `duration_ms` (integer),
-/// `input_tokens` (integer), `output_tokens` (integer). `text` is an empty
-/// string when the subagent produced no text block (e.g. it only called
-/// tools).
+/// `input_tokens` (integer), `output_tokens` (integer),
+/// `cache_read_input_tokens` (integer) and `cache_creation_input_tokens`
+/// (integer). `input_tokens` counts every input token, cached ones included.
+/// `text` is an empty string when the subagent produced no text block (e.g.
+/// it only called tools).
 ///
 /// A tool call the user moves to the background (Ctrl+B in the session's tab)
 /// keeps the prompt waiting. When the call finishes, the subagent gets its
@@ -2148,6 +2232,8 @@ async fn prompt(
     tbl.set("duration_ms", control.opened().elapsed().as_millis() as u64)?;
     tbl.set("input_tokens", usage.total_input())?;
     tbl.set("output_tokens", usage.output)?;
+    tbl.set("cache_read_input_tokens", usage.cache_read)?;
+    tbl.set("cache_creation_input_tokens", usage.cache_creation)?;
     Ok((Some(tbl), None))
 }
 
@@ -2274,9 +2360,12 @@ fn call_local_tool(
 
 #[cfg(test)]
 mod tests {
+    use arc_swap::ArcSwap;
     use futures::FutureExt;
     use futures::future::select;
+    use maki_agent::agent::{HistorySnapshot, SharedHeader, SharedMessages, publish_live_session};
     use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
+    use maki_agent::session::StoredSession;
     use maki_agent::tools::test_support::{mock_tool, stub_ctx_with, stub_seed};
     use maki_agent::tools::{ToolAudience, ToolSource};
     use maki_agent::{
@@ -2290,8 +2379,9 @@ mod tests {
         AgentError, ContentBlock, Message, ModelInfo, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
     };
+    use maki_storage::frame::{PromptFacts, StoredFrame};
     use maki_storage::id::SessionRef;
-    use maki_storage::sessions::Effort;
+    use maki_storage::sessions::{Effort, SessionTools};
     use mlua::AnyUserData;
     use serde_json::json;
     use std::iter;
@@ -2304,11 +2394,14 @@ mod tests {
     use super::*;
     use crate::api::card::{CANCELLED, RUNNING, STYLE_TOOL, TEXT_INDENT};
     use crate::api::task::create_task_table;
+    use crate::api::util::convert::json_to_lua_exact;
     use crate::background::{NO_RUNNING_SUBAGENT, NONE_RUNNING};
     use crate::runtime::{TaskCell, TaskScope};
 
     const PLUGIN: &str = "monitor";
     const SESSION_PROMPT: &str = "work until closed";
+    const SEED_SYSTEM: &str = "answer from the transcript";
+    const SEED_SIGNATURE: &str = "bound-to-the-origin";
     const PARTIAL_TEXT: &str = "partial response";
     const TOOL_OUTPUT: &str = "auth lives in src/auth.rs";
     const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2409,20 +2502,470 @@ mod tests {
         }
     }
 
-    async fn native_session(lua: &Lua, ctx: &ToolContext) -> AnyUserData {
+    async fn open_native_session(
+        lua: &Lua,
+        ctx: &ToolContext,
+        opts: Option<Table>,
+    ) -> (Option<AnyUserData>, Option<String>) {
         lua.set_app_data(Arc::clone(ToolRegistry::global_arc()));
         let ctx = lua.create_userdata(LuaCtx::handler(ctx)).unwrap();
-        let (session, error) = session(
+        session(
             lua.clone(),
             Arc::from(PLUGIN),
             PluginPermissions::trusted(),
             LuaEither::Left(ctx.borrow().unwrap()),
-            Some(lua.create_table().unwrap()),
+            opts,
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn native_session(lua: &Lua, ctx: &ToolContext) -> AnyUserData {
+        let (session, error) =
+            open_native_session(lua, ctx, Some(lua.create_table().unwrap())).await;
         assert!(error.is_none(), "{error:?}");
         session.unwrap()
+    }
+
+    #[tokio::test]
+    async fn messages_option_seeds_the_history_and_closes_a_dangling_call() {
+        let lua = Lua::new();
+        let (ctx, mut requests) = scripted_ctx();
+        let opts = lua.create_table().unwrap();
+        let messages: Table = lua
+            .load(
+                r#"return {
+                    { role = "user", content = { { type = "text", text = "earlier decision" } } },
+                    { role = "assistant", content = {
+                        { type = "tool_use", id = "t1", name = "read", input = { file = "src/lib.rs" } },
+                    } },
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        opts.set("messages", messages).unwrap();
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+        assert!(error.is_none(), "{error:?}");
+        let session = session.unwrap();
+
+        let _ = prompt_text(&lua, &session).await;
+        let sent = requests.recv().await.unwrap();
+        assert_eq!(texts(&sent.messages), ["earlier decision", SESSION_PROMPT]);
+        assert_eq!(
+            sent.messages[1].content,
+            [ContentBlock::tool_use(
+                "t1",
+                "read",
+                json!({ "file": "src/lib.rs" })
+            )]
+        );
+        assert_eq!(
+            sent.messages[2].content,
+            [ContentBlock::tool_result("t1", UNAVAILABLE_RESULT, true)]
+        );
+    }
+
+    /// The Phase 0 measurement: a subagent seeded from an export asks the
+    /// provider for the same `system`, `tools` and messages `/btw` would.
+    #[tokio::test]
+    async fn seeded_session_repeats_the_exported_request_prefix() {
+        const EARLIER: &str = "we picked sqlite";
+
+        let lua = Lua::new();
+        let grants = PluginPermissions::trusted();
+        let table = crate::api::session::create_session_table(
+            &lua,
+            None,
+            &grants,
+            grants.clone(),
+            Arc::from(PLUGIN),
+        )
+        .unwrap();
+        lua.globals().set("session", table).unwrap();
+        let (ctx, mut requests) = scripted_ctx();
+        let id = MakiId::generate();
+        let mut snapshot = HistorySnapshot::new(vec![
+            Message::user(EARLIER.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use("t1", "read", json!({}))],
+                ..Default::default()
+            },
+        ]);
+        snapshot.frame = Some(Arc::new(StoredFrame::new(
+            SEED_SYSTEM.into(),
+            String::new(),
+            None,
+            Vec::new(),
+        )));
+        let wire = json!([{ "name": "read" }]);
+        snapshot.tools = Some(SessionTools {
+            model: ctx.model.spec(),
+            wire: Arc::new(wire.clone()),
+        });
+        let header: SharedHeader = Arc::new(ArcSwap::from_pointee(
+            maki_agent::session::SessionHeader::of(&StoredSession::new(
+                &ctx.model.spec(),
+                "/origin",
+            )),
+        ));
+        let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(snapshot));
+        publish_live_session(id, &mirror, &header);
+
+        let doc: Table = lua
+            .load(format!(
+                "return assert(session.export({{ session = '{id}' }}))"
+            ))
+            .eval_async()
+            .await
+            .unwrap();
+        let opts = lua.create_table().unwrap();
+        for key in ["messages", "system", "tools"] {
+            opts.set(key, doc.get::<mlua::Value>(key).unwrap()).unwrap();
+        }
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+        assert!(error.is_none(), "{error:?}");
+        let session = session.unwrap();
+
+        let _ = prompt_text(&lua, &session).await;
+        let sent = requests.recv().await.unwrap();
+        assert_eq!(sent.system, SEED_SYSTEM);
+        assert_eq!(sent.tools, wire);
+        assert_eq!(texts(&sent.messages), [EARLIER, SESSION_PROMPT]);
+        assert_eq!(
+            sent.messages[2].content,
+            [ContentBlock::tool_result("t1", UNAVAILABLE_RESULT, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seeded_frame_does_not_duplicate_the_exported_mcp_tools() {
+        let lua = Lua::new();
+        let (ctx, mut requests) = scripted_ctx();
+        let opts = lua.create_table().unwrap();
+        opts.set("messages", thinking_messages(&lua)).unwrap();
+        let wire = json!([{ "name": "read" }, { "name": "mcp_tool" }]);
+        opts.set("tools", json_to_lua_exact(&lua, &wire).unwrap())
+            .unwrap();
+        let facts = PromptFacts {
+            model: ctx.model.spec(),
+            ..Default::default()
+        };
+        let frame = StoredFrame::new(
+            SEED_SYSTEM.into(),
+            String::new(),
+            Some(facts),
+            vec![json!({ "name": "mcp_tool" })],
+        );
+        let frame = serde_json::to_value(&frame).unwrap();
+        opts.set("frame", json_to_lua_exact(&lua, &frame).unwrap())
+            .unwrap();
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+        assert!(error.is_none(), "{error:?}");
+        let session = session.unwrap();
+
+        let _ = prompt_text(&lua, &session).await;
+        let sent = requests.recv().await.unwrap();
+        let names: Vec<&str> = sent
+            .tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|def| def["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "mcp_tool"]);
+    }
+
+    #[tokio::test]
+    async fn a_frame_without_its_mcp_tools_in_the_wire_is_dropped() {
+        let lua = Lua::new();
+        let (ctx, mut requests) = scripted_ctx();
+        let opts = lua.create_table().unwrap();
+        opts.set("messages", thinking_messages(&lua)).unwrap();
+        opts.set(
+            "tools",
+            json_to_lua_exact(&lua, &json!([{ "name": "read" }])).unwrap(),
+        )
+        .unwrap();
+        opts.set("system", SEED_SYSTEM).unwrap();
+        let facts = PromptFacts {
+            model: ctx.model.spec(),
+            ..Default::default()
+        };
+        let frame = StoredFrame::new(
+            SEED_SYSTEM.into(),
+            String::new(),
+            Some(facts),
+            vec![json!({ "name": "mcp_tool" })],
+        );
+        let frame = serde_json::to_value(&frame).unwrap();
+        opts.set("frame", json_to_lua_exact(&lua, &frame).unwrap())
+            .unwrap();
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+        assert!(error.is_none(), "{error:?}");
+        let session = session.unwrap();
+
+        let _ = prompt_text(&lua, &session).await;
+        let sent = requests.recv().await.unwrap();
+        assert!(matches!(
+            sent.messages[1].content[0],
+            ContentBlock::Thinking {
+                signature: None,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_frame_from_another_model_is_dropped() {
+        let lua = Lua::new();
+        let (ctx, mut requests) = scripted_ctx();
+        let opts = lua.create_table().unwrap();
+        opts.set("messages", thinking_messages(&lua)).unwrap();
+        opts.set(
+            "tools",
+            json_to_lua_exact(&lua, &json!([{ "name": "read" }])).unwrap(),
+        )
+        .unwrap();
+        let facts = PromptFacts {
+            model: "anthropic/other-model".into(),
+            ..Default::default()
+        };
+        let frame = StoredFrame::new(SEED_SYSTEM.into(), String::new(), Some(facts), Vec::new());
+        let frame = serde_json::to_value(&frame).unwrap();
+        opts.set("frame", json_to_lua_exact(&lua, &frame).unwrap())
+            .unwrap();
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+        assert!(error.is_none(), "{error:?}");
+        let session = session.unwrap();
+
+        let _ = prompt_text(&lua, &session).await;
+        let sent = requests.recv().await.unwrap();
+        assert!(matches!(
+            sent.messages[1].content[0],
+            ContentBlock::Thinking {
+                signature: None,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_seeded_frame_survives_the_second_turn() {
+        let lua = Lua::new();
+        let (ctx, mut requests) = scripted_ctx();
+        let opts = lua.create_table().unwrap();
+        opts.set("messages", thinking_messages(&lua)).unwrap();
+        opts.set(
+            "tools",
+            json_to_lua_exact(&lua, &json!([{ "name": "read" }])).unwrap(),
+        )
+        .unwrap();
+        let facts = PromptFacts {
+            model: ctx.model.spec(),
+            ..Default::default()
+        };
+        let frame = StoredFrame::new(SEED_SYSTEM.into(), String::new(), Some(facts), Vec::new());
+        let frame = serde_json::to_value(&frame).unwrap();
+        opts.set("frame", json_to_lua_exact(&lua, &frame).unwrap())
+            .unwrap();
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+        assert!(error.is_none(), "{error:?}");
+        let session = session.unwrap();
+
+        let _ = prompt_text(&lua, &session).await;
+        let first = requests.recv().await.unwrap();
+        let _ = prompt_text(&lua, &session).await;
+        let second = requests.recv().await.unwrap();
+        for sent in [first, second] {
+            assert_eq!(
+                sent.messages[1].content[0],
+                ContentBlock::Thinking {
+                    thinking: "reasoned".into(),
+                    signature: Some(SEED_SIGNATURE.into()),
+                    reasoning_id: None,
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_frame_is_an_error_pair() {
+        let lua = Lua::new();
+        let ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let opts = lua.create_table().unwrap();
+        opts.set(
+            "frame",
+            lua.load("return { system = 'x' }").eval::<Table>().unwrap(),
+        )
+        .unwrap();
+
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+
+        assert!(session.is_none());
+        assert!(error.unwrap().contains("frame:"));
+    }
+
+    fn thinking_messages(lua: &Lua) -> Table {
+        lua.load(
+            r#"return {
+                { role = "user", content = { { type = "text", text = "earlier" } } },
+                { role = "assistant", content = {
+                    { type = "thinking", thinking = "reasoned", signature = "bound-to-the-origin" },
+                    { type = "text", text = "answer" },
+                } },
+            }"#,
+        )
+        .eval()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn extra_tools_drop_the_seeded_frame() {
+        for extra in [
+            "mcp = true",
+            "local_tools = { extra = { description = 'x', input_schema = { type = 'object' }, \
+             handler = function() return 'x' end } }",
+        ] {
+            let lua = Lua::new();
+            let (ctx, mut requests) = scripted_ctx();
+            let opts = lua.create_table().unwrap();
+            opts.set("messages", thinking_messages(&lua)).unwrap();
+            opts.set(
+                "tools",
+                json_to_lua_exact(&lua, &json!([{ "name": "read" }])).unwrap(),
+            )
+            .unwrap();
+            let facts = PromptFacts {
+                model: ctx.model.spec(),
+                ..Default::default()
+            };
+            let frame =
+                StoredFrame::new(SEED_SYSTEM.into(), String::new(), Some(facts), Vec::new());
+            let frame = serde_json::to_value(&frame).unwrap();
+            opts.set("frame", json_to_lua_exact(&lua, &frame).unwrap())
+                .unwrap();
+            let extra_tbl: Table = lua.load(format!("return {{ {extra} }}")).eval().unwrap();
+            for pair in extra_tbl.pairs::<LuaValue, LuaValue>() {
+                let (key, value) = pair.unwrap();
+                opts.set(key, value).unwrap();
+            }
+            let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+            assert!(error.is_none(), "{error:?}");
+            let session = session.unwrap();
+
+            let _ = prompt_text(&lua, &session).await;
+            let sent = requests.recv().await.unwrap();
+            assert!(
+                matches!(
+                    sent.messages[1].content[0],
+                    ContentBlock::Thinking {
+                        signature: None,
+                        ..
+                    }
+                ),
+                "{extra} kept the frame"
+            );
+        }
+    }
+
+    #[test_case(false, true, Some(SEED_SYSTEM), None ; "without_frame_drops_it")]
+    #[test_case(true, true, None, Some(SEED_SIGNATURE) ; "with_frame_keeps_it")]
+    #[test_case(true, false, Some(SEED_SYSTEM), None ; "frame_without_tools_is_ignored")]
+    #[test_case(true, true, Some("another prompt"), None ; "a_different_system_drops_the_frame")]
+    #[tokio::test]
+    async fn frame_option_keeps_signed_thinking(
+        seed_frame: bool,
+        seed_tools: bool,
+        system: Option<&str>,
+        signature: Option<&str>,
+    ) {
+        let lua = Lua::new();
+        let (ctx, mut requests) = scripted_ctx();
+        let opts = lua.create_table().unwrap();
+        opts.set("messages", thinking_messages(&lua)).unwrap();
+        let wire = json!([{ "name": "read" }]);
+        if seed_tools {
+            opts.set("tools", json_to_lua_exact(&lua, &wire).unwrap())
+                .unwrap();
+        }
+        if seed_frame {
+            let facts = PromptFacts {
+                model: ctx.model.spec(),
+                ..Default::default()
+            };
+            let frame =
+                StoredFrame::new(SEED_SYSTEM.into(), String::new(), Some(facts), Vec::new());
+            let frame = serde_json::to_value(&frame).unwrap();
+            opts.set("frame", json_to_lua_exact(&lua, &frame).unwrap())
+                .unwrap();
+        }
+        if let Some(system) = system {
+            opts.set("system", system).unwrap();
+        }
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+        assert!(error.is_none(), "{error:?}");
+        let session = session.unwrap();
+
+        let _ = prompt_text(&lua, &session).await;
+        let sent = requests.recv().await.unwrap();
+        assert_eq!(sent.system, system.unwrap_or(SEED_SYSTEM));
+        if seed_tools {
+            assert_eq!(sent.tools, wire);
+        }
+        assert_eq!(
+            sent.messages[1].content[0],
+            ContentBlock::Thinking {
+                thinking: "reasoned".into(),
+                signature: signature.map(Into::into),
+                reasoning_id: None,
+            }
+        );
+    }
+
+    #[test_case(r#"return { { role = "user", content = "not a list" } }"# ; "unreadable_content")]
+    #[test_case(r#"return {
+        { role = "assistant", content = { { type = "tool_use", id = "t1", name = "read", input = {} } } },
+        { role = "user", content = { { type = "text", text = "next" } } },
+    }"# ; "dangling_before_the_end")]
+    #[tokio::test]
+    async fn messages_option_refuses_a_malformed_list(source: &str) {
+        let lua = Lua::new();
+        let ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let opts = lua.create_table().unwrap();
+        let messages: Table = lua.load(source).eval().unwrap();
+        opts.set("messages", messages).unwrap();
+
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+
+        assert!(session.is_none());
+        assert!(error.unwrap().contains("messages[0]"));
+    }
+
+    #[tokio::test]
+    async fn messages_option_drops_an_orphaned_tool_result() {
+        let lua = Lua::new();
+        let (ctx, mut requests) = scripted_ctx();
+        let opts = lua.create_table().unwrap();
+        let messages: Table = lua
+            .load(
+                r#"return {
+                    { role = "user", content = {
+                        { type = "tool_result", tool_use_id = "ghost", content = "gone" },
+                    } },
+                    { role = "user", content = { { type = "text", text = "kept" } } },
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        opts.set("messages", messages).unwrap();
+        let (session, error) = open_native_session(&lua, &ctx, Some(opts)).await;
+        assert!(error.is_none(), "{error:?}");
+        let session = session.unwrap();
+
+        let _ = prompt_text(&lua, &session).await;
+        let sent = requests.recv().await.unwrap();
+        assert_eq!(texts(&sent.messages), ["kept", SESSION_PROMPT]);
     }
 
     #[test_case(false ; "close")]
