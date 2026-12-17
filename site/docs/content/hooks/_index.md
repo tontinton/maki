@@ -511,9 +511,10 @@ was passed to `prev`, never another layer's unsent edits.
 It returns `{ messages, summary, mode }`, where `messages` is the question
 `What did we do so far?` followed by the reply, and `mode` names the request
 that ran. It throws the provider error when the summary fails. A summary cut
-off at its output limit fails too, since it may end before the state the
-session goes on from. On an `overflow` it is returned anyway, because the
-session cannot go on with its old history.
+off at its output limit may end before the state the session goes on from, so
+maki asks once for a shorter one. If that is cut too, a `manual` compaction
+fails and any other returns it anyway, because the old history would only
+trigger the same compaction on the next prompt.
 
 The layer returns a table:
 

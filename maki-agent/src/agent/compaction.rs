@@ -70,8 +70,9 @@ const MAX_RESERVED_PERCENT: u32 = 50;
 /// build log to Lua for every result of a long session would cost more than
 /// the layer saves. `bytes` still tells the full size.
 const PREPARE_TEXT_MAX: usize = 4 * 1024;
-/// Overflow pruning and the empty summary retry share this budget.
+/// Overflow pruning and the empty and cut summary retries share this budget.
 const MAX_SUMMARY_ATTEMPTS: u32 = 3;
+const SHORTER_SUMMARY: &str = "\n\nYour last summary ran past its output limit. Write a shorter one and keep where the work stands now.";
 
 pub(super) const FIELD_SKIP: &str = "skip";
 const FIELD_REASON: &str = "reason";
@@ -398,8 +399,7 @@ impl Landed {
 struct Replaced<'a> {
     history: &'a History,
     summarized: usize,
-    /// The live prefix just overflowed, so no fork may extend it.
-    overflow: bool,
+    reason: CompactReason,
 }
 
 impl Replaced<'_> {
@@ -457,7 +457,7 @@ pub(super) async fn compact_history(
     let replaced = Replaced {
         history,
         summarized,
-        overflow: steer.reason == CompactReason::Overflow,
+        reason: steer.reason,
     };
     let chosen = summarizer.produce(job, calls, &replaced).await?;
     let duration = started.elapsed();
@@ -714,9 +714,11 @@ enum Route<'a> {
     /// The summary model, under the layer's system or maki's own.
     Summary {
         system: &'a str,
-        /// The session overflowed, so a summary cut at its output limit lands:
-        /// keeping the history would overflow the next request again.
-        overflow: bool,
+        /// A summary still cut after the shorter retry lands, unless it came
+        /// from `/compact`, where the user sees the failure. Failing would keep
+        /// the history over the threshold, so every next prompt would pay for
+        /// the same cut summary again.
+        lands_cut: bool,
     },
     /// The session's next turn on its live prefix, which a warm prompt cache
     /// holds.
@@ -861,7 +863,7 @@ impl Summarizer<'_> {
         }
         let route = Route::Summary {
             system: inputs.system.as_deref().unwrap_or(FALLBACK_SYSTEM),
-            overflow: replaced.overflow,
+            lands_cut: replaced.reason != CompactReason::Manual,
         };
         self.host_summary(read, &prompt, &route).await
     }
@@ -882,7 +884,7 @@ impl Summarizer<'_> {
             info!(why, "summarizing instead of forking");
             None
         };
-        if replaced.overflow {
+        if replaced.reason == CompactReason::Overflow {
             return refused("the live prefix just overflowed");
         }
         let Some(live) = replaced.history.sent_prefix(model) else {
@@ -925,8 +927,8 @@ impl Summarizer<'_> {
         self.request(route, messages).await
     }
 
-    /// A summary retries once on an empty answer and prunes a prompt that
-    /// left the answer no room. A fork does neither, never waits on a retry
+    /// A summary retries once on an empty or cut answer and prunes a prompt
+    /// that left the answer no room. A fork does neither, never waits on a retry
     /// and never shrinks its replayed budget: it has a summary to fall back
     /// on.
     async fn request(
@@ -935,12 +937,20 @@ impl Summarizer<'_> {
         mut messages: Vec<Message>,
     ) -> Result<Served, AgentError> {
         let summary_route = matches!(route, Route::Summary { .. });
-        let overflow = matches!(route, Route::Summary { overflow: true, .. });
+        let lands_cut = matches!(
+            route,
+            Route::Summary {
+                lands_cut: true,
+                ..
+            }
+        );
         let mut retried_empty = false;
+        let mut retried_cut = false;
         let mut attempt = 0;
 
         loop {
             let can_retry = attempt + 1 < MAX_SUMMARY_ATTEMPTS;
+            let retries_cut = summary_route && can_retry && !retried_cut;
             let request = self.stream_request(route, &messages);
             let (model, opts) = (request.model, request.opts);
             // Neither a rewrite of the transcript nor a fork is the session's
@@ -964,7 +974,7 @@ impl Summarizer<'_> {
                         answered,
                         model,
                         opts,
-                        overflow,
+                        lands_cut && !retries_cut,
                         can_retry,
                         self.event_tx,
                         self.hooks,
@@ -1000,6 +1010,16 @@ impl Summarizer<'_> {
                 SummaryFault::Empty if summary_route && can_retry && !retried_empty => {
                     retried_empty = true;
                     warn!(attempt, model = %model.id, "compaction returned no summary text, retrying");
+                }
+                SummaryFault::Truncated if retries_cut => {
+                    retried_cut = true;
+                    warn!(attempt, model = %model.id, "compaction summary cut at its output limit, asking for a shorter one");
+                    if let Some(ContentBlock::Text { text }) = messages
+                        .last_mut()
+                        .and_then(|prompt| prompt.content.last_mut())
+                    {
+                        text.push_str(SHORTER_SUMMARY);
+                    }
                 }
                 fault => {
                     warn!(attempt, model = %model.id, ?fault, "compaction summary unusable");
@@ -1125,15 +1145,14 @@ fn rebuild_history(
 /// only: thinking and calls are signed for the request that made them, so
 /// they cannot travel into a new one.
 ///
-/// A summary cut at its output limit fails, unless the compaction is for an
-/// `overflow`, where a cut summary beats a session stuck overflowing. One cut
-/// at a squeezed budget is pruned and retried while {can_retry} holds, as
-/// pruning makes it room.
+/// A summary cut at its output limit fails unless `lands_cut`. One cut at a
+/// squeezed budget is pruned and retried while {can_retry} holds, as pruning
+/// makes it room.
 fn finish_compact(
     answered: Answered,
     model: &Model,
     opts: RequestOptions,
-    overflow: bool,
+    lands_cut: bool,
     can_retry: bool,
     event_tx: &EventSender,
     hooks: &AgentHooks<'_>,
@@ -1156,13 +1175,13 @@ fn finish_compact(
         Some(_) if cut && squeezed && can_retry => {
             Err(SummaryFault::NoRoom(AgentError::TruncatedSummary))
         }
-        Some(_) if cut && !overflow => Err(SummaryFault::Truncated),
+        Some(_) if cut && !lands_cut => Err(SummaryFault::Truncated),
         Some(summary) if cut => {
             warn!(
                 model = %model.id,
                 output_tokens = response.usage.output,
                 summary_len = summary.len(),
-                "overflow compaction summary cut at its output limit, landing it"
+                "compaction summary cut at its output limit, landing it anyway"
             );
             Ok(summary)
         }
@@ -3507,20 +3526,18 @@ mod tests {
         assert_eq!(texts(&history), [Some(SUMMARY_QUESTION), Some("response")]);
     }
 
-    /// A summary cut at its output limit may end before what the session
-    /// goes on from, so nothing lands, unless the session overflowed: kept,
-    /// its history would overflow the next request again. One cut at a
-    /// squeezed budget is pruned and retried first, and lands on the last
-    /// attempt. The mock holds exactly {attempts} responses, so one more
-    /// retry would panic.
-    #[test_case(CompactReason::Manual, None, 1, false ; "manual_fails")]
-    #[test_case(CompactReason::Auto, None, 1, false ; "auto_fails")]
-    #[test_case(CompactReason::Requested, None, 1, false ; "requested_fails")]
-    #[test_case(CompactReason::Overflow, None, 1, true ; "overflow_lands")]
+    /// A summary cut at the full budget is asked once for a shorter one, and
+    /// one cut at a squeezed budget is pruned instead. Still cut, it lands
+    /// unless the user typed `/compact`. The mock holds exactly {attempts}
+    /// responses, so one more retry would panic.
+    #[test_case(CompactReason::Manual, None, 2, false ; "manual_fails")]
+    #[test_case(CompactReason::Auto, None, 2, true ; "auto_lands")]
+    #[test_case(CompactReason::Requested, None, 2, true ; "requested_lands")]
+    #[test_case(CompactReason::Overflow, None, 2, true ; "overflow_lands")]
     #[test_case(CompactReason::Manual, Some(SUMMARY_OUTPUT_BUDGET), MAX_SUMMARY_ATTEMPTS, false ; "squeezed_manual_fails_after_its_retries")]
     #[test_case(CompactReason::Overflow, Some(SUMMARY_OUTPUT_BUDGET), MAX_SUMMARY_ATTEMPTS, true ; "squeezed_overflow_lands_on_the_last_attempt")]
     #[tokio::test]
-    async fn a_truncated_summary_lands_only_on_overflow(
+    async fn a_cut_summary_lands_unless_manual(
         reason: CompactReason,
         summary_window: Option<u32>,
         attempts: u32,
@@ -3553,7 +3570,15 @@ mod tests {
         )
         .await;
 
-        assert_eq!(provider.requests.lock().unwrap().len(), attempts as usize);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), attempts as usize);
+        let asked_shorter = requests
+            .last()
+            .unwrap()
+            .last()
+            .and_then(Message::first_text_content)
+            .is_some_and(|prompt| prompt.ends_with(SHORTER_SUMMARY));
+        assert_eq!(asked_shorter, summary_window.is_none());
         if lands {
             result.unwrap();
             assert_eq!(texts(&history), [Some(SUMMARY_QUESTION), Some("response")]);
@@ -3929,8 +3954,8 @@ mod tests {
 
     /// A summary cut at a budget the window squeezed did not fit, like an
     /// overflow, and is cured the same way, even compacting for an overflow.
-    /// Cut at the full budget it lands only then, see
-    /// `a_truncated_summary_lands_only_on_overflow`.
+    /// Cut at the full budget it is asked for a shorter one instead, see
+    /// `a_cut_summary_lands_unless_manual`.
     #[test_case(|| Err(overflow_error()), None ; "overflow")]
     #[test_case(|| Ok(text_response(StopReason::MaxTokens)), Some(SUMMARY_OUTPUT_BUDGET) ; "truncated_under_a_squeezed_budget")]
     #[tokio::test]
