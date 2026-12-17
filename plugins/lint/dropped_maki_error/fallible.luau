@@ -10,6 +10,8 @@ return {
   ["maki.agent.tools"] = true,
   ["maki.api.run_command"] = true,
   ["maki.base64.decode"] = true,
+  ["maki.fn.chanclose"] = true,
+  ["maki.fn.chansend"] = true,
   ["maki.fn.jobattach"] = true,
   ["maki.fn.jobfind"] = true,
   ["maki.fn.jobinfo"] = true,
