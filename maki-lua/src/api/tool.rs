@@ -186,6 +186,7 @@ impl DeclaredReach<PermissionScopeSpec> {
 }
 
 const NEEDS_BACKGROUND_KEY: &str = "needs_background";
+const PARALLEL_KEY: &str = "parallel";
 
 /// What a tool offers only to a session whose model can move a call to the
 /// background itself.
@@ -221,6 +222,7 @@ pub(crate) struct ToolMeta {
     pub(crate) schema: &'static ParamSchema,
     pub(crate) audience: ToolAudience,
     pub(crate) kind: Option<Arc<str>>,
+    pub(crate) parallel: bool,
     pub(crate) mutable_path_field: Option<Arc<str>>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) start_annotation: Option<StartAnnotation>,
@@ -354,6 +356,10 @@ impl Tool for LuaTool {
 
     fn tool_kind(&self) -> Option<&str> {
         self.meta.kind.as_deref()
+    }
+
+    fn parallel(&self) -> bool {
+        self.meta.parallel
     }
 
     fn examples(&self) -> Option<Value> {
@@ -820,6 +826,7 @@ fn register_prompt(
 ///                                state       (any)     Serializable state forwarded to restore.
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
+///   parallel        (boolean)  Whether a call may run at the same time as the calls next to it in the model's turn. Default: false, which runs the call alone and in the model's order, so the next call sees what it changed. Set it on a tool that only reads, or whose calls are meant to run side by side.
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
 ///   header          (function) Optional. Called before execution, returns a string or BufHandle for the one-line header.
 ///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
@@ -1771,6 +1778,7 @@ fn register_tool_from_lua(
         .get::<String>("kind")
         .ok()
         .map(|s| Arc::from(s.as_str()));
+    let parallel = spec_opt(spec, PARALLEL_KEY, "a boolean")?.unwrap_or(false);
     let audience = parse_audience(audiences, ToolAudience::default())?;
     let background_only = BackgroundOnly::from_spec(spec, &schema_val)?;
     let timeout = parse_timeout(spec)?;
@@ -1807,6 +1815,7 @@ fn register_tool_from_lua(
                 schema: param_schema,
                 audience,
                 kind,
+                parallel,
                 mutable_path_field,
                 timeout,
                 start_annotation,
@@ -2331,6 +2340,7 @@ mod tests {
                 schema,
                 audience: ToolAudience::default(),
                 kind: None,
+                parallel: false,
                 mutable_path_field: None,
                 timeout: Some(Duration::from_secs(60)),
                 start_annotation: None,

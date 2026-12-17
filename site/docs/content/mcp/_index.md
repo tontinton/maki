@@ -157,6 +157,10 @@ always_load = true
 
 Good for small servers you rely on every turn. On a big server it defeats the point: every definition is back in your context on every request.
 
+## Call order
+
+When the model issues several tool calls in one turn, Maki runs them in that order. MCP tools that their server marks with `readOnlyHint` run side by side. Every other MCP tool runs alone, so a call sees what the one before it changed. A server whose lookups feel slow in a turn is usually missing the hint.
+
 ## Tool results
 
 Text and embedded text resources reach the model as they are. An image in PNG, JPEG, GIF or WebP reaches it as an image, and the result text has an `[image]` line in its place. Other binary content, such as audio, leaves a line like `[audio/wav omitted]`.
