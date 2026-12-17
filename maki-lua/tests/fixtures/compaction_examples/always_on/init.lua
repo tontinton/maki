@@ -1,17 +1,15 @@
 local IDLE_MS = 4 * 60 * 1000
 local IDLE_MIN_TOKENS = 100000
 local KEEP_RECENT = 6
-local LOG_DAYS = 3
-local DAY = 24 * 60 * 60
-local idle, background = {}, {}
+local timers, requested = {}, {}
 
 maki.api.create_autocmd({ "TurnStart", "TurnEnd" }, {
   callback = function(ev)
     local sid = ev.data.session_id
-    if idle[sid] then idle[sid]:stop() end
+    if timers[sid] then timers[sid]:stop() end
     if ev.event ~= "TurnEnd" or ev.data.context_size < IDLE_MIN_TOKENS then return end
-    idle[sid] = maki.defer_fn(function()
-      background[sid] = maki.session.request_compact({ session = sid }) or nil
+    timers[sid] = maki.defer_fn(function()
+      requested[sid] = maki.session.request_compact({ session = sid }) or nil
     end, IDLE_MS)
   end,
 })
@@ -37,34 +35,19 @@ local function split_recent(msgs)
   return table.move(msgs, 1, cut - 1, 1, {}), table.move(msgs, cut, #msgs, 1, {})
 end
 
-local function read(dir, name)
-  return maki.fs.read(maki.fs.joinpath(dir, name)) or ""
-end
-
--- profile.md and notes.md are kept by the agent with the write tools.
--- The plugin owns the log: one file per day.
 maki.api.set_slot("agent.compact", function(prev, req, ctx)
   local sid = ctx.session_id
-  if ctx.task_id or req.reason ~= "requested" or not background[sid] then return prev(req, ctx) end
-  background[sid] = nil
-  local dir = assert(maki.session.data_dir({ session = sid }))
+  if ctx.task_id or req.reason ~= "requested" or not requested[sid] then return prev(req, ctx) end
+  requested[sid] = nil
   local older, recent = split_recent(req:messages())
   req.input = older
   local res = prev(req, ctx)
 
-  maki.fs.mkdir(maki.fs.joinpath(dir, "log"), { parents = true })
-  local today = os.date("!%Y-%m-%d")
-  maki.fs.append(maki.fs.joinpath(dir, "log", today .. ".md"),
-    "## " .. os.date("!%H:%M") .. "\n" .. res.summary .. "\n\n")
-  local log = {}
-  for k = LOG_DAYS - 1, 0, -1 do
-    table.insert(log, read(dir, "log/" .. os.date("!%Y-%m-%d", os.time() - k * DAY) .. ".md"))
-  end
-
+  local dir = assert(maki.session.data_dir({ session = sid }))
+  local profile = maki.fs.read(maki.fs.joinpath(dir, "profile.md")) or ""
   res.messages = {
-    hidden("About the user:\n" .. read(dir, "profile.md")),
-    hidden("Log:\n" .. table.concat(log)),
-    hidden("Notes on work in progress:\n" .. read(dir, "notes.md")),
+    hidden("About the user:\n" .. profile),
+    hidden("Earlier in this session:\n" .. res.summary),
   }
   table.move(recent, 1, #recent, #res.messages + 1, res.messages)
   return res

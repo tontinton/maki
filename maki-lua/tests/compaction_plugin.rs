@@ -73,13 +73,9 @@ const IDLE_CONTEXT_SIZE: u32 = 150_000;
 const QUIET_CONTEXT_SIZE: u32 = 50_000;
 const SMALL_REQUESTED: &str = "a session under the token floor requested a compaction";
 const PROFILE: &str = "Prefers short answers.";
-const NOTES: &str = "Parser rewrite half done.";
 const PROFILE_FILE: &str = "profile.md";
-const NOTES_FILE: &str = "notes.md";
-const LOG_DIR: &str = "log";
 const PROFILE_PREFIX: &str = "About the user:\n";
-const LOG_PREFIX: &str = "Log:\n";
-const NOTES_PREFIX: &str = "Notes on work in progress:\n";
+const EARLIER_PREFIX: &str = "Earlier in this session:\n";
 const TOOL: &str = "bash";
 /// The newest turn start within the example's six newest messages.
 const CUT: usize = 6;
@@ -125,8 +121,8 @@ const EXTENDS_PROMPT: &str = r#"req.prompt = req.prompt .. "\nBe brief."
 const LOGS_AFTER_PROMPT: &str = r#"req.prompt = "Summarize the work."
   maki.log.info(req.instructions)
   return prev(req, ctx)"#;
-/// Profile, log and notes lead the new window.
-const MEMORY_MESSAGES: usize = 3;
+/// Profile and summary lead the new window.
+const MEMORY_MESSAGES: usize = 2;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -400,7 +396,7 @@ fn an_outer_layers_instructions_reach_maki(edited: &str, expected: Option<&str>)
 /// The example places the instructions in its prompt itself, so maki finds
 /// them there and adds them nowhere else.
 #[test]
-fn prompts_example_replaces_the_prompts() {
+fn prompts_layer_replaces_the_prompts() {
     let (reg, _host) = layered(Outer::Fixture(PROMPTS));
 
     let Fired { answer, served, .. } = compact(
@@ -490,7 +486,7 @@ fn checkpoint_example_updates_the_previous_checkpoint(since: Vec<Message>) {
 /// author is whoever wrote `messages`.
 #[test_case(Outer::Nothing, None ; "builtin_only")]
 #[test_case(Outer::Source(LOGGING_LAYER), None ; "logging_pass_through")]
-#[test_case(Outer::Fixture(PROMPTS), Some(USER_PLUGIN) ; "example_1")]
+#[test_case(Outer::Fixture(PROMPTS), Some(USER_PLUGIN) ; "prompts_layer")]
 #[test_case(Outer::Source(RESUME_LAYER), None ; "resume_only")]
 fn credit_goes_to_the_layer_that_replaced_messages(outer: Outer, credited: Option<&str>) {
     let (reg, _host) = layered(outer);
@@ -676,7 +672,6 @@ fn always_on_example_compacts_an_idle_session_in_the_background() {
     let data = session_data_dir(state.path(), id).join(USER_PLUGIN);
     fs::create_dir_all(&data).unwrap();
     fs::write(data.join(PROFILE_FILE), PROFILE).unwrap();
-    fs::write(data.join(NOTES_FILE), NOTES).unwrap();
 
     let plugin = TempDir::new().unwrap();
     let source = fs::read_to_string(fixture(ALWAYS_ON).join(INIT)).unwrap();
@@ -739,21 +734,8 @@ fn always_on_example_compacts_an_idle_session_in_the_background() {
     let (memory, recent) = messages.split_at(MEMORY_MESSAGES);
     assert!(memory.iter().all(|m| m.display_text.as_deref() == Some("")));
     assert_eq!(text_of(&memory[0]), format!("{PROFILE_PREFIX}{PROFILE}"));
-    let log = text_of(&memory[1]);
-    assert!(
-        log.starts_with(LOG_PREFIX) && log.contains(SUMMARY),
-        "{log}"
-    );
-    assert_eq!(text_of(&memory[2]), format!("{NOTES_PREFIX}{NOTES}"));
+    assert_eq!(text_of(&memory[1]), format!("{EARLIER_PREFIX}{SUMMARY}"));
     assert_eq!(recent, &transcript[CUT..]);
-    let logs: Vec<_> = fs::read_dir(data.join(LOG_DIR))
-        .unwrap()
-        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
-        .collect();
-    assert!(
-        matches!(logs.as_slice(), [day] if day.contains(SUMMARY)),
-        "{logs:?}"
-    );
 
     let Fired { answer, served, .. } = compact_now(CompactReason::Requested);
 
@@ -764,7 +746,7 @@ fn always_on_example_compacts_an_idle_session_in_the_background() {
 #[test]
 fn docs_show_the_tested_examples() {
     let docs = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(HOOKS_DOC)).unwrap();
-    for example in [PROMPTS, CHECKPOINT, ALWAYS_ON] {
+    for example in [CHECKPOINT, ALWAYS_ON] {
         let source = fs::read_to_string(fixture(example).join(INIT)).unwrap();
         assert!(
             docs.contains(&source),
