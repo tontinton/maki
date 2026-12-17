@@ -17,8 +17,8 @@ install *ARGS:
 test *ARGS:
     cargo nextest run --workspace {{ARGS}}
 
-lint:
-    cargo clippy --all --all-targets -- -D warnings
+lint *ARGS:
+    cargo clippy --all --all-targets {{ARGS}} -- -D warnings
 
 # Narrow it down, e.g. `just bench -p maki-ui --bench input`.
 bench *ARGS:

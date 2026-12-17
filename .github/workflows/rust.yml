@@ -10,6 +10,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
+  # The repo's 10 GB of caches fit main's set once. Caches saved from PRs
+  # pushed main's out (a cold `No cache found` build), then got evicted in turn.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -150,10 +153,18 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: cache
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: just
       - run: just lint
+      - name: Stamp used artifacts
+        if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        run: just lint --message-format=json | .github/scripts/stamp-used-artifacts.sh
 
   test:
     name: Test
@@ -168,11 +179,19 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: cache
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: just,cargo-nextest
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
       - run: just test
+      - name: Stamp used artifacts
+        if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        run: just test --no-run --cargo-message-format json | .github/scripts/stamp-used-artifacts.sh
 
   machete:
     name: Unused deps
@@ -228,12 +247,22 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: cache
+        with:
+          save-if: ${{ env.SAVE_CACHE }}
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: just
       - run: just build
       # Lives here, off the Test critical path, to reuse the warm dev target dir.
       - run: just gen-docs-check
+      - name: Stamp used artifacts
+        if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          { just build --message-format=json && cargo build -p maki-docgen --message-format=json; } \
+            | .github/scripts/stamp-used-artifacts.sh
 
   # Lint and build share little beyond build scripts, so they run as separate jobs.
   windows:
@@ -251,12 +280,19 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: cache
         with:
           key: ${{ matrix.recipe }}
+          save-if: ${{ env.SAVE_CACHE }}
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: just
       - run: just ${{ matrix.recipe }}
+      - name: Stamp used artifacts
+        if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        run: just ${{ matrix.recipe }} --message-format=json | .github/scripts/stamp-used-artifacts.sh
 
   ci-pass:
     name: CI
