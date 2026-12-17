@@ -368,7 +368,7 @@ fn model_col_width(names: impl IntoIterator<Item = impl AsRef<str>>) -> usize {
 /// the rate. `None` when nothing was spent on input yet.
 fn cache_hit_rate(input: u64, cache_creation: u64, cache_read: u64) -> Option<f64> {
     let total_input = input + cache_creation + cache_read;
-    (total_input > 0).then(|| cache_read as f64 * PERCENT / total_input as f64)
+    (total_input > 0).then_some(cache_read as f64 * PERCENT / total_input as f64)
 }
 
 fn hit_text(input: u64, cache_creation: u64, cache_read: u64) -> Option<String> {
