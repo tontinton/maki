@@ -14,6 +14,7 @@ use tokio::sync::mpsc::error::SendError;
 use crate::{
     headers::HeaderError,
     http::{error_chain, is_connect_failure},
+    providers::anthropic::DISPLAY_UPDATES_BETA,
     providers::opencode::{self, NonLoginError},
     retry::RetryKind,
 };
@@ -346,9 +347,11 @@ impl AgentError {
     }
 
     /// The endpoint does not take `thinking.display: "updates"`, like a
-    /// gateway that drops the beta header that enables it.
+    /// gateway that drops the beta header that turns it on, or one that
+    /// rejects that beta by name.
     pub fn is_display_updates_refused(&self) -> bool {
-        matches!(self, Self::Api { status, message, .. } if BODY_REFUSED_STATUSES.contains(status) && message.contains(THINKING_DISPLAY_PARAM))
+        matches!(self, Self::Api { status, message, .. } if BODY_REFUSED_STATUSES.contains(status)
+            && (message.contains(THINKING_DISPLAY_PARAM) || message.contains(DISPLAY_UPDATES_BETA)))
     }
 
     /// The server will not take the body as it is, and none of the narrower
@@ -1024,6 +1027,7 @@ mod tests {
 
     #[test_case(400, "thinking.display: Input should be 'summarized' or 'omitted'", true ; "invalid_value")]
     #[test_case(422, "thinking.display: Extra inputs are not permitted", true ; "unprocessable")]
+    #[test_case(400, "Unexpected value(s) `thinking-display-updates-2026-08-18` for the `anthropic-beta` header", true ; "beta_rejected")]
     #[test_case(400, "messages.3.content.0.thinking.signature: invalid", false ; "other_thinking_field")]
     #[test_case(500, "thinking.display: overloaded", false ; "server_error")]
     fn is_display_updates_refused(status: u16, message: &str, expected: bool) {
