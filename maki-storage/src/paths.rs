@@ -16,6 +16,9 @@ pub(crate) const GIT_MARKER: &str = ".git";
 const UNNAMED_PROJECT: &str = "root";
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
+/// Same as Linux's MAXSYMLINKS. We only count links the kernel follows too,
+/// so a path past this limit fails there with ELOOP as well.
+const MAX_SYMLINK_HOPS: u32 = 40;
 
 static STRATEGY: LazyLock<Option<Paths>> = LazyLock::new(resolve);
 
@@ -82,18 +85,24 @@ pub fn canonicalize_strict(path: &Path) -> io::Result<PathBuf> {
 ///
 /// At each step, the accumulated path is canonicalized so that symlinks
 /// are resolved *before* a subsequent `..` component can traverse through
-/// them. For non-existent tail components, falls back to lexical append.
+/// them. A dangling symlink is followed by hand, because writes follow it
+/// and create its target. Non-existent tail components are appended lexically.
 ///
 /// This is the correct canonicalization for security-sensitive path checks
 /// (boundary verification, scope matching) where symlink escapes matter.
 /// Unlike `canonicalize_clean`, this never resolves `..` lexically when
 /// a symlink is in play.
 ///
-/// Returns `None` if the root/prefix portion of the path cannot be resolved.
+/// Returns `None` if the root/prefix portion of the path cannot be resolved,
+/// or a symlink loops or cannot be read. The kernel cannot open such a path
+/// either, so it is safe for the caller to fall back to the spelled path.
 pub fn incremental_canonicalize(path: &Path) -> Option<PathBuf> {
-    let mut current = PathBuf::new();
+    resolve_from(PathBuf::new(), path, 0)
+}
 
-    for component in path.components() {
+fn resolve_from(mut current: PathBuf, path: &Path, hops: u32) -> Option<PathBuf> {
+    let mut components = path.components();
+    while let Some(component) = components.next() {
         match component {
             Component::Prefix(_) | Component::RootDir => {
                 current.push(component);
@@ -111,12 +120,16 @@ pub fn incremental_canonicalize(path: &Path) -> Option<PathBuf> {
                 let next = current.join(name);
                 match next.canonicalize() {
                     Ok(canon) => current = strip_windows_extended_prefix(&canon),
-                    Err(_) => {
-                        // `current` is already canonical from a prior iteration,
-                        // so we can append the non-existent tail directly without
-                        // re-resolving the parent.
-                        current = next;
+                    Err(_) if next.is_symlink() => {
+                        if hops == MAX_SYMLINK_HOPS {
+                            return None;
+                        }
+                        let target = strip_windows_extended_prefix(&fs::read_link(&next).ok()?);
+                        // An absolute target replaces `current` when pushed. A relative
+                        // one resolves against the link's own dir, like the kernel does.
+                        return resolve_from(current, &target.join(components.as_path()), hops + 1);
                     }
+                    Err(_) => current = next,
                 }
             }
         }
@@ -336,6 +349,10 @@ mod tests {
     const KEYED_FILE: &str = "f.rs";
     const SUBDIR: &str = "sub";
     const STATE_SUBDIR: &str = "state";
+    #[cfg(unix)]
+    const LINK: &str = "link";
+    #[cfg(unix)]
+    const OUTSIDE: &str = "outside";
 
     #[test_case(b"", 0xcbf29ce484222325 ; "empty")]
     #[test_case(b"a", 0xaf63dc4c8601ec8c ; "single_byte")]
@@ -401,7 +418,7 @@ mod tests {
     fn symlinked_spelling_is_one_key() {
         let dir = tempfile::TempDir::new().unwrap();
         let real = dir.path().join(SUBDIR);
-        let link = dir.path().join("link");
+        let link = dir.path().join(LINK);
         fs::create_dir(&real).unwrap();
         fs::write(real.join(KEYED_FILE), "content").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -410,6 +427,35 @@ mod tests {
             canonical_key(&link.join(KEYED_FILE)),
             canonical_key(&real.join(KEYED_FILE))
         );
+    }
+
+    #[cfg(unix)]
+    #[test_case(|root| root.join(OUTSIDE).join(KEYED_FILE), "" ; "absolute_target")]
+    #[test_case(|_| Path::new("..").join(OUTSIDE).join(KEYED_FILE), "" ; "relative_target_via_parent")]
+    #[test_case(|root| root.join(OUTSIDE), KEYED_FILE ; "missing_dir_in_middle")]
+    fn dangling_symlink_resolves_to_its_target(target: fn(&Path) -> PathBuf, tail: &str) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = canonicalize_strict(tmp.path()).unwrap();
+        let repo = root.join(SUBDIR);
+        fs::create_dir(&repo).unwrap();
+        std::os::unix::fs::symlink(target(&root), repo.join(LINK)).unwrap();
+
+        assert_eq!(
+            incremental_canonicalize(&repo.join(LINK).join(tail)),
+            Some(root.join(OUTSIDE).join(KEYED_FILE))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_loop_resolves_to_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let link = dir.path().join(LINK);
+        let peer = dir.path().join(SUBDIR);
+        std::os::unix::fs::symlink(&peer, &link).unwrap();
+        std::os::unix::fs::symlink(&link, &peer).unwrap();
+
+        assert_eq!(incremental_canonicalize(&link.join(KEYED_FILE)), None);
     }
 
     #[test]
