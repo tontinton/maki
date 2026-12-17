@@ -15,37 +15,32 @@ struct LangRegistry {
     filetype_to_lang: HashMap<String, String>,
 }
 
-/// Registers {lang} for use with tree-sitter, like `vim.treesitter.language.add`.
+/// Registers {lang} for tree-sitter, like `vim.treesitter.language.add`.
 /// Call it before `get_parser` or `query.parse` for a Wasm language.
 ///
-/// Without `path`, a compiled-in language or one already added is ready at
-/// once. Otherwise it loads the first `parser/{lang}.wasm` or
-/// `parser/{lang}.wasm.zst` it finds, searching enabled built-in plugins
-/// first and then packages, in load order. A package grammar needs `run` in
-/// that package.
+/// Without `path`, it loads the first `parser/{lang}.wasm` or
+/// `parser/{lang}.wasm.zst` found in enabled built-in plugins, then in
+/// packages, in load order. A package grammar needs that package to hold
+/// `run`. A compiled-in or already added language returns at once.
 ///
-/// With `path`, it loads that Wasm grammar under {lang}, and the calling
-/// plugin needs `run`. Compiled-in names are refused, as are names an enabled
-/// built-in plugin ships. Disable that plugin to use your own grammar.
+/// With `path`, it loads that file, and the calling plugin needs `run`. It
+/// refuses compiled-in names and names an enabled built-in plugin ships.
 ///
-/// A name stays bound to its first grammar until `/reload`. A failed add
-/// binds nothing, so a fixed file can be added again.
+/// A name keeps its first grammar until `/reload`. Built-in plugins register
+/// their grammars after `init.lua` runs, so an add by name at the top level
+/// of `init.lua` returns not found. Call it later, as in a tool handler. An
+/// add by path there can take a name a built-in plugin ships.
 ///
-/// `init.lua` runs before the built-in plugins register their grammars. An
-/// add by name at its top level returns not found, so call it once plugins
-/// have loaded, like in a tool handler. An add by path there keeps the name,
-/// even one a built-in plugin ships.
-///
-/// The first add of a Wasm grammar yields while it compiles, so call it where
-/// Lua can yield. A grammar is native code, so only add one you trust (see the
+/// The first add of a Wasm grammar yields while it compiles. A grammar is
+/// native code, so add only grammars you trust (see the
 /// [trust model](/docs/language-packs/#permissions-and-trust)).
 ///
 /// @param lang string Language name, e.g. `"rust"`.
 /// @param opts table? Options:
 ///   `path` (string?) the grammar's `.wasm` or `.wasm.zst` file.
 ///   `symbol_name` (string?) the name the grammar was generated with. Default:
-///     {lang}, or else the one language the grammar exports. Both names may
-///     only use ASCII letters, digits and `_`.
+///     {lang}, or the only language the grammar exports. Both names may use
+///     only ASCII letters, digits and `_`.
 /// @return (boolean?, string?) `true`, or nil and an error. Raises when `path`
 ///   is given and the plugin lacks `run`.
 /// @example

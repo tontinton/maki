@@ -1008,8 +1008,8 @@ fn hook_slot(name: &str) -> Option<HookSlot> {
 
 /// Turn a failed `maki.net.request` response into a provider error. A hook
 /// returns it as `return nil, err`, and Maki handles it like a built-in
-/// provider's failure: a 429 or 5xx is retried, `retry-after` sets the wait
-/// and `x-should-retry: false` skips it. A hook that raises instead fails as
+/// provider's failure: a 429 or 5xx is retried, `retry-after` sets the wait,
+/// and `x-should-retry: false` stops the retry. A hook that raises instead fails as
 /// a broken hook.
 ///
 /// {res} fields:

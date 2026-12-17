@@ -799,10 +799,10 @@ pub(crate) fn parse_capability(
 /// the [Hooks price table](/docs/hooks/#rules).
 ///
 /// The agent loop fires `agent.user_message`, `agent.stop`,
-/// `agent.compact.before`, and `agent.compact.prepare`, with the same
-/// contract, and `agent.compact`, which produces the compaction itself. Its
-/// layers share 30 seconds, and the time maki spends writing the summary does
-/// not count. Wrapping one needs `session_read`, because each slot hands
+/// `agent.compact.before`, `agent.compact.prepare` and `agent.compact` with
+/// the same contract. `agent.compact` produces the compaction. Its layers
+/// share 30 seconds, and the time maki spends writing the summary does not
+/// count. Wrapping one needs `session_read`, because each slot hands
 /// the layer text the user or the model wrote. It also needs `agent` and
 /// `session_write`, what sending a prompt needs, because the layer steers the
 /// agent. See [Hooks](/docs/hooks/).

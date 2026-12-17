@@ -50,8 +50,9 @@ fn content_root<'a>(tree: &'a Tree, root_tags: &[String]) -> Node<'a> {
 /// Invalid UTF-8 becomes U+FFFD.
 ///
 /// @param html string HTML source text.
-/// @param opts table? `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
-///   `root_tags` (string[]) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
+/// @param opts table? Options:
+///   `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+///   `root_tags` (string[]) convert only the first element with one of these tags, like `main`. Without a match, the whole page is converted.
 /// @return (string?, string?) Markdown text on success, or nil plus an error message.
 /// @example
 /// local md, err = maki.text.html_to_markdown("<h1>Hello</h1><p>world</p>")
@@ -97,8 +98,9 @@ async fn html_to_markdown(
 /// Invalid UTF-8 becomes U+FFFD.
 ///
 /// @param html string HTML source text.
-/// @param opts table? `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
-///   `root_tags` (string[]) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
+/// @param opts table? Options:
+///   `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+///   `root_tags` (string[]) convert only the first element with one of these tags, like `main`. Without a match, the whole page is converted.
 /// @return (string?, string?) Plain text on success, or nil plus an error message.
 /// @example
 /// local text, err = maki.text.html_to_text("<h1>Fish &amp; chips</h1><p>to <b>go</b></p>")

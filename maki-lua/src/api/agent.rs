@@ -1960,20 +1960,20 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// result and runs another turn, and `text` is that last turn's. Closing the
 /// session, or the end of the task that opened it, stops such calls.
 ///
-/// With `view`, the host paints a live card of the run into that buffer: a
-/// status line, the latest calls and how they ended, and the last line the
-/// subagent wrote. Show it on the call's row with `ctx:live_buf()`. Make the
-/// buffer with `maki.ui.buf({ scratch = true })`, so it does not take the
-/// call's row before the card has anything to show. Handing the same buffer
-/// to the next prompt keeps the counts going. A run that ends well empties the
-/// buffer, so the call's reply can take the row. One that fails or is
-/// cancelled leaves its last frame there.
+/// With `view`, maki draws a live card of the run into that buffer: a status
+/// line, the latest tool calls with their results, and the last line of the
+/// subagent's text. Show it on the tool call's row with `ctx:live_buf()`.
+/// Make the buffer with `maki.ui.buf({ scratch = true })`, so the row stays
+/// empty until the card has something to show. Pass the same buffer to the
+/// next prompt to keep its counts. A successful run empties the buffer, so
+/// the tool's reply can use the row. A failed or cancelled run leaves its
+/// last frame there.
 ///
 /// @param message string User message to send.
 /// @param opts table? Optional fields:
-///   `view` (Buf?) - buffer from `maki.ui.buf` to paint the live card into.
-///   `lines` (integer?) - lines under the status line, shared by the calls and
-///     the streamed text. 1 to 12. Default: 4.
+///   `view` (Buf?) - buffer from `maki.ui.buf` to draw the live card into.
+///   `lines` (integer?) - lines below the status line, shared by the tool
+///     calls and the streamed text. Clamped to 1 to 12. Default: 4.
 /// @return (table?, string?) Result table on success, or `(nil, err)` on
 /// failure. A run cut short after streaming some text hands you both: the
 /// error and a `{ text = <what it streamed> }` table. `"cancelled"` means the

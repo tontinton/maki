@@ -7,34 +7,58 @@ group = "Guides"
 
 # Language packs
 
-The `index` tool reads a file's structure with a tree-sitter grammar. Maki
-compiles in grammars for Bash, C, C#, C++, Go, Java, JavaScript, JSON, Lua,
-Markdown, PHP, Python, Rust, TOML, TypeScript, and YAML. The built-in
-`languages` plugin adds Bazel, Clojure, Containerfile, CSS, Dart, Elixir,
-Gleam, HCL, HTML, Kotlin, Make, Nix, Ruby, Scala, SQL, Swift, V, and Zig as
-Wasm grammars.
+The `index` tool reads the structure of a file with a tree-sitter grammar.
+Maki has grammars for these languages:
 
-A language pack adds another language without rebuilding maki. It is an
-ordinary [Lua package](/docs/packages/), so you install, pin, and update it
-like any other:
+- Compiled in: Bash, C, C#, C++, Go, Java, JavaScript, JSON, Lua, Markdown,
+  PHP, Python, Rust, TOML, TypeScript, YAML.
+- Wasm grammars from the built-in `languages` plugin: Bazel, Clojure,
+  Containerfile, CSS, Dart, Elixir, Gleam, HCL, HTML, Kotlin, Make, Nix, Ruby,
+  Scala, SQL, Swift, V, Zig.
+
+A language pack adds another language without a new build of maki. It is a
+[Lua package](/docs/packages/) that ships a Wasm grammar and an index spec,
+which tells index what to show for the language.
+
+## Write a language pack
+
+This guide adds Haskell. Without a pack, index reports `.hs` files as an
+unsupported file type.
+
+### 1. Build the grammar
+
+```sh
+git clone https://github.com/tree-sitter/tree-sitter-haskell
+cd tree-sitter-haskell
+tree-sitter build --wasm -o haskell.wasm
+```
+
+Use the tree-sitter CLI 0.26 or newer, which downloads the wasi-sdk toolchain
+itself. Maki accepts grammar ABI versions 13 to 15. If your CLI generates a
+newer ABI, run `tree-sitter generate --abi 15` before you build. For a smaller
+file, run `zstd -19 haskell.wasm` and ship `haskell.wasm.zst` instead.
+
+### 2. Create the package
 
 ```text
 maki-haskell/
-├── plugin.toml              # asks for run and fs_read
+├── plugin.toml
 ├── plugin/haskell.lua       # layers the index.languages slot
-├── lua/haskell/spec.lua     # the index spec: what index shows
-└── parser/haskell.wasm      # built with tree-sitter build --wasm
+├── lua/haskell/spec.lua     # the index spec
+└── parser/haskell.wasm      # the grammar from step 1
 ```
 
-Keep grammars in `parser/`, named `<lang>.wasm` or `<lang>.wasm.zst`. That is
-where `maki.treesitter.language.add("<lang>")` looks for them.
+`maki.treesitter.language.add("<lang>")` looks for the grammar in `parser/`,
+as `<lang>.wasm` or `<lang>.wasm.zst`. It searches only built-in plugins and
+packages, so these files cannot live in `~/.config/maki/`.
 
-## Example: Haskell
+To try the pack on your own machine, put the directory in
+`~/.local/share/maki/site/pack/local/start/` (see
+[Install by hand](/docs/packages/#install-by-hand)). To share it, push it to a
+Git repository, and others can install it with
+[`maki.pack.add`](/docs/packages/#install-from-git).
 
-Without a pack, index reports `.hs` files as an unsupported file type.
-
-`plugin.toml` asks for `run` to load the grammar, and for `fs_read`, which
-every `index.languages` layer needs:
+`plugin.toml` asks for two permissions:
 
 ```toml
 [permissions]
@@ -42,8 +66,14 @@ run = true
 fs_read = true
 ```
 
-`plugin/haskell.lua` keeps the answer of the layers below and adds an entry
-for `.hs` files:
+A grammar from a package needs `run`, because a grammar is native code (see
+[Permissions and trust](#permissions-and-trust)). Every layer of the
+`index.languages` slot needs `fs_read`.
+
+### 3. Add the layer
+
+`plugin/haskell.lua` keeps the entries of the layers below and adds one for
+`.hs` files:
 
 ```lua
 maki.api.set_slot("index.languages", function(prev, file)
@@ -57,17 +87,16 @@ maki.api.set_slot("index.languages", function(prev, file)
 end)
 ```
 
-[`add`](/docs/lua-api/#maki-treesitter-language-add) runs when the first `.hs`
-file comes up. The first load compiles the grammar to machine code, which can
-take several seconds, and `add` yields while it does. At the top level of the
-plugin it would hold up the plugin's load. Maki caches the compiled code on
-disk, so later sessions load it fast. The `add` reference covers the lookup
-order, `symbol_name`, loading from a path, and the names you cannot replace.
+[`add`](/docs/lua-api/#maki-treesitter-language-add) runs inside the layer, so
+the grammar loads only when index first sees a `.hs` file. The first load
+compiles the grammar and can take several seconds. Maki caches the compiled
+code on disk, so later sessions load it fast. If `add` fails, its error goes in
+the list in place of the spec, and index shows it when nothing else can index
+the file.
 
-If `add` fails, its error goes in the list in place of the spec. Index shows
-it only when no other entry can index the file.
+### 4. Write the spec
 
-`lua/haskell/spec.lua` lists the module name, imports, type signatures, and
+`lua/haskell/spec.lua` shows the module name, imports, type signatures, and
 type declarations:
 
 ```lua
@@ -89,27 +118,30 @@ return function(_U)
 end
 ```
 
-The Haskell grammar puts imports and declarations under `imports` and
-`declarations` nodes. `scopes` makes their children count as top level. Run
-`tree-sitter parse` on a sample file to see the node and field names of your
-grammar.
+Run `tree-sitter parse` on a sample file to see the node and field names of
+your grammar. The Haskell grammar puts imports and declarations under
+`imports` and `declarations` nodes, and `scopes` makes their children count as
+top level. The [reference](#spec-fields) lists every field.
 
-After you change the grammar or the spec, run [`/reload`](/docs/commands/).
-It starts a fresh plugin host, which loads both again.
+### 5. Reload and check
 
-## Starting from the languages plugin
+Run [`/reload`](/docs/commands/), then ask maki to index a `.hs` file. The
+result lists the module, imports, signatures, and types. Run `/reload` again
+after each change to the grammar or the spec. If index reports an error, see
+[Troubleshooting](#troubleshooting).
 
-[`plugins/languages`](https://github.com/tontinton/maki/tree/main/plugins/languages)
-is a complete pack for 18 languages. A built-in plugin keeps its entry point in
-`init.lua` and its modules at its root. A package uses `plugin/<name>.lua` and
-`lua/`. To copy it, move `init.lua` to `plugin/languages.lua` and `languages/`
-to `lua/languages/`, and leave `parser/` where it is. Name the package
-something other than `languages`, and ask for `run` and `fs_read`.
+### Start from the languages plugin
 
-While the built-in `languages` plugin is enabled, it owns the names it ships.
-`add` by name finds its grammars first, and `add` with a path refuses those
-names. Turn it off with
-`plugins = { languages = { enabled = false } }` in
+For a pack with many languages, copy
+[`plugins/languages`](https://github.com/tontinton/maki/tree/main/plugins/languages).
+A built-in plugin has a different layout from a package, so move `init.lua` to
+`plugin/languages.lua` and `languages/` to `lua/languages/`. Keep `parser/` as
+it is. Give the package a name other than `languages`, and ask for `run` and
+`fs_read`.
+
+While the built-in `languages` plugin is enabled, `add` by name finds its
+grammars before yours, and `add` with a path refuses the names it ships. Turn
+it off with `plugins = { languages = { enabled = false } }` in
 [`maki.setup`](/docs/configuration/#plugins), or give your grammars other
 names.
 
@@ -129,34 +161,39 @@ A layer returns a list. Each item is one of:
 
 | Item | Meaning |
 |------|---------|
-| A spec table | See the fields below. |
-| A factory | `function(U)` that returns a spec. Index calls each function once and freezes the spec it returns, so hand out the same function every time, like the one `require` returns. |
+| A spec table | See [Spec fields](#spec-fields). |
+| A factory | `function(U)` that returns a spec. Index calls each function once and freezes the spec it returns, so return the same function every time, like the one `require` returns. |
 | A string | An error. Index shows it only when no other item works. |
 
-`prev` builds a new list on each call, so add to it in place. It can also
-return `nil` and an error, so start from `specs or { err }` as the Haskell
-layer does. Never return a table you keep between calls, because the layer
-above may add to it. An empty list means "unsupported file type". A layer that
-never calls `prev` takes the file away from every layer below it.
+`prev` builds a new list on each call, so add to that list and return it.
+Never return a table you keep between calls, because the layer above may add
+to it. `prev` can also return `nil` and an error, which is why the Haskell
+layer starts from `specs or { err }`. An empty list means the file type is
+unsupported. A layer that does not call `prev` hides the entries of every
+layer below it.
 
-### Sharing an extension
+### Which spec wins
 
-Index tries the items in list order. The first one that indexes a tree with no
-syntax errors wins. If every one that worked hit a syntax error, index uses the
-first of those. When all of them fail, index reports each error in list order.
+Index tries the items in list order. The first one that indexes the file
+without syntax errors wins. If every one that worked hit syntax errors, index
+uses the first of those. If none works, index reports each error in list
+order. A spec with the wrong `version` or a field of the wrong type counts as
+an error.
 
-A layer that appends puts its entry after those from the layers below. This is
-how two languages share an extension, like C and Objective-C for `.h`, and the
-grammar that parses the file cleanly wins. To go ahead of a built-in spec,
-insert at position 1.
+This lets two languages share an extension, like C and Objective-C for `.h`.
+The grammar that parses the file cleanly wins. A layer that appends puts its
+entry after those of the layers below. To go before a built-in spec, insert at
+position 1.
 
-### Spec fields (version 1)
+### Spec fields
+
+Spec version 1:
 
 | Field | Type | Required | Meaning |
 |-------|------|----------|---------|
 | `version` | number | yes | `1`. |
 | `parser` | string | yes | The name you passed to `add`, or a compiled-in one. |
-| `query` | string | unless `extract` | A query with the capture names below. |
+| `query` | string | unless `extract` | A query with the [capture names](#capture-names) below. |
 | `import_separator` | string | unless `extract` | Splits and joins import paths, like `"."` or `"::"`. |
 | `extract` | function | no | `(source, root, parser)` returns the skeleton text, or `nil` and an error. Replaces the query. |
 | `scopes` | table | no | Node kinds whose children count as top level, like `{ declarations = true }`. |
@@ -166,16 +203,12 @@ insert at position 1.
 | `validate_root` | function | no | `(root)` returns an error string to reject the tree. |
 | `summaries` | table | no | Maps a capture name to a `(node, source)` function that returns the text for that piece. |
 
-Index skips a spec with the wrong `version` or a field of the wrong type, and
-reports why when no other spec works.
-
 The built-in specs in
 [`plugins/index/lang/`](https://github.com/tontinton/maki/tree/main/plugins/index/lang)
 and
 [`plugins/languages/languages/`](https://github.com/tontinton/maki/tree/main/plugins/languages/languages)
-are the best examples. They leave out `version` and `parser`, because index
-and the `languages` plugin set those two outside the spec files. Yours must
-set both.
+are good examples. They leave out `version` and `parser`, because their
+plugins set those two fields. Your spec must set both.
 
 ### Capture names
 
@@ -208,16 +241,14 @@ A pattern can set these properties with `#set!`, like `(#set! kept "true")`:
 | `ranged` | Shows a member's line range. Methods always show it. |
 | `attributes` | Shows the matching `shown_attrs` above the entry. |
 
-### Helpers (U, version 1)
+### Helpers (U)
 
-A factory gets `U`, the frozen helpers index's own specs use. A plugin's
-`require` finds only its own modules and the shared `lib` ones, so `U` is the
-way to reach index's code. Most of it serves an `extract` that builds entries
-itself.
+A factory gets `U`, a frozen table of the helpers that index's own specs use.
+Most of them are for an `extract` function that builds entries itself.
 
 | Field | Meaning |
 |-------|---------|
-| `SECTION` | Section ids for `new_entry`: `Import`, `Module`, `Constant`, `Type`, `Trait`, `Impl`, `Function`, `Class`, `Macro`, and the rest index uses. |
+| `SECTION` | Section ids for `new_entry`: `Import`, `Module`, `Constant`, `Rule`, `Instruction`, `Target`, `Block`, `Type`, `Trait`, `Impl`, `Function`, `Class`, `Macro`, `Form`, `Heading`. |
 | `FIELD_TRUNCATE_THRESHOLD` | `8`, the members shown before the rest fold. |
 | `get_text(node, source)` | The node's text. |
 | `line_start(node)`, `line_end(node)` | The node's first and last line, from 1. |
@@ -233,23 +264,7 @@ itself.
 | `expand_import(text, sep)` | Flat paths from a grouped import like `std::{fs, net::{TcpStream}}`. |
 | `format_skeleton(entries, test_lines, module_doc, import_sep)` | The skeleton text. |
 
-## Building the grammar
-
-```sh
-git clone https://github.com/tree-sitter/tree-sitter-haskell
-cd tree-sitter-haskell
-tree-sitter build --wasm -o haskell.wasm
-zstd -19 haskell.wasm  # optional, gives a smaller haskell.wasm.zst
-```
-
-Use the tree-sitter CLI 0.26 or newer, which downloads the wasi-sdk toolchain
-itself. Maki accepts grammar ABI versions 13 to 15. If your CLI generates a
-newer ABI, run `tree-sitter generate --abi 15` before you build.
-
-A Wasm scanner cannot call stdio functions or `exit`. Patch such calls out
-before you build, as the
-[`build.sh`](https://github.com/tontinton/maki/blob/main/plugins/languages/build.sh)
-of the `languages` plugin does for Swift.
+### Grammar requirements
 
 Besides the name rules in the
 [`add` reference](/docs/lua-api/#maki-treesitter-language-add), `add` refuses
@@ -260,15 +275,20 @@ a grammar when:
 - The module lacks the `dylink.0` section that `tree-sitter build --wasm`
   writes, or asks there for more than 128 MiB of memory or 65536 table
   entries.
-- The module imports `tree_sitter_debug_message`, because its output would
-  land in the terminal. Remove debug printing from the scanner.
+- The module imports `tree_sitter_debug_message`. Remove debug printing from
+  the scanner.
+
+A Wasm scanner cannot call stdio functions or `exit`. Patch such calls out
+before you build, as the
+[`build.sh`](https://github.com/tontinton/maki/blob/main/plugins/languages/build.sh)
+of the `languages` plugin does for Swift.
 
 ## Permissions and trust
 
 A grammar is native code. tree-sitter runs the lexer and scanner inside Wasm,
-so a memory bug there only fails the parse. But tree-sitter's C code trusts
-the parse tables the grammar hands it, so a broken or hostile grammar can
-crash maki or read its memory. That is why a grammar from a package needs
+so a memory bug there only fails the parse. However, tree-sitter's C code
+trusts the parse tables the grammar hands it, so a broken or hostile grammar
+can crash maki or read its memory. That is why a grammar from a package needs
 `run`. Install a language pack only from a source you would let run commands
 on your machine.
 
@@ -279,35 +299,29 @@ on your machine.
 | `add` with a path | `run` in the calling plugin. Without it, `add` raises. |
 | Layering `index.languages` | `fs_read`. Without it, maki skips the layer. |
 
-## When things fail
+## Troubleshooting
 
 | Situation | What happens |
 |-----------|--------------|
-| Nothing ships the grammar | `add` returns `nil` and "language not found". |
+| Nothing ships the grammar | `add` returns `nil` and "language not found". Check the file name in `parser/`. |
 | Only packages without `run` ship it | `add` returns `nil` and an error that names the package and the permission to grant. |
-| `add` refuses the file, as listed above | `add` returns `nil` and an error. A fixed file loads on the next `add`. |
-| The grammar fails to load: it does not compile, lacks its `tree_sitter_<symbol>` function, or has an unsupported ABI | `add` returns `nil` and an error. The same file and symbol fail the same way until maki restarts, `/reload` included. A rebuilt file tries again. |
-| A load takes more than 60 seconds | `add` fails. The compile keeps going in the background, so a later `add` succeeds. If it never ends, every later `add` of that file fails at once. |
+| `add` refuses the file (see [Grammar requirements](#grammar-requirements)) | `add` returns `nil` and an error. A fixed file loads on the next `add`. |
+| The grammar fails to load: it does not compile, lacks its `tree_sitter_<symbol>` function, or has an unsupported ABI | `add` returns `nil` and an error. The same file fails the same way until maki restarts, even after `/reload`. A rebuilt file is tried again. |
+| A load takes more than 60 seconds | `add` fails. The compile continues in the background, so a later `add` succeeds. |
 | The name is bound to another file | `add` fails until `/reload`. |
-| The scanner traps or needs more than 128 MiB of memory | That parse fails and the entry loses its turn. The next parse tries again. |
-| A parse takes more than 10 seconds | Maki cancels it and that parse fails. The grammar stays usable. |
-| The scanner never returns | The parse fails after 10 seconds. Later parses with that grammar fail at once with "still busy" until the scanner returns. Maki cannot stop it, so it holds one thread until maki exits. |
+| A parse traps, needs more than 128 MiB of memory, or takes more than 10 seconds | That parse fails and index tries the next entry. The next parse tries again. |
+| The scanner never returns | After 10 seconds, later parses with that grammar fail with "still busy" until the scanner returns. It holds one thread until maki exits. |
 | A layer throws | Maki skips that layer and runs the rest of the chain. |
-
-## Compiled code cache
 
 Maki keeps compiled grammars in the `wasmtime` directory under its
 [cache directory](/docs/configuration/#directory-layout), like
-`~/.cache/maki/wasmtime` on Linux. wasmtime trims it once it passes 512 MiB.
-You can delete it at any time, and the next load compiles again.
+`~/.cache/maki/wasmtime` on Linux. You can delete it at any time, and the next
+load compiles again.
 
-## Beyond index
+## Use a grammar outside index
 
 Once `add` has loaded a grammar,
 [`maki.treesitter.get_parser`](/docs/lua-api/#maki-treesitter-get_parser) and
-queries work with it like with a compiled-in one. Call `add("kotlin")` first
-to use the Kotlin grammar of the `languages` plugin outside index. With a Wasm
-grammar, [`parser:parse()`](/docs/lua-api/#LanguageTree-parse) yields, so
-call it where Lua can wait.
-[`maki.ui.input_rules`](/docs/lua-api/#maki-ui-input_rules) takes compiled-in
-grammars only.
+queries work with it like with a compiled-in one. For example, call
+`add("kotlin")` first to parse Kotlin with the grammar of the `languages`
+plugin.

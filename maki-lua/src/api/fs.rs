@@ -542,8 +542,8 @@ async fn read_bytes(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pa
 /// UTF-8.
 ///
 /// @param path string Absolute or relative file path. `~/` is expanded to the home directory.
-/// @param opts table? `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `cut` lists every line it cut as `{ line, bytes }`: its number in the file and its full length. `count = false` stops reading after the page and leaves `total` nil.
-/// @return (table?, string?) `{ lines = string[], cut = table[], total = integer? }`, or nil plus an error message.
+/// @param opts table? `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `count = false` stops reading after the page and leaves `total` nil.
+/// @return (table?, string?) `{ lines = string[], cut = table[], total = integer? }`, or nil plus an error message. `cut` has a `{ line, bytes }` entry for each line `max_line_bytes` cut: its 1-based line number in the file and its length in bytes before the cut.
 /// @example
 /// local page, err = maki.fs.read_lines("server.log", { offset = 101, limit = 100, max_line_bytes = 500 })
 /// if err then return end
@@ -813,7 +813,7 @@ fn ext(_lua: &Lua, path: String) -> LuaResult<Option<String>> {
 /// `"file"`, `"directory"`, `"link"`, or `"unknown"`. Follows symlinks.
 /// `name` is relative to {path}, so nested entries (`depth` > 1) keep their
 /// directory, as in `"tests/lib.rs"`. A nested directory that cannot be read
-/// is listed without its contents; an unreadable {path} is an error.
+/// is listed without its contents, and an unreadable {path} is an error.
 ///
 /// @param path string Directory path.
 /// @param opts table? `depth` (integer, default 1): how many levels deep to recurse.
@@ -1223,7 +1223,7 @@ async fn grep_counts(
 ///
 /// Each result entry has a `path` and a list of `groups`. Each group contains
 /// `lines`, where every line has `line_nr`, `text`, and `is_match`. A line
-/// `max_line_bytes` cut also has `cut = true`, and its `text` ends in `...`.
+/// cut by `max_line_bytes` also has `cut = true`, and its `text` ends in `...`.
 ///
 /// @param pattern string Regular expression to search for.
 /// @param opts table? `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited).

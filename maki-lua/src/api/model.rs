@@ -203,8 +203,8 @@ async fn tier(lua: Lua, name: String, provider: Option<String>) -> LuaResult<Pai
 /// Declared effort fields keep `adaptive` separate because their fragments can
 /// differ from the provider fallback.
 ///
-/// `context_window` is the window the session runs with, under any cap.
-/// `context_window_override` is the session's cap, nil when it has none.
+/// `context_window` is the window the session uses, with any cap applied.
+/// `context_window_override` is the session's cap, or nil.
 ///
 /// @return (table|nil, string|nil) `{spec, id, provider, thinking,
 ///   thinking_shown, thinking_options, fast, supports_thinking,
@@ -242,15 +242,15 @@ async fn available(
 /// returns.
 ///
 /// @param opts string|table A model spec, or a table with any of:
-///   `spec` (string) `"provider/id"`, as listed by `available()`;
+///   `spec` (string) `"provider/id"`, as listed by `available()`.
 ///   `thinking` (string|number) `"off"`, `"adaptive"`, an effort level
-///   (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off;
-///   `fast` (boolean) Anthropic fast mode;
+///     (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off.
+///   `fast` (boolean) Anthropic fast mode.
 ///   `context_window_override` (integer|false) caps this session's context
-///   window in tokens, or `false` (or `0`) to lift the cap. A cap only lowers
-///   the window, so a session compacts earlier. It is not `context_window`, the
-///   effective window `get` reports, so `get` fed back into `set` never pins
-///   it. Compaction reads the window that is left.
+///     window in tokens, so it compacts earlier. `false` or `0` lifts the cap.
+///     A cap can only lower the window. It is separate from the
+///     `context_window` that `get` returns, so passing the result of `get`
+///     to `set` never sets a cap.
 /// @return (table|nil, string|nil) The new state, or nil and an error.
 /// @example
 /// maki.model.set("anthropic/claude-opus-4-6")

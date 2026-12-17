@@ -149,8 +149,8 @@ lua_class! {
 /// Compiles a tree-sitter query string for {lang}.
 /// Throws if the language is unknown or the query has a syntax error.
 ///
-/// It yields while the query compiles. Where Lua cannot yield, like in a
-/// `table.sort` comparator, it blocks instead.
+/// It yields while the query compiles, or blocks where Lua cannot yield, as
+/// in a `table.sort` comparator.
 ///
 /// @param lang string Language name, e.g. `"lua"`.
 /// @param query string Tree-sitter S-expression query.
