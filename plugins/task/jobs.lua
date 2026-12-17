@@ -6,7 +6,7 @@ local SEGMENT_ID = "jobs"
 
 local M = {}
 
-function M.publish(session)
+function M.publish(session: string?)
   if not session then
     return
   end

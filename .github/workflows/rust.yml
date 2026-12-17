@@ -95,7 +95,7 @@ jobs:
     env:
       # Definition files in `lute check` (luau-lang/lute#1234) are not in a release yet.
       # renovate: datasource=github-releases depName=luau-lang/lute versioning=semver
-      LUTE_VERSION: v1.0.1-nightly.20261120
+      LUTE_VERSION: v1.0.1-nightly.20261210
       # renovate: datasource=github-releases depName=luau-lang/luau versioning=loose
       LUAU_VERSION: "0.749"
     steps:
