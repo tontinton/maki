@@ -7,7 +7,7 @@ use maki_storage::StateDir;
 use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, now_millis, save_tokens};
 use serde::Deserialize;
 use tokio::time::sleep;
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 use crate::AgentError;
 use crate::providers::managed_auth::OAuthFlow;
@@ -349,12 +349,10 @@ async fn browser_login() -> Result<TokenResponse, AgentError> {
     let redirect_uri = redirect_uri();
     let authorize_url = authorization_url(&redirect_uri, &challenge, &state);
     println!("Open this URL in your browser:\n\n  {authorize_url}\n");
-    if let Err(e) = crate::open_url(&authorize_url) {
-        warn!(error = %e, "failed to open browser");
-    }
+    oauth_loopback::open_login_page(&redirect_uri, &state, &authorize_url);
     println!("Waiting for OpenAI OAuth callback on {redirect_uri}...");
 
-    let callback = server.wait(&state).await.map_err(|e| {
+    let callback = server.wait(&state, &authorize_url).await.map_err(|e| {
         error!(error = %e, "OpenAI browser authorization failed");
         e
     })?;
