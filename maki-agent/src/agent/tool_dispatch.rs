@@ -1359,7 +1359,6 @@ pub(super) async fn process_tool_calls(
     response: maki_providers::StreamResponse,
     recent_calls: &mut RecentCalls,
     history: &mut super::history::History,
-    event_tx: &crate::EventSender,
     ctx: &ToolContext,
 ) -> Result<bool, AgentError> {
     let tool_uses: Vec<(String, String, Value, Option<String>)> = response
@@ -1408,7 +1407,8 @@ pub(super) async fn process_tool_calls(
     }
 
     for err in &immediate_errors {
-        event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
+        ctx.event_tx
+            .try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
     let mut ids = Vec::with_capacity(runnable.len());
@@ -1451,7 +1451,7 @@ pub(super) async fn process_tool_calls(
     let mut all_results = results;
     all_results.extend(immediate_errors);
     let tool_msg = crate::types::tool_results(all_results);
-    event_tx.send(AgentEvent::ToolResultsSubmitted {
+    ctx.event_tx.send(AgentEvent::ToolResultsSubmitted {
         message: Box::new(tool_msg.clone()),
     })?;
     history.push(tool_msg);
@@ -3642,7 +3642,6 @@ mod tests {
             probe_turn(ids),
             &mut RecentCalls::new(),
             &mut History::new(Vec::new()),
-            &event_tx,
             &ctx,
         )
         .await
@@ -3684,7 +3683,6 @@ mod tests {
             malformed_response(),
             &mut RecentCalls::new(),
             &mut History::new(Vec::new()),
-            &event_tx,
             &ctx,
         )
         .await
@@ -3709,20 +3707,14 @@ mod tests {
     async fn repeated_malformed_arguments_trip_the_doom_loop() {
         let (tx, mut rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let ctx = stub_ctx(&AgentMode::Build);
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
         let mut recent_calls = RecentCalls::new();
         let mut history = History::new(Vec::new());
 
         for attempt in 1..=DOOM_LOOP_THRESHOLD {
-            process_tool_calls(
-                malformed_response(),
-                &mut recent_calls,
-                &mut history,
-                &event_tx,
-                &ctx,
-            )
-            .await
-            .unwrap();
+            process_tool_calls(malformed_response(), &mut recent_calls, &mut history, &ctx)
+                .await
+                .unwrap();
             let text = iter::from_fn(|| rx.try_recv().ok())
                 .find_map(|env| match env.event {
                     AgentEvent::ToolDone(done) => Some(done.output.as_text()),
@@ -3787,7 +3779,6 @@ mod tests {
             probe_turn(&[SLOW_ID, PANICKING_ID, FAST_ID]),
             &mut RecentCalls::new(),
             &mut history,
-            &event_tx,
             &ctx,
         )
         .await
