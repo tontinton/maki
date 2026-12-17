@@ -10,14 +10,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use maki_agent::agent::{SessionExport, live_header, live_history, live_snapshot};
-use maki_agent::session::{StoredSession, store_new};
+use maki_agent::session::{StoredSession, read_pruned, store_new};
 use maki_agent::{SessionMailbox, Transcript};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::{ContentBlock, Message, Role};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::paths::session_data_dir;
-use maki_storage::sessions::ArchiveWindow;
+use maki_storage::sessions::{ArchiveWindow, SealedBy};
 use mlua::{IntoLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use serde_json::{Map, Value as JsonValue};
 use tokio::sync::mpsc::UnboundedSender;
@@ -123,15 +123,16 @@ fn state_dir(lua: &Lua) -> Result<StateDir, String> {
 }
 
 /// Reads a stored session off the Lua thread without claiming it, so one
-/// another maki has open still answers. `answer` runs off the thread too, so
-/// a long transcript is never dropped on it.
+/// another maki has open still answers, and without the records its transcript
+/// no longer reaches. `answer` runs off the thread too, so a long transcript is
+/// never dropped on it.
 async fn from_disk<T: Send + 'static>(
     lua: &Lua,
     id: MakiId,
     answer: impl FnOnce(StoredSession) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let dir = state_dir(lua)?;
-    spawn_blocking(move || answer(StoredSession::read_only(id, &dir).map_err(|e| e.to_string())?))
+    spawn_blocking(move || answer(read_pruned(id, &dir).map_err(|e| e.to_string())?))
         .await
         .map_err(|e| e.to_string())
         .flatten()
@@ -572,8 +573,9 @@ async fn data_dir(
 }
 
 /// Lists a session's transcript windows, newest first. `[1]` is the current
-/// window. The rest are archives, each sealed by the compaction or rewind
-/// that replaced its turns. Listing reads no transcript, so it stays cheap.
+/// window. The rest are archives, each sealed by the compaction, rewind or
+/// pruning that replaced its turns. Listing reads no transcript, so it stays
+/// cheap.
 ///
 /// Each window is:
 /// ```text
@@ -581,9 +583,15 @@ async fn data_dir(
 ///   id = "current" | "<seq>",  -- pass to `messages` or `subagents`
 ///   created_at,                -- when the window began, in Unix seconds,
 ///                              -- or nil if unknown
-///   kind = "current" | "compaction" | "rewind" | "unknown",
+///   kind = "current" | "compaction" | "rewind" | "pruning" | "unknown",
 /// }
 /// ```
+///
+/// A window sealed by `pruning` holds the turns the live session holds, and
+/// keeps holding them until the next rewrite that drops messages, so a plugin
+/// that walks every window can meet one record twice. The current window's
+/// `created_at` ignores those seals, because a pruning window closes the
+/// present instead of an older generation.
 ///
 /// @param opts table? Options:
 ///   `session` (string?) Session id, live or stored. Defaults to the focused one.
@@ -736,7 +744,7 @@ fn load_window(
             session: Some(session),
         });
     }
-    let session = match StoredSession::read_only(id, dir) {
+    let session = match read_pruned(id, dir) {
         Ok(session) => Some(session),
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(e.to_string()),
@@ -767,8 +775,13 @@ fn windows_table(
     started_at: Option<u64>,
 ) -> LuaResult<Table> {
     let out = lua.create_table_with_capacity(archives.len() + 1, 0)?;
+    // A pruning window seals the present rather than an older generation: it
+    // mirrors the live session until the next rewrite that drops messages, so
+    // the current window began at the last seal that replaced turns.
     let current_at = archives
-        .last()
+        .iter()
+        .rev()
+        .find(|archive| archive.sealed_by != SealedBy::Pruning)
         .map_or(started_at, |archive| Some(archive.sealed_at));
     out.raw_set(
         1,
@@ -1316,6 +1329,7 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::Cursor;
     use std::sync::Arc;
 
@@ -1326,10 +1340,12 @@ mod tests {
         History, HistorySnapshot, SharedHeader, SharedMessages, publish_live_history,
         publish_live_session,
     };
-    use maki_agent::session::{NOTHING_TO_STORE, SessionHeader};
+    use maki_agent::session::{NOTHING_TO_STORE, SessionHeader, message_tool_ids};
     use maki_providers::{ImageMediaType, ImageSource, MessageKind, Role};
     use maki_storage::frame::{FactsUpdate, PromptFacts, StoredFrame};
-    use maki_storage::sessions::{SessionClaim, StoredMode, StoredSubagent, StoredThinking};
+    use maki_storage::sessions::{
+        SESSIONS_DIR, SessionClaim, StoredMode, StoredSubagent, StoredThinking,
+    };
     use tempfile::TempDir;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1375,6 +1391,9 @@ mod tests {
     const PLUGIN: &str = "test";
     const FACTS_CWD: &str = "/origin";
     const ONE_MESSAGE: &str = "{ { role = 'user', content = { { type = 'text', text = 'hi' } } } }";
+    /// Stamps a pruning seal clearly after the seal it follows, so a listing
+    /// that confused the two cannot pass by coincidence of the same second.
+    const A_DAY: u64 = 86_400;
 
     fn lua_with_session(tx: Option<UnboundedSender<UiAction>>) -> Lua {
         lua_granted(tx, PluginPermissions::trusted())
@@ -2026,6 +2045,45 @@ mod tests {
         id
     }
 
+    /// The same first window, then a fresh start that parks the log a second
+    /// time, sealed by pruning, because the summary left its transcript
+    /// unreachable. The pruning seal is stamped a day later, so a listing that
+    /// read it as the start of the present is caught.
+    fn stored_with_a_pruning_window(lua: &Lua) -> MakiId {
+        let dir = storage(lua);
+        let mut session = StoredSession::new(MODEL, FACTS_CWD);
+        session.replace_messages(vec![
+            Message::user("old question".into()),
+            assistant(vec![ContentBlock::tool_use(TOOL_ID, TOOL_NAME, json!({}))]),
+        ]);
+        let id = store_new(with_subagent(session, TOOL_ID, "worker"), &dir).unwrap();
+
+        let mut session = StoredSession::load(id, &dir).unwrap();
+        session.replace_messages(vec![Message::user("summary".into())]);
+        save_again(lua, session);
+
+        let mut session = StoredSession::load(id, &dir).unwrap();
+        session.updated_at += A_DAY;
+        park_as_a_pruning_window(&mut session, &dir);
+        id
+    }
+
+    /// A summary that left its task's transcript in the log with nothing in the
+    /// transcript to name it, which is the weight a fresh start clears.
+    fn stored_with_an_unreachable_transcript(lua: &Lua) -> MakiId {
+        let mut session = StoredSession::new(MODEL, FACTS_CWD);
+        session.replace_messages(vec![Message::user("summary".into())]);
+        store_new(with_subagent(session, TOOL_ID, "worker"), &storage(lua)).unwrap()
+    }
+
+    /// The fresh start of a session whose log holds records nothing reaches:
+    /// park the log as a window sealed by pruning, then write the filtered log.
+    fn park_as_a_pruning_window(session: &mut StoredSession, dir: &StateDir) {
+        let id = session.id;
+        let claim = SessionClaim::acquire(id, dir).unwrap();
+        session.prune_at_open(&claim, dir, message_tool_ids);
+    }
+
     fn subagent_meta(id: &str, name: &str) -> StoredSubagent {
         StoredSubagent {
             tool_use_id: id.into(),
@@ -2382,6 +2440,46 @@ mod tests {
         assert!(window.get::<Option<u64>>(CREATED_AT_KEY).unwrap().is_none());
     }
 
+    /// A pruning window mirrors the live session rather than replacing an
+    /// older one, so the current window still began at the compaction seal.
+    #[tokio::test]
+    async fn windows_current_at_skips_a_pruning_seal() {
+        let (lua, _dir) = headless();
+        let id = stored_with_a_pruning_window(&lua);
+        let archives = StoredSession::archive_windows(id, &storage(&lua));
+        let seal = |sealed_by| {
+            archives
+                .iter()
+                .find(|archive| archive.sealed_by == sealed_by)
+                .unwrap_or_else(|| panic!("no {sealed_by:?} window"))
+                .sealed_at
+        };
+        let (compacted, pruned) = (seal(SealedBy::Compaction), seal(SealedBy::Pruning));
+        assert!(pruned > compacted, "the two seals are distinguishable");
+
+        let windows: Table = eval(
+            &lua,
+            &format!("return session.windows({{ session = '{id}' }})"),
+        )
+        .await;
+        let rows: Vec<(String, String)> = (1..=windows.raw_len())
+            .map(|index| {
+                let row: Table = windows.get(index).unwrap();
+                (row.get("id").unwrap(), row.get("kind").unwrap())
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("current".to_owned(), "current".to_owned()),
+                ("2".to_owned(), "pruning".to_owned()),
+                ("1".to_owned(), "compaction".to_owned()),
+            ]
+        );
+        let current: Table = windows.get(1).unwrap();
+        assert_eq!(current.get::<u64>(CREATED_AT_KEY).unwrap(), compacted);
+    }
+
     #[tokio::test]
     async fn messages_reads_one_archived_window() {
         let (lua, _dir) = headless();
@@ -2462,6 +2560,50 @@ mod tests {
             [(TOOL_ID.to_owned(), 1)]
         );
         assert!(subagents_of(&lua, id, None).await.is_empty());
+    }
+
+    /// A read answers what the session reaches and leaves the file alone, so a
+    /// transcript nothing reaches waits in the log until a fresh start parks it,
+    /// and only then does a window answer it.
+    #[tokio::test]
+    async fn subagents_answer_an_unreachable_transcript_only_once_a_window_holds_it() {
+        let (lua, _dir) = headless();
+        let id = stored_with_an_unreachable_transcript(&lua);
+        let path = storage(&lua)
+            .path()
+            .join(SESSIONS_DIR)
+            .join(format!("{id}.jsonl"));
+        let log = fs::read(&path).unwrap();
+        assert!(
+            String::from_utf8_lossy(&log).contains("worker task"),
+            "the live log is the bloated one"
+        );
+
+        assert!(subagents_of(&lua, id, None).await.is_empty());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            log,
+            "a read leaves the log for the window that can keep it"
+        );
+
+        let mut session = StoredSession::load(id, &storage(&lua)).unwrap();
+        park_as_a_pruning_window(&mut session, &storage(&lua));
+
+        assert_eq!(
+            subagents_of(&lua, id, Some("1")).await,
+            [(TOOL_ID.to_owned(), 1)]
+        );
+        let parked: Table = eval(
+            &lua,
+            &format!("return session.subagents({{ session = '{id}', window = '1' }})"),
+        )
+        .await;
+        let first: Table = parked.get(1).unwrap();
+        let messages: Value = first.get(MESSAGES_KEY).unwrap();
+        assert_eq!(
+            json_of(&lua, messages),
+            serde_json::to_value([Message::user("worker task".into())]).unwrap()
+        );
     }
 
     #[tokio::test]

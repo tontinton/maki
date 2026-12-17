@@ -899,37 +899,64 @@ where
     M: Serialize + DeserializeOwned,
 {
     let path = jsonl_path(dir, session.id);
-    if !log_holds_dropped_messages(&path, &session.messages) {
-        return;
+    if log_holds_dropped_messages(&path, &session.messages) {
+        let _ = park_log(dir, session.id, session.sealed_by, session.updated_at);
     }
+}
 
-    let archive_dir = dir.join(ARCHIVE_DIR).join(session.id.to_string());
+/// Gives the live log's current inode a second name under `archive/<id>/` and
+/// records what sealed it, so records the next rewrite leaves out stay readable
+/// as an archived window. [`archive_if_dropping`] calls it for a rewrite that
+/// drops messages. A caller dropping records no message names, which that check
+/// cannot see, calls it directly. Failure only warns, since keeping the
+/// conversation outranks keeping the history of it, but it answers with the
+/// window it parked, or with nothing when it could not: a rewrite forced by its
+/// own reason proceeds either way, while a cleanup that cannot preserve has
+/// nothing it may drop.
+fn park_log(dir: &Path, id: MakiId, sealed_by: SealedBy, sealed_at: u64) -> Option<PathBuf> {
+    let archive_dir = dir.join(ARCHIVE_DIR).join(id.to_string());
     if let Err(e) = fs::create_dir_all(&archive_dir) {
-        warn!(error = %e, session_id = %session.id, "cannot create session archive dir");
-        return;
+        warn!(error = %e, session_id = %id, "cannot create session archive dir");
+        return None;
     }
     let next = next_archive_seq(&archive_dir);
     let archive_path = archive_dir.join(format!("{next}.jsonl"));
-    if let Err(e) = link_archive(&path, &archive_path) {
+    if let Err(e) = link_archive(&jsonl_path(dir, id), &archive_path) {
         warn!(
             error = %e,
-            session_id = %session.id,
+            session_id = %id,
             "cannot archive session log before dropping rewrite"
         );
-        return;
+        return None;
     }
     // The live log is about to be renamed away. If the archive's directory
     // entry is not durable by then, a crash frees the only inode holding the
     // dropped turns, which is the loss this whole function exists to prevent.
     crate::sync_parent_dir(&archive_path);
-    write_archive_meta(&archive_path, session.sealed_by, session.updated_at);
+    write_archive_meta(&archive_path, sealed_by, sealed_at);
     info!(
-        session_id = %session.id,
-        new_msgs = session.messages.len(),
-        sealed_by = session.sealed_by.as_str(),
+        session_id = %id,
+        sealed_by = sealed_by.as_str(),
         archive = %archive_path.display(),
         "archived session log before dropping rewrite"
     );
+    Some(archive_path)
+}
+
+/// Takes back a window whose rewrite never landed, so opens that keep failing
+/// cannot stack windows that all mirror the same live log. Only the extra name
+/// goes, since the log still holds the same inode. Best effort: a file that
+/// will not leave costs a stale window and nothing else.
+fn un_park(archive: &Path) {
+    for path in [archive.to_path_buf(), archive_meta_path(archive)] {
+        if let Err(e) = try_remove(&path) {
+            warn!(
+                error = %e,
+                archive = %path.display(),
+                "cannot remove an archive a failed rewrite left unused"
+            );
+        }
+    }
 }
 
 /// Whether `next` lacks messages `prev` holds: it is shorter, or its head
@@ -1039,6 +1066,8 @@ pub enum SealedBy {
     Compaction,
     /// The turns were cut off.
     Rewind,
+    /// A fresh start dropped records the live transcript no longer reaches.
+    Pruning,
     /// Written before this build recorded the reason, or replaced by a path
     /// that did not drop messages.
     #[default]
@@ -1052,7 +1081,32 @@ impl SealedBy {
             Self::Unknown => "unknown",
             Self::Compaction => "compaction",
             Self::Rewind => "rewind",
+            Self::Pruning => "pruning",
         }
+    }
+}
+
+/// What [`Session::prune_unreachable`] dropped from memory. The counts are the
+/// only way a caller learns the file still holds more than the session does,
+/// without reading the file again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pruned {
+    pub transcripts: usize,
+    pub outputs: usize,
+}
+
+/// What the reachability pass finds unreachable, before anything drops it. A
+/// caller that must preserve first decides with this and applies only after
+/// the preservation landed.
+struct Doomed {
+    transcripts: HashSet<String>,
+    rows: HashSet<String>,
+    outputs: HashSet<String>,
+}
+
+impl Doomed {
+    fn is_empty(&self) -> bool {
+        self.transcripts.is_empty() && self.rows.is_empty() && self.outputs.is_empty()
     }
 }
 
@@ -2208,18 +2262,20 @@ where
         let session = Arc::make_mut(this);
         if let Some(snapshot) = history {
             session.set_history(snapshot);
-            // Compaction drops turns from the snapshot, so the state they
-            // held goes with them and every later rewrite and archive stays
-            // at the session stretch it belongs to. Only those ids are
-            // pruned: a run beside the chat is not in the transcript yet and
-            // must survive the appends its parent keeps making.
-            session.drop_tool_state_of(&dropped, tool_ids);
             // The title comes from the messages, so it goes stale exactly when
             // they move.
             session.update_title_if_default(snapshot.title_source.as_deref());
         }
         session.set_meta(meta);
         session.set_token_usage(token_usage);
+        // Only a compaction loses ids here, and the state those turns held
+        // has to go with them, or it rides every later rewrite and lands in
+        // each archive again. Nothing lost means nothing is pruned. The drop
+        // runs after the meta lands, so a task that moved to the background
+        // in this same checkpoint is already exempt.
+        if !dropped.is_empty() {
+            session.drop_tool_state_of(&dropped, tool_ids);
+        }
     }
 
     /// A change under an existing id is not expressible as an append, so it
@@ -2324,20 +2380,26 @@ where
             .collect()
     }
 
-    /// The tool ids the turns behind `new` lose against this log. A pure
-    /// append loses none, so only a compaction or a rewritten log ever
-    /// yields a non-empty set.
+    /// The tool ids the turns behind `new` lose against this log, which is how
+    /// [`Self::checkpoint`] learns a compaction happened and so when to run
+    /// [`Self::drop_tool_state_of`]. A pure append loses none.
     fn dropped_tool_ids(&self, new: &[M], tool_ids: impl Fn(&M) -> Vec<String>) -> HashSet<String> {
         Self::lost_ids(&self.messages, new, &tool_ids)
     }
 
-    /// Drops the state the given calls held the way [`Self::remove_subagent`]
-    /// does for one: their transcripts, the tool state those transcripts
-    /// referenced, and their own outputs. Only ids that left the log are in
-    /// scope, so runs living beside the chat (a task moved to the background,
-    /// a plugin run whose transcript arrives when its prompt ends) keep their
-    /// state while they are live. Does not touch the cursors; the caller's
-    /// log replacement already voided them when it matters.
+    /// Drops the state the dropped turns owned and nothing else: their
+    /// transcripts, the receipts keyed by their ids, and the outputs those
+    /// swallowed transcripts named, unless a record that survives still names
+    /// them. A task owed a background result or run by a plugin is exempt
+    /// whole, its result or transcript still to come.
+    ///
+    /// The drop stays narrow on purpose. A run beside the chat is unfinished:
+    /// its tool outputs land the moment the tools end, its transcript only
+    /// when its prompt does, so an output can exist that nothing in the log
+    /// names and only that running transcript will. The log cannot judge it,
+    /// so it stays; full reachability belongs to [`Self::prune_unreachable`],
+    /// which a fresh start runs when no process can still be writing state
+    /// under ids the transcript has not seen yet.
     fn drop_tool_state_of(
         &mut self,
         dropped: &HashSet<String>,
@@ -2346,15 +2408,47 @@ where
         if dropped.is_empty() {
             return;
         }
-        let mut stale = dropped.clone();
+        let exempt: HashSet<String> = self
+            .meta
+            .pending_background
+            .iter()
+            .chain(
+                self.subagents
+                    .iter()
+                    .filter(|sa| sa.plugin.is_some())
+                    .map(|sa| &sa.tool_use_id),
+            )
+            .cloned()
+            .collect();
+        let mut swallowed: HashSet<String> = dropped
+            .iter()
+            .filter(|id| !exempt.contains(*id))
+            .cloned()
+            .collect();
         for id in dropped {
+            if exempt.contains(id) {
+                continue;
+            }
             if let Some(msgs) = self.subagent_messages.remove(id) {
-                stale.extend(msgs.iter().flat_map(&tool_ids));
+                swallowed.extend(msgs.iter().flat_map(&tool_ids));
             }
         }
         self.subagents
-            .retain(|sa| !dropped.contains(&sa.tool_use_id));
-        self.tool_outputs.retain(|id, _| !stale.contains(id));
+            .retain(|sa| !dropped.contains(&sa.tool_use_id) || exempt.contains(&sa.tool_use_id));
+        let named: HashSet<String> = self
+            .messages
+            .iter()
+            .flat_map(&tool_ids)
+            .chain(
+                self.subagent_messages
+                    .values()
+                    .flat_map(|msgs| msgs.iter())
+                    .flat_map(&tool_ids),
+            )
+            .chain(exempt)
+            .collect();
+        self.tool_outputs
+            .retain(|id, _| !swallowed.contains(id) || named.contains(id));
     }
 
     pub fn usage_by_spec(&self) -> &HashMap<String, StoredTokenUsage> {
@@ -2416,34 +2510,144 @@ where
         self.touch();
     }
 
-    /// After `messages` loses turns (rewind), state keyed by tool_use_id can
-    /// point at calls that no longer exist. On restore that shows up as ghost
-    /// subagent tabs and leaked tool outputs, and every later rewrite and
-    /// archive would carry them again, so this drops everything not reachable
-    /// from `messages`. A plugin task is never reachable from them: its plugin
-    /// runs it beside the chat, so a rewind leaves it alone.
+    /// State keyed by `tool_use_id` outlives the turns that named it: a
+    /// compaction drops the message while the transcript and outputs it held
+    /// stay in the log, and every later rewrite and archive carries them
+    /// again. This drops what the live transcript no longer reaches, which is
+    /// what a rewind and a fresh start need to agree on (a compaction drops
+    /// narrower still, see [`Self::drop_tool_state_of`]):
+    ///
+    /// - A task's transcript is live when a main message names its id, when
+    ///   [`SessionMeta::pending_background`] still waits for its result, or
+    ///   when a plugin runs it beside the chat.
+    /// - A tool output is live when a main message or a live transcript names
+    ///   its id.
+    ///
+    /// Memory only: landing this on disk is the caller's call, since a reader
+    /// must never write. Records dropped from a log that was read from disk
+    /// are already parked in an archive window, or old enough that nobody
+    /// reads them any more.
     ///
     /// If you add another field keyed by tool_use_id, prune it here too.
-    pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
-        let mut kept: HashSet<String> = self.messages.iter().flat_map(&tool_ids).collect();
-        kept.extend(
+    pub fn prune_unreachable(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) -> Pruned {
+        let doomed = self.doomed(&tool_ids);
+        self.apply_doomed(&doomed)
+    }
+
+    /// The doomed sets without dropping: [`Self::prune_unreachable`] is this
+    /// plus the retain, so the fresh start can count, park, and only then
+    /// drop what it copied, in memory included.
+    fn doomed(&self, tool_ids: &impl Fn(&M) -> Vec<String>) -> Doomed {
+        let mut live: HashSet<String> = self.messages.iter().flat_map(tool_ids).collect();
+        live.extend(self.meta.pending_background.iter().cloned());
+        live.extend(
             self.subagents
                 .iter()
                 .filter(|sa| sa.plugin.is_some())
                 .map(|sa| sa.tool_use_id.clone()),
         );
-        self.subagent_messages.retain(|id, _| kept.contains(id));
-        self.subagents.retain(|sa| kept.contains(&sa.tool_use_id));
-
-        let live: HashSet<String> = self
+        let named: HashSet<String> = self
             .subagent_messages
-            .values()
-            .flat_map(|msgs| msgs.iter())
-            .flat_map(&tool_ids)
-            .chain(kept)
+            .iter()
+            .filter(|(id, _)| live.contains(*id))
+            .flat_map(|(_, msgs)| msgs.iter())
+            .flat_map(tool_ids)
+            .chain(live.iter().cloned())
             .collect();
-        self.tool_outputs.retain(|id, _| live.contains(id));
+        Doomed {
+            transcripts: self
+                .subagent_messages
+                .keys()
+                .filter(|id| !live.contains(*id))
+                .cloned()
+                .collect(),
+            rows: self
+                .subagents
+                .iter()
+                .map(|sa| sa.tool_use_id.clone())
+                .filter(|id| !live.contains(id))
+                .collect(),
+            outputs: self
+                .tool_outputs
+                .keys()
+                .filter(|id| !named.contains(*id))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn apply_doomed(&mut self, doomed: &Doomed) -> Pruned {
+        self.subagent_messages
+            .retain(|id, _| !doomed.transcripts.contains(id));
+        self.subagents
+            .retain(|sa| !doomed.rows.contains(&sa.tool_use_id));
+        self.tool_outputs
+            .retain(|id, _| !doomed.outputs.contains(id));
+        Pruned {
+            transcripts: doomed.transcripts.len(),
+            outputs: doomed.outputs.len(),
+        }
+    }
+
+    /// [`Self::prune_unreachable`] plus the rewrite that lands it, for a
+    /// session whose messages just lost turns. This is the full pass even
+    /// mid-run, accepted as it stands on main: a task whose transcript has
+    /// not landed yet can lose outputs here too, and what a rewind cut has
+    /// never been parkable until per-window archives. A compaction happens
+    /// with no user decision in front of it, so it uses the narrow
+    /// [`Self::drop_tool_state_of`] instead.
+    pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
+        self.prune_unreachable(tool_ids);
         self.rewrite();
+    }
+
+    /// The fresh start of a session whose log holds records nothing reaches
+    /// any more: park the log as an archived window sealed by
+    /// [`SealedBy::Pruning`], then write the filtered session as the whole
+    /// file. The link comes first, so the records this drops are readable
+    /// through `archive/<id>/` before the rewrite can reach them. Pruning is a
+    /// convenience and the window is its guarantee: when the park fails, this
+    /// does nothing at all, memory included, because a cleanup is never worth
+    /// the loss a rewrite forced by its own reason accepts. Nothing was
+    /// dropped, nothing is touched: opening a clean session writes no bytes.
+    /// A rewrite that fails only warns, because the filtered session in memory
+    /// is what the run goes on with either way, and the window it parked is
+    /// taken back so a run of failing opens cannot stack mirrors of one log.
+    pub fn prune_at_open(
+        &mut self,
+        claim: &SessionClaim,
+        dir: &StateDir,
+        tool_ids: impl Fn(&M) -> Vec<String>,
+    ) where
+        M: Serialize + DeserializeOwned,
+        U: Serialize,
+        T: Serialize,
+    {
+        let doomed = self.doomed(&tool_ids);
+        if doomed.is_empty() {
+            return;
+        }
+        let Ok(sessions) = dir.ensure_subdir(SESSIONS_DIR) else {
+            warn!(session_id = %self.id, "cannot open the sessions dir to prune a session");
+            return;
+        };
+        let Some(parked) = park_log(&sessions, self.id, SealedBy::Pruning, self.updated_at) else {
+            warn!(session_id = %self.id, "a session whose log cannot park is not pruned");
+            return;
+        };
+        let pruned = self.apply_doomed(&doomed);
+        self.updated_at = now_epoch();
+        if let Err(e) = claim.persist(self) {
+            warn!(error = %e, session_id = %self.id, "cannot write the pruned session");
+            un_park(&parked);
+        } else {
+            info!(
+                session_id = %self.id,
+                transcripts = pruned.transcripts,
+                outputs = pruned.outputs,
+                "pruned unreachable records from a session log"
+            );
+        }
     }
 
     pub fn save(&mut self, claim: &SessionClaim, dir: &StateDir) -> Result<(), SessionError> {
@@ -2686,7 +2890,7 @@ mod tests {
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
-        OLDEST_LOG_FORMAT_VERSION, SCAN_CACHE_FILE, Session, SessionClaim, SessionError,
+        OLDEST_LOG_FORMAT_VERSION, Pruned, SCAN_CACHE_FILE, Session, SessionClaim, SessionError,
         SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource, check_log_format,
     };
     use crate::StateDir;
@@ -2756,6 +2960,47 @@ mod tests {
 
     fn assistant_message(text: &str) -> Value {
         text_message("assistant", text)
+    }
+
+    /// A message naming one tool id. The driver reads ids out of a turn's
+    /// blocks; here a message that is a plain string names that id, and a json
+    /// turn, which is what a summary or a prompt looks like here, names none.
+    fn named_ids(message: &Value) -> Vec<String> {
+        message.as_str().map(str::to_owned).into_iter().collect()
+    }
+
+    fn subagent(id: &str, plugin: Option<&str>) -> StoredSubagent {
+        StoredSubagent {
+            tool_use_id: id.into(),
+            name: "sub".into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: plugin.map(Arc::from),
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        }
+    }
+
+    /// What a session still holds, sorted, so one line says the whole verdict:
+    /// transcripts, tool outputs, listed subagents.
+    fn reachable(session: &TestSession) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
+        };
+        (
+            sorted(session.subagent_messages().keys().cloned().collect()),
+            sorted(session.tool_outputs().keys().cloned().collect()),
+            sorted(
+                session
+                    .subagents()
+                    .iter()
+                    .map(|sa| sa.tool_use_id.clone())
+                    .collect(),
+            ),
+        )
     }
 
     fn text_message(role: &str, text: &str) -> Value {
@@ -2874,23 +3119,6 @@ mod tests {
 
     #[test]
     fn prune_orphans_drops_unreachable_tool_state() {
-        fn ids(m: &Value) -> Vec<String> {
-            vec![m.as_str().unwrap().to_owned()]
-        }
-        fn subagent(id: &str, plugin: Option<&str>) -> StoredSubagent {
-            StoredSubagent {
-                tool_use_id: id.into(),
-                name: "sub".into(),
-                model: None,
-                thinking: None,
-                fast: false,
-                plugin: plugin.map(Arc::from),
-                cost: None,
-                started_at: None,
-                ended_at: None,
-            }
-        }
-
         let mut session: TestSession = Session::new("model", "/p");
         session.push_message("task-live".into());
         for (task, tool) in [
@@ -2917,7 +3145,7 @@ mod tests {
             session.insert_tool_output(id.into(), Arc::new(Value::Null));
         }
 
-        session.prune_orphans(ids);
+        session.prune_orphans(named_ids);
 
         let mut transcripts: Vec<_> = session.subagent_messages().keys().collect();
         transcripts.sort();
@@ -2931,6 +3159,184 @@ mod tests {
         let mut outputs: Vec<_> = session.tool_outputs().keys().cloned().collect();
         outputs.sort();
         assert_eq!(outputs, ["monitor-tool", "sub-tool", "task-live"]);
+    }
+
+    /// A task leaves three kinds of records behind: its transcript under the
+    /// `tool_use` id, the outputs its own turns used, and its own output. Once
+    /// no main message names the id, none of them render anywhere, and the
+    /// output of a task nothing reads is pure weight in every read and rewrite.
+    #[test]
+    fn prune_unreachable_drops_what_no_main_message_names() {
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message("task-live".into());
+        for (task, tools) in [
+            ("task-live", ["sub-tool", "shared-tool"]),
+            ("task-dead", ["dead-tool", "shared-tool"]),
+        ] {
+            session.subagent_messages.insert(
+                task.into(),
+                Arc::new(tools.iter().map(|tool| Value::from(*tool)).collect()),
+            );
+        }
+        session.set_subagents(vec![
+            subagent("task-live", None),
+            subagent("task-dead", None),
+        ]);
+        for id in [
+            "task-live",
+            "task-dead",
+            "sub-tool",
+            "shared-tool",
+            "dead-tool",
+            "orphan",
+        ] {
+            session.insert_tool_output(id.into(), Arc::new(Value::Null));
+        }
+
+        let pruned = session.prune_unreachable(named_ids);
+
+        assert_eq!(
+            reachable(&session),
+            (
+                vec!["task-live".to_owned()],
+                vec!["shared-tool", "sub-tool", "task-live"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                vec!["task-live".to_owned()],
+            ),
+            "an output only a dead transcript names goes with it, one a live one \
+             names stays renderable"
+        );
+        assert_eq!(
+            pruned,
+            Pruned {
+                transcripts: 1,
+                outputs: 3,
+            }
+        );
+    }
+
+    /// Two owners hold a transcript without a main message naming it: a
+    /// background result still owed, and the plugin running the task beside the
+    /// chat. Neither leaves the transcript when a summary replaces the turn
+    /// that started it, so only the third case has nothing left to keep.
+    #[test_case(true, false, true ; "a_background_result_still_owed")]
+    #[test_case(false, true, true ; "a_plugin_running_it_beside_the_chat")]
+    #[test_case(false, false, false ; "nothing_reaching_it")]
+    fn only_a_live_owner_keeps_a_transcript(pending: bool, plugin: bool, kept: bool) {
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("the turn a summary replaced"));
+        session
+            .subagent_messages
+            .insert("task".into(), Arc::new(vec!["tool".into()]));
+        session.set_subagents(vec![subagent("task", plugin.then_some("ci"))]);
+        session.insert_tool_output("task".into(), Arc::new(Value::Null));
+        session.insert_tool_output("tool".into(), Arc::new(Value::Null));
+        session.meta.pending_background = pending.then(|| "task".to_owned()).into_iter().collect();
+
+        session.prune_unreachable(named_ids);
+
+        assert_eq!(session.subagent_messages().contains_key("task"), kept);
+        assert_eq!(session.tool_outputs().contains_key("tool"), kept);
+    }
+
+    /// Compaction reaches the writer as a shorter history, and the records the
+    /// dropped turns held have to leave in the same rewrite instead of riding
+    /// every later one. A task still waiting on its background result keeps
+    /// everything, since the notice that settles it is still to come.
+    #[test]
+    fn compaction_prunes_the_dropped_turns_and_spares_a_running_task() {
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = state.ensure_subdir(SESSIONS_DIR).unwrap();
+        let mut session: TestSession = Session::new("model", "/p");
+        for task in ["task-done", "task-running"] {
+            session.push_message(task.into());
+            session
+                .subagent_messages
+                .insert(task.into(), Arc::new(vec![format!("{task}-tool").into()]));
+            session.insert_tool_output(task.into(), Arc::new(Value::Null));
+            session.insert_tool_output(format!("{task}-tool"), Arc::new(Value::Null));
+            session.subagents.push(subagent(task, None));
+        }
+        session.meta.pending_background = vec!["task-running".to_owned()];
+        let mut session = Arc::new(session);
+        let claim = claim_id(&dir, session.id);
+        claim.persist(&*session).unwrap();
+
+        let summary = HistorySnapshot::new(vec![user_message("so far")]);
+        let meta = session.meta.clone();
+        Session::checkpoint(&mut session, Some(&summary), meta, Value::Null, named_ids);
+        claim.persist(&*session).unwrap();
+
+        assert_eq!(
+            reachable(&TestSession::load_from(session.id, &dir).unwrap()),
+            (
+                vec!["task-running".to_owned()],
+                vec!["task-running", "task-running-tool"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                vec!["task-running".to_owned()],
+            ),
+            "the rewritten log keeps only what the summary still reaches"
+        );
+    }
+
+    /// A background task's tool outputs land the moment its tools end; its
+    /// transcript only when its prompt does. A compaction running while the
+    /// task is mid-prompt therefore sees outputs nothing names yet, and must
+    /// spare them: the only record that ever will name them is still being
+    /// written, and a restart assembles the task's tab from log alone. The
+    /// summary swallowing the task's own call changes nothing, exempt or not.
+    #[test_case(true ; "owed_a_background_result")]
+    #[test_case(false ; "run_by_a_plugin")]
+    fn compaction_spares_tools_whose_transcript_has_not_landed(owed: bool) {
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = state.ensure_subdir(SESSIONS_DIR).unwrap();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message("the turn a summary replaced".into());
+        session.push_message("task".into());
+        session.insert_tool_output("task-tool".into(), Arc::new(Value::Null));
+        session
+            .subagents
+            .push(subagent("task", (!owed).then_some("ci")));
+        if owed {
+            session.meta.pending_background = vec!["task".to_owned()];
+        }
+        let mut session = Arc::new(session);
+        let claim = claim_id(&dir, session.id);
+        claim.persist(&*session).unwrap();
+
+        let summary = HistorySnapshot::new(vec![user_message("so far")]);
+        let meta = session.meta.clone();
+        Session::checkpoint(&mut session, Some(&summary), meta, Value::Null, named_ids);
+        claim.persist(&*session).unwrap();
+
+        let loaded = TestSession::load_from(session.id, &dir).unwrap();
+        assert_eq!(loaded.messages().len(), 1, "the summary landed");
+        assert_eq!(
+            reachable(&loaded),
+            (
+                vec![],
+                vec!["task-tool".to_owned()],
+                vec!["task".to_owned()]
+            ),
+            "the compaction swallowed the task's call yet left its unnamed tool alone"
+        );
+
+        // The prompt ends and the transcript lands: the full pass a fresh
+        // start runs now names the output, so keeping it was reachability,
+        // not cruft.
+        let mut session = Arc::into_inner(session).expect("the writer is the only holder");
+        session.set_subagent_messages("task".to_owned(), vec!["task-tool".into()], named_ids);
+        assert_eq!(
+            session.prune_unreachable(named_ids),
+            Pruned::default(),
+            "the pass that could now drop it keeps it"
+        );
     }
 
     #[test]
@@ -3963,6 +4369,154 @@ mod tests {
                 sealed_by: SealedBy::Compaction,
             }]
         );
+    }
+
+    /// A fresh start is where records a compaction orphaned long ago can leave
+    /// the live log for good: no message names them any more, so no later
+    /// dropping rewrite would ever park them again. The log gets its archive
+    /// name first, so the window still answers for them, and only then is the
+    /// filtered session written as the whole file.
+    #[test]
+    fn a_fresh_start_parks_the_log_before_it_prunes_it() {
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = state.ensure_subdir(SESSIONS_DIR).unwrap();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("the only turn the summary left"));
+        session
+            .subagent_messages
+            .insert("task-dead".into(), Arc::new(vec!["dead-tool".into()]));
+        session.set_subagents(vec![subagent("task-dead", None)]);
+        session.insert_tool_output("dead-tool".into(), Arc::new(Value::Null));
+        let claim = claim_for(&dir, &session);
+        session.save_to(&claim, &dir).unwrap();
+        let sealed_at = session.updated_at;
+        let transcript = session.messages().to_vec();
+        drop(claim);
+        let bloated = fs::read(jsonl_path(&dir, session.id)).unwrap();
+
+        let (mut loaded, claim) = TestSession::claim_and_load_from(session.id, &dir).unwrap();
+        loaded.prune_at_open(&claim, &state, named_ids);
+
+        let windows = TestSession::archive_windows_in(session.id, &dir);
+        assert_eq!(
+            windows,
+            [ArchiveWindow {
+                seq: 1,
+                sealed_at,
+                sealed_by: SealedBy::Pruning,
+            }],
+            "the window is sealed by the pruning, at the time the log last stood"
+        );
+        assert_eq!(
+            fs::read(archive_paths(&dir, session.id)[0].as_path()).unwrap(),
+            bloated,
+            "the parked window is the log exactly as it stood, so the link came first"
+        );
+        let parked = TestSession::archive_in(session.id, 1, &dir)
+            .unwrap()
+            .expect("the parked window is there");
+        assert_eq!(parked.subagent_messages()["task-dead"].len(), 1);
+        assert!(parked.tool_outputs().contains_key("dead-tool"));
+
+        let live = TestSession::load_from(session.id, &dir).unwrap();
+        assert_eq!(live.messages(), transcript.as_slice());
+        assert!(
+            live.subagent_messages().is_empty() && !live.tool_outputs().contains_key("dead-tool"),
+            "the rewritten log carries the same messages without the dead records"
+        );
+
+        let pruned_bytes = fs::read(jsonl_path(&dir, session.id)).unwrap();
+        loaded.push_message(user_message("the next turn"));
+        claim.persist(&loaded).unwrap();
+        assert!(
+            fs::read(jsonl_path(&dir, session.id))
+                .unwrap()
+                .starts_with(&pruned_bytes),
+            "the pruned rewrite left the claim a usable append cursor"
+        );
+    }
+
+    /// A session with nothing to prune is the common case, and a run that only
+    /// opens it must not rewrite a gigabyte to say so.
+    #[test]
+    fn opening_a_clean_session_touches_no_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = state.ensure_subdir(SESSIONS_DIR).unwrap();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message("task-live".into());
+        session
+            .subagent_messages
+            .insert("task-live".into(), Arc::new(vec!["tool".into()]));
+        session.insert_tool_output("tool".into(), Arc::new(Value::Null));
+        session.save_to(&claim_for(&dir, &session), &dir).unwrap();
+        let path = jsonl_path(&dir, session.id);
+        let before = (
+            fs::read(&path).unwrap(),
+            fs::metadata(&path).unwrap().modified().unwrap(),
+        );
+
+        let (mut loaded, claim) = TestSession::claim_and_load_from(session.id, &dir).unwrap();
+        loaded.prune_at_open(&claim, &state, named_ids);
+
+        assert_eq!(
+            (
+                fs::read(&path).unwrap(),
+                fs::metadata(&path).unwrap().modified().unwrap()
+            ),
+            before,
+            "opening a session that holds nothing unreachable writes no bytes"
+        );
+        assert!(!archive_dir_for(&dir, session.id).exists());
+    }
+
+    /// Pruning is a convenience, and the parked window is its guarantee: when
+    /// the archive cannot be written the session opens whole, in memory and on
+    /// disk, exactly as a build without any pruning would open it. A cleanup
+    /// that could not copy drops nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_whose_log_cannot_park_opens_unpruned() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = state.ensure_subdir(SESSIONS_DIR).unwrap();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("the only turn the summary left"));
+        session
+            .subagent_messages
+            .insert("task-dead".into(), Arc::new(vec!["dead-tool".into()]));
+        session.set_subagents(vec![subagent("task-dead", None)]);
+        session.insert_tool_output("dead-tool".into(), Arc::new(Value::Null));
+        let claim = claim_for(&dir, &session);
+        session.save_to(&claim, &dir).unwrap();
+        drop(claim);
+        let path = jsonl_path(&dir, session.id);
+        let untouched = (
+            fs::read(&path).unwrap(),
+            fs::metadata(&path).unwrap().modified().unwrap(),
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (mut loaded, claim) = TestSession::claim_and_load_from(session.id, &dir).unwrap();
+        loaded.prune_at_open(&claim, &state, named_ids);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            loaded.subagent_messages().contains_key("task-dead")
+                && loaded.tool_outputs().contains_key("dead-tool"),
+            "the run keeps what the failed park could not copy"
+        );
+        assert_eq!(
+            (
+                fs::read(&path).unwrap(),
+                fs::metadata(&path).unwrap().modified().unwrap()
+            ),
+            untouched,
+            "and the log waits for a pruning it can park behind"
+        );
+        assert!(!dir.join(ARCHIVE_DIR).exists());
     }
 
     /// An archive written before the sidecar existed still lists, with the

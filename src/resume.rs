@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use maki_agent::session::{Resumed, StoredSession};
+use maki_agent::session::{Resumed, StoredSession, message_tool_ids, read_pruned};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, SessionError};
@@ -168,6 +168,7 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
         match StoredSession::claim_and_load(id.id(), storage) {
             Ok((mut session, claim)) => {
                 session.set_cwd(cwd.to_owned());
+                session.prune_at_open(&claim, storage, message_tool_ids);
                 return Ok(Resolved {
                     id,
                     start_type: source.start_type(),
@@ -183,7 +184,7 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
     // The target is claimed before the source is read, so `--fork-session`
     // onto its own source id fails as an id already in use.
     let claim = claim_unused(&id, cli.fork_session, storage)?;
-    let session = match StoredSession::read_only(source.reference().id(), storage) {
+    let session = match read_pruned(source.reference().id(), storage) {
         Ok(session) => Some(copy(session, &claim, cwd, storage)?),
         Err(e) => {
             source.unreadable(e)?;
@@ -279,10 +280,12 @@ fn parse_id<T: FromStr<Err: Display>>(raw: &str) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
 
     use clap::Parser;
+    use maki_agent::ToolOutput;
     use maki_providers::{Message, TokenUsage};
-    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_storage::sessions::{SESSIONS_DIR, SealedBy};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -302,6 +305,7 @@ mod tests {
     const SURVIVED: &str = "a refused run must leave the session it pointed at alone";
     const COPY_ON_DISK: &str = "a copy has to be a session on disk before the run starts";
     const FORK_CWD: &str = "/project/fork";
+    const DEAD_TASK: &str = "task-no-message-names";
     const RESUME_CWD: &str = "/project/resume";
     const STORED_INPUT_TOKENS: u64 = 1_234;
     /// A session id spelled as the hex uuid a Claude Code compatible client
@@ -337,6 +341,26 @@ mod tests {
             ..Default::default()
         };
         let claim = SessionClaim::acquire(id, storage).expect("claim the session");
+        session
+            .save(&claim, storage)
+            .expect("write session to disk");
+        session.id
+    }
+
+    /// A log holding a subagent transcript no message names any more, plus the
+    /// output only it used: the weight a long session keeps carrying after its
+    /// summaries, until a fresh start drops it into an archived window.
+    fn save_bloated_session(storage: &StateDir, cwd: &str) -> MakiId {
+        let mut session = StoredSession::new(STORED_SPEC, cwd);
+        session.id = MakiId::generate();
+        session.push_message(Message::user(STORED_MESSAGE.to_owned()));
+        session.set_subagent_messages(
+            DEAD_TASK.into(),
+            vec![Message::user("working".into())],
+            message_tool_ids,
+        );
+        session.insert_tool_output(DEAD_TASK.into(), Arc::new(ToolOutput::Plain("out".into())));
+        let claim = SessionClaim::acquire(session.id, storage).expect("claim the session");
         session
             .save(&claim, storage)
             .expect("write session to disk");
@@ -448,6 +472,40 @@ mod tests {
             "{SURVIVED}"
         );
     }
+    /// Resuming in place is a fresh start on top of the log: records no message
+    /// reaches are parked as an archived window and left out of the rewrite, so
+    /// the run carries its conversation rather than the whole history of it.
+    #[test]
+    fn resuming_in_place_prunes_the_log_into_an_archived_window() {
+        let (_dir, storage, cwd) = empty_storage();
+        let id = save_bloated_session(&storage, &cwd);
+
+        let resolved = resolve(&cli(&["-r", ID_PLACEHOLDER], id), &cwd, &storage).expect("resumes");
+
+        assert_eq!(user_texts(&resolved), vec![STORED_MESSAGE]);
+        assert!(
+            resolved
+                .session
+                .expect("the resumed transcript")
+                .subagent_messages()
+                .is_empty(),
+            "the run does not carry a transcript nothing renders"
+        );
+        let windows = StoredSession::archive_windows(id, &storage);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].sealed_by, SealedBy::Pruning);
+        let parked = StoredSession::archive(id, windows[0].seq, &storage)
+            .unwrap()
+            .expect("the window is parked");
+        assert!(
+            parked.subagent_messages().contains_key(DEAD_TASK),
+            "the dropped transcript still answers through its window"
+        );
+        let live = StoredSession::load(id, &storage).expect(SURVIVED);
+        assert!(!live.subagent_messages().contains_key(DEAD_TASK));
+        assert!(!live.tool_outputs().contains_key(DEAD_TASK));
+    }
+
     /// `--continue` in a directory nobody has worked in yet is a fresh start,
     /// not a reason to refuse to launch.
     #[test]

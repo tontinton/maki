@@ -58,6 +58,26 @@ pub fn save_new(
     Ok(session.id)
 }
 
+/// The tool ids a turn names. Every subagent transcript and tool output is
+/// keyed by one, so this is the shape reachability is computed from.
+pub fn message_tool_ids(message: &Message) -> Vec<String> {
+    message
+        .tool_uses()
+        .map(|(id, _, _)| id.to_owned())
+        .collect()
+}
+
+/// A session read to show or export and never write: kept to what its live
+/// transcript reaches, so opening a session whose log still holds what a
+/// compaction summarized pulls the live conversation into memory and not the
+/// whole history of it. The file is left exactly as it was, archives included,
+/// which is where the records a reader cannot name anymore belong.
+pub fn read_pruned(id: MakiId, dir: &StateDir) -> Result<StoredSession, SessionError> {
+    let mut session = StoredSession::read_only(id, dir)?;
+    session.prune_unreachable(message_tool_ids);
+    Ok(session)
+}
+
 /// What a session says about itself besides its transcript: what export and
 /// `maki.session.read` answer with.
 #[derive(Debug, Clone, PartialEq)]
@@ -396,9 +416,13 @@ impl SessionStore {
             pending_background: self.mailbox.unsettled(),
             ..self.session.meta.clone()
         };
-        StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, |m| {
-            m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-        });
+        StoredSession::checkpoint(
+            &mut self.session,
+            Some(snapshot),
+            meta,
+            usage,
+            message_tool_ids,
+        );
         self.claim.persist(&self.session)
     }
 }
@@ -443,6 +467,7 @@ mod tests {
     const LINKED_LOG: &str = "linked.jsonl";
     const ORPHAN_TOOL_ID: &str = "tool-nobody-called";
     const ORPHAN_RESULT: &str = "ok";
+    const DEAD_TASK: &str = "task-no-message-names";
     const FRAME_SYSTEM: &str = "system the session was sent under";
     const FRAME_FINGERPRINT: &str = "0123456789abcdef";
     const FRAME_MCP_TOOL: &str = "srv__tool";
@@ -734,6 +759,98 @@ mod tests {
             .unwrap();
 
         assert!(load(&tmp).tool_outputs().contains_key("live"));
+    }
+
+    /// A summary that swallows the turns a task was spawned in takes that
+    /// task's transcript and outputs into the same rewrite, while a task whose
+    /// result is still owed keeps everything it needs to report back with.
+    #[test]
+    fn record_turn_prunes_the_task_state_a_summary_orphaned() {
+        fn call(id: &str) -> Message {
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(id, "task", serde_json::json!({}))],
+                ..Default::default()
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut track = track_on(&tmp);
+        for task in ["task-summarized", "task-running"] {
+            let session = Arc::make_mut(&mut track.store.session);
+            session.set_subagent_messages(
+                task.into(),
+                vec![call(&format!("{task}-tool"))],
+                message_tool_ids,
+            );
+            session.insert_tool_output(task.into(), Arc::new(ToolOutput::Plain("receipt".into())));
+            session.insert_tool_output(
+                format!("{task}-tool"),
+                Arc::new(ToolOutput::Plain("output".into())),
+            );
+        }
+        track
+            .store
+            .record_turn(
+                &HistorySnapshot::new(vec![call("task-summarized"), call("task-running")]),
+                CONTEXT_SIZE,
+                TokenUsage::default(),
+            )
+            .unwrap();
+        track.store.mailbox.track("task-running");
+
+        track
+            .store
+            .record_turn(
+                &HistorySnapshot::new(vec![Message::user("so far".into())]),
+                CONTEXT_SIZE,
+                TokenUsage::default(),
+            )
+            .unwrap();
+
+        let stored = load(&tmp);
+        for task in ["task-summarized", "task-running"] {
+            let kept = task == "task-running";
+            assert_eq!(
+                stored.subagent_messages().contains_key(task),
+                kept,
+                "{task} transcript"
+            );
+            for id in [task.to_owned(), format!("{task}-tool")] {
+                assert_eq!(stored.tool_outputs().contains_key(&id), kept, "{id} output");
+            }
+        }
+    }
+
+    /// A reader that shows or exports a session leaves it alone: pruning to
+    /// what the transcript reaches happens in memory, and the file keeps every
+    /// record, archives included, for whoever asks for an older window.
+    #[test]
+    fn a_read_only_load_prunes_memory_and_leaves_the_file_alone() {
+        let tmp = TempDir::new().unwrap();
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.id = session_id();
+        session.push_message(Message::user(PROMPT.into()));
+        session.set_subagent_messages(
+            DEAD_TASK.into(),
+            vec![Message::user("working".into())],
+            message_tool_ids,
+        );
+        session.insert_tool_output(
+            DEAD_TASK.into(),
+            Arc::new(ToolOutput::Plain("output".into())),
+        );
+        session.save(&claim(&tmp), &state_dir(&tmp)).unwrap();
+        let before = std::fs::read(log_path(&tmp)).unwrap();
+
+        let pruned = read_pruned(session_id(), &state_dir(&tmp)).unwrap();
+
+        assert!(pruned.subagent_messages().is_empty());
+        assert!(!pruned.tool_outputs().contains_key(DEAD_TASK));
+        assert_eq!(
+            std::fs::read(log_path(&tmp)).unwrap(),
+            before,
+            "{UNTOUCHED}"
+        );
     }
 
     #[test]

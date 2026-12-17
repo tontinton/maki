@@ -5711,8 +5711,9 @@ maki.session.windows({opts?})
 ```
 
 Lists a session's transcript windows, newest first. `[1]` is the current
-window. The rest are archives, each sealed by the compaction or rewind
-that replaced its turns. Listing reads no transcript, so it stays cheap.
+window. The rest are archives, each sealed by the compaction, rewind or
+pruning that replaced its turns. Listing reads no transcript, so it stays
+cheap.
 
 Each window is:
 ```text
@@ -5720,9 +5721,15 @@ Each window is:
   id = "current" | "<seq>",  -- pass to `messages` or `subagents`
   created_at,                -- when the window began, in Unix seconds,
                              -- or nil if unknown
-  kind = "current" | "compaction" | "rewind" | "unknown",
+  kind = "current" | "compaction" | "rewind" | "pruning" | "unknown",
 }
 ```
+
+A window sealed by `pruning` holds the turns the live session holds, and
+keeps holding them until the next rewrite that drops messages, so a plugin
+that walks every window can meet one record twice. The current window's
+`created_at` ignores those seals, because a pruning window closes the
+present instead of an older generation.
 
 Requires the `session_read` [plugin permission](#plugin-permissions).
 
