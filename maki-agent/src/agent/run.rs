@@ -1150,14 +1150,8 @@ impl<'h> Agent<'h> {
             .map(|live| Arc::clone(live.tools.filter()))
             .ok_or_else(no_frame)?;
         let ctx = self.tool_context(filter);
-        tool_dispatch::process_tool_calls(
-            response,
-            &mut self.recent_calls,
-            self.history,
-            &self.event_tx,
-            &ctx,
-        )
-        .await
+        tool_dispatch::process_tool_calls(response, &mut self.recent_calls, self.history, &ctx)
+            .await
     }
 
     fn tool_context(&self, tool_filter: Arc<ToolFilter>) -> ToolContext {
