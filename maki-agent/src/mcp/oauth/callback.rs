@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use maki_providers::browser::{LOGIN_START_PATH, login_redirect_response};
 use rcgen::{CertifiedKey, KeyPair};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -91,7 +92,12 @@ impl CallbackServer {
         format!("{scheme}://{}:{}{}", self.hostname, self.port, self.path)
     }
 
-    pub async fn wait_for_callback(self, expected_state: &str) -> Result<CallbackResult, String> {
+    /// Also serves [`LOGIN_START_PATH`], which redirects to `authorize_url`.
+    pub async fn wait_for_callback(
+        self,
+        expected_state: &str,
+        authorize_url: &str,
+    ) -> Result<CallbackResult, String> {
         loop {
             let (tcp, _) = self
                 .listener
@@ -99,7 +105,8 @@ impl CallbackServer {
                 .await
                 .map_err(|e| format!("accept failed: {e}"))?;
 
-            match timeout(CONNECTION_TIMEOUT, self.serve(tcp, expected_state)).await {
+            let served = self.serve(tcp, expected_state, authorize_url);
+            match timeout(CONNECTION_TIMEOUT, served).await {
                 Ok(Some(result)) => return result,
                 Ok(None) => {}
                 Err(_) => debug!("callback connection timed out"),
@@ -112,9 +119,10 @@ impl CallbackServer {
         &self,
         tcp: TcpStream,
         expected_state: &str,
+        authorize_url: &str,
     ) -> Option<Result<CallbackResult, String>> {
         match &self.tls {
-            None => self.handle(tcp, expected_state).await,
+            None => self.handle(tcp, expected_state, authorize_url).await,
             // Browsers drop the first handshake to show the certificate
             // warning, then reconnect once the user proceeds.
             Some(acceptor) => {
@@ -123,7 +131,7 @@ impl CallbackServer {
                     .await
                     .inspect_err(|e| debug!(error = %e, "callback TLS handshake failed"))
                     .ok()?;
-                self.handle(stream, expected_state).await
+                self.handle(stream, expected_state, authorize_url).await
             }
         }
     }
@@ -132,6 +140,7 @@ impl CallbackServer {
         &self,
         mut stream: S,
         expected_state: &str,
+        authorize_url: &str,
     ) -> Option<Result<CallbackResult, String>> {
         let mut buf = Vec::with_capacity(1024);
         let mut tmp = [0u8; 1024];
@@ -154,12 +163,13 @@ impl CallbackServer {
         let line = request.lines().next()?;
         let path = line.split_whitespace().nth(1).unwrap_or("");
 
-        if !path.starts_with(self.path.as_str()) {
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        let login_start = route == LOGIN_START_PATH;
+        if !login_start && !path.starts_with(self.path.as_str()) {
             let _ = respond(&mut stream, 404, "Not Found").await;
             return None;
         }
 
-        let query = path.split('?').nth(1).unwrap_or("");
         let params = parse_query(query);
 
         // RFC 6749 4.1.2.1: error redirects carry `state` too. Gating
@@ -168,6 +178,13 @@ impl CallbackServer {
         let state = params.iter().find(|(k, _)| k == "state");
         if state.map(|(_, v)| v.as_str()) != Some(expected_state) {
             let _ = respond(&mut stream, 403, "State mismatch").await;
+            return None;
+        }
+
+        if login_start {
+            let response = login_redirect_response(authorize_url);
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
             return None;
         }
 
@@ -287,10 +304,20 @@ mod tests {
     const TEST_STATE: &str = "test-state";
     const TEST_CODE: &str = "auth-code";
     const TEST_ISSUER: &str = "https://auth.example.com";
+    const TEST_AUTHORIZE_URL: &str = "https://auth.example.com/authorize?state=test-state";
+    const OTHER_STATE: &str = "other-state";
+    const REDIRECT_STATUS: &str = "HTTP/1.1 302";
+    const FORBIDDEN_STATUS: &str = "HTTP/1.1 403";
+    const LOCATION_HEADER: &str = "location";
+
+    fn redirect_request_target(path: &str) -> String {
+        format!("{path}?code={TEST_CODE}&state={TEST_STATE}&iss={TEST_ISSUER}")
+    }
 
     fn redirect_request(path: &str) -> String {
         format!(
-            "GET {path}?code={TEST_CODE}&state={TEST_STATE}&iss={TEST_ISSUER} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            redirect_request_target(path)
         )
     }
 
@@ -315,7 +342,11 @@ mod tests {
             .await
             .unwrap();
         let port = server.port;
-        let handle = tokio::spawn(async move { server.wait_for_callback(TEST_STATE).await });
+        let handle = tokio::spawn(async move {
+            server
+                .wait_for_callback(TEST_STATE, TEST_AUTHORIZE_URL)
+                .await
+        });
 
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req = redirect_request(path.unwrap_or(CALLBACK_PATH));
@@ -324,6 +355,48 @@ mod tests {
         let result = handle.await.unwrap().unwrap();
         assert_eq!(result.code, TEST_CODE);
         assert_eq!(result.issuer.as_deref(), Some(TEST_ISSUER));
+    }
+
+    async fn get(port: u16, target: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    fn header<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+        response
+            .lines()
+            .find_map(|line| line.split_once(": ").filter(|(key, _)| *key == name))
+            .map(|(_, value)| value)
+    }
+
+    #[test_case(TEST_STATE,  REDIRECT_STATUS,  Some(TEST_AUTHORIZE_URL) ; "matching_state")]
+    #[test_case(OTHER_STATE, FORBIDDEN_STATUS, None                      ; "other_state")]
+    #[tokio::test]
+    async fn login_start_redirects_then_the_callback_still_lands(
+        state: &str,
+        status: &str,
+        location: Option<&str>,
+    ) {
+        let server = CallbackServer::bind(None, None, None, CallbackScheme::Http)
+            .await
+            .unwrap();
+        let port = server.port;
+        let handle = tokio::spawn(async move {
+            server
+                .wait_for_callback(TEST_STATE, TEST_AUTHORIZE_URL)
+                .await
+        });
+
+        let response = get(port, &format!("{LOGIN_START_PATH}?state={state}")).await;
+        assert!(response.starts_with(status));
+        assert_eq!(header(&response, LOCATION_HEADER), location);
+
+        get(port, &redirect_request_target(CALLBACK_PATH)).await;
+        assert_eq!(handle.await.unwrap().unwrap().code, TEST_CODE);
     }
 
     #[test_case(None, None, CallbackScheme::Http, "http://127.0.0.1" ; "defaults")]
@@ -379,7 +452,11 @@ mod tests {
             .await
             .unwrap();
         let port = server.port;
-        let handle = tokio::spawn(async move { server.wait_for_callback(TEST_STATE).await });
+        let handle = tokio::spawn(async move {
+            server
+                .wait_for_callback(TEST_STATE, TEST_AUTHORIZE_URL)
+                .await
+        });
 
         let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
