@@ -285,6 +285,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::testing::default_model;
 
     #[test]
     fn after_instructions_slot_lands_after_instructions() {
@@ -300,12 +301,7 @@ mod tests {
                 content: EXTRA.into(),
             },
         );
-        let prompt = build_system_prompt(
-            &vars,
-            &format!("\n{INSTR}"),
-            &slots,
-            &Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap(),
-        );
+        let prompt = build_system_prompt(&vars, &format!("\n{INSTR}"), &slots, &default_model());
         assert!(prompt.find(INSTR).unwrap() < prompt.find(EXTRA).unwrap());
     }
 

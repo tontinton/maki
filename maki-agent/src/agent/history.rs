@@ -699,6 +699,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::testing::assert_ends_with_cancel_marker;
 
     const FIRST: &str = "first";
     const SECOND: &str = "second";
@@ -708,15 +709,6 @@ mod tests {
     const LAYER_PLUGIN: &str = "condenser";
     const COMPACTION_FIELD: &str = "compaction";
     const HEAD_LEN: usize = 2;
-
-    #[track_caller]
-    fn assert_ends_with_cancel_marker(history: &History) {
-        let last = history.as_slice().last().unwrap();
-        assert!(matches!(last.role, Role::User));
-        assert!(
-            matches!(&last.content[0], ContentBlock::Text { text } if text == USER_CANCEL_MARKER)
-        );
-    }
 
     fn make_tool_use_msg(ids: &[&str]) -> Message {
         Message {
