@@ -1068,7 +1068,9 @@ fn pair_tool_calls(messages: &mut Vec<Message>) {
 /// marked as the head it wrote, then the tail that was not summarized, which
 /// carries no mark. Returns the new list and the length of its head, so the
 /// caller can report how many messages carried over. Context updates are
-/// dropped here, as [`History::restart`] would, so the counts hold.
+/// dropped here, as [`History::restart`] would, so the counts hold. A layer
+/// may cut between a tool call and its result. No provider takes that, so
+/// the head is paired before it lands.
 ///
 /// The head carries the first kept message's stamp, not "now". It is followed
 /// by the carried tail, whose stamps predate the summary call that just
@@ -1076,7 +1078,7 @@ fn pair_tool_calls(messages: &mut Vec<Message>) {
 /// at the join, and a timing reader would see a negative gap. The compaction
 /// call's own wall time then falls to the first carried message instead.
 fn rebuild_history(
-    result: Vec<Message>,
+    mut result: Vec<Message>,
     history: &[Message],
     summarized: usize,
     post_compaction_instructions: Option<&str>,
@@ -1090,11 +1092,9 @@ fn rebuild_history(
             ..msg
         })
     };
-    let mut new_history: Vec<Message> = result
-        .into_iter()
-        .filter(|m| !m.is_context_update())
-        .map(stamp)
-        .collect();
+    result.retain(|m| !m.is_context_update());
+    pair_tool_calls(&mut result);
+    let mut new_history: Vec<Message> = result.into_iter().map(stamp).collect();
     let len = new_history.len();
     if let Some(last) = new_history.last_mut() {
         last.compaction = Some(CompactionMark {
@@ -1603,6 +1603,21 @@ mod tests {
             assert!(at >= prev, "timestamps must not go backwards: {rebuilt:?}");
             prev = at;
         }
+    }
+
+    const CUT_ID: &str = "cut";
+
+    /// The mark is set after pairing, so it counts the head that landed.
+    #[test_case(vec![Message::user(KEPT_TEXT.into()), tool_use(CUT_ID)] ; "trailing_call_is_closed")]
+    #[test_case(vec![Message { role: Role::User, content: vec![tool_result(CUT_ID)], ..Default::default() }, Message::user(KEPT_TEXT.into())] ; "orphan_result_is_dropped")]
+    fn rebuild_history_pairs_a_cut_head(result: Vec<Message>) {
+        let carried = [Message::user(CARRIED.into())];
+        let (rebuilt, lead) = rebuild_history(result, &carried, 0, None, None);
+
+        let head_end = &rebuilt[lead - 1];
+        assert_eq!(head_end.compaction.as_ref().map(|m| m.len), Some(lead));
+        assert!(!head_end.has_tool_calls(), "{rebuilt:?}");
+        assert_tool_results_have_calls(&rebuilt);
     }
 
     const CONFIG_EXTRA: &str = "Record anything that belongs in plan.md";
