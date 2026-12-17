@@ -52,6 +52,8 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
+          # A PR's 2 GB store pushes main's caches past the repo's 10 GB.
+          save: ${{ github.ref == 'refs/heads/main' }}
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.*', '**/*.nix', 'Cargo.lock', '.github/workflows/nix.yml') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
           gc-max-store-size-linux: 4G
