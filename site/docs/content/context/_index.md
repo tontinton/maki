@@ -201,15 +201,22 @@ Plugins can add their own entries to the popup, such as issues after `#` or peop
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. `/compact` triggers it early, `/compact keep the repro steps` steers that one summary, `/usage` shows where the tokens went, and `agent.compaction_instructions` steers every summary. The [compaction tier](/docs/providers/) model writes the summary when one is set. If the summary comes back empty twice, the session stays as it was. If the summary is cut off at its output limit, Maki asks once for a shorter one. If that one is cut too, it lands anyway, except on `/compact`, where the session stays as it was. The summary prompt and the resume message come from the built-in `compaction` plugin, and a plugin can replace either through the [`agent.compact`](/docs/hooks/#agent-compact) slot. Its [fork mode](/docs/hooks/#fork-mode) sends the summary request on the session's prompt cache while that cache is still warm.
+Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary.
 
-The window is the smallest of the layers that are set. A `context_window` on the model's [`providers.toml`](/docs/providers/) row is that model's window, and it beats discovery in either direction. A `context_window` on the provider is a ceiling for its other models, and replaces the global `context_window` in [`maki.setup`](/docs/configuration/). With no row and no ceiling, resolution is unchanged.
+- `/compact` compacts now. `/compact keep the repro steps` steers that one summary.
+- `agent.compaction_instructions` steers every summary.
+- `/usage` shows where the tokens went.
+- `MAKI_DISABLE_AUTOCOMPACT=1` turns off automatic compaction. `/compact` still works.
 
-`/context` shows the window this chat is using. `/context 50000` stores a cap on this session and applies it now, and the cap can only make the window smaller. `/context default` (also `auto`, `off`, or `0`) clears it. The cap stays across resume and model switches, in a session resumed [headless](/docs/headless/) or over [ACP](/docs/acp/) too, but a new session (`/new`, `Ctrl-N`) starts without it: it is this chat's, not a default. `/context model 256000` writes the row for the provider and model you are on, and `/context model default` removes it. Compaction and the status line read the window that is left.
+The [compaction tier](/docs/providers/) model writes the summary when one is set. Maki asks once more when a summary comes back empty or cut off, and a second empty one leaves the session as it was. To write summaries your own way, see the [`agent.compact`](/docs/hooks/#agent-compact) slot.
 
-Compaction replaces the older turns in the session's on-disk log with the summary. The dropped turns are not lost: before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout). It holds the dropped turns with their subagent transcripts and tool output, which the live session no longer keeps. Archives stay until you delete the session. The highest number is the newest.
+A plugin can also let the model compact on its own: wrap [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) in a `compact` tool, and Maki compacts before the next request.
 
-An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki you have to put it back in place of the live log, which drops the session's current state, so move that out of the way first:
+### Archives
+
+Compaction replaces the older turns in the session's on-disk log with the summary. Before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout), with its subagent transcripts and tool output. Archives stay until you delete the session. The highest number is the newest.
+
+An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki, put it in place of the live log. Move the live log out of the way first:
 
 ```sh
 cd ~/.local/state/maki/sessions
@@ -218,9 +225,21 @@ cp archive/<session-id>/<n>.jsonl <session-id>.jsonl
 maki -r <session-id>
 ```
 
-`MAKI_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
+### Window size
 
-A plugin can let the model compact on its own. [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) queues the same compaction as `/compact`, with optional guidance text, so a plugin can wrap it in a `compact` tool. When the model calls that tool, Maki compacts before the next request and the run continues from the summary.
+`/context` shows the window the session uses. A smaller window compacts sooner, which keeps each request cheaper.
+
+- `/context 50000` caps this session. The cap survives resume and model switches, and a new session starts without it. `/context default` clears it.
+- `/context model 256000` sets the window of the current model in `providers.toml`. `/context model default` removes it.
+
+The same window can be set in config:
+
+| Where | Effect |
+|-------|--------|
+| `context_window` on a model row in [`providers.toml`](/docs/providers/#providers-toml) | That model's window, above or below what the provider reports. Ollama and llama.cpp keep the number their server reports |
+| `context_window` on a provider in `providers.toml` | Ceiling for that provider's models without a row |
+| `context_window` in [`maki.setup`](/docs/configuration/) | Ceiling for every provider that sets none |
+| `/context <tokens>` | Ceiling for this session, on top of the above |
 
 ## Background tasks
 

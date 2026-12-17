@@ -37,7 +37,7 @@ local opts = maki.api.register_options({
   live_lines = {
     default = 4,
     min = 1,
-    desc = "Lines the live card gives to calls and streamed text, under its status line. Values above 12 are cut to 12.",
+    desc = "Lines of recent calls and text under the live card's status line, at most 12.",
   },
   allow_background = {
     default = true,

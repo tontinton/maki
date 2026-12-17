@@ -23,10 +23,6 @@ Rules come from four layers, combined for resolution:
 
 Any matching deny blocks the tool. No exceptions, so a config deny always beats a plugin allow.
 
-## Viewing and Removing Rules
-
-`/permissions` lists the session, project, and global rules, in that order. A scope with no rules is shown too, with a `[no permission rules]` line under it, so an empty scope looks empty instead of missing. `Ctrl+D` removes the selected rule, and needs a second press on the same rule to prove you meant it. A session rule goes at once and is written to the session. A saved project or global rule rewrites its `permissions.toml` and reloads, the same way `/trust` does, so the first press names what the reload would stop, be it background tasks or the run in flight. An "always" answer saves a rule twice, in the file and for the session, so removing the saved copy takes the session copy with it, in every open tab. Builtin and plugin rules are not listed. In an untrusted folder the project file contributes only its deny rules, so only those appear, and they stay read-only until you trust the folder.
-
 A [`tool.<name>.input` hook](/docs/hooks/) runs before any of this. Rules are
 resolved against the call as the hook left it, so what the prompt shows you is
 what runs.
@@ -70,7 +66,7 @@ File-write tools are pre-allowed inside the project working directory (cwd at se
 | `read` | `<state>/sessions/data/<session>/bash/**` | The calling session's [bash logs](/docs/background-tasks/#bash-logs). Subagents share their parent's session. Other sessions' logs prompt like any path outside cwd |
 | `read` | `<state>/sessions/data/<session>/webfetch/**` | The calling session's fetched pages, which `webfetch` saves when a page is too long to return whole. Same rules as the bash logs |
 
-The cwd allow stops short of Maki's own config: any `.maki` folder and the global config directory. Files there run at startup or decide which tools run without asking, so a write to them always prompts, even inside cwd. An explicit allow rule still covers them, and answering the prompt allows that one file rather than its whole folder.
+The cwd allow excludes Maki's own config: any `.maki` folder and the global config directory. Code there runs at startup and can allow tools, so a write there always prompts. An explicit allow rule still covers it, and answering the prompt allows that one file rather than its folder.
 
 The memory plugin uses a plugin rule to pre-allow the file-write tools inside its notes directory (under maki's state dir), so the agent can edit memory notes directly without a prompt.
 
@@ -211,6 +207,14 @@ When you pick "always allow" (or always deny for MCP), the saved scope is genera
 - **webfetch / websearch** (and anything else gated): the exact URL or query string is stored as-is
 
 For MCP tools, both allow and deny decisions generalize to `*` (the entire tool). MCP inputs are opaque JSON with no meaningful scope pattern. Denying a single MCP invocation denies that tool until you revoke the rule with `/permissions`.
+
+## Viewing and Removing Rules
+
+`/permissions` lists the session, project, and global rules. Builtin and plugin rules are not listed. Select a rule and press `Ctrl+D` twice to remove it.
+
+- Removing a project or global rule rewrites its `permissions.toml` and reloads, like `/trust`. The first press warns when the reload would stop background tasks or a running turn.
+- An "always" answer saves the rule in the file and in the session. Removing the saved rule removes the session copy too, in every open tab.
+- In an untrusted folder only the project's deny rules apply, so only those are listed, and they are read-only.
 
 ## YOLO Mode
 

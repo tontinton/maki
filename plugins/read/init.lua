@@ -28,7 +28,7 @@ local opts = maki.api.register_options({
   max_single_line_bytes = {
     default = 8192,
     min = 80,
-    desc = "Truncate a line read alone (`limit=1`) at this many bytes, so the model can get a line `max_line_bytes` cut.",
+    desc = "Truncate a line read alone (`limit=1`) at this many bytes, so the model can read a long line in full.",
   },
   max_output_lines = output_limits.specs.max_output_lines,
 })

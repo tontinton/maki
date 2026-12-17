@@ -94,7 +94,7 @@ One option lives at the top level of `mcp.toml`, outside any server:
 
 Every tool definition a server exposes costs context window space, on every request. Take Datadog's MCP server: with all toolsets on it ships over 100 tools, when a task often needs three.
 
-So Maki, like Claude Code, defers MCP tools by default. The model sees one small `tool_search` tool that lists the deferred names, searches when it actually needs something, and the matches stay loaded for the rest of the session. Resume a session and the tools it was using come back. Subagents keep their own loads, so their searches don't bloat your main conversation.
+So Maki, like Claude Code, defers MCP tools by default. The model sees one small `tool_search` tool that lists the deferred names, searches when it actually needs something, and the matches stay loaded for the rest of the session. Resume a session and the tools it was using come back. Subagents keep their own loads, so their searches do not bloat your main conversation.
 
 ```
 server ships 117 tool definitions
@@ -110,7 +110,7 @@ server ships 117 tool definitions
                  114 definitions never enter context
 ```
 
-You don't configure anything for this. Add the server as usual:
+You do not configure anything for this. Add the server as usual:
 
 ```toml
 [mcp.datadog]
@@ -159,13 +159,11 @@ Good for small servers you rely on every turn. On a big server it defeats the po
 
 ## Tool results
 
-Text and embedded text resources reach the model as they are. An image in PNG, JPEG, GIF or WebP reaches it as an image, and the result text has an `[image]` line in its place. Other binary content, such as audio, leaves a line like `[audio/wav omitted]`.
-
-A call made from `code_execution` or `batch` returns the text alone, with a note that the image was left out. Call the tool directly to see it.
+Images in PNG, JPEG, GIF or WebP reach the model as images. Other binary content, such as audio, becomes a line like `[audio/wav omitted]`. Calls made from `code_execution` or `batch` return text only, with a note where an image was, so the model has to call the tool directly to see it.
 
 ## Naming and namespacing
 
-Server names are ASCII alphanumeric, hyphens ok (no dots). Tools get prefixed with their server name: a `read` tool on the `filesystem` server becomes `filesystem__read`. Because of this, `__` is reserved and names can't collide with built-in tools.
+Server names are ASCII alphanumeric, hyphens ok (no dots). Tools get prefixed with their server name: a `read` tool on the `filesystem` server becomes `filesystem__read`. Because of this, `__` is reserved and names cannot collide with built-in tools.
 
 Permission rules for MCP tools use the same nested form under `[mcp.<server>]` in `permissions.toml`. See [Permissions](/docs/permissions/#mcp-tool-permissions).
 

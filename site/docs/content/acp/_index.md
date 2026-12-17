@@ -75,12 +75,11 @@ editor ── maki acp (~/code/app)             sessions in ~/code/app
 
 Children get the same flags and log to the same stderr. They start without the variables from the launch folder's `.env`. If a child fails to start, for example on a broken `init.lua`, the editor shows the last lines of its error.
 
-- `session/cancel` cancels the pending prompt, also one still waiting to start, and that prompt answers `cancelled`.
-- `session/close` ends one session. It cancels the running prompt, and nothing still queued there starts, a plugin's compaction included. The `SessionEnd` hook runs after maki tells the session to stop, while its last run may still be winding down.
+- `session/cancel` cancels the running or queued prompt, which answers `cancelled`.
+- `session/close` ends one session, cancels its prompt, and drops anything queued. Its `SessionEnd` hook can run while the last run is still winding down.
 - Loading a session that is already open reloads only that session.
 - End of input closes every session. SIGINT and SIGTERM do the same, then exit with 130 or 143.
-
-A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) answers no prompt, so the editor sees none of its text. It counts toward the session's cost, a failure shows as a notice, and `session/cancel` ends it. A prompt sent during it waits for it to end.
+- A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends the editor no text. Its cost counts toward the session, and a failure shows as a notice. `session/cancel` ends it, and a prompt sent meanwhile waits for it.
 
 Each session starts its own [MCP](/docs/mcp/) servers: the ones configured for its cwd, plus any the editor sends. Two threads in the same project run two copies of each server.
 
