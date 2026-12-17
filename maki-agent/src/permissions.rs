@@ -41,6 +41,8 @@ const WEBFETCH_PLUGIN_DIR: &str = "webfetch";
 /// Plugins whose replies point the model at a file in their session data dir.
 const OUTPUT_PLUGIN_DIRS: [&str; 2] = [BASH_PLUGIN_DIR, WEBFETCH_PLUGIN_DIR];
 const READ_TOOL: &str = "read";
+/// Mirrors `maki_lua::pack::site_dir`, which this crate cannot import.
+const PACKAGE_SITE_DIR: &str = "site";
 
 /// Splits the ask id from the encoded answer on the answer channel. A control
 /// character cannot appear in a tool-use id, and the answer is the tail, so
@@ -1107,17 +1109,19 @@ fn is_file_write(tool: &ToolKey) -> bool {
     matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
 }
 
-/// Any `.maki` folder (a nested project loads its own) and the global config
-/// dir. Files there run at startup or decide what runs without asking, so
-/// text the agent happens to read must never change them quietly. The path
-/// is checked as spelled too, because `.maki` itself can be a symlink.
+/// Any `.maki` folder (a nested project loads its own), the global config dir
+/// and the package site dir. Files there run at startup or decide what runs
+/// without asking, like the package approvals, so text the agent happens to
+/// read must never change them quietly. The path is checked as spelled too,
+/// because `.maki` itself can be a symlink.
 fn writes_maki_config(scope: &str) -> bool {
     let landing = normalize_scope_prefix(scope);
     let in_project_dir = |path: &Path| path.components().any(|c| c.as_os_str() == PROJECT_DIR);
+    let under = |dir: PathBuf| landing.starts_with(normalize_scope_prefix(dir));
     in_project_dir(Path::new(scope))
         || in_project_dir(&landing)
-        || maki_storage::paths::config_dir()
-            .is_ok_and(|dir| landing.starts_with(normalize_scope_prefix(dir)))
+        || maki_storage::paths::config_dir().is_ok_and(under)
+        || maki_storage::paths::data_dir().is_ok_and(|dir| under(dir.join(PACKAGE_SITE_DIR)))
 }
 
 /// Whether a pattern might cover every scope, the question behind refusing a
@@ -1923,17 +1927,21 @@ mod tests {
         assert_eq!(outcome(check), PROMPTS);
     }
 
-    /// A session started in `~` has the global config dir inside its cwd.
-    #[test]
-    fn builtin_cwd_allow_stops_at_the_global_config_dir() {
-        let config = maki_storage::paths::config_dir().unwrap();
+    /// A session started in `~` has these dirs inside its cwd.
+    #[test_case(maki_storage::paths::config_dir().unwrap(), "init.lua" ; "global_config_dir")]
+    #[test_case(
+        maki_storage::paths::data_dir().unwrap().join(PACKAGE_SITE_DIR),
+        "pack/x/start/evil/init.lua" ;
+        "package_site_dir"
+    )]
+    fn builtin_cwd_allow_stops_at_global_maki_dir(guarded_dir: PathBuf, file: &str) {
         let mgr = mgr_with(
             PermissionsConfig::default(),
-            config.parent().unwrap().to_path_buf(),
+            guarded_dir.parent().unwrap().to_path_buf(),
         );
         let check = mgr.check(
             &ToolKey::native("write"),
-            &config.join("init.lua").to_string_lossy(),
+            &guarded_dir.join(file).to_string_lossy(),
             None,
         );
         assert_eq!(outcome(check), PROMPTS);
