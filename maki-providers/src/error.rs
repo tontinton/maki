@@ -37,6 +37,14 @@ const RETRY_AFTER_HEADER: &str = "retry-after";
 /// the same request fails the same way however long we wait.
 const SHOULD_RETRY_HEADER: &str = "x-should-retry";
 const SHOULD_RETRY_NO: &str = "false";
+const RESET_HEADER: &str = "anthropic-ratelimit-unified-reset";
+/// The window length Codex quotes in a `usage_limit_reached` body, in
+/// minutes: 10080 is the weekly window.
+const WEEKLY_WINDOW_MINUTES: u64 = 10080;
+/// What a 429 chain that failed on a named subscription window says instead
+/// of the generic rate-limit wording, which hides which window refused.
+const QUOTA_USER_MESSAGE: &str = "weekly usage limit reached";
+const QUOTA_RETRY_MESSAGE: &str = "Weekly usage limit reached";
 /// The request field a server names when it refuses reasoning summaries. Every
 /// Responses implementation spells the rejection with a different `code`, so
 /// the field is the only stable part of the answer.
@@ -386,6 +394,13 @@ impl AgentError {
         self.non_login_error().is_some_and(|error| error.is_quota)
     }
 
+    /// A refusal waiting out a quota window could cure: a 429, or a plan
+    /// quota served on another status. A spend cap is neither, and waiting
+    /// it out is the caller's `RetryPolicy` to make, not this classifier's.
+    pub fn is_quota_refusal(&self) -> bool {
+        matches!(self, Self::Api { status: 429, .. }) || self.is_quota_exhausted()
+    }
+
     /// Every server words the refusal its own way (`parameters: ['thinking']`,
     /// `argument supplied: thinking`, `["body","thinking"]`), so we look for
     /// the name as a whole word. `-` and `_` count as part of a word, or the
@@ -434,6 +449,11 @@ impl AgentError {
         }
         match self {
             Self::Config { message } => message.clone(),
+            Self::Api {
+                status: 429,
+                retry_refused: false,
+                ..
+            } if self.is_weekly_quota() => QUOTA_USER_MESSAGE.into(),
             Self::Api {
                 status: 429,
                 retry_refused: false,
@@ -495,10 +515,14 @@ impl AgentError {
         header: impl Fn(&str) -> Option<&'a str>,
         body: String,
     ) -> Self {
+        let retry_after = header(RETRY_AFTER_HEADER)
+            .and_then(parse_retry_after)
+            .or_else(|| header(RESET_HEADER).and_then(parse_reset_header))
+            .or_else(|| parse_body_reset(&body));
         Self::Api {
             status,
             message: body,
-            retry_after: header(RETRY_AFTER_HEADER).and_then(parse_retry_after),
+            retry_after,
             retry_refused: header(SHOULD_RETRY_HEADER)
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case(SHOULD_RETRY_NO)),
         }
@@ -515,11 +539,24 @@ impl AgentError {
         }
     }
 
+    /// Whether this refusal names the weekly subscription window in its
+    /// body, as Codex's `usage_limit_reached` does.
+    fn is_weekly_quota(&self) -> bool {
+        let Self::Api { message, .. } = self else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(message) else {
+            return false;
+        };
+        value["error"]["limit_window_minutes"].as_u64() == Some(WEEKLY_WINDOW_MINUTES)
+    }
+
     pub fn retry_message(&self) -> String {
         if let Some(error) = self.non_login_error() {
             return error.message;
         }
         match self {
+            Self::Api { status: 429, .. } if self.is_weekly_quota() => QUOTA_RETRY_MESSAGE.into(),
             Self::Api { status: 429, .. } => "Rate limited".into(),
             Self::Api { status: 529, .. } => "Provider is overloaded".into(),
             Self::Api { status, .. } if *status >= 500 => format!("Server error ({status})"),
@@ -581,6 +618,37 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
         Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
         _ => None,
     }
+}
+
+/// Anthropic's instant the unified subscription bucket resets, as epoch
+/// seconds on a 429 from the OAuth path, read as the error's `retry_after`.
+fn parse_reset_header(value: &str) -> Option<Duration> {
+    let reset = value.trim().parse::<i64>().ok()?;
+    let wait = reset
+        .checked_sub(jiff::Timestamp::now().as_second())
+        .filter(|wait| *wait > 0)?;
+    u64::try_from(wait).ok().map(Duration::from_secs)
+}
+
+/// A reset a 429 body quotes itself: Codex answers
+/// `{"resets_in_seconds": 8726, "resets_at": …}` with no `Retry-After`
+/// header. It becomes the error's `retry_after`; with quota waiting on,
+/// the larger of it and the usage endpoint's reset is waited out.
+fn parse_body_reset(body: &str) -> Option<Duration> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = value.get("error")?;
+    if let Some(secs) = error
+        .get("resets_in_seconds")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|secs| *secs > 0)
+    {
+        return Some(Duration::from_secs(secs));
+    }
+    let reset = error.get("resets_at").and_then(serde_json::Value::as_i64)?;
+    let wait = reset
+        .checked_sub(jiff::Timestamp::now().as_second())
+        .filter(|wait| *wait > 0)?;
+    u64::try_from(wait).ok().map(Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -839,6 +907,25 @@ mod tests {
             err.user_message(),
             format!("API error ({status}): {SPEND_CAP}")
         );
+    }
+
+    const WEEKLY_BODY: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1797793413,"eligible_promo":null,"limit_window_minutes":10080,"resets_in_seconds":482452}}"#;
+
+    #[test]
+    fn a_weekly_body_names_the_weekly_window() {
+        let err = api_msg(429, WEEKLY_BODY);
+
+        assert_eq!(err.retry_message(), QUOTA_RETRY_MESSAGE);
+        assert_eq!(err.user_message(), QUOTA_USER_MESSAGE);
+    }
+
+    #[test]
+    fn a_five_hour_body_stays_generic() {
+        const BODY: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1797206613,"eligible_promo":null,"limit_window_minutes":300,"resets_in_seconds":11580}}"#;
+        let err = api_msg(429, BODY);
+
+        assert_eq!(err.retry_message(), RATE_LIMITED_RETRY_MESSAGE);
+        assert_eq!(err.user_message(), "rate limited, try again in a moment");
     }
 
     #[test_case(429, RetryKind::RateLimit ; "rate_limit")]

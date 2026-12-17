@@ -47,6 +47,18 @@ pub struct UsageStats {
     pub show_global: bool,
 }
 
+/// A wait the user will sit through reads as a duration, not a raw second
+/// count: `in 9h 59m` says parked, `in 35959s` says broken.
+fn human_countdown(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 90 {
+        format!("{}m", secs.div_ceil(60))
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// Everything on the bar that moves with the clock. The view draws from it and
 /// the cadence asks for frames from it, so a spinner can't freeze and an idle
 /// bar can't keep painting.
@@ -223,7 +235,7 @@ impl StatusBar {
                 .saturating_duration_since(Instant::now())
                 .as_secs();
             let countdown = if secs > 0 {
-                format!(" in {secs}s")
+                format!(" in {}", human_countdown(secs))
             } else {
                 String::new()
             };
@@ -796,6 +808,7 @@ mod tests {
             attempt: RETRY_ATTEMPT,
             message: RETRY_MESSAGE.into(),
             deadline: Instant::now() + delay,
+            chat: 0,
         };
         let mut ctx = context(&Status::Streaming, None, false, false);
         ctx.motion.retry = Some(&retry);

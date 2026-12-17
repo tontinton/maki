@@ -1981,6 +1981,40 @@ pub struct UsageLimit {
     pub detail: Option<String>,
 }
 
+/// The binding saturated window's reset: how long until it clears, and the
+/// label the provider gave that window, so a refusal can name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaReset {
+    pub wait: std::time::Duration,
+    pub label: String,
+}
+
+impl ProviderUsage {
+    /// How long until the binding saturated window resets, when any reports
+    /// one. `now_millis` is epoch milliseconds, the unit `reset_at` is
+    /// read in. The latest saturated reset wins: a session and a weekly
+    /// window both at 100% refuse, and waking at the earlier reset meets
+    /// the weekly one still saturated.
+    pub fn quota_reset_in(&self, now_millis: u64) -> Option<QuotaReset> {
+        self.limits
+            .iter()
+            .filter(|limit| {
+                limit.percentage == Some(100) || limit.detail.as_deref() == Some("rate limited")
+            })
+            .filter_map(|limit| {
+                let wait = limit
+                    .reset_at
+                    .and_then(|reset| reset.checked_sub(now_millis))
+                    .filter(|wait| *wait > 0)?;
+                Some(QuotaReset {
+                    wait: std::time::Duration::from_millis(wait),
+                    label: limit.label.clone(),
+                })
+            })
+            .max_by_key(|reset| reset.wait)
+    }
+}
+
 /// Epoch milliseconds of an RFC 3339 timestamp, clamped at the epoch. `None`
 /// for a string that is no timestamp.
 pub(crate) fn rfc3339_millis(at: &str) -> Option<u64> {
@@ -2036,6 +2070,69 @@ mod tests {
     const SMALL_BUDGET: u32 = 2048;
     /// Between `Medium` and `High` against [`FALLBACK_MAX_THINKING_BUDGET`].
     const LARGE_BUDGET: u32 = 16_384;
+
+    const NOW_MS: u64 = 1_800_000_000_000;
+
+    fn usage_with(limits: Vec<UsageLimit>) -> ProviderUsage {
+        ProviderUsage {
+            plan: None,
+            limits,
+            by_model_today: vec![],
+        }
+    }
+
+    fn limit(percentage: Option<u32>, reset_at: Option<u64>, detail: Option<&str>) -> UsageLimit {
+        UsageLimit {
+            label: "window".into(),
+            percentage,
+            reset_at,
+            detail: detail.map(str::to_owned),
+        }
+    }
+
+    #[test_case(vec![], None ; "no_window_no_reset")]
+    #[test_case(vec![limit(Some(50), Some(NOW_MS + 3_600_000), None)], None ; "a_window_below_full_is_not_the_one_that_refused")]
+    #[test_case(vec![limit(Some(100), Some(NOW_MS + 3_600_000), None)], Some(std::time::Duration::from_secs(3_600)) ; "a_saturated_window_reports_its_reset")]
+    #[test_case(vec![limit(Some(100), Some(NOW_MS), None)], None ; "a_reset_already_past_reports_nothing")]
+    #[test_case(vec![limit(Some(100), None, None)], None ; "a_saturated_window_without_a_reset_reports_nothing")]
+    #[test_case(vec![
+        limit(Some(100), Some(NOW_MS + 7_200_000), None),
+        limit(Some(100), Some(NOW_MS + 3_600_000), None),
+    ], Some(std::time::Duration::from_secs(7_200)) ; "the_latest_saturated_reset_wins")]
+    #[test_case(vec![
+        limit(Some(100), Some(NOW_MS + 3_600_000), None),
+        limit(Some(38), Some(NOW_MS + 17_280_000), None),
+    ], Some(std::time::Duration::from_secs(3_600)) ; "a_window_below_full_does_not_bind")]
+    #[test_case(vec![limit(Some(31), Some(NOW_MS + 3_600_000), Some("rate limited"))], Some(std::time::Duration::from_secs(3_600)) ; "an_explicit_rate_limited_detail_counts_at_any_percentage")]
+    fn quota_reset_in_picks_the_latest_saturated_window(
+        limits: Vec<UsageLimit>,
+        expected: Option<std::time::Duration>,
+    ) {
+        let reset = usage_with(limits).quota_reset_in(NOW_MS);
+        assert_eq!(reset.as_ref().map(|reset| reset.wait), expected);
+    }
+
+    #[test]
+    fn quota_reset_in_names_the_binding_window() {
+        let usage = usage_with(vec![
+            UsageLimit {
+                label: "5-hour usage".into(),
+                percentage: Some(100),
+                reset_at: Some(NOW_MS + 3_600_000),
+                detail: None,
+            },
+            UsageLimit {
+                label: "Weekly usage".into(),
+                percentage: Some(100),
+                reset_at: Some(NOW_MS + 482_452_000),
+                detail: None,
+            },
+        ]);
+
+        let reset = usage.quota_reset_in(NOW_MS).expect("a saturated reset");
+        assert_eq!(reset.label, "Weekly usage");
+        assert_eq!(reset.wait, std::time::Duration::from_secs(482_452));
+    }
 
     const PROMPT: &str = "fix the flaky login test";
     const TASK_ID: &str = "toolu_moved";
