@@ -6,9 +6,7 @@ Maki is an AI coding agent (like Claude Code and opencode), that is built bottom
 - Minimal bloat (KISS, DRY, SRP)
 - No unnecessary state (variables, fields, arguments)
 - Each line of code should justify its existence
-- Follow Rust idioms and best practices
 - Latest Rust features can be used
-- Descriptive variable and function names
 - No wildcard imports
 - Import types at top of file and use short names everywhere (e.g. `use std::sync::Arc;` then `Arc<T>`, never `std::sync::Arc<T>` inline)
 - Keep consts at top of file, right after imports
@@ -21,14 +19,12 @@ Maki is an AI coding agent (like Claude Code and opencode), that is built bottom
 - Prefer well-maintained crates from crates.io
 - Be mindful of allocations in hot paths
 - Prefer structured logging (wide logs with a bunch of useful fields)
-- Provide helpful error messages
 - Use #[test_case] when writing tests, and use snake_case for naming the tests
 - No need for bullshit tests (e.g. tautology)
 - Make sure tests are not flaky (no weird sleeps)
 - No inline magic numbers or strings
 - In tests const error/status messages and assert against the shared constant
 - Add #[derive(Copy)] only on structs with 1 primitive field
-- NO TRIVIAL COMMENTS
 
 ## Testing
 
