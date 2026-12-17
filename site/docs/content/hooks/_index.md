@@ -554,9 +554,9 @@ maki, which fires them at points whose ordering it guarantees.
 
 Use `maki.api.get_slots()` to see who owns and who wraps each slot.
 
-The built-in `index` plugin declares `index.languages`, which a language pack
-layers to teach `index` a new language. See
-[the `index.languages` slot](/docs/language-packs/#the-index-languages-slot).
+The built-in `index` plugin declares `index.languages`. A
+[language pack](/docs/language-packs/#the-index-languages-slot) layers it to
+teach `index` a new language.
 
 ## Limits
 

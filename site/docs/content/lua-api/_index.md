@@ -6748,57 +6748,47 @@ maki.treesitter.language.add({lang}, {opts?})
 ```
 
 Registers {lang} for use with tree-sitter, like `vim.treesitter.language.add`.
+Call it before `get_parser` or `query.parse` for a Wasm language.
 
-Without `path`, it makes {lang} available by name. A language compiled
-into maki, or one already added this session, is ready at once.
-Otherwise it looks for `parser/{lang}.wasm`, then
-`parser/{lang}.wasm.zst`, in each enabled built-in plugin and then in
-each package, in load order, and loads the first one it finds. A grammar
-from a package needs that package to hold `run`.
+Without `path`, a compiled-in language or one already added is ready at
+once. Otherwise it loads the first `parser/{lang}.wasm` or
+`parser/{lang}.wasm.zst` it finds, searching enabled built-in plugins
+first and then packages, in load order. A package grammar needs `run` in
+that package.
 
-With `path`, it loads that Wasm grammar (built with
-`tree-sitter build --wasm`) under {lang}, and the calling plugin needs
-`run`. A compiled-in language cannot be replaced, and neither can one an
-enabled built-in plugin ships. Disable that plugin to use your own
-grammar.
+With `path`, it loads that Wasm grammar under {lang}, and the calling
+plugin needs `run`. Compiled-in names are refused, as are names an enabled
+built-in plugin ships. Disable that plugin to use your own grammar.
 
-A name stays bound to the first grammar it loaded until `/reload`. A
-failed add binds nothing, so you can fix the file and add it again.
-`init.lua` runs before the built-in plugins register their grammars. A
-name it adds from a path at the top level stays its own. A top-level add
-by name, like `add("html")`, answers not found there, so call it lazily,
-once the plugins have loaded.
+A name stays bound to its first grammar until `/reload`. A failed add
+binds nothing, so a fixed file can be added again.
 
-The first add of a Wasm grammar compiles it and yields while it does, so
-call it lazily, where Lua can wait. Parsing with a Wasm grammar yields
-too.
+`init.lua` runs before the built-in plugins register their grammars. An
+add by name at its top level returns not found, so call it once plugins
+have loaded, like in a tool handler. An add by path there keeps the name,
+even one a built-in plugin ships.
 
-A grammar is native code. A broken or hostile one can crash maki or read
-its memory, so only add grammars you trust.
+The first add of a Wasm grammar yields while it compiles, so call it where
+Lua can yield. A grammar is native code, so only add one you trust (see the
+[trust model](/docs/language-packs/#permissions-and-trust)).
 
 **Parameters:**
 
 - `{lang}` (`string`) Language name, e.g. `"rust"`.
 - `{opts?}` (`table?`) Options:
-  - `path` (`string?`) the grammar's `.wasm` file, or the same compressed
-    with zstd as `.wasm.zst`.
-  - `symbol_name` (`string?`) the name the grammar was generated with, when
-    it differs from {lang}. Default: {lang}, or else the one language the
-    grammar exports, so a fork that kept its own name loads without it.
-    Both names may only use ASCII letters, digits and `_`.
+  - `path` (`string?`) the grammar's `.wasm` or `.wasm.zst` file.
+  - `symbol_name` (`string?`) the name the grammar was generated with. Default:
+    {lang}, or else the one language the grammar exports. Both names may
+    only use ASCII letters, digits and `_`.
 
-**Returns:** (`boolean?`, `string?`) `true`, or nil plus an error if {lang} is
-  unknown, its package lacks `run`, or its grammar fails to load. Raises
-  when `path` is given and the plugin lacks `run`.
+**Returns:** (`boolean?`, `string?`) `true`, or nil and an error. Raises when `path`
+  is given and the plugin lacks `run`.
 
 **Example:**
 
 ```lua
-if not maki.treesitter.language.add("lua") then return end
 local ok, err = maki.treesitter.language.add("haskell")
-ok, err = maki.treesitter.language.add("elm", {
-  path = "/opt/grammars/elm.wasm",
-})
+ok, err = maki.treesitter.language.add("elm", { path = "/opt/grammars/elm.wasm" })
 ```
 
 ---
@@ -6919,9 +6909,8 @@ maki.treesitter.query.parse({lang}, {query})
 Compiles a tree-sitter query string for {lang}.
 Throws if the language is unknown or the query has a syntax error.
 
-A big query can take seconds to compile, so where Lua can wait the
-compile runs off the Lua thread and yields. Where it cannot, like in a
-`table.sort` comparator, it compiles in place.
+It yields while the query compiles. Where Lua cannot yield, like in a
+`table.sort` comparator, it blocks instead.
 
 **Parameters:**
 
@@ -7573,14 +7562,14 @@ LanguageTree:parse({range?})
 
 Parses the source. The tree is cached, so calling this again is cheap.
 
-A Wasm grammar's parse yields, so call it where Lua can wait.
+With a Wasm grammar, the first parse yields, so call it where Lua can yield.
 
 **Parameters:**
 
 - `{range?}` (`table`) Unused. Accepted for API compatibility.
 
 **Returns:** (`table|nil`, `string|nil`) Array with one Tree element, or nil and an
-  error when the grammar fails to parse.
+  error when parsing fails.
 
 **Example:**
 
@@ -7664,8 +7653,8 @@ Not yet implemented, always returns true.
 LanguageTree:for_each_tree({fn})
 ```
 
-Calls {fn} with `(tree, nil)` for each tree already parsed. Like Neovim,
-it never parses, so call `parse()` first.
+Calls {fn} with `(tree, nil)` for each parsed tree. Like in Neovim, it does
+not parse, so call `parse()` first.
 
 **Parameters:**
 
@@ -8532,7 +8521,7 @@ pushed marks.
   - `pattern` (`string|nil`) the regex to match.
   - `mark` (`table|nil`) the [mark](#input-marks) each match gets, without `start` and `stop`. Required with `pattern`.
   - `treesitter` (`table|nil`) a tree-sitter rule, in place of `pattern` and `mark`.
-  - `treesitter.lang` (`string`) the language the input is parsed as, like `"markdown"`.
+  - `treesitter.lang` (`string`) the language the input is parsed as, like `"markdown"`. Only compiled-in languages work, here and in injections.
   - `treesitter.query` (`string|table`) the query for `lang`, or a table of language = query that gives each language in the input its own. The predicates are those of `maki.treesitter.query`, and `#set!` only takes `injection.language`.
     - Code captured as `@injection.content` is in the language `@injection.language` caught, or the one `#set! injection.language` names. When the rule has a query for that language, the code is parsed again and that query runs there. Otherwise the code gets a `lang` mark.
     - A `markdown` rule runs its `markdown_inline` query inside blocks by itself.

@@ -61,7 +61,7 @@ Both install to `%LOCALAPPDATA%\maki` and add it to your user PATH. Override wit
 cargo install --locked --git https://github.com/tontinton/maki.git maki
 ```
 
-Building from source needs a C/C++ toolchain and cmake, because wasmtime installs its C headers for tree-sitter.
+Building from source needs a C/C++ toolchain and cmake.
 
 ### With Nix
 

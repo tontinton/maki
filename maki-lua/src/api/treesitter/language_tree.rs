@@ -57,11 +57,11 @@ fn trees_table(lua: &Lua, tree: Option<&Arc<Tree>>) -> LuaResult<Table> {
 
 /// Parses the source. The tree is cached, so calling this again is cheap.
 ///
-/// A Wasm grammar's parse yields, so call it where Lua can wait.
+/// With a Wasm grammar, the first parse yields, so call it where Lua can yield.
 ///
 /// @param range table Unused. Accepted for API compatibility.
 /// @return (table|nil, string|nil) Array with one Tree element, or nil and an
-///   error when the grammar fails to parse.
+///   error when parsing fails.
 /// @example
 /// local root = assert(parser:parse())[1]:root()
 #[lua_fn]
@@ -127,8 +127,8 @@ fn is_valid(
     Ok(true)
 }
 
-/// Calls {fn} with `(tree, nil)` for each tree already parsed. Like Neovim,
-/// it never parses, so call `parse()` first.
+/// Calls {fn} with `(tree, nil)` for each parsed tree. Like in Neovim, it does
+/// not parse, so call `parse()` first.
 ///
 /// @param fn function Callback receiving `(Tree, nil)`.
 /// @return

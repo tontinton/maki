@@ -1204,7 +1204,7 @@ async fn input_submit(
 ///   `pattern` (string|nil) the regex to match.
 ///   `mark` (table|nil) the [mark](#input-marks) each match gets, without `start` and `stop`. Required with `pattern`.
 ///   `treesitter` (table|nil) a tree-sitter rule, in place of `pattern` and `mark`.
-///   `treesitter.lang` (string) the language the input is parsed as, like `"markdown"`.
+///   `treesitter.lang` (string) the language the input is parsed as, like `"markdown"`. Only compiled-in languages work, here and in injections.
 ///   `treesitter.query` (string|table) the query for `lang`, or a table of language = query that gives each language in the input its own. The predicates are those of `maki.treesitter.query`, and `#set!` only takes `injection.language`.
 ///     - Code captured as `@injection.content` is in the language `@injection.language` caught, or the one `#set! injection.language` names. When the rule has a query for that language, the code is parsed again and that query runs there. Otherwise the code gets a `lang` mark.
 ///     - A `markdown` rule runs its `markdown_inline` query inside blocks by itself.
