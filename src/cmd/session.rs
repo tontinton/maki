@@ -301,14 +301,20 @@ fn format_row(cells: [&str; 4], widths: &[usize; 4]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use maki_agent::agent::NEWER_FORMAT;
     use maki_agent::session::NOTHING_TO_STORE;
     use maki_providers::Message;
+    use maki_storage::sessions::SESSIONS_DIR;
     use serde_json::{Value, json};
     use tempfile::{TempDir, tempdir};
 
     use super::*;
     use test_case::test_case;
+
+    /// What the storage layer calls a session's grant file, beside its log.
+    const PERM_SUFFIX: &str = "perm.json";
 
     const ORIGIN_CWD: &str = "/origin";
     const IMPORT_CWD: &str = "/imported";
@@ -376,6 +382,27 @@ mod tests {
         assert_eq!(copy.messages(), [Message::user(PROMPT.into())]);
         assert_eq!(copy.model, MODEL);
         assert_eq!(AppSession::load(origin, &storage).unwrap().cwd, ORIGIN_CWD);
+    }
+
+    /// A transcript carries conversation and no authority, and the copy's first
+    /// save gives it a grant file of its own, so an import never inherits the
+    /// answers the origin's user gave.
+    #[test]
+    fn import_gives_the_new_session_its_own_empty_grant_file() {
+        let (_dir, storage) = storage();
+        let origin = seed(&storage, vec![Message::user(PROMPT.into())]);
+        let (json, _) = export_json(origin, &storage).unwrap();
+
+        let imported = import_text(&json, &storage).unwrap();
+
+        let perms = storage
+            .path()
+            .join(SESSIONS_DIR)
+            .join(format!("{imported}.{PERM_SUFFIX}"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(perms).unwrap()).unwrap(),
+            json!({ "session_rules": [], "yolo": null }),
+        );
     }
 
     #[test]

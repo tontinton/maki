@@ -171,7 +171,16 @@ impl SubagentTasks {
                 }
             }
             // A closing subagent hands its transcript up as its parent's event.
-            (None, AgentEvent::SubagentHistory { tool_use_id, .. }) => {
+            // A plugin task hands its history over after every prompt, which
+            // says nothing about its end.
+            (
+                None,
+                AgentEvent::SubagentHistory {
+                    tool_use_id,
+                    done: true,
+                    ..
+                },
+            ) => {
                 messages.after = self.end_where(|task| task.id == *tool_use_id);
             }
             // A subagent under a moved call sends its transcript to a chat that
@@ -347,6 +356,7 @@ mod tests {
         top_level(AgentEvent::SubagentHistory {
             tool_use_id: id.into(),
             messages: Vec::new(),
+            done: true,
         })
     }
 
@@ -413,6 +423,30 @@ mod tests {
 
         assert!(tasks.observe(&closed(TASK_ID)).after.is_empty(), "{ONCE}");
         assert!(tasks.finish().is_empty(), "{ONCE}");
+    }
+
+    /// A plugin task hands its history over after every prompt, so a transcript
+    /// that arrives is not the end of the run behind it.
+    #[test]
+    fn a_transcript_snapshot_leaves_the_task_running() {
+        let mut tasks = SubagentTasks::new(wire_name);
+        let control = Arc::new(SessionControl::default());
+        tasks.observe(&from_subagent(TASK_ID, &control, answer_turn()));
+
+        let snapshot = top_level(AgentEvent::SubagentHistory {
+            tool_use_id: TASK_ID.into(),
+            messages: vec![],
+            done: false,
+        });
+        assert!(
+            tasks.observe(&snapshot).after.is_empty(),
+            "a snapshot ends nothing"
+        );
+        control.report(Ok(ANSWER.into()));
+        assert!(
+            !tasks.observe(&closed(TASK_ID)).after.is_empty(),
+            "the close still ends it"
+        );
     }
 
     /// A cut prompt returns before its relay drains, so a subagent's last

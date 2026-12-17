@@ -643,7 +643,7 @@ fn git_checkout_boundary(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use maki_storage::sessions::{SESSIONS_DIR, Session, SessionClaim, TitleSource};
+    use maki_storage::sessions::{SESSIONS_DIR, Session, SessionClaim, TitleSource, ToolUseSource};
     use maki_storage::trusted_folders::TrustStatus;
     use serde::{Deserialize, Serialize};
 
@@ -738,6 +738,12 @@ mod tests {
     impl TitleSource for StoredMessage {
         fn first_user_text(&self) -> Option<&str> {
             None
+        }
+    }
+
+    impl ToolUseSource for StoredMessage {
+        fn tool_use_ids(&self) -> Vec<String> {
+            Vec::new()
         }
     }
 

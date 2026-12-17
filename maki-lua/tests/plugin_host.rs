@@ -8631,6 +8631,7 @@ fn handed_over_history(
             AgentEvent::SubagentHistory {
                 tool_use_id,
                 messages,
+                ..
             } if tool_use_id == id => Some(messages),
             _ => None,
         })

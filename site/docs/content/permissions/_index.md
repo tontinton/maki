@@ -16,7 +16,7 @@ answered once per folder. See [folder trust](/docs/folder-trust/).
 
 Rules come from four layers, combined for resolution:
 
-1. **Session rules**, set during the current session and stored with the session, so a resume keeps them
+1. **Session rules**, set during the current session and stored in `<session-id>.perm.json` beside its log, so a resume keeps them and a sandbox can protect them separately. See [session files](/docs/context/#when-the-window-fills)
 2. **Config rules**, loaded from TOML permission files
 3. **Builtin rules**, the hardcoded defaults
 4. **Plugin rules**, declared by plugins via [`maki.api.register_permission_rule`](/docs/lua-api/#maki-api-register_permission_rule)
