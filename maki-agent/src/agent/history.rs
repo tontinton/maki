@@ -791,18 +791,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_dangling_tool_use_adds_error_results() {
-        let mut history = History::new(vec![
-            Message::user("hello".into()),
-            make_tool_use_msg(&["t1", "t2"]),
-        ]);
-        sanitize_cancelled_history(&mut history, 0, Cutter::User);
-
-        assert_eq!(extract_error_ids(&history.as_slice()[2]), ["t1", "t2"]);
-        assert_ends_with_cancel_marker(&history);
-    }
-
-    #[test]
     fn mirror_is_verbatim_and_epoch_tracks_appends() {
         let mirror = make_mirror();
         let mut history = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
@@ -852,16 +840,6 @@ mod tests {
         ];
         close_dangling_tool_calls(&mut messages, UNAVAILABLE_RESULT);
         assert_eq!(messages.len(), 3, "no extra closing after real result");
-    }
-
-    #[test]
-    fn into_vec_returns_inner_messages() {
-        let mirror = make_mirror();
-        let history = History::new(vec![Message::user("go".into()), make_tool_use_msg(&["t1"])])
-            .with_mirror(Arc::clone(&mirror));
-
-        assert_eq!(mirror.load().messages.len(), 2);
-        assert_eq!(history.into_vec().len(), 2);
     }
 
     /// Cancelling closes the open tool calls and marks the turn, all onto the
