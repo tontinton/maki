@@ -17,6 +17,7 @@ pub struct Emphasis {
     pub italic: bool,
     pub strike: bool,
     pub underline: bool,
+    pub dim: bool,
 }
 
 impl Emphasis {
@@ -25,30 +26,42 @@ impl Emphasis {
         italic: false,
         strike: false,
         underline: false,
+        dim: false,
     };
     pub const ITALIC: Self = Self {
         bold: false,
         italic: true,
         strike: false,
         underline: false,
+        dim: false,
     };
     pub const BOLD_ITALIC: Self = Self {
         bold: true,
         italic: true,
         strike: false,
         underline: false,
+        dim: false,
     };
     pub const STRIKE: Self = Self {
         bold: false,
         italic: false,
         strike: true,
         underline: false,
+        dim: false,
     };
     pub const UNDERLINE: Self = Self {
         bold: false,
         italic: false,
         strike: false,
         underline: true,
+        dim: false,
+    };
+    pub const DIM: Self = Self {
+        bold: false,
+        italic: false,
+        strike: false,
+        underline: false,
+        dim: true,
     };
 
     pub fn merge(self, other: Self) -> Self {
@@ -57,11 +70,12 @@ impl Emphasis {
             italic: self.italic || other.italic,
             strike: self.strike || other.strike,
             underline: self.underline || other.underline,
+            dim: self.dim || other.dim,
         }
     }
 
     pub fn is_empty(self) -> bool {
-        !self.bold && !self.italic && !self.strike && !self.underline
+        !self.bold && !self.italic && !self.strike && !self.underline && !self.dim
     }
 }
 
@@ -566,8 +580,16 @@ fn parse_inline_impl(text: &str, base: Emphasis, mode: ParseMode) -> Vec<InlineS
             && let Some((label, url, end)) = parse_link_at(text, pos)
         {
             flush_plain(&mut spans, &text[plain_start..pos], base, mode);
-            // The explicit link wins over any autolink found in its label.
-            for span in parse_inline_impl(label, base, mode) {
+            // The explicit link wins over any autolink found in its label,
+            // and the destination stays in the text, dimmed, so a copy or a
+            // view that cannot click the link still carries it.
+            let mut linked = parse_inline_impl(label, base, mode);
+            if label != url {
+                let mut tail = InlineSpan::text(format!(" ({url})"), base.merge(Emphasis::DIM));
+                tail.link = Some(url.to_owned());
+                linked.push(tail);
+            }
+            for span in linked {
                 spans.push(InlineSpan {
                     link: Some(url.to_owned()),
                     ..span
@@ -634,9 +656,23 @@ fn parse_link_at(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
     if bytes.get(label_end + 1) != Some(&b'(') {
         return None;
     }
-    let url_end = (label_end + 2..bytes.len())
-        .take_while(|&i| bytes[i] != b'\n')
-        .find(|&i| bytes[i] == b')')?;
+    // A destination may hold balanced parentheses, as in a Wikipedia URL, so
+    // the link ends at the first `)` that closes none.
+    let mut depth = 0usize;
+    let mut url_end = None;
+    for (i, &byte) in bytes.iter().enumerate().skip(label_end + 2) {
+        match byte {
+            b'\n' => break,
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                url_end = Some(i);
+                break;
+            }
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    let url_end = url_end?;
     let url = &text[label_end + 2..url_end];
     if !is_http_url(url) {
         return None;
@@ -662,6 +698,26 @@ fn is_http_url(url: &str) -> bool {
 /// Punctuation a bare URL never keeps at its right end.
 const URL_TRAILING: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '>'];
 
+/// Drop trailing punctuation from a bare URL. A closing `)` is only dropped
+/// when it has no matching `(`, so a Wikipedia-style URL keeps its tail.
+fn trim_url_tail(url: &str) -> &str {
+    let mut end = url.len();
+    while let Some(last) = url[..end].chars().next_back() {
+        let keep = if last == ')' {
+            let open = url[..end].matches('(').count();
+            let close = url[..end].matches(')').count();
+            close <= open
+        } else {
+            !URL_TRAILING.contains(&last)
+        };
+        if keep {
+            break;
+        }
+        end -= last.len_utf8();
+    }
+    &url[..end]
+}
+
 /// Split `text` into runs, each with the http(s) URL it autolinks to
 /// (`None` = plain text).
 fn autolink_split(text: &str) -> Vec<(&str, Option<String>)> {
@@ -684,7 +740,7 @@ fn autolink_split(text: &str) -> Vec<(&str, Option<String>)> {
         let url_end = text[url_start..]
             .find(|c: char| c.is_whitespace() || c.is_control())
             .map_or(text.len(), |n| url_start + n);
-        let candidate = text[i..url_end].trim_end_matches(URL_TRAILING);
+        let candidate = trim_url_tail(&text[i..url_end]);
         if !is_http_url(candidate) {
             continue;
         }
@@ -952,20 +1008,53 @@ mod tests {
     #[test]
     fn parse_inline_link_marks_label_and_strips_delimiters() {
         let spans = parse_inline("see [the docs](https://docs.example.com) now");
-        assert_eq!(span_text(&spans), "see the docs now");
+        assert_eq!(
+            span_text(&spans),
+            "see the docs (https://docs.example.com) now"
+        );
         let link = &spans[1];
         assert_eq!(link.text, "the docs");
         assert_eq!(link.link.as_deref(), Some("https://docs.example.com"));
-        assert!(spans[0].link.is_none() && spans[2].link.is_none());
+        assert_eq!(spans[2].text, " (https://docs.example.com)");
+        assert_eq!(spans[2].link, link.link);
+        assert!(spans[2].emphasis.dim);
+        assert!(spans[0].link.is_none() && spans[3].link.is_none());
     }
 
     #[test]
     fn parse_inline_link_label_keeps_emphasis_and_inherits_link() {
         let spans = parse_inline("[**bold**](https://example.com)");
-        assert_eq!(spans.len(), 1);
+        assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].text, "bold");
         assert_eq!(spans[0].emphasis, Emphasis::BOLD);
         assert_eq!(spans[0].link.as_deref(), Some("https://example.com"));
+        assert_eq!(spans[1].text, " (https://example.com)");
+    }
+
+    #[test]
+    fn parse_inline_link_keeps_a_url_with_balanced_parentheses() {
+        let url = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        let spans = parse_inline(&format!("[Rust]({url})"));
+        assert_eq!(spans[0].text, "Rust");
+        assert_eq!(spans[0].link.as_deref(), Some(url));
+        assert_eq!(span_text(&spans), format!("Rust ({url})"));
+    }
+
+    #[test]
+    fn parse_inline_bare_url_drops_only_an_unbalanced_closing_paren() {
+        let spans = parse_inline("(see https://example.com/x)");
+        let url = spans.iter().find(|s| s.link.is_some()).unwrap();
+        assert_eq!(url.text, "https://example.com/x");
+
+        let balanced = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        let spans = parse_inline(balanced);
+        assert_eq!(spans[0].link.as_deref(), Some(balanced));
+    }
+
+    #[test]
+    fn parse_inline_link_label_that_is_the_url_is_not_repeated() {
+        let spans = parse_inline("[https://example.com](https://example.com)");
+        assert_eq!(span_text(&spans), "https://example.com");
     }
 
     #[test]

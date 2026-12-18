@@ -1411,9 +1411,10 @@ mod tests {
             .flat_map(|l| l.spans.iter())
             .filter(|s| s.link.is_some())
             .collect();
-        assert_eq!(spans.len(), 1);
+        assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].text, "the docs");
         assert_eq!(spans[0].link.as_deref(), Some("https://docs.example.com"));
+        assert_eq!(spans[1].text, " (https://docs.example.com)");
     }
 
     #[test]

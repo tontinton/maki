@@ -49,12 +49,13 @@ impl Measure {
     pub(crate) fn rows(&mut self, line: &Line<'_>) -> u16 {
         self.scan
             .as_mut()
-            .map_or(1, |scan| scan.run(line, &mut |_| {}))
+            .map_or(1, |scan| scan.run(line, &mut |_, _| {}))
     }
 }
 
 /// Calls `on_break` once per row boundary inside `line`, so exactly one less
-/// than the rows the line draws as.
+/// than the rows the line draws as, with the cell offset the next row starts
+/// at.
 ///
 /// The scan reports one break too many when a row ends on whitespace the
 /// renderer swallows: that break closes the line instead of opening a row, so a
@@ -62,22 +63,22 @@ impl Measure {
 /// be spurious and the row count is what gives it away, so every break waits
 /// here until the next one vouches for it. This stays out of [`Scan::run`]
 /// because [`total_rows`] runs on every resize and pays nothing for it.
-pub(crate) fn breaks(line: &Line<'_>, width: u16, mut on_break: impl FnMut(Break)) {
+pub(crate) fn breaks(line: &Line<'_>, width: u16, mut on_break: impl FnMut(Break, u32)) {
     if width == 0 {
         return;
     }
     let mut pending = None;
     let mut seen = 0;
-    let rows = Scan::new(u32::from(width)).run(line, &mut |kind| {
+    let rows = Scan::new(u32::from(width)).run(line, &mut |kind, start| {
         seen += 1;
-        if let Some(prev) = pending.replace(kind) {
-            on_break(prev);
+        if let Some((prev, prev_start)) = pending.replace((kind, start)) {
+            on_break(prev, prev_start);
         }
     });
-    if let Some(kind) = pending
+    if let Some((kind, start)) = pending
         && seen < rows
     {
-        on_break(kind);
+        on_break(kind, start);
     }
 }
 
@@ -120,13 +121,14 @@ impl Scan {
         };
     }
 
-    fn run(&mut self, line: &Line<'_>, on_break: &mut impl FnMut(Break)) -> u16 {
+    fn run(&mut self, line: &Line<'_>, on_break: &mut impl FnMut(Break, u32)) -> u16 {
         self.reset();
 
         let mut rows = 0u16;
-        let mut broke = |kind| {
+        let mut pos = 0u32;
+        let mut broke = |kind, start| {
             rows = rows.saturating_add(1);
-            on_break(kind);
+            on_break(kind, start);
         };
 
         for span in &line.spans {
@@ -138,13 +140,15 @@ impl Scan {
             if content.is_ascii() {
                 for &byte in content.as_bytes() {
                     if !byte.is_ascii_control() {
-                        self.step(1, byte == b' ', &mut broke);
+                        self.step(1, byte == b' ', pos, &mut broke);
+                        pos += 1;
                     }
                 }
             } else {
                 for grapheme in span.styled_graphemes(Style::default()) {
                     let width = u32::from(grapheme.symbol.cell_width());
-                    self.step(width, grapheme.is_whitespace(), &mut broke);
+                    self.step(width, grapheme.is_whitespace(), pos, &mut broke);
+                    pos += width;
                 }
             }
         }
@@ -155,7 +159,13 @@ impl Scan {
         rows.max(1)
     }
 
-    fn step(&mut self, symbol_width: u32, is_whitespace: bool, on_break: &mut impl FnMut(Break)) {
+    fn step(
+        &mut self,
+        symbol_width: u32,
+        is_whitespace: bool,
+        pos: u32,
+        on_break: &mut impl FnMut(Break, u32),
+    ) {
         if symbol_width > self.max {
             return;
         }
@@ -191,15 +201,25 @@ impl Scan {
 
             // A row ending on whitespace swallows it, and swallows the grapheme
             // that forced the break too when that one is whitespace as well.
+            // What carried over opens the next row: the pending word, and
+            // the whitespace the row did not keep. The row itself ends
+            // before them.
+            let carried = self.word_width + self.whitespace_width;
             if is_whitespace && self.whitespace.is_empty() {
-                on_break(Break::Word);
+                on_break(
+                    Break::Word,
+                    pos.saturating_add(symbol_width).saturating_sub(carried),
+                );
                 return;
             }
-            on_break(if dropped > 0 {
-                Break::Word
-            } else {
-                Break::Char
-            });
+            on_break(
+                if dropped > 0 {
+                    Break::Word
+                } else {
+                    Break::Char
+                },
+                pos.saturating_sub(carried),
+            );
         }
 
         if is_whitespace {
@@ -334,7 +354,17 @@ mod tests {
 
     fn kinds(line: &Line<'_>, width: u16) -> Vec<Break> {
         let mut kinds = Vec::new();
-        breaks(line, width, |kind| kinds.push(kind));
+        breaks(line, width, |kind, _| kinds.push(kind));
         kinds
+    }
+
+    #[test_case("hello world", 5, &[6] ; "swallowed_space_starts_the_next_row_after_it")]
+    #[test_case("helloworld",  5, &[5] ; "cut_through_a_word_starts_at_the_cut")]
+    #[test_case("hi worldaaaaaa", 5, &[3, 8, 13] ; "every_row_start_in_order")]
+    #[test_case("a    b",      4, &[5] ; "dropped_spaces_leave_the_word_at_its_offset")]
+    fn break_offsets(input: &str, width: u16, expected: &[u32]) {
+        let mut offsets = Vec::new();
+        breaks(&Line::from(input), width, |_, start| offsets.push(start));
+        assert_eq!(offsets, expected);
     }
 }
