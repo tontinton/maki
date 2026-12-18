@@ -51,6 +51,7 @@ const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
 const TMUX_PANE_VAR: &str = "TMUX_PANE";
 const SCREEN_WINDOW_VAR: &str = "WINDOW";
 const HERDR_TERM_PROGRAM: &str = "herdr";
+const REX_TERM_PROGRAM: &str = "rex";
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
@@ -71,6 +72,10 @@ enum TerminalMux {
 /// client skips a write the native clipboard already made. So both go out
 /// there: the native write covers a client without wl-copy, xclip or xsel on
 /// a terminal that ignores OSC 52.
+///
+/// Rex does the same for a pane on another host's server, and over SSH the
+/// native clipboard is the remote machine's. A macOS host's pasteboard always
+/// accepts the write, so stopping there would never reach the user's clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipboardRoute {
     NativeElseOsc52,
@@ -458,12 +463,15 @@ impl TerminalCaps {
     /// blank on an outer terminal without graphics.
     fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
         let mux = TerminalMux::from_env(&get);
-        let (image_protocol, clipboard) = match mux {
-            TerminalMux::Zellij | TerminalMux::Tmux | TerminalMux::Screen => {
-                (None, ClipboardRoute::NativeElseOsc52)
-            }
-            TerminalMux::Herdr => (Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52),
-            TerminalMux::None => (outer_image_protocol(&get), ClipboardRoute::NativeElseOsc52),
+        let image_protocol = match mux {
+            TerminalMux::Zellij | TerminalMux::Tmux | TerminalMux::Screen => None,
+            TerminalMux::Herdr => Some(ProtocolType::Kitty),
+            TerminalMux::None => outer_image_protocol(&get),
+        };
+        let clipboard = if mux == TerminalMux::Herdr || clipboard_may_be_remote(&get) {
+            ClipboardRoute::NativeAndOsc52
+        } else {
+            ClipboardRoute::NativeElseOsc52
         };
         Self {
             mux,
@@ -471,6 +479,14 @@ impl TerminalCaps {
             clipboard,
         }
     }
+}
+
+/// Rex sets no SSH variables, and its panes look the same whether the server
+/// runs here or on another host, so every Rex pane counts.
+fn clipboard_may_be_remote(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("TERM_PROGRAM").as_deref() == Some(REX_TERM_PROGRAM)
+        || get("SSH_CONNECTION").is_some()
+        || get("SSH_TTY").is_some()
 }
 
 /// An allowlist rather than trusting what the terminal advertises: one that
@@ -935,6 +951,9 @@ mod tests {
     #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "unsupported_program_falls_back_to_term")]
     #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-256color")], None, ClipboardRoute::NativeElseOsc52 ; "unsupported_program_and_term")]
     #[test_case(&[], None, ClipboardRoute::NativeElseOsc52 ; "missing_env")]
+    #[test_case(&[("TERM_PROGRAM", REX_TERM_PROGRAM), ("TERM", "xterm-rex")], None, ClipboardRoute::NativeAndOsc52 ; "rex_pane_may_belong_to_a_remote_server")]
+    #[test_case(&[("SSH_CONNECTION", "100.64.0.1 50000 100.64.0.2 22")], None, ClipboardRoute::NativeAndOsc52 ; "ssh_session")]
+    #[test_case(&[("SSH_TTY", "/dev/pts/0"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeAndOsc52 ; "tmux_over_ssh")]
     fn caps_from_env(
         env: &[(&str, &str)],
         image_protocol: Option<ProtocolType>,
