@@ -2,7 +2,7 @@ mod common;
 
 use maki_lua::test_support::wait_next;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::iter;
 use std::net::TcpListener;
@@ -28,7 +28,7 @@ use maki_agent::{
 };
 use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
-    ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
+    StatusBarSegment, ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
 };
 use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
 use maki_lua::{
@@ -4234,6 +4234,28 @@ fn setup_rejects_bad_input(lua_src: &str, expected_substr: &str) {
     if !expected_substr.is_empty() {
         assert!(err.to_string().contains(expected_substr), "got: {err}");
     }
+}
+
+#[test_case::test_case(
+    r#"maki.setup({ ui = { status_bar_hide = { "subsidy", "global_cost" } } })"#,
+    &[StatusBarSegment::Subsidy, StatusBarSegment::GlobalCost]
+    ; "hides_named_segments"
+)]
+#[test_case::test_case(
+    "maki.setup({ ui = { status_bar_hide = {} } })",
+    &[]
+    ; "empty_table_clears_hide_list"
+)]
+fn setup_status_bar_hide(lua_src: &str, expected: &[StatusBarSegment]) {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let raw = host
+        .send_run_init_lua(lua_src.to_owned(), "test_init.lua".to_owned(), None)
+        .unwrap()
+        .expect("expected Some(RawConfig)");
+    assert_eq!(
+        raw.ui.status_bar_hide,
+        Some(expected.iter().copied().collect::<HashSet<_>>())
+    );
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use super::{RetryInfo, Status};
 use crate::animation::spinner_frame;
 use crate::theme;
 
+use maki_config::StatusBarSegment;
 use maki_providers::format_tokens;
 use notify::{Config, Error, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Frame;
@@ -83,6 +84,7 @@ pub struct StatusBar {
     started_at: Instant,
     cwd_branch: String,
     pub flash_duration: Duration,
+    hidden: HashSet<StatusBarSegment>,
     branch_update_rx: Option<Receiver<()>>,
     /// Nobody reads this. It is here so it dies with the bar, and dropping it
     /// stops notify's event thread and closes the inotify fd. Every session
@@ -91,7 +93,12 @@ pub struct StatusBar {
 }
 
 impl StatusBar {
+    #[cfg(test)]
     pub fn new(flash_duration: Duration) -> Self {
+        Self::with_hidden(flash_duration, HashSet::new())
+    }
+
+    pub fn with_hidden(flash_duration: Duration, hidden: HashSet<StatusBarSegment>) -> Self {
         let (branch_update_rx, branch_watcher) = watch_branch().unzip();
         Self {
             flash: None,
@@ -99,6 +106,7 @@ impl StatusBar {
             started_at: Instant::now(),
             cwd_branch: cwd_branch_label(),
             flash_duration,
+            hidden,
             branch_update_rx,
             _branch_watcher: branch_watcher,
         }
@@ -259,83 +267,12 @@ impl StatusBar {
                 right_spans.extend(yolo_span);
             }
             _ => {
-                let pct = if ctx.stats.context_window > 0 {
-                    (ctx.stats.context_size as f64 / ctx.stats.context_window as f64 * 100.0) as u32
-                } else {
-                    0
-                };
-
-                let mut rest_spans = Vec::new();
-
-                if let Some(ref label) = ctx.thinking_label {
-                    rest_spans.push(Span::styled(
-                        format!(" [{label}]"),
-                        theme::current().status_dim,
-                    ));
-                }
-
-                if ctx.fast {
-                    rest_spans.push(Span::styled(FAST_LABEL, theme::current().status_dim));
-                }
-                if ctx.workflow {
-                    rest_spans.push(Span::styled(WORKFLOW_LABEL, theme::current().status_dim));
-                }
-                if ctx.restricted {
-                    rest_spans.push(Span::styled(RESTRICTED_LABEL, theme::current().status_dim));
-                }
-                for (text, style) in &ctx.plugin_segments {
-                    rest_spans.push(Span::styled(
-                        format!(" [{text}]"),
-                        theme::style_by_name(style),
-                    ));
-                }
-                rest_spans.extend(yolo_span);
-
-                let context_text = format!(
-                    "  {}/{} ({}%)",
-                    format_tokens(ctx.stats.context_size),
-                    format_tokens(ctx.stats.context_window),
-                    pct,
-                );
-                let rest_text = match (
-                    ctx.stats.cost,
-                    ctx.stats.list_cost,
-                    &ctx.stats.subsidy_source,
-                ) {
-                    (Some(cost), Some(list), Some(source)) if list > 0.0 => {
-                        format!("{context_text} ${cost:.3} (~${list:.3} {source}) ")
-                    }
-                    (Some(cost), _, _) => format!("{context_text} ${cost:.3} "),
-                    (None, _, _) => format!("{context_text} "),
-                };
-                rest_spans.push(Span::styled(
-                    rest_text,
-                    Style::new().fg(theme::current().foreground),
-                ));
-
-                if let Some(global) = ctx.stats.global_cost.filter(|_| ctx.stats.show_global) {
-                    let global_text = format!(" \u{03a3}${global:.3} ");
-                    rest_spans.push(Span::styled(
-                        global_text,
-                        Style::new().fg(theme::current().foreground),
-                    ));
-                }
-
-                let reserved = left_spans
+                let left_width: usize = left_spans
                     .iter()
-                    .chain(rest_spans.iter())
                     .chain(flash_span.iter())
                     .map(Span::width)
-                    .sum::<usize>()
-                    + CWD_MODEL_SEPARATOR.width();
-                let available = (area.width as usize).saturating_sub(reserved);
-                let model = truncate_tail(ctx.model_id, available / 2);
-                let cwd = truncate_tail(&self.cwd_branch, available.saturating_sub(model.width()));
-
-                right_spans.push(Span::styled(cwd, theme::current().status_dim));
-                right_spans.push(Span::raw(CWD_MODEL_SEPARATOR));
-                right_spans.push(Span::styled(model, theme::current().status_dim));
-                right_spans.append(&mut rest_spans);
+                    .sum();
+                right_spans = self.render_right_segments(ctx, yolo_span, area.width, left_width);
             }
         }
 
@@ -352,6 +289,126 @@ impl StatusBar {
             Paragraph::new(Line::from(right_spans)).right_aligned(),
             right_area,
         );
+    }
+
+    fn render_right_segments<'a>(
+        &'a self,
+        ctx: &'a StatusBarContext<'a>,
+        yolo_span: Option<Span<'static>>,
+        area_width: u16,
+        left_width: usize,
+    ) -> Vec<Span<'a>> {
+        let show = |seg| !self.hidden.contains(&seg);
+        let dim = theme::current().status_dim;
+        let fg = Style::new().fg(theme::current().foreground);
+
+        let mut rest_spans = Vec::new();
+
+        if show(StatusBarSegment::Thinking)
+            && let Some(ref label) = ctx.thinking_label
+        {
+            rest_spans.push(Span::styled(format!(" [{label}]"), dim));
+        }
+        if show(StatusBarSegment::Fast) && ctx.fast {
+            rest_spans.push(Span::styled(FAST_LABEL, dim));
+        }
+        if show(StatusBarSegment::Workflow) && ctx.workflow {
+            rest_spans.push(Span::styled(WORKFLOW_LABEL, dim));
+        }
+        if ctx.restricted {
+            rest_spans.push(Span::styled(RESTRICTED_LABEL, dim));
+        }
+        if show(StatusBarSegment::Plugins) {
+            for (text, style) in &ctx.plugin_segments {
+                rest_spans.push(Span::styled(
+                    format!(" [{text}]"),
+                    theme::style_by_name(style),
+                ));
+            }
+        }
+        rest_spans.extend(yolo_span);
+
+        let mut metrics = String::new();
+        if show(StatusBarSegment::Context) {
+            let pct = if ctx.stats.context_window > 0 {
+                (ctx.stats.context_size as f64 / ctx.stats.context_window as f64 * 100.0) as u32
+            } else {
+                0
+            };
+            metrics.push_str(&format!(
+                "  {}/{} ({}%)",
+                format_tokens(ctx.stats.context_size),
+                format_tokens(ctx.stats.context_window),
+                pct,
+            ));
+        }
+        if show(StatusBarSegment::Cost)
+            && let Some(cost) = ctx.stats.cost
+        {
+            metrics.push_str(&format!(" ${cost:.3}"));
+            if show(StatusBarSegment::Subsidy)
+                && let (Some(list), Some(source)) = (ctx.stats.list_cost, &ctx.stats.subsidy_source)
+                && list > 0.0
+            {
+                metrics.push_str(&format!(" (~${list:.3} {source})"));
+            }
+        }
+        if !metrics.is_empty() {
+            metrics.push(' ');
+            rest_spans.push(Span::styled(metrics, fg));
+        }
+
+        if show(StatusBarSegment::GlobalCost)
+            && let Some(global) = ctx.stats.global_cost.filter(|_| ctx.stats.show_global)
+        {
+            let prefix = if rest_spans.last().is_some_and(|s| s.content.ends_with(' ')) {
+                " "
+            } else {
+                "  "
+            };
+            rest_spans.push(Span::styled(format!("{prefix}\u{03a3}${global:.3} "), fg));
+        }
+
+        let show_cwd = show(StatusBarSegment::Cwd);
+        let show_model = show(StatusBarSegment::Model);
+        let has_cwd_model_sep = show_cwd && show_model;
+        let has_trailing_space = (show_cwd || show_model || !rest_spans.is_empty())
+            && !rest_spans.last().is_some_and(|s| s.content.ends_with(' '));
+
+        let reserved = left_width
+            + rest_spans.iter().map(Span::width).sum::<usize>()
+            + if has_cwd_model_sep {
+                CWD_MODEL_SEPARATOR.width()
+            } else {
+                0
+            }
+            + usize::from(has_trailing_space);
+        let available = (area_width as usize).saturating_sub(reserved);
+
+        let mut spans = Vec::new();
+        match (show_cwd, show_model) {
+            (true, true) => {
+                let model = truncate_tail(ctx.model_id, available / 2);
+                let cwd = truncate_tail(&self.cwd_branch, available.saturating_sub(model.width()));
+                spans.push(Span::styled(cwd, dim));
+                spans.push(Span::raw(CWD_MODEL_SEPARATOR));
+                spans.push(Span::styled(model, dim));
+            }
+            (true, false) => {
+                let cwd = truncate_tail(&self.cwd_branch, available);
+                spans.push(Span::styled(cwd, dim));
+            }
+            (false, true) => {
+                let model = truncate_tail(ctx.model_id, available);
+                spans.push(Span::styled(model, dim));
+            }
+            (false, false) => {}
+        }
+        spans.append(&mut rest_spans);
+        if has_trailing_space {
+            spans.push(Span::raw(" "));
+        }
+        spans
     }
 }
 
@@ -472,6 +529,17 @@ mod tests {
     const LONG_CWD: &str = "~/projects/a/rather/deep/folder/for/this/repository:feature/branch";
     const LONG_FLASH: &str =
         "a plugin wrote part of this shell line: retype it yourself in a fresh input";
+    const SHORT_CWD: &str = "~/repo:main";
+    const LONG_MODEL: &str =
+        "a-very-long-model-identifier-that-would-otherwise-be-truncated-in-half";
+    const THINKING_LABEL: &str = "high";
+    const THINKING_BADGE: &str = "[high]";
+    const PLUGIN_TEXT: &str = "p1";
+    const PLUGIN_BADGE: &str = "[p1]";
+    const SUBSIDY_COST: f64 = 0.5;
+    const SUBSIDY_SOURCE: &str = "Max";
+    const CONTEXT_TEXT: &str = "12.0k/200.0k (6%)";
+    const WIDE_BAR_WIDTH: u16 = 160;
     const BAR_WIDTH: u16 = 120;
     const MODEL_ID: &str = "test-model";
     const CONTEXT_SIZE: u32 = 12_000;
@@ -833,5 +901,101 @@ mod tests {
         bar.flash("Copied".into());
         bar.clear_flash();
         assert!(bar.flash.is_none());
+    }
+
+    fn draw_bar_width(bar: &StatusBar, ctx: &StatusBarContext<'_>, width: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
+        terminal.draw(|f| bar.view(f, f.area(), ctx)).unwrap();
+        crate::components::buffer_text(terminal.backend().buffer())
+    }
+
+    fn full_context<'a>(status: &'a Status) -> StatusBarContext<'a> {
+        let mut ctx = context(status, Some(SESSION_COST), true, true);
+        ctx.thinking_label = Some(THINKING_LABEL.into());
+        ctx.fast = true;
+        ctx.workflow = true;
+        ctx.restricted = true;
+        ctx.plugin_segments = vec![(PLUGIN_TEXT.into(), "status_dim".into())];
+        ctx.stats.list_cost = Some(SUBSIDY_COST);
+        ctx.stats.subsidy_source = Some(Arc::from(SUBSIDY_SOURCE));
+        ctx
+    }
+
+    #[test_case(
+        &[],
+        &[SHORT_CWD, MODEL_ID, THINKING_BADGE, FAST_LABEL, WORKFLOW_LABEL, RESTRICTED_LABEL, PLUGIN_BADGE, YOLO_LABEL, CONTEXT_TEXT, CHAT_COST_TEXT, SUBSIDY_SOURCE, SESSION_COST_TEXT],
+        &[]
+        ; "default_shows_every_segment"
+    )]
+    #[test_case(
+        &[StatusBarSegment::Subsidy, StatusBarSegment::GlobalCost],
+        &[SHORT_CWD, MODEL_ID, RESTRICTED_LABEL, YOLO_LABEL, CONTEXT_TEXT, CHAT_COST_TEXT],
+        &[SUBSIDY_SOURCE, SESSION_COST_TEXT]
+        ; "hides_subsidy_and_global_cost"
+    )]
+    #[test_case(
+        &[StatusBarSegment::Cwd, StatusBarSegment::Thinking, StatusBarSegment::Fast, StatusBarSegment::Workflow, StatusBarSegment::Plugins],
+        &[MODEL_ID, RESTRICTED_LABEL, YOLO_LABEL, CONTEXT_TEXT, CHAT_COST_TEXT],
+        &[SHORT_CWD, THINKING_BADGE, FAST_LABEL, WORKFLOW_LABEL, PLUGIN_BADGE]
+        ; "hides_cwd_and_optional_badges_while_keeping_safety_badges"
+    )]
+    #[test_case(
+        &[StatusBarSegment::Context, StatusBarSegment::Cost],
+        &[SHORT_CWD, MODEL_ID, RESTRICTED_LABEL, YOLO_LABEL, SESSION_COST_TEXT],
+        &[CONTEXT_TEXT, CHAT_COST_TEXT, SUBSIDY_SOURCE]
+        ; "hiding_cost_also_hides_subsidy"
+    )]
+    #[test_case(
+        StatusBarSegment::ALL,
+        &[RESTRICTED_LABEL, YOLO_LABEL],
+        &[SHORT_CWD, MODEL_ID, CONTEXT_TEXT, CHAT_COST_TEXT, SUBSIDY_SOURCE, SESSION_COST_TEXT]
+        ; "hiding_all_segments_keeps_safety_badges"
+    )]
+    fn status_bar_hide_filters_segments(
+        hidden: &[StatusBarSegment],
+        present: &[&str],
+        absent: &[&str],
+    ) {
+        let mut bar = StatusBar::with_hidden(FLASH_TTL, hidden.iter().copied().collect());
+        bar.cwd_branch = SHORT_CWD.into();
+        let ctx = full_context(&Status::Idle);
+
+        let text = draw_bar_width(&bar, &ctx, WIDE_BAR_WIDTH);
+        for needle in present {
+            assert!(text.contains(needle), "expected {needle:?} in {text:?}");
+        }
+        for needle in absent {
+            assert!(
+                !text.contains(needle),
+                "did not expect {needle:?} in {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_spacing_matches_expected_layout() {
+        let mut bar = StatusBar::new(FLASH_TTL);
+        bar.cwd_branch = SHORT_CWD.into();
+        let ctx = full_context(&Status::Idle);
+
+        let text = draw_bar_width(&bar, &ctx, WIDE_BAR_WIDTH);
+        let expected_right = format!(
+            "{SHORT_CWD}{CWD_MODEL_SEPARATOR}{MODEL_ID} {THINKING_BADGE}{FAST_LABEL}{WORKFLOW_LABEL}{RESTRICTED_LABEL} {PLUGIN_BADGE}{YOLO_LABEL}  {CONTEXT_TEXT} {CHAT_COST_TEXT} (~${SUBSIDY_COST:.3} {SUBSIDY_SOURCE})  {SESSION_COST_TEXT} "
+        );
+        assert!(
+            text.ends_with(&expected_right),
+            "expected suffix:\n{expected_right:?}\ngot:\n{text:?}"
+        );
+    }
+
+    #[test_case(&[]                       => false ; "with_cwd_truncates_model")]
+    #[test_case(&[StatusBarSegment::Cwd]  => true  ; "hiding_cwd_gives_full_budget_to_model")]
+    fn hiding_cwd_expands_model_budget(hidden: &[StatusBarSegment]) -> bool {
+        let mut bar = StatusBar::with_hidden(FLASH_TTL, hidden.iter().copied().collect());
+        bar.cwd_branch = LONG_CWD.into();
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.model_id = LONG_MODEL;
+        draw_bar(&bar, &ctx).contains(LONG_MODEL)
     }
 }
