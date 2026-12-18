@@ -3817,7 +3817,9 @@ dependencies = [
  "maki-config",
  "maki-lua",
  "maki-otel",
+ "maki-protocol",
  "maki-providers",
+ "maki-server",
  "maki-storage",
  "maki-ui",
  "regex",
@@ -3846,13 +3848,17 @@ dependencies = [
  "jiff 1.1.0",
  "maki-agent",
  "maki-config",
+ "maki-lua",
  "maki-otel",
+ "maki-protocol",
  "maki-providers",
+ "maki-server",
  "maki-storage",
  "serde",
  "serde_json",
  "tempfile",
  "test-case",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4162,7 +4168,17 @@ dependencies = [
 name = "maki-server"
 version = "0.8.0"
 dependencies = [
+ "maki-agent",
+ "maki-config",
+ "maki-lua",
  "maki-protocol",
+ "maki-providers",
+ "maki-storage",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

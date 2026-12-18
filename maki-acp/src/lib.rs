@@ -1,8 +1,9 @@
 pub mod commands;
+pub mod connection;
 pub mod elicitation;
 pub mod methods;
 pub mod permissions;
-mod router;
+pub mod router;
 pub mod server;
 pub mod translate;
 
