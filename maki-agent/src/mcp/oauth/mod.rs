@@ -7,6 +7,7 @@ use std::future::pending;
 use std::path::Path;
 use std::time::Duration;
 
+use maki_providers::browser::login_start_url;
 use maki_storage::auth::{McpAuthData, load_mcp_auth_async, save_mcp_auth};
 use maki_storage::{StateDir, blocking};
 use reqwest::Client;
@@ -332,8 +333,9 @@ async fn wait_for_code(
     callback_scheme: CallbackScheme,
 ) -> Result<CallbackResult, String> {
     let redirect_uri = callback.redirect_uri();
-    let wait_callback = callback.wait_for_callback(state);
-    let launch_failure = browser_launch_failure(auth_url);
+    let start_url = login_start_url(&redirect_uri, state, auth_url);
+    let wait_callback = callback.wait_for_callback(state, auth_url);
+    let launch_failure = browser_launch_failure(&start_url);
     let code = async {
         match interaction {
             Interaction::Cli => {
@@ -372,12 +374,12 @@ async fn wait_for_code(
 /// Resolves with the reason once the browser could not be opened, and never
 /// when it could. The browser helper waits for the launcher, and xdg-open can wait
 /// for the browser, so it runs on the blocking pool next to the callback wait.
-async fn browser_launch_failure(auth_url: &str) -> String {
+async fn browser_launch_failure(url: &str) -> String {
     if is_headless() || maki_providers::browser::browser_env_uses_tty() {
         return "no display to open a browser".into();
     }
-    let auth_url = auth_url.to_owned();
-    match blocking(move || maki_providers::open_url(&auth_url)).await {
+    let url = url.to_owned();
+    match blocking(move || maki_providers::open_url(&url)).await {
         Ok(()) => pending().await,
         Err(e) => format!("failed to open browser: {e}"),
     }

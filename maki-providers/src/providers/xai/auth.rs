@@ -12,6 +12,7 @@ use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
 use crate::AgentError;
+use crate::browser::login_start_url;
 use crate::providers::managed_auth::OAuthFlow;
 use crate::providers::oauth_loopback::{self, LoginMethod, Loopback};
 use crate::providers::{
@@ -468,13 +469,14 @@ async fn browser_login() -> Result<OAuthTokens, AgentError> {
     );
 
     println!("Open this URL in your browser:\n\n  {authorize_url}\n");
-    if let Err(e) = crate::open_url(&authorize_url) {
+    let start_url = login_start_url(&redirect_uri, &state, &authorize_url);
+    if let Err(e) = crate::open_url(&start_url) {
         warn!(error = %e, "failed to open browser");
     }
     println!("Waiting for xAI OAuth callback on {redirect_uri}...");
     println!("If the redirect cannot reach this process, paste the complete redirect URL below.");
 
-    let callback = server.wait(&state).await?;
+    let callback = server.wait(&state, &authorize_url).await?;
     if let Some(error) = callback.error {
         return Err(AgentError::Config {
             message: format!("xAI authorization failed: {error}"),

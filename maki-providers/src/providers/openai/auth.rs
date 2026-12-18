@@ -11,6 +11,7 @@ use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
 use crate::AgentError;
+use crate::browser::login_start_url;
 use crate::providers::managed_auth::OAuthFlow;
 use crate::providers::oauth_loopback::{self, LoginMethod, Loopback};
 use crate::providers::{ResolvedAuth, client_builder, status_and_text, urlenc};
@@ -359,12 +360,13 @@ async fn browser_login() -> Result<TokenResponse, AgentError> {
     let redirect_uri = redirect_uri();
     let authorize_url = authorization_url(&redirect_uri, &challenge, &state);
     println!("Open this URL in your browser:\n\n  {authorize_url}\n");
-    if let Err(e) = crate::open_url(&authorize_url) {
+    let start_url = login_start_url(&redirect_uri, &state, &authorize_url);
+    if let Err(e) = crate::open_url(&start_url) {
         warn!(error = %e, "failed to open browser");
     }
     println!("Waiting for OpenAI OAuth callback on {redirect_uri}...");
 
-    let callback = server.wait(&state).await.map_err(|e| {
+    let callback = server.wait(&state, &authorize_url).await.map_err(|e| {
         error!(error = %e, "OpenAI browser authorization failed");
         e
     })?;
