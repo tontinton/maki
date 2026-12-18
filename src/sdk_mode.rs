@@ -269,7 +269,30 @@ struct InboundControlRequestInner {
 
 #[derive(serde::Deserialize)]
 struct InboundControlResponse {
-    response: Value,
+    response: InboundControlReply,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum InboundControlReply {
+    Success {
+        request_id: String,
+        #[serde(default)]
+        response: PermissionDecision,
+    },
+    Error {
+        request_id: String,
+        #[serde(default)]
+        error: String,
+    },
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PermissionDecision {
+    behavior: Option<String>,
+    updated_permissions: Option<Value>,
+    message: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -767,11 +790,8 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                 else {
                     continue;
                 };
-                let data = cr.response;
-                if let Some(req_id) = data.get("request_id").and_then(Value::as_str) {
-                    let answer = decode_permission_response(&data);
-                    shared.lock().unwrap().permissions.resolve(req_id, answer);
-                }
+                let (req_id, answer) = decode_permission_response(cr.response);
+                shared.lock().unwrap().permissions.resolve(&req_id, answer);
             }
             "control_cancel_request" => {
                 let Some(ccr) = parse_or_warn::<InboundControlCancelRequest>(
@@ -990,15 +1010,30 @@ fn resolve_model_spec(model_id: &str) -> String {
     model_id.to_string()
 }
 
-fn decode_permission_response(data: &Value) -> PermissionAnswer {
-    match data.get("behavior").and_then(Value::as_str) {
-        Some("allow") if data.get("updatedPermissions").is_some() => PermissionAnswer::AllowSession,
+fn decode_permission_response(reply: InboundControlReply) -> (String, PermissionAnswer) {
+    match reply {
+        InboundControlReply::Success {
+            request_id,
+            response,
+        } => (request_id, decode_permission_decision(response)),
+        InboundControlReply::Error { request_id, error } => (request_id, deny_with(error)),
+    }
+}
+
+fn decode_permission_decision(decision: PermissionDecision) -> PermissionAnswer {
+    match decision.behavior.as_deref() {
+        Some("allow") if decision.updated_permissions.is_some() => PermissionAnswer::AllowSession,
         Some("allow") => PermissionAnswer::AllowOnce,
-        Some("deny") => match data.get("message").and_then(Value::as_str) {
-            Some(msg) if !msg.is_empty() => PermissionAnswer::DenyWithGuidance(msg.to_string()),
-            _ => PermissionAnswer::Deny,
-        },
+        Some("deny") => deny_with(decision.message.unwrap_or_default()),
         _ => PermissionAnswer::Deny,
+    }
+}
+
+fn deny_with(message: String) -> PermissionAnswer {
+    if message.is_empty() {
+        PermissionAnswer::Deny
+    } else {
+        PermissionAnswer::DenyWithGuidance(message)
     }
 }
 
@@ -1458,6 +1493,7 @@ mod tests {
 
     const MODEL: &str = "test-model";
     const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
+    const DENY_MESSAGE: &str = "not now";
 
     fn types(events: &[Value]) -> Vec<&str> {
         events.iter().map(|e| e["type"].as_str().unwrap()).collect()
@@ -1722,32 +1758,54 @@ mod tests {
         assert_eq!(resolve_model_spec(input), expected);
     }
 
-    #[test]
-    fn decode_permission_response_variants() {
-        assert!(matches!(
-            decode_permission_response(&serde_json::json!({"behavior": "allow"})),
-            PermissionAnswer::AllowOnce
-        ));
-        assert!(matches!(
-            decode_permission_response(
-                &serde_json::json!({"behavior": "allow", "updatedPermissions": []})
-            ),
-            PermissionAnswer::AllowSession
-        ));
-        assert!(matches!(
-            decode_permission_response(&serde_json::json!({})),
-            PermissionAnswer::Deny
-        ));
-        assert!(matches!(
-            decode_permission_response(&serde_json::json!({"behavior": "something_else"})),
-            PermissionAnswer::Deny
-        ));
-        match decode_permission_response(
-            &serde_json::json!({"behavior": "deny", "message": "not now"}),
-        ) {
-            PermissionAnswer::DenyWithGuidance(msg) => assert_eq!(msg, "not now"),
-            other => panic!("expected guidance, got {other:?}"),
-        }
+    #[test_case(
+        serde_json::json!({"subtype": "success", "response": {"behavior": "allow", "updatedInput": {}}}),
+        PermissionAnswer::AllowOnce;
+        "success_allow"
+    )]
+    #[test_case(
+        serde_json::json!({"subtype": "success", "response": {"behavior": "allow", "updatedPermissions": []}}),
+        PermissionAnswer::AllowSession;
+        "success_allow_with_updated_permissions"
+    )]
+    #[test_case(
+        serde_json::json!({"subtype": "success", "response": {"behavior": "deny", "message": DENY_MESSAGE}}),
+        PermissionAnswer::DenyWithGuidance(DENY_MESSAGE.into());
+        "success_deny_with_message"
+    )]
+    #[test_case(
+        serde_json::json!({"subtype": "success", "response": {"behavior": "deny", "message": ""}}),
+        PermissionAnswer::Deny;
+        "success_deny_empty_message"
+    )]
+    #[test_case(
+        serde_json::json!({"subtype": "success", "response": {"behavior": "something_else"}}),
+        PermissionAnswer::Deny;
+        "success_unknown_behavior"
+    )]
+    #[test_case(
+        serde_json::json!({"subtype": "success"}),
+        PermissionAnswer::Deny;
+        "success_without_response"
+    )]
+    #[test_case(
+        serde_json::json!({"subtype": "error", "error": DENY_MESSAGE}),
+        PermissionAnswer::DenyWithGuidance(DENY_MESSAGE.into());
+        "error_with_message"
+    )]
+    #[test_case(
+        serde_json::json!({"subtype": "error"}),
+        PermissionAnswer::Deny;
+        "error_without_message"
+    )]
+    fn decode_permission_response_cases(mut response: Value, expected: PermissionAnswer) {
+        response["request_id"] = OUTSTANDING_REQ.into();
+        let envelope: InboundControlResponse =
+            serde_json::from_value(serde_json::json!({"response": response})).unwrap();
+        assert_eq!(
+            decode_permission_response(envelope.response),
+            (OUTSTANDING_REQ.to_string(), expected)
+        );
     }
 
     #[tokio::test]
