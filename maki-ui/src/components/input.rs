@@ -372,11 +372,17 @@ impl InputBox {
         if text.is_empty() && images.is_empty() {
             return None;
         }
-        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
-            self.history.push(text.clone());
-        }
+        self.remember(text.clone());
         self.discard();
         Some(Submission { text, images })
+    }
+
+    /// Saves what the box is about to send or run. Call it before
+    /// [`Self::discard`], which forgets the plugins that wrote the text.
+    pub fn remember(&mut self, text: String) {
+        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
+            self.history.push(text);
+        }
     }
 
     /// The marks go with the text, so ghost text pushed for it never turns
@@ -417,7 +423,8 @@ impl InputBox {
         }
     }
 
-    fn is_untouched_recall(&self) -> bool {
+    /// The box shows a history entry nobody edited since it was recalled.
+    pub(crate) fn is_untouched_recall(&self) -> bool {
         self.history_index
             .and_then(|i| self.history.get(i))
             .is_some_and(|entry| entry == self.buffer.value())
