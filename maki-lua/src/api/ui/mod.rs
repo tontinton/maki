@@ -2459,6 +2459,7 @@ mod tests {
             italic,
             strike,
             underline,
+            dim: false,
         };
         assert_eq!(emphasis_style_name(e), expected);
     }
