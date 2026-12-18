@@ -31,6 +31,9 @@ const POLL_SAFETY_MARGIN: Duration = Duration::from_secs(3);
 const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_EXPIRES_SECS: u64 = 3600;
+const DEVICE_DEFAULT_INTERVAL_SECS: u64 = 5;
+const DEVICE_MIN_INTERVAL_SECS: u64 = 1;
 
 #[derive(Deserialize)]
 struct DeviceCodeResponse {
@@ -81,15 +84,6 @@ fn extract_account_id(token: &str) -> Option<String> {
         .map(String::from)
 }
 
-fn extract_account_id_from_tokens(resp: &TokenResponse) -> Option<String> {
-    if let Some(id_token) = &resp.id_token
-        && let Some(id) = extract_account_id(id_token)
-    {
-        return Some(id);
-    }
-    extract_account_id(&resp.access_token)
-}
-
 async fn request_device_code() -> Result<DeviceCodeResponse, AgentError> {
     let client = oauth_loopback::side_client(TOKEN_EXCHANGE_TIMEOUT)?;
     let body = serde_json::json!({"client_id": CLIENT_ID});
@@ -119,7 +113,11 @@ async fn request_device_code() -> Result<DeviceCodeResponse, AgentError> {
 
 async fn poll_device_token(device: &DeviceCodeResponse) -> Result<DeviceTokenResponse, AgentError> {
     let client = oauth_loopback::side_client(POLL_TIMEOUT)?;
-    let interval_secs = device.interval.parse::<u64>().unwrap_or(5).max(1);
+    let interval_secs = device
+        .interval
+        .parse::<u64>()
+        .unwrap_or(DEVICE_DEFAULT_INTERVAL_SECS)
+        .max(DEVICE_MIN_INTERVAL_SECS);
     let poll_interval = Duration::from_secs(interval_secs) + POLL_SAFETY_MARGIN;
     let deadline = std::time::Instant::now() + POLL_TIMEOUT;
 
@@ -220,8 +218,12 @@ fn authorization_url(redirect_uri: &str, challenge: &str, state: &str) -> String
 }
 
 fn into_oauth_tokens(resp: TokenResponse) -> OAuthTokens {
-    let account_id = extract_account_id_from_tokens(&resp);
-    let expires = now_millis() + resp.expires_in.unwrap_or(3600) * 1000;
+    let account_id = resp
+        .id_token
+        .as_deref()
+        .and_then(extract_account_id)
+        .or_else(|| extract_account_id(&resp.access_token));
+    let expires = now_millis() + resp.expires_in.unwrap_or(DEFAULT_EXPIRES_SECS) * 1000;
     OAuthTokens {
         access: resp.access_token,
         refresh: resp.refresh_token,

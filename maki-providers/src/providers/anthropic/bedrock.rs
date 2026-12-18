@@ -89,12 +89,6 @@ pub(crate) fn is_enabled() -> bool {
     env::var("CLAUDE_CODE_USE_BEDROCK").is_ok_and(|v| v == "1")
 }
 
-fn resolve_bedrock_top_p() -> Option<f64> {
-    // Bedrock is built from the anthropic branch, so it honours the anthropic
-    // slug's `top_p`; there is no `bedrock` section to read.
-    maki_config::providers::top_p_for(super::SLUG)
-}
-
 fn auth_from_env() -> Auth {
     let auth = choose_auth(
         env::var(BEARER_TOKEN_ENV).ok(),
@@ -360,7 +354,9 @@ impl Bedrock {
             client: super::super::http_client(timeouts),
             auth: auth_from_env(),
             base_url: env::var(BASE_URL_ENV).ok(),
-            top_p: resolve_bedrock_top_p(),
+            // Bedrock is built from the anthropic branch, so it honours the
+            // anthropic slug's `top_p`; there is no `bedrock` section to read.
+            top_p: maki_config::providers::top_p_for(super::SLUG),
             region: OnceCell::new(),
         }
     }

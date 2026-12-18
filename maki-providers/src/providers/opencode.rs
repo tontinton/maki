@@ -322,10 +322,6 @@ impl Provider for Opencode {
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(self.do_list_models())
     }
-
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async { Ok(()) })
-    }
 }
 
 /// An OpenCode failure that re-authenticating cannot clear.
