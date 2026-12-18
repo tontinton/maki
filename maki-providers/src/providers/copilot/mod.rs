@@ -225,13 +225,7 @@ impl Copilot {
         let request = auth
             .listing
             .finish(self.client.get(format!("{}{MODELS_PATH}", auth.endpoint)))?;
-        let body_text = super::send_request(&self.client, request, |response| async move {
-            if !response.status().is_success() {
-                return Err(AgentError::from_response(response).await);
-            }
-            Ok(response.text().await?)
-        })
-        .await?;
+        let body_text = success_text(&self.client, request).await?;
 
         let body: CopilotModelsResponse = serde_json::from_str(&body_text)?;
         let mut models = body
@@ -704,6 +698,16 @@ async fn discover_api_endpoint(client: &Client, token: &str, graphql_url: &str) 
     }
 }
 
+async fn success_text(client: &Client, request: Request) -> Result<String, AgentError> {
+    super::send_request(client, request, |response| async move {
+        if !response.status().is_success() {
+            return Err(AgentError::from_response(response).await);
+        }
+        Ok(response.text().await?)
+    })
+    .await
+}
+
 async fn try_discover_api_endpoint(
     client: &Client,
     token: &str,
@@ -716,13 +720,7 @@ async fn try_discover_api_endpoint(
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&body)?)
         .build()?;
-    let body_text = super::send_request(client, request, |response| async move {
-        if !response.status().is_success() {
-            return Err(AgentError::from_response(response).await);
-        }
-        Ok(response.text().await?)
-    })
-    .await?;
+    let body_text = success_text(client, request).await?;
 
     let parsed: GraphQlResponse = serde_json::from_str(&body_text)?;
     parsed
