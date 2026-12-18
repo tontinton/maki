@@ -19,8 +19,6 @@ local SPENDING_LIMITS_PATH = "/billing/spending-limits/me"
 local LADDERS = {
   { "mistral-large-4", { supported = { "low", "medium", "high" } } },
   { "mistral-5", { supported = { "low", "high", "max" } } },
-  { "mistral-flash-5", { supported = { "low", "high", "max" } } },
-  { "mistral-nano-5", { supported = { "low", "high", "max" } } },
   { "zai-glm-5", { supported = { "low", "high", "max" } } },
   { "zai-glm-latest", { supported = { "low", "high", "max" } } },
   { "deepseek-", { supported = { "low", "high", "xhigh", "max" } } },
@@ -279,7 +277,7 @@ maki.provider.register({
   },
   models = {
     {
-      prefixes = { "mistral-5-flash", "mistral-5-0-flash", "mistral-flash-5-0" },
+      prefixes = { "mistral-5-flash", "mistral-5-0-flash" },
       tier = "strong",
       default = true,
       supports_vision = true,
@@ -314,7 +312,7 @@ maki.provider.register({
       pricing = { input = 1.4, output = 4.4, cache_write = 0.0, cache_read = 0.14 },
     },
     {
-      prefixes = { "mistral-5-nano", "mistral-5-0-nano", "mistral-nano-5-0" },
+      prefixes = { "mistral-5-nano", "mistral-5-0-nano" },
       tier = "medium",
       default = true,
       supports_vision = true,

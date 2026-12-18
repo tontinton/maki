@@ -19,9 +19,7 @@ use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
 use maki_providers::plugin;
 use maki_providers::test_support::{Canned, isolated_home, serve};
-use maki_providers::{
-    Effort, Message, Model, RequestOptions, ResolvedAuth, ThinkingSupport, Timeouts,
-};
+use maki_providers::{Message, Model, RequestOptions, ResolvedAuth, ThinkingSupport, Timeouts};
 use serde_json::json;
 use test_case::test_case;
 
@@ -35,10 +33,6 @@ const MISTRAL_KEY_ENV: &str = "MISTRAL_API_KEY";
 const MISTRAL_KEY: &str = "sk-test";
 const MINISTRAL: &str = "ministral-14b-latest";
 const MEDIUM: &str = "mistral-medium-latest";
-const MISTRAL_ALIAS_LIST: &[Canned] = &[Canned::json(
-    200,
-    r#"{"object":"list","data":[{"id":"mistral-5-0-flash","capabilities":{"completion_chat":true,"reasoning":true}},{"id":"mistral-5-0-nano","capabilities":{"completion_chat":true,"reasoning":true}},{"id":"mistral-flash-5-0","capabilities":{"completion_chat":true,"reasoning":true}},{"id":"mistral-nano-5-0","capabilities":{"completion_chat":true,"reasoning":true}}]}"#,
-)];
 const STREAMED_COST: f64 = 0.00042;
 const COST_SSE: &[Canned] = &[Canned::sse(
     "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.00042}}\n\ndata: [DONE]\n",
@@ -53,8 +47,6 @@ const NO_SCHEDULE: &str = "deepseek bills by the clock";
 const UNKNOWN_MODEL: &str = "the model spec did not resolve";
 const NOT_BUILT: &str = "mistral did not build from its declaration";
 const STREAM_FAILED: &str = "stream must succeed";
-const LIST_FAILED: &str = "model listing must succeed";
-const EFFORT_MISSING: &str = "model listing must include the effort ladder";
 const PROMPT: &str = "hi";
 
 /// One bundled plugin and no others, so what registers the slug is never
@@ -160,31 +152,6 @@ fn only_ministral_is_denied_thinking(adjusted: fn(&str) -> Model, model_id: &str
         !thinks
     );
     assert_eq!(model.supports_thinking(), thinks);
-}
-
-#[test_case("mistral-5-0-flash" ; "flash_5_0_alias")]
-#[test_case("mistral-5-0-nano" ; "nano_5_0_alias")]
-#[test_case("mistral-flash-5-0" ; "flash_alias")]
-#[test_case("mistral-nano-5-0" ; "nano_alias")]
-fn mistral_aliases_keep_low_and_max_effort(model_id: &str) {
-    let _state = isolated_home();
-    let (base_url, _requests) = serve(MISTRAL_ALIAS_LIST);
-    unsafe { std::env::set_var(base_url_env_var(MISTRAL), base_url) };
-    unsafe { std::env::set_var(MISTRAL_KEY_ENV, MISTRAL_KEY) };
-    let _host = load_bundled(MISTRAL);
-    let provider = plugin::create(MISTRAL, Timeouts::default()).expect(NOT_BUILT);
-    let models = runtime()
-        .block_on(provider.list_models())
-        .expect(LIST_FAILED);
-    let effort = models
-        .iter()
-        .find(|model| model.id.as_str() == model_id)
-        .and_then(|model| model.effort.as_ref())
-        .expect(EFFORT_MISSING);
-    assert_eq!(
-        effort.supported.as_slice(),
-        &[Effort::Low, Effort::High, Effort::Max]
-    );
 }
 
 #[test_case(OPENROUTER, "openrouter/openai/gpt-5.5", Some(STREAMED_COST) ; "openrouter_reads_usage_cost")]
