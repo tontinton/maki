@@ -11,6 +11,7 @@ use ratatui_image::{
 
 use crate::hyperlinks::ScreenLink;
 use crate::terminal_image::InlineImage;
+use crate::wrap;
 
 use super::segment::Segment;
 
@@ -190,23 +191,38 @@ impl RenderCursor {
                 .filter(|_| rows.start == 0 && self.skip == 0);
             let y0 = self.y;
             self.render(lines, rows.end - rows.start, base, cols, marker, frame);
-            // A link only becomes a terminal hyperlink when its whole label
-            // sits on one visible screen row; a wrapped label stays plain.
+            // A link run is split along the rows its line wraps onto, so a
+            // label wider than the screen stays clickable piece by piece.
             let mut row = rows.start;
             for (j, rows_taken) in line_rows.iter().enumerate() {
-                let screen_y =
+                let first_y =
                     i32::from(y0) + i32::from(row) - i32::from(rows.start) - i32::from(skip);
-                if *rows_taken == 1 && screen_y >= 0 && (screen_y as u16) < self.bottom {
-                    let screen_y = screen_y as u16;
-                    for link in seg.links.iter().filter(|l| l.line == chunk_start + j) {
-                        if link.x >= seg_width {
+                let source = chunk_start + j;
+                let mut starts = vec![0u32];
+                if seg.links.iter().any(|l| l.line == source) {
+                    wrap::breaks(&lines[j], seg_width, |_, start| starts.push(start));
+                }
+                for (sub, &start) in starts.iter().enumerate() {
+                    let end = starts.get(sub + 1).copied().unwrap_or(u32::MAX);
+                    let y = first_y + sub as i32;
+                    if y < 0 || y as u16 >= self.bottom {
+                        continue;
+                    }
+                    for link in seg.links.iter().filter(|l| l.line == source) {
+                        let link_end = u32::from(link.x) + u32::from(link.width);
+                        let lo = u32::from(link.x).max(start);
+                        let hi = link_end.min(end);
+                        if hi <= lo {
                             continue;
                         }
-                        let width = link.width.min(seg_width - link.x);
+                        let (lo, hi) = (lo - start, (hi - start).min(u32::from(seg_width)));
+                        if lo >= hi {
+                            continue;
+                        }
                         self.hitmap.push(ScreenLink {
-                            y: screen_y,
-                            x: seg_x + link.x,
-                            width,
+                            y: y as u16,
+                            x: seg_x + lo as u16,
+                            width: (hi - lo) as u16,
                             url: link.url.clone(),
                         });
                     }

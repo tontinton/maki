@@ -357,7 +357,7 @@ fn markdown_link_produces_a_hitmap_entry_over_its_label() {
     let mut panel = link_panel("see [the docs](https://docs.example.com) now");
     let term = render(&mut panel, 80, 10);
     let hits = panel.link_hitmap();
-    assert_eq!(hits.len(), 1);
+    assert_eq!(hits.len(), 2, "the label and its URL");
     let hit = &hits[0];
     assert_eq!(hit.url, "https://docs.example.com");
     assert_eq!(usize::from(hit.width), "the docs".len());
@@ -383,10 +383,28 @@ fn bare_url_produces_a_hitmap_entry_over_the_url() {
 }
 
 #[test]
-fn a_link_whose_label_wraps_stays_plain() {
-    let mut panel = link_panel("[aaaaaaaaaa bbbbbbbbbb cccccccccc](https://example.com)");
-    render(&mut panel, 30, 10);
-    assert!(panel.link_hitmap().is_empty());
+fn a_wrapped_link_is_clickable_on_every_row() {
+    const LABEL: &str = "aaaaaaaaaa bbbbbbbbbb cccccccccc";
+    let mut panel = link_panel(&format!("[{LABEL}](https://example.com)"));
+    let term = render(&mut panel, 30, 10);
+    let hits = panel.link_hitmap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|h| h.url == "https://example.com"));
+    assert!(
+        hits.windows(2).all(|w| w[0].y <= w[1].y),
+        "pieces come in row order: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|h| h.y != hits[0].y),
+        "the label spans more than one row: {hits:?}"
+    );
+    let buf = term.backend().buffer();
+    let painted: String = hits
+        .iter()
+        .flat_map(|hit| (hit.x..hit.x + hit.width).map(move |x| (x, hit.y)))
+        .map(|(x, y)| buf[(x, y)].symbol())
+        .collect();
+    assert!(painted.starts_with(LABEL), "{painted:?}");
 }
 
 #[test]

@@ -350,7 +350,7 @@ impl LineBreaks {
             if starts_line {
                 set_bit(&mut line_starts, row);
             }
-            wrap::breaks(line, width, |kind| {
+            wrap::breaks(line, width, |kind, _| {
                 row = row.saturating_add(1);
                 if starts_line && kind == Break::Word {
                     set_bit(&mut word_wraps, row);

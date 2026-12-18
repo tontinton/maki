@@ -57,6 +57,9 @@ fn apply_emphasis(base: Style, emphasis: Emphasis, preserve_base_color: bool, t:
     if emphasis.strike {
         style = combine(style, t.strikethrough);
     }
+    if emphasis.dim {
+        style = style.add_modifier(Modifier::DIM);
+    }
     style
 }
 
@@ -557,12 +560,17 @@ mod tests {
             80,
             None,
         );
-        assert_eq!(lines_text(&lines), &["p> see the docs now"]);
-        assert_eq!(links.len(), 1);
+        assert_eq!(
+            lines_text(&lines),
+            &["p> see the docs (https://docs.example.com) now"]
+        );
+        assert_eq!(links.len(), 2);
         assert_eq!(links[0].line, 0);
         assert_eq!(links[0].url, "https://docs.example.com");
         assert_eq!(usize::from(links[0].x), "p> see ".len());
         assert_eq!(usize::from(links[0].width), "the docs".len());
+        assert_eq!(links[1].url, "https://docs.example.com");
+        assert_eq!(links[1].x, links[0].x + links[0].width);
         let link_span = lines[0]
             .spans
             .iter()
@@ -583,13 +591,16 @@ mod tests {
             80,
             None,
         );
-        assert_eq!(links.len(), 1);
+        assert_eq!(links.len(), 2);
         assert_eq!(links[0].url, "https://example.com");
         assert!(
             links[0].line > 0,
             "the leader line shifts the paragraph down"
         );
-        assert_eq!(lines_text(&lines)[links[0].line], "see x");
+        assert_eq!(
+            lines_text(&lines)[links[0].line],
+            "see x (https://example.com)"
+        );
     }
 
     #[test_case(5,  "click to expand"   ; "collapsed_shows_expand")]
