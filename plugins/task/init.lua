@@ -27,7 +27,8 @@ local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the for
 
 local failed = {}
 local CONTINUE = "Continue the original task from where you stopped."
-local RESUME_HINT = '\n\nAfter the problem clears, call task with {"resume":%q}. Add a prompt for new instructions.'
+local RESUME_HINT =
+  '\n\nAfter the problem clears, call task with {"resume":%q, "description":"resume","prompt":"new instructions"}. `description` is ignored; use `prompt` for new instructions.'
 local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
 
 maki.api.create_autocmd("SessionEnd", {
@@ -77,15 +78,18 @@ local function handler(input, ctx)
       return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
     end
     for key in pairs(input) do
-      if key ~= "resume" and key ~= "prompt" and key ~= "background" then
-        return { llm_output = "A resumed task only accepts resume, prompt and background.", is_error = true }
+      if key ~= "resume" and key ~= "prompt" and key ~= "background" and key ~= "description" then
+        return {
+          llm_output = "A resumed task only accepts resume, prompt, background and description.",
+          is_error = true,
+        }
       end
     end
   elseif not input.description or not input.prompt then
     return { llm_output = "A new task requires description and prompt.", is_error = true }
   end
-  local assignment = previous and previous.input or input
-  local prepared, prepare_err = Runner.prepare(assignment, ctx)
+  local task_input = previous and previous.input or input
+  local prepared, prepare_err = Runner.prepare(task_input, ctx)
   if prepare_err then
     return { llm_output = prepare_err, is_error = true }
   end
@@ -98,7 +102,7 @@ local function handler(input, ctx)
   -- already take messages: they ride with its first prompt.
   if previous then
     prepared.options.checkpoint = previous.checkpoint
-    prepared.message = input.prompt or CONTINUE
+    prepared.message = (input.prompt and input.prompt ~= "") and input.prompt or CONTINUE
     if prepared.capture then
       prepared.capture.value = previous.value
     end
@@ -162,7 +166,7 @@ local function handler(input, ctx)
       failed[sid][id] = {
         owner = ctx:task_id(),
         checkpoint = checkpoint,
-        input = assignment,
+        input = task_input,
         value = prepared.capture and prepared.capture.value,
       }
       out.llm_output = out.llm_output .. RESUME_HINT:format(id)

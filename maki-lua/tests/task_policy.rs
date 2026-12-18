@@ -49,8 +49,8 @@ const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
 
 const TASK_TOOL: &str = "task";
 const CONTINUE_PROMPT: &str = "Continue the original task from where you stopped.";
-const NEW_TASK_FIELDS: &str = "A new task requires description and prompt.";
-const RESUME_FIELDS: &str = "A resumed task only accepts resume, prompt and background.";
+const RESUME_FIELDS: &str =
+    "A resumed task only accepts resume, prompt, background and description.";
 const RESUME_PROMPT: &str = "Report the result you already found.";
 const PEEK_RESULT: &str = "peeked";
 const NO_CHECKPOINT: &str = "No failed task to resume";
@@ -586,12 +586,10 @@ fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
 
 #[test_case::test_case(json!({"description": SCENARIO_PLAIN}) ; "missing_prompt")]
 #[test_case::test_case(json!({"prompt": TASK_PROMPT}) ; "missing_description")]
-fn new_task_requires_assignment(input: Value) {
+fn new_task_requires_input(input: Value) {
     let (reg, _host) = load_task_host();
-    assert_eq!(
-        exec_tool(&reg, TASK_TOOL, input).unwrap_err(),
-        NEW_TASK_FIELDS
-    );
+    let entry = reg.get(TASK_TOOL).expect("task tool not registered");
+    assert!(entry.tool.parse(&input).is_err());
     assert_eq!(probe(&reg)["sessions"], json!(0));
 }
 
@@ -1206,7 +1204,8 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
         "{failure}"
     );
 
-    let mut resume = json!({"resume": FIRST_CALL_ID});
+    let mut resume =
+        json!({"resume": FIRST_CALL_ID, "description": "resume task", "prompt": CONTINUE_PROMPT});
     if let Some(prompt) = prompt {
         resume["prompt"] = json!(prompt);
     }
