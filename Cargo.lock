@@ -4119,6 +4119,7 @@ dependencies = [
  "keyring",
  "maki-config",
  "maki-storage",
+ "percent-encoding",
  "rcgen",
  "reqwest",
  "rustls",
