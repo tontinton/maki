@@ -189,14 +189,9 @@ pub struct Zai {
 
 impl Zai {
     pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve("zai", ENV_VAR)?;
-        let mut auth = ResolvedAuth::bearer("zai", pool.current())?;
-        let provider_config = maki_config::providers::ProvidersConfig::load();
-        if let Some(url) =
-            maki_config::providers::resolve_base_url("zai", provider_config.get("zai"))
-        {
-            auth.base_url = Some(url);
-        }
+        let pool = KeyPool::resolve(SLUG, ENV_VAR)?;
+        let auth = ResolvedAuth::bearer(SLUG, pool.current())?
+            .with_base_url(super::resolve_base_url(SLUG));
         Ok(Self {
             compat: OpenAiCompatProvider::new(&CONFIG_STANDARD, timeouts),
             auth: Arc::new(Mutex::new(auth)),
