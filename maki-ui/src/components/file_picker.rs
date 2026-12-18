@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::animation::spinner_frame;
 use crate::components::keybindings::key;
 use crate::components::modal::Modal;
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::components::{Overlay, chevron_span, render_field};
 use crate::repaint::{Cadence, Dirty};
 use crate::text_buffer::TextBuffer;
@@ -192,6 +192,18 @@ impl FilePickerModal {
         }
     }
 
+    pub fn scroll_to(&mut self, offset: u32) {
+        let Some(s) = &mut self.session else { return };
+        if s.matches.is_empty() {
+            return;
+        }
+        let max = s.matches.len().saturating_sub(s.viewport_height);
+        s.scroll_offset = usize::try_from(offset).unwrap_or(usize::MAX).min(max);
+        let last = (s.scroll_offset + s.viewport_height.saturating_sub(1)).min(s.matches.len() - 1);
+        s.selected = s.selected.clamp(s.scroll_offset, last);
+        ensure_visible(s);
+    }
+
     pub fn handle_paste(&mut self, text: &str) {
         let Some(s) = &mut self.session else {
             return;
@@ -340,6 +352,7 @@ impl FilePickerModal {
             render_vertical_scrollbar(
                 frame,
                 list_area,
+                ScrollOwner::FilePicker,
                 u32::from(match_count),
                 s.scroll_offset as u32,
             );

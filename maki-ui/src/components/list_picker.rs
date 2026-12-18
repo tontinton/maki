@@ -7,7 +7,7 @@ use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::components::modal::{BORDER, Modal};
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::components::{chevron_span, hint_footer, is_ctrl, render_field};
 use crate::repaint::Cadence;
 use crate::text_buffer::TextBuffer;
@@ -79,6 +79,7 @@ pub enum PickerAction<T> {
 }
 
 pub struct ListPicker<T> {
+    owner: ScrollOwner,
     state: Option<State<T>>,
     title: String,
     max_visible: Option<u16>,
@@ -250,8 +251,9 @@ impl<T: PickerItem> State<T> {
 }
 
 impl<T: PickerItem> ListPicker<T> {
-    pub fn new() -> Self {
+    pub fn new(owner: ScrollOwner) -> Self {
         Self {
+            owner,
             state: None,
             title: String::new(),
             max_visible: None,
@@ -515,6 +517,31 @@ impl<T: PickerItem> ListPicker<T> {
         }
     }
 
+    /// Scrolls to the visual row {offset}, the unit the scrollbar draws, and
+    /// down to the item that starts there.
+    pub fn scroll_to(&mut self, offset: u32) {
+        let Some(s) = self.state.as_mut() else {
+            return;
+        };
+        let offset = offset as usize;
+        let mut idx = 0;
+        while idx < s.filtered.len()
+            && visual_rows_in_range(&s.filtered, &s.items, 0, idx + 1) <= offset
+        {
+            idx += 1;
+        }
+        let bottom = find_scroll_offset_for_bottom(&s.filtered, &s.items, s.viewport_height);
+        let scroll_offset = idx.min(bottom);
+        if s.filtered.is_empty() {
+            return;
+        }
+        // Left behind, the selection would drag the next frame back to itself,
+        // and Enter would pick a row nobody can see.
+        let last = (scroll_offset + s.viewport_height.saturating_sub(1)).min(s.filtered.len() - 1);
+        s.selected = s.selected.clamp(scroll_offset, last);
+        s.scroll_offset = scroll_offset;
+    }
+
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
         let footer = self.footer;
         match self.state.as_mut() {
@@ -527,6 +554,7 @@ impl<T: PickerItem> ListPicker<T> {
                 self.max_visible,
                 footer,
                 self.error_text.as_deref(),
+                &self.owner,
             ),
         }
     }
@@ -550,6 +578,7 @@ impl<T: PickerItem> Overlay for ListPicker<T> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_ready<T: PickerItem>(
     frame: &mut Frame,
     area: Rect,
@@ -558,6 +587,7 @@ fn render_ready<T: PickerItem>(
     max_visible: Option<u16>,
     footer: Hints,
     error_text: Option<&str>,
+    owner: &ScrollOwner,
 ) -> (Rect, Option<Position>) {
     let notice = s.notice;
     let content_rows = if s.filtered.is_empty() {
@@ -638,7 +668,13 @@ fn render_ready<T: PickerItem>(
     let total_visual = visual_rows_in_range(&s.filtered, &s.items, 0, s.filtered.len());
     if total_visual as u16 > viewport_h {
         let visual_offset = visual_rows_in_range(&s.filtered, &s.items, 0, s.scroll_offset);
-        render_vertical_scrollbar(frame, list_area, total_visual as u32, visual_offset as u32);
+        render_vertical_scrollbar(
+            frame,
+            list_area,
+            owner.clone(),
+            total_visual as u32,
+            visual_offset as u32,
+        );
     }
 
     s.inner_area = inner;
@@ -905,7 +941,7 @@ mod tests {
     /// only place that can tell the loop to keep painting it.
     #[test]
     fn a_spinning_item_animates_the_picker() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(entries(&["idle task"]), " Test ");
         assert_eq!(p.cadence(), Cadence::IDLE);
 
@@ -924,7 +960,7 @@ mod tests {
 
     #[test]
     fn select_item_by_uses_visible_row_and_preserves_filter() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(entries(&["Alpha", "Beta", "Alpine"]), " Test ");
         p.handle_key(key(KeyCode::Char('a')));
         p.handle_key(key(KeyCode::Char('l')));
@@ -938,7 +974,7 @@ mod tests {
 
     #[test]
     fn navigation_wraps_around() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(entries(&["A", "B", "C"]), " Test ");
 
         p.handle_key(key(KeyCode::Up));
@@ -951,7 +987,7 @@ mod tests {
     #[test]
     fn page_down_advances_and_clamps() {
         let items: Vec<Entry> = (0..50).map(|i| Entry::new(&format!("Item {i}"))).collect();
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(items, " Test ");
         ready_state_mut(&mut p).viewport_height = 10;
 
@@ -967,7 +1003,7 @@ mod tests {
     #[test]
     fn page_up_retreats_and_clamps() {
         let items: Vec<Entry> = (0..50).map(|i| Entry::new(&format!("Item {i}"))).collect();
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(items, " Test ");
         let s = ready_state_mut(&mut p);
         s.viewport_height = 10;
@@ -985,7 +1021,7 @@ mod tests {
     #[test]
     fn ctrl_d_and_ctrl_u_page_like_page_keys() {
         let items: Vec<Entry> = (0..50).map(|i| Entry::new(&format!("Item {i}"))).collect();
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(items, " Test ");
         ready_state_mut(&mut p).viewport_height = 10;
 
@@ -998,7 +1034,7 @@ mod tests {
 
     #[test]
     fn search_filters_progressively() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(entries(&["Alpha", "Beta"]), " Test ");
         assert_eq!(ready_state(&p).filtered, vec![0, 1]);
 
@@ -1011,7 +1047,7 @@ mod tests {
 
     #[test]
     fn fuzzy_search_with_nucleo_matcher() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(
             entries(&["claude-sonnet", "claude-opus", "gemini-pro", "gpt-4"]),
             " Test ",
@@ -1037,7 +1073,7 @@ mod tests {
 
     #[test]
     fn enter_returns_selected_item() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(entries(&["A", "B", "C"]), " Test ");
         p.handle_key(key(KeyCode::Down));
 
@@ -1049,7 +1085,7 @@ mod tests {
     #[test_case(key(KeyCode::Esc) ; "esc_returns_close")]
     #[test_case(kb::QUIT.to_key_event() ; "ctrl_c_returns_close")]
     fn cancel_returns_close(cancel_key: KeyEvent) {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(entries(&["A", "B"]), " Test ");
 
         let action = p.handle_key(cancel_key);
@@ -1059,7 +1095,7 @@ mod tests {
 
     #[test]
     fn enter_on_empty_results_consumed() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(entries(&["Alpha"]), " Test ");
         p.handle_key(key(KeyCode::Char('z')));
 
@@ -1073,7 +1109,7 @@ mod tests {
     #[test_case(0, -100, 20 ; "clamp_at_bottom")]
     fn scroll_bounds(initial: usize, delta: i32, expected: usize) {
         let items: Vec<Entry> = (0..30).map(|i| Entry::new(&format!("Item {i}"))).collect();
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(items, " Test ");
         let s = ready_state_mut(&mut p);
         s.viewport_height = 10;
@@ -1085,7 +1121,7 @@ mod tests {
 
     #[test]
     fn ctrl_w_deletes_word() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(entries(&["A", "B"]), " Test ");
         p.handle_key(key(KeyCode::Char('h')));
         p.handle_key(key(KeyCode::Char('i')));
@@ -1170,7 +1206,7 @@ mod tests {
 
     #[test]
     fn section_navigation_accounts_for_headers() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open(section_entries(), " Test ");
         let s = ready_state_mut(&mut p);
         s.viewport_height = 3;
@@ -1181,8 +1217,22 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_to_a_row_lands_on_the_item_under_it() {
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
+        p.open(section_entries(), " Test ");
+        ready_state_mut(&mut p).viewport_height = 3;
+
+        p.scroll_to(3);
+
+        let s = ready_state(&p);
+        let offset = visual_rows_in_range(&s.filtered, &s.items, 0, s.scroll_offset);
+        assert!(offset <= 3, "the view must not scroll past the row");
+        assert_eq!(s.selected, s.scroll_offset, "the selection stays in view");
+    }
+
+    #[test]
     fn ensure_visible_clamps_scroll_offset_after_filter() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         let items: Vec<Entry> = (0..20).map(|i| Entry::new(&format!("Item {i}"))).collect();
         p.open(items, " Test ");
         let s = ready_state_mut(&mut p);
@@ -1198,7 +1248,7 @@ mod tests {
 
     #[test]
     fn toggle_mode_enter_flips_enabled() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open_toggleable(entries(&["A", "B"]), vec![true, true], " Test ");
         let action = p.handle_key(key(KeyCode::Enter));
         assert!(matches!(action, PickerAction::Toggle(0, false)));
@@ -1207,7 +1257,7 @@ mod tests {
 
     #[test]
     fn toggle_mode_search_targets_correct_item() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
         p.open_toggleable(entries(&["Alpha", "Beta"]), vec![true, true], " Test ");
         p.handle_key(key(KeyCode::Char('b')));
         let action = p.handle_key(key(KeyCode::Enter));

@@ -38,7 +38,7 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::scrollbar::{self, render_vertical_scrollbar};
+use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
 use maki_agent::{
@@ -1234,7 +1234,13 @@ impl MessagesPanel {
             let layout = self.layout();
             let total_rows = layout.total_rows();
             if total_rows > u32::from(area.height) {
-                render_vertical_scrollbar(frame, area, total_rows, layout.doc_row(self.scroll));
+                render_vertical_scrollbar(
+                    frame,
+                    area,
+                    ScrollOwner::Messages,
+                    total_rows,
+                    layout.doc_row(self.scroll),
+                );
             }
         }
     }

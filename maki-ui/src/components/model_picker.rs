@@ -17,6 +17,7 @@ use maki_storage::model::with_recent;
 
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::{Cadence, Dirty, Watch};
 
 const TITLE: &str = " Models ";
@@ -198,7 +199,7 @@ pub struct ModelPicker {
 impl ModelPicker {
     pub fn new(models: Arc<ArcSwapOption<ModelList>>) -> Self {
         Self {
-            picker: ListPicker::new().with_footer(FOOTER),
+            picker: ListPicker::new(ScrollOwner::ModelPicker).with_footer(FOOTER),
             models,
             available: Watch::default(),
             memory: Arc::default(),
@@ -359,6 +360,10 @@ impl ModelPicker {
 
     pub fn scroll(&mut self, delta: i32) {
         self.picker.scroll(delta);
+    }
+
+    pub fn scroll_to(&mut self, offset: u32) {
+        self.picker.scroll_to(offset);
     }
 
     fn selected_anchor(&self) -> Option<(bool, String)> {

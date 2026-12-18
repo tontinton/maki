@@ -4,7 +4,7 @@ use crate::components::keybindings::{
     ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key,
 };
 use crate::components::modal::{BORDER, Modal};
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -214,6 +214,10 @@ impl HelpModal {
         self.scroll.scroll(delta);
     }
 
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.scroll.scroll_to(offset);
+    }
+
     pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {
         let close = key_event.code == KeyCode::Esc
             || key::HELP.matches(key_event)
@@ -330,7 +334,13 @@ impl HelpModal {
         frame.render_widget(paragraph, inner);
 
         if total > viewport_h {
-            render_vertical_scrollbar(frame, inner, u32::from(total), u32::from(scroll));
+            render_vertical_scrollbar(
+                frame,
+                inner,
+                ScrollOwner::Help,
+                u32::from(total),
+                u32::from(scroll),
+            );
         }
 
         popup

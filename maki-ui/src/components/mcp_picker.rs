@@ -6,6 +6,7 @@ use maki_agent::{McpConfigErrors, McpServerInfo, McpServerStatus, McpSnapshot, M
 
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::{Cadence, Dirty, Watch};
 
 const TITLE: &str = " MCP Servers ";
@@ -82,7 +83,7 @@ pub struct McpPicker {
 impl McpPicker {
     pub fn new(reader: McpSnapshotReader, config_errors: McpConfigErrors) -> Self {
         Self {
-            picker: ListPicker::new(),
+            picker: ListPicker::new(ScrollOwner::McpPicker),
             reader,
             servers: Watch::default(),
             config_errors,
@@ -141,6 +142,18 @@ impl McpPicker {
             }
             PickerAction::Select(..) | PickerAction::Close => McpPickerAction::Close,
         }
+    }
+
+    pub fn contains(&self, pos: Position) -> bool {
+        self.picker.contains(pos)
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        self.picker.scroll(delta);
+    }
+
+    pub fn scroll_to(&mut self, offset: u32) {
+        self.picker.scroll_to(offset);
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
