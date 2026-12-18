@@ -524,14 +524,11 @@ impl AgentError {
         header: impl Fn(&str) -> Option<&'a str>,
         body: String,
     ) -> Self {
-        let quota_reset = header(RESET_HEADER)
-            .and_then(parse_reset_header)
-            .or_else(|| parse_body_reset(&body));
         Self::Api {
             status,
             message: body,
             retry_after: header(RETRY_AFTER_HEADER).and_then(parse_retry_after),
-            quota_reset,
+            quota_reset: header(RESET_HEADER).and_then(parse_reset_header),
             retry_refused: header(SHOULD_RETRY_HEADER)
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case(SHOULD_RETRY_NO)),
         }
@@ -641,27 +638,6 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 /// seconds on a 429 from the OAuth path, read as the error's `quota_reset`.
 fn parse_reset_header(value: &str) -> Option<Duration> {
     let reset = value.trim().parse::<i64>().ok()?;
-    let wait = reset
-        .checked_sub(jiff::Timestamp::now().as_second())
-        .filter(|wait| *wait > 0)?;
-    u64::try_from(wait).ok().map(Duration::from_secs)
-}
-
-/// A reset a 429 body quotes itself: Codex answers
-/// `{"resets_in_seconds": 8726, "resets_at": …}` with no `Retry-After`
-/// header. It becomes the error's `quota_reset`; with quota waiting on,
-/// the larger of it and the usage endpoint's reset is waited out.
-fn parse_body_reset(body: &str) -> Option<Duration> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let error = value.get("error")?;
-    if let Some(secs) = error
-        .get("resets_in_seconds")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|secs| *secs > 0)
-    {
-        return Some(Duration::from_secs(secs));
-    }
-    let reset = error.get("resets_at").and_then(serde_json::Value::as_i64)?;
     let wait = reset
         .checked_sub(jiff::Timestamp::now().as_second())
         .filter(|wait| *wait > 0)?;
