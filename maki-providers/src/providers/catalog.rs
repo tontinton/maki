@@ -486,7 +486,6 @@ pub(crate) fn config_error(message: String) -> AgentError {
 
 static CATALOG_PROVIDER_CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(""),
-    api_key_env: Cow::Borrowed(""),
     base_url: Cow::Borrowed(""),
     max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
     include_stream_usage: true,

@@ -408,7 +408,6 @@ pub struct CodecOptions {
     /// [`maki_config::providers::configured_base_url`] looks the user's
     /// `<SLUG>_BASE_URL` and `providers.toml` origin up under.
     pub slug: Cow<'static, str>,
-    pub api_key_env: Cow<'static, str>,
     /// The origin the declaration itself names, and the weakest of the three
     /// (see [`OpenAiCompatProvider::base_url`]): the user's env var and
     /// `providers.toml` beat it, and an origin a hook resolved beats those.
@@ -433,7 +432,6 @@ impl CodecOptions {
         let slug = slug.into();
         Self {
             protocol,
-            api_key_env: Cow::Borrowed(""),
             base_url: Cow::Borrowed(""),
             provider_name: slug.clone(),
             slug,
@@ -472,7 +470,6 @@ pub trait BodyHook: Send + Sync {
 fn compat_config(options: &CodecOptions) -> OpenAiCompatConfig {
     OpenAiCompatConfig {
         slug: options.slug.clone(),
-        api_key_env: options.api_key_env.clone(),
         base_url: options.base_url.clone(),
         max_tokens_field: options
             .openai
