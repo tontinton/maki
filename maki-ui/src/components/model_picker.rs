@@ -17,6 +17,7 @@ use maki_storage::model::with_recent;
 
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::{Cadence, Dirty, Watch};
 
 const TITLE: &str = " Models ";
@@ -198,7 +199,7 @@ pub struct ModelPicker {
 impl ModelPicker {
     pub fn new(models: Arc<ArcSwapOption<ModelList>>) -> Self {
         Self {
-            picker: ListPicker::new().with_footer(FOOTER),
+            picker: ListPicker::new(ScrollOwner::ModelPicker).with_footer(FOOTER),
             models,
             available: Watch::default(),
             memory: Arc::default(),
@@ -359,6 +360,10 @@ impl ModelPicker {
 
     pub fn scroll(&mut self, delta: i32) {
         self.picker.scroll(delta);
+    }
+
+    pub fn scroll_to(&mut self, offset: u32) {
+        self.track_anchor(|p| p.picker.scroll_to(offset));
     }
 
     fn selected_anchor(&self) -> Option<(bool, String)> {
@@ -935,6 +940,25 @@ mod tests {
             matches!(action, ModelPickerAction::Select(ref s) if s == "anthropic/claude-opus-4-6-20260101"),
             "after async model arrival, current model should still be selected"
         );
+    }
+
+    #[test]
+    fn refresh_keeps_the_model_a_scrollbar_drag_landed_on() {
+        let specs: Vec<String> = (0..40).map(|i| format!("{ZAI}/model-{i:02}")).collect();
+        let current = specs[0].clone();
+        let models = Arc::new(ArcSwapOption::empty());
+        models.store(Some(loaded(specs)));
+        let mut p = unfolded(models);
+        p.open(&current);
+        rendered(&mut p);
+
+        p.scroll_to(u32::MAX);
+        let dragged_to = p.picker.selected_item().unwrap().spec.clone();
+        assert_ne!(dragged_to, current);
+
+        p.handle_key(key(KeyCode::Char('!')));
+        assert_eq!(p.refresh(), Dirty::YES);
+        assert_eq!(p.picker.selected_item().unwrap().spec, dragged_to);
     }
 
     #[test]

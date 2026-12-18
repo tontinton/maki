@@ -51,7 +51,7 @@ use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
-use crate::components::scrollbar;
+use crate::components::scrollbar::{self, ScrollOwner, ScrollTarget};
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
@@ -544,6 +544,13 @@ struct ExitOnDone {
     background_wait: Option<Duration>,
 }
 
+/// A drag that started on a thumb: what it scrolls and how many rows below the
+/// thumb's top the pointer grabbed it.
+pub(super) struct ScrollDrag {
+    pub(super) owner: ScrollOwner,
+    pub(super) grab: u16,
+}
+
 pub struct App {
     pub(super) chats: Vec<Chat>,
     pub(super) active_chat: usize,
@@ -592,6 +599,8 @@ pub struct App {
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
+    pub(super) scroll_targets: Vec<ScrollTarget>,
+    pub(super) scrollbar_drag: Option<ScrollDrag>,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
     /// The last key was a `Ctrl+C` that copied, see [`Self::handle_ctrl`].
@@ -757,6 +766,8 @@ impl App {
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,
+            scroll_targets: Vec::new(),
+            scrollbar_drag: None,
             clipboard: ClipboardState::new(),
             last_esc: None,
             quit_copied: false,
@@ -1429,10 +1440,24 @@ impl App {
             self.usage_modal.scroll(delta);
             return None;
         }
-        let pos = Position::new(column, row);
+        if self.search_modal.is_open() {
+            self.search_modal.scroll(delta);
+            return None;
+        }
+        if self.scroll_surface_at(Position::new(column, row), delta) {
+            return None;
+        }
+        let zone = self.zone_at(row, column)?.zone;
+        self.scroll_zone(zone, delta);
+        Some(zone)
+    }
+
+    /// A float or picker under {pos} takes the scroll, so it does not leak to
+    /// the zone behind it.
+    fn scroll_surface_at(&mut self, pos: Position, delta: i32) -> bool {
         if self.float_mgr.is_open() && self.float_mgr.contains(pos) {
             self.float_mgr.scroll(delta);
-            return None;
+            return true;
         }
         macro_rules! try_picker {
             ($picker:expr) => {
@@ -1440,17 +1465,18 @@ impl App {
                     if $picker.contains(pos) {
                         $picker.scroll(delta);
                     }
-                    return None;
+                    return true;
                 }
             };
         }
-        try_picker!(self.rewind_picker);
-        try_picker!(self.model_picker);
         try_picker!(self.file_picker);
+        try_picker!(self.rewind_picker);
+        try_picker!(self.theme_picker);
+        try_picker!(self.model_picker);
+        try_picker!(self.login_picker);
+        try_picker!(self.mcp_picker);
         try_picker!(self.permissions_picker);
-        let zone = self.zone_at(row, column)?.zone;
-        self.scroll_zone(zone, delta);
-        Some(zone)
+        false
     }
 
     fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {

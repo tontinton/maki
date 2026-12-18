@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::apply_scroll_delta;
-use super::scrollbar::render_vertical_scrollbar;
+use super::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::selection::ScreenSelection;
 
 const CHEVRON: &str = super::CHEVRON;
@@ -709,7 +709,13 @@ impl InputBox {
 
         if max_scroll > 0 {
             let inner = area.inner(ratatui::layout::Margin::new(0, 1));
-            render_vertical_scrollbar(frame, inner, u32::from(total_vl), u32::from(self.scroll_y));
+            render_vertical_scrollbar(
+                frame,
+                inner,
+                ScrollOwner::Input,
+                u32::from(total_vl),
+                u32::from(self.scroll_y),
+            );
         }
 
         let cell = cursor_cell?;
@@ -737,6 +743,11 @@ impl InputBox {
 
     pub fn scroll(&mut self, delta: i32) {
         self.scroll_y = apply_scroll_delta(self.scroll_y, delta).min(self.max_scroll());
+        self.follow_cursor = false;
+    }
+
+    pub fn scroll_to(&mut self, y: u32) {
+        self.scroll_y = u16::try_from(y).unwrap_or(u16::MAX).min(self.max_scroll());
         self.follow_cursor = false;
     }
 

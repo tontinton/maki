@@ -119,6 +119,10 @@ impl App {
             (overlay_rect, caret, prompt_caret, picker_caret)
         });
         self.register_zones(&layout, overlay_rect);
+        self.scroll_targets = thumbs
+            .visible_targets(frame.buffer_mut())
+            .cloned()
+            .collect();
         self.apply_selection(frame, render_chat, &thumbs);
         self.keyboard_caret(owner, caret, prompt_caret, picker_caret)
     }

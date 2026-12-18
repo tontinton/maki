@@ -16,6 +16,8 @@ use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
+use crate::components::scrollbar::ScrollOwner;
+use crate::components::scrollbar::test_support as scrollbar_test;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{
@@ -81,6 +83,7 @@ use ratatui::style::{Modifier, Style};
 use std::env;
 use std::fs;
 use std::iter;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -3207,6 +3210,77 @@ fn mouse_up_clears_edge_scroll() {
     app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 10, 1));
     let state = app.selection_state.as_ref().unwrap();
     assert!(state.is_pending_copy());
+}
+
+const SCROLLBAR_AREA: Rect = Rect::new(79, 0, 1, 20);
+const SCROLLBAR_MAX_SCROLL: u32 = 100;
+
+fn app_on_scrollbar(thumb: RangeInclusive<u16>) -> App {
+    let mut app = app_with_transcript(Rect::new(0, 0, 80, 20));
+    app.active_chat().enable_auto_scroll();
+    app.scroll_targets = vec![scrollbar_test::target(
+        ScrollOwner::Messages,
+        SCROLLBAR_AREA,
+        SCROLLBAR_MAX_SCROLL,
+        thumb,
+    )];
+    app
+}
+
+fn press_scrollbar(app: &mut App, row: u16) {
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        SCROLLBAR_AREA.x,
+        row,
+    ));
+}
+
+#[test]
+fn a_click_beside_the_thumb_selects_text() {
+    let mut app = app_on_scrollbar(18..=19);
+    press_scrollbar(&mut app, SCROLLBAR_AREA.y);
+    assert!(app.scrollbar_drag.is_none());
+    assert!(
+        app.selection_state.is_some(),
+        "the track is invisible, so it takes no click"
+    );
+}
+
+#[test]
+fn a_modal_hides_the_thumb_from_the_mouse() {
+    let mut app = app_on_scrollbar(18..=19);
+    app.usage_modal.toggle();
+    press_scrollbar(&mut app, SCROLLBAR_AREA.y);
+    assert!(app.scrollbar_drag.is_none());
+    assert!(app.active_chat().auto_scroll());
+}
+
+#[test]
+fn pressing_the_thumb_does_not_jump() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    assert!(app.scrollbar_drag.is_some());
+    assert!(app.active_chat().auto_scroll());
+    assert!(app.selection_state.is_none());
+}
+
+#[test]
+fn dragging_the_thumb_scrolls_and_release_ends_the_drag() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 0, 0));
+    assert!(!app.active_chat().auto_scroll());
+
+    app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 0, 0));
+    assert!(app.scrollbar_drag.is_none());
+}
+
+#[test]
+fn scrollbar_drag_does_not_start_a_selection() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 0));
+    assert!(app.selection_state.is_none());
 }
 
 #[test]

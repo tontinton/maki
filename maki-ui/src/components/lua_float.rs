@@ -16,7 +16,7 @@ use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::components::split_layout::SplitReq;
 use crate::components::{
     Caret, Overlay, hint_footer, painted_caret, painted_width,
-    scrollbar::render_vertical_scrollbar,
+    scrollbar::{ScrollOwner, render_vertical_scrollbar},
     tool_display::{SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX, resolve_span_style},
 };
 use crate::repaint::{Cadence, Dirty};
@@ -120,6 +120,10 @@ impl FloatWindow {
             self.scroll_offset =
                 (self.scroll_offset + delta.unsigned_abs() as usize).min(max_offset);
         }
+    }
+
+    fn scroll_to(&mut self, offset: usize) {
+        self.scroll_offset = offset.min(self.layout().max_offset(self.viewport_h));
     }
 
     fn set_cursor(&mut self, row: usize) {
@@ -716,6 +720,7 @@ impl FloatManager {
             render_vertical_scrollbar(
                 frame,
                 scroll_area,
+                ScrollOwner::Float(win.id),
                 scrollable as u32,
                 win.scroll_offset as u32,
             );
@@ -732,6 +737,14 @@ impl FloatManager {
     pub fn contains(&self, pos: ratatui::layout::Position) -> bool {
         // `focused_rect` outlives `win:hide()`, and the chat now fills those cells.
         self.focused_on_screen() && self.focused_rect.is_some_and(|r| r.contains(pos))
+    }
+
+    /// Scrolls the window {id} painted, focused or not: its scrollbar is a
+    /// mouse target whichever window holds the keyboard.
+    pub fn scroll_to(&mut self, id: u32, offset: u32) {
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+            win.scroll_to(usize::try_from(offset).unwrap_or(usize::MAX));
+        }
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -2628,6 +2641,38 @@ mod tests {
         let area = Rect::new(0, 0, 80, 40);
         let reqs = mgr.split_reqs(area);
         assert_eq!(reqs, vec![SplitReq { split: dir, extent }]);
+    }
+
+    const EXPECT_SCROLLED: &str = "the scrollbar must reach the window that painted it";
+    const SCROLLED_BY: u32 = 5;
+
+    #[test]
+    fn a_scrollbar_drag_scrolls_the_window_that_painted_it() {
+        let mut mgr = FloatManager::new();
+        let lines: Vec<String> = (0..20).map(|i| format!("l{i}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
+        mgr.open(
+            make_buf(&refs),
+            split_config(Split::Below, Dimension::Abs(10)),
+            false,
+            event_tx,
+            cmd_rx,
+        );
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+
+        let id = mgr.windows[0].id;
+        mgr.scroll_to(id, SCROLLED_BY);
+
+        let idx = mgr
+            .split_window_idx(Split::Below)
+            .expect(EXPECT_SPLIT_DRAWN);
+        assert_eq!(
+            mgr.windows[idx].scroll_offset, SCROLLED_BY as usize,
+            "{EXPECT_SCROLLED}"
+        );
     }
 
     #[test]
