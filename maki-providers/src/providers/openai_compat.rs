@@ -347,12 +347,8 @@ impl OpenAiCompatProvider {
             context_window,
             max_output_tokens,
             pricing,
-            supports_thinking: None,
             supports_vision,
-            tier: None,
-            provider_info: None,
-            extra: None,
-            effort: None,
+            ..Default::default()
         })
     }
 
