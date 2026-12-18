@@ -50,7 +50,6 @@ const DISCOVERY_NOTE: &str = "Aperture discovers models from your gateway. Set `
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(SLUG),
-    api_key_env: Cow::Borrowed(NO_ENV_VAR),
     base_url: Cow::Borrowed(""),
     max_tokens_field: Cow::Borrowed(MAX_TOKENS_FIELD),
     include_stream_usage: true,

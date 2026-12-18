@@ -29,7 +29,6 @@ use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(super::SLUG),
-    api_key_env: Cow::Borrowed("OPENAI_API_KEY"),
     base_url: Cow::Borrowed("https://api.openai.com/v1"),
     max_tokens_field: Cow::Borrowed("max_completion_tokens"),
     include_stream_usage: true,

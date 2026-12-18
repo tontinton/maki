@@ -23,7 +23,6 @@ use super::{auth, catalog};
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(super::SLUG),
-    api_key_env: Cow::Borrowed(auth::API_KEY_ENV),
     base_url: Cow::Borrowed("https://api.x.ai/v1"),
     max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
     include_stream_usage: true,
