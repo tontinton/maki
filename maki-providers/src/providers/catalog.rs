@@ -36,7 +36,7 @@ use crate::providers::openai_compat::{
     DEFAULT_MAX_TOKENS_FIELD, MODELS_PATH, OpenAiCompatConfig, OpenAiCompatProvider,
 };
 use crate::providers::{
-    ResolvedAuth, Timeouts, http_client, ok_sse, opencode, plugin, status_and_text,
+    KeyHeader, ResolvedAuth, Timeouts, http_client, ok_sse, opencode, plugin, status_and_text,
 };
 use crate::spec::ProviderRegistry;
 use crate::{
@@ -75,7 +75,8 @@ const CATALOG_URL: &str = "https://models.dev/api.json";
 const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(86400);
 
-pub(crate) const ALLOWED_NPM: &[&str] = &["@ai-sdk/openai-compatible", "@ai-sdk/anthropic"];
+const MESSAGES_NPM: &str = "@ai-sdk/anthropic";
+pub(crate) const ALLOWED_NPM: &[&str] = &["@ai-sdk/openai-compatible", MESSAGES_NPM];
 
 const IMAGE_MODALITY: &str = "image";
 
@@ -146,15 +147,9 @@ fn quirks_for(slug: &str) -> ProviderQuirks {
 pub struct ProviderData {
     pub slug: String,
     pub display_name: String,
-    /// Environment variable names for API keys
     pub env_keys: Vec<String>,
-    /// API base URL
     pub base_url: Option<String>,
-    /// NPM package name. Used to determine how to interact with the model.
-    pub npm: String,
-    /// API format (ChatCompletions or Messages)
     pub api_format: EndpointType,
-    /// Models for this provider
     pub models: HashMap<String, CatalogMeta>,
     pub quirks: ProviderQuirks,
 }
@@ -172,7 +167,6 @@ impl ProviderData {
     pub(crate) fn new(
         slug: String,
         catalog_provider: &schema::CatalogProvider,
-        api_format: EndpointType,
         models: HashMap<String, CatalogMeta>,
     ) -> Self {
         Self {
@@ -181,8 +175,7 @@ impl ProviderData {
             display_name: catalog_provider.name.clone(),
             env_keys: catalog_provider.env.clone(),
             base_url: catalog_provider.api.clone(),
-            npm: catalog_provider.npm.clone(),
-            api_format,
+            api_format: determine_catalog_format(&catalog_provider.npm),
             models,
         }
     }
@@ -229,15 +222,13 @@ impl ProviderData {
         Ok(auth)
     }
 
-    fn auth_headers(&self, api_key: &str) -> Vec<(String, String)> {
-        match self.npm.as_str() {
-            "@ai-sdk/anthropic" => vec![("x-api-key".into(), api_key.into())],
-            _ => vec![("authorization".into(), format!("Bearer {api_key}"))],
-        }
-    }
-
     fn auth_for(&self, api_key: &str) -> Result<ResolvedAuth, AgentError> {
-        Ok(ResolvedAuth::new(&self.slug, self.auth_headers(api_key))?
+        let header = match self.api_format {
+            EndpointType::Messages => KeyHeader::Raw(anthropic::API_KEY_HEADER),
+            EndpointType::ChatCompletions => KeyHeader::Bearer,
+        };
+        Ok(header
+            .auth(&self.slug, api_key)?
             .with_base_url(self.base_url.clone()))
     }
 
@@ -419,9 +410,7 @@ impl CatalogData {
 
             let models = parse_models(&provider.models);
             let model_count = models.len();
-            let api_format = determine_catalog_format(&provider.npm);
-            let provider_data =
-                ProviderData::new(provider_id.clone(), &provider, api_format, models);
+            let provider_data = ProviderData::new(provider_id.clone(), &provider, models);
             providers.insert(provider_id.clone(), provider_data);
 
             debug!(
@@ -662,7 +651,7 @@ async fn fetch_remote_catalog_async(client: &Client) -> Result<schema::CatalogIn
 
 fn determine_catalog_format(npm: &str) -> EndpointType {
     match npm {
-        "@ai-sdk/anthropic" => EndpointType::Messages,
+        MESSAGES_NPM => EndpointType::Messages,
         _ => EndpointType::ChatCompletions,
     }
 }
@@ -1157,8 +1146,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CatalogAuth, CatalogData, CatalogMeta, CatalogTransport, EndpointType, ProviderData,
-        ProviderQuirks, SessionRef, StateDir, available_if_warm, parse_model, quirks_for,
+        CatalogAuth, CatalogData, CatalogMeta, CatalogTransport, EndpointType, MESSAGES_NPM,
+        ProviderData, ProviderQuirks, SessionRef, StateDir, available_if_warm, parse_model,
+        quirks_for,
     };
     use crate::model::{FactSources, Model, ModelEntry, ModelInfo, ModelPricing};
     use crate::provider::Provider;
@@ -1199,7 +1189,6 @@ mod tests {
     /// well have set, and then the free fallback would never kick in.
     const UNSET_KEY_ENV: &str = "MAKI_TEST_UNSET_KEY";
     const CHAT_NPM: &str = "@ai-sdk/openai-compatible";
-    const MESSAGES_NPM: &str = "@ai-sdk/anthropic";
     const CATALOG_API_URL: &str = "https://catalog.example/v1";
     const LISTED_MODEL: &str = "listed";
     const REJECTED: &[Canned] = &[Canned::json(401, r#"{"error":{"message":"no"}}"#)];
@@ -1218,7 +1207,6 @@ mod tests {
             display_name: "Test".into(),
             env_keys: vec![],
             base_url: None,
-            npm: "@ai-sdk/openai".into(),
             api_format: EndpointType::ChatCompletions,
             models: HashMap::new(),
             quirks: ProviderQuirks::default(),
@@ -1273,7 +1261,6 @@ mod tests {
             display_name: "Opencode Go".into(),
             env_keys: vec![env_key.into()],
             base_url: Some("https://opencode.ai/zen/go/v1".into()),
-            npm: "@ai-sdk/openai-compatible".into(),
             api_format: EndpointType::ChatCompletions,
             models: HashMap::from([
                 ("paid-model".into(), priced(PAID_INPUT_PRICE)),
@@ -1601,12 +1588,7 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "test".into(),
-            &provider,
-            EndpointType::ChatCompletions,
-            HashMap::new(),
-        );
+        let provider_data = ProviderData::new("test".into(), &provider, HashMap::new());
         // No env var set — returns None (no OPENCODE_API_KEY in env)
         assert!(provider_data.resolve_api_key(&state_dir).is_none());
     }
@@ -1624,12 +1606,7 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "anthropic".into(),
-            &provider,
-            EndpointType::Messages,
-            HashMap::new(),
-        );
+        let provider_data = ProviderData::new("anthropic".into(), &provider, HashMap::new());
         // ANTHROPIC_SECRET_KEY is not set.
         assert!(provider_data.resolve_api_key(&state_dir).is_none());
     }
@@ -1644,12 +1621,7 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "test".into(),
-            &provider,
-            EndpointType::ChatCompletions,
-            HashMap::new(),
-        );
+        let provider_data = ProviderData::new("test".into(), &provider, HashMap::new());
         assert!(provider_data.catalog_auth(&state_dir, true).is_err());
     }
 
@@ -1663,12 +1635,7 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "opencode".into(),
-            &provider,
-            EndpointType::ChatCompletions,
-            HashMap::new(),
-        );
+        let provider_data = ProviderData::new("opencode".into(), &provider, HashMap::new());
         let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
             CatalogAuth::FreeOnly(resolved) => {
@@ -1693,12 +1660,7 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "test".into(),
-            &provider,
-            EndpointType::ChatCompletions,
-            HashMap::new(),
-        );
+        let provider_data = ProviderData::new("test".into(), &provider, HashMap::new());
         let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
             CatalogAuth::Keyed(resolved) => {
@@ -1724,12 +1686,7 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "anthropic".into(),
-            &provider,
-            EndpointType::Messages,
-            HashMap::new(),
-        );
+        let provider_data = ProviderData::new("anthropic".into(), &provider, HashMap::new());
         let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
             CatalogAuth::Keyed(resolved) => {
@@ -2064,7 +2021,7 @@ mod tests {
     /// publishes, whether it lists a base URL at all, and whatever id it goes by
     /// there. None of them may reach the provider map: they have a client of
     /// their own, so a second entry would show up twice in the login pickers.
-    #[test_case("anthropic", "anthropic", "@ai-sdk/anthropic", None; "sdk we speak but no base url")]
+    #[test_case("anthropic", "anthropic", MESSAGES_NPM, None; "sdk we speak but no base url")]
     #[test_case("xai", "xai", "@ai-sdk/openai-compatible", Some("https://api.x.ai/v1"); "everything it takes to be servable")]
     #[test_case("openai", "openai", "@ai-sdk/openai", Some("https://api.openai.com/v1"); "sdk we do not speak")]
     #[test_case("google", "google", "@ai-sdk/google", None; "sdk we do not speak and no base url")]
