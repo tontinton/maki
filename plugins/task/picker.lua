@@ -22,10 +22,13 @@ local MAIN_ICON = "● "
 -- The footer counts never animate, so they get a real bullet.
 local RUNNING_COUNT_ICON = "● "
 local JOB_COUNT_ICON = "▶ "
-local DONE_ICON = "✓ "
-local ERROR_ICON = "✗ "
-local CANCELLED_ICON = "⊘ "
-local IDLE_ICON = "◌ "
+-- The same glyphs as a tool row, so a task reads the same here and on its card.
+local FINISHED_ICON = "● "
+local IDLE_ICON = "○ "
+local RUNNING = { RUNNING_ICON, "spinner", true }
+local DONE = { FINISHED_ICON, "tool_success" }
+local FAILED = { FINISHED_ICON, "tool_error" }
+local CANCELLED = { FINISHED_ICON, "tool_cancelled" }
 local NO_MATCHES_HINT = "  No matches"
 local CONFIRM_HINT = "  Ctrl+D again to delete"
 local STOP_PARENT_HINT_FMT = "  Ctrl+S again to stop all of %s"
@@ -37,10 +40,10 @@ local HINT_KEY = "Ctrl+X"
 local NESTED_INDENT = "  "
 -- The main chat has no status, so it falls through to MAIN.
 local ICONS = {
-  working = { RUNNING_ICON, "accent", true },
-  done = { DONE_ICON, "success" },
-  error = { ERROR_ICON, "error" },
-  cancelled = { CANCELLED_ICON, "dim" },
+  working = RUNNING,
+  done = DONE,
+  error = FAILED,
+  cancelled = CANCELLED,
   idle = { IDLE_ICON, "dim" },
 }
 local MAIN = { MAIN_ICON, "accent" }
@@ -69,25 +72,19 @@ local function refresh_hint()
   end)
 end
 
-local function icon_of(task)
-  local icon = ICONS[task.status] or MAIN
-  return icon[1], icon[2], icon[3]
-end
-
-local function icon_of_row(row)
+local function icon_of(row)
   if row.task then
-    return icon_of(row.task)
+    return ICONS[row.task.status] or MAIN
   end
   local job = row.job
   if job.status == "running" then
-    return RUNNING_ICON, "accent", true
-  end
-  if job.exit_code == 0 then
-    return DONE_ICON, "success"
+    return RUNNING
+  elseif job.exit_code == 0 then
+    return DONE
   elseif job.exit_code == -1 then
-    return CANCELLED_ICON, "dim"
+    return CANCELLED
   end
-  return ERROR_ICON, "error"
+  return FAILED
 end
 
 -- The counts describe the rows on screen, so a filter that hides half the list
@@ -142,7 +139,7 @@ local function render()
     end
     local selected = Rows.row_id(row) == board.sel_id
     local base = selected and "selected" or "item"
-    local icon, icon_style, spinning = icon_of_row(row)
+    local icon, icon_style, spinning = table.unpack(icon_of(row))
     if selected then
       icon_style = "selected"
     end

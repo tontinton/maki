@@ -37,6 +37,7 @@ const EMPTY_ERROR: &str = "provide at least one tool call";
 const NESTED_ERROR: &str = "cannot nest batch inside batch";
 const DISCARDED_ERROR: &str = "maximum of 25 tools per batch";
 const CANCELLED_ERROR: &str = "cancelled";
+const BODY_INDENT: &str = "  ";
 const SUMMARY_ALL_OK_FMT: &str = "All {} tools executed successfully.";
 const SUMMARY_MIXED_FMT: &str = "Executed {}/{} successfully. {} failed.";
 
@@ -92,8 +93,18 @@ const FOREGROUND_NOTE_TAIL: &str = "). Ran in the foreground.]\n\n";
 const WAITING_ON_EDIT: &str = "batch is waiting on edit";
 const MARKDOWN_FORMAT: &str = "markdown";
 
+const STREAMER_TOOL: &str = "streamer";
+const STREAM_OLD_LINE: &str = "older output";
+const STREAM_NOW_LINE: &str = "newest output";
+/// The streamer's now line is the third row of its own buf, but the batch
+/// draws it second, right under the child's header.
+const STREAM_NOW_ROW: usize = 3;
+const BATCH_NOW_ROW: usize = 2;
+const CLICKED_PREFIX: &str = "clicked row ";
+
 const SPINNER_STYLE: &str = "spinner";
 const ERROR_STYLE: &str = "tool_error";
+const CANCELLED_STYLE: &str = "tool_cancelled";
 const SUCCESS_STYLE: &str = "tool_success";
 
 /// `maki.agent.call_tool` is stubbed; `maki.async.gather` and the semaphore
@@ -462,7 +473,8 @@ fn cancel_mid_flight_repaints_parked_children_and_spares_finished_ones() {
 
     batch.trigger.cancel();
 
-    assert_indicators(&batch.body, ERROR_STYLE, 4, PAINT_TIMEOUT);
+    assert_indicators(&batch.body, CANCELLED_STYLE, 3, PAINT_TIMEOUT);
+    assert_indicators(&batch.body, ERROR_STYLE, 1, Duration::ZERO);
     assert_indicators(&batch.body, SPINNER_STYLE, 0, Duration::ZERO);
     assert_indicators(&batch.body, SUCCESS_STYLE, 1, Duration::ZERO);
 
@@ -731,12 +743,15 @@ fn snapshot_lines(snapshot: &BufferSnapshot) -> Vec<Vec<(String, SpanStyle)>> {
         .collect()
 }
 
-fn lines_text(lines: &[Vec<(String, SpanStyle)>]) -> String {
+fn line_texts(lines: &[Vec<(String, SpanStyle)>]) -> Vec<String> {
     lines
         .iter()
-        .map(|l| l.iter().map(|(t, _)| t.as_str()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|l| l.iter().map(|(t, _)| t.as_str()).collect())
+        .collect()
+}
+
+fn lines_text(lines: &[Vec<(String, SpanStyle)>]) -> String {
+    line_texts(lines).join("\n")
 }
 
 /// Pins the child header contract: indicator span, `{tool}> ` prefix in
@@ -1120,6 +1135,114 @@ fn header_click_toggles_all_children() {
     );
 }
 
+/// A blank line follows only a child taller than one body line, and never
+/// the last child: short children stack tight and nothing trails the batch.
+#[test]
+fn blank_line_follows_only_children_taller_than_one_line() {
+    let (_reg, host) = load_batch_host();
+    let lines = restore_snapshot_lines(
+        &host,
+        json!({ "tool_calls": [
+            { "tool": OK_TOOL, "parameters": {} },
+            { "tool": OK_TOOL, "parameters": {} },
+            { "tool": OK_TOOL, "parameters": {} },
+        ] }),
+        "irrelevant",
+        Some(json!({ "children": [
+            { "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": "a1\na2" },
+            { "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": "b1" },
+            { "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": "c1\nc2" },
+        ] })),
+    );
+    let texts = line_texts(&lines);
+    let header = texts[0].clone();
+    let body = |text: &str| format!("{BODY_INDENT}{text}");
+    let expected = vec![
+        header.clone(),
+        body("a1"),
+        body("a2"),
+        String::new(),
+        header.clone(),
+        body("b1"),
+        header,
+        body("c1"),
+        body("c2"),
+    ];
+    assert_eq!(texts, expected);
+}
+
+/// A running child's buf: an older line, then its now line, each followed by
+/// a blank. When clicked it returns the row the click reached.
+const STREAMER_CHILD_SRC: &str = r#"
+do
+  local stubbed = maki.agent.call_tool
+  maki.agent.call_tool = function(ctx, name, input, opts)
+    if name ~= "@STREAMER@" then
+      return stubbed(ctx, name, input, opts)
+    end
+    local row = maki.async.await(1, function(cb)
+      local buf = maki.ui.buf()
+      buf:on("click", function(ev)
+        cb(ev.row)
+      end)
+      buf:set_lines({ "@OLD@", "", "@NOW@", "" })
+      opts.on_live_buf(buf)
+    end)
+    return "@CLICKED@" .. row
+  end
+end
+"#;
+
+/// A running child shows only its newest non-blank line, so it takes no more
+/// room than a one-line child and gets no blank line after it. A click on
+/// that line reaches the row it really is in the child's own buf.
+#[test]
+fn running_child_shows_only_its_now_line_and_routes_clicks_to_its_row() {
+    let src = STREAMER_CHILD_SRC
+        .replace("@STREAMER@", STREAMER_TOOL)
+        .replace("@OLD@", STREAM_OLD_LINE)
+        .replace("@NOW@", STREAM_NOW_LINE)
+        .replace("@CLICKED@", CLICKED_PREFIX);
+    let (reg, host) = load_batch_host_with(&src);
+    let (event_tx, mut events) = unbounded_channel();
+    let event_tx = EventSender::new(event_tx, 0);
+    let call = thread::spawn(move || {
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
+        let input = batch_input(json!([
+            { "tool": STREAMER_TOOL, "parameters": {} },
+            { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+        ]));
+        exec_with_ctx(&reg, BATCH_TOOL, input, &ctx).map(output_text)
+    });
+    let body = recv_live_buf(&mut events);
+    let now_line = format!("{BODY_INDENT}{STREAM_NOW_LINE}");
+    let settled_line = format!("{BODY_INDENT}ok:a");
+    let shown = poll_until("the running child never drew its now line", || {
+        let lines = line_texts(&snapshot_lines(&body.take()));
+        (lines.contains(&now_line) && lines.contains(&settled_line)).then_some(lines)
+    });
+    let body_lines: Vec<&String> = shown
+        .iter()
+        .filter(|l| l.starts_with(BODY_INDENT))
+        .collect();
+    assert_eq!(body_lines, [&now_line, &settled_line], "{shown:?}");
+    assert!(
+        !shown.iter().any(String::is_empty),
+        "no blank line: {shown:?}"
+    );
+    assert_eq!(shown[BATCH_NOW_ROW - 1], now_line, "{shown:?}");
+
+    host.event_handle()
+        .request_click(BATCH_ID.to_owned(), BATCH_NOW_ROW);
+
+    let expected = format!(
+        "{}{}{}",
+        section(STREAMER_TOOL, &format!("{CLICKED_PREFIX}{STREAM_NOW_ROW}")),
+        section(OK_TOOL, "ok:a"),
+        summary_all_ok(2)
+    );
+    assert_eq!(call.join().expect("batch thread"), Ok(expected));
+}
 /// Regression: an edit child's body must show the code change (old lines
 /// in `diff_old`, new lines in `diff_new`), not the llm summary. Runs the
 /// real edit and batch plugins. The extensionless path outside any real

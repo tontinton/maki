@@ -19,9 +19,7 @@ use maki_agent::{
     AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
 };
-use maki_lua::test_support::{
-    BundledLoad, FAILED, ONE_TOOL, RUNNING, TOOL_MARK, load_source_as_bundled, runtime,
-};
+use maki_lua::test_support::{BundledLoad, FINISHED_MARK, load_source_as_bundled, runtime};
 use maki_lua::{MoveOutcome, PluginError, PluginHost};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
@@ -80,7 +78,7 @@ const TASK_DEFAULT_MAX_CONCURRENT: u64 = 8;
 const FIRST_CALL_ID: &str = "toolu_first";
 const SECOND_CALL_ID: &str = "toolu_second";
 const MOVED_RECEIPT: &str = "Subagent parked";
-const WAITING_FOR_SLOT: &str = "waiting for a free subagent slot";
+const WAITING_FOR_SLOT: &str = "○ waiting for a free subagent slot";
 /// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
 const FOREGROUND_NOTE_HEAD: &str = "[Could not start in the background (";
 const FOREGROUND_NOTE_TAIL: &str = "Ran in the foreground.";
@@ -953,6 +951,8 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
 /// registry, so its tool has to live there.
 const PEEK_PLUGIN: &str = "task_policy_peek";
 const PEEK_TOOL: &str = "peek";
+/// Mirrors the chat's tool row prefix, which a card row repeats before the header.
+const PEEK_ROW_PREFIX: &str = "peek> ";
 const PEEK_PREFIX: &str = "looked at ";
 const PEEK_TARGET: &str = "the frame";
 const DRAWN_HEAD: &str = "looked at the frame";
@@ -1068,21 +1068,13 @@ fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
     parked.wait_started();
     parked.release.send(()).unwrap();
 
-    let call_line = format!("{TOOL_MARK}{DRAWN_HEAD}");
-    let frame = poll_until("the subagent's call never reached the card", || {
-        let lines = card_lines(&card);
-        lines
-            .iter()
-            .any(|(text, _)| text.starts_with(&call_line))
-            .then_some(lines)
+    let call_row = format!("{PEEK_ROW_PREFIX}{DRAWN_HEAD}");
+    let (_, styles) = poll_until("the subagent's call never reached the card", || {
+        card_lines(&card)
+            .into_iter()
+            .find(|(text, _)| text.contains(&call_row))
     });
-    let (status, _) = &frame[0];
-    assert!(
-        status.starts_with(RUNNING) && status.contains(ONE_TOOL),
-        "{status}"
-    );
-    let (_, styles) = &frame[1];
-    assert_eq!(&styles[1..3], [DRAWN_SPAN_STYLE, DRAWN_STYLE]);
+    assert_eq!(&styles[2..4], [DRAWN_SPAN_STYLE, DRAWN_STYLE]);
 
     parked.wait_started();
     parked.release.send(()).unwrap();
@@ -1230,14 +1222,10 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
 
 /// The host writes a failed call's error under its row, so a failed task must
 /// hand over no body, or the row would show the error twice.
-#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], None, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
-#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], Some(FAILED), None ; "a_fault_keeps_the_card")]
-#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], None, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
-fn a_finished_task_shows_its_verdict_once(
-    turns: Vec<Turn>,
-    status: Option<&str>,
-    body: Option<&str>,
-) {
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], false, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], true, None ; "a_fault_keeps_the_card")]
+#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], false, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
+fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, body: Option<&str>) {
     let (reg, _host) = load_live_host();
     let chat = Chat::live();
     let (_run, run) = CancelToken::new();
@@ -1262,6 +1250,10 @@ fn a_finished_task_shows_its_verdict_once(
     }
 
     let shown = card_lines(&card);
-    let shown_status = shown.first().and_then(|(line, _)| line.split(' ').next());
-    assert_eq!(shown_status, status, "{shown:?}");
+    let kept_call = card_kept.then(|| format!("{FINISHED_MARK}{PEEK_ROW_PREFIX}{DRAWN_HEAD}"));
+    assert_eq!(
+        shown.first().map(|(line, _)| line.clone()),
+        kept_call,
+        "{shown:?}"
+    );
 }

@@ -546,7 +546,7 @@ async fn relay_session_events(
             AgentEvent::TurnComplete(turn) => {
                 add_cost(&mut cost, turn.cost);
                 if let Some(sink) = &live_sink {
-                    let _ = sink.send(ToolLive::Usage(turn.usage.format_sum_cost(cost)));
+                    let _ = sink.send(ToolLive::Usage(turn.usage.format_total_cost(cost)));
                 }
                 // Updated before the tab hears of the turn, so whoever sees
                 // the bill in the chat also sees it in `maki.agent.list()`.
@@ -891,9 +891,11 @@ async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<P
 ///   `on_annotation` (function?) - called with an annotation string for each
 ///     annotation event. Must not yield. A call a `permission.prompt` layer
 ///     allowed arrives as `"allowed by <plugin>"`. Without this callback that
-///     mark goes on your own tool's row instead.
-///   `on_usage` (function?) - called with a formatted cumulative token usage
-///     string. Must not yield.
+///     mark goes on your own tool's row instead. A subagent running another
+///     model than yours arrives as that model's spec.
+///   `on_usage` (function?) - called with a subagent's running total cost
+///     after each of its turns, like `"$0.072"`, or its token counts when the
+///     model has no price. Must not yield.
 ///   `on_movable` (function?) - called with `true` when the child registers
 ///     `ctx:on_background`, so the caller knows it may outlive the turn, and
 ///     `false` if it loses that. Must not yield.
@@ -1158,10 +1160,14 @@ async fn session(
             Arc::clone(&agent_ctx.provider),
         )
     };
-    // A standalone task shows its model via SubagentInfo on the header;
-    // a dispatching caller (batch) gets the same thing as a live annotation.
-    if let Some(sink) = &agent_ctx.live_sink {
-        let _ = sink.send(ToolLive::Annotation(model.spec()));
+    // Only a model other than the parent's is news. A standalone task shows
+    // it via SubagentInfo on the header; a dispatching caller (batch) gets
+    // the same thing as a live annotation.
+    let spec = model.spec();
+    if let Some(sink) = &agent_ctx.live_sink
+        && spec != agent_ctx.model.spec()
+    {
+        let _ = sink.send(ToolLive::Annotation(spec));
     }
 
     let mut tools_json = match tools_val {
@@ -2011,20 +2017,22 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// result and runs another turn, and `text` is that last turn's. Closing the
 /// session, or the end of the task that opened it, stops such calls.
 ///
-/// With `view`, maki draws a live card of the run into that buffer: a status
-/// line, the latest tool calls with their results, and the last line of the
-/// subagent's text. Show it on the tool call's row with `ctx:live_buf()`.
-/// Make the buffer with `maki.ui.buf({ scratch = true })`, so the row stays
-/// empty until the card has something to show. Pass the same buffer to the
-/// next prompt to keep its counts. A successful run empties the buffer, so
-/// the tool's reply can use the row. A failed or cancelled run leaves its
-/// last frame there.
+/// With `view`, maki draws a live card of the run into that buffer, in the
+/// same marks as the chat's own tool rows: the latest tool calls, and while no
+/// call runs, what the subagent does instead (thinking, a retry, or the first
+/// line of the text it writes). A step that runs 10 seconds or more shows how
+/// long it has run. Show the card on the tool call's row with
+/// `ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
+/// so the row stays empty until the card has something to show. Pass the same
+/// buffer to the next prompt to keep its calls. A successful run empties the
+/// buffer, so the tool's reply can use the row. A failed or cancelled run
+/// leaves its last frame there.
 ///
 /// @param message string User message to send.
 /// @param opts table? Optional fields:
 ///   `view` (Buf?) - buffer from `maki.ui.buf` to draw the live card into.
-///   `lines` (integer?) - lines below the status line, shared by the tool
-///     calls and the streamed text. Clamped to 1 to 12. Default: 4.
+///   `lines` (integer?) - lines the card shows, shared by the tool calls and
+///     the line for what the subagent does now. Clamped to 1 to 12. Default: 4.
 /// @return (table?, string?) Result table on success, or `(nil, err)` on
 /// failure. A run cut short after streaming some text hands you both: the
 /// error and a `{ text = <what it streamed> }` table. `"cancelled"` means the
@@ -2372,7 +2380,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::api::card::{CANCELLED, RUNNING, STYLE_TOOL, TEXT_INDENT};
+    use crate::api::card::{RUNNING_MARK, STYLE_TOOL};
     use crate::api::task::create_task_table;
     use crate::background::{NO_RUNNING_SUBAGENT, NONE_RUNNING};
     use crate::runtime::{TaskCell, TaskScope};
@@ -3315,8 +3323,8 @@ mod tests {
         .await;
 
         let expected_live = [
-            tokens(100, 20).format_sum_cost(Some(0.25)),
-            tokens(50, 10).format_sum_cost(Some(0.75)),
+            tokens(100, 20).format_total_cost(Some(0.25)),
+            tokens(50, 10).format_total_cost(Some(0.75)),
         ];
         assert_eq!(live_usages(&mut live_rx), expected_live);
         assert_eq!(done_rx.try_recv(), Ok(()));
@@ -3524,7 +3532,7 @@ mod tests {
     }
 
     /// One run with an event of every kind a card shows, and of every kind it
-    /// must not: pending calls, live output, the transcript and a nested run.
+    /// must not: live output, the transcript and a nested run.
     fn activity_run() -> Vec<Envelope> {
         let [error, done] = run_end();
         let text = || AgentEvent::TextDelta {
@@ -3532,6 +3540,10 @@ mod tests {
         };
         vec![
             own(text()),
+            own(AgentEvent::ToolPending {
+                id: CALL_ID.into(),
+                name: ASKING_TOOL.into(),
+            }),
             own(AgentEvent::ToolStart(Box::new(ToolStartEvent {
                 id: CALL_ID.into(),
                 tool: ASKING_TOOL.into(),
@@ -3542,10 +3554,6 @@ mod tests {
                 raw_input: None,
                 output: None,
             }))),
-            own(AgentEvent::ToolPending {
-                id: CALL_ID.into(),
-                name: ASKING_TOOL.into(),
-            }),
             own(AgentEvent::ToolOutput {
                 id: CALL_ID.into(),
                 content: TOOL_OUTPUT.into(),
@@ -3609,8 +3617,13 @@ mod tests {
             feed,
             [
                 SessionActivity::Text(PARTIAL_TEXT.into()),
+                SessionActivity::ToolPending {
+                    id: CALL_ID.into(),
+                    tool: ASKING_TOOL.into(),
+                },
                 SessionActivity::ToolStart {
                     id: CALL_ID.into(),
+                    tool: ASKING_TOOL.into(),
                     header: vec![SnapshotSpan {
                         text: CALL_SUMMARY.into(),
                         style: SpanStyle::Named(STYLE_TOOL.into()),
@@ -3718,7 +3731,7 @@ mod tests {
     }
 
     fn card_text(turn: usize) -> String {
-        format!("{TEXT_INDENT}{}", streamed_line(turn).trim_end())
+        format!("{RUNNING_MARK}{}", streamed_line(turn).trim_end())
     }
 
     fn hanging_provider(
@@ -3744,7 +3757,7 @@ mod tests {
 
         let ((text, error), ()) = futures::future::join(prompt_card(&lua, &sess, &buf), async {
             assert_eq!(streamed.recv().await, Some(1));
-            shown_until(&buf, |lines| lines == [RUNNING.to_owned(), card_text(1)]).await;
+            shown_until(&buf, |lines| lines == [card_text(1)]).await;
             replies.send(FIRST_REPLY).unwrap();
         })
         .await;
@@ -3776,9 +3789,13 @@ mod tests {
             )
             .await;
 
-            assert_eq!(shown(&buf)[0], RUNNING, "a drop paints nothing itself");
+            assert_eq!(
+                shown(&buf),
+                [card_text(turn)],
+                "a drop paints nothing itself"
+            );
             owed_paints(&lua).paint();
-            assert_eq!(shown(&buf), [CANCELLED.to_owned(), card_text(turn)]);
+            assert!(shown(&buf).is_empty(), "an ending drops the now line");
         }
     }
 

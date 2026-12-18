@@ -792,6 +792,14 @@ impl MessagesPanel {
         })
     }
 
+    #[cfg(test)]
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages.iter().rev().find_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.id == tool_id => msg.annotation.as_deref(),
+            _ => None,
+        })
+    }
+
     pub fn set_prompt_progress(&mut self, progress: Option<PromptProgress>) {
         self.prompt_progress = progress;
     }

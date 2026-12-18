@@ -18,7 +18,9 @@ end
 local DEFAULT_OUTPUT_LINES = 3
 -- A task waiting for a slot has no subagent yet, so this is the one frame the
 -- plugin draws on the card itself.
-local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
+local WAIT_MARK = "○ "
+local WAIT_TEXT = "waiting for a free subagent slot"
+local WAIT_FRAME = { { { WAIT_MARK, "dim" }, { WAIT_TEXT, "dim" } } }
 local MOVED_RECEIPT = "Subagent %s"
 -- The runtime tail names task_stop beside the id tag; the plugin's own line
 -- anchors task_message there, where the model first learns the id.

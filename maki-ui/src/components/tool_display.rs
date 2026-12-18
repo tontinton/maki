@@ -6,6 +6,7 @@ use crate::theme;
 use code_view::RenderLimits;
 use code_view::SectionFlags;
 use maki_config::{ClockFormat, ToolOutputLines};
+use maki_providers::format_elapsed;
 
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -43,8 +44,6 @@ const BACKGROUND_DONE_LABEL: &str = "done";
 const BACKGROUND_FAILED_LABEL: &str = "failed";
 const BACKGROUND_CANCELLED_LABEL: &str = "cancelled";
 const BACKGROUND_LOST_LABEL: &str = "lost";
-const SECS_PER_MINUTE: u64 = 60;
-const SECS_PER_HOUR: u64 = 3600;
 const RIGHT_INFO_GAP: &str = "  ";
 const ASSISTANT_LABEL: &str = "maki> ";
 const USER_LABEL: &str = "you> ";
@@ -311,20 +310,6 @@ pub fn hint_columns(header: &Line<'_>) -> Option<Range<u16>> {
         col += width;
     }
     None
-}
-
-fn format_elapsed(secs: u64) -> String {
-    if secs < SECS_PER_MINUTE {
-        format!("{secs}s")
-    } else if secs < SECS_PER_HOUR {
-        format!("{}m{:02}s", secs / SECS_PER_MINUTE, secs % SECS_PER_MINUTE)
-    } else {
-        format!(
-            "{}h{:02}m",
-            secs / SECS_PER_HOUR,
-            secs % SECS_PER_HOUR / SECS_PER_MINUTE
-        )
-    }
 }
 
 /// A running task says how long it has run and where to watch it. An ended
@@ -698,11 +683,7 @@ fn finished_glyph(indicator: Indicator) -> &'static str {
 fn finished_style(indicator: Indicator) -> Style {
     match indicator {
         Indicator::Error => theme::current().tool_error,
-        // The color of a cancelled todo, without its strike, which would run
-        // through the space after the dot as a stray line.
-        Indicator::Cancelled => theme::current()
-            .todo_cancelled
-            .remove_modifier(Modifier::CROSSED_OUT),
+        Indicator::Cancelled => theme::current().tool_cancelled(),
         Indicator::Moved => theme::current().tool_dim,
         Indicator::InProgress | Indicator::Success => theme::current().tool_success,
     }
@@ -2288,13 +2269,6 @@ mod tests {
         assert_eq!(text.contains(USAGE), expect_usage);
         assert_eq!(text.contains(TIMESTAMP), expect_timestamp);
         assert!(UnicodeWidthStr::width(text.as_str()) < width as usize);
-    }
-
-    #[test_case(5,    "5s"     ; "seconds")]
-    #[test_case(72,   "1m12s"  ; "minutes")]
-    #[test_case(3725, "1h02m"  ; "hours")]
-    fn format_elapsed_cases(secs: u64, expected: &str) {
-        assert_eq!(format_elapsed(secs), expected);
     }
 
     #[test_case(None, Some(72),                               " (background · 1m12s · click to open)" ; "running")]
