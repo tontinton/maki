@@ -654,10 +654,7 @@ impl KeyPool {
                 message: format!("{env_var} is empty"),
             });
         }
-        Ok(Self {
-            keys: Arc::new(keys),
-            index: Arc::new(AtomicUsize::new(0)),
-        })
+        Ok(Self::from_keys(keys))
     }
 
     pub fn resolve(slug: &str, env_var: &str) -> Result<Self, AgentError> {

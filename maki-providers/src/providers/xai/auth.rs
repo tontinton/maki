@@ -248,7 +248,7 @@ pub fn logout(dir: &StateDir) -> Result<(), AgentError> {
 async fn finish_login(dir: &StateDir, tokens: OAuthTokens) -> Result<(), AgentError> {
     save_tokens(dir, PROVIDER, &tokens)?;
     println!("Authenticated successfully.");
-    match catalog::refresh(&tokens.access).await {
+    match catalog::list_models(&tokens.access, true).await {
         Ok(models) => {
             println!("Loaded {} models from your xAI catalog.", models.len());
         }
