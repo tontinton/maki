@@ -8,16 +8,19 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use maki_storage::stdin;
+use reqwest::Client;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, timeout_at};
 
+use super::client_builder;
 use crate::AgentError;
 
 /// The budget for the whole head, so a peer trickling a byte at a time cannot
 /// hold up the login.
 const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_CHUNK: usize = 1024;
 const MAX_REQUEST_SIZE: usize = 8192;
 const HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
@@ -38,6 +41,16 @@ const INCOMPLETE_PASTE_MSG: &str =
     "ignored pasted OAuth input because it was not a complete redirect URL";
 const INVALID_METHOD_MSG: &str = "invalid login method";
 const SLOW_REQUEST_MSG: &str = "OAuth callback request head arrived too slowly";
+
+pub(crate) fn side_client(timeout: Duration) -> Result<Client, AgentError> {
+    client_builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| AgentError::Config {
+            message: format!("http client: {e}"),
+        })
+}
 
 #[derive(Clone, Copy)]
 enum Status {

@@ -10,7 +10,7 @@ use tracing::{debug, warn};
 
 use crate::AgentError;
 use crate::model::{ModelInfo, ModelPricing};
-use crate::providers::status_and_text;
+use crate::providers::{oauth_loopback, status_and_text};
 
 use super::auth;
 
@@ -181,7 +181,7 @@ fn unavailable() -> AgentError {
 }
 
 async fn fetch_catalog(access: &str) -> FetchOutcome {
-    let Ok(client) = auth::http_client(FETCH_TIMEOUT) else {
+    let Ok(client) = oauth_loopback::side_client(FETCH_TIMEOUT) else {
         return FetchOutcome::Transient;
     };
 
