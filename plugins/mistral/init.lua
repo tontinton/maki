@@ -18,9 +18,11 @@ local SPENDING_LIMITS_PATH = "/billing/spending-limits/me"
 -- dialect's high. Longest prefix first.
 local LADDERS = {
   { "mistral-large-4", { supported = { "low", "medium", "high" } } },
+  { "mistral-large-latest", { supported = { "low", "medium", "high" } } },
   { "mistral-5", { supported = { "low", "high", "max" } } },
   { "zai-glm-5", { supported = { "low", "high", "max" } } },
   { "zai-glm-latest", { supported = { "low", "high", "max" } } },
+  { "glm-5-latest", { supported = { "low", "high", "max" } } },
   { "deepseek-", { supported = { "low", "high", "xhigh", "max" } } },
 }
 
@@ -286,7 +288,7 @@ maki.provider.register({
       pricing = { input = 0.21, output = 0.6, cache_write = 0.0, cache_read = 0.025 },
     },
     {
-      prefixes = { "mistral-large-4", "mistral-large-4-0" },
+      prefixes = { "mistral-large-4", "mistral-large-4-0", "mistral-large-latest" },
       tier = "strong",
       supports_vision = true,
       context_window = 1000000,
@@ -296,14 +298,30 @@ maki.provider.register({
     -- mail from Oct 30 2026 names only `mistral-medium-3-5`, so re-check
     -- whether `-latest` and `-2604` survive before dropping this row.
     {
-      prefixes = { "mistral-medium-latest", "mistral-medium-3.5", "mistral-medium-3-5", "mistral-medium-2604" },
+      prefixes = {
+        "mistral-medium-latest",
+        "mistral-medium-3.5",
+        "mistral-medium-3-5",
+        "mistral-medium-2604",
+        "mistral-medium",
+        "mistral-medium-3",
+        "magistral-medium-latest",
+      },
       tier = "strong",
       supports_vision = true,
       context_window = 262144,
       pricing = { input = 1.5, output = 7.5, cache_write = 0.0, cache_read = 0.0 },
     },
     {
-      prefixes = { "zai-glm-latest", "zai-glm-5-3", "zai-glm-5" },
+      prefixes = { "zai-glm-5-4" },
+      tier = "strong",
+      family = "glm",
+      supports_vision = true,
+      max_output_tokens = 131072,
+      context_window = 1000000,
+    },
+    {
+      prefixes = { "zai-glm-latest", "zai-glm-5-3", "zai-glm-5", "glm-5-latest", "glm-5-latest-short" },
       tier = "strong",
       family = "glm",
       supports_vision = false,

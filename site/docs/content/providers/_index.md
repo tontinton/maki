@@ -327,9 +327,10 @@ Defaults: deepseek-flash (medium), deepseek-v4-pro (strong)
 | Medium | mistral-small-latest, mistral-small-2603 | $0.15 / $0.60 | 262K ctx |
 | Medium | deepseek-v4-1-flash-1017 | $0.30 / $1.20 | 1000K ctx / 131K out |
 | Strong | **mistral-5-flash, mistral-5-0-flash** (default) | $0.21 / $0.60 | 1000K ctx / 262K out |
-| Strong | mistral-large-4, mistral-large-4-0 | $0.70 / $2.10 | 1000K ctx |
-| Strong | mistral-medium-latest, mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604 | $1.50 / $7.50 | 262K ctx |
-| Strong | zai-glm-latest, zai-glm-5-3, zai-glm-5 | $1.40 / $4.40 | 1000K ctx / 131K out |
+| Strong | mistral-large-4, mistral-large-4-0, mistral-large-latest | $0.70 / $2.10 | 1000K ctx |
+| Strong | mistral-medium-latest, mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604, mistral-medium, mistral-medium-3, magistral-medium-latest | $1.50 / $7.50 | 262K ctx |
+| Strong | zai-glm-5-4 | unknown | 1000K ctx / 131K out |
+| Strong | zai-glm-latest, zai-glm-5-3, zai-glm-5, glm-5-latest, glm-5-latest-short | $1.40 / $4.40 | 1000K ctx / 131K out |
 
 Defaults: mistral-5-flash (strong), mistral-5-nano (medium), zai-glm-5-3-flash (weak)
 
