@@ -701,7 +701,6 @@ pub(crate) const OLLAMA: LocalEndpointConfig = LocalEndpointConfig {
     discovery_mode: DiscoveryMode::Ollama,
     compat: OpenAiCompatConfig {
         slug: Cow::Borrowed(OLLAMA_SLUG),
-        api_key_env: Cow::Borrowed(""),
         base_url: Cow::Borrowed(OLLAMA_BASE_URL),
         max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
         include_stream_usage: true,
@@ -723,7 +722,6 @@ pub(crate) const LLAMACPP: LocalEndpointConfig = LocalEndpointConfig {
     discovery_mode: DiscoveryMode::LlamaCpp,
     compat: OpenAiCompatConfig {
         slug: Cow::Borrowed(LLAMACPP_SLUG),
-        api_key_env: Cow::Borrowed(""),
         base_url: Cow::Borrowed(LLAMACPP_BASE_URL),
         max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
         include_stream_usage: true,

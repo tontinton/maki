@@ -54,7 +54,6 @@ static THINKING_REFUSED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet
 #[derive(Clone)]
 pub(crate) struct OpenAiCompatConfig {
     pub slug: Cow<'static, str>,
-    pub api_key_env: Cow<'static, str>,
     pub base_url: Cow<'static, str>,
     pub max_tokens_field: Cow<'static, str>,
     pub include_stream_usage: bool,
@@ -1588,7 +1587,6 @@ data: [DONE]\n\n";
 
     static TEST_CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
         slug: Cow::Borrowed("top-p-test"),
-        api_key_env: Cow::Borrowed(""),
         base_url: Cow::Borrowed("https://example.test/v1"),
         max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
         include_stream_usage: true,
