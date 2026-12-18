@@ -7,7 +7,7 @@ use crate::agent::shared_queue;
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT};
 use crate::components::btw_modal::BtwEvent;
-use crate::components::command::{PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
+use crate::components::command::{BUILTIN_COMMANDS, PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
@@ -8581,6 +8581,65 @@ fn a_submitted_slash_command_runs_like_enter() {
     app.submit_input(req, TEST_AREA).unwrap();
     assert!(app.help_modal.is_open());
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+const TYPED_COMMAND: &str = "/btw why";
+const WRITTEN_BY_PLUGIN: &str = "/usage";
+const AN_EARLIER_PROMPT: &str = "an earlier prompt";
+
+/// A command the user typed comes back on ↑, since its arguments can hold the
+/// whole prompt, and ↑ keeps walking the history past it.
+#[test]
+fn a_command_runs_into_history() {
+    let mut app = test_app();
+    let mut history = InputHistory::default();
+    history.push(AN_EARLIER_PROMPT.to_owned());
+    app.input_box.set_history(history);
+    type_keys(&mut app, TYPED_COMMAND);
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), TYPED_COMMAND);
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), AN_EARLIER_PROMPT);
+}
+
+/// The palette matches loosely, so what was typed can run another row the next
+/// time. History gets the command that ran.
+#[test_case("/", "/workflow", "/workflow" ; "bare_slash")]
+#[test_case("/ workflow", "/workflow", "/workflow" ; "space_after_the_slash")]
+#[test_case("/pack! demo", "/packdel", "/packdel! demo" ; "bang_and_args")]
+fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
+    typed: &str,
+    picked: &str,
+    recalled: &str,
+) {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    type_keys(&mut app, typed);
+    for _ in BUILTIN_COMMANDS {
+        let target = app.command_palette.enter_target(&app.input_box.buffer);
+        if target.as_deref() == Some(picked) {
+            break;
+        }
+        app.update(Msg::Key(key(KeyCode::Down)));
+    }
+    press_enter(&mut app).unwrap();
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), recalled);
+}
+
+/// A command a plugin wrote stays out of the history, as on a submit.
+#[test]
+fn a_command_a_plugin_wrote_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    write_as(&mut app, WRITTEN_BY_PLUGIN, named(only(Permission::Input)));
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
 }
 
 /// A plugin's submit needs what doing the same thing directly needs. Holding
