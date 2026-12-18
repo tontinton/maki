@@ -2,13 +2,15 @@ use std::sync::Arc;
 
 use crossterm::event::KeyEvent;
 use maki_agent::{BufWatch, SharedBuf, SnapshotLine, SpanStyle};
-use maki_lua::{Anchor, Axis, Border, FloatConfig, Key, Split, TitlePos, WinCommand, WinEvent};
+use maki_lua::{
+    Anchor, Axis, Border, BufId, FloatConfig, Key, Split, TitlePos, WinCommand, WinEvent,
+    WinEventTx,
+};
 use ratatui::Frame;
 use ratatui::layout::{HorizontalAlignment, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::error::TryRecvError;
 use unicode_width::UnicodeWidthStr;
 
@@ -92,7 +94,7 @@ struct FloatWindow {
     /// can see is a key taken from the user with no footer to tell them where
     /// it went.
     on_screen: Option<bool>,
-    event_tx: UnboundedSender<WinEvent>,
+    event_tx: WinEventTx,
     cmd_rx: UnboundedReceiver<WinCommand>,
 }
 
@@ -234,7 +236,7 @@ impl FloatManager {
         self.windows.retain(|w| {
             let remove = should_remove(w);
             if remove {
-                let _ = w.event_tx.send(WinEvent::Close);
+                w.event_tx.send(WinEvent::Close);
             }
             !remove
         });
@@ -255,9 +257,10 @@ impl FloatManager {
         buf: Arc<SharedBuf>,
         config: FloatConfig,
         focus: bool,
-        event_tx: UnboundedSender<WinEvent>,
+        event_tx: impl Into<WinEventTx>,
         cmd_rx: UnboundedReceiver<WinCommand>,
     ) {
+        let event_tx = event_tx.into();
         let mut buf = BufWatch::new(buf);
         let cached_lines = buf
             .changed()
@@ -303,19 +306,15 @@ impl FloatManager {
     /// Runs for backgrounded sessions too, or a plugin writing to a window
     /// nobody is looking at would lose its output.
     pub fn tick(&mut self) -> Dirty {
-        let mut dirty = Dirty::NO;
-        for win in &mut self.windows {
-            if let Some(snapshot) = win.buf.changed() {
-                win.cached_lines = snapshot.lines;
-                win.bring_cursor_into_view();
-                dirty = Dirty::YES;
-            }
-        }
-        dirty | self.drain_commands()
+        self.drain_commands()
     }
 
-    /// Applies what the plugins asked of their windows since the last look and
-    /// removes the ones that asked to close.
+    /// Takes the lines the plugins wrote and applies what they asked of their
+    /// windows since the last look, and removes the ones that asked to close.
+    ///
+    /// Lines come first: the host sends a buffer's lines before any later
+    /// request about a window showing it, so a cursor set after new lines
+    /// would otherwise clamp to the old ones and land on the wrong row.
     ///
     /// Run before key dispatch as well as on tick: a plugin closes its window
     /// on the Lua thread, and until that command is drained the window is
@@ -336,6 +335,11 @@ impl FloatManager {
         let mut restack = false;
 
         for win in &mut self.windows {
+            if let Some(snapshot) = win.buf.changed() {
+                win.cached_lines = snapshot.lines;
+                win.bring_cursor_into_view();
+                dirty = Dirty::YES;
+            }
             let needed_input = win.needs_input();
             loop {
                 match win.cmd_rx.try_recv() {
@@ -420,8 +424,8 @@ impl FloatManager {
             .is_some_and(|w| w.visible && w.on_screen != Some(false))
     }
 
-    pub fn focused_buf(&self) -> Option<Arc<SharedBuf>> {
-        self.focused().map(|w| Arc::clone(w.buf.buf()))
+    pub fn focused_buf(&self) -> Option<BufId> {
+        self.focused().map(|w| w.event_tx.buf())
     }
 
     /// Front first, so a popup opened over another popup gets the key.
@@ -432,7 +436,7 @@ impl FloatManager {
     /// that has not painted yet and a float the plugin hid all paint nothing,
     /// so none of them takes a key. Otherwise a window nobody can see would
     /// hold keys for the rest of the run while drawing no footer to say so.
-    pub fn on_screen_bufs(&mut self) -> Vec<(u32, Arc<SharedBuf>)> {
+    pub fn on_screen_bufs(&mut self) -> Vec<(u32, BufId)> {
         // The frame this key was pressed in repaints whatever this drops, so
         // the debt is already owed and there is nothing to report.
         let _ = self.drain_commands();
@@ -440,7 +444,7 @@ impl FloatManager {
             .iter()
             .rev()
             .filter(|w| w.on_screen == Some(true))
-            .map(|w| (w.id, Arc::clone(w.buf.buf())))
+            .map(|w| (w.id, w.event_tx.buf()))
             .collect()
     }
 
@@ -467,7 +471,7 @@ impl FloatManager {
         let Some(win) = self.focused() else {
             return false;
         };
-        let _ = win.event_tx.send(WinEvent::Paste {
+        win.event_tx.send(WinEvent::Paste {
             text: text.to_owned(),
         });
         true
@@ -628,7 +632,7 @@ impl FloatManager {
         let content_area = inner;
 
         if win.last_content != content_area {
-            let _ = win.event_tx.send(WinEvent::Resize {
+            win.event_tx.send(WinEvent::Resize {
                 width: content_area.width,
                 height: content_area.height,
             });
@@ -749,7 +753,7 @@ impl FloatManager {
 }
 
 fn send_key(win: &FloatWindow, key: Key) {
-    let _ = win.event_tx.send(WinEvent::Key { key });
+    win.event_tx.send(WinEvent::Key { key });
 }
 
 fn stacks(win: &FloatWindow) -> bool {
@@ -2689,7 +2693,7 @@ mod tests {
             opened_focused: true,
             painting: false,
             on_screen: None,
-            event_tx,
+            event_tx: event_tx.into(),
             cmd_rx,
         }
     }

@@ -67,15 +67,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
     AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
-    SharedBuf, SharedMessages, ToolPart,
+    SharedMessages, ToolPart,
 };
 use maki_config::PermissionRule;
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
-    BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
-    InputMarks, InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key,
+    BufId, BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate,
+    InputEdit, InputMarks, InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key,
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
@@ -1998,7 +1998,7 @@ impl App {
     /// focused window takes everything, so nothing is handed on.
     fn dispatch_focused_window(&mut self, pressed: &Pressed, turn: &Turn) {
         if let Some(buf) = self.float_mgr.focused_buf()
-            && !self.dispatch_binding(Some(&buf), pressed, turn)
+            && !self.dispatch_binding(Some(buf), pressed, turn)
         {
             self.send_to_focused_window(pressed);
         }
@@ -2020,10 +2020,13 @@ impl App {
             Pressed::Key(key, _) => Key::from_event(*key),
             Pressed::Paste(_) => None,
         };
-        self.float_mgr.on_screen_bufs().iter().any(|(window, buf)| {
-            self.dispatch_binding(Some(buf), pressed, turn)
-                || claim.is_some_and(|key| self.float_mgr.take_claimed(*window, key))
-        })
+        self.float_mgr
+            .on_screen_bufs()
+            .iter()
+            .any(|&(window, buf)| {
+                self.dispatch_binding(Some(buf), pressed, turn)
+                    || claim.is_some_and(|key| self.float_mgr.take_claimed(window, key))
+            })
     }
 
     /// The keys the host answers before any plugin *binding* sees them.
@@ -2070,12 +2073,7 @@ impl App {
     /// `ev.fallback()`. Only a press that waited its [`Turn`] gets here, so
     /// none starts a second handler while one holds: the keys that skip the
     /// wait can never be bound.
-    fn dispatch_binding(
-        &mut self,
-        buffer: Option<&Arc<SharedBuf>>,
-        pressed: &Pressed,
-        _turn: &Turn,
-    ) -> bool {
+    fn dispatch_binding(&mut self, buffer: Option<BufId>, pressed: &Pressed, _turn: &Turn) -> bool {
         let Some(key) = pressed.key().filter(|key| !key.is_reserved()) else {
             return false;
         };

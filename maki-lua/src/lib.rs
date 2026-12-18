@@ -30,10 +30,13 @@ pub use api::pack::{Declared, PackOp};
 pub use api::provider::fetch_provider_usage;
 pub use api::session::SessionSnapshotFn;
 pub use api::tool::{INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, PERMISSION_SHAPE_ERR};
+pub use api::ui::calls::CallReply;
+pub use api::ui::float::{OpenedFloat, WinEventTx};
 pub use api::ui::marks::{
     Decoration, InputRule, InputRulesReader, Mark, PatternRule, Reveal, VirtTextPos,
 };
 pub use api::ui::syntax::{SyntaxDoc, SyntaxEdit, SyntaxIndex, SyntaxInput, SyntaxRule};
+pub use api::ui::wire::{Routed, UiTarget};
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, Edge, FloatConfig,
     FloatConfigPatch, HintEntry, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,
@@ -52,6 +55,7 @@ pub use loader::{
     EventHandle, InitFiles, PERMISSION_NAME_WARNING, PluginHost, SKIPPED_PLUGIN_WARNING,
 };
 pub use maki_agent::SessionEndReason;
+pub use maki_protocol::BufId;
 pub use pack::{
     DeleteTarget, DiscoveredPackage, Discovery, InstallReport, Interaction, MANAGED_GROUP, Origin,
     PackCommand, PackContext, PackPlan, PackPreparation, PackReport, PlannedOp, UpdateOptions,
@@ -76,7 +80,10 @@ pub mod test_support {
 
     pub use crate::api::autocmd::content_omitted_message;
     pub use crate::api::card::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK};
-    use crate::api::keymap::{InputMode, KeymapStore, KeymapWriter, SetOpts};
+    use crate::api::keymap::{BufScope, InputMode, KeymapStore, KeymapWriter, SetOpts};
+    pub use crate::api::ui::buf::buf_id;
+    use crate::api::ui::calls;
+    use crate::api::ui::wire::UiTarget;
     use crate::api::util::command::{
         HintEntries, HintReader, HintWriter, LuaCommandInfo, LuaCommandReader, LuaCommandWriter,
         SegmentEntry,
@@ -92,12 +99,13 @@ pub mod test_support {
     pub use crate::runtime::layer_skipped_message;
     use crate::runtime::{LoadChunk, LoadContext, Request};
     use crate::{
-        EventHandle, KeybindTicket, KeymapReader, PluginError, PluginHost, PluginPermissions,
-        SessionEndReason,
+        CallReply, EventHandle, KeybindTicket, KeymapReader, PluginError, PluginHost,
+        PluginPermissions, SessionEndReason,
     };
     use maki_agent::SharedBuf;
     use maki_providers::plugin::DeclAuthority;
     use maki_storage::id::MakiId;
+    use serde::de::DeserializeOwned;
     use serde_json::{Map, Value};
     use tokio::runtime::Runtime;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -154,6 +162,13 @@ pub mod test_support {
                 ..LoadContext::plain(None, load.permissions)
             },
         )
+    }
+
+    /// A call for a test that plays the UI: the future resolves with what
+    /// the reply is sent.
+    pub fn call_reply<T: DeserializeOwned + Send + 'static>()
+    -> (CallReply<T>, impl Future<Output = Result<T, &'static str>>) {
+        calls::open(UiTarget::Every, None)
     }
 
     /// The runtime [`crate::PluginHost::start`] puts a host on, for the sync
@@ -349,7 +364,7 @@ pub mod test_support {
                 Arc::from(bind.plugin),
                 PluginPermissions::trusted(),
                 SetOpts {
-                    buffer: bind.buffer.map(Arc::downgrade),
+                    buffer: bind.buffer.map(BufScope::new),
                     ..Default::default()
                 },
             );

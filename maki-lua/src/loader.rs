@@ -14,6 +14,7 @@ use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
+use maki_protocol::{SubscriptionId, UiEvent};
 use maki_providers::plugin::{DeclAuthority, keep_granted};
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -26,6 +27,7 @@ use crate::api::keymap::{KeybindTicket, KeymapReader};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::session::SessionSnapshotFn;
 use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
+use crate::api::ui::float::Floats;
 use crate::api::ui::marks::InputRulesReader;
 use crate::api::util::command::{
     HintReader, LuaCommandReader, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
@@ -1041,6 +1043,7 @@ impl PluginHost {
             moves: self.inner.moves.clone(),
             layered: Arc::clone(&self.inner.layered),
             background: self.inner.background.clone(),
+            floats: self.inner.floats.clone(),
         }
     }
 
@@ -1068,7 +1071,9 @@ impl PluginHost {
         self.inner.ui_action_rx.take()
     }
 
-    /// Rings when a plugin changes a window or what one shows.
+    /// Rings when a plugin changes the input mode, the cursor shape or a
+    /// window it has open. A window it opens arrives as a `UiAction`, which
+    /// wakes the loop itself.
     pub fn ui_waker(&self) -> UiWaker {
         self.inner.ui_waker.clone()
     }
@@ -1084,6 +1089,7 @@ pub struct EventHandle {
     /// asking a chain can change the answer at all.
     layered: Arc<LayeredTools>,
     background: BackgroundTasks,
+    floats: Floats,
 }
 
 impl EventHandle {
@@ -1094,7 +1100,16 @@ impl EventHandle {
             moves: unbounded_channel().0,
             layered: Arc::default(),
             background: BackgroundTasks::default(),
+            floats: Floats::headless(),
         }
+    }
+
+    /// Input to plugin UI from client {from}, `None` for one with no
+    /// subscription id: a window's keys or close, or an answer to a call
+    /// the host asked it. Taken here, off the Lua thread, like a key sent
+    /// straight into the window's channel.
+    pub fn ui_event(&self, from: Option<&SubscriptionId>, event: UiEvent) {
+        self.floats.take_event(from, event);
     }
 
     /// Esc in a plugin task's tab. Ends the session as stopped by the user,
@@ -1189,6 +1204,7 @@ impl EventHandle {
             moves: unbounded_channel().0,
             layered: Arc::default(),
             background: BackgroundTasks::default(),
+            floats: Floats::headless(),
         }
     }
 
@@ -1601,6 +1617,7 @@ mod tests {
             moves: unbounded_channel().0,
             layered: Arc::default(),
             background: BackgroundTasks::default(),
+            floats: Floats::headless(),
         };
         handle.run_command(
             Arc::from("myplugin"),

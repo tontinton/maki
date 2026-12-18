@@ -12,11 +12,11 @@ use maki_agent::{AgentEvent, EventSender, SpanStyle};
 use maki_config::ToolOutputLines;
 use maki_highlight::highlight_code;
 use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
-use maki_lua::{PluginHost, RestoreReason, Split, UiAction, WinCommand};
+use maki_lua::{OpenedFloat, PluginHost, RestoreReason, Split, UiAction, WinCommand};
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
 use test_case::test_case;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const BASH_SRC: &str = include_str!("../../plugins/bash/init.lua");
 const FILE_TOOL_NOTE: &str = "[Use dedicated tools for files, not bash: the read tool instead of cat. The command still ran.]";
@@ -621,8 +621,8 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
     let mut ui = host.take_ui_action_rx().unwrap();
     let mut cmd_rx = loop {
         match ui.try_recv() {
-            Ok(UiAction::OpenWin { config, cmd_rx, .. }) if config.split == Split::Panel => {
-                break cmd_rx;
+            Ok(UiAction::OpenFloat(opened)) if opened.config.split == Split::Panel => {
+                break opened.commands;
             }
             Ok(_) => {}
             Err(_) => panic!("the toggle never had a panel to hide"),
@@ -665,9 +665,9 @@ fn todo_load_restore_leaves_the_panel_closed() {
     host.load_source("barrier", "").unwrap();
 
     let mut ui = host.take_ui_action_rx().unwrap();
-    let opened = iter::from_fn(|| ui.try_recv().ok()).any(
-        |action| matches!(action, UiAction::OpenWin { config, .. } if config.split == Split::Panel),
-    );
+    let opened = floats_opened(&mut ui)
+        .iter()
+        .any(|float| float.config.split == Split::Panel);
     assert!(!opened, "a load restore must not refill the panel");
 }
 
@@ -690,15 +690,22 @@ fn todo_panel_opens_in_the_tab_of_each_writing_session() {
     }
 
     let mut ui = host.take_ui_action_rx().unwrap();
-    let owners: Vec<_> = iter::from_fn(|| ui.try_recv().ok())
-        .filter_map(|action| match action {
-            UiAction::OpenWin {
-                session, config, ..
-            } if config.split == Split::Panel => Some(session),
-            _ => None,
-        })
+    let owners: Vec<_> = floats_opened(&mut ui)
+        .into_iter()
+        .filter(|float| float.config.split == Split::Panel)
+        .map(|float| float.session)
         .collect();
     assert_eq!(owners, sessions.map(Some));
+}
+
+/// The floats queued on {ui} for the in-process UI to open.
+fn floats_opened(ui: &mut UnboundedReceiver<UiAction>) -> Vec<OpenedFloat> {
+    iter::from_fn(|| ui.try_recv().ok())
+        .filter_map(|action| match action {
+            UiAction::OpenFloat(opened) => Some(*opened),
+            _ => None,
+        })
+        .collect()
 }
 
 const WHICH_TASK_SRC: &str = r#"

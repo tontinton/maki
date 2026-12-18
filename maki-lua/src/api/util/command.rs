@@ -8,19 +8,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::SessionExport;
-use maki_agent::{Envelope, SharedBuf, SubagentInfo, TaskEnd, Transcript};
+use maki_agent::{Envelope, SubagentInfo, TaskEnd, Transcript};
+use maki_protocol::Viewport;
 use maki_storage::id::MakiId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
+use serde::de::DeserializeOwned;
 use strum::{EnumString, VariantNames};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
 
+use crate::api::ui::calls::{self, CallReply, PendingCall};
+use crate::api::ui::float::OpenedFloat;
 use crate::api::ui::marks::Mark;
+use crate::api::ui::wire::{Routed, UiTarget};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::key::Key;
 use crate::plugin_permissions::{Permission, PluginReach};
+use crate::runtime::Lineage;
 
 pub const NO_UI_ERR: &str = "no interactive UI attached";
 pub(crate) const UI_DROPPED_ERR: &str = "ui event loop dropped the request";
@@ -731,13 +735,7 @@ pub type UiReply = Result<serde_json::Value, String>;
 
 /// Viewport of the focused chat transcript, zero-based like the rest of the
 /// UI; `maki.fn.winsaveview` is what puts it in Vim's 1-based shape.
-/// `auto_scroll` is true while the transcript follows streaming output.
-pub struct WinView {
-    pub scroll_top: u32,
-    pub line_count: u32,
-    pub height: u16,
-    pub auto_scroll: bool,
-}
+pub type WinView = Viewport;
 
 /// Lua sees these through `maki.ui.action` as the snake_case variant
 /// names, so renaming a variant breaks user configs.
@@ -804,25 +802,25 @@ impl BuiltinAction {
     }
 }
 
+/// What the plugin host asks of the in-process UI. Plugin UI travels in its
+/// wire shape. The in-process float client folds float requests as the host
+/// makes them and hands the event loop each window it opens, and the rest
+/// comes as [`UiAction::Ui`]. The other variants are host requests the TUI
+/// answers until the host owns sessions (WP14). Every answer goes back by
+/// call id through a [`CallReply`].
 pub enum UiAction {
-    OpenWin {
-        /// `None` opens it in the focused tab.
-        session: Option<MakiId>,
-        buf: Arc<SharedBuf>,
-        config: FloatConfig,
-        focus: bool,
-        event_tx: UnboundedSender<WinEvent>,
-        cmd_rx: UnboundedReceiver<WinCommand>,
-    },
+    Ui(Box<Routed>),
+    /// A plugin window to put in the tab of its session.
+    OpenFloat(Box<OpenedFloat>),
     Flash(String),
     SetWindowTitle(String),
     OpenEditor {
         path: PathBuf,
-        reply_tx: oneshot::Sender<i32>,
+        reply_tx: CallReply<i32>,
     },
     Session {
         req: SessionRequest,
-        reply_tx: oneshot::Sender<UiReply>,
+        reply_tx: CallReply<UiReply>,
     },
     /// `maki.session.export` and `messages`: a live tab answers from memory,
     /// unsaved messages included, any other id from disk. Typed rather than
@@ -830,32 +828,32 @@ pub enum UiAction {
     /// thread copies them.
     ExportSession {
         id: MakiId,
-        reply_tx: oneshot::Sender<Result<SessionExport, String>>,
+        reply_tx: CallReply<Result<SessionExport, String>>,
     },
     Model {
         req: ModelRequest,
-        reply_tx: oneshot::Sender<UiReply>,
+        reply_tx: CallReply<UiReply>,
     },
     /// Usage from the focused session's live provider, the same instance
     /// `/usage` reads, so key rotation and retries are already accounted for.
     ProviderUsage {
         slug: String,
-        reply_tx: oneshot::Sender<UiReply>,
+        reply_tx: CallReply<UiReply>,
     },
     Plan {
         req: PlanRequest,
-        reply_tx: oneshot::Sender<UiReply>,
+        reply_tx: CallReply<UiReply>,
     },
     Input {
         req: InputRequest,
-        reply_tx: oneshot::Sender<UiReply>,
+        reply_tx: CallReply<UiReply>,
     },
     Task {
         req: TaskRequest,
-        reply_tx: oneshot::Sender<UiReply>,
+        reply_tx: CallReply<UiReply>,
     },
     WinSaveView {
-        reply_tx: oneshot::Sender<WinView>,
+        reply_tx: CallReply<WinView>,
     },
     WinRestView {
         scroll_top: u32,
@@ -865,7 +863,7 @@ pub enum UiAction {
     Builtin {
         action: BuiltinAction,
         caller: PluginReach,
-        reply_tx: oneshot::Sender<bool>,
+        reply_tx: CallReply<bool>,
     },
     /// The handler of the keystroke with this ticket id returned. It comes
     /// after everything the handler asked of the UI, so the keys typed after
@@ -887,7 +885,7 @@ pub enum UiAction {
         /// Checked on the UI side, since only the UI knows what each command
         /// can reach.
         caller: PluginReach,
-        reply_tx: oneshot::Sender<Result<(), String>>,
+        reply_tx: CallReply<Result<(), String>>,
     },
     /// An event from a subagent session a plugin opened on a chat session,
     /// which shows it as a task. A tab keeps its channels across `/new`, so
@@ -975,23 +973,51 @@ pub(crate) async fn as_plugin_load<F: Future>(load: F) -> F::Output {
     .await
 }
 
-/// Send an action carrying a reply channel and await the answer. Only
-/// works from a callback: the loop drains `UiAction` between frames, so a
-/// call from a plugin's top level fails, see [`as_plugin_load`].
+/// Send an action carrying a reply and await the answer. Only works from a
+/// callback: the loop drains `UiAction` between frames, so a call from a
+/// plugin's top level fails, see [`as_plugin_load`].
 ///
 /// No deadline on purpose: the loop legitimately stops answering for a long
-/// time (`open_editor` holds it for as long as the editor is up). Teardown
-/// detaches the UI instead, which fails the send outright.
-pub(crate) async fn ui_roundtrip<T>(
+/// time (`open_editor` holds it for as long as the editor is up). The call
+/// ends when the client answers or refuses, when teardown detaches the UI
+/// (which fails the send outright), or when the caller is cancelled, which
+/// withdraws the call and tells the client.
+///
+/// The call goes to the client the running task serves, and only that
+/// client's answer counts.
+pub(crate) async fn ui_roundtrip<T: DeserializeOwned + Send + 'static>(
+    lua: &Lua,
     tx: Option<&UnboundedSender<UiAction>>,
-    action: impl FnOnce(oneshot::Sender<T>) -> UiAction,
+    action: impl FnOnce(CallReply<T>) -> UiAction,
+) -> Result<T, &'static str> {
+    roundtrip(lua, tx, calls::open, action).await
+}
+
+/// [`ui_roundtrip`] for an answer only the in-process UI gives, too big to
+/// copy through JSON.
+pub(crate) async fn ui_local_roundtrip<T: Send + 'static>(
+    lua: &Lua,
+    tx: Option<&UnboundedSender<UiAction>>,
+    action: impl FnOnce(CallReply<T>) -> UiAction,
+) -> Result<T, &'static str> {
+    roundtrip(lua, tx, calls::open_local, action).await
+}
+
+type OpenCall<T> =
+    fn(UiTarget, Option<UnboundedSender<UiAction>>) -> (CallReply<T>, PendingCall<T>);
+
+async fn roundtrip<T: Send + 'static>(
+    lua: &Lua,
+    tx: Option<&UnboundedSender<UiAction>>,
+    open: OpenCall<T>,
+    action: impl FnOnce(CallReply<T>) -> UiAction,
 ) -> Result<T, &'static str> {
     if PLUGIN_LOADING.get() {
         return Err(PLUGIN_LOADING_ERR);
     }
-    let (reply_tx, reply_rx) = oneshot::channel();
-    ui_send(tx, action(reply_tx))?;
-    reply_rx.await.map_err(|_| UI_DROPPED_ERR)
+    let (reply, pending) = open(UiTarget::of(&Lineage::current(lua)), tx.cloned());
+    ui_send(tx, action(reply))?;
+    pending.await
 }
 
 /// `ui_roundtrip` for JSON replies, shaped into the `(value, err)` pair Lua
@@ -1000,15 +1026,17 @@ pub(crate) async fn ui_roundtrip<T>(
 pub(crate) async fn ui_json_roundtrip(
     lua: &Lua,
     tx: Option<&UnboundedSender<UiAction>>,
-    action: impl FnOnce(oneshot::Sender<UiReply>) -> UiAction,
+    action: impl FnOnce(CallReply<UiReply>) -> UiAction,
 ) -> LuaResult<Pair<Value>> {
-    let reply = try_pair!(ui_roundtrip(tx, action).await);
+    let reply = try_pair!(ui_roundtrip(lua, tx, action).await);
     let value = try_pair!(reply);
     Ok((Some(json_to_lua(lua, &value)?), None))
 }
 
 #[cfg(test)]
 mod tests {
+    use maki_protocol::UiRequest;
+
     use super::*;
     use crate::plugin_permissions::PluginPermissions;
     use futures::FutureExt;
@@ -1084,10 +1112,14 @@ mod tests {
     /// keeps a roundtrip from parking on a reply nobody is left to send.
     #[tokio::test]
     async fn ui_roundtrip_fails_once_the_loop_closed_the_channel() {
+        let lua = Lua::new();
         let (tx, mut rx) = unbounded_channel();
         rx.close();
 
-        let refused = ui_roundtrip(Some(&tx), |reply_tx| UiAction::WinSaveView { reply_tx }).await;
+        let refused = ui_roundtrip(&lua, Some(&tx), |reply_tx| UiAction::WinSaveView {
+            reply_tx,
+        })
+        .await;
 
         assert_eq!(refused.err(), Some(NO_UI_ERR));
         assert!(!ui_reachable(Some(&tx)));
@@ -1096,19 +1128,24 @@ mod tests {
     /// The load is refused, while a task that runs as the load waits is not.
     #[tokio::test]
     async fn only_the_plugin_load_itself_is_refused_a_roundtrip() {
+        let lua = Lua::new();
         let (tx, mut rx) = unbounded_channel();
         let (resume_tx, mut resume_rx) = unbounded_channel::<()>();
 
         let (in_load, beside_load) = tokio::join!(
             as_plugin_load(async {
-                let refused =
-                    ui_roundtrip(Some(&tx), |reply_tx| UiAction::WinSaveView { reply_tx }).await;
+                let refused = ui_roundtrip(&lua, Some(&tx), |reply_tx| UiAction::WinSaveView {
+                    reply_tx,
+                })
+                .await;
                 resume_rx.recv().await;
                 refused
             }),
             async {
-                let sent = ui_roundtrip(Some(&tx), |reply_tx| UiAction::WinSaveView { reply_tx })
-                    .now_or_never();
+                let sent = ui_roundtrip(&lua, Some(&tx), |reply_tx| UiAction::WinSaveView {
+                    reply_tx,
+                })
+                .now_or_never();
                 resume_tx.send(()).ok();
                 sent
             },
@@ -1117,7 +1154,46 @@ mod tests {
         assert_eq!(in_load.err(), Some(PLUGIN_LOADING_ERR));
         assert!(beside_load.is_none(), "still waiting for the UI's answer");
         assert!(matches!(rx.try_recv(), Ok(UiAction::WinSaveView { .. })));
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(UiAction::Ui(routed))
+                    if matches!(routed.request, UiRequest::Cancel { .. })
+            ),
+            "the call dropped unanswered is withdrawn"
+        );
         assert!(rx.is_empty(), "the refused call never reached the UI");
+    }
+
+    /// A remote client answers with `UiEvent::Reply`, naming the call the
+    /// request carried.
+    #[tokio::test]
+    async fn a_roundtrip_is_answered_by_call_id() {
+        let lua = Lua::new();
+        let (tx, mut rx) = unbounded_channel();
+        let view = WinView {
+            scroll_top: 3,
+            line_count: 40,
+            height: 10,
+            auto_scroll: true,
+        };
+        let answered = view.clone();
+
+        let (saved, ()) = tokio::join!(
+            ui_roundtrip(&lua, Some(&tx), |reply_tx| UiAction::WinSaveView {
+                reply_tx
+            }),
+            async {
+                let Some(UiAction::WinSaveView { reply_tx }) = rx.recv().await else {
+                    panic!("expected the save request");
+                };
+                let wire = serde_json::to_value(&answered).unwrap();
+                assert!(calls::answer(reply_tx.call(), None, wire));
+                drop(reply_tx);
+            },
+        );
+
+        assert_eq!(saved, Ok(view));
     }
 
     #[test_case(Dimension::Abs(42), 200 => 42 ; "abs_ignores_total")]

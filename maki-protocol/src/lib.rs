@@ -33,7 +33,7 @@ pub use event::{
 };
 pub use ids::{
     AskId, BtwId, BufId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId,
-    SubscriptionId, ToolCallId,
+    SubscriptionId, ToolCallId, WinId,
 };
 pub use session::{
     ApiError, Attendance, BackgroundMode, ClientInfo, CommandAck, EventStream, ExcludedTools,
@@ -41,7 +41,11 @@ pub use session::{
     SessionApi, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscriber,
     Subscription, TokenUsage, feature,
 };
-pub use ui::{UiEvent, UiRequest, UiSupport};
+pub use ui::{
+    FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint, KeyHint,
+    Keymap, PluginCommand, Segment, SpanColor, SpanStyle, StyledLine, StyledSpan, TitlePos,
+    UiCallId, UiEvent, UiRequest, UiSupport, Viewport,
+};
 pub use view::{
     CallState, Chunk, ContextFill, Encoder, PendingAsk, RunEnd, RunRecord, SessionView,
     StreamingMessage, Subagent, ThreadView,
@@ -86,6 +90,10 @@ mod tests {
     const CLIENT_NAME: &str = "maki";
     const CLIENT_VERSION: &str = "0.8.0";
     const PROMPT_TAG: &str = "prompt";
+    const KEY: &str = "<C-n>";
+    const MODE: &str = "n";
+    const STYLE: &str = "keyword";
+    const COMMAND: &str = "/notify";
     const ONE_UNKNOWN: &str = "every open enum has exactly one `unknown` variant";
 
     trait Examples: Serialize + DeserializeOwned + PartialEq + Debug + VariantNames {
@@ -228,6 +236,46 @@ mod tests {
         }
     }
 
+    fn key_hint() -> KeyHint {
+        KeyHint {
+            key: KEY.into(),
+            label: TEXT.into(),
+        }
+    }
+
+    fn styled_line() -> StyledLine {
+        StyledLine {
+            spans: vec![StyledSpan {
+                text: TEXT.into(),
+                style: SpanStyle::Named { name: STYLE.into() },
+            }],
+        }
+    }
+
+    fn float_options() -> FloatOptions {
+        FloatOptions {
+            width: FloatSize::Percent { n: 60 },
+            height: FloatSize::Cells { n: 10 },
+            row: Some(-1),
+            col: None,
+            anchor: FloatAnchor::InputCaret,
+            border: FloatBorder::Rounded,
+            title: TEXT.into(),
+            title_pos: TitlePos::Center,
+            footer: vec![key_hint()],
+            zindex: 50,
+            cursor_line: true,
+            reserved_top: 1,
+            reserved_bottom: 0,
+            split: FloatSplit::Panel,
+            order: 50,
+            visible: true,
+            needs_input: false,
+            stack: true,
+            keys: vec![KEY.into()],
+        }
+    }
+
     fn subscriber() -> Subscriber {
         Subscriber {
             attendance: Attendance::AutoAllow,
@@ -333,8 +381,109 @@ mod tests {
             ],
             TrustAnswer as "trust_answer" => [TrustAnswer::Trust, TrustAnswer::NotNow, TrustAnswer::Never],
             AskResolver as "ask_resolver" => [AskResolver::Answered, AskResolver::Timeout, AskResolver::Withdrawn],
-            UiRequest as "ui_request" => [UiRequest::Flash { text: TEXT.into() }],
-            UiEvent as "ui_event" => [UiEvent::Closed { buf: BufId(1) }],
+            UiRequest as "ui_request" => [
+                UiRequest::Flash { text: TEXT.into() },
+                UiRequest::SetTitle { title: TEXT.into() },
+                UiRequest::FloatOpen {
+                    win: WinId(3),
+                    buf: BufId(1),
+                    session: Some(session()),
+                    focus: true,
+                    options: float_options(),
+                    lines: vec![styled_line()],
+                },
+                UiRequest::BufLines { buf: BufId(1), start: 1, end: 2, lines: vec![styled_line()] },
+                UiRequest::FloatPatch {
+                    win: WinId(3),
+                    patch: FloatPatch { title: Some(TEXT.into()), visible: Some(false), ..FloatPatch::default() },
+                },
+                UiRequest::FloatCursor { win: WinId(3), row: 3 },
+                UiRequest::FloatClose { win: WinId(3) },
+                UiRequest::KeyReturned { win: WinId(3), key: KEY.into() },
+                UiRequest::Hints {
+                    hints: vec![Hint { plugin: PLUGIN.into(), session: Some(session()), keys: vec![key_hint()] }],
+                    segments: vec![Segment {
+                        plugin: PLUGIN.into(),
+                        id: TEXT.into(),
+                        session: None,
+                        text: TEXT.into(),
+                        style: STYLE.into(),
+                    }],
+                },
+                UiRequest::Commands {
+                    commands: vec![PluginCommand {
+                        name: COMMAND.into(),
+                        description: TEXT.into(),
+                        plugin: PLUGIN.into(),
+                        max_args: 1,
+                    }],
+                },
+                UiRequest::Keymaps {
+                    keymaps: vec![Keymap {
+                        id: 4,
+                        key: KEY.into(),
+                        mode: MODE.into(),
+                        buf: Some(BufId(1)),
+                        plugin: PLUGIN.into(),
+                        desc: TEXT.into(),
+                    }],
+                },
+                UiRequest::OpenEditor { call: UiCallId(2), path: PATH.into() },
+                UiRequest::SaveView { call: UiCallId(2) },
+                UiRequest::RestoreView { scroll_top: 10 },
+                UiRequest::Cancel { call: UiCallId(2) },
+            ],
+            UiEvent as "ui_event" => [
+                UiEvent::Closed { win: WinId(3) },
+                UiEvent::Key { win: WinId(3), key: KEY.into() },
+                UiEvent::Resize { win: WinId(3), width: 80, height: 24 },
+                UiEvent::Paste { win: WinId(3), text: TEXT.into() },
+                UiEvent::Keybind { ticket: 9, keymap: 4 },
+                UiEvent::Reply { call: UiCallId(2), value: json!(0) },
+                UiEvent::Dropped { call: UiCallId(2) },
+            ],
+            FloatSize as "float_size" => [FloatSize::Cells { n: 40 }, FloatSize::Percent { n: 60 }],
+            FloatAnchor as "float_anchor" => [
+                FloatAnchor::Nw,
+                FloatAnchor::Ne,
+                FloatAnchor::Sw,
+                FloatAnchor::Se,
+                FloatAnchor::InputCaret,
+            ],
+            FloatBorder as "float_border" => [
+                FloatBorder::None,
+                FloatBorder::Single,
+                FloatBorder::Double,
+                FloatBorder::Rounded,
+            ],
+            FloatSplit as "float_split" => [
+                FloatSplit::None,
+                FloatSplit::Above,
+                FloatSplit::Below,
+                FloatSplit::Left,
+                FloatSplit::Right,
+                FloatSplit::Panel,
+            ],
+            TitlePos as "title_pos" => [TitlePos::Left, TitlePos::Center, TitlePos::Right],
+            SpanStyle as "span_style" => [
+                SpanStyle::Default,
+                SpanStyle::Named { name: STYLE.into() },
+                SpanStyle::Inline {
+                    fg: Some(SpanColor::Rgb { r: 255, g: 0, b: 0 }),
+                    bg: None,
+                    bold: true,
+                    italic: false,
+                    underline: false,
+                    dim: false,
+                    strikethrough: false,
+                    reversed: false,
+                },
+            ],
+            SpanColor as "span_color" => [
+                SpanColor::Rgb { r: 255, g: 0, b: 0 },
+                SpanColor::Ansi { index: 4 },
+                SpanColor::Terminal,
+            ],
             Command as "command" => [
                 Command::Prompt { input: input() },
                 Command::QueueRemove { item: item() },
@@ -354,7 +503,7 @@ mod tests {
                 Command::Shell { command: TEXT.into() },
                 Command::Reload,
                 Command::McpToggle { server: PLUGIN.into(), enabled: false },
-                Command::Ui { event: UiEvent::Closed { buf: BufId(1) } },
+                Command::Ui { event: UiEvent::Closed { win: WinId(3) } },
             ],
             ImageMediaType as "image_media_type" => [
                 ImageMediaType::Png,
@@ -635,6 +784,7 @@ mod tests {
                 rebind: Some(subscription()),
             },
             ListFilter => ListFilter { cwd: Some(CWD.into()), live_only: true },
+            Viewport => Viewport { scroll_top: 10, line_count: 200, height: 40, auto_scroll: false },
             SessionSummary => SessionSummary {
                 id: session(),
                 cwd: CWD.into(),

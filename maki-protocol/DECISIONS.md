@@ -445,3 +445,58 @@ tell a lost answer race from a bad cursor without parsing text.
   `EndInput`, cancelling a run, an item or all, and answering.
 - `RejectCode` is a bare string enum and stays one (decision 19). Details go in
   `message`.
+
+## 23. Plugin UI is data the host owns
+
+**Decision.** Plugin UI crosses as `UiRequest` (host to client) and `UiEvent` (client to
+host). Both are plain data, with no shared buffer, channel or callback.
+- **Windows over buffers**, as in neovim. A float is a window (`WinId`) showing a buffer
+  (`BufId`), and one buffer can show in several windows. `FloatOpen` carries the
+  buffer's lines. `BufLines` replaces a line range and changes the buffer in every
+  window showing it. `FloatPatch`, `FloatCursor` and `FloatClose` change one window.
+  Window ids are never reused, so a late `Closed` for an old window never closes a new
+  one on the same buffer.
+- **One order.** The host diffs a buffer against what it last sent, so streaming output
+  sends only the new lines, and line changes in a row coalesce into one `BufLines`. All
+  requests go out in the order the host made them, so lines a plugin changed go out
+  before any later request about a window showing them. `set_lines` then `set_cursor`
+  never lands the cursor on the old lines.
+- **Keys and closes.** A key a client sends to a window that has closed comes back as
+  `KeyReturned`, and the client handles it as if no window had taken it. The in-process
+  client folds the host's requests as they are made, so a plugin's close reaches its
+  window before the next key does.
+- **Session end.** A session that ends closes its floats on the host, for every client.
+- **Snapshots.** Lists a client reads (hints and segments, plugin commands, keymaps) are
+  full-replace snapshots the client folds (decision 11). The host keeps the last of
+  each, and sends it when a client attaches and again on each change.
+- **Calls.** A question to a client (`OpenEditor`, `SaveView`) names a `UiCallId`. The
+  client answers with `UiEvent::Reply { call, value }` or refuses with
+  `Dropped { call }`. The host keeps one pending entry per id, with the client it asked.
+  - An answer or refusal from another client is ignored, so one client cannot answer
+    another's question.
+  - A caller that stops waiting (its task is cancelled or collected) removes the entry
+    and sends `Cancel { call }` to that client, so a late answer is dropped.
+  - There is no deadline, because `$EDITOR` can rightly hold a call for minutes. A
+    client that detaches fails the calls it was asked (WP10).
+- **Keymaps.** A buffer-scoped keymap names the `BufId`, one per buffer however many
+  handles wrap it, and reaches every window showing that buffer. Float events name the
+  `WinId`. A key a client matches in the `Keymaps` snapshot goes back as
+  `Keybind { ticket, keymap }`, and the host resolves the id. A binding removed in
+  between takes the key and does nothing.
+- **Routing.** The host tags each request with the client that caused it
+  (`Lineage.client` in maki-lua), through a keystroke, a command or a reply.
+  - UI with a cause goes to that client only.
+  - UI with no cause (a spawned loop, a timer, a hook) goes to every subscriber.
+  - `BufLines` goes to every client with a window on the buffer.
+  - `FloatClose` and `Closed` always go to every subscriber.
+
+**Why.** A remote TUI cannot share an `Arc<SharedBuf>`, a `oneshot` or a Lua registry
+key. And a `oneshot` owned by Lua is a hold the Lua collector can drop at any time.
+
+**Consequences.**
+- Completion and pickers (WP11 budget): the input text a client sends carries its input
+  version as `seq`. A plugin answer planned against an older version is stale, and the
+  client drops it with no round trip.
+- Input rules, the input mode and cursor shape, and the host requests still left in
+  `maki_lua::UiAction` (session, model, plan, task) move to the wire in WP16 commit 2
+  and WP14.

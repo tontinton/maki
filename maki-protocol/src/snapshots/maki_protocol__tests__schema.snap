@@ -318,8 +318,8 @@ expression: catalog()
     },
     {
       "event": {
-        "buf": 1,
-        "type": "closed"
+        "type": "closed",
+        "win": 3
       },
       "type": "ui"
     }
@@ -400,6 +400,37 @@ expression: catalog()
     "shutdown",
     "replaced",
     "failed"
+  ],
+  "FloatAnchor": [
+    "nw",
+    "ne",
+    "sw",
+    "se",
+    "input_caret"
+  ],
+  "FloatBorder": [
+    "none",
+    "single",
+    "double",
+    "rounded"
+  ],
+  "FloatSize": [
+    {
+      "n": 40,
+      "type": "cells"
+    },
+    {
+      "n": 60,
+      "type": "percent"
+    }
+  ],
+  "FloatSplit": [
+    "none",
+    "above",
+    "below",
+    "left",
+    "right",
+    "panel"
   ],
   "ImageMediaType": [
     "image/png",
@@ -1017,6 +1048,46 @@ expression: catalog()
       "updated_at": 1700000000000
     }
   ],
+  "SpanColor": [
+    {
+      "b": 0,
+      "g": 0,
+      "r": 255,
+      "type": "rgb"
+    },
+    {
+      "index": 4,
+      "type": "ansi"
+    },
+    {
+      "type": "terminal"
+    }
+  ],
+  "SpanStyle": [
+    {
+      "type": "default"
+    },
+    {
+      "name": "keyword",
+      "type": "named"
+    },
+    {
+      "bg": null,
+      "bold": true,
+      "dim": false,
+      "fg": {
+        "b": 0,
+        "g": 0,
+        "r": 255,
+        "type": "rgb"
+      },
+      "italic": false,
+      "reversed": false,
+      "strikethrough": false,
+      "type": "inline",
+      "underline": false
+    }
+  ],
   "SteerKind": [
     "message_rewritten",
     "message_dropped",
@@ -1080,6 +1151,11 @@ expression: catalog()
     "failed",
     "cancelled",
     "lost"
+  ],
+  "TitlePos": [
+    "left",
+    "center",
+    "right"
   ],
   "ToolBodyPatch": [
     {
@@ -1180,14 +1256,216 @@ expression: catalog()
   ],
   "UiEvent": [
     {
-      "buf": 1,
-      "type": "closed"
+      "type": "closed",
+      "win": 3
+    },
+    {
+      "key": "<C-n>",
+      "type": "key",
+      "win": 3
+    },
+    {
+      "height": 24,
+      "type": "resize",
+      "width": 80,
+      "win": 3
+    },
+    {
+      "text": "hello",
+      "type": "paste",
+      "win": 3
+    },
+    {
+      "keymap": 4,
+      "ticket": 9,
+      "type": "keybind"
+    },
+    {
+      "call": 2,
+      "type": "reply",
+      "value": 0
+    },
+    {
+      "call": 2,
+      "type": "dropped"
     }
   ],
   "UiRequest": [
     {
       "text": "hello",
       "type": "flash"
+    },
+    {
+      "title": "hello",
+      "type": "set_title"
+    },
+    {
+      "buf": 1,
+      "focus": true,
+      "lines": [
+        {
+          "spans": [
+            {
+              "style": {
+                "name": "keyword",
+                "type": "named"
+              },
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "options": {
+        "anchor": "input_caret",
+        "border": "rounded",
+        "col": null,
+        "cursor_line": true,
+        "footer": [
+          {
+            "key": "<C-n>",
+            "label": "hello"
+          }
+        ],
+        "height": {
+          "n": 10,
+          "type": "cells"
+        },
+        "keys": [
+          "<C-n>"
+        ],
+        "needs_input": false,
+        "order": 50,
+        "reserved_bottom": 0,
+        "reserved_top": 1,
+        "row": -1,
+        "split": "panel",
+        "stack": true,
+        "title": "hello",
+        "title_pos": "center",
+        "visible": true,
+        "width": {
+          "n": 60,
+          "type": "percent"
+        },
+        "zindex": 50
+      },
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "type": "float_open",
+      "win": 3
+    },
+    {
+      "buf": 1,
+      "end": 2,
+      "lines": [
+        {
+          "spans": [
+            {
+              "style": {
+                "name": "keyword",
+                "type": "named"
+              },
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "start": 1,
+      "type": "buf_lines"
+    },
+    {
+      "patch": {
+        "title": "hello",
+        "visible": false
+      },
+      "type": "float_patch",
+      "win": 3
+    },
+    {
+      "row": 3,
+      "type": "float_cursor",
+      "win": 3
+    },
+    {
+      "type": "float_close",
+      "win": 3
+    },
+    {
+      "key": "<C-n>",
+      "type": "key_returned",
+      "win": 3
+    },
+    {
+      "hints": [
+        {
+          "keys": [
+            {
+              "key": "<C-n>",
+              "label": "hello"
+            }
+          ],
+          "plugin": "notify",
+          "session": "3n1JkqdKt4wRBXkNUyC5Ev"
+        }
+      ],
+      "segments": [
+        {
+          "id": "hello",
+          "plugin": "notify",
+          "session": null,
+          "style": "keyword",
+          "text": "hello"
+        }
+      ],
+      "type": "hints"
+    },
+    {
+      "commands": [
+        {
+          "description": "hello",
+          "max_args": 1,
+          "name": "/notify",
+          "plugin": "notify"
+        }
+      ],
+      "type": "commands"
+    },
+    {
+      "keymaps": [
+        {
+          "buf": 1,
+          "desc": "hello",
+          "id": 4,
+          "key": "<C-n>",
+          "mode": "n",
+          "plugin": "notify"
+        }
+      ],
+      "type": "keymaps"
+    },
+    {
+      "call": 2,
+      "path": "/work/src/main.rs",
+      "type": "open_editor"
+    },
+    {
+      "call": 2,
+      "type": "save_view"
+    },
+    {
+      "scroll_top": 10,
+      "type": "restore_view"
+    },
+    {
+      "call": 2,
+      "type": "cancel"
+    }
+  ],
+  "Viewport": [
+    {
+      "auto_scroll": false,
+      "height": 40,
+      "line_count": 200,
+      "scroll_top": 10
     }
   ]
 }

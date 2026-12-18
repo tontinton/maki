@@ -26,7 +26,8 @@ use tokio::task::{spawn_blocking, yield_now};
 
 use crate::api::image::LuaImage;
 use crate::api::util::command::{
-    NO_UI_ERR, SessionRequest, UiAction, ui_json_roundtrip, ui_reachable, ui_roundtrip,
+    NO_UI_ERR, SessionRequest, UiAction, ui_json_roundtrip, ui_local_roundtrip, ui_reachable,
+    ui_roundtrip,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, json_to_lua_exact, lua_to_json};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
@@ -321,7 +322,7 @@ async fn read(
     let reply = match hosted_snapshot(&lua, session) {
         Some(reply) => reply,
         None => {
-            let asked = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::Session {
+            let asked = ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Session {
                 req: SessionRequest::Read {
                     id: session.map(|session| session.to_string()),
                 },
@@ -348,7 +349,7 @@ async fn focused_session(
     let snapshot = match hosted_snapshot(lua, None) {
         Some(snapshot) => snapshot?,
         None => {
-            ui_roundtrip(tx, |reply_tx| UiAction::Session {
+            ui_roundtrip(lua, tx, |reply_tx| UiAction::Session {
                 req: SessionRequest::Current,
                 reply_tx,
             })
@@ -385,7 +386,9 @@ async fn session_export(
     tx: Option<&UnboundedSender<UiAction>>,
     id: MakiId,
 ) -> Result<SessionExport, String> {
-    match ui_roundtrip(tx, |reply_tx| UiAction::ExportSession { id, reply_tx }).await {
+    let asked =
+        ui_local_roundtrip(lua, tx, |reply_tx| UiAction::ExportSession { id, reply_tx }).await;
+    match asked {
         Ok(reply) => return reply,
         Err(e) if e != NO_UI_ERR => return Err(e.to_owned()),
         Err(_) => {}

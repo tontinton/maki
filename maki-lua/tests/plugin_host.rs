@@ -9441,10 +9441,11 @@ mod session_owned_ui {
     const UNKNOWN_HINT_OPT_ERR: &str = "\"sesion\"";
 
     const SRC: &str = r#"
+    local wins = {}
     local function open(opts)
         opts = opts or {}
         opts.focus = false
-        maki.ui.open_win(maki.ui.buf({ scratch = true }), opts)
+        table.insert(wins, maki.ui.open_win(maki.ui.buf({ scratch = true }), opts))
     end
 
     maki.api.register_tool({
@@ -9499,15 +9500,20 @@ mod session_owned_ui {
     }
 
     /// Waits, since a `maki.async.run` window opens after the call returns.
-    fn opened_in(host: &mut PluginHost) -> Option<MakiId> {
-        let mut rx = host.take_ui_action_rx().unwrap();
+    /// {ui} is the in-process client: dropping it detaches the client and
+    /// every window with it.
+    fn opened_float(ui: &mut UnboundedReceiver<maki_lua::UiAction>) -> maki_lua::OpenedFloat {
         loop {
-            if let maki_lua::UiAction::OpenWin { session, .. } =
-                wait_next(&mut rx, OPEN_WIN_TIMEOUT).expect(NO_OPEN_WIN)
+            if let maki_lua::UiAction::OpenFloat(opened) =
+                wait_next(ui, OPEN_WIN_TIMEOUT).expect(NO_OPEN_WIN)
             {
-                return session;
+                return *opened;
             }
         }
+    }
+
+    fn opened_in(host: &mut PluginHost) -> Option<MakiId> {
+        opened_float(&mut host.take_ui_action_rx().unwrap()).session
     }
 
     fn hint_owners(host: &PluginHost) -> Vec<Option<MakiId>> {
@@ -9593,6 +9599,26 @@ mod session_owned_ui {
         end_session(&host, ended, SessionEndReason::Delete);
 
         assert_eq!(hint_owners(&host), [None, Some(kept)]);
+    }
+
+    /// A remote client keeps a window until the host closes it, so the end
+    /// of its session must close it on the host, even with the plugin
+    /// still holding its handle.
+    #[test]
+    fn ending_a_session_closes_its_windows() {
+        let (reg, mut host) = host();
+        let ended = MakiId::generate();
+        exec_with_ctx(&reg, OPEN_TOOL, for_session(ended), &ctx_in(ended)).unwrap();
+        let mut ui = host.take_ui_action_rx().unwrap();
+        let mut opened = opened_float(&mut ui);
+        assert!(opened.commands.try_recv().is_err(), "the window is up");
+
+        end_session(&host, ended, SessionEndReason::Delete);
+
+        assert!(matches!(
+            opened.commands.try_recv(),
+            Ok(maki_lua::WinCommand::Close)
+        ));
     }
 }
 
