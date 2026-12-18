@@ -4,7 +4,7 @@
   },
   "script": [
     {
-      "body": "{\"plan_name\": \"vibe-code-free\", \"vibe_payg_enabled\": null}",
+      "body": "{\"plan_name\": \"FREE\", \"payg_enabled\": false, \"enterprise\": false, \"vibe_payg_enabled\": null}",
       "headers": {
         "content-type": "application/json"
       },
@@ -18,13 +18,26 @@
       },
       "path": "/v1/billing/budget",
       "status": 403
+    },
+    {
+      "body": "{\"error\": {\"message\": \"forbidden: missing see_org_inference_usage\"}}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/billing/spending-limits/me",
+      "status": 403
     }
   ],
   "expected": {
     "outcome": {
       "usage": {
-        "limits": [],
-        "plan": "vibe-code-free"
+        "limits": [
+          {
+            "detail": "disabled",
+            "label": "Pay-as-you-go"
+          }
+        ],
+        "plan": "FREE"
       }
     },
     "requests": [
@@ -39,6 +52,18 @@
         },
         "method": "GET",
         "path": "/v1/billing/budget"
+      },
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/billing/spending-limits/me"
       },
       {
         "body": "",

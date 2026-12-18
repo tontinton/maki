@@ -8,6 +8,7 @@ local MODELS_PATH = "/models"
 -- "no allowance to show", not an error.
 local SUBSCRIPTION_PATH = "/billing/subscription"
 local BUDGET_PATH = "/billing/budget"
+local SPENDING_LIMITS_PATH = "/billing/spending-limits/me"
 
 -- Rows whose cards publish an effort ladder wider than the provider default,
 -- as the API answers when asked: medium is refused outside Large 4, and the
@@ -35,10 +36,25 @@ local function plan_name(subscription)
   return type(name) == "string" and name or nil
 end
 
--- The monthly Vibe Code allowance. A budget of zero or less is no allowance,
--- and past 100% is billed instead of paused when pay-as-you-go is on.
+-- Shared helpers for reading optional string fields and formatting money.
+local function optional_string(value)
+  if type(value) == "string" then
+    return value
+  end
+  return nil
+end
+
+local function money(used, total, currency)
+  if currency then
+    return string.format("%.2f / %.2f %s", used, total, currency)
+  end
+  return string.format("%.2f / %.2f", used, total)
+end
+
+-- The monthly API allowance for studio keys. A budget of zero or less is no
+-- allowance, and past 100% is billed instead of paused when pay-as-you-go is on.
 local function budget_limit(budget)
-  local detail = budget and budget.vibe_budget
+  local detail = budget and budget.api_budget
   if type(detail) ~= "table" then
     return nil
   end
@@ -47,16 +63,145 @@ local function budget_limit(budget)
   if percentage == nil or initial == nil or initial <= 0 then
     return nil
   end
-  local reset = detail.reset_at
-  if reset ~= nil and type(reset) ~= "string" then
-    reset = nil
-  end
+  local reset = optional_string(detail.reset_at)
+  local currency = optional_string(detail.currency)
   local payg = detail.payg_enabled == true
+  local used = initial * percentage / 100
+  local detail_parts = { money(used, initial, currency) }
+  if payg then
+    table.insert(detail_parts, "PAYG on")
+  end
   return {
-    label = "Monthly Vibe Code allowance",
+    label = "Monthly API allowance",
     percentage = math.clamp(math.floor(percentage), 0, 100),
     reset_at = reset,
-    detail = payg and "past 100% is billed (PAYG)" or nil,
+    detail = table.concat(detail_parts, ", "),
+  }
+end
+
+local PERIOD_LABELS = {
+  minute = "Minute",
+  hour = "Hourly",
+  day = "Daily",
+  week = "Weekly",
+  month = "Monthly",
+  year = "Yearly",
+  none = "Total",
+}
+
+-- Spending limits from `/billing/spending-limits/me`. Each limit has a period
+-- (minute, hour, day, week, month, year, none), a period_count, and a product
+-- scope (api, all, ...). We show the ones that gate API access, from both the
+-- key's own limits and the owner's.
+local function spending_limit(lim, scope)
+  if type(lim) ~= "table" then
+    return nil
+  end
+  local amount = parse.as_f64(lim.amount)
+  local used = parse.as_f64(lim.used)
+  local period = optional_string(lim.period)
+  local product = optional_string(lim.product)
+  if amount == nil or amount <= 0 or used == nil or period == nil or product == nil then
+    return nil
+  end
+  if product ~= "api" and product ~= "all" then
+    return nil
+  end
+  local percentage = used / amount * 100
+  local currency = optional_string(lim.currency)
+  local reset = optional_string(lim.resets_at)
+  local period_count = parse.as_u32(lim.period_count) or 1
+  local base = PERIOD_LABELS[period] or period
+  local label
+  if period_count > 1 then
+    if period == "hour" then
+      label = string.format("Every %d hours", period_count)
+    elseif period == "day" then
+      label = string.format("Every %d days", period_count)
+    elseif period == "week" then
+      label = string.format("Every %d weeks", period_count)
+    elseif period == "month" then
+      label = string.format("Every %d months", period_count)
+    else
+      label = string.format("%s (every %d)", base, period_count)
+    end
+  else
+    label = base
+  end
+  label = string.format("%s API limit", label)
+  if scope then
+    label = string.format("%s %s", scope, label)
+  end
+  local detail = money(used, amount, currency)
+  if lim.reached == true then
+    detail = detail .. " (reached)"
+  end
+  return {
+    label = label,
+    percentage = math.clamp(math.floor(percentage), 0, 100),
+    reset_at = reset,
+    detail = detail,
+  }
+end
+
+local function spending_limits(limits_body)
+  local out = {}
+  if type(limits_body) ~= "table" then
+    return out
+  end
+
+  -- When an org or workspace cap blocks requests, show why first.
+  local blocked = limits_body.blocked
+  if type(blocked) == "table" then
+    local api_block = blocked.api
+    if type(api_block) == "table" then
+      local message = optional_string(api_block.message)
+      if message then
+        table.insert(out, { label = "API blocked", detail = message })
+      end
+    end
+  end
+
+  local function collect(limits, scope)
+    if type(limits) ~= "table" then
+      return
+    end
+    for _, lim in ipairs(limits) do
+      local entry = spending_limit(lim, scope)
+      if entry then
+        table.insert(out, entry)
+      end
+    end
+  end
+
+  -- The key's own limits.
+  if type(limits_body.api_keys) == "table" then
+    for _, key in ipairs(limits_body.api_keys) do
+      if type(key) == "table" then
+        collect(key.limits, "Key")
+      end
+    end
+  end
+  -- The owner's (account's) limits.
+  if type(limits_body.user) == "table" then
+    collect(limits_body.user.limits, "Account")
+  end
+  return out
+end
+
+-- PAYG status from the subscription response. Always shown when the field
+-- is present, even without a budget.
+local function payg_limit(subscription)
+  if type(subscription) ~= "table" then
+    return nil
+  end
+  local payg = subscription.payg_enabled
+  if type(payg) ~= "boolean" then
+    return nil
+  end
+  return {
+    label = "Pay-as-you-go",
+    detail = payg and "enabled" or "disabled",
   }
 end
 
@@ -127,7 +272,7 @@ maki.provider.register({
   context_window = 128000,
   aperture = { path_prefix = "/v1" },
   docs = {
-    features = "`/usage` shows the plan and the monthly Vibe Code allowance. The allowance shows only when the key has the `see_org_inference_usage` permission",
+    features = "`/usage` shows the plan, the monthly API allowance, and per-key spending limits. Budget and limits show only when the key has the `see_org_inference_usage` permission",
   },
   models = {
     {
@@ -217,11 +362,11 @@ maki.provider.register({
     return parse.models(body, parse_model)
   end,
 
-  -- The plan and the monthly Vibe Code allowance, read in one round trip:
-  -- neither needs the other's answer. A failed subscription is the hook's
-  -- error: the key is refused. The budget is optional, though: a key without
-  -- the usage permission, or a self-hosted platform without billing, answers
-  -- without it.
+  -- The plan, the monthly API allowance, and per-key spending limits, read in
+  -- one round trip. Neither needs another's answer. A failed subscription is
+  -- the hook's error: the key is refused. The budget and spending limits are
+  -- optional: a key without the usage permission, or a self-hosted platform
+  -- without billing, answers without them.
   fetch_usage = function(ctx)
     -- gather keeps only each child's first return value, so a child answers
     -- with a single table rather than a (body, err) pair.
@@ -234,18 +379,31 @@ maki.provider.register({
         local body, err = ctx.get_json(BUDGET_PATH)
         return { body = body, err = err }
       end,
+      function()
+        local body, err = ctx.get_json(SPENDING_LIMITS_PATH)
+        return { body = body, err = err }
+      end,
     })
     local function unwrap(result)
       return result.ok and result.value or { err = result.err }
     end
-    local subscription, budget = unwrap(results[1]), unwrap(results[2])
+    local subscription, budget, spending = unwrap(results[1]), unwrap(results[2]), unwrap(results[3])
     if subscription.err then
       return nil, subscription.err
     end
     local limits = {}
+    local payg = payg_limit(subscription.body)
+    if payg then
+      table.insert(limits, payg)
+    end
     if type(budget.body) == "table" then
       local limit = budget_limit(budget.body)
       if limit then
+        table.insert(limits, limit)
+      end
+    end
+    if type(spending.body) == "table" then
+      for _, limit in ipairs(spending_limits(spending.body)) do
         table.insert(limits, limit)
       end
     end
