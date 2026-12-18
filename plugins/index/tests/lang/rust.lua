@@ -127,6 +127,21 @@ case("rust_test_module_collapsed", function()
   lacks(out, { "it_works" })
 end)
 
+case("rust_test_range_covers_whole_module", function()
+  local src = "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n\n    #[test]\n    fn b() {}\n}\n"
+  has(idx(src, "rust"), { "tests: [4-10]" })
+end)
+
+case("rust_test_range_spans_every_test_block", function()
+  local src =
+    "fn main() {}\n\n#[cfg(test)]\nmod testing {\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n"
+  has(idx(src, "rust"), { "tests: [4-11]" })
+end)
+
+case("rust_single_line_test_range", function()
+  has(idx("#[test]\nfn a() {}\n", "rust"), { "tests: [2]" })
+end)
+
 case("rust_test_detection", function()
   local cases = {
     { src = "#[test]\nfn it_works() { assert!(true); }\n", test = true, name = "standalone_test" },
