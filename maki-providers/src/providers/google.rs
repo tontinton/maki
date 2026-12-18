@@ -208,7 +208,7 @@ impl Google {
         }
 
         let tool_decls = convert_tools(tools);
-        if !tool_defs_empty(&tool_decls) {
+        if !tool_decls.is_empty() {
             body["tools"] = json!([{"functionDeclarations": tool_decls}]);
         }
 
@@ -459,12 +459,6 @@ fn tool_parameters(tool: &Value) -> Option<Value> {
         .is_some_and(|props| !props.is_empty());
     has_properties.then(|| schema.clone())
 }
-
-fn tool_defs_empty(tool_decls: &[Value]) -> bool {
-    tool_decls.is_empty()
-}
-
-// --- SSE response types ---
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

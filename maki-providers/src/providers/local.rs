@@ -160,10 +160,10 @@ impl Provider for LocalEndpoint {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let auth = self.auth.lock().unwrap().clone();
+            let mut buf = String::new();
+            let system = super::with_prefix(&self.system_prefix, system, &mut buf);
 
             if matches!(self.protocol, Some(Protocol::OpenaiResponses)) {
-                let mut buf = String::new();
-                let system = super::with_prefix(&self.system_prefix, system, &mut buf);
                 let mut body = responses::build_body(
                     model,
                     messages,
@@ -186,8 +186,6 @@ impl Provider for LocalEndpoint {
                 .await;
             }
 
-            let mut buf = String::new();
-            let system = super::with_prefix(&self.system_prefix, system, &mut buf);
             let mut body =
                 self.compat
                     .build_body(model, messages, system, tools, opts.thinking, auth.top_p);
@@ -406,8 +404,6 @@ fn llamacpp_props_vision(props: &Value, mode: &ServerMode) -> Option<bool> {
         }
     }
 }
-
-// Ollama model discovery via POST /api/show
 
 #[derive(Deserialize)]
 struct OllamaModelsResponse {

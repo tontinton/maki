@@ -764,14 +764,11 @@ fn copilot_auth_from_resolved(auth: &super::ResolvedAuth) -> Result<CopilotAuth,
         .ok_or_else(|| AgentError::Config {
             message: "dynamic Copilot provider missing Bearer authorization header".into(),
         })?;
-
-    Ok(CopilotAuth {
-        token,
-        endpoint: auth
-            .base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_API_ENDPOINT.into()),
-    })
+    let endpoint = auth
+        .base_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_API_ENDPOINT.into());
+    Ok(CopilotAuth { token, endpoint })
 }
 
 fn messages_body(
