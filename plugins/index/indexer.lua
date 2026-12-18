@@ -1078,6 +1078,7 @@ local function default_extract(lang, source, root)
     else
       if is_test and is_test(child, source, attrs) then
         test_lines[#test_lines + 1] = line_start(child)
+        test_lines[#test_lines + 1] = line_end(child)
       else
         for i, entry in ipairs(extracted) do
           if entry.shows_attrs then
