@@ -476,6 +476,19 @@ pub enum ContentBlock {
     RedactedThinking {
         data: String,
     },
+    /// Reasoning a provider hands back only encrypted, with the id of the item
+    /// it came from. Only the codec of the provider that wrote it replays it;
+    /// every other provider gets nothing.
+    EncryptedReasoning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_id: Option<String>,
+        /// The spec of the model that wrote `data`. Only it can read the blob
+        /// back, so replaying it anywhere else wastes the item or gets it
+        /// rejected. `None` on data from before this field, never replayed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        data: String,
+    },
     ToolUse {
         id: String,
         name: String,

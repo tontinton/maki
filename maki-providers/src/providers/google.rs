@@ -359,7 +359,9 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                     }
                     parts.push(part);
                 }
-                ContentBlock::RedactedThinking { .. } | ContentBlock::Unknown(_) => {}
+                ContentBlock::RedactedThinking { .. }
+                | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::Unknown(_) => {}
                 ContentBlock::ToolUse {
                     id: _,
                     name,

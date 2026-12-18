@@ -317,7 +317,8 @@ fn is_replayable(block: &ContentBlock) -> bool {
     match block {
         ContentBlock::Text { text } => !text.trim().is_empty(),
         ContentBlock::Thinking { signature, .. } => signature.is_some(),
-        ContentBlock::Unknown(_) => false,
+        // Another provider's encrypted reasoning is unreadable here.
+        ContentBlock::EncryptedReasoning { .. } | ContentBlock::Unknown(_) => false,
         _ => true,
     }
 }
@@ -654,7 +655,7 @@ mod tests {
     };
     use crate::model::{FactSources, Model, ModelFamily, ModelPricing, ModelTier};
     use crate::providers::wire_fixture::{LOADED_TOOL, SYSTEM, deferred, tool_load_turn, tools};
-    use crate::{Message, ThinkingConfig};
+    use crate::{ContentBlock, Message, ThinkingConfig};
 
     const OBSERVATION_BODY: &str = "Background task find auth finished:\n\nok";
     const OBSERVATION_LINE: &str = "Background agent finished: find auth";
@@ -762,6 +763,33 @@ mod tests {
             encode(&[labelled], &json!([])),
             encode(&[plain], &json!([]))
         );
+    }
+
+    /// Another provider's encrypted reasoning is unreadable here, so it is
+    /// never sent to Claude, id included.
+    #[test]
+    fn encrypted_reasoning_never_reaches_the_wire() {
+        let message = Message {
+            role: crate::Role::Assistant,
+            content: vec![
+                ContentBlock::EncryptedReasoning {
+                    reasoning_id: Some("rs_1".into()),
+                    model: None,
+                    data: "rt1.0.opaque".into(),
+                },
+                ContentBlock::Text {
+                    text: "answer".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let body = encode(&[message], &json!([]));
+        let text = body.to_string();
+        assert!(!text.contains("rt1.0.opaque"), "{text}");
+        assert!(!text.contains("rs_1"), "{text}");
+        assert!(text.contains("answer"), "{text}");
+        assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1);
     }
 
     /// Cache breakpoints move every turn and the cache ignores them. Everything
