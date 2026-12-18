@@ -1,0 +1,657 @@
+---
+source: tests/golden/acp.rs
+expression: "sandbox.golden(&provider, run, Schemas::Digest)"
+---
+exit code: Some(0)
+
+--- transcript ---
+>> {
+  "jsonrpc": "2.0",
+  "id": 0,
+  "method": "initialize",
+  "params": {
+    "protocolVersion": 1,
+    "clientCapabilities": {
+      "fs": {
+        "readTextFile": false,
+        "writeTextFile": false
+      },
+      "terminal": false
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "id": 0,
+  "result": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": true,
+        "audio": false,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": false
+      },
+      "sessionCapabilities": {
+        "list": {},
+        "close": {}
+      },
+      "auth": {}
+    },
+    "authMethods": [],
+    "agentInfo": {
+      "name": "maki",
+      "version": "[VERSION]"
+    }
+  }
+}
+>> {
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "session/new",
+  "params": {
+    "cwd": "[CWD]",
+    "mcpServers": []
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "sessionId": "[SESSION_ID]",
+    "modes": {
+      "currentModeId": "build",
+      "availableModes": [
+        {
+          "id": "build",
+          "name": "Build"
+        },
+        {
+          "id": "plan",
+          "name": "Plan"
+        }
+      ]
+    },
+    "configOptions": [
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "anthropic/claude-sonnet-4-5",
+        "options": "[MODEL_SPECS]"
+      }
+    ]
+  }
+}
+>> {
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "prompt": [
+      {
+        "type": "text",
+        "text": "Rewrite notes.txt in my home"
+      }
+    ]
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "available_commands_update",
+      "availableCommands": [
+        {
+          "name": "compact",
+          "description": "Summarize and compact conversation history (optional guidance)",
+          "input": {
+            "hint": "optional guidance"
+          }
+        }
+      ]
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "toolu_write",
+      "title": "write",
+      "kind": "edit"
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "usage_update",
+      "used": 120,
+      "size": 200000,
+      "cost": {
+        "amount": 0.00081,
+        "currency": "USD"
+      }
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "toolu_write",
+      "status": "in_progress",
+      "title": "~/notes.txt",
+      "locations": [
+        {
+          "path": "[HOME]/notes.txt"
+        }
+      ],
+      "rawInput": {
+        "path": "[HOME]/notes.txt",
+        "content": "new line\n"
+      }
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "id": 1000,
+  "method": "session/request_permission",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "toolCall": {
+      "toolCallId": "toolu_write",
+      "kind": "edit",
+      "title": "write: [HOME]/notes.txt",
+      "content": [
+        {
+          "type": "diff",
+          "path": "[HOME]/notes.txt",
+          "oldText": "old line\n",
+          "newText": "new line\n"
+        }
+      ],
+      "locations": [
+        {
+          "path": "[HOME]/notes.txt"
+        }
+      ],
+      "rawInput": {
+        "path": "[HOME]/notes.txt",
+        "content": "new line\n"
+      }
+    },
+    "options": [
+      {
+        "optionId": "allow_once",
+        "name": "Allow once",
+        "kind": "allow_once"
+      },
+      {
+        "optionId": "allow_always",
+        "name": "Allow always",
+        "kind": "allow_always"
+      },
+      {
+        "optionId": "reject_once",
+        "name": "Reject once",
+        "kind": "reject_once"
+      },
+      {
+        "optionId": "reject_always",
+        "name": "Reject for this session",
+        "kind": "reject_always"
+      }
+    ]
+  }
+}
+>> {
+  "jsonrpc": "2.0",
+  "id": 1000,
+  "result": {
+    "outcome": {
+      "outcome": "selected",
+      "optionId": "allow_once"
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "toolu_write",
+      "status": "completed",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "```\nwrote 9 bytes to ~/notes.txt\n```"
+          }
+        }
+      ],
+      "rawOutput": "wrote 9 bytes to ~/notes.txt"
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "agent_message_chunk",
+      "content": {
+        "type": "text",
+        "text": "Rewrote the notes."
+      }
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "usage_update",
+      "used": 120,
+      "size": 200000,
+      "cost": {
+        "amount": 0.00162,
+        "currency": "USD"
+      }
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "stopReason": "end_turn"
+  }
+}
+>> {
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "prompt": [
+      {
+        "type": "text",
+        "text": "Think it over slowly"
+      }
+    ]
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "agent_message_chunk",
+      "content": {
+        "type": "text",
+        "text": "Thinking it over"
+      }
+    }
+  }
+}
+>> {
+  "jsonrpc": "2.0",
+  "method": "session/cancel",
+  "params": {
+    "sessionId": "[SESSION_ID]"
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "stopReason": "cancelled"
+  }
+}
+
+--- stderr ---
+
+--- provider requests ---
+#1 {
+  "max_tokens": 32768,
+  "system": "[digest ca70a378c18e2d1c]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Rewrite notes.txt in my home",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": {
+    "names": [
+      "index",
+      "webfetch",
+      "websearch",
+      "bash",
+      "batch",
+      "grep",
+      "glob",
+      "skill",
+      "todo_write",
+      "read",
+      "write",
+      "edit",
+      "multiedit",
+      "edit_lines",
+      "memory",
+      "task_stop",
+      "task_message",
+      "task",
+      "code_execution",
+      "view_image",
+      "list"
+    ],
+    "schemas": "[digest 5fcff162796e377b]"
+  },
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#2 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Rewrite notes.txt in my home"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_write",
+          "name": "write",
+          "input": {
+            "path": "[HOME]/notes.txt",
+            "content": "new line\n"
+          },
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_write",
+          "content": "wrote 9 bytes to ~/notes.txt",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#3 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Rewrite notes.txt in my home"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_write",
+          "name": "write",
+          "input": {
+            "path": "[HOME]/notes.txt",
+            "content": "new line\n"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_write",
+          "content": "wrote 9 bytes to ~/notes.txt"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Rewrote the notes.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Think it over slowly",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+
+--- session ---
+{
+  "header": {
+    "t": "header",
+    "v": 3,
+    "id": "[SESSION_ID]",
+    "model": "anthropic/claude-sonnet-4-5",
+    "cwd": "[CWD]",
+    "created_at": "[created_at]"
+  },
+  "frame": {
+    "t": "frame",
+    "d": {
+      "system": "[digest 34071a4e7a7381c5]",
+      "fingerprint": "[fingerprint]",
+      "facts": {
+        "date": "[date]",
+        "cwd": "[CWD]",
+        "model": "anthropic/claude-sonnet-4-5",
+        "hints": {
+          "bash/tool_usage": "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
+          "grep/tool_usage": "- Use the **grep** tool when searching for specific content across files.",
+          "index/efficient_tools": "index",
+          "index/tool_usage": "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
+          "list/tool_usage": "- Use the **list** tool to see what a directory contains.",
+          "memory/tool_usage": "- Proactively save non-obvious project gotchas and architecture decisions to **memory**.",
+          "read/tool_usage": "- When using the **read** tool, only read the sections you actually need.",
+          "todo_write/tool_usage": "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end."
+        }
+      }
+    }
+  },
+  "messages": [
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Rewrite notes.txt in my home"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_write",
+            "name": "write",
+            "input": {
+              "path": "[HOME]/notes.txt",
+              "content": "new line\n"
+            }
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_write",
+            "content": "wrote 9 bytes to ~/notes.txt"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Rewrote the notes."
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Think it over slowly"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Thinking it over\n\n[Response cut off by user cancel]"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "[Cancelled by user]"
+          }
+        ],
+        "display_text": "",
+        "created_at": "[created_at]"
+      }
+    }
+  ],
+  "subagent_messages": [],
+  "tool_outputs": {},
+  "meta": {
+    "t": "meta",
+    "title": "Rewrite notes.txt in my home",
+    "token_usage": {
+      "input_tokens": 240,
+      "output_tokens": 60,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    },
+    "updated_at": "[updated_at]",
+    "mode": "build",
+    "plan_path": null,
+    "plan_written": false,
+    "session_rules": [],
+    "context_size": 120,
+    "thinking": {
+      "kind": "off"
+    }
+  },
+  "other": []
+}

@@ -1,0 +1,466 @@
+---
+source: tests/golden/print.rs
+expression: "sandbox.golden(&provider, run, schemas)"
+---
+exit code: Some(0)
+
+--- transcript ---
+<< {
+  "type": "system",
+  "subtype": "init",
+  "cwd": "[CWD]",
+  "session_id": "[SESSION_ID]",
+  "tools": [
+    "index",
+    "webfetch",
+    "websearch",
+    "bash",
+    "batch",
+    "grep",
+    "glob",
+    "skill",
+    "todo_write",
+    "read",
+    "write",
+    "edit",
+    "multiedit",
+    "edit_lines",
+    "memory",
+    "task",
+    "code_execution",
+    "view_image",
+    "list"
+  ],
+  "model": "claude-sonnet-4-5"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_write",
+        "name": "write",
+        "input": {
+          "path": "[CWD]/hello.txt",
+          "content": "hello\n"
+        }
+      }
+    ],
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]"
+}
+<< {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": [
+      {
+        "type": "tool_result",
+        "tool_use_id": "toolu_write",
+        "content": "wrote 6 bytes to hello.txt"
+      }
+    ]
+  },
+  "session_id": "[SESSION_ID]"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_bash",
+        "name": "bash",
+        "input": {
+          "command": "echo hi"
+        }
+      }
+    ],
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]"
+}
+<< {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": [
+      {
+        "type": "tool_result",
+        "tool_use_id": "toolu_bash",
+        "content": "Permission denied for `bash` (echo hi): no one can answer a permission prompt in this session, so this call needs an allow rule. Do not retry. Try a different approach or ask the user for guidance.",
+        "is_error": true
+      }
+    ]
+  },
+  "session_id": "[SESSION_ID]"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "Created hello.txt. Running echo was denied."
+      }
+    ],
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]"
+}
+<< {
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": "[duration_ms]",
+  "num_turns": 3,
+  "result": "Created hello.txt. Running echo was denied.",
+  "stop_reason": "end_turn",
+  "session_id": "[SESSION_ID]",
+  "total_cost_usd": 0.00243,
+  "usage": {
+    "input_tokens": 360,
+    "output_tokens": 90,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  }
+}
+
+--- stderr ---
+
+--- provider requests ---
+#1 {
+  "max_tokens": 32768,
+  "system": "[digest ca70a378c18e2d1c]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Create hello.txt, then run echo hi",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": {
+    "names": [
+      "index",
+      "webfetch",
+      "websearch",
+      "bash",
+      "batch",
+      "grep",
+      "glob",
+      "skill",
+      "todo_write",
+      "read",
+      "write",
+      "edit",
+      "multiedit",
+      "edit_lines",
+      "memory",
+      "task",
+      "code_execution",
+      "view_image",
+      "list"
+    ],
+    "schemas": "[digest 45e12e45f52b734c]"
+  },
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#2 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Create hello.txt, then run echo hi"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_write",
+          "name": "write",
+          "input": {
+            "path": "[CWD]/hello.txt",
+            "content": "hello\n"
+          },
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_write",
+          "content": "wrote 6 bytes to hello.txt",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#3 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Create hello.txt, then run echo hi"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_write",
+          "name": "write",
+          "input": {
+            "path": "[CWD]/hello.txt",
+            "content": "hello\n"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_write",
+          "content": "wrote 6 bytes to hello.txt"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_bash",
+          "name": "bash",
+          "input": {
+            "command": "echo hi"
+          },
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_bash",
+          "content": "Permission denied for `bash` (echo hi): no one can answer a permission prompt in this session, so this call needs an allow rule. Do not retry. Try a different approach or ask the user for guidance.",
+          "is_error": true,
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+
+--- session ---
+{
+  "header": {
+    "t": "header",
+    "v": 3,
+    "id": "[SESSION_ID]",
+    "model": "anthropic/claude-sonnet-4-5",
+    "cwd": "[CWD]",
+    "created_at": "[created_at]"
+  },
+  "frame": {
+    "t": "frame",
+    "d": {
+      "system": "[digest 34071a4e7a7381c5]",
+      "fingerprint": "[fingerprint]",
+      "facts": {
+        "date": "[date]",
+        "cwd": "[CWD]",
+        "model": "anthropic/claude-sonnet-4-5",
+        "hints": {
+          "bash/tool_usage": "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
+          "grep/tool_usage": "- Use the **grep** tool when searching for specific content across files.",
+          "index/efficient_tools": "index",
+          "index/tool_usage": "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
+          "list/tool_usage": "- Use the **list** tool to see what a directory contains.",
+          "memory/tool_usage": "- Proactively save non-obvious project gotchas and architecture decisions to **memory**.",
+          "read/tool_usage": "- When using the **read** tool, only read the sections you actually need.",
+          "todo_write/tool_usage": "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end."
+        }
+      }
+    }
+  },
+  "messages": [
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Create hello.txt, then run echo hi"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_write",
+            "name": "write",
+            "input": {
+              "path": "[CWD]/hello.txt",
+              "content": "hello\n"
+            }
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_write",
+            "content": "wrote 6 bytes to hello.txt"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_bash",
+            "name": "bash",
+            "input": {
+              "command": "echo hi"
+            }
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_bash",
+            "content": "Permission denied for `bash` (echo hi): no one can answer a permission prompt in this session, so this call needs an allow rule. Do not retry. Try a different approach or ask the user for guidance.",
+            "is_error": true
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Created hello.txt. Running echo was denied."
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    }
+  ],
+  "subagent_messages": [],
+  "tool_outputs": {},
+  "meta": {
+    "t": "meta",
+    "title": "Create hello.txt, then run echo hi",
+    "token_usage": {
+      "input_tokens": 360,
+      "output_tokens": 90,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    },
+    "updated_at": "[updated_at]",
+    "mode": "build",
+    "plan_path": null,
+    "plan_written": false,
+    "session_rules": [],
+    "context_size": 120,
+    "thinking": {
+      "kind": "off"
+    }
+  },
+  "other": []
+}

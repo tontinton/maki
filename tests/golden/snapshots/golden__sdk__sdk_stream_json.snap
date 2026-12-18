@@ -1,0 +1,755 @@
+---
+source: tests/golden/sdk.rs
+expression: "sandbox.golden(&provider, run, Schemas::Digest)"
+---
+exit code: Some(0)
+
+--- transcript ---
+>> {
+  "type": "control_request",
+  "request_id": "req_initialize",
+  "request": {
+    "subtype": "initialize"
+  }
+}
+<< {
+  "type": "system",
+  "subtype": "init",
+  "cwd": "[CWD]",
+  "tools": [
+    "Index",
+    "WebFetch",
+    "WebSearch",
+    "Bash",
+    "batch",
+    "Grep",
+    "Glob",
+    "Skill",
+    "TodoWrite",
+    "Read",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "edit_lines",
+    "Memory",
+    "Task",
+    "CodeExecution",
+    "view_image",
+    "list"
+  ],
+  "model": "claude-sonnet-4-5",
+  "permissionMode": "default",
+  "apiKeySource": "none",
+  "mcp_servers": [],
+  "slash_commands": [],
+  "output_style": "default",
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "req_initialize",
+    "response": {
+      "commands": []
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": "Run echo asked"
+  }
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_asked",
+        "name": "Bash",
+        "input": {
+          "command": "echo asked"
+        }
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "control_request",
+  "request_id": "req_1",
+  "request": {
+    "subtype": "can_use_tool",
+    "tool_name": "Bash",
+    "input": {
+      "command": "echo asked"
+    },
+    "tool_use_id": "toolu_asked"
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "req_1",
+    "response": {
+      "behavior": "allow"
+    }
+  }
+}
+<< {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": [
+      {
+        "type": "tool_result",
+        "tool_use_id": "toolu_asked",
+        "content": "asked"
+      }
+    ]
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "Ran it after asking."
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": "[duration_ms]",
+  "duration_api_ms": "[duration_api_ms]",
+  "num_turns": 2,
+  "result": "Ran it after asking.",
+  "total_cost_usd": 0.00162,
+  "usage": {
+    "input_tokens": 240,
+    "output_tokens": 60,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "control_request",
+  "request_id": "req_bypass",
+  "request": {
+    "subtype": "set_permission_mode",
+    "mode": "bypassPermissions"
+  }
+}
+<< {
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "req_bypass",
+    "response": {}
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "control_request",
+  "request_id": "req_set_model",
+  "request": {
+    "subtype": "set_model",
+    "model": "claude-haiku-4-5"
+  }
+}
+<< {
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "req_set_model",
+    "response": {}
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": "Run echo bypassed"
+  }
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-haiku-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_bypassed",
+        "name": "Bash",
+        "input": {
+          "command": "echo bypassed"
+        }
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": [
+      {
+        "type": "tool_result",
+        "tool_use_id": "toolu_bypassed",
+        "content": "bypassed"
+      }
+    ]
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-haiku-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "Ran it without asking."
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": "[duration_ms]",
+  "duration_api_ms": "[duration_api_ms]",
+  "num_turns": 2,
+  "result": "Ran it without asking.",
+  "total_cost_usd": 0.00054,
+  "usage": {
+    "input_tokens": 240,
+    "output_tokens": 60,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+
+--- stderr ---
+
+--- provider requests ---
+#1 {
+  "max_tokens": 32768,
+  "system": "[digest ca70a378c18e2d1c]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Run echo asked",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": {
+    "names": [
+      "index",
+      "webfetch",
+      "websearch",
+      "bash",
+      "batch",
+      "grep",
+      "glob",
+      "skill",
+      "todo_write",
+      "read",
+      "write",
+      "edit",
+      "multiedit",
+      "edit_lines",
+      "memory",
+      "task",
+      "code_execution",
+      "view_image",
+      "list"
+    ],
+    "schemas": "[digest 45e12e45f52b734c]"
+  },
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#2 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Run echo asked"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_asked",
+          "name": "bash",
+          "input": {
+            "command": "echo asked"
+          },
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_asked",
+          "content": "asked",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#3 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Run echo asked"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_asked",
+          "name": "bash",
+          "input": {
+            "command": "echo asked"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_asked",
+          "content": "asked"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Ran it after asking."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<context-update>\nThis changed since the conversation started and replaces what the system prompt says about it.\n\nYou are now running as anthropic/claude-haiku-4-5.\n</context-update>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Run echo bypassed",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-haiku-4-5",
+  "stream": true
+}
+#4 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Run echo asked"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_asked",
+          "name": "bash",
+          "input": {
+            "command": "echo asked"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_asked",
+          "content": "asked"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Ran it after asking."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<context-update>\nThis changed since the conversation started and replaces what the system prompt says about it.\n\nYou are now running as anthropic/claude-haiku-4-5.\n</context-update>"
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Run echo bypassed"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_bypassed",
+          "name": "bash",
+          "input": {
+            "command": "echo bypassed"
+          },
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_bypassed",
+          "content": "bypassed",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-haiku-4-5",
+  "stream": true
+}
+
+--- session ---
+{
+  "header": {
+    "t": "header",
+    "v": 3,
+    "id": "[SESSION_ID]",
+    "model": "anthropic/claude-haiku-4-5",
+    "cwd": "[CWD]",
+    "created_at": "[created_at]"
+  },
+  "frame": {
+    "t": "frame",
+    "d": {
+      "system": "[digest 34071a4e7a7381c5]",
+      "fingerprint": "[fingerprint]",
+      "facts": {
+        "date": "[date]",
+        "cwd": "[CWD]",
+        "model": "anthropic/claude-sonnet-4-5",
+        "hints": {
+          "bash/tool_usage": "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
+          "grep/tool_usage": "- Use the **grep** tool when searching for specific content across files.",
+          "index/efficient_tools": "index",
+          "index/tool_usage": "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
+          "list/tool_usage": "- Use the **list** tool to see what a directory contains.",
+          "memory/tool_usage": "- Proactively save non-obvious project gotchas and architecture decisions to **memory**.",
+          "read/tool_usage": "- When using the **read** tool, only read the sections you actually need.",
+          "todo_write/tool_usage": "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end."
+        }
+      }
+    }
+  },
+  "messages": [
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Run echo asked"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_asked",
+            "name": "bash",
+            "input": {
+              "command": "echo asked"
+            }
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_asked",
+            "content": "asked"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Ran it after asking."
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "<context-update>\nThis changed since the conversation started and replaces what the system prompt says about it.\n\nYou are now running as anthropic/claude-haiku-4-5.\n</context-update>"
+          }
+        ],
+        "kind": "context_update",
+        "facts": {
+          "model": "anthropic/claude-haiku-4-5"
+        },
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Run echo bypassed"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_bypassed",
+            "name": "bash",
+            "input": {
+              "command": "echo bypassed"
+            }
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_bypassed",
+            "content": "bypassed"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Ran it without asking."
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    }
+  ],
+  "subagent_messages": [],
+  "tool_outputs": {},
+  "meta": {
+    "t": "meta",
+    "title": "Run echo asked",
+    "token_usage": {
+      "input_tokens": 480,
+      "output_tokens": 120,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    },
+    "updated_at": "[updated_at]",
+    "mode": "build",
+    "plan_path": null,
+    "plan_written": false,
+    "session_rules": [],
+    "context_size": 120,
+    "thinking": {
+      "kind": "off"
+    }
+  },
+  "other": []
+}

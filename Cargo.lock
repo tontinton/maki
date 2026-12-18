@@ -3820,6 +3820,7 @@ dependencies = [
  "maki-providers",
  "maki-storage",
  "maki-ui",
+ "regex",
  "reqwest",
  "rustix 1.1.6",
  "serde",

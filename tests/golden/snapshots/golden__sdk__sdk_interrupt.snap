@@ -1,0 +1,496 @@
+---
+source: tests/golden/sdk.rs
+expression: "sandbox.golden(&provider, run, Schemas::Digest)"
+---
+exit code: Some(0)
+
+--- transcript ---
+>> {
+  "type": "control_request",
+  "request_id": "req_initialize",
+  "request": {
+    "subtype": "initialize"
+  }
+}
+<< {
+  "type": "system",
+  "subtype": "init",
+  "cwd": "[CWD]",
+  "tools": [
+    "Index",
+    "WebFetch",
+    "WebSearch",
+    "Bash",
+    "batch",
+    "Grep",
+    "Glob",
+    "Skill",
+    "TodoWrite",
+    "Read",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "edit_lines",
+    "Memory",
+    "Task",
+    "CodeExecution",
+    "view_image",
+    "list"
+  ],
+  "model": "claude-sonnet-4-5",
+  "permissionMode": "default",
+  "apiKeySource": "none",
+  "mcp_servers": [],
+  "slash_commands": [],
+  "output_style": "default",
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "req_initialize",
+    "response": {
+      "commands": []
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": "Think it over slowly"
+  }
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "message_start",
+    "message": {
+      "id": "[UUID]",
+      "type": "message",
+      "role": "assistant",
+      "content": [],
+      "model": "claude-sonnet-4-5",
+      "stop_reason": null,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0
+      }
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "content_block_start",
+    "index": 0,
+    "content_block": {
+      "type": "text",
+      "text": ""
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "text_delta",
+      "text": "Thinking it over"
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "control_request",
+  "request_id": "req_interrupt",
+  "request": {
+    "subtype": "interrupt"
+  }
+}
+<< {
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "req_interrupt",
+    "response": {}
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "result",
+  "subtype": "error_during_execution",
+  "is_error": true,
+  "duration_ms": "[duration_ms]",
+  "duration_api_ms": "[duration_api_ms]",
+  "num_turns": 0,
+  "result": "",
+  "total_cost_usd": 0.0,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": "Go on"
+  }
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "message_start",
+    "message": {
+      "id": "[UUID]",
+      "type": "message",
+      "role": "assistant",
+      "content": [],
+      "model": "claude-sonnet-4-5",
+      "stop_reason": null,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0
+      }
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "content_block_start",
+    "index": 0,
+    "content_block": {
+      "type": "text",
+      "text": ""
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "text_delta",
+      "text": "Picked up where I stopped."
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "content_block_stop",
+    "index": 0
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "message_delta",
+    "delta": {
+      "stop_reason": null
+    },
+    "usage": {
+      "output_tokens": 30
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "message_stop"
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "Picked up where I stopped."
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": "[duration_ms]",
+  "duration_api_ms": "[duration_api_ms]",
+  "num_turns": 1,
+  "result": "Picked up where I stopped.",
+  "total_cost_usd": 0.00081,
+  "usage": {
+    "input_tokens": 120,
+    "output_tokens": 30,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+
+--- stderr ---
+
+--- provider requests ---
+#1 {
+  "max_tokens": 32768,
+  "system": "[digest ca70a378c18e2d1c]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Think it over slowly",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": {
+    "names": [
+      "index",
+      "webfetch",
+      "websearch",
+      "bash",
+      "batch",
+      "grep",
+      "glob",
+      "skill",
+      "todo_write",
+      "read",
+      "write",
+      "edit",
+      "multiedit",
+      "edit_lines",
+      "memory",
+      "task",
+      "code_execution",
+      "view_image",
+      "list"
+    ],
+    "schemas": "[digest 45e12e45f52b734c]"
+  },
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#2 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Think it over slowly"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Thinking it over\n\n[Response cut off by user cancel]"
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "[Cancelled by user]",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Go on",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+
+--- session ---
+{
+  "header": {
+    "t": "header",
+    "v": 3,
+    "id": "[SESSION_ID]",
+    "model": "anthropic/claude-sonnet-4-5",
+    "cwd": "[CWD]",
+    "created_at": "[created_at]"
+  },
+  "frame": {
+    "t": "frame",
+    "d": {
+      "system": "[digest 34071a4e7a7381c5]",
+      "fingerprint": "[fingerprint]",
+      "facts": {
+        "date": "[date]",
+        "cwd": "[CWD]",
+        "model": "anthropic/claude-sonnet-4-5",
+        "hints": {
+          "bash/tool_usage": "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
+          "grep/tool_usage": "- Use the **grep** tool when searching for specific content across files.",
+          "index/efficient_tools": "index",
+          "index/tool_usage": "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
+          "list/tool_usage": "- Use the **list** tool to see what a directory contains.",
+          "memory/tool_usage": "- Proactively save non-obvious project gotchas and architecture decisions to **memory**.",
+          "read/tool_usage": "- When using the **read** tool, only read the sections you actually need.",
+          "todo_write/tool_usage": "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end."
+        }
+      }
+    }
+  },
+  "messages": [
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Think it over slowly"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Thinking it over\n\n[Response cut off by user cancel]"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "[Cancelled by user]"
+          }
+        ],
+        "display_text": "",
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Go on"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Picked up where I stopped."
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    }
+  ],
+  "subagent_messages": [],
+  "tool_outputs": {},
+  "meta": {
+    "t": "meta",
+    "title": "Think it over slowly",
+    "token_usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    },
+    "updated_at": "[updated_at]",
+    "mode": "build",
+    "plan_path": null,
+    "plan_written": false,
+    "session_rules": [],
+    "context_size": 120,
+    "thinking": {
+      "kind": "off"
+    }
+  },
+  "other": []
+}

@@ -1,0 +1,144 @@
+---
+source: tests/golden/print.rs
+expression: "sandbox.golden(&provider, run, schemas)"
+---
+exit code: Some(0)
+
+--- transcript ---
+<< {
+  "type": "result",
+  "subtype": "error",
+  "is_error": true,
+  "duration_ms": "[duration_ms]",
+  "num_turns": 0,
+  "result": "API error (400): {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"golden: the provider refused the request\"}}",
+  "stop_reason": null,
+  "session_id": "[SESSION_ID]",
+  "total_cost_usd": 0.0,
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  }
+}
+
+--- stderr ---
+session: [SESSION_ID]
+
+--- provider requests ---
+#1 {
+  "max_tokens": 32768,
+  "system": "[digest ca70a378c18e2d1c]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Create hello.txt, then run echo hi",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": {
+    "names": [
+      "index",
+      "webfetch",
+      "websearch",
+      "bash",
+      "batch",
+      "grep",
+      "glob",
+      "skill",
+      "todo_write",
+      "read",
+      "write",
+      "edit",
+      "multiedit",
+      "edit_lines",
+      "memory",
+      "task",
+      "code_execution",
+      "view_image",
+      "list"
+    ],
+    "schemas": "[digest 45e12e45f52b734c]"
+  },
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+
+--- session ---
+{
+  "header": {
+    "t": "header",
+    "v": 3,
+    "id": "[SESSION_ID]",
+    "model": "anthropic/claude-sonnet-4-5",
+    "cwd": "[CWD]",
+    "created_at": "[created_at]"
+  },
+  "frame": {
+    "t": "frame",
+    "d": {
+      "system": "[digest 34071a4e7a7381c5]",
+      "fingerprint": "[fingerprint]",
+      "facts": {
+        "date": "[date]",
+        "cwd": "[CWD]",
+        "model": "anthropic/claude-sonnet-4-5",
+        "hints": {
+          "bash/tool_usage": "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
+          "grep/tool_usage": "- Use the **grep** tool when searching for specific content across files.",
+          "index/efficient_tools": "index",
+          "index/tool_usage": "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
+          "list/tool_usage": "- Use the **list** tool to see what a directory contains.",
+          "memory/tool_usage": "- Proactively save non-obvious project gotchas and architecture decisions to **memory**.",
+          "read/tool_usage": "- When using the **read** tool, only read the sections you actually need.",
+          "todo_write/tool_usage": "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end."
+        }
+      }
+    }
+  },
+  "messages": [
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Create hello.txt, then run echo hi"
+          }
+        ],
+        "created_at": "[created_at]"
+      }
+    }
+  ],
+  "subagent_messages": [],
+  "tool_outputs": {},
+  "meta": {
+    "t": "meta",
+    "title": "Create hello.txt, then run echo hi",
+    "token_usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    },
+    "updated_at": "[updated_at]",
+    "mode": "build",
+    "plan_path": null,
+    "plan_written": false,
+    "session_rules": [],
+    "context_size": "[estimated]",
+    "thinking": {
+      "kind": "off"
+    }
+  },
+  "other": []
+}

@@ -324,6 +324,8 @@ fn spawn_agent_internal(
 #[cfg(test)]
 mod tests {
     mod background_e2e;
+    mod driver_e2e;
+    mod harness;
 
     use std::panic::panic_any;
     use std::path::{Path, PathBuf};
