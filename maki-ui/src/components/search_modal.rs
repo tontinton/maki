@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 use crate::components::keybindings::key;
 use crate::components::messages::ScrollPos;
 use crate::components::modal::Modal;
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::components::{Overlay, render_field};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -83,6 +83,29 @@ impl SearchModal {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        let moved = if delta > 0 {
+            self.scroll_offset
+                .saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            self.scroll_offset + delta.unsigned_abs() as usize
+        };
+        self.scroll_to(u32::try_from(moved).unwrap_or(u32::MAX));
+    }
+
+    pub fn scroll_to(&mut self, offset: u32) {
+        if self.viewport_height == 0 {
+            return;
+        }
+        let max_offset = self.matches.len().saturating_sub(self.viewport_height);
+        self.scroll_offset = (offset as usize).min(max_offset);
+        // The offset can leave the selection behind, and Enter picks the
+        // selection, so it comes along into the rows now on screen.
+        let bottom = (self.scroll_offset + self.viewport_height - 1)
+            .min(self.matches.len().saturating_sub(1));
+        self.selected = self.selected.clamp(self.scroll_offset, bottom);
     }
 
     pub fn handle_paste(&mut self, text: &str) {
@@ -222,7 +245,13 @@ impl SearchModal {
 
         let total = self.matches.len() as u32;
         if total > viewport_h as u32 {
-            render_vertical_scrollbar(frame, list_area, total, self.scroll_offset as u32);
+            render_vertical_scrollbar(
+                frame,
+                list_area,
+                ScrollOwner::Search,
+                total,
+                self.scroll_offset as u32,
+            );
         }
 
         (popup, caret)
@@ -371,6 +400,19 @@ mod tests {
         modal.search = TextBuffer::new(query.into());
         modal.update_matches(|| texts.iter().map(|t| (*t).to_owned()).collect());
         modal
+    }
+
+    #[test]
+    fn scrolling_keeps_the_selection_on_screen() {
+        const VIEWPORT: usize = 3;
+        const SCROLLED_BY: usize = 5;
+        let mut modal = modal_with_query("x", &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]);
+        modal.viewport_height = VIEWPORT;
+
+        modal.scroll(-(SCROLLED_BY as i32));
+
+        assert_eq!(modal.scroll_offset, SCROLLED_BY);
+        assert_eq!(modal.selected, SCROLLED_BY);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction};
+use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -23,7 +24,7 @@ pub struct ThemePicker {
 impl ThemePicker {
     pub fn new() -> Self {
         Self {
-            picker: ListPicker::new().with_max_visible(MAX_VISIBLE),
+            picker: ListPicker::new(ScrollOwner::ThemePicker).with_max_visible(MAX_VISIBLE),
             original_theme_name: None,
         }
     }
@@ -67,6 +68,20 @@ impl ThemePicker {
             }
             PickerAction::Toggle(..) => ThemePickerAction::Consumed,
         }
+    }
+
+    pub fn contains(&self, pos: Position) -> bool {
+        self.picker.contains(pos)
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        self.picker.scroll(delta);
+        self.apply_preview();
+    }
+
+    pub fn scroll_to(&mut self, offset: u32) {
+        self.picker.scroll_to(offset);
+        self.apply_preview();
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {

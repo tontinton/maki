@@ -15,6 +15,7 @@ use maki_storage::model::persist_model;
 
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::modal::Modal;
+use crate::components::scrollbar::ScrollOwner;
 use crate::components::{Overlay, chevron_span, field_line, painted_caret};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -277,7 +278,7 @@ impl LoginPicker {
         });
 
         self.provider_items = items.clone();
-        let mut picker = ListPicker::new();
+        let mut picker = ListPicker::new(ScrollOwner::LoginPicker);
         picker.open(items, TITLE);
         self.storage = Some(storage);
         self.step = Step::PickProvider(picker);
@@ -712,7 +713,7 @@ impl LoginPicker {
                     })
                     .collect();
                 let display = providers::resolve_display_name(&slug, None);
-                let mut plan_picker = ListPicker::new();
+                let mut plan_picker = ListPicker::new(ScrollOwner::LoginPicker);
                 plan_picker.open(plan_items, format!(" {display} plan "));
                 self.step = Step::PickPlan {
                     picker: plan_picker,
@@ -731,7 +732,7 @@ impl LoginPicker {
                     .iter()
                     .map(|(name, display)| ProtocolItem(name, display))
                     .collect();
-                let mut picker = ListPicker::new();
+                let mut picker = ListPicker::new(ScrollOwner::LoginPicker);
                 picker.open(items, " Protocol ");
                 self.step = Step::CustomProtocol { picker, slug };
                 LoginPickerAction::Consumed
@@ -762,7 +763,7 @@ impl LoginPicker {
                 }
             }
             StepAction::Back => {
-                let mut picker = ListPicker::new();
+                let mut picker = ListPicker::new(ScrollOwner::LoginPicker);
                 picker.open(self.provider_items.clone(), TITLE);
                 self.step = Step::PickProvider(picker);
                 LoginPickerAction::Consumed
@@ -771,6 +772,33 @@ impl LoginPicker {
                 self.step = Step::Closed;
                 LoginPickerAction::Close
             }
+        }
+    }
+
+    pub fn contains(&self, pos: Position) -> bool {
+        match &self.step {
+            Step::PickProvider(picker) => picker.contains(pos),
+            Step::PickPlan { picker, .. } => picker.contains(pos),
+            Step::CustomProtocol { picker, .. } => picker.contains(pos),
+            _ => false,
+        }
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        match &mut self.step {
+            Step::PickProvider(picker) => picker.scroll(delta),
+            Step::PickPlan { picker, .. } => picker.scroll(delta),
+            Step::CustomProtocol { picker, .. } => picker.scroll(delta),
+            _ => {}
+        }
+    }
+
+    pub fn scroll_to(&mut self, offset: u32) {
+        match &mut self.step {
+            Step::PickProvider(picker) => picker.scroll_to(offset),
+            Step::PickPlan { picker, .. } => picker.scroll_to(offset),
+            Step::CustomProtocol { picker, .. } => picker.scroll_to(offset),
+            _ => {}
         }
     }
 
@@ -938,7 +966,7 @@ mod tests {
     const WRONG_STEP: &str = "the step is not the one built";
 
     fn opened<T: PickerItem>(items: Vec<T>) -> ListPicker<T> {
-        let mut picker = ListPicker::new();
+        let mut picker = ListPicker::new(ScrollOwner::LoginPicker);
         picker.open(items, TITLE);
         picker
     }

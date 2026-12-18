@@ -245,6 +245,11 @@ impl ModalScroll {
         self.auto_scroll = self.offset >= self.max_offset;
     }
 
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.offset = offset.min(self.max_offset);
+        self.auto_scroll = self.offset >= self.max_offset;
+    }
+
     pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {
         use keybindings::key;
         match key_event.code {
