@@ -188,6 +188,8 @@ impl Chat {
         let idle = match event {
             AgentEvent::Done { .. } | AgentEvent::Error { .. } => true,
             AgentEvent::SubagentHistory { .. }
+            | AgentEvent::HistoryAppended { .. }
+            | AgentEvent::HistoryReplaced { .. }
             | AgentEvent::StreamClosed
             | AgentEvent::ToolSnapshot { .. }
             | AgentEvent::ToolHeaderSnapshot { .. }
@@ -358,7 +360,12 @@ impl Chat {
                     end.map(BackgroundOutcome::from),
                 ));
             }
-            AgentEvent::SubagentHistory { .. } | AgentEvent::StreamClosed => {}
+            // The transcript renders from the stream, the session file from
+            // the history itself.
+            AgentEvent::SubagentHistory { .. }
+            | AgentEvent::HistoryAppended { .. }
+            | AgentEvent::HistoryReplaced { .. }
+            | AgentEvent::StreamClosed => {}
             AgentEvent::LiveToolBuf { id, body } => {
                 self.messages_panel.register_live_buf(id, body);
             }

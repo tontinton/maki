@@ -1,0 +1,670 @@
+//! The one fold of a session's events (decision 11). The host and every
+//! frontend keep a `SessionView` and apply each `Sequenced` in `seq` order.
+
+use std::collections::BTreeMap;
+
+use crate::ask::Ask;
+use crate::event::{
+    AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
+    McpServer, ModelInfo, Origin, PlanEntry, QueueItem, RunCause, RunOutcome, Sequenced,
+    SessionConfig, SessionEvent, SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo,
+    ToolStatus,
+};
+use crate::ids::{AskId, MessageId, RunId, SessionId, ToolCallId};
+use crate::session::{LiveState, SessionTotals};
+
+/// Turns the stream into a frontend's output. `on_event` runs right after
+/// `SessionView::apply` took `event`, so `view` holds the state the event
+/// leads to. What the event replaced is only in the event itself.
+pub trait Encoder {
+    fn on_event(&mut self, view: &SessionView, event: &Sequenced);
+}
+
+/// Session state as `fold(events)`. `apply` reads no clock, does no I/O and
+/// mints no ids, so folding a prefix, or a replay from a resume point, gives
+/// the view staying connected gives.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionView {
+    /// Its `totals` are the session's spend, subagents included.
+    pub root: ThreadView,
+    /// Each descendant's own content, keyed by `Origin::child`, so none of
+    /// it lands in the root transcript.
+    pub children: BTreeMap<SessionId, ThreadView>,
+    pub subagents: BTreeMap<SessionId, Subagent>,
+    /// The whole tree's, oldest first: one router answers them all, and a
+    /// permission names its subagent in `PermissionAsk::origin`.
+    pub asks: Vec<PendingAsk>,
+    pub context: Option<ContextFill>,
+    pub queue: Vec<QueueItem>,
+    pub background: Vec<BackgroundTask>,
+    pub plan: Vec<PlanEntry>,
+    pub config: Option<SessionConfig>,
+    pub commands: Vec<CommandInfo>,
+    pub title: Option<String>,
+    pub draft: String,
+    pub mcp: Vec<McpServer>,
+    pub clients: Vec<AttachedClient>,
+    pub models: Vec<ModelInfo>,
+    pub tools: Vec<ToolInfo>,
+}
+
+/// What one session of the tree said: the root's, or a subagent's. Tool
+/// call ids repeat across sessions, so each thread keys its own.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ThreadView {
+    pub transcript: Vec<CommittedMessage>,
+    /// Messages still streaming, oldest first. Dropped as each commits, on a
+    /// `Retry` or `HistoryReset`, and when the run ends.
+    pub streaming: Vec<StreamingMessage>,
+    pub calls: BTreeMap<ToolCallId, CallState>,
+    pub runs: Vec<RunRecord>,
+    /// The session's spend so far, as its last `Usage` said.
+    pub totals: SessionTotals,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamingMessage {
+    pub id: MessageId,
+    /// Consecutive deltas of one kind are merged.
+    pub chunks: Vec<Chunk>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chunk {
+    pub kind: ChunkKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallState {
+    pub call: ToolCall,
+    /// The last `ToolBodyPatch::Plain`.
+    pub body: Option<String>,
+    pub movable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunRecord {
+    pub run: RunId,
+    pub cause: RunCause,
+    pub ended: Option<RunEnd>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunEnd {
+    pub outcome: RunOutcome,
+    pub totals: SessionTotals,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAsk {
+    pub id: AskId,
+    pub ask: Ask,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextFill {
+    pub size: Option<u32>,
+    pub window: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subagent {
+    pub origin: Origin,
+    pub name: String,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+    pub parent_call: Option<ToolCallId>,
+    pub options: Option<SubagentOptions>,
+    /// Epoch milliseconds.
+    pub started_at: u64,
+    pub context_tokens: Option<u32>,
+    pub ended: Option<SubagentEnd>,
+}
+
+impl SessionView {
+    pub fn apply(&mut self, sequenced: &Sequenced) {
+        let event = &sequenced.event;
+        match event {
+            SessionEvent::Ask { id, ask } => self.asks.push(PendingAsk {
+                id: id.clone(),
+                ask: ask.clone(),
+            }),
+            SessionEvent::AskResolved { id, .. } => self.asks.retain(|pending| pending.id != *id),
+            SessionEvent::Subagent {
+                origin,
+                name,
+                prompt,
+                model,
+                parent_call,
+                options,
+                started_at,
+                context_tokens,
+                ended,
+            } => {
+                self.subagents.insert(
+                    origin.child.clone(),
+                    Subagent {
+                        origin: origin.clone(),
+                        name: name.clone(),
+                        prompt: prompt.clone(),
+                        model: model.clone(),
+                        parent_call: parent_call.clone(),
+                        options: options.clone(),
+                        started_at: *started_at,
+                        context_tokens: *context_tokens,
+                        ended: ended.clone(),
+                    },
+                );
+            }
+            _ => {}
+        }
+        match &sequenced.origin {
+            None => {
+                self.apply_root(event);
+                self.root.apply(event);
+            }
+            Some(origin) => self
+                .children
+                .entry(origin.child.clone())
+                .or_default()
+                .apply(event),
+        }
+    }
+
+    /// The thread an event with this `origin` changed.
+    pub fn thread(&self, origin: Option<&Origin>) -> Option<&ThreadView> {
+        match origin {
+            None => Some(&self.root),
+            Some(origin) => self.children.get(&origin.child),
+        }
+    }
+
+    pub fn state(&self) -> LiveState {
+        if !self.asks.is_empty() {
+            LiveState::RequiresAction
+        } else if self.root.runs.last().is_some_and(|run| run.ended.is_none()) {
+            LiveState::Running
+        } else {
+            LiveState::Idle
+        }
+    }
+
+    fn apply_root(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::Usage {
+                context_size,
+                context_window,
+                ..
+            } => {
+                self.context = Some(ContextFill {
+                    size: *context_size,
+                    window: *context_window,
+                });
+            }
+            SessionEvent::Compaction {
+                stage:
+                    CompactionStage::Done {
+                        context_size_after,
+                        context_window,
+                        ..
+                    },
+            } => {
+                self.context = Some(ContextFill {
+                    size: Some(*context_size_after),
+                    window: *context_window,
+                });
+            }
+            SessionEvent::SessionEnded { totals, .. } => self.root.totals.clone_from(totals),
+            SessionEvent::Queue { items } => self.queue.clone_from(items),
+            SessionEvent::Background { tasks } => self.background.clone_from(tasks),
+            SessionEvent::Plan { entries } => self.plan.clone_from(entries),
+            SessionEvent::Config { config } => self.config = Some(config.clone()),
+            SessionEvent::Commands { commands } => self.commands.clone_from(commands),
+            SessionEvent::Title { title } => self.title = Some(title.clone()),
+            SessionEvent::Draft { text } => self.draft.clone_from(text),
+            SessionEvent::Mcp { servers } => self.mcp.clone_from(servers),
+            SessionEvent::Clients { clients } => self.clients.clone_from(clients),
+            SessionEvent::Models { models } => self.models.clone_from(models),
+            SessionEvent::Tools { tools } => self.tools.clone_from(tools),
+            _ => {}
+        }
+    }
+}
+
+impl ThreadView {
+    fn apply(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::RunStarted { run, cause } => self.runs.push(RunRecord {
+                run: run.clone(),
+                cause: cause.clone(),
+                ended: None,
+            }),
+            SessionEvent::RunEnded {
+                run,
+                outcome,
+                totals,
+            } => {
+                self.streaming.clear();
+                self.fail_open_calls();
+                if let Some(record) = self.runs.iter_mut().rev().find(|record| record.run == *run) {
+                    record.ended = Some(RunEnd {
+                        outcome: outcome.clone(),
+                        totals: totals.clone(),
+                    });
+                }
+            }
+            SessionEvent::MessageChunk {
+                message,
+                kind,
+                delta,
+            } => self.stream(message, kind, delta),
+            SessionEvent::MessageCommitted(committed) => {
+                self.streaming
+                    .retain(|streaming| streaming.id != committed.id);
+                self.transcript.push(committed.clone());
+            }
+            SessionEvent::ToolCall { call } => match self.calls.get_mut(&call.id) {
+                Some(state) => state.call.clone_from(call),
+                None => {
+                    self.calls.insert(
+                        call.id.clone(),
+                        CallState {
+                            call: call.clone(),
+                            body: None,
+                            movable: false,
+                        },
+                    );
+                }
+            },
+            SessionEvent::ToolBody {
+                call,
+                body: ToolBodyPatch::Plain { text },
+            } => {
+                if let Some(state) = self.calls.get_mut(call) {
+                    state.body = Some(text.clone());
+                }
+            }
+            SessionEvent::ToolMovable { call, movable } => {
+                if let Some(state) = self.calls.get_mut(call) {
+                    state.movable = *movable;
+                }
+            }
+            SessionEvent::Usage { totals, .. } => self.totals.clone_from(totals),
+            SessionEvent::Retry { .. } => {
+                self.streaming.clear();
+                self.fail_open_calls();
+            }
+            SessionEvent::HistoryReset {
+                keep_through,
+                messages,
+            } => {
+                // A `keep_through` never seen means the view drifted. Keeping
+                // none leaves what the reset sends rather than a stale mix.
+                let kept = keep_through
+                    .as_ref()
+                    .and_then(|id| self.transcript.iter().position(|kept| kept.id == *id))
+                    .map_or(0, |last| last + 1);
+                self.transcript.truncate(kept);
+                self.transcript.extend_from_slice(messages);
+                self.streaming.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// What the TUI does to a run's calls that will never report back.
+    fn fail_open_calls(&mut self) {
+        for state in self.calls.values_mut() {
+            if matches!(state.call.status, ToolStatus::Pending | ToolStatus::Running) {
+                state.call.status = ToolStatus::Error;
+                state.movable = false;
+            }
+        }
+    }
+
+    fn stream(&mut self, message: &MessageId, kind: &ChunkKind, delta: &str) {
+        let index = self
+            .streaming
+            .iter()
+            .position(|streaming| streaming.id == *message)
+            .unwrap_or_else(|| {
+                self.streaming.push(StreamingMessage {
+                    id: message.clone(),
+                    chunks: Vec::new(),
+                });
+                self.streaming.len() - 1
+            });
+        let chunks = &mut self.streaming[index].chunks;
+        match chunks.last_mut() {
+            Some(last) if last.kind == *kind => last.text.push_str(delta),
+            _ => chunks.push(Chunk {
+                kind: kind.clone(),
+                text: delta.to_owned(),
+            }),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    use futures::executor::block_on;
+    use futures::{FutureExt, StreamExt};
+    use test_case::test_case;
+
+    use super::*;
+    use crate::testing::FakeHost;
+    use crate::testing::fixtures::{Fixture, load};
+    use crate::{
+        AskKinds, Attendance, ClientInfo, DoneReason, EndReason, EventStream, HostInfo,
+        ResumePoint, Seq, SessionApi, SessionInfo, SubscribeRequest, Subscriber, Subscription,
+        TokenUsage, UiSupport,
+    };
+
+    const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
+    const CHILD: &str = "3n1JkqdKt4wRBXkNUyC5Ew";
+    const CWD: &str = "/work";
+    const CLIENT: &str = "test";
+    const CALL: &str = "toolu_01";
+    const TOOL: &str = "bash";
+    const RUN: &str = "r-1";
+    const MESSAGE: &str = "m-1";
+    const MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const RETRY_MESSAGE: &str = "overloaded";
+    const CONTEXT_WINDOW: u32 = 200_000;
+    const ROOT_INPUT: u64 = 1_000;
+    const CHILD_INPUT: u64 = 300;
+    const FINAL_INPUT: u64 = 1_500;
+
+    fn fold(events: &[Sequenced]) -> SessionView {
+        let mut view = SessionView::default();
+        events.iter().for_each(|event| view.apply(event));
+        view
+    }
+
+    fn at(origin: Option<&Origin>, event: SessionEvent) -> Sequenced {
+        Sequenced {
+            seq: Seq(1),
+            origin: origin.cloned(),
+            by: None,
+            event,
+        }
+    }
+
+    fn child() -> Origin {
+        Origin {
+            parent_tool_call: ToolCallId(CALL.into()),
+            child: SessionId(CHILD.into()),
+            depth: 1,
+        }
+    }
+
+    fn call(status: ToolStatus) -> SessionEvent {
+        SessionEvent::ToolCall {
+            call: ToolCall {
+                id: ToolCallId(CALL.into()),
+                tool: TOOL.into(),
+                status,
+                summary: None,
+                raw_input: None,
+                annotation: None,
+                allowed_by: None,
+                written_path: None,
+                backgrounded: false,
+                parts: Vec::new(),
+                output: None,
+            },
+        }
+    }
+
+    fn spent(input: u64) -> SessionTotals {
+        SessionTotals {
+            usage: TokenUsage {
+                input,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn usage(totals: SessionTotals) -> SessionEvent {
+        SessionEvent::Usage {
+            message: MessageId(MESSAGE.into()),
+            model: MODEL.into(),
+            turn: totals.clone(),
+            totals,
+            context_size: None,
+            context_window: CONTEXT_WINDOW,
+        }
+    }
+
+    fn run_ended() -> SessionEvent {
+        SessionEvent::RunEnded {
+            run: RunId(RUN.into()),
+            outcome: RunOutcome::Done {
+                reason: DoneReason::Cancelled,
+                num_turns: 0,
+            },
+            totals: SessionTotals::default(),
+        }
+    }
+
+    fn retry() -> SessionEvent {
+        SessionEvent::Retry {
+            attempt: 1,
+            delay_ms: 0,
+            message: RETRY_MESSAGE.into(),
+        }
+    }
+
+    fn status(view: &SessionView, origin: Option<&Origin>) -> ToolStatus {
+        let thread = view.thread(origin).unwrap();
+        thread.calls[&ToolCallId(CALL.into())].call.status.clone()
+    }
+
+    #[test_case(run_ended() ; "run_ended")]
+    #[test_case(retry() ; "retry")]
+    fn open_calls_fail_in_their_own_thread_only(closing: SessionEvent) {
+        let child = child();
+        let mut view = fold(&[
+            at(None, call(ToolStatus::Running)),
+            at(Some(&child), call(ToolStatus::Pending)),
+        ]);
+        view.apply(&at(None, closing));
+        assert_eq!(status(&view, None), ToolStatus::Error);
+        assert_eq!(status(&view, Some(&child)), ToolStatus::Pending);
+    }
+
+    #[test]
+    fn totals_are_the_last_value_of_each_session() {
+        let child = child();
+        let mut view = fold(&[
+            at(None, usage(spent(ROOT_INPUT))),
+            at(Some(&child), usage(spent(CHILD_INPUT))),
+        ]);
+        assert_eq!(view.root.totals, spent(ROOT_INPUT));
+        assert_eq!(view.children[&child.child].totals, spent(CHILD_INPUT));
+        view.apply(&at(
+            None,
+            SessionEvent::SessionEnded {
+                reason: EndReason::Closed,
+                failure: None,
+                totals: spent(FINAL_INPUT),
+            },
+        ));
+        assert_eq!(view.root.totals, spent(FINAL_INPUT));
+    }
+
+    fn committed_id(event: &Sequenced) -> Option<&MessageId> {
+        match &event.event {
+            SessionEvent::MessageCommitted(committed) => Some(&committed.id),
+            _ => None,
+        }
+    }
+
+    fn woke_from_background(_log: &[Sequenced], view: &SessionView) {
+        assert!(view.root.runs.iter().any(|run| run.cause == RunCause::Wake));
+    }
+
+    fn subagent_stays_out_of_root(log: &[Sequenced], view: &SessionView) {
+        let child_messages: HashSet<&MessageId> = log
+            .iter()
+            .filter(|event| event.origin.is_some())
+            .filter_map(committed_id)
+            .collect();
+        assert!(!child_messages.is_empty());
+        assert!(
+            view.root
+                .transcript
+                .iter()
+                .all(|message| !child_messages.contains(&message.id))
+        );
+        assert!(!view.subagents.is_empty());
+        for (child, subagent) in &view.subagents {
+            assert!(subagent.ended.is_some());
+            let thread = view.thread(Some(&subagent.origin)).unwrap();
+            assert!(!thread.transcript.is_empty(), "{child} has no transcript");
+            assert!(!thread.runs.is_empty(), "{child} has no run");
+        }
+    }
+
+    fn retry_drops_streamed_chunks(log: &[Sequenced], _view: &SessionView) {
+        let retry = log
+            .iter()
+            .position(|event| matches!(event.event, SessionEvent::Retry { .. }))
+            .unwrap();
+        let origin = log[retry].origin.as_ref();
+        let streaming = |view: SessionView| view.thread(origin).unwrap().streaming.len();
+        assert_ne!(streaming(fold(&log[..retry])), 0);
+        assert_eq!(streaming(fold(&log[..=retry])), 0);
+    }
+
+    fn cancel_commits_what_streamed(log: &[Sequenced], view: &SessionView) {
+        let last_end = view.root.runs.last().and_then(|run| run.ended.as_ref());
+        assert!(matches!(
+            last_end.map(|end| &end.outcome),
+            Some(RunOutcome::Done {
+                reason: DoneReason::Cancelled,
+                ..
+            })
+        ));
+        let committed: HashSet<&MessageId> = view
+            .root
+            .transcript
+            .iter()
+            .map(|message| &message.id)
+            .collect();
+        let streamed = log
+            .iter()
+            .filter(|event| event.origin.is_none())
+            .filter_map(|event| match &event.event {
+                SessionEvent::MessageChunk { message, .. } => Some(message),
+                _ => None,
+            });
+        for message in streamed {
+            assert!(committed.contains(message), "{message} was never committed");
+        }
+    }
+
+    #[test_case(Fixture::BackgroundWake, woke_from_background ; "background_wake")]
+    #[test_case(Fixture::Subagent, subagent_stays_out_of_root ; "subagent")]
+    #[test_case(Fixture::RetryMidStream, retry_drops_streamed_chunks ; "retry_mid_stream")]
+    #[test_case(Fixture::Cancel, cancel_commits_what_streamed ; "cancel")]
+    fn fixture_folds_to_settled_view(fixture: Fixture, check: fn(&[Sequenced], &SessionView)) {
+        let log = load(fixture);
+        let view = fold(&log);
+        assert_eq!(view.state(), LiveState::Idle);
+        for thread in [&view.root].into_iter().chain(view.children.values()) {
+            assert!(thread.streaming.is_empty());
+            assert!(thread.runs.iter().all(|run| run.ended.is_some()));
+            assert!(thread.calls.values().all(|state| !matches!(
+                state.call.status,
+                ToolStatus::Pending | ToolStatus::Running
+            )));
+        }
+        check(&log, &view);
+    }
+
+    fn info() -> SessionInfo {
+        SessionInfo {
+            id: SessionId(SESSION.into()),
+            cwd: PathBuf::from(CWD),
+            host: HostInfo::default(),
+        }
+    }
+
+    fn request(resume: Option<ResumePoint>) -> SubscribeRequest {
+        SubscribeRequest {
+            session: info().id,
+            subscriber: Subscriber {
+                attendance: Attendance::Interactive,
+                asks: AskKinds::default(),
+                ui: UiSupport::default(),
+                client: ClientInfo {
+                    name: CLIENT.into(),
+                    version: CLIENT.into(),
+                },
+            },
+            resume,
+            rebind: None,
+        }
+    }
+
+    /// Folds what the stream already holds, which is all of it: the fake
+    /// host sends synchronously.
+    fn drain(view: &mut SessionView, mut events: EventStream) {
+        while let Some(Some(event)) = events.next().now_or_never() {
+            view.apply(&event);
+        }
+    }
+
+    /// One subscriber stays connected while `log[cut..]` is pushed, another
+    /// drops right after its catch-up and resumes from its `ReplayComplete`.
+    fn stayed_and_resumed(log: &[Sequenced], cut: usize) -> (SessionView, SessionView) {
+        let (before, after) = log.split_at(cut);
+        let host = FakeHost::new(info(), before.to_vec());
+        block_on(async {
+            let stayed = host.subscribe(request(None)).await.unwrap();
+            let Subscription {
+                epoch, mut events, ..
+            } = host.subscribe(request(None)).await.unwrap();
+            let mut resumed = SessionView::default();
+            let seq = loop {
+                let event = events.next().await.unwrap();
+                resumed.apply(&event);
+                if matches!(event.event, SessionEvent::ReplayComplete) {
+                    break event.seq;
+                }
+            };
+            drop(events);
+            after.iter().cloned().for_each(|event| host.push(event));
+            let replayed = host
+                .subscribe(request(Some(ResumePoint { epoch, seq })))
+                .await
+                .unwrap();
+            drain(&mut resumed, replayed.events);
+            let mut connected = SessionView::default();
+            drain(&mut connected, stayed.events);
+            (connected, resumed)
+        })
+    }
+
+    #[test_case(Fixture::BackgroundWake ; "background_wake")]
+    #[test_case(Fixture::Subagent ; "subagent")]
+    #[test_case(Fixture::RetryMidStream ; "retry_mid_stream")]
+    #[test_case(Fixture::Cancel ; "cancel")]
+    fn resuming_at_any_seq_equals_staying_connected(fixture: Fixture) {
+        let log = load(fixture);
+        let folded = fold(&log);
+        assert_eq!(fold(&log), folded);
+        for cut in (1..log.len()).filter(|&cut| log[cut].seq > log[cut - 1].seq) {
+            let (stayed, resumed) = stayed_and_resumed(&log, cut);
+            let seq = log[cut - 1].seq;
+            assert_eq!(stayed, folded, "connected through seq {seq}");
+            assert_eq!(resumed, folded, "resumed at seq {seq}");
+        }
+    }
+}

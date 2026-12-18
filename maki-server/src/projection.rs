@@ -1,0 +1,1706 @@
+//! The agent's events as session events. Every `AgentEvent` either becomes
+//! `SessionEvent`s in `Projection::agent` or is dropped there with its
+//! reason. The projection mints the host's ids through the source it was
+//! given, and reads no clock and does no I/O: what the agent never says (a
+//! dispatch, a subagent's end) the host feeds in as an [`Input`] of its own.
+//! The transcript comes from the history's own report of each change, so it
+//! is exactly what the agent keeps.
+
+use std::collections::HashMap;
+use std::mem;
+use std::path::PathBuf;
+
+use maki_agent::types::{TodoItem, TodoPriority, TodoStatus};
+use maki_agent::{
+    AgentEvent, DoneReason as AgentDoneReason, EndReason as ControlEnd, GrepFileEntry,
+    GrepLine as AgentGrepLine, InstructionBlock, PartStatus, RunOrigin, RunTotals, SessionControl,
+    SteerKind as AgentSteerKind, SubagentInfo, ToolDoneEvent, ToolOutput as AgentToolOutput,
+    ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent,
+};
+use maki_protocol::{
+    ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, GrepFile,
+    GrepLine, Image, InstructionFile, MessageId, Origin, PlanEntry, PlanPriority, PlanStatus,
+    QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId, SessionTotals, SteerKind,
+    Subagent, SubagentEnd, SubagentOptions, SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId,
+    ToolContent, ToolOutput, ToolPart, ToolStatus,
+};
+use maki_providers::{Message, RequestOptions, Role};
+
+/// Events of a nested subagent come up stamped with the top-level subagent
+/// above it, so every child the projection sees is one of the root's.
+const TOP_LEVEL_DEPTH: u8 = 1;
+const MODEL_SPEC_SEPARATOR: &str = "/";
+
+/// One fact the host learned, fed in the order it learned them.
+#[derive(Debug)]
+pub enum Input<'a> {
+    /// An envelope's event, with the subagent stamp it came under, `None`
+    /// for the root session's own events.
+    Agent {
+        event: AgentEvent,
+        subagent: Option<Child<'a>>,
+    },
+    /// The host handed queued work to the idle agent. The run starts here,
+    /// not when the agent says so, so a run that fails to start still ends.
+    Dispatched { cause: RunCause },
+    /// A subagent's session ended, as [`subagent_end`] reads its control.
+    SubagentEnded {
+        parent_tool_call: &'a str,
+        end: SubagentEnd,
+    },
+}
+
+/// The subagent stamp of an envelope. It holds live handles, so the
+/// projection only borrows it.
+#[derive(Debug)]
+pub struct Child<'a> {
+    pub info: &'a SubagentInfo,
+    /// Epoch milliseconds of `SessionControl::opened`, by the host's clock.
+    pub started_at: u64,
+}
+
+/// How a subagent's session ended, `None` while it runs. A failure after a
+/// stop or cancel is how the stop reached it, so it reads as cancelled. A
+/// close with no report reads as done.
+pub fn subagent_end(control: &SessionControl) -> Option<SubagentEnd> {
+    let ended = control.ended()?;
+    let stopped = matches!(ended, ControlEnd::Stopped(_) | ControlEnd::Cancelled);
+    let (status, summary) = match control.result() {
+        Some(Ok(answer)) => (SubagentStatus::Done, Some(answer)),
+        Some(Err(why)) if stopped => (SubagentStatus::Cancelled, Some(why)),
+        Some(Err(why)) => (SubagentStatus::Error, Some(why)),
+        None if ended == ControlEnd::Closed => (SubagentStatus::Done, None),
+        None => (SubagentStatus::Cancelled, Some(ended.to_string())),
+    };
+    Some(SubagentEnd { status, summary })
+}
+
+/// A projected event and the subagent session it belongs to. The host's log
+/// stamps `seq` and `by`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Projected {
+    pub origin: Option<Origin>,
+    pub event: SessionEvent,
+}
+
+pub struct Projection<M> {
+    mint: M,
+    root: Stream,
+    /// By the `tool_use` id of the call that opened them.
+    subagents: HashMap<String, SubagentSession>,
+}
+
+/// What one session of the tree is in the middle of.
+#[derive(Default)]
+struct Stream {
+    run: Option<RunId>,
+    /// The message the chunks since the last commit belong to.
+    message: Option<MessageId>,
+    /// `AutoCompacting` came, so the next compaction started on its own.
+    auto_compact: bool,
+    /// Calls still open, and moved ones, which can still change. Keyed per
+    /// session, since a child repeats its parent's ids.
+    calls: HashMap<String, ToolCall>,
+    /// The session's spend so far. The root's counts its descendants' too.
+    totals: SessionTotals,
+}
+
+impl Stream {
+    /// Drops what streamed since the last commit and the calls that will
+    /// never report back, as the view does on a `Retry` or `RunEnded`.
+    fn drop_in_flight(&mut self) {
+        self.message = None;
+        self.calls.retain(|_, call| !is_open(call));
+    }
+
+    /// The first chunk of a message mints its id, or the turn's `Usage` when
+    /// nothing streamed.
+    fn message_id(&mut self, mut mint: impl FnMut() -> String) -> MessageId {
+        self.message
+            .get_or_insert_with(|| MessageId(mint()))
+            .clone()
+    }
+}
+
+struct SubagentSession {
+    /// What its last `SessionEvent::Subagent` said.
+    announced: Subagent,
+    stream: Stream,
+}
+
+impl SubagentSession {
+    fn event(&self) -> SessionEvent {
+        let announced = &self.announced;
+        SessionEvent::Subagent {
+            origin: announced.origin.clone(),
+            name: announced.name.clone(),
+            prompt: announced.prompt.clone(),
+            model: announced.model.clone(),
+            parent_call: announced.parent_call.clone(),
+            options: announced.options.clone(),
+            started_at: announced.started_at,
+            context_tokens: announced.context_tokens,
+            ended: announced.ended.clone(),
+        }
+    }
+
+    /// A tab can open before its session speaks, so each field fills in from
+    /// the first stamp that names it, as the TUI's does. True when one did.
+    fn fill_missing(&mut self, info: &SubagentInfo) -> bool {
+        let announced = &mut self.announced;
+        let mut filled = false;
+        if announced.model.is_none() && info.model.is_some() {
+            announced.model.clone_from(&info.model);
+            filled = true;
+        }
+        if announced.parent_call.is_none()
+            && let Some(call) = &info.parent_call
+        {
+            announced.parent_call = Some(ToolCallId(call.clone()));
+            filled = true;
+        }
+        if announced.options.is_none()
+            && let Some(opts) = info.opts
+        {
+            announced.options = Some(subagent_options(opts));
+            filled = true;
+        }
+        filled
+    }
+}
+
+/// Whom a projected event is about: the session that sent the input, or the
+/// root, which hears what happens to its subagents.
+enum About {
+    Sender,
+    Root,
+}
+
+#[derive(Default)]
+struct Out {
+    events: Vec<(About, SessionEvent)>,
+}
+
+impl Out {
+    fn push(&mut self, event: SessionEvent) {
+        self.events.push((About::Sender, event));
+    }
+
+    fn push_root(&mut self, event: SessionEvent) {
+        self.events.push((About::Root, event));
+    }
+}
+
+impl<M: FnMut() -> String> Projection<M> {
+    /// `mint` hands out host ids that are never reused. `settled` is what
+    /// the session spent before, as its log says.
+    pub fn new(mint: M, settled: SessionTotals) -> Self {
+        Self {
+            mint,
+            root: Stream {
+                totals: settled,
+                ..Stream::default()
+            },
+            subagents: HashMap::new(),
+        }
+    }
+
+    pub fn project(&mut self, input: Input<'_>) -> Vec<Projected> {
+        let mut out = Out::default();
+        let session = match input {
+            Input::Agent { event, subagent } => {
+                let session = subagent
+                    .as_ref()
+                    .map(|child| child.info)
+                    .map(|info| info.parent_tool_use_id.as_str());
+                if let Some(child) = &subagent {
+                    self.enter(child, &mut out);
+                }
+                self.agent(event, session, &mut out);
+                session
+            }
+            Input::Dispatched { cause } => {
+                self.open_run(None, cause, &mut out);
+                None
+            }
+            Input::SubagentEnded {
+                parent_tool_call,
+                end,
+            } => {
+                if let Some(subagent) = self
+                    .subagents
+                    .get_mut(parent_tool_call)
+                    .filter(|subagent| subagent.announced.ended.is_none())
+                {
+                    subagent.announced.ended = Some(end);
+                    out.push_root(subagent.event());
+                }
+                None
+            }
+        };
+        self.stamp(session, out)
+    }
+
+    fn agent(&mut self, event: AgentEvent, session: Option<&str>, out: &mut Out) {
+        if opens_run(&event, session.is_none()) {
+            self.open_run(session, RunCause::Prompt { items: Vec::new() }, out);
+        }
+        match event {
+            // The dispatch opened the host's runs. One the host did not
+            // dispatch opens here.
+            AgentEvent::RunStarted { origin } => {
+                if self.stream(session).0.run.is_none() {
+                    let cause = self.cause(origin);
+                    self.open_run(session, cause, out);
+                }
+            }
+            AgentEvent::TextDelta { text } => self.chunk(session, ChunkKind::Text, text, out),
+            AgentEvent::ThinkingDelta { text } => {
+                self.chunk(session, ChunkKind::Thinking, text, out);
+            }
+            AgentEvent::ProgressUpdate { text } => {
+                self.chunk(session, ChunkKind::Progress, text, out);
+            }
+            AgentEvent::ToolPending { id, name } => {
+                let call = new_call(id.clone(), name);
+                self.stream(session).0.calls.insert(id, call.clone());
+                out.push(SessionEvent::ToolCall { call });
+            }
+            AgentEvent::ToolStart(start) => {
+                // `render_header` is styled and `input` is `raw_input` typed:
+                // `summary` and `raw_input` carry both until WP9's styled ops.
+                let ToolStartEvent {
+                    id,
+                    tool,
+                    summary,
+                    annotation,
+                    raw_input,
+                    render_header: _,
+                    input: _,
+                    output: _,
+                } = *start;
+                let (stream, _) = self.stream(session);
+                let call = stream
+                    .calls
+                    .entry(id)
+                    .or_insert_with_key(|id| new_call(id.clone(), tool.to_string()));
+                call.tool = tool.to_string();
+                call.status = ToolStatus::Running;
+                call.summary = Some(summary);
+                call.annotation = annotation;
+                call.raw_input = raw_input;
+                out.push(SessionEvent::ToolCall { call: call.clone() });
+            }
+            AgentEvent::ToolOutput { id, content } => out.push(SessionEvent::ToolBody {
+                call: ToolCallId(id),
+                body: ToolBodyPatch::Plain { text: content },
+            }),
+            AgentEvent::ToolDone(done) => self.tool_done(*done, session, out),
+            AgentEvent::ToolMovable { id, movable } => out.push(SessionEvent::ToolMovable {
+                call: ToolCallId(id),
+                movable,
+            }),
+            AgentEvent::ToolParts { id, parts } => self.upsert(session, &id, out, |call| {
+                call.parts = parts.into_iter().map(tool_part).collect();
+            }),
+            AgentEvent::TurnComplete(turn) => self.turn_complete(*turn, session, out),
+            // `HistoryAppended` commits the results as history keeps them.
+            AgentEvent::ToolResultsSubmitted { .. } => {}
+            AgentEvent::HistoryAppended { message } => self.commit(session, *message, out),
+            AgentEvent::HistoryReplaced { messages } => {
+                let (stream, mint) = self.stream(session);
+                stream.message = None;
+                let messages = messages
+                    .into_iter()
+                    .map(|message| CommittedMessage {
+                        id: MessageId(mint()),
+                        message,
+                    })
+                    .collect();
+                out.push(SessionEvent::HistoryReset {
+                    keep_through: None,
+                    messages,
+                });
+            }
+            // The prompt lands as `HistoryAppended`, and the host's queue
+            // says it left.
+            AgentEvent::QueueItemConsumed { .. } => {}
+            // The host's queue fold emits `Queue`.
+            AgentEvent::QueueDrained => {}
+            AgentEvent::Done {
+                usage,
+                cost,
+                list_cost,
+                num_turns,
+                reason,
+                context_size: _,
+                context_window: _,
+            } => {
+                let outcome = RunOutcome::Done {
+                    reason: done_reason(reason),
+                    num_turns,
+                };
+                let totals = SessionTotals {
+                    usage: usage.into(),
+                    cost,
+                    list_cost,
+                };
+                self.end_run(session, outcome, totals, out);
+            }
+            // Absorbed into the `Compaction` start that follows it. Its sizes
+            // are the last `Usage`'s.
+            AgentEvent::AutoCompacting { .. } => self.stream(session).0.auto_compact = true,
+            AgentEvent::CompactionStarted => {
+                let auto = mem::take(&mut self.stream(session).0.auto_compact);
+                out.push(SessionEvent::Compaction {
+                    stage: CompactionStage::Started { auto },
+                });
+            }
+            AgentEvent::CompactionDone {
+                context_size_before,
+                context_size_after,
+                context_window,
+                summary,
+                duration_ms,
+                plugin,
+            } => out.push(SessionEvent::Compaction {
+                stage: CompactionStage::Done {
+                    context_size_before,
+                    context_size_after,
+                    context_window,
+                    summary,
+                    duration_ms,
+                    plugin,
+                },
+            }),
+            AgentEvent::Retry {
+                attempt,
+                message,
+                delay_ms,
+            } => {
+                self.stream(session).0.drop_in_flight();
+                out.push(SessionEvent::Retry {
+                    attempt,
+                    delay_ms,
+                    message,
+                });
+            }
+            AgentEvent::Error {
+                message,
+                auth,
+                totals,
+            } => self.end_run(
+                session,
+                RunOutcome::Error { message, auth },
+                spent(totals),
+                out,
+            ),
+            // The host's ask router raises `Ask::Permission` with the context
+            // this event lacks (input, file, where answers land) and mints
+            // its `AskId`.
+            AgentEvent::PermissionRequest { .. } => {}
+            AgentEvent::AllowedByPlugin { id, plugin } => {
+                self.upsert(session, &id, out, |call| call.allowed_by = Some(plugin));
+            }
+            // The host raises `Ask::Auth` with the provider and URL this
+            // event lacks (decision 9).
+            AgentEvent::AuthRequired => {}
+            // Wakes a frontend's loop and says nothing.
+            AgentEvent::Nudge => {}
+            AgentEvent::Notice { text } => out.push(SessionEvent::Notice { text }),
+            AgentEvent::ObservationLine {
+                text,
+                detail,
+                markdown,
+                end,
+            } => out.push(SessionEvent::Observation {
+                text,
+                detail,
+                markdown,
+                end: end.map(Into::into),
+            }),
+            AgentEvent::Steered { kind, text } => out.push(SessionEvent::Steered {
+                kind: steer_kind(kind),
+                text,
+                item: None,
+            }),
+            // A plugin task's transcript so far, for the session file. Its
+            // history already reported every message.
+            AgentEvent::SubagentHistory { .. } => {}
+            AgentEvent::ToolSnapshot {
+                id,
+                snapshot,
+                theme_gen: _,
+            } => out.push(SessionEvent::ToolBody {
+                call: ToolCallId(id),
+                body: ToolBodyPatch::Plain {
+                    text: snapshot.text(),
+                },
+            }),
+            // Styled, and `ToolCall::summary` carries the plain header until
+            // WP9's styled ops.
+            AgentEvent::ToolHeaderSnapshot { .. } => {}
+            // A shared buffer is a pointer. The host samples it into
+            // `ToolBody` (WP9).
+            AgentEvent::LiveToolBuf { .. } => {}
+            AgentEvent::PromptProgress {
+                processed,
+                total,
+                cache,
+            } => out.push(SessionEvent::PromptProgress {
+                processed,
+                total,
+                cache,
+            }),
+            // `SessionEvents::next` swallows it, so a host never reads one.
+            AgentEvent::StreamClosed => {}
+        }
+    }
+
+    /// Announces a subagent the first time it speaks, and again when a
+    /// later stamp names what the first lacked.
+    fn enter(&mut self, child: &Child<'_>, out: &mut Out) {
+        let key = &child.info.parent_tool_use_id;
+        if let Some(subagent) = self.subagents.get_mut(key) {
+            if subagent.fill_missing(child.info) {
+                out.push_root(subagent.event());
+            }
+            return;
+        }
+        let info = child.info;
+        let subagent = SubagentSession {
+            announced: Subagent {
+                origin: Origin {
+                    parent_tool_call: ToolCallId(key.clone()),
+                    child: SessionId((self.mint)()),
+                    depth: TOP_LEVEL_DEPTH,
+                },
+                name: info.name.clone(),
+                prompt: info.prompt.clone(),
+                model: info.model.clone(),
+                parent_call: info.parent_call.clone().map(ToolCallId),
+                options: info.opts.map(subagent_options),
+                started_at: child.started_at,
+                context_tokens: None,
+                ended: None,
+            },
+            stream: Stream::default(),
+        };
+        out.push_root(subagent.event());
+        self.subagents.insert(key.clone(), subagent);
+    }
+
+    /// One `Origin` clone per event of a subagent, none per input.
+    fn stamp(&self, session: Option<&str>, out: Out) -> Vec<Projected> {
+        let origin = session
+            .and_then(|key| self.subagents.get(key))
+            .map(|subagent| &subagent.announced.origin);
+        out.events
+            .into_iter()
+            .map(|(about, event)| Projected {
+                origin: match about {
+                    About::Sender => origin.cloned(),
+                    About::Root => None,
+                },
+                event,
+            })
+            .collect()
+    }
+
+    fn stream(&mut self, session: Option<&str>) -> (&mut Stream, &mut M) {
+        let stream = match session.and_then(|key| self.subagents.get_mut(key)) {
+            Some(subagent) => &mut subagent.stream,
+            None => &mut self.root,
+        };
+        (stream, &mut self.mint)
+    }
+
+    fn open_run(&mut self, session: Option<&str>, cause: RunCause, out: &mut Out) {
+        let (stream, mint) = self.stream(session);
+        if stream.run.is_some() {
+            return;
+        }
+        let run = RunId(mint());
+        stream.run = Some(run.clone());
+        out.push(SessionEvent::RunStarted { run, cause });
+    }
+
+    /// A run the host never dispatched answers no queue item.
+    fn cause(&mut self, origin: RunOrigin) -> RunCause {
+        match origin {
+            RunOrigin::Prompt { .. } => RunCause::Prompt { items: Vec::new() },
+            // The result that woke it lands as an observation.
+            RunOrigin::Woken { text: _ } => RunCause::Wake,
+            // A plugin's request is an item the host mints (decision 16).
+            RunOrigin::Compact { .. } | RunOrigin::Requested => RunCause::Compact {
+                item: QueueItemId((self.mint)()),
+            },
+        }
+    }
+
+    fn chunk(&mut self, session: Option<&str>, kind: ChunkKind, delta: String, out: &mut Out) {
+        let (stream, mint) = self.stream(session);
+        let message = stream.message_id(mint);
+        out.push(SessionEvent::MessageChunk {
+            message,
+            kind,
+            delta,
+        });
+    }
+
+    /// An assistant message commits under the id its chunks streamed with,
+    /// so it replaces them. Anything else is new.
+    fn commit(&mut self, session: Option<&str>, message: Message, out: &mut Out) {
+        let (stream, mint) = self.stream(session);
+        let streamed = match message.role {
+            Role::Assistant => stream.message.take(),
+            Role::User => None,
+        };
+        let id = streamed.unwrap_or_else(|| MessageId(mint()));
+        out.push(SessionEvent::MessageCommitted(CommittedMessage {
+            id,
+            message,
+        }));
+    }
+
+    fn upsert(
+        &mut self,
+        session: Option<&str>,
+        id: &str,
+        out: &mut Out,
+        change: impl FnOnce(&mut ToolCall),
+    ) {
+        if let Some(call) = self.stream(session).0.calls.get_mut(id) {
+            change(call);
+            out.push(SessionEvent::ToolCall { call: call.clone() });
+        }
+    }
+
+    /// A moved call's output is its receipt, and the call stays known for
+    /// the parts it reports from the background.
+    fn tool_done(&mut self, done: ToolDoneEvent, session: Option<&str>, out: &mut Out) {
+        let written_path = done.written_path().map(PathBuf::from);
+        let ToolDoneEvent {
+            id,
+            tool,
+            output,
+            is_error,
+            annotation,
+            written_path: _,
+            call: record,
+            backgrounded,
+        } = done;
+        let (stream, _) = self.stream(session);
+        let calls = &mut stream.calls;
+        let call = calls
+            .entry(id.clone())
+            .or_insert_with_key(|id| new_call(id.clone(), tool.to_string()));
+        call.status = if is_error {
+            ToolStatus::Error
+        } else {
+            ToolStatus::Done
+        };
+        if annotation.is_some() {
+            call.annotation = annotation;
+        }
+        if let Some(record) = record {
+            call.raw_input = Some(record.input);
+        }
+        call.written_path = written_path;
+        call.backgrounded = backgrounded;
+        call.output = Some(tool_output(&output));
+        out.push(SessionEvent::ToolCall { call: call.clone() });
+        if !backgrounded {
+            calls.remove(&id);
+        }
+    }
+
+    /// The turn's message commits when history keeps it, under the id its
+    /// `Usage` names. A subagent's spend counts toward the root's too.
+    fn turn_complete(&mut self, turn: TurnCompleteEvent, session: Option<&str>, out: &mut Out) {
+        let TurnCompleteEvent {
+            message: _,
+            usage,
+            model,
+            provider,
+            cost,
+            subsidised_list_cost,
+            context_size,
+            context_window,
+        } = turn;
+        let spent = SessionTotals {
+            usage: usage.into(),
+            cost,
+            list_cost: subsidised_list_cost.or(cost),
+        };
+        if session.is_some() {
+            add(&mut self.root.totals, &spent);
+        }
+        let (stream, mint) = self.stream(session);
+        add(&mut stream.totals, &spent);
+        out.push(SessionEvent::Usage {
+            message: stream.message_id(mint),
+            model: model_spec(&provider, &model),
+            turn: spent,
+            totals: stream.totals.clone(),
+            context_size,
+            context_window,
+        });
+        if let Some(subagent) = session.and_then(|key| self.subagents.get_mut(key)) {
+            subagent.announced.context_tokens = Some(saturate(usage.context_tokens()));
+            out.push_root(subagent.event());
+        }
+    }
+
+    /// `totals` is what the run spent, its subagents' runs included. An
+    /// error with no run to end is the root session failing, so it ends
+    /// the session.
+    fn end_run(
+        &mut self,
+        session: Option<&str>,
+        outcome: RunOutcome,
+        totals: SessionTotals,
+        out: &mut Out,
+    ) {
+        let (stream, _) = self.stream(session);
+        stream.drop_in_flight();
+        stream.auto_compact = false;
+        if let Some(run) = stream.run.take() {
+            out.push(SessionEvent::RunEnded {
+                run,
+                outcome,
+                totals,
+            });
+        } else if let RunOutcome::Error { message, auth } = outcome {
+            out.push(SessionEvent::SessionEnded {
+                reason: EndReason::Failed,
+                failure: Some(Failure { message, auth }),
+                totals: self.root.totals.clone(),
+            });
+        }
+    }
+}
+
+/// Whether `event` only happens inside a run, so a session that sent it
+/// with no run open (a subagent's, whose runs open with no `RunStarted`) is
+/// running now. A root error outside a run is the session failing instead.
+fn opens_run(event: &AgentEvent, root: bool) -> bool {
+    match event {
+        AgentEvent::Error { .. } => !root,
+        AgentEvent::TextDelta { .. }
+        | AgentEvent::ThinkingDelta { .. }
+        | AgentEvent::ProgressUpdate { .. }
+        | AgentEvent::ToolPending { .. }
+        | AgentEvent::ToolStart(_)
+        | AgentEvent::TurnComplete(_)
+        | AgentEvent::ToolResultsSubmitted { .. }
+        | AgentEvent::QueueItemConsumed { .. }
+        | AgentEvent::Done { .. }
+        | AgentEvent::AutoCompacting { .. }
+        | AgentEvent::CompactionStarted
+        | AgentEvent::CompactionDone { .. }
+        | AgentEvent::Retry { .. }
+        | AgentEvent::AuthRequired
+        | AgentEvent::ObservationLine { .. }
+        | AgentEvent::Steered { .. }
+        | AgentEvent::PromptProgress { .. } => true,
+        // Opens its own run, with its cause.
+        AgentEvent::RunStarted { .. }
+        // A moved call reports, asks and ends after its run did, and a
+        // frontend edits the history between runs.
+        | AgentEvent::ToolOutput { .. }
+        | AgentEvent::ToolDone(_)
+        | AgentEvent::ToolMovable { .. }
+        | AgentEvent::ToolParts { .. }
+        | AgentEvent::PermissionRequest { .. }
+        | AgentEvent::AllowedByPlugin { .. }
+        | AgentEvent::HistoryAppended { .. }
+        | AgentEvent::HistoryReplaced { .. }
+        // Trail a run or say nothing about one.
+        | AgentEvent::QueueDrained
+        | AgentEvent::Nudge
+        | AgentEvent::Notice { .. }
+        | AgentEvent::SubagentHistory { .. }
+        | AgentEvent::ToolSnapshot { .. }
+        | AgentEvent::ToolHeaderSnapshot { .. }
+        | AgentEvent::LiveToolBuf { .. }
+        | AgentEvent::StreamClosed => false,
+    }
+}
+
+fn is_open(call: &ToolCall) -> bool {
+    matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
+}
+
+fn new_call(id: String, tool: String) -> ToolCall {
+    ToolCall {
+        id: ToolCallId(id),
+        tool,
+        status: ToolStatus::Pending,
+        summary: None,
+        raw_input: None,
+        annotation: None,
+        allowed_by: None,
+        written_path: None,
+        backgrounded: false,
+        parts: Vec::new(),
+        output: None,
+    }
+}
+
+fn tool_output(output: &AgentToolOutput) -> ToolOutput {
+    ToolOutput {
+        text: output.as_text(),
+        content: tool_content(output),
+    }
+}
+
+/// The kinds a frontend renders from fields. A diff never says whether its
+/// call created the file, so `old_text` is always there.
+fn tool_content(output: &AgentToolOutput) -> Option<ToolContent> {
+    let content = match output {
+        AgentToolOutput::Diff {
+            path,
+            before,
+            after,
+            summary,
+        } => ToolContent::Diff {
+            path: PathBuf::from(path),
+            old_text: Some(before.clone()),
+            new_text: after.clone(),
+            summary: summary.clone(),
+        },
+        AgentToolOutput::ReadCode {
+            path,
+            start_line,
+            lines,
+            total_lines,
+            instructions,
+        } => ToolContent::ReadCode {
+            path: PathBuf::from(path),
+            start_line: saturate(*start_line),
+            lines: lines.clone(),
+            total_lines: saturate(*total_lines),
+            instructions: instructions
+                .as_deref()
+                .map(instruction_files)
+                .unwrap_or_default(),
+        },
+        AgentToolOutput::WriteCode {
+            path,
+            byte_count,
+            lines,
+        } => ToolContent::WriteCode {
+            path: PathBuf::from(path),
+            byte_count: u64::try_from(*byte_count).unwrap_or(u64::MAX),
+            lines: lines.clone(),
+        },
+        AgentToolOutput::TodoList(items) => ToolContent::TodoList {
+            entries: items.iter().map(plan_entry).collect(),
+        },
+        AgentToolOutput::GrepResult { entries } => ToolContent::GrepResult {
+            files: entries.iter().map(grep_file).collect(),
+        },
+        AgentToolOutput::Image { source, text: _ } => ToolContent::Image {
+            image: Image::from(source),
+        },
+        AgentToolOutput::Markdown(_) => ToolContent::Markdown,
+        AgentToolOutput::Instructions { blocks } => ToolContent::Instructions {
+            files: instruction_files(blocks),
+        },
+        AgentToolOutput::Plain(_) | AgentToolOutput::ReadDir(_) | AgentToolOutput::Batch { .. } => {
+            return None;
+        }
+    };
+    Some(content)
+}
+
+fn instruction_files(blocks: &[InstructionBlock]) -> Vec<InstructionFile> {
+    blocks
+        .iter()
+        .map(|block| InstructionFile {
+            path: PathBuf::from(&block.path),
+            content: block.content.clone(),
+        })
+        .collect()
+}
+
+fn plan_entry(item: &TodoItem) -> PlanEntry {
+    PlanEntry {
+        content: item.content.clone(),
+        status: match item.status {
+            TodoStatus::Pending => PlanStatus::Pending,
+            TodoStatus::InProgress => PlanStatus::InProgress,
+            TodoStatus::Completed => PlanStatus::Completed,
+            TodoStatus::Cancelled => PlanStatus::Cancelled,
+        },
+        priority: match item.priority {
+            TodoPriority::High => PlanPriority::High,
+            TodoPriority::Medium => PlanPriority::Medium,
+            TodoPriority::Low => PlanPriority::Low,
+        },
+    }
+}
+
+fn grep_file(entry: &GrepFileEntry) -> GrepFile {
+    GrepFile {
+        path: PathBuf::from(&entry.path),
+        groups: entry
+            .groups
+            .iter()
+            .map(|group| group.lines.iter().map(grep_line).collect())
+            .collect(),
+    }
+}
+
+fn grep_line(line: &AgentGrepLine) -> GrepLine {
+    GrepLine {
+        line: saturate(line.line_nr),
+        text: line.text.clone(),
+        is_match: line.is_match,
+        cut: line.cut,
+    }
+}
+
+fn subagent_options(opts: RequestOptions) -> SubagentOptions {
+    SubagentOptions {
+        thinking: opts.thinking.to_string(),
+        fast: opts.fast,
+    }
+}
+
+/// Its live buffer is a pointer, so the host streams it as `ToolBody` (WP9).
+fn tool_part(part: AgentToolPart) -> ToolPart {
+    ToolPart {
+        id: part.id,
+        name: part.name,
+        tool: part.tool.to_string(),
+        status: match part.status {
+            PartStatus::Working => ToolStatus::Running,
+            PartStatus::Done => ToolStatus::Done,
+            PartStatus::Error => ToolStatus::Error,
+            PartStatus::Cancelled => ToolStatus::Cancelled,
+        },
+    }
+}
+
+fn done_reason(reason: AgentDoneReason) -> DoneReason {
+    match reason {
+        AgentDoneReason::EndTurn => DoneReason::EndTurn,
+        AgentDoneReason::MaxTokens => DoneReason::MaxTokens,
+        AgentDoneReason::MaxTurns => DoneReason::MaxTurns,
+        AgentDoneReason::MaxBudget => DoneReason::MaxBudget,
+        AgentDoneReason::Cancelled => DoneReason::Cancelled,
+        AgentDoneReason::Compact => DoneReason::Compact,
+        AgentDoneReason::Dropped => DoneReason::Dropped,
+    }
+}
+
+fn steer_kind(kind: AgentSteerKind) -> SteerKind {
+    match kind {
+        AgentSteerKind::MessageRewritten => SteerKind::MessageRewritten,
+        AgentSteerKind::MessageDropped => SteerKind::MessageDropped,
+        AgentSteerKind::Continued => SteerKind::Continued,
+        AgentSteerKind::CompactDeferred => SteerKind::CompactDeferred,
+        AgentSteerKind::CompactContinued => SteerKind::CompactContinued,
+    }
+}
+
+fn spent(totals: RunTotals) -> SessionTotals {
+    SessionTotals {
+        usage: totals.usage.into(),
+        cost: totals.cost,
+        list_cost: totals.list_cost,
+    }
+}
+
+/// `model` is a bare id, so the provider that served the turn names it.
+fn model_spec(provider: &str, model: &str) -> String {
+    if provider.is_empty() {
+        model.to_owned()
+    } else {
+        [provider, model].join(MODEL_SPEC_SEPARATOR)
+    }
+}
+
+fn saturate(count: impl TryInto<u32>) -> u32 {
+    count.try_into().unwrap_or(u32::MAX)
+}
+
+fn add(total: &mut SessionTotals, more: &SessionTotals) {
+    total.usage.input += more.usage.input;
+    total.usage.output += more.usage.output;
+    total.usage.cache_creation += more.usage.cache_creation;
+    total.usage.cache_read += more.usage.cache_read;
+    total.cost = add_cost(total.cost, more.cost);
+    total.list_cost = add_cost(total.list_cost, more.list_cost);
+}
+
+fn add_cost(total: Option<f64>, more: Option<f64>) -> Option<f64> {
+    match (total, more) {
+        (Some(total), Some(more)) => Some(total + more),
+        (total, more) => total.or(more),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::{env, fs};
+
+    use maki_agent::types::tool_results;
+    use maki_agent::{
+        BufferSnapshot, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, SharedBuf,
+        TaskEnd, TextOutput, USER_CANCEL_MARKER,
+    };
+    use maki_config::ToolKey;
+    use maki_protocol::testing::fixtures::{Fixture, RECORD};
+    use maki_protocol::{Seq, Sequenced};
+    use maki_providers::{ContentBlock, TokenUsage};
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::*;
+
+    const ID_PREFIX: &str = "id-";
+    const TAG: &str = "type";
+    const UPDATE_FIXTURES: &str = "MAKI_UPDATE_FIXTURES";
+    const UPDATE: &str = "1";
+    const LINE_END: &str = "\n";
+    const CUT_SEPARATOR: &str = "\n\n";
+
+    const INPUT: InputId = 1;
+    const ITEM: &str = "key-1";
+    const PROMPT: &str = "build it and find the auth check";
+    const CALL: &str = "toolu_bash";
+    const TOOL: &str = "bash";
+    const SUMMARY: &str = "make";
+    const RECEIPT: &str = "moved to the background";
+    const ANSWER: &str = "Started the build.";
+    const WAKE_RESULT: &str = "make finished with exit code 0";
+    const OBSERVATION: &str = "bash finished";
+    const WOKEN_ANSWER: &str = "The build passed.";
+    const TASK_CALL: &str = "toolu_task";
+    const TASK_TOOL: &str = "task";
+    const SUBAGENT_NAME: &str = "explore";
+    const SUBAGENT_PROMPT: &str = "find where auth is checked";
+    const SUBAGENT_MODEL: &str = "anthropic/claude-haiku";
+    const STARTED_AT: u64 = 1_765_000_000_000;
+    const READ_CALL: &str = "toolu_read";
+    const READ_TOOL: &str = "read";
+    const FILE_PATH: &str = "src/auth.rs";
+    const FILE_TEXT: &str = "fn check() {}";
+    const SUBAGENT_ANSWER: &str = "auth lives in src/auth.rs";
+    const FINAL_ANSWER: &str = "Auth is checked in src/auth.rs.";
+    const STALE_DELTA: &str = "Started the bu";
+    const RETRY_MESSAGE: &str = "overloaded";
+    const RETRY_DELAY_MS: u64 = 1_000;
+    const ERROR_MESSAGE: &str = "invalid x-api-key";
+    const PARTIAL: &str = "Partial answer  ";
+    const THOUGHT: &str = "thinking it over";
+    const PLUGIN: &str = "guard";
+    const NOTICE: &str = "the date changed";
+    const MODEL: &str = "claude-sonnet";
+    const PROVIDER: &str = "anthropic";
+    const TURN_COST: f64 = 0.01;
+    const CONTEXT_SIZE: u32 = 1_200;
+    const CONTEXT_WINDOW: u32 = 200_000;
+    const INPUT_TOKENS: u64 = 1_000;
+    const OUTPUT_TOKENS: u64 = 200;
+    const PROCESSED: u32 = 10;
+    const TOTAL: u32 = 20;
+    const CACHED: u32 = 5;
+    const DURATION_MS: u64 = 3_000;
+    const IMAGE_DATA: &str = "iVBORw0KGgo=";
+
+    const RUN_STARTED: &str = "run_started";
+    const RUN_ENDED: &str = "run_ended";
+    const CHUNK: &str = "message_chunk";
+    const COMMITTED: &str = "message_committed";
+    const HISTORY_RESET: &str = "history_reset";
+    const USAGE: &str = "usage";
+    const TOOL_CALL: &str = "tool_call";
+    const TOOL_BODY: &str = "tool_body";
+    const TOOL_MOVABLE: &str = "tool_movable";
+    const COMPACTION: &str = "compaction";
+    const RETRY: &str = "retry";
+    const NOTICE_KIND: &str = "notice";
+    const OBSERVATION_KIND: &str = "observation";
+    const STEERED: &str = "steered";
+    const PROMPT_PROGRESS: &str = "prompt_progress";
+    const SUBAGENT: &str = "subagent";
+    const SESSION_ENDED: &str = "session_ended";
+
+    const DIFF: &str = "diff";
+    const READ_CODE: &str = "read_code";
+    const WRITE_CODE: &str = "write_code";
+    const TODO_LIST: &str = "todo_list";
+    const GREP_RESULT: &str = "grep_result";
+    const IMAGE: &str = "image";
+    const MARKDOWN: &str = "markdown";
+    const INSTRUCTIONS: &str = "instructions";
+
+    /// One input of a trajectory, owned, so a trajectory needs no
+    /// `SubagentInfo` to borrow until it is projected.
+    enum Step {
+        Root(AgentEvent),
+        Child(AgentEvent),
+        Dispatched,
+        ChildEnded,
+    }
+
+    impl Step {
+        fn input(self, explorer: &SubagentInfo) -> Input<'_> {
+            match self {
+                Self::Root(event) => Input::Agent {
+                    event,
+                    subagent: None,
+                },
+                Self::Child(event) => Input::Agent {
+                    event,
+                    subagent: Some(Child {
+                        info: explorer,
+                        started_at: STARTED_AT,
+                    }),
+                },
+                Self::Dispatched => Input::Dispatched {
+                    cause: RunCause::Prompt {
+                        items: vec![item()],
+                    },
+                },
+                Self::ChildEnded => Input::SubagentEnded {
+                    parent_tool_call: TASK_CALL,
+                    end: SubagentEnd {
+                        status: SubagentStatus::Done,
+                        summary: Some(SUBAGENT_ANSWER.into()),
+                    },
+                },
+            }
+        }
+    }
+
+    fn projection() -> Projection<impl FnMut() -> String> {
+        let mut minted = 0;
+        Projection::new(
+            move || {
+                minted += 1;
+                minted_id(minted)
+            },
+            SessionTotals::default(),
+        )
+    }
+
+    fn minted_id(nth: u32) -> String {
+        format!("{ID_PREFIX}{nth}")
+    }
+
+    fn project_all(steps: Vec<Step>) -> Vec<Projected> {
+        let explorer = explorer();
+        let mut projection = projection();
+        steps
+            .into_iter()
+            .flat_map(|step| projection.project(step.input(&explorer)))
+            .collect()
+    }
+
+    fn root(event: AgentEvent) -> Step {
+        Step::Root(event)
+    }
+
+    fn child(event: AgentEvent) -> Step {
+        Step::Child(event)
+    }
+
+    fn explorer() -> SubagentInfo {
+        SubagentInfo {
+            parent_tool_use_id: TASK_CALL.into(),
+            name: SUBAGENT_NAME.into(),
+            prompt: Some(SUBAGENT_PROMPT.into()),
+            model: Some(SUBAGENT_MODEL.into()),
+            opts: Some(RequestOptions::default()),
+            answer_tx: None,
+            control: Arc::default(),
+            parent_call: None,
+        }
+    }
+
+    fn item() -> QueueItemId {
+        QueueItemId(ITEM.into())
+    }
+
+    fn prompt_run() -> AgentEvent {
+        AgentEvent::RunStarted {
+            origin: RunOrigin::Prompt {
+                input: INPUT,
+                text: PROMPT.into(),
+            },
+        }
+    }
+
+    fn text(delta: &str) -> AgentEvent {
+        AgentEvent::TextDelta { text: delta.into() }
+    }
+
+    fn appended(message: Message) -> AgentEvent {
+        AgentEvent::HistoryAppended {
+            message: Box::new(message),
+        }
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            ..Default::default()
+        }
+    }
+
+    fn calling(id: &str, tool: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(id, tool, json!({}))],
+            ..Default::default()
+        }
+    }
+
+    fn usage() -> TokenUsage {
+        TokenUsage {
+            input: INPUT_TOKENS,
+            output: OUTPUT_TOKENS,
+            ..Default::default()
+        }
+    }
+
+    fn turn_spent() -> SessionTotals {
+        SessionTotals {
+            usage: usage().into(),
+            cost: Some(TURN_COST),
+            list_cost: Some(TURN_COST),
+        }
+    }
+
+    fn turn(message: Message) -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message,
+            usage: usage(),
+            model: MODEL.into(),
+            provider: Arc::from(PROVIDER),
+            cost: Some(TURN_COST),
+            subsidised_list_cost: None,
+            context_size: Some(CONTEXT_SIZE),
+            context_window: CONTEXT_WINDOW,
+        }))
+    }
+
+    fn done(reason: AgentDoneReason, num_turns: u32) -> AgentEvent {
+        AgentEvent::Done {
+            usage: usage(),
+            cost: Some(TURN_COST),
+            list_cost: Some(TURN_COST),
+            context_size: CONTEXT_SIZE,
+            context_window: CONTEXT_WINDOW,
+            num_turns,
+            reason,
+        }
+    }
+
+    fn auth_error() -> AgentEvent {
+        AgentEvent::Error {
+            message: ERROR_MESSAGE.into(),
+            auth: true,
+            totals: RunTotals::default(),
+        }
+    }
+
+    fn retry() -> AgentEvent {
+        AgentEvent::Retry {
+            attempt: 1,
+            message: RETRY_MESSAGE.into(),
+            delay_ms: RETRY_DELAY_MS,
+        }
+    }
+
+    fn pending(id: &str, tool: &str) -> AgentEvent {
+        AgentEvent::ToolPending {
+            id: id.into(),
+            name: tool.into(),
+        }
+    }
+
+    fn start(id: &str, tool: &str) -> AgentEvent {
+        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: id.into(),
+            tool: Arc::from(tool),
+            summary: SUMMARY.into(),
+            render_header: None,
+            annotation: None,
+            input: None,
+            raw_input: Some(json!({ "command": SUMMARY })),
+            output: None,
+        }))
+    }
+
+    fn allowed(id: &str) -> AgentEvent {
+        AgentEvent::AllowedByPlugin {
+            id: id.into(),
+            plugin: PLUGIN.into(),
+        }
+    }
+
+    fn finished(id: &str, tool: &str, output: &str) -> ToolDoneEvent {
+        ToolDoneEvent::new(
+            id.into(),
+            Arc::from(tool),
+            AgentToolOutput::Plain(output.into()),
+            false,
+        )
+    }
+
+    fn tool_done(done: ToolDoneEvent) -> AgentEvent {
+        AgentEvent::ToolDone(Box::new(done))
+    }
+
+    fn results(done: ToolDoneEvent) -> AgentEvent {
+        AgentEvent::ToolResultsSubmitted {
+            message: Box::new(tool_results(vec![done])),
+        }
+    }
+
+    fn part() -> AgentToolPart {
+        AgentToolPart {
+            id: CALL.into(),
+            name: SUMMARY.into(),
+            tool: Arc::from(TOOL),
+            status: PartStatus::Working,
+            body: None,
+        }
+    }
+
+    /// What `turn` persists for a cancelled stream.
+    fn cut_reply() -> Message {
+        let note = Cutter::User.cut_reply_note();
+        assistant(&[PARTIAL.trim_end(), note].join(CUT_SEPARATOR))
+    }
+
+    fn background_wake_run() -> Vec<Step> {
+        let moved = ToolDoneEvent {
+            backgrounded: true,
+            ..finished(CALL, TOOL, RECEIPT)
+        };
+        vec![
+            Step::Dispatched,
+            root(prompt_run()),
+            root(appended(Message::user(PROMPT.into()))),
+            root(pending(CALL, TOOL)),
+            root(turn(calling(CALL, TOOL))),
+            root(appended(calling(CALL, TOOL))),
+            root(start(CALL, TOOL)),
+            root(AgentEvent::ToolMovable {
+                id: CALL.into(),
+                movable: true,
+            }),
+            root(tool_done(moved.clone())),
+            root(results(moved.clone())),
+            root(appended(tool_results(vec![moved]))),
+            root(text(ANSWER)),
+            root(turn(assistant(ANSWER))),
+            root(appended(assistant(ANSWER))),
+            root(done(AgentDoneReason::EndTurn, 2)),
+            root(AgentEvent::RunStarted {
+                origin: RunOrigin::Woken {
+                    text: WAKE_RESULT.into(),
+                },
+            }),
+            root(appended(Message::synthetic(WAKE_RESULT.into()))),
+            root(AgentEvent::ObservationLine {
+                text: OBSERVATION.into(),
+                detail: Some(WAKE_RESULT.into()),
+                markdown: false,
+                end: Some(TaskEnd::Finished),
+            }),
+            root(text(WOKEN_ANSWER)),
+            root(turn(assistant(WOKEN_ANSWER))),
+            root(appended(assistant(WOKEN_ANSWER))),
+            root(done(AgentDoneReason::EndTurn, 1)),
+        ]
+    }
+
+    /// A subagent's runs open with no `RunStarted`, as `run_turns` drives them.
+    fn subagent_run() -> Vec<Step> {
+        let read = finished(READ_CALL, READ_TOOL, FILE_TEXT);
+        let task = finished(TASK_CALL, TASK_TOOL, SUBAGENT_ANSWER);
+        vec![
+            Step::Dispatched,
+            root(prompt_run()),
+            root(appended(Message::user(PROMPT.into()))),
+            root(pending(TASK_CALL, TASK_TOOL)),
+            root(turn(calling(TASK_CALL, TASK_TOOL))),
+            root(appended(calling(TASK_CALL, TASK_TOOL))),
+            root(start(TASK_CALL, TASK_TOOL)),
+            child(appended(Message::user(SUBAGENT_PROMPT.into()))),
+            child(pending(READ_CALL, READ_TOOL)),
+            child(turn(calling(READ_CALL, READ_TOOL))),
+            child(appended(calling(READ_CALL, READ_TOOL))),
+            child(start(READ_CALL, READ_TOOL)),
+            child(tool_done(read.clone())),
+            child(results(read.clone())),
+            child(appended(tool_results(vec![read]))),
+            child(text(SUBAGENT_ANSWER)),
+            child(turn(assistant(SUBAGENT_ANSWER))),
+            child(appended(assistant(SUBAGENT_ANSWER))),
+            child(done(AgentDoneReason::EndTurn, 2)),
+            Step::ChildEnded,
+            root(tool_done(task.clone())),
+            root(results(task.clone())),
+            root(appended(tool_results(vec![task]))),
+            root(text(FINAL_ANSWER)),
+            root(turn(assistant(FINAL_ANSWER))),
+            root(appended(assistant(FINAL_ANSWER))),
+            root(done(AgentDoneReason::EndTurn, 2)),
+        ]
+    }
+
+    fn retry_run() -> Vec<Step> {
+        vec![
+            Step::Dispatched,
+            root(prompt_run()),
+            root(appended(Message::user(PROMPT.into()))),
+            root(text(STALE_DELTA)),
+            root(retry()),
+            root(text(ANSWER)),
+            root(turn(assistant(ANSWER))),
+            root(appended(assistant(ANSWER))),
+            root(done(AgentDoneReason::EndTurn, 1)),
+        ]
+    }
+
+    /// The history reports the cut reply and the marker before the `Done`.
+    fn cancel_run() -> Vec<Step> {
+        vec![
+            Step::Dispatched,
+            root(prompt_run()),
+            root(appended(Message::user(PROMPT.into()))),
+            root(AgentEvent::ThinkingDelta {
+                text: THOUGHT.into(),
+            }),
+            root(text(PARTIAL)),
+            root(appended(cut_reply())),
+            root(appended(Message::synthetic(USER_CANCEL_MARKER.into()))),
+            root(done(AgentDoneReason::Cancelled, 0)),
+        ]
+    }
+
+    fn tag_of(value: Value) -> String {
+        value[TAG].as_str().unwrap_or_default().to_owned()
+    }
+
+    fn kind(event: &SessionEvent) -> String {
+        tag_of(serde_json::to_value(event).unwrap())
+    }
+
+    fn kinds(projected: &[Projected]) -> Vec<String> {
+        projected
+            .iter()
+            .map(|projected| kind(&projected.event))
+            .collect()
+    }
+
+    fn chunk_ids(projected: &[Projected]) -> Vec<&MessageId> {
+        projected
+            .iter()
+            .filter_map(|projected| match &projected.event {
+                SessionEvent::MessageChunk { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn last_assistant_commit(projected: &[Projected]) -> &CommittedMessage {
+        projected
+            .iter()
+            .rev()
+            .find_map(|projected| match &projected.event {
+                SessionEvent::MessageCommitted(committed)
+                    if committed.message.role == Role::Assistant =>
+                {
+                    Some(committed)
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn last_usage_totals(projected: &[Projected], origin: Option<&Origin>) -> SessionTotals {
+        projected
+            .iter()
+            .rev()
+            .filter(|projected| projected.origin.as_ref() == origin)
+            .find_map(|projected| match &projected.event {
+                SessionEvent::Usage { totals, .. } => Some(totals.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test_case(prompt_run(), &[] ; "run_started")]
+    #[test_case(text(ANSWER), &[CHUNK] ; "text_delta")]
+    #[test_case(AgentEvent::ThinkingDelta { text: THOUGHT.into() }, &[CHUNK] ; "thinking_delta")]
+    #[test_case(AgentEvent::ProgressUpdate { text: ANSWER.into() }, &[CHUNK] ; "progress_update")]
+    #[test_case(pending(READ_CALL, READ_TOOL), &[TOOL_CALL] ; "tool_pending")]
+    #[test_case(start(CALL, TOOL), &[TOOL_CALL] ; "tool_start")]
+    #[test_case(AgentEvent::ToolOutput { id: CALL.into(), content: FILE_TEXT.into() }, &[TOOL_BODY] ; "tool_output")]
+    #[test_case(tool_done(finished(CALL, TOOL, FILE_TEXT)), &[TOOL_CALL] ; "tool_done")]
+    #[test_case(AgentEvent::ToolMovable { id: CALL.into(), movable: true }, &[TOOL_MOVABLE] ; "tool_movable")]
+    #[test_case(AgentEvent::ToolParts { id: CALL.into(), parts: vec![part()] }, &[TOOL_CALL] ; "tool_parts")]
+    #[test_case(turn(assistant(ANSWER)), &[USAGE] ; "turn_complete")]
+    #[test_case(results(finished(CALL, TOOL, FILE_TEXT)), &[] ; "tool_results_submitted")]
+    #[test_case(appended(assistant(ANSWER)), &[COMMITTED] ; "history_appended")]
+    #[test_case(AgentEvent::HistoryReplaced { messages: vec![assistant(ANSWER)] }, &[HISTORY_RESET] ; "history_replaced")]
+    #[test_case(AgentEvent::QueueItemConsumed { text: PROMPT.into(), images: Vec::new() }, &[] ; "queue_item_consumed")]
+    #[test_case(AgentEvent::QueueDrained, &[] ; "queue_drained")]
+    #[test_case(done(AgentDoneReason::EndTurn, 1), &[RUN_ENDED] ; "done")]
+    #[test_case(AgentEvent::AutoCompacting { context_size: CONTEXT_SIZE, context_window: CONTEXT_WINDOW }, &[] ; "auto_compacting")]
+    #[test_case(AgentEvent::CompactionStarted, &[COMPACTION] ; "compaction_started")]
+    #[test_case(AgentEvent::CompactionDone { context_size_before: CONTEXT_SIZE, context_size_after: CONTEXT_SIZE, context_window: CONTEXT_WINDOW, summary: ANSWER.into(), duration_ms: DURATION_MS, plugin: None }, &[COMPACTION] ; "compaction_done")]
+    #[test_case(retry(), &[RETRY] ; "retry")]
+    #[test_case(auth_error(), &[RUN_ENDED] ; "error")]
+    #[test_case(AgentEvent::PermissionRequest { id: CALL.into(), tool: ToolKey::Native(Arc::from(TOOL)), scopes: Vec::new(), reason: None }, &[] ; "permission_request")]
+    #[test_case(allowed(CALL), &[TOOL_CALL] ; "allowed_by_plugin")]
+    #[test_case(AgentEvent::AuthRequired, &[] ; "auth_required")]
+    #[test_case(AgentEvent::Nudge, &[] ; "nudge")]
+    #[test_case(AgentEvent::Notice { text: NOTICE.into() }, &[NOTICE_KIND] ; "notice")]
+    #[test_case(AgentEvent::ObservationLine { text: OBSERVATION.into(), detail: None, markdown: false, end: Some(TaskEnd::Finished) }, &[OBSERVATION_KIND] ; "observation_line")]
+    #[test_case(AgentEvent::Steered { kind: AgentSteerKind::Continued, text: PROMPT.into() }, &[STEERED] ; "steered")]
+    #[test_case(AgentEvent::SubagentHistory { tool_use_id: TASK_CALL.into(), messages: Vec::new() }, &[] ; "subagent_history")]
+    #[test_case(AgentEvent::ToolSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(FILE_TEXT.into()), theme_gen: None }, &[TOOL_BODY] ; "tool_snapshot")]
+    #[test_case(AgentEvent::ToolHeaderSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(SUMMARY.into()), theme_gen: None }, &[] ; "tool_header_snapshot")]
+    #[test_case(AgentEvent::LiveToolBuf { id: CALL.into(), body: Arc::new(SharedBuf::default()) }, &[] ; "live_tool_buf")]
+    #[test_case(AgentEvent::PromptProgress { processed: PROCESSED, total: TOTAL, cache: CACHED }, &[PROMPT_PROGRESS] ; "prompt_progress")]
+    #[test_case(AgentEvent::StreamClosed, &[] ; "stream_closed")]
+    fn every_agent_event_maps_or_is_dropped(event: AgentEvent, expected: &[&str]) {
+        let explorer = explorer();
+        let mut projection = projection();
+        for step in [Step::Dispatched, root(pending(CALL, TOOL))] {
+            projection.project(step.input(&explorer));
+        }
+        assert_eq!(
+            kinds(&projection.project(root(event).input(&explorer))),
+            expected
+        );
+    }
+
+    #[test_case(vec![Step::Dispatched, root(prompt_run())], RunCause::Prompt { items: vec![item()] } ; "dispatch_names_its_items")]
+    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Woken { text: WAKE_RESULT.into() } })], RunCause::Wake ; "woken_is_a_wake")]
+    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Requested })], RunCause::Compact { item: QueueItemId(minted_id(1)) } ; "requested_compact_mints_its_item")]
+    #[test_case(vec![child(text(SUBAGENT_ANSWER))], RunCause::Prompt { items: Vec::new() } ; "subagent_runs_from_its_first_word")]
+    fn each_run_starts_once_where_it_is_caused(steps: Vec<Step>, expected: RunCause) {
+        let causes: Vec<RunCause> = project_all(steps)
+            .into_iter()
+            .filter_map(|projected| match projected.event {
+                SessionEvent::RunStarted { cause, .. } => Some(cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(causes, [expected]);
+    }
+
+    #[test_case(
+        vec![Step::Dispatched, root(auth_error())],
+        &[RUN_STARTED, RUN_ENDED],
+        SessionEvent::RunEnded {
+            run: RunId(minted_id(1)),
+            outcome: RunOutcome::Error { message: ERROR_MESSAGE.into(), auth: true },
+            totals: SessionTotals::default(),
+        } ; "startup_error_ends_the_dispatched_run"
+    )]
+    #[test_case(
+        vec![root(auth_error())],
+        &[SESSION_ENDED],
+        SessionEvent::SessionEnded {
+            reason: EndReason::Failed,
+            failure: Some(Failure { message: ERROR_MESSAGE.into(), auth: true }),
+            totals: SessionTotals::default(),
+        } ; "error_with_no_run_ends_the_session"
+    )]
+    #[test_case(
+        vec![child(auth_error())],
+        &[SUBAGENT, RUN_STARTED, RUN_ENDED],
+        SessionEvent::RunEnded {
+            run: RunId(minted_id(2)),
+            outcome: RunOutcome::Error { message: ERROR_MESSAGE.into(), auth: true },
+            totals: SessionTotals::default(),
+        } ; "subagent_error_ends_its_run"
+    )]
+    fn errors_end_what_they_can(steps: Vec<Step>, expected_kinds: &[&str], last: SessionEvent) {
+        let projected = project_all(steps);
+        assert_eq!(kinds(&projected), expected_kinds);
+        assert_eq!(
+            projected.last().map(|projected| &projected.event),
+            Some(&last)
+        );
+    }
+
+    #[test]
+    fn cancel_commits_the_persisted_text_over_its_chunks() {
+        let projected = project_all(cancel_run());
+        let committed = last_assistant_commit(&projected);
+        assert_eq!(committed.message, cut_reply());
+        assert!(
+            chunk_ids(&projected).iter().all(|id| **id == committed.id),
+            "the cut reply replaces what streamed"
+        );
+    }
+
+    #[test]
+    fn retry_streams_the_answer_under_a_new_message() {
+        let projected = project_all(retry_run());
+        let [stale, answer] = chunk_ids(&projected)[..] else {
+            panic!("expected a chunk before and after the retry");
+        };
+        assert_ne!(stale, answer);
+        assert_eq!(last_assistant_commit(&projected).id, *answer);
+    }
+
+    #[test_case(retry() ; "retry")]
+    #[test_case(done(AgentDoneReason::Cancelled, 0) ; "run_end")]
+    fn open_calls_are_dropped_on(closing: AgentEvent) {
+        let explorer = explorer();
+        let mut projection = projection();
+        for step in [Step::Dispatched, root(pending(CALL, TOOL)), root(closing)] {
+            projection.project(step.input(&explorer));
+        }
+        assert!(
+            projection
+                .project(root(allowed(CALL)).input(&explorer))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn call_ids_repeat_across_sessions() {
+        let projected = project_all(vec![
+            Step::Dispatched,
+            root(pending(CALL, TOOL)),
+            child(pending(CALL, TOOL)),
+            child(tool_done(finished(CALL, TOOL, FILE_TEXT))),
+            root(allowed(CALL)),
+        ]);
+        let Some(SessionEvent::ToolCall { call }) =
+            projected.last().map(|projected| &projected.event)
+        else {
+            panic!("the root's call is still open: {projected:?}");
+        };
+        assert_eq!(call.status, ToolStatus::Pending);
+    }
+
+    #[test]
+    fn root_totals_count_every_turn_of_the_tree_once() {
+        let projected = project_all(vec![
+            Step::Dispatched,
+            root(turn(calling(TASK_CALL, TASK_TOOL))),
+            child(turn(assistant(SUBAGENT_ANSWER))),
+            root(turn(assistant(FINAL_ANSWER))),
+        ]);
+        let origin = projected
+            .iter()
+            .find_map(|projected| projected.origin.clone())
+            .unwrap();
+        let mut whole = SessionTotals::default();
+        for _ in 0..3 {
+            add(&mut whole, &turn_spent());
+        }
+        assert_eq!(last_usage_totals(&projected, Some(&origin)), turn_spent());
+        assert_eq!(last_usage_totals(&projected, None), whole);
+    }
+
+    #[test]
+    fn subagent_is_announced_once_and_ended_once() {
+        let mut steps = subagent_run();
+        steps.push(Step::ChildEnded);
+        let projected = project_all(steps);
+        let states: Vec<(&Option<Origin>, &Origin, &Option<SubagentEnd>)> = projected
+            .iter()
+            .filter_map(|projected| match &projected.event {
+                SessionEvent::Subagent { origin, ended, .. } => {
+                    Some((&projected.origin, origin, ended))
+                }
+                _ => None,
+            })
+            .collect();
+        let (_, child, first) = states[0];
+        assert!(first.is_none());
+        assert_eq!(
+            states.iter().filter(|(.., ended)| ended.is_some()).count(),
+            1
+        );
+        assert!(states.iter().all(|(about, ..)| about.is_none()));
+        assert!(
+            projected
+                .iter()
+                .filter_map(|projected| projected.origin.as_ref())
+                .all(|origin| origin == child)
+        );
+    }
+
+    fn todo() -> AgentToolOutput {
+        AgentToolOutput::TodoList(vec![TodoItem {
+            content: SUMMARY.into(),
+            status: TodoStatus::InProgress,
+            priority: TodoPriority::High,
+        }])
+    }
+
+    fn grep() -> AgentToolOutput {
+        AgentToolOutput::GrepResult {
+            entries: vec![GrepFileEntry {
+                path: FILE_PATH.into(),
+                groups: vec![GrepMatchGroup::single(1, FILE_TEXT)],
+            }],
+        }
+    }
+
+    #[test_case(AgentToolOutput::Diff { path: FILE_PATH.into(), before: String::new(), after: FILE_TEXT.into(), summary: SUMMARY.into() }, Some(DIFF) ; "diff")]
+    #[test_case(AgentToolOutput::ReadCode { path: FILE_PATH.into(), start_line: 1, lines: vec![FILE_TEXT.into()], total_lines: 1, instructions: None }, Some(READ_CODE) ; "read_code")]
+    #[test_case(AgentToolOutput::WriteCode { path: FILE_PATH.into(), byte_count: FILE_TEXT.len(), lines: vec![FILE_TEXT.into()] }, Some(WRITE_CODE) ; "write_code")]
+    #[test_case(todo(), Some(TODO_LIST) ; "todo_list")]
+    #[test_case(grep(), Some(GREP_RESULT) ; "grep_result")]
+    #[test_case(AgentToolOutput::Image { source: ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA)), text: SUMMARY.into() }, Some(IMAGE) ; "image")]
+    #[test_case(AgentToolOutput::Markdown(TextOutput::from(ANSWER)), Some(MARKDOWN) ; "markdown")]
+    #[test_case(AgentToolOutput::Instructions { blocks: vec![InstructionBlock { path: FILE_PATH.into(), content: FILE_TEXT.into() }] }, Some(INSTRUCTIONS) ; "instructions")]
+    #[test_case(AgentToolOutput::Plain(TextOutput::from(ANSWER)), None ; "plain")]
+    fn tool_output_keeps_what_frontends_render(output: AgentToolOutput, expected: Option<&str>) {
+        let content = tool_output(&output).content;
+        let tag = content.map(|content| tag_of(serde_json::to_value(content).unwrap()));
+        assert_eq!(tag.as_deref(), expected);
+    }
+
+    #[test_case(Fixture::BackgroundWake, background_wake_run() ; "background_wake")]
+    #[test_case(Fixture::Subagent, subagent_run() ; "subagent")]
+    #[test_case(Fixture::RetryMidStream, retry_run() ; "retry_mid_stream")]
+    #[test_case(Fixture::Cancel, cancel_run() ; "cancel")]
+    fn fixture_matches_its_trajectory(fixture: Fixture, steps: Vec<Step>) {
+        let recorded: String = project_all(steps)
+            .into_iter()
+            .zip(1..)
+            .map(|(projected, seq)| {
+                let sequenced = Sequenced {
+                    seq: Seq(seq),
+                    origin: projected.origin,
+                    by: None,
+                    event: projected.event,
+                };
+                serde_json::to_string(&sequenced).unwrap() + LINE_END
+            })
+            .collect();
+        let path = fixture.path();
+        if env::var(UPDATE_FIXTURES).is_ok_and(|value| value == UPDATE) {
+            fs::write(&path, &recorded).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap_or_default(),
+            recorded,
+            "{} is stale, record it again with `{RECORD}`",
+            fixture.name()
+        );
+    }
+}

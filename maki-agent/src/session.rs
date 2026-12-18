@@ -188,11 +188,15 @@ impl SessionTrack {
     ///
     /// Bills the session to `spend`, which the driver keeps to read what this
     /// process spent once nothing can add to it.
+    ///
+    /// Every change to the transcript goes to `events` for as long as the
+    /// track lives, between runs too. No run reports it on its own.
     pub fn open(
         resumed: Resumed,
         claim: SessionClaim,
         mailbox: SessionMailbox,
         spend: Arc<RunLedger>,
+        events: EventSender,
         cwd: &str,
     ) -> Self {
         let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
@@ -203,7 +207,8 @@ impl SessionTrack {
             store,
             history: History::restored(resumed.history)
                 .with_frame(resumed.frame)
-                .with_mirror(mirror),
+                .with_mirror(mirror)
+                .reporting_to(events),
             gauge: ContextGauge::restored(resumed.context_size),
             spend,
             reported: RunTotals::default(),
@@ -517,7 +522,11 @@ mod tests {
 
     fn open_track(resumed: Resumed, claim: SessionClaim) -> SessionTrack {
         let mailbox = SessionMailbox::register(resumed.id.id());
-        SessionTrack::open(resumed, claim, mailbox, Arc::default(), CWD)
+        SessionTrack::open(resumed, claim, mailbox, Arc::default(), unheard(), CWD)
+    }
+
+    fn unheard() -> EventSender {
+        EventSender::new(unbounded_channel().0, 0)
     }
 
     fn track_on(tmp: &TempDir) -> SessionTrack {
@@ -541,7 +550,7 @@ mod tests {
 
     fn run_params<'a>(turn: &'a mut SessionTurn<'_>) -> AgentRunParams<'a> {
         turn.run_params(
-            EventSender::new(unbounded_channel().0, 0),
+            unheard(),
             sync_builder(|_, _| RunContext::fixed(String::new(), RequestTools::default())),
         )
     }
@@ -1093,8 +1102,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let spend = Arc::<RunLedger>::default();
         let mailbox = SessionMailbox::register(session_id());
-        let mut track =
-            SessionTrack::open(resumed(), claim(&tmp), mailbox, Arc::clone(&spend), CWD);
+        let mut track = SessionTrack::open(
+            resumed(),
+            claim(&tmp),
+            mailbox,
+            Arc::clone(&spend),
+            unheard(),
+            CWD,
+        );
         let moved = turn_leaving_moved_work(&mut track);
         for _ in 0..turns_after_move {
             moved.add(tokens(LATE_INPUT_TOKENS), Some(LATE_COST), None);
@@ -1134,6 +1149,7 @@ mod tests {
             claim,
             mailbox.clone(),
             Arc::default(),
+            unheard(),
             CWD,
         );
         mailbox.track(BACKGROUND_TASK_ID);

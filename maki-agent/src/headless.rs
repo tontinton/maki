@@ -757,6 +757,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             params.claim,
             mailbox.clone(),
             track_spend,
+            base_tx.clone(),
             &working_dir,
         );
         let seed = publish_seed(&mailbox, &params.background, || {
@@ -1404,6 +1405,14 @@ mod tests {
     impl Runs {
         /// Whether `envelope` ended its run.
         fn record(&mut self, envelope: &Envelope) -> bool {
+            // History changes are facts about the session, sent on its own
+            // sender, so they belong to no run and must never be filtered by one.
+            if matches!(
+                envelope.event,
+                AgentEvent::HistoryAppended { .. } | AgentEvent::HistoryReplaced { .. }
+            ) {
+                return false;
+            }
             let origin = self.tracker.observe(envelope).expect(OPENS_WITH_ORIGIN);
             if matches!(envelope.event, AgentEvent::RunStarted { .. }) {
                 self.runs.push((origin.clone(), Vec::new()));
@@ -2141,15 +2150,16 @@ mod tests {
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         let claim = SessionClaim::acquire(id, &dir).expect("nothing else holds it");
         let mailbox = SessionMailbox::register(id);
+        let (guard, mut events) = event_stream();
+        let retained = guard.sender(RUN_ID);
         let track = SessionTrack::open(
             Resumed::empty(SessionRef::from(id)),
             claim,
             mailbox,
             Arc::default(),
+            retained.clone(),
             CWD,
         );
-        let (guard, mut events) = event_stream();
-        let retained = guard.sender(RUN_ID);
         let event_tx = retained.clone();
         let (cmd_tx, mut cmd_rx) = unbounded_channel();
 

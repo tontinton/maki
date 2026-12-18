@@ -2339,26 +2339,13 @@ mod tests {
         answer: impl Fn(AgentSlot, &Value) -> Verdict + Send + Sync + 'static,
     ) -> (Result<DoneReason, AgentError>, Vec<AgentEvent>) {
         let (raw_tx, mut rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
-        script(&registry, answer);
-        let model = default_model();
-        let cancel = CancelToken::none();
-        let result = compact(
-            provider,
-            &small_context_model(SUMMARY_CONTEXT_WINDOW),
+        let result = summarize_steered_to(
             provider,
             history,
-            &mut ContextGauge::restored(SUMMARISED_PROMPT),
-            &bare_context(),
-            false,
-            None,
+            instructions,
+            reason,
+            answer,
             &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, None, &model, &cancel),
-            &AgentConfig::default(),
-            trigger(reason, instructions),
-            None,
-            RetryPolicy::default(),
-            &RunLedger::default(),
         )
         .await;
         (
@@ -2367,6 +2354,38 @@ mod tests {
                 .map(|e| e.event)
                 .collect(),
         )
+    }
+
+    async fn summarize_steered_to(
+        provider: &MockProvider,
+        history: &mut History,
+        instructions: Option<&str>,
+        reason: CompactReason,
+        answer: impl Fn(AgentSlot, &Value) -> Verdict + Send + Sync + 'static,
+        event_tx: &EventSender,
+    ) -> Result<DoneReason, AgentError> {
+        let registry = ToolRegistry::new();
+        script(&registry, answer);
+        let model = default_model();
+        let cancel = CancelToken::none();
+        compact(
+            provider,
+            &small_context_model(SUMMARY_CONTEXT_WINDOW),
+            provider,
+            history,
+            &mut ContextGauge::restored(SUMMARISED_PROMPT),
+            &bare_context(),
+            false,
+            None,
+            event_tx,
+            &test_hooks(&registry, None, &model, &cancel),
+            &AgentConfig::default(),
+            trigger(reason, instructions),
+            None,
+            RetryPolicy::default(),
+            &RunLedger::default(),
+        )
+        .await
     }
 
     /// The mock holds no responses, so any request would panic.
@@ -2515,21 +2534,29 @@ mod tests {
             usage,
             ..text_response(StopReason::EndTurn)
         })]);
-        let mut history = History::new(vec![Message::user("work".into())]);
+        // The session owns the observer, on the stream the run reports to.
+        let (raw_tx, mut rx) = unbounded_channel();
+        let mut history = History::new(vec![Message::user("work".into())])
+            .reporting_to(EventSender::new(raw_tx.clone(), 0));
 
-        let (result, events) = summarize_steered(
+        let result = summarize_steered_to(
             &provider,
             &mut history,
             None,
             CompactReason::Manual,
             |_, _| Verdict::Unchanged,
+            &EventSender::new(raw_tx, 0),
         )
         .await;
         assert_eq!(result.unwrap(), DoneReason::Compact);
 
+        let events: Vec<_> = iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| e.event)
+            .collect();
         let [
             AgentEvent::CompactionStarted,
             AgentEvent::TurnComplete(turn),
+            AgentEvent::HistoryReplaced { messages: landed },
             AgentEvent::CompactionDone {
                 context_size_after,
                 context_window,
@@ -2547,6 +2574,7 @@ mod tests {
             panic!("{events:?}");
         };
         assert_eq!(summary, SUMMARY);
+        assert_eq!(landed.as_slice(), history.as_slice());
         assert_eq!(*done_usage, usage);
         assert_eq!(context_size, context_size_after);
         let session_window = default_model().context_window;

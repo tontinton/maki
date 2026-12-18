@@ -13,6 +13,7 @@ mod session;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod ui;
+mod view;
 
 pub use ask::{
     Ask, AskAnswer, AskKinds, AskResolver, FileContext, PermissionAnswer, PermissionAsk,
@@ -24,10 +25,11 @@ pub use command::{
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
-    CompactionStage, DoneReason, EndReason, McpServer, McpStatus, ModelInfo, Origin, PlanEntry,
-    PlanPriority, PlanStatus, QueueItem, QueuedWork, RunCause, RunOutcome, Sequenced,
-    SessionConfig, SessionEvent, SteerKind, SubagentEnd, SubagentStatus, TaskEnd, ToolBodyPatch,
-    ToolCall, ToolContent, ToolInfo, ToolOutput, ToolPart, ToolStatus,
+    CompactionStage, DoneReason, EndReason, Failure, GrepFile, GrepLine, InstructionFile,
+    McpServer, McpStatus, ModelInfo, Origin, PlanEntry, PlanPriority, PlanStatus, QueueItem,
+    QueuedWork, RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, SteerKind,
+    SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolContent,
+    ToolInfo, ToolOutput, ToolPart, ToolStatus,
 };
 pub use ids::{
     AskId, BtwId, BufId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId,
@@ -40,6 +42,10 @@ pub use session::{
     Subscription, TokenUsage,
 };
 pub use ui::{UiEvent, UiRequest, UiSupport};
+pub use view::{
+    CallState, Chunk, ContextFill, Encoder, PendingAsk, RunEnd, RunRecord, SessionView,
+    StreamingMessage, Subagent, ThreadView,
+};
 
 #[cfg(test)]
 mod tests {
@@ -167,10 +173,7 @@ mod tests {
     fn input() -> PromptInput {
         PromptInput {
             text: TEXT.into(),
-            images: vec![Image {
-                media_type: ImageMediaType::Png,
-                data: IMAGE_DATA.into(),
-            }],
+            images: vec![image()],
         }
     }
 
@@ -179,6 +182,28 @@ mod tests {
             background: BackgroundMode::Detached,
             questions: QuestionMode::Ask,
             tools: ExcludedTools(vec![TOOL.into()]),
+        }
+    }
+
+    fn image() -> Image {
+        Image {
+            media_type: ImageMediaType::Png,
+            data: IMAGE_DATA.into(),
+        }
+    }
+
+    fn plan_entry() -> PlanEntry {
+        PlanEntry {
+            content: TEXT.into(),
+            status: PlanStatus::InProgress,
+            priority: PlanPriority::High,
+        }
+    }
+
+    fn instruction_file() -> InstructionFile {
+        InstructionFile {
+            path: PATH.into(),
+            content: TEXT.into(),
         }
     }
 
@@ -387,6 +412,7 @@ mod tests {
                                 path: PATH.into(),
                                 old_text: None,
                                 new_text: TEXT.into(),
+                                summary: TEXT.into(),
                             }),
                         }),
                     },
@@ -432,13 +458,7 @@ mod tests {
                     context_window: 200_000,
                 },
                 SessionEvent::Notice { text: TEXT.into() },
-                SessionEvent::Plan {
-                    entries: vec![PlanEntry {
-                        content: TEXT.into(),
-                        status: PlanStatus::InProgress,
-                        priority: PlanPriority::High,
-                    }],
-                },
+                SessionEvent::Plan { entries: vec![plan_entry()] },
                 SessionEvent::Config {
                     config: SessionConfig {
                         model: MODEL.into(),
@@ -469,6 +489,8 @@ mod tests {
                     name: TOOL.into(),
                     prompt: Some(TEXT.into()),
                     model: Some(MODEL.into()),
+                    parent_call: Some(call()),
+                    options: Some(SubagentOptions { thinking: THINKING.into(), fast: true }),
                     started_at: 1_700_000_000_000,
                     context_tokens: Some(1000),
                     ended: Some(SubagentEnd { status: SubagentStatus::Done, summary: Some(TEXT.into()) }),
@@ -476,7 +498,11 @@ mod tests {
                 SessionEvent::Compaction { stage: CompactionStage::Started { auto: true } },
                 SessionEvent::HistoryReset { keep_through: Some(message()), messages: vec![committed()] },
                 SessionEvent::ReplayComplete,
-                SessionEvent::SessionEnded { reason: EndReason::Closed, totals: totals() },
+                SessionEvent::SessionEnded {
+                    reason: EndReason::Failed,
+                    failure: Some(Failure { message: TEXT.into(), auth: true }),
+                    totals: totals(),
+                },
                 SessionEvent::Ui { request: UiRequest::Flash { text: TEXT.into() } },
             ],
             RunCause as "run_cause" => [
@@ -498,11 +524,32 @@ mod tests {
                 DoneReason::Dropped,
             ],
             ChunkKind as "chunk_kind" => [ChunkKind::Text, ChunkKind::Thinking, ChunkKind::Progress],
-            ToolContent as "tool_content" => [ToolContent::Diff {
-                path: PATH.into(),
-                old_text: Some(TEXT.into()),
-                new_text: TEXT.into(),
-            }],
+            ToolContent as "tool_content" => [
+                ToolContent::Diff {
+                    path: PATH.into(),
+                    old_text: Some(TEXT.into()),
+                    new_text: TEXT.into(),
+                    summary: TEXT.into(),
+                },
+                ToolContent::ReadCode {
+                    path: PATH.into(),
+                    start_line: 3,
+                    lines: vec![TEXT.into()],
+                    total_lines: 40,
+                    instructions: vec![instruction_file()],
+                },
+                ToolContent::WriteCode { path: PATH.into(), byte_count: 5, lines: vec![TEXT.into()] },
+                ToolContent::TodoList { entries: vec![plan_entry()] },
+                ToolContent::GrepResult {
+                    files: vec![GrepFile {
+                        path: PATH.into(),
+                        groups: vec![vec![GrepLine { line: 3, text: TEXT.into(), is_match: true, cut: false }]],
+                    }],
+                },
+                ToolContent::Image { image: image() },
+                ToolContent::Markdown,
+                ToolContent::Instructions { files: vec![instruction_file()] },
+            ],
             ToolStatus as "tool_status" => [
                 ToolStatus::Pending,
                 ToolStatus::Running,
@@ -564,6 +611,7 @@ mod tests {
                 EndReason::Deleted,
                 EndReason::Shutdown,
                 EndReason::Replaced,
+                EndReason::Failed,
             ],
         }
         structs {

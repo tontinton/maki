@@ -209,12 +209,20 @@ Mutable host state kept beside the log drifts from what clients see.
 - No event restates what others imply. Running or idle follows from `RunStarted` and
   `RunEnded`, waiting on a person from `Ask` and `AskResolved`, the stop reason from
   `RunOutcome`. There is no `State` event.
-- `Usage` carries the cumulative `SessionTotals` beside the turn's own, so the last one
-  wins and a host resumed from disk rebuilds the totals from its log.
+- `Usage` carries the turn's spend and the cumulative `SessionTotals` of the session its
+  origin names. The root's totals include every descendant's, summed by the host. A fold
+  keeps the last value per session and never adds, so a host resumed from disk rebuilds
+  the totals from its log. `SessionEnded` carries the final ones.
+- Every session of the tree, root or child, runs between a `RunStarted` and its one
+  `RunEnded`. A root run starts when the host dispatches its items, so a run that fails
+  to start still ends. An error with no run to carry it ends the session as
+  `EndReason::Failed`. A run's end and a `Retry` fail the session's open calls.
+- The transcript is the agent's history. `MessageCommitted` comes from the history's own
+  report of each append (`AgentEvent::HistoryAppended`), never from a host diff.
 - `HistoryReset { keep_through, messages }` keeps the committed messages through
   `keep_through` (none when `None`) and appends `messages`. A rewind is a cut with no
-  messages. A compaction keeps none and sends the summary. A fork or replace sends what
-  it needs.
+  messages. A compaction, or any other rewrite of the history, keeps none and sends the
+  history as it now is. A fork or replace sends what it needs.
 - Host-side queue, pending asks, background list, config and title derive from the same
   fold.
 - Tests are trajectories: fixture events in, view out.
@@ -361,6 +369,8 @@ mean nothing across a wire.
 **Consequences.** An image of a media type the host cannot send is refused with
 `ApiError::Unsupported`. Tool results carry `ToolOutput { text, content }`: `text` is
 always there, so a client that cannot read a newer `ToolContent` still shows the result.
+`ToolContent` has a plain copy of every output kind a frontend renders or saves (diff,
+read, write, todo list, grep, image, markdown, instructions).
 
 ## 19. Unit enums stay unit
 

@@ -15,9 +15,9 @@ use strum::Display;
 use tracing::warn;
 
 use super::frame::{LiveFrame, NewFrame};
-use crate::InputSource;
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::session::SessionHeader;
+use crate::{AgentEvent, EventSender, InputSource};
 
 /// Older sessions carry this one for every cut, whoever made it.
 pub const USER_CANCEL_MARKER: &str = "[Cancelled by user]";
@@ -178,6 +178,11 @@ pub struct History {
     /// and every frontend already keeps a `History` for the whole session.
     live: Option<LiveFrame>,
     sent: Option<SentRequest>,
+    /// Hears every change to the messages, once and in order. Set once by
+    /// whoever owns the session's history, so what a frontend appends between
+    /// runs, like the results that close a dropped run's calls, still reaches
+    /// the host, and the channel outlives no session. A run never sets it.
+    reports: Option<EventSender>,
 }
 
 impl History {
@@ -188,7 +193,16 @@ impl History {
             unsaved: false,
             live: None,
             sent: None,
+            reports: None,
         }
+    }
+
+    /// Every later change goes to `events` as [`AgentEvent::HistoryAppended`]
+    /// or [`AgentEvent::HistoryReplaced`], for as long as this history lives.
+    /// Without it the history reports nothing.
+    pub fn reporting_to(mut self, events: EventSender) -> Self {
+        self.reports = Some(events);
+        self
     }
 
     /// Call before [`Self::with_mirror`], which publishes.
@@ -468,19 +482,37 @@ impl History {
         Arc::unwrap_or_clone(self.snapshot.messages)
     }
 
-    /// An append: whatever a consumer already holds of the list stays good.
-    /// Every change goes through here, [`Self::rewrite`] too, so this is the
-    /// one place that has to mark the list unsaved.
+    /// An append: whatever a consumer already holds of the list stays good,
+    /// so it only hears the new messages.
     fn edit(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
-        f(Arc::make_mut(&mut self.snapshot.messages));
-        self.unsaved = true;
-        self.publish();
+        let old_len = self.len();
+        self.change(f);
+        if let Some(reports) = &self.reports {
+            for message in self.as_slice().iter().skip(old_len) {
+                reports.try_send(AgentEvent::HistoryAppended {
+                    message: Box::new(message.clone()),
+                });
+            }
+        }
     }
 
     /// Any other change, so a consumer has to start the list over.
     fn rewrite(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
         self.snapshot.epoch = next_epoch();
-        self.edit(f);
+        self.change(f);
+        if let Some(reports) = &self.reports {
+            reports.try_send(AgentEvent::HistoryReplaced {
+                messages: self.as_slice().to_vec(),
+            });
+        }
+    }
+
+    /// Every change goes through here, so this is the one place that has to
+    /// mark the list unsaved.
+    fn change(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
+        f(Arc::make_mut(&mut self.snapshot.messages));
+        self.unsaved = true;
+        self.publish();
     }
 
     /// The mirror gets the messages as they are. Closing dangling tool calls

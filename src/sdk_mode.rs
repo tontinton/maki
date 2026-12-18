@@ -1265,7 +1265,9 @@ impl EventPump {
             | AgentEvent::Nudge
             | AgentEvent::Notice { .. }
             | AgentEvent::PromptProgress { .. }
-            | AgentEvent::StreamClosed => {}
+            | AgentEvent::StreamClosed
+            | AgentEvent::HistoryAppended { .. }
+            | AgentEvent::HistoryReplaced { .. } => {}
             // A subagent that failed or was cancelled mid-message never
             // completed its turn, so its open message is closed here.
             AgentEvent::SubagentHistory { tool_use_id, .. } => {

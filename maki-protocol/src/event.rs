@@ -6,7 +6,7 @@ use serde_json::Value;
 use strum::VariantNames;
 
 use crate::ask::{Ask, AskResolver};
-use crate::command::{Mode, PromptInput};
+use crate::command::{Image, Mode, PromptInput};
 use crate::ids::{
     AskId, BtwId, MessageId, QueueItemId, RunId, Seq, SessionId, SubscriptionId, ToolCallId,
 };
@@ -47,11 +47,14 @@ pub struct Origin {
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum SessionEvent {
+    /// Every session of the tree, root or child, runs between a `RunStarted`
+    /// and its `RunEnded`, both carrying the session's origin.
     RunStarted {
         run: RunId,
         cause: RunCause,
     },
-    /// Exactly one per `RunStarted`.
+    /// Exactly one per `RunStarted`. Calls of the session still pending or
+    /// running end with it, as failed.
     RunEnded {
         run: RunId,
         outcome: RunOutcome,
@@ -64,9 +67,10 @@ pub enum SessionEvent {
         kind: ChunkKind,
         delta: String,
     },
-    /// A message as the transcript keeps it: a user prompt (merged or
-    /// rewritten as the model saw it), an assistant turn, tool results, an
-    /// observation or a compaction summary.
+    /// A message the session's history gained, as history keeps it: a user
+    /// prompt (merged or rewritten as the model saw it), an assistant turn,
+    /// tool results, a cancel's tail and marker, an observation or a context
+    /// update. The transcript is exactly the history.
     MessageCommitted(CommittedMessage),
     /// The call's whole current state, replacing the last one.
     ToolCall {
@@ -89,7 +93,8 @@ pub enum SessionEvent {
         id: AskId,
         by: AskResolver,
     },
-    /// Drops the chunks streamed since the last commit.
+    /// Drops the chunks streamed since the last commit, and fails the calls
+    /// still pending or running, as `RunEnded` does.
     Retry {
         attempt: u32,
         delay_ms: u64,
@@ -124,15 +129,17 @@ pub enum SessionEvent {
     Queue {
         items: Vec<QueueItem>,
     },
-    /// What the assistant turn `message` spent, right after its
-    /// `MessageCommitted`.
+    /// What the assistant turn `message` spent. It comes before the turn's
+    /// `MessageCommitted`, which reuses the id. A turn history does not keep,
+    /// like a compaction's summary, never commits under it.
     Usage {
         message: MessageId,
         /// `provider/model`, the one that answered.
         model: String,
         turn: SessionTotals,
-        /// The session's spend so far, this turn included, so the last
-        /// `Usage` wins and nothing has to be summed.
+        /// The spend so far of the session the origin names, this turn
+        /// included. The root's counts every descendant's too. The last
+        /// `Usage` of a session wins and nothing has to be summed.
         totals: SessionTotals,
         context_size: Option<u32>,
         context_window: u32,
@@ -185,6 +192,12 @@ pub enum SessionEvent {
         name: String,
         prompt: Option<String>,
         model: Option<String>,
+        /// The call it runs under when that is not its own `task` call, like
+        /// the `batch` it is a part of. Once that call moves, `/tasks` lists
+        /// the subagent under it.
+        parent_call: Option<ToolCallId>,
+        /// What it runs with. `None` reads as the parent's settings.
+        options: Option<SubagentOptions>,
         /// Epoch milliseconds.
         started_at: u64,
         context_tokens: Option<u32>,
@@ -209,6 +222,8 @@ pub enum SessionEvent {
     /// Always the last event.
     SessionEnded {
         reason: EndReason,
+        /// Set when `reason` is `Failed`.
+        failure: Option<Failure>,
         totals: SessionTotals,
     },
     Ui {
@@ -223,7 +238,8 @@ pub enum SessionEvent {
 #[strum(serialize_all = "snake_case")]
 pub enum RunCause {
     /// The queue items this run answers, oldest first. Its asks follow the
-    /// attendance of the first item's sender (decision 5).
+    /// attendance of the first item's sender (decision 5). Empty for a run
+    /// no queue item started, like a subagent's, which its parent prompted.
     Prompt { items: Vec<QueueItemId> },
     /// A queued compaction. A plugin's request is an item with no sender.
     Compact { item: QueueItemId },
@@ -311,6 +327,7 @@ pub struct ToolOutput {
     pub content: Option<ToolContent>,
 }
 
+/// What a frontend renders and saves in place of `ToolOutput::text`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -320,9 +337,64 @@ pub enum ToolContent {
         /// `None` when the call created the file.
         old_text: Option<String>,
         new_text: String,
+        /// The tool's own line about the edit.
+        summary: String,
+    },
+    ReadCode {
+        path: PathBuf,
+        /// 1-based, of `lines[0]`.
+        start_line: u32,
+        lines: Vec<String>,
+        total_lines: u32,
+        /// Instruction files the read loaded beside the file.
+        instructions: Vec<InstructionFile>,
+    },
+    WriteCode {
+        path: PathBuf,
+        byte_count: u64,
+        lines: Vec<String>,
+    },
+    TodoList {
+        entries: Vec<PlanEntry>,
+    },
+    GrepResult {
+        files: Vec<GrepFile>,
+    },
+    /// `ToolOutput::text` is its caption.
+    Image {
+        image: Image,
+    },
+    /// `ToolOutput::text` is markdown.
+    Markdown,
+    Instructions {
+        files: Vec<InstructionFile>,
     },
     #[serde(skip)]
     Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstructionFile {
+    pub path: PathBuf,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrepFile {
+    pub path: PathBuf,
+    /// Runs of adjacent lines, each with its context.
+    pub groups: Vec<Vec<GrepLine>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrepLine {
+    /// 1-based.
+    pub line: u32,
+    pub text: String,
+    /// Context lines are not.
+    pub is_match: bool,
+    /// `text` lost its end to the line limit.
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -544,6 +616,13 @@ pub enum BtwUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubagentOptions {
+    /// Spelled as the `thinking` setting is.
+    pub thinking: String,
+    pub fast: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentEnd {
     pub status: SubagentStatus,
     pub summary: Option<String>,
@@ -593,8 +672,17 @@ pub enum EndReason {
     Shutdown,
     /// Another host took the session over.
     Replaced,
+    /// An error no run could carry, like a provider that never connected.
+    Failed,
     #[serde(skip)]
     Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Failure {
+    pub message: String,
+    /// The provider rejected the credentials, so a re-login fixes it.
+    pub auth: bool,
 }
 
 open_enum!(

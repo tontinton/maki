@@ -1411,7 +1411,8 @@ async fn session(
             .filter(|_| mcp_enabled)
             .map(McpSession::fresh),
         history: History::new(Vec::new())
-            .with_mirror(Arc::clone(cancellation.control.transcript())),
+            .with_mirror(Arc::clone(cancellation.control.transcript()))
+            .reporting_to(sub_event_tx.clone()),
         gauge: ContextGauge::default(),
         loaded_instructions: LoadedInstructions::new(),
         instruction_files: Arc::clone(&agent_ctx.instruction_files),

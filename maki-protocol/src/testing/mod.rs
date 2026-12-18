@@ -1,3 +1,5 @@
+pub mod fixtures;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -146,6 +148,7 @@ impl FakeHost {
             by: None,
             event: SessionEvent::SessionEnded {
                 reason,
+                failure: None,
                 totals: SessionTotals::default(),
             },
         });
@@ -372,6 +375,7 @@ mod tests {
             4,
             SessionEvent::SessionEnded {
                 reason: EndReason::Closed,
+                failure: None,
                 totals: SessionTotals::default(),
             },
         );

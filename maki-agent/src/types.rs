@@ -809,6 +809,20 @@ pub enum AgentEvent {
     ToolResultsSubmitted {
         message: Box<Message>,
     },
+    /// A message joined the history as history keeps it: stamped, and a
+    /// prompt as the model saw it. [`History`] tells every append exactly
+    /// once and in order, whoever made it, so folding these over the
+    /// history a session opened with gives the one it holds.
+    ///
+    /// [`History`]: crate::History
+    HistoryAppended {
+        message: Box<Message>,
+    },
+    /// The history was rewritten and is now `messages`: a compaction, a cut,
+    /// or thinking dropped from earlier turns.
+    HistoryReplaced {
+        messages: Vec<Message>,
+    },
     QueueItemConsumed {
         text: String,
         images: Vec<ImageSource>,

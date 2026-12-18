@@ -307,7 +307,9 @@ impl Printer<'_> {
             | AgentEvent::StreamClosed
             | AgentEvent::Steered { .. }
             | AgentEvent::Done { .. }
-            | AgentEvent::Error { .. } => {}
+            | AgentEvent::Error { .. }
+            | AgentEvent::HistoryAppended { .. }
+            | AgentEvent::HistoryReplaced { .. } => {}
             AgentEvent::ObservationLine { text, .. } => {
                 if parent_tool_use_id.is_none() {
                     out.emit_notice(text, session_id)?;

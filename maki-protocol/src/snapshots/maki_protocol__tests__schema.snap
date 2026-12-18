@@ -398,7 +398,8 @@ expression: catalog()
     "completed",
     "deleted",
     "shutdown",
-    "replaced"
+    "replaced",
+    "failed"
   ],
   "ImageMediaType": [
     "image/png",
@@ -666,6 +667,7 @@ expression: catalog()
             "new_text": "hello",
             "old_text": null,
             "path": "/work/src/main.rs",
+            "summary": "hello",
             "type": "diff"
           },
           "text": "hello"
@@ -924,11 +926,16 @@ expression: catalog()
       },
       "model": "anthropic/claude-sonnet-4-5",
       "name": "bash",
+      "options": {
+        "fast": true,
+        "thinking": "high"
+      },
       "origin": {
         "child": "3n1JkqdKt4wRBXkNUyC5Ew",
         "depth": 1,
         "parent_tool_call": "toolu_01"
       },
+      "parent_call": "toolu_01",
       "prompt": "hello",
       "started_at": 1700000000000,
       "type": "subagent"
@@ -962,7 +969,11 @@ expression: catalog()
       "type": "replay_complete"
     },
     {
-      "reason": "closed",
+      "failure": {
+        "auth": true,
+        "message": "hello"
+      },
+      "reason": "failed",
       "totals": {
         "cost": 0.25,
         "list_cost": 0.5,
@@ -1080,7 +1091,78 @@ expression: catalog()
       "new_text": "hello",
       "old_text": "hello",
       "path": "/work/src/main.rs",
+      "summary": "hello",
       "type": "diff"
+    },
+    {
+      "instructions": [
+        {
+          "content": "hello",
+          "path": "/work/src/main.rs"
+        }
+      ],
+      "lines": [
+        "hello"
+      ],
+      "path": "/work/src/main.rs",
+      "start_line": 3,
+      "total_lines": 40,
+      "type": "read_code"
+    },
+    {
+      "byte_count": 5,
+      "lines": [
+        "hello"
+      ],
+      "path": "/work/src/main.rs",
+      "type": "write_code"
+    },
+    {
+      "entries": [
+        {
+          "content": "hello",
+          "priority": "high",
+          "status": "in_progress"
+        }
+      ],
+      "type": "todo_list"
+    },
+    {
+      "files": [
+        {
+          "groups": [
+            [
+              {
+                "cut": false,
+                "is_match": true,
+                "line": 3,
+                "text": "hello"
+              }
+            ]
+          ],
+          "path": "/work/src/main.rs"
+        }
+      ],
+      "type": "grep_result"
+    },
+    {
+      "image": {
+        "data": "iVBORw0KGgo=",
+        "media_type": "image/png"
+      },
+      "type": "image"
+    },
+    {
+      "type": "markdown"
+    },
+    {
+      "files": [
+        {
+          "content": "hello",
+          "path": "/work/src/main.rs"
+        }
+      ],
+      "type": "instructions"
     }
   ],
   "ToolStatus": [
