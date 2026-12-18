@@ -461,7 +461,7 @@ async fn quota_reset(
         Ok(Ok(Some(usage))) => usage.quota_reset_in(now_millis),
         _ => None,
     };
-    match (usage_reset, error.retry_after()) {
+    match (usage_reset, error.retry_after().max(error.quota_reset())) {
         (Some(mut reset), Some(hint)) => {
             reset.wait = reset.wait.max(hint);
             Some(reset)
@@ -918,6 +918,7 @@ mod tests {
                         status: 429,
                         message: "rate limited".into(),
                         retry_after: None,
+                        quota_reset: None,
                         retry_refused: self.retry_refused,
                     });
                 }
@@ -1503,6 +1504,7 @@ mod tests {
                         status: self.status,
                         message: REJECTED_BODY.into(),
                         retry_after: None,
+                        quota_reset: None,
                         retry_refused: self.retry_refused,
                     });
                 }

@@ -266,18 +266,21 @@ impl Provider for Zai {
                 Err(AgentError::Api {
                     status: 429,
                     message,
+                    retry_after,
+                    retry_refused,
                     ..
                 }) if message.contains(RESET_AT_MARKER) => {
-                    let wait = quoted_reset_after(&message, jiff::Timestamp::now());
+                    let quota_reset = quoted_reset_after(&message, jiff::Timestamp::now());
                     warn!(
-                        wait_secs = wait.map(|wait| wait.as_secs()),
+                        wait_secs = quota_reset.map(|wait| wait.as_secs()),
                         "plan reset quoted in the body, handing it to the retry loop"
                     );
                     Err(AgentError::Api {
                         status: 429,
                         message,
-                        retry_after: wait,
-                        retry_refused: false,
+                        retry_after,
+                        quota_reset,
+                        retry_refused,
                     })
                 }
                 result => result,

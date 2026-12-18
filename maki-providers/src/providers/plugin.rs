@@ -1233,8 +1233,8 @@ struct PluginProvider {
 impl PluginProvider {
     /// The single place `map_error` is applied, so it cannot cover streaming
     /// and miss the rest. The hook may restate the status and the message and
-    /// nothing else: `retry_after` and `retry_refused` are what the server
-    /// actually said, and retryability is derived from the status by
+    /// nothing else: `retry_after`, `quota_reset` and `retry_refused` are what
+    /// the server actually said, and retryability is derived from the status by
     /// `retry_kind`.
     fn mapped<'a, T: Send + 'a>(
         &'a self,
@@ -1248,6 +1248,7 @@ impl PluginProvider {
                 status,
                 message,
                 retry_after,
+                quota_reset,
                 retry_refused,
             }) = result
             else {
@@ -1275,6 +1276,7 @@ impl PluginProvider {
                 status,
                 message,
                 retry_after,
+                quota_reset,
                 retry_refused,
             })
         })
@@ -3527,6 +3529,7 @@ mod tests {
             status,
             message: UPSTREAM_SAID_NO.to_string(),
             retry_after,
+            quota_reset: None,
             retry_refused: false,
         }
     }
@@ -3569,6 +3572,7 @@ mod tests {
                 status: NOT_RETRYABLE,
                 message: UPSTREAM_SAID_NO.to_string(),
                 retry_after: Some(RETRY_AFTER),
+                quota_reset: None,
                 retry_refused,
             }))
             .await
