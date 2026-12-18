@@ -118,12 +118,6 @@ maki.provider.register({
   default_model = "mistral-large-4",
   plans = {
     { key = "standard", display_name = "Standard", default_model = "mistral-large-4" },
-    {
-      key = "coding",
-      display_name = "Vibe / Coding",
-      default_model = "mistral-vibe-cli-latest",
-      login_url = "https://chat.mistral.ai/code/extensions",
-    },
   },
   family = "generic",
   accepts_arbitrary_models = true,
