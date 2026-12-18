@@ -11,13 +11,14 @@ local BUDGET_PATH = "/billing/budget"
 local SPENDING_LIMITS_PATH = "/billing/spending-limits/me"
 
 -- Rows whose cards publish an effort ladder wider than the provider default,
--- as the API answers when asked: medium is refused outside Large 4, and the
--- GLM rows take low/high/max. The /models listing says nothing about effort,
--- so the knowledge rides on the row and narrows `openai.thinking` for that
--- model at request time; adaptive keeps the dialect's high. Longest prefix
--- first.
+-- as the API answers when asked: medium is refused outside Large 4, while
+-- Mistral 5 and the GLM rows take low/high/max. The /models listing says
+-- nothing about effort, so the knowledge rides on the row and narrows
+-- `openai.thinking` for that model at request time; adaptive keeps the
+-- dialect's high. Longest prefix first.
 local LADDERS = {
   { "mistral-large-4", { supported = { "low", "medium", "high" } } },
+  { "mistral-5", { supported = { "low", "high", "max" } } },
   { "zai-glm-5", { supported = { "low", "high", "max" } } },
   { "zai-glm-latest", { supported = { "low", "high", "max" } } },
   { "deepseek-", { supported = { "low", "high", "xhigh", "max" } } },
@@ -260,9 +261,9 @@ maki.provider.register({
   base_url = "https://api.mistral.ai/v1",
   api_key_env = "MISTRAL_API_KEY",
   login_url = "https://admin.mistral.ai/organization/api-keys",
-  default_model = "mistral-large-4",
+  default_model = "mistral-5-flash",
   plans = {
-    { key = "standard", display_name = "Standard", default_model = "mistral-large-4" },
+    { key = "standard", display_name = "Standard", default_model = "mistral-5-flash" },
   },
   family = "generic",
   accepts_arbitrary_models = true,
@@ -276,9 +277,17 @@ maki.provider.register({
   },
   models = {
     {
-      prefixes = { "mistral-large-4", "mistral-large-4-0" },
+      prefixes = { "mistral-5-flash", "mistral-5-0-flash", "mistral-flash-5-0" },
       tier = "strong",
       default = true,
+      supports_vision = true,
+      max_output_tokens = 262144,
+      context_window = 1000000,
+      pricing = { input = 0.21, output = 0.6, cache_write = 0.0, cache_read = 0.025 },
+    },
+    {
+      prefixes = { "mistral-large-4", "mistral-large-4-0" },
+      tier = "strong",
       supports_vision = true,
       context_window = 1000000,
       pricing = { input = 0.7, output = 2.1, cache_write = 0.0, cache_read = 0.07 },
@@ -303,9 +312,17 @@ maki.provider.register({
       pricing = { input = 1.4, output = 4.4, cache_write = 0.0, cache_read = 0.14 },
     },
     {
-      prefixes = { "mistral-small-latest", "mistral-small-2603" },
+      prefixes = { "mistral-5-nano", "mistral-5-0-nano", "mistral-nano-5-0" },
       tier = "medium",
       default = true,
+      supports_vision = true,
+      max_output_tokens = 262144,
+      context_window = 1000000,
+      pricing = { input = 0.105, output = 0.3, cache_write = 0.0, cache_read = 0.0125 },
+    },
+    {
+      prefixes = { "mistral-small-latest", "mistral-small-2603" },
+      tier = "medium",
       supports_vision = true,
       context_window = 262144,
       pricing = { input = 0.15, output = 0.6, cache_write = 0.0, cache_read = 0.0 },
