@@ -317,7 +317,7 @@ Defaults: deepseek-flash (medium), deepseek-v4-pro (strong)
 
 - **Env var**: `MISTRAL_API_KEY`
 - **API**: `https://api.mistral.ai/v1`
-- **Features**: `/usage` shows the plan and the monthly Vibe Code allowance. The allowance shows only when the key has the `see_org_inference_usage` permission
+- **Features**: `/usage` shows the plan, the monthly API allowance, and per-key spending limits. Budget and limits show only when the key has the `see_org_inference_usage` permission
 
 | Tier | Models | Pricing (in/out per 1M tokens) | Context |
 |------|--------|-------------------------------|---------|
@@ -580,9 +580,6 @@ Maki sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI
 Some built-ins ship multiple plans (different base URLs or default models). `maki auth login <provider>` asks which plan to use when more than one exists. You can also set it in TOML:
 
 ```toml
-[mistral]
-plan = "coding"
-
 [zai]
 plan = "coding"
 ```
@@ -591,8 +588,6 @@ Current plans:
 
 | Provider | Plan | What it does |
 |----------|------|--------------|
-| Mistral | `standard` | Standard at `https://api.mistral.ai/v1`, default `mistral/mistral-large-4` |
-| Mistral | `coding` | Vibe / Coding at `https://api.mistral.ai/v1`, default `mistral/mistral-vibe-cli-latest` |
 | Z.AI | `standard` | Pay-as-you-go at `https://api.z.ai/api/paas/v4`, default `zai/glm-5.3` |
 | Z.AI | `coding` | Coding plan at `https://api.z.ai/api/coding/paas/v4`, default `zai/glm-5.4` |
 

@@ -4,7 +4,7 @@
   },
   "script": [
     {
-      "body": "{\"plan_name\": \"vibe-code-pro\", \"vibe_payg_enabled\": true}",
+      "body": "{\"plan_name\": \"INDIVIDUAL\", \"payg_enabled\": true, \"enterprise\": false, \"vibe_payg_enabled\": false}",
       "headers": {
         "content-type": "application/json"
       },
@@ -12,11 +12,19 @@
       "status": 200
     },
     {
-      "body": "{\"vibe_budget\": {\"usage_percentage\": 42.5, \"initial_budget\": 200.0, \"reset_at\": \"2026-06-01T00:00:00Z\", \"payg_enabled\": true}}",
+      "body": "{\"api_budget\": {\"usage_percentage\": 42.5, \"initial_budget\": 300.0, \"reset_at\": \"2026-12-31T00:00:00Z\", \"payg_enabled\": true, \"currency\": \"EUR\"}}",
       "headers": {
         "content-type": "application/json"
       },
       "path": "/v1/billing/budget",
+      "status": 200
+    },
+    {
+      "body": "{\"api_keys\": [{\"api_key_id\": \"key-1\", \"limits\": [{\"amount\": 100, \"currency\": \"EUR\", \"period\": \"day\", \"period_count\": 1, \"used\": 42.17, \"resets_at\": \"2026-12-25T00:00:00Z\", \"product\": \"api\", \"products\": [\"api\"], \"reached\": false, \"source\": \"override\", \"locked\": false, \"anchor\": \"calendar\"}]}], \"user\": {\"exempt\": false, \"limits\": [{\"amount\": 50, \"currency\": \"EUR\", \"period\": \"week\", \"period_count\": 1, \"used\": 10.0, \"resets_at\": \"2026-12-22T00:00:00Z\", \"product\": \"api\", \"products\": [\"api\"], \"reached\": false, \"source\": \"default\", \"locked\": false, \"anchor\": \"calendar\"}, {\"amount\": 200, \"currency\": \"EUR\", \"period\": \"month\", \"period_count\": 1, \"used\": 5.0, \"resets_at\": \"2026-12-31T00:00:00Z\", \"product\": \"vibe_code\", \"products\": [\"vibe_code\"], \"reached\": false, \"source\": \"default\", \"locked\": false, \"anchor\": \"calendar\"}]}}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/billing/spending-limits/me",
       "status": 200
     }
   ],
@@ -25,13 +33,29 @@
       "usage": {
         "limits": [
           {
-            "detail": "past 100% is billed (PAYG)",
-            "label": "Monthly Vibe Code allowance",
+            "detail": "enabled",
+            "label": "Pay-as-you-go"
+          },
+          {
+            "detail": "127.50 / 300.00 EUR, PAYG on",
+            "label": "Monthly API allowance",
             "percentage": 42,
-            "reset_at": 1780272000000
+            "reset_at": 1798675200000
+          },
+          {
+            "detail": "42.17 / 100.00 EUR",
+            "label": "Key Daily API limit",
+            "percentage": 42,
+            "reset_at": 1798156800000
+          },
+          {
+            "detail": "10.00 / 50.00 EUR",
+            "label": "Account Weekly API limit",
+            "percentage": 20,
+            "reset_at": 1797897600000
           }
         ],
-        "plan": "vibe-code-pro"
+        "plan": "INDIVIDUAL"
       }
     },
     "requests": [
@@ -46,6 +70,18 @@
         },
         "method": "GET",
         "path": "/v1/billing/budget"
+      },
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/billing/spending-limits/me"
       },
       {
         "body": "",

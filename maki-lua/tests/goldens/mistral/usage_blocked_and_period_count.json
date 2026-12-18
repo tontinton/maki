@@ -1,0 +1,98 @@
+{
+  "call": {
+    "endpoint": "usage"
+  },
+  "script": [
+    {
+      "body": "{\"plan_name\": \"TEAM\", \"payg_enabled\": true, \"enterprise\": false, \"vibe_payg_enabled\": true}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/billing/subscription",
+      "status": 200
+    },
+    {
+      "body": "{\"api_budget\": {\"usage_percentage\": 80.0, \"initial_budget\": 500.0, \"reset_at\": \"2026-12-31T00:00:00Z\", \"payg_enabled\": true, \"currency\": \"EUR\"}}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/billing/budget",
+      "status": 200
+    },
+    {
+      "body": "{\"api_keys\": [], \"user\": {\"exempt\": false, \"limits\": [{\"amount\": 30, \"currency\": \"EUR\", \"period\": \"hour\", \"period_count\": 6, \"used\": 12.5, \"resets_at\": \"2026-12-18T18:00:00Z\", \"product\": \"api\", \"products\": [\"api\"], \"reached\": false, \"source\": \"group\", \"locked\": true, \"anchor\": \"calendar\"}]}, \"blocked\": {\"api\": {\"limit\": {\"amount\": 30, \"currency\": \"EUR\", \"locked\": true, \"period\": \"hour\", \"product\": \"all\", \"resets_at\": \"2026-12-18T18:00:00Z\"}, \"message\": \"Workspace spending limit of 30 EUR per 6 hours reached.\", \"reason\": \"spend_limit_workspace\"}, \"vibe\": null}}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/billing/spending-limits/me",
+      "status": 200
+    }
+  ],
+  "expected": {
+    "outcome": {
+      "usage": {
+        "limits": [
+          {
+            "detail": "enabled",
+            "label": "Pay-as-you-go"
+          },
+          {
+            "detail": "400.00 / 500.00 EUR, PAYG on",
+            "label": "Monthly API allowance",
+            "percentage": 80,
+            "reset_at": 1798675200000
+          },
+          {
+            "label": "API blocked",
+            "detail": "Workspace spending limit of 30 EUR per 6 hours reached."
+          },
+          {
+            "detail": "12.50 / 30.00 EUR",
+            "label": "Account Every 6 hours API limit",
+            "percentage": 41,
+            "reset_at": 1797616800000
+          }
+        ],
+        "plan": "TEAM"
+      }
+    },
+    "requests": [
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/billing/budget"
+      },
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/billing/spending-limits/me"
+      },
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/billing/subscription"
+      }
+    ]
+  }
+}
