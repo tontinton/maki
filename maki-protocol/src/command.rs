@@ -1,0 +1,270 @@
+use std::path::PathBuf;
+
+use maki_providers::{ImageMediaType as ProviderImageMediaType, ImageSource};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use strum::VariantNames;
+
+use crate::ask::AskAnswer;
+use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ToolCallId};
+use crate::open_enum::open_enum;
+use crate::session::ApiError;
+use crate::ui::UiEvent;
+
+/// An intent. The host answers with events, never by mutating client state.
+/// The events a command causes carry its sender in `Sequenced::by`. A host
+/// that does not know a variant, or lacks the feature it needs, answers
+/// `ApiError::Unsupported`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum Command {
+    /// Queued under the command's key. The item keeps the session's mode
+    /// and workflow from when it was queued.
+    Prompt {
+        input: PromptInput,
+    },
+    QueueRemove {
+        item: QueueItemId,
+    },
+    QueueMove {
+        item: QueueItemId,
+        to: u32,
+    },
+    /// Like `Prompt`, and it cuts the running turn to answer it now.
+    Steer {
+        input: PromptInput,
+    },
+    /// No more prompts are coming. The session ends once idle and the
+    /// background policy lets it.
+    EndInput,
+    Cancel {
+        target: CancelTarget,
+    },
+    Answer {
+        ask: AskId,
+        answer: AskAnswer,
+    },
+    Config {
+        change: ConfigChange,
+    },
+    SetDraft {
+        text: String,
+    },
+    /// The host answers with a `HistoryReset` that carries no messages.
+    Rewind {
+        to: Cursor,
+    },
+    /// Queued like a prompt, so the run that compacts names this item.
+    Compact {
+        instructions: Option<String>,
+    },
+    /// Moves a running call off its turn.
+    Background {
+        call: ToolCallId,
+    },
+    TaskStop {
+        call: ToolCallId,
+    },
+    SubagentSend {
+        child: SessionId,
+        input: PromptInput,
+    },
+    /// A side question answered outside the transcript, streamed as
+    /// `SessionEvent::Btw` under `id`.
+    Btw {
+        id: BtwId,
+        question: String,
+    },
+    Shell {
+        command: String,
+    },
+    Reload,
+    McpToggle {
+        server: String,
+        enabled: bool,
+    },
+    Ui {
+        event: UiEvent,
+    },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptInput {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    pub media_type: ImageMediaType,
+    /// Base64.
+    pub data: String,
+}
+
+impl From<&ImageSource> for Image {
+    fn from(source: &ImageSource) -> Self {
+        Self {
+            media_type: source.media_type.into(),
+            data: source.data.to_string(),
+        }
+    }
+}
+
+impl TryFrom<Image> for ImageSource {
+    type Error = ApiError;
+
+    fn try_from(image: Image) -> Result<Self, ApiError> {
+        let media_type = match image.media_type {
+            ImageMediaType::Png => ProviderImageMediaType::Png,
+            ImageMediaType::Jpeg => ProviderImageMediaType::Jpeg,
+            ImageMediaType::Gif => ProviderImageMediaType::Gif,
+            ImageMediaType::Webp => ProviderImageMediaType::Webp,
+            ImageMediaType::Unknown(raw) => {
+                return Err(ApiError::Unsupported {
+                    feature: format!("image type {raw}"),
+                });
+            }
+        };
+        Ok(ImageSource::new(media_type, image.data.into()))
+    }
+}
+
+/// Spelled as MIME types, like `Message` images and ACP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ImageMediaType {
+    #[serde(rename = "image/png")]
+    #[strum(serialize = "image/png")]
+    Png,
+    #[serde(rename = "image/jpeg")]
+    #[strum(serialize = "image/jpeg")]
+    Jpeg,
+    #[serde(rename = "image/gif")]
+    #[strum(serialize = "image/gif")]
+    Gif,
+    #[serde(rename = "image/webp")]
+    #[strum(serialize = "image/webp")]
+    Webp,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+impl From<ProviderImageMediaType> for ImageMediaType {
+    fn from(media_type: ProviderImageMediaType) -> Self {
+        match media_type {
+            ProviderImageMediaType::Png => Self::Png,
+            ProviderImageMediaType::Jpeg => Self::Jpeg,
+            ProviderImageMediaType::Gif => Self::Gif,
+            ProviderImageMediaType::Webp => Self::Webp,
+        }
+    }
+}
+
+/// A position next to a committed message. Every message has one on each
+/// side, so no event has to announce a cursor, and ACP v2 cursors (an
+/// `anchor` message plus a side) map onto it one to one. One the host cannot
+/// cut at is rejected with `RejectCode::CursorNotCuttable`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub message: MessageId,
+    pub side: CursorSide,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum CursorSide {
+    /// The history before the message, like rewinding to retype a prompt.
+    Before,
+    /// The history up to and including the message.
+    After,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum CancelTarget {
+    /// Names the run, so a cancel sent before a newer run started misses it.
+    Run {
+        run: RunId,
+    },
+    Subagent {
+        child: SessionId,
+    },
+    Tool {
+        call: ToolCallId,
+    },
+    /// The work behind the item: the run holding it if one does, else the
+    /// item itself leaves the queue. Nothing once it has finished, so Esc
+    /// right after Enter never stops a later run.
+    Item {
+        item: QueueItemId,
+    },
+    Btw {
+        id: BtwId,
+    },
+    All,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ConfigChange {
+    /// `provider/model`.
+    Model {
+        model: String,
+    },
+    Mode {
+        mode: Mode,
+    },
+    /// Spelled as the `thinking` setting is, like `off`, `adaptive`, `high` or `8192`.
+    Thinking {
+        thinking: String,
+    },
+    Fast {
+        on: bool,
+    },
+    Yolo {
+        on: bool,
+    },
+    /// Picks the tool catalog, so a queued item keeps the one it was sent under.
+    Workflow {
+        on: bool,
+    },
+    /// Caps the model's context window for this session, `None` lifts the cap.
+    ContextWindow {
+        tokens: Option<u32>,
+    },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum Mode {
+    Build,
+    Plan {
+        path: PathBuf,
+    },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+open_enum!(
+    Command,
+    ImageMediaType,
+    CursorSide,
+    CancelTarget,
+    ConfigChange,
+    Mode
+);

@@ -1,0 +1,334 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::pin::Pin;
+
+use async_trait::async_trait;
+use futures::Stream;
+use maki_providers::TokenUsage as ProviderTokenUsage;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use strum::VariantNames;
+use thiserror::Error;
+
+use crate::ask::AskKinds;
+use crate::command::{Command, Cursor};
+use crate::event::Sequenced;
+use crate::ids::{CommandKey, LogEpoch, QueueItemId, Seq, SessionId, SubscriptionId};
+use crate::open_enum::open_enum;
+use crate::ui::UiSupport;
+
+/// Ends after `SessionEnded`, on `detach`, or when a rebind takes the
+/// subscription over. Ending otherwise means the connection or the host went
+/// away, and the client subscribes again from its last resume point,
+/// rebinding its subscription. The host drops a subscriber that falls too
+/// far behind instead of buffering without bound, and it rebinds the same way.
+pub type EventStream = Pin<Box<dyn Stream<Item = Sequenced> + Send>>;
+
+/// What every frontend drives a session through, in-process or remote.
+#[async_trait]
+pub trait SessionApi: Send + Sync {
+    async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError>;
+    async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError>;
+    /// Commands go through a subscription, which names the session and the
+    /// sender, so the host knows whose policy a run follows. The host keeps
+    /// the ack of each `key` and answers a resend with it, without acting
+    /// again. The same key with a different command is rejected with
+    /// `RejectCode::KeyReused`. Keys do not outlive the `LogEpoch`.
+    async fn send(
+        &self,
+        sub: &SubscriptionId,
+        key: CommandKey,
+        cmd: Command,
+    ) -> Result<CommandAck, ApiError>;
+    /// Catch-up first, then `ReplayComplete`, then the live events.
+    ///
+    /// With a `resume` in the host's current epoch, catch-up is the logged
+    /// events after its `seq`. Otherwise (none, another epoch, or a `seq` the
+    /// log no longer holds) it is a prefix the host synthesizes from the
+    /// fold: ordinary events like `HistoryReset`, the full-replace state
+    /// events, open runs and pending asks, so folding it gives the current
+    /// view. There is no separate snapshot type.
+    async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError>;
+    /// Ends one subscription for good and leaves the session running. It
+    /// leaves `Clients` at once and cannot be rebound. Its pending asks
+    /// reroute at once per `unattended_asks`, and its queued items follow the
+    /// session default. Only `close` stops the work, so a dropped connection
+    /// never kills a run.
+    async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError>;
+    async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError>;
+    async fn delete(&self, id: SessionId) -> Result<(), ApiError>;
+}
+
+/// The policy holds for the whole frame this open starts, so a client that
+/// attaches later never changes the tool set (decision 6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum OpenSession {
+    New {
+        cwd: PathBuf,
+        policy: Policy,
+    },
+    Resume {
+        id: SessionId,
+        policy: Policy,
+    },
+    Fork {
+        id: SessionId,
+        at: Cursor,
+        policy: Policy,
+    },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubscribeRequest {
+    pub session: SessionId,
+    pub subscriber: Subscriber,
+    pub resume: Option<ResumePoint>,
+    /// A subscription of this session to take over. One whose stream was
+    /// dropped (connection lost, or the host dropped a slow subscriber)
+    /// stays in `Clients` and rebindable for a grace period (a host setting,
+    /// not on the wire), so the asks routed to it and the items it queued
+    /// stay live across a reconnect. A still-attached one has its stream
+    /// ended and is taken over. A detached, expired or unknown id gets a
+    /// fresh one. Once the grace period ends, the dropped subscription's asks
+    /// and items follow the session default.
+    pub rebind: Option<SubscriptionId>,
+}
+
+/// Where a subscriber left off. Taken only from `ReplayComplete` or a later
+/// event, since a prefix's events all share the `seq` it folds up to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumePoint {
+    pub epoch: LogEpoch,
+    pub seq: Seq,
+}
+
+pub struct Subscription {
+    pub id: SubscriptionId,
+    /// The epoch every `seq` of `events` belongs to.
+    pub epoch: LogEpoch,
+    pub events: EventStream,
+}
+
+/// Only what `open` must answer. Everything else about the session arrives
+/// as events, so the fold stays its one source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub cwd: PathBuf,
+    pub host: HostInfo,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub version: String,
+    /// Feature name to version, as ACP capability `_meta` carries
+    /// `"sh.maki/<feature>": version`. A command whose feature is missing
+    /// gets `ApiError::Unsupported`.
+    pub features: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListFilter {
+    pub cwd: Option<PathBuf>,
+    pub live_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: SessionId,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    /// Epoch milliseconds.
+    pub updated_at: Option<u64>,
+    /// `None` when no host has the session open.
+    pub state: Option<LiveState>,
+    /// An ask is waiting and no subscriber can answer it.
+    pub needs_input: bool,
+}
+
+/// A summary of what the stream says, for a session nobody is subscribed to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum LiveState {
+    Idle,
+    Running,
+    /// A run waits on an ask.
+    RequiresAction,
+    /// The host that owns the session stopped answering, like a crashed
+    /// worker. ACP v2 calls this `unknown`, but it is not our `Unknown`,
+    /// which is a state this build cannot name. The relay or `RemoteHost`
+    /// says it, never the owning host.
+    Unreachable,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum CommandAck {
+    Accepted,
+    /// `item` is the command's key.
+    Queued {
+        item: QueueItemId,
+    },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionTotals {
+    pub usage: TokenUsage,
+    /// Billed cost, `None` while nothing was priced.
+    pub cost: Option<f64>,
+    /// The same tokens at the provider's list price, for when `cost` is
+    /// subsidised.
+    pub list_cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    /// Not cached. The whole input is `input + cache_read + cache_creation`.
+    pub input: u64,
+    pub output: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
+}
+
+impl From<ProviderTokenUsage> for TokenUsage {
+    fn from(usage: ProviderTokenUsage) -> Self {
+        Self {
+            input: usage.input,
+            output: usage.output,
+            cache_creation: usage.cache_creation,
+            cache_read: usage.cache_read,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ApiError {
+    #[error("no session {session}")]
+    NotFound { session: SessionId },
+    #[error("session {session} is open in another host")]
+    AlreadyOpen { session: SessionId },
+    #[error("session {session} has ended")]
+    Ended { session: SessionId },
+    #[error("subscription {subscription} is not attached")]
+    NotSubscribed { subscription: SubscriptionId },
+    #[error("rejected: {message}")]
+    Rejected { code: RejectCode, message: String },
+    #[error("the host does not support {feature}")]
+    Unsupported { feature: String },
+    #[error("connection to the host failed: {message}")]
+    Transport { message: String },
+    #[error("host error: {message}")]
+    Internal { message: String },
+    #[error("host error: {0}")]
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+/// Why the host refused a well-formed command. `message` says it for people.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RejectCode {
+    /// The ask was resolved first, like by another subscriber's answer.
+    AlreadyResolved,
+    CursorNotCuttable,
+    /// The `CommandKey` was sent before with a different command.
+    KeyReused,
+    /// The item already left the queue.
+    ItemNotQueued,
+    /// `Command::Background` on a call that cannot move now.
+    NotMovable,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Subscriber {
+    pub attendance: Attendance,
+    pub asks: AskKinds,
+    pub ui: UiSupport,
+    pub client: ClientInfo,
+}
+
+/// How a subscriber takes the asks of runs its own prompts started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum Attendance {
+    Interactive,
+    /// Nobody answers. Asks wait per `unattended_asks`.
+    Unattended,
+    /// Allows each permission once. It never saves a rule or turns on yolo.
+    AutoAllow,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Policy {
+    pub background: BackgroundMode,
+    pub questions: QuestionMode,
+    pub tools: ExcludedTools,
+}
+
+/// What a session does with tool calls that move off their turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum BackgroundMode {
+    /// Nothing can move, every call blocks its turn.
+    Blocking,
+    /// Results ride the next prompt. Closing the session stops the work.
+    Detached,
+    /// Like `Detached`, and once input ends the session stays up this long,
+    /// running a turn for each result that wakes it.
+    KeepAlive { wait_ms: u64 },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum QuestionMode {
+    /// The `question` tool is not offered.
+    Excluded,
+    /// The `question` tool raises `Ask::Question`.
+    Ask,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+/// Tool keys, spelled as in config, left out of the frame's tool set.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExcludedTools(pub Vec<String>);
+
+open_enum!(
+    OpenSession,
+    LiveState,
+    CommandAck,
+    ApiError,
+    RejectCode,
+    Attendance,
+    BackgroundMode,
+    QuestionMode
+);

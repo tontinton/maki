@@ -1,0 +1,426 @@
+# Remote maki: decision record
+
+Internal record for the remote maki work (one session host, thin frontends, ACP v2 on
+the wire). Recorded in WP1. Until WP11 (decision 2) a decision is edited in place. From
+then on it changes only by a new entry here that names the one it replaces.
+
+## Background
+
+- The October remote sessions doc (parked) is kept for its host/client split: the seq
+  log, stable ids, asks as host state, cancel watermark as data, named styles with no
+  width on the wire, serializing loopback in CI. Its finding that the wire is not
+  `AgentEvent` still holds. Its protocol decision (no ACP) is reversed by decision 1.
+- It rejected ACP because attach, redelivery and multi-client were unspecified and a
+  breaking v2 was coming. ACP v2 Preview (2026-11-20) now specifies them: `messageId` on
+  `session/prompt` with held prompts, `idempotencyKey` and retry classes,
+  `session/resume` with `replayFrom`/`replay_complete`, `state_update` with a background
+  list, `tool_call/cancel`, `subagent_update` and child sessions, chunked terminal and
+  tool output, open enums, `_meta` patches, standard `session/fork` and
+  `cursor_update`.
+- WP7 does the SDK-over-ACP work. Per-project child processes stay, and the relay
+  becomes the `maki serve` supervisor (WP6, WP13). Both ACP issues (cancel stop reason,
+  ask correlation) are fixed.
+
+## 1. Wire
+
+**Decision.** Every client speaks ACP v2. The in-memory model is
+`maki-protocol::SessionEvent`, and v2 is one lossless codec of it.
+
+**Why.** A native wire would rebuild the same ideas and still need an ACP adapter. On v2,
+Zed, JetBrains, web and phone clients see the same stream as the TUI, minus maki
+extensions. `SessionEvent` is not a v2 mirror, because a mirror loses the committed
+provider `Message`s that `-p --verbose` and the SDK print.
+
+**Consequences.**
+- `SessionEvent` is `AgentEvent` minus pointers, plus ids, run lifecycle and origin.
+- `_meta` carries what v2 has no field for.
+- Extension names:
+  - methods: `_sh.maki/<area>/<verb>`
+  - enum values: `_sh.maki/<name>`
+  - `_meta` keys: `sh.maki/<name>`
+  - capabilities: capability `_meta` entry `"sh.maki/<feature>": {version}`, the same map
+    as `HostInfo.features` (decision 22)
+- Extensions move to standard fields as v2 adds them (steering, queueing, seq cursors).
+
+## 2. Serde
+
+**Decision.** Protocol types are reviewed as a schema snapshot diff until WP11. From
+WP11 on, the first serialized consumer, they are append-only like `Message`. Every
+protocol enum has an `Unknown(Value)` variant that is preserved and re-encoded.
+
+**Why.** Shapes still move until a real client depends on them. After that, an old
+client must read a new host and a relay must not drop what it does not understand.
+
+**Consequences.**
+- Each enum gets an `Unknown` round-trip test, and the schema snapshot is a checked-in
+  test.
+- Fields are added with defaults, variants only added, from WP11 on.
+- The rule is permanent. `Unknown(Value)` is what makes it affordable.
+
+## 3. Process
+
+**Decision.** Plain `maki` stays in-process and its sessions end when it quits.
+`maki serve` and `maki attach` are opt-in. A session has one live owner.
+
+**Why.** Local use must not pay for a daemon or change lifetime semantics. Two owners of
+one session would mean two writers of one session file.
+
+**Consequences.**
+- `maki -r X` on a session the daemon owns offers to attach.
+- `maki session delete X` refuses while X is live.
+
+## 4. Close versus detach
+
+**Decision.** `close` stops the work (v2 `session/close`). `detach` only ends a
+subscription.
+
+**Why.** A dropped connection or a closed laptop must never kill a run.
+
+**Consequences.**
+- Quitting an attached TUI and `--remote` exit detach. A lost connection only drops the
+  stream, and the client rebinds within the grace period (decision 15).
+- A detach is final. The subscription leaves `Clients` at once and cannot be rebound.
+- Nothing but an explicit close ends a hosted session.
+
+## 5. Attendance is per subscriber
+
+**Decision.** Attendance (`Interactive`, `Unattended`, `AutoAllow`) belongs to the
+subscriber, not the session.
+
+**Why.** A TUI and a `-p --remote` script can watch the same session with different
+answering policies.
+
+**Consequences.**
+- An ask follows the policy of the client whose prompt started the run.
+- Background wakes follow the session default.
+- `AutoAllow` answers allow-once. It never writes `session_rules` or `yolo`.
+
+## 6. Tool set frozen per frame
+
+**Decision.** The tool set is fixed at open or resume. Attaching never changes
+`ToolOverrides`.
+
+**Why.** Requests are append-only. A client attaching mid-session must not rebuild
+`tools` and void the prompt cache.
+
+**Consequences.**
+- Asks go only to subscribers that advertise the ask kind.
+- If no subscriber can render an ask, it is queued unanswered (decision 7).
+
+## 7. Asks with no subscriber
+
+**Decision.** `unattended_asks = "wait" | { deny_after = "<dur>" }`, default `wait`.
+
+**Why.** A detached session must survive until someone returns, and a user who prefers
+progress over waiting can opt into a timed deny.
+
+**Consequences.**
+- Sessions expose `needs_input`.
+- A bundled `AskPending` notifier hook ships.
+- Nested ctx sessions with no answer channel are still denied, not parked (82baf5d).
+
+## 8. Which side applies each setting
+
+**Decision.**
+- Server: providers and auth, permissions and trust, plugins, init.lua tools, Lua
+  keymaps and commands.
+- Client: theme, notifications, editor, clipboard, image paste, terminal and keyboard
+  protocol.
+- A remote client reads its settings with a restricted eval of the client machine's
+  global `init.lua`, run by the binary. Not a client toml. maki-ui gets a plain
+  `UiConfig` and stays free of Lua.
+
+**Why (the split).** Server-side settings decide what the agent may do and must be
+the same for every client. Client-side settings depend on the terminal and person in
+front of it.
+
+**Why (the eval).** What the code does today:
+- `ui.*` keys reach maki-ui only as `maki_config::UiConfig`, built from
+  `RawConfig.ui` (`maki-config/src/lib.rs:735,1355`). `RawConfig` comes from
+  `maki.setup({...})` in init.lua (`maki-lua/src/api/util/setup.rs:42`). maki-ui never
+  evaluates config itself.
+- Editor, clipboard and keyboard protocol are not config keys. They come from
+  `$VISUAL`/`$EDITOR` (`maki-ui/src/terminal.rs:776`), terminal and mux detection
+  (`terminal.rs:461`) and flags pushed at startup (`terminal.rs:747`). They are client
+  side by construction.
+
+So the open question only concerns `ui.*`, and init.lua is already the one place users
+set it. A client toml would be a second surface for the same keys: users would set
+`ui.theme` twice, or see it ignored on attach. The planned client-side VM for
+`kind = "ui"` plugins ("Later") also wants Lua on the client, so the eval is its seed,
+not a dead end.
+
+**Consequences.**
+- maki-lua exposes one entry point that returns `UiFileConfig` from the global init.lua.
+  The attach command calls it and builds `UiConfig` the way local `maki` does.
+- Restricted VM: `maki.setup` is live. Every other `maki.*` field and every non-stdlib
+  `require` is an inert stub that accepts any index or call. No plugins, no
+  `maki.pack` installs, no fs or process access beyond reading env vars, and a short
+  execution budget.
+- Only the `ui` subtable is read. Other keys belong to the server and are ignored.
+- Project init.lua is not read on the client: the project lives on the server.
+- Failures warn and fall back to defaults per run. Client config never blocks an attach.
+- `--no-plugins` skips the eval, as it skips init.lua locally.
+- Known limit: a `ui` value computed from a plugin (`require("x").theme`) resolves to a
+  stub and the `ui` table is rejected with a warning. The docs say `ui` values must be
+  literals or plain Lua.
+
+## 9. Remote login
+
+**Decision.** Credentials live on the server. Login uses standard ACP `auth/login` plus a
+URL elicitation scoped by `requestId`.
+
+**Why.** The server makes the provider calls. Secrets must never sit in a generic form a
+third-party client may log.
+
+**Consequences.**
+- Code paste only through `_sh.maki/auth/code`, for maki clients. Form mode must not
+  carry secrets.
+- Loopback-callback flows are disabled for remote clients.
+
+## 10. Trust
+
+**Decision.** Trust is an `Ask`, routed to the attaching client before a worker builds
+its stack. A trust change restarts the worker process.
+
+**Why.** Trust gates code that runs while the stack is built, so it must be answered
+first. Restarting keeps trust immutable for a process lifetime.
+
+**Consequences.**
+- A live worker never calls `set_var`.
+- `Ask::Trust` is part of the ask set from WP1. It names the gated files, and its answer
+  is the card's three-way `TrustAnswer`.
+
+## 11. Session state is a fold of the log
+
+**Decision.** Commands are intents and events are facts. Every client-observable change
+to session state is an event, so `state = fold(events)` (after
+tardigrade.sh/notes/why-tardigrade).
+
+**Why.** Attach, replay, multi-client and catch-up then all reduce to one function.
+Mutable host state kept beside the log drifts from what clients see.
+
+**Consequences.**
+- `SessionView::apply` is pure and deterministic: no clock, no I/O, no ids minted.
+- There is no snapshot type. A subscriber with no valid resume point gets a prefix of
+  ordinary events the host synthesizes from the fold (history, full-replace state
+  events, open runs, pending asks), ending in `ReplayComplete` (decision 21). Folding the
+  prefix, or replaying from a valid `seq`, gives the same view as staying connected.
+- No event restates what others imply. Running or idle follows from `RunStarted` and
+  `RunEnded`, waiting on a person from `Ask` and `AskResolved`, the stop reason from
+  `RunOutcome`. There is no `State` event.
+- `Usage` carries the cumulative `SessionTotals` beside the turn's own, so the last one
+  wins and a host resumed from disk rebuilds the totals from its log.
+- `HistoryReset { keep_through, messages }` keeps the committed messages through
+  `keep_through` (none when `None`) and appends `messages`. A rewind is a cut with no
+  messages. A compaction keeps none and sends the summary. A fork or replace sends what
+  it needs.
+- Host-side queue, pending asks, background list, config and title derive from the same
+  fold.
+- Tests are trajectories: fixture events in, view out.
+- Scope is the session/host boundary. Agent loop internals stay as they are.
+  Composing them over the log is listed under "Later" in the plan.
+
+## 12. Tripwire for a native wire
+
+**Decision.** Stay on ACP v2. Switch to a native wire only if:
+- maki-only extensions dominate traffic between maki processes, or
+- v2 breaks things faster than both ends can be upgraded together.
+
+**Why.** Either case means ACP no longer pays for itself.
+
+**Consequences.**
+- Pin the v2 schema and upgrade host and client together. WP9's round trip and acp-tck
+  catch drift. acp-tck is experimental, so its failures get triaged first.
+- `SessionEvent` stays wire-independent, so a switch replaces a codec, not the model.
+
+## 13. `/move` is not scheduled
+
+**Decision.** Do not build `/move` (migrating a live local session to a remote host).
+ssh plus tmux by hand covers the case until M3. M3 (headless `--remote`, Zed attach)
+and M4 (TUI attach) replace it.
+
+**Why.** Built now, it would be thrown away at M4.
+
+**Consequences.**
+- The `/move` design doc stays as a fallback if M4 slips.
+
+## 14. Editing host files from a remote TUI
+
+**Decision.** Plan and memory editing on a remote session use a temp file plus a
+hash-checked write. They are not refused.
+
+**What calls `open_editor`.**
+- Prompt editing (`terminal::edit_temp_content`, `maki-ui/src/terminal.rs:755`): a temp
+  file already. Stays local (WP17).
+- Plan: `BuiltinAction::PlanEditor` (`maki-ui/src/app/mod.rs:1854`) and the plan form
+  (`maki-ui/src/app/plan_form.rs:211`) emit `Action::OpenEditor(path)` for a host path.
+- Plugins: `maki.ui.open_editor(path)` (`maki-lua/src/api/ui/mod.rs:1288`) becomes
+  `UiAction::OpenEditor` (`maki-ui/src/event_loop.rs:1407`). The bundled memory picker
+  uses it (`plugins/memory/init.lua:406`) on a host path.
+
+**Why.** Plan review is a core plan mode flow. Refusing it would make the remote TUI a
+lesser TUI, against the goal of no mode-specific TUI code. The client side already
+exists: prompt editing is the same temp file round trip.
+
+**Consequences.**
+- The edit request carries path, content and content hash. A LocalHost client opens the
+  path directly, as today. A remote client writes a temp copy that keeps the file name as
+  suffix (for filetype detection), runs its own `$EDITOR`, and returns the new content.
+- The host writes only if the file hash still matches, then replies with the editor exit
+  code. `open_editor`'s contract ("read the file back") holds on both paths.
+- On a hash mismatch nothing is written, the reply is `-1`, and the client keeps its
+  temp file and flashes its path. User edits are never dropped.
+- Non-UTF-8 or oversized files are refused with `-1`, as is a client that detaches
+  mid-edit.
+- The request goes to the client that caused it (`Lineage.client`, WP16).
+
+## 15. Commands carry their sender and key
+
+**Decision.** `subscribe` takes a `SubscribeRequest` and returns a
+`Subscription { id, epoch, events }`. `send(sub, key, cmd)` takes that `SubscriptionId`
+instead of a `SessionId`: the subscription names both the session and the sender. `key`
+is a client-minted `CommandKey` that makes every command idempotent. `Sequenced::by`
+names the subscription whose command caused an event. A full-replace `Clients` event
+lists every attached subscription with its `Subscriber`.
+`SubscriptionId` is a host-minted string, never reused, even across host restarts.
+
+**Why.** Decision 5 routes an ask by the client whose prompt started the run, and
+"answered on <client>" and "changed by another client" need a source. With a bare
+`SessionId` the host cannot tell two clients apart. One envelope field covers every
+event a command causes, so no event grows its own `by`. Likewise any command can be
+resent after a lost ack, so the key sits on the envelope, not on a few variants.
+
+**Consequences.**
+- Every command needs a subscription. A frontend subscribes before it sends.
+- Each `QueueItem` names its sender, and `RunStarted` names its items, so the fold knows
+  whose attendance a run follows: the first item's (decision 5). Host-queued items have
+  none and follow the session default.
+- `AskResolver::Answered` takes its answerer from `by`. Asks route by the `Clients` fold,
+  which is how decision 11 keeps the routing table out of side state.
+- A counter would start over with the host, and a logged `by` would then name the wrong
+  client. Hence a string.
+- The host caches the ack per key and answers a resend with it, acting once. The same
+  key with a different command is rejected with `RejectCode::KeyReused`. Keys last one
+  epoch (decision 21), so after a host restart a client checks the prefix before it
+  resends.
+- `QueueItemId` is the key of the command that queued the item. No command carries an
+  idempotency field of its own.
+- A subscription whose stream dropped (connection lost, or the host dropped a slow
+  subscriber) stays in `Clients` and rebindable for a grace period. Its length is a host
+  setting, not on the wire. `SubscribeRequest::rebind` takes the id over, so the asks
+  routed to it and the items it queued stay live across a reconnect. After the grace
+  period its asks and items follow the session default.
+- An explicit `detach` is final. The subscription leaves `Clients` at once, its pending
+  asks reroute at once per `unattended_asks` (decision 7) and its items follow the
+  session default. A detached, unknown or expired id gets a fresh one.
+
+## 16. Queue items are the unit of work
+
+**Decision.** A client `/compact` is a queue item named by its command's key, like a
+prompt. `RunCause::Prompt { items }` and `RunCause::Compact { item }` name the items a
+run consumed. A plugin's compaction request is an item the host minted, with no sender.
+A queued prompt keeps the mode and workflow it was sent under. `CancelTarget::Item`
+cancels the run holding an item, or drops the item if it is still queued, and does
+nothing once it finished.
+
+**Why.** SDK and ACP must tell their own compaction from a plugin's, and a prompt's
+answer from a background wake. Esc right after Enter must stop that prompt and never a
+later run, which the agent's input-id watermark does today.
+
+**Consequences.** Mode is a permission boundary and workflow picks the tool catalog, so
+items only share a run when both match, as `shared_queue` batches them today.
+
+## 17. Cursors are message positions
+
+**Decision.** A `Cursor` is a committed `MessageId` plus a side (`before` or `after`).
+`Rewind` and `Fork` take one. This replaces WP1's opaque `CursorId`.
+
+**Why.** Every committed message already has an id, so no event has to announce
+cursors and a client can never hold one nobody told it about. ACP v2 cursors are
+anchored next to a message, so the codec maps `cursorId` and `anchor` one to one.
+
+**Consequences.**
+- The host rejects a cursor it cannot cut at, like between a tool call and its result,
+  with `RejectCode::CursorNotCuttable`. WP9's `cursor_update` advertises which ones it
+  accepts.
+- `Rewind` answers with a `HistoryReset` that keeps the history up to the cursor and
+  carries no messages.
+
+## 18. Protocol types own their data
+
+**Decision.** No foreign closed enum and no pointer sits inside a protocol type.
+`TaskEnd`, `ImageMediaType` and `TokenUsage` have protocol copies with `From` the
+`maki-providers` types. Prompt and queue images are plain `Image { media_type, data }`.
+`Message` stays the one exception (its own `LOG_FORMAT_VERSION` rule).
+
+**Why.** A foreign enum has no `Unknown`, so a new variant upstream would make an old
+client drop the whole event (decision 2). `ImageSource` carries `Arc`/`Mutex` caches that
+mean nothing across a wire.
+
+**Consequences.** An image of a media type the host cannot send is refused with
+`ApiError::Unsupported`. Tool results carry `ToolOutput { text, content }`: `text` is
+always there, so a client that cannot read a newer `ToolContent` still shows the result.
+
+## 19. Unit enums stay unit
+
+**Decision.** An open enum with only unit variants is encoded as a bare string, and can
+never gain a data variant. One that may need data later is tagged with `type` from the
+start, even if every variant is unit today (`AskResolver`).
+
+**Why.** Switching a bare-string enum to a tagged one changes the encoding of the
+variants it already has, which breaks every older peer.
+
+**Consequences.** When a unit enum needs data, the data goes in a sibling field or a new
+enum. Reviewers check new unit enums against this when they land.
+
+## 20. An unreachable host is a summary state
+
+**Decision.** `LiveState::Unreachable` in `SessionSummary.state` means the host owning
+the session stopped answering, like a crashed worker. It is ACP v2's `unknown` state,
+named apart from the open-enum `Unknown(Value)`, which is a state this build cannot
+name. The event stream has no state event.
+
+**Why.** WP13 must report a worker crash in the session list without a client guessing.
+Inside a stream the connection says it already: a stream that ends without
+`SessionEnded` means "subscribe again from your last resume point".
+
+**Consequences.**
+- The relay or `RemoteHost` reports it. A session host never says it of itself.
+- Live state inside a stream comes from the run and ask events (decision 11).
+
+## 21. Log epochs and resume points
+
+**Decision.** A host mints a `LogEpoch` each time it starts serving a session's log, and
+`Seq` counts within it. `subscribe` resumes from a `ResumePoint { epoch, seq }`. In the
+current epoch the host replays the logged events after `seq`. With no resume point, an
+unknown or mismatched epoch, or a `seq` the log no longer holds, it sends the prefix of
+decision 11 instead. Both end in `ReplayComplete`, whose `seq` is the next resume point.
+`RunId` is a host-minted string like the other ids.
+
+**Why.** `Seq` and a run counter restart with the host, so a resubscribe at `seq` 5000
+or a stale `CancelTarget::Run` would silently hit the wrong log or run.
+
+**Consequences.**
+- Prefix events carry the `seq` the prefix folds up to, so a client takes its resume
+  point only from `ReplayComplete` or a later event.
+- The host drops a subscriber that falls too far behind instead of buffering without
+  bound. Its stream ends without `SessionEnded`, and it resumes and rebinds like after
+  any dropped connection.
+
+## 22. Capabilities and refusals
+
+**Decision.** `SessionInfo.host` is `HostInfo { version, features }`, a map of feature
+name to version that mirrors the ACP capability `_meta` entries
+`"sh.maki/<feature>": version`. A command the host does not know, or whose feature it
+lacks, gets `ApiError::Unsupported { feature }`. A well-formed command the host refuses
+gets `ApiError::Rejected { code, message }` with an open `RejectCode`.
+
+**Why.** A newer client must learn what an older host can do before it sends, and must
+tell a lost answer race from a bad cursor without parsing text.
+
+**Consequences.**
+- Codes so far: `already_resolved` (the ask was answered first), `cursor_not_cuttable`,
+  `key_reused`, `item_not_queued` and `not_movable`.
+- `RejectCode` is a bare string enum and stays one (decision 19). Details go in
+  `message`.

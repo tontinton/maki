@@ -1,0 +1,1110 @@
+---
+source: maki-protocol/src/lib.rs
+expression: catalog()
+---
+{
+  "ApiError": [
+    {
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "type": "not_found"
+    },
+    {
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "type": "already_open"
+    },
+    {
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "type": "ended"
+    },
+    {
+      "subscription": "s-1",
+      "type": "not_subscribed"
+    },
+    {
+      "code": "already_resolved",
+      "message": "hello",
+      "type": "rejected"
+    },
+    {
+      "feature": "hello",
+      "type": "unsupported"
+    },
+    {
+      "message": "hello",
+      "type": "transport"
+    },
+    {
+      "message": "hello",
+      "type": "internal"
+    }
+  ],
+  "Ask": [
+    {
+      "file_context": {
+        "old_text": "hello",
+        "path": "/work/src/main.rs"
+      },
+      "origin": {
+        "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+        "depth": 1,
+        "parent_tool_call": "toolu_01"
+      },
+      "project_answers": "session_until_trusted",
+      "raw_input": {
+        "command": "hello"
+      },
+      "reason": "hello",
+      "scopes": [
+        "hello"
+      ],
+      "tool": "bash",
+      "tool_call": "toolu_01",
+      "type": "permission"
+    },
+    {
+      "questions": [
+        {
+          "header": "hello",
+          "multi_select": true,
+          "options": [
+            {
+              "description": "hello",
+              "label": "hello"
+            }
+          ],
+          "question": "hello"
+        }
+      ],
+      "type": "question"
+    },
+    {
+      "code": "hello",
+      "provider": "anthropic/claude-sonnet-4-5",
+      "type": "auth",
+      "url": "/work/src/main.rs"
+    },
+    {
+      "added": [],
+      "path": "/work",
+      "present": [
+        "init.lua"
+      ],
+      "type": "trust"
+    },
+    {
+      "payload": {
+        "text": "hello"
+      },
+      "plugin": "notify",
+      "type": "plugin"
+    }
+  ],
+  "AskAnswer": [
+    {
+      "answer": {
+        "type": "allow_once"
+      },
+      "type": "permission"
+    },
+    {
+      "answers": [
+        [
+          "hello"
+        ]
+      ],
+      "type": "question"
+    },
+    {
+      "code": "hello",
+      "type": "auth"
+    },
+    {
+      "answer": "not_now",
+      "type": "trust"
+    },
+    {
+      "type": "plugin",
+      "value": "hello"
+    },
+    {
+      "type": "dismissed"
+    }
+  ],
+  "AskResolver": [
+    {
+      "type": "answered"
+    },
+    {
+      "type": "timeout"
+    },
+    {
+      "type": "withdrawn"
+    }
+  ],
+  "Attendance": [
+    "interactive",
+    "unattended",
+    "auto_allow"
+  ],
+  "BackgroundMode": [
+    {
+      "type": "blocking"
+    },
+    {
+      "type": "detached"
+    },
+    {
+      "type": "keep_alive",
+      "wait_ms": 60000
+    }
+  ],
+  "BtwUpdate": [
+    {
+      "question": "hello",
+      "type": "asked"
+    },
+    {
+      "delta": "hello",
+      "kind": "thinking",
+      "type": "chunk"
+    },
+    {
+      "type": "done"
+    },
+    {
+      "message": "hello",
+      "type": "failed"
+    }
+  ],
+  "CancelTarget": [
+    {
+      "run": "r-1",
+      "type": "run"
+    },
+    {
+      "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+      "type": "subagent"
+    },
+    {
+      "call": "toolu_01",
+      "type": "tool"
+    },
+    {
+      "item": "q-1",
+      "type": "item"
+    },
+    {
+      "id": "b-1",
+      "type": "btw"
+    },
+    {
+      "type": "all"
+    }
+  ],
+  "ChunkKind": [
+    "text",
+    "thinking",
+    "progress"
+  ],
+  "Command": [
+    {
+      "input": {
+        "images": [
+          {
+            "data": "iVBORw0KGgo=",
+            "media_type": "image/png"
+          }
+        ],
+        "text": "hello"
+      },
+      "type": "prompt"
+    },
+    {
+      "item": "q-1",
+      "type": "queue_remove"
+    },
+    {
+      "item": "q-1",
+      "to": 0,
+      "type": "queue_move"
+    },
+    {
+      "input": {
+        "images": [
+          {
+            "data": "iVBORw0KGgo=",
+            "media_type": "image/png"
+          }
+        ],
+        "text": "hello"
+      },
+      "type": "steer"
+    },
+    {
+      "type": "end_input"
+    },
+    {
+      "target": {
+        "type": "all"
+      },
+      "type": "cancel"
+    },
+    {
+      "answer": {
+        "type": "dismissed"
+      },
+      "ask": "a-1",
+      "type": "answer"
+    },
+    {
+      "change": {
+        "on": true,
+        "type": "fast"
+      },
+      "type": "config"
+    },
+    {
+      "text": "hello",
+      "type": "set_draft"
+    },
+    {
+      "to": {
+        "message": "m-1",
+        "side": "before"
+      },
+      "type": "rewind"
+    },
+    {
+      "instructions": "hello",
+      "type": "compact"
+    },
+    {
+      "call": "toolu_01",
+      "type": "background"
+    },
+    {
+      "call": "toolu_01",
+      "type": "task_stop"
+    },
+    {
+      "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+      "input": {
+        "images": [
+          {
+            "data": "iVBORw0KGgo=",
+            "media_type": "image/png"
+          }
+        ],
+        "text": "hello"
+      },
+      "type": "subagent_send"
+    },
+    {
+      "id": "b-1",
+      "question": "hello",
+      "type": "btw"
+    },
+    {
+      "command": "hello",
+      "type": "shell"
+    },
+    {
+      "type": "reload"
+    },
+    {
+      "enabled": false,
+      "server": "notify",
+      "type": "mcp_toggle"
+    },
+    {
+      "event": {
+        "buf": 1,
+        "type": "closed"
+      },
+      "type": "ui"
+    }
+  ],
+  "CommandAck": [
+    {
+      "type": "accepted"
+    },
+    {
+      "item": "q-1",
+      "type": "queued"
+    }
+  ],
+  "CompactionStage": [
+    {
+      "auto": false,
+      "type": "started"
+    },
+    {
+      "context_size_after": 20000,
+      "context_size_before": 150000,
+      "context_window": 200000,
+      "duration_ms": 1500,
+      "plugin": "notify",
+      "summary": "hello",
+      "type": "done"
+    }
+  ],
+  "ConfigChange": [
+    {
+      "model": "anthropic/claude-sonnet-4-5",
+      "type": "model"
+    },
+    {
+      "mode": {
+        "type": "build"
+      },
+      "type": "mode"
+    },
+    {
+      "thinking": "high",
+      "type": "thinking"
+    },
+    {
+      "on": true,
+      "type": "fast"
+    },
+    {
+      "on": false,
+      "type": "yolo"
+    },
+    {
+      "on": true,
+      "type": "workflow"
+    },
+    {
+      "tokens": 100000,
+      "type": "context_window"
+    }
+  ],
+  "CursorSide": [
+    "before",
+    "after"
+  ],
+  "DoneReason": [
+    "end_turn",
+    "max_tokens",
+    "max_turns",
+    "max_budget",
+    "cancelled",
+    "compact",
+    "dropped"
+  ],
+  "EndReason": [
+    "closed",
+    "completed",
+    "deleted",
+    "shutdown",
+    "replaced"
+  ],
+  "ImageMediaType": [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp"
+  ],
+  "ListFilter": [
+    {
+      "cwd": "/work",
+      "live_only": true
+    }
+  ],
+  "LiveState": [
+    "idle",
+    "running",
+    "requires_action",
+    "unreachable"
+  ],
+  "McpStatus": [
+    {
+      "type": "connecting"
+    },
+    {
+      "tools": 3,
+      "type": "connected"
+    },
+    {
+      "error": "hello",
+      "type": "failed"
+    },
+    {
+      "type": "disabled"
+    }
+  ],
+  "Mode": [
+    {
+      "type": "build"
+    },
+    {
+      "path": "/work/src/main.rs",
+      "type": "plan"
+    }
+  ],
+  "OpenSession": [
+    {
+      "cwd": "/work",
+      "policy": {
+        "background": {
+          "type": "detached"
+        },
+        "questions": "ask",
+        "tools": [
+          "bash"
+        ]
+      },
+      "type": "new"
+    },
+    {
+      "id": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "policy": {
+        "background": {
+          "type": "detached"
+        },
+        "questions": "ask",
+        "tools": [
+          "bash"
+        ]
+      },
+      "type": "resume"
+    },
+    {
+      "at": {
+        "message": "m-1",
+        "side": "before"
+      },
+      "id": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "policy": {
+        "background": {
+          "type": "detached"
+        },
+        "questions": "ask",
+        "tools": [
+          "bash"
+        ]
+      },
+      "type": "fork"
+    }
+  ],
+  "PermissionAnswer": [
+    {
+      "type": "allow_once"
+    },
+    {
+      "type": "allow_session"
+    },
+    {
+      "type": "allow_always_project"
+    },
+    {
+      "type": "allow_always_global"
+    },
+    {
+      "type": "deny"
+    },
+    {
+      "guidance": "hello",
+      "type": "deny_with_guidance"
+    },
+    {
+      "type": "deny_always_project"
+    },
+    {
+      "type": "deny_always_global"
+    }
+  ],
+  "PlanPriority": [
+    "high",
+    "medium",
+    "low"
+  ],
+  "PlanStatus": [
+    "pending",
+    "in_progress",
+    "completed",
+    "cancelled"
+  ],
+  "ProjectAnswers": [
+    "saved",
+    "session_until_trusted",
+    "session_only"
+  ],
+  "QuestionMode": [
+    "excluded",
+    "ask"
+  ],
+  "QueuedWork": [
+    {
+      "input": {
+        "images": [
+          {
+            "data": "iVBORw0KGgo=",
+            "media_type": "image/png"
+          }
+        ],
+        "text": "hello"
+      },
+      "mode": {
+        "path": "/work/src/main.rs",
+        "type": "plan"
+      },
+      "type": "prompt",
+      "workflow": true
+    },
+    {
+      "instructions": "hello",
+      "type": "compact"
+    }
+  ],
+  "RejectCode": [
+    "already_resolved",
+    "cursor_not_cuttable",
+    "key_reused",
+    "item_not_queued",
+    "not_movable"
+  ],
+  "RunCause": [
+    {
+      "items": [
+        "q-1"
+      ],
+      "type": "prompt"
+    },
+    {
+      "item": "q-1",
+      "type": "compact"
+    },
+    {
+      "type": "wake"
+    }
+  ],
+  "RunOutcome": [
+    {
+      "num_turns": 3,
+      "reason": "max_turns",
+      "type": "done"
+    },
+    {
+      "auth": true,
+      "message": "hello",
+      "type": "error"
+    }
+  ],
+  "Sequenced": [
+    {
+      "by": "s-1",
+      "event": {
+        "type": "replay_complete"
+      },
+      "origin": {
+        "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+        "depth": 1,
+        "parent_tool_call": "toolu_01"
+      },
+      "seq": 7
+    }
+  ],
+  "SessionEvent": [
+    {
+      "cause": {
+        "items": [
+          "q-1"
+        ],
+        "type": "prompt"
+      },
+      "run": "r-1",
+      "type": "run_started"
+    },
+    {
+      "outcome": {
+        "num_turns": 2,
+        "reason": "end_turn",
+        "type": "done"
+      },
+      "run": "r-1",
+      "totals": {
+        "cost": 0.25,
+        "list_cost": 0.5,
+        "usage": {
+          "cache_creation": 5,
+          "cache_read": 50,
+          "input": 100,
+          "output": 20
+        }
+      },
+      "type": "run_ended"
+    },
+    {
+      "delta": "hello",
+      "kind": "text",
+      "message": "m-1",
+      "type": "message_chunk"
+    },
+    {
+      "id": "m-1",
+      "message": {
+        "content": [
+          {
+            "text": "hello",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      },
+      "type": "message_committed"
+    },
+    {
+      "call": {
+        "allowed_by": "notify",
+        "annotation": "hello",
+        "backgrounded": true,
+        "id": "toolu_01",
+        "output": {
+          "content": {
+            "new_text": "hello",
+            "old_text": null,
+            "path": "/work/src/main.rs",
+            "type": "diff"
+          },
+          "text": "hello"
+        },
+        "parts": [
+          {
+            "id": "q-1",
+            "name": "hello",
+            "status": "done",
+            "tool": "bash"
+          }
+        ],
+        "raw_input": {
+          "command": "hello"
+        },
+        "status": "done",
+        "summary": "hello",
+        "tool": "bash",
+        "written_path": "/work/src/main.rs"
+      },
+      "type": "tool_call"
+    },
+    {
+      "body": {
+        "text": "hello",
+        "type": "plain"
+      },
+      "call": "toolu_01",
+      "type": "tool_body"
+    },
+    {
+      "call": "toolu_01",
+      "movable": true,
+      "type": "tool_movable"
+    },
+    {
+      "ask": {
+        "added": [],
+        "path": "/work",
+        "present": [
+          "init.lua"
+        ],
+        "type": "trust"
+      },
+      "id": "a-1",
+      "type": "ask"
+    },
+    {
+      "by": {
+        "type": "timeout"
+      },
+      "id": "a-1",
+      "type": "ask_resolved"
+    },
+    {
+      "attempt": 1,
+      "delay_ms": 500,
+      "message": "hello",
+      "type": "retry"
+    },
+    {
+      "item": "q-1",
+      "kind": "continued",
+      "text": "hello",
+      "type": "steered"
+    },
+    {
+      "detail": "hello",
+      "end": "finished",
+      "markdown": true,
+      "text": "hello",
+      "type": "observation"
+    },
+    {
+      "cache": 5,
+      "processed": 10,
+      "total": 20,
+      "type": "prompt_progress"
+    },
+    {
+      "tasks": [
+        {
+          "call": "toolu_01",
+          "name": "hello",
+          "started_at": 1700000000000,
+          "status": "running",
+          "tool": "bash"
+        }
+      ],
+      "type": "background"
+    },
+    {
+      "items": [
+        {
+          "by": "s-1",
+          "id": "q-1",
+          "work": {
+            "input": {
+              "images": [
+                {
+                  "data": "iVBORw0KGgo=",
+                  "media_type": "image/png"
+                }
+              ],
+              "text": "hello"
+            },
+            "mode": {
+              "type": "build"
+            },
+            "type": "prompt",
+            "workflow": false
+          }
+        }
+      ],
+      "type": "queue"
+    },
+    {
+      "context_size": 1000,
+      "context_window": 200000,
+      "message": "m-1",
+      "model": "anthropic/claude-sonnet-4-5",
+      "totals": {
+        "cost": 0.25,
+        "list_cost": 0.5,
+        "usage": {
+          "cache_creation": 5,
+          "cache_read": 50,
+          "input": 100,
+          "output": 20
+        }
+      },
+      "turn": {
+        "cost": 0.25,
+        "list_cost": 0.5,
+        "usage": {
+          "cache_creation": 5,
+          "cache_read": 50,
+          "input": 100,
+          "output": 20
+        }
+      },
+      "type": "usage"
+    },
+    {
+      "text": "hello",
+      "type": "notice"
+    },
+    {
+      "entries": [
+        {
+          "content": "hello",
+          "priority": "high",
+          "status": "in_progress"
+        }
+      ],
+      "type": "plan"
+    },
+    {
+      "config": {
+        "context_window": 100000,
+        "fast": false,
+        "mode": {
+          "path": "/work/src/main.rs",
+          "type": "plan"
+        },
+        "model": "anthropic/claude-sonnet-4-5",
+        "thinking": "high",
+        "workflow": true,
+        "yolo": true
+      },
+      "type": "config"
+    },
+    {
+      "commands": [
+        {
+          "description": "hello",
+          "hint": "hello",
+          "name": "bash"
+        }
+      ],
+      "type": "commands"
+    },
+    {
+      "title": "hello",
+      "type": "title"
+    },
+    {
+      "text": "hello",
+      "type": "draft"
+    },
+    {
+      "servers": [
+        {
+          "name": "notify",
+          "status": {
+            "tools": 3,
+            "type": "connected"
+          }
+        }
+      ],
+      "type": "mcp"
+    },
+    {
+      "id": "b-1",
+      "type": "btw",
+      "update": {
+        "type": "done"
+      }
+    },
+    {
+      "clients": [
+        {
+          "subscriber": {
+            "asks": {
+              "auth": false,
+              "permission": true,
+              "plugin": false,
+              "question": true,
+              "trust": true
+            },
+            "attendance": "auto_allow",
+            "client": {
+              "name": "maki",
+              "version": "0.8.0"
+            },
+            "ui": {
+              "floats": true
+            }
+          },
+          "subscription": "s-1"
+        }
+      ],
+      "type": "clients"
+    },
+    {
+      "models": [
+        {
+          "spec": "anthropic/claude-sonnet-4-5"
+        }
+      ],
+      "type": "models"
+    },
+    {
+      "tools": [
+        {
+          "name": "bash"
+        }
+      ],
+      "type": "tools"
+    },
+    {
+      "context_tokens": 1000,
+      "ended": {
+        "status": "done",
+        "summary": "hello"
+      },
+      "model": "anthropic/claude-sonnet-4-5",
+      "name": "bash",
+      "origin": {
+        "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+        "depth": 1,
+        "parent_tool_call": "toolu_01"
+      },
+      "prompt": "hello",
+      "started_at": 1700000000000,
+      "type": "subagent"
+    },
+    {
+      "stage": {
+        "auto": true,
+        "type": "started"
+      },
+      "type": "compaction"
+    },
+    {
+      "keep_through": "m-1",
+      "messages": [
+        {
+          "id": "m-1",
+          "message": {
+            "content": [
+              {
+                "text": "hello",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          }
+        }
+      ],
+      "type": "history_reset"
+    },
+    {
+      "type": "replay_complete"
+    },
+    {
+      "reason": "closed",
+      "totals": {
+        "cost": 0.25,
+        "list_cost": 0.5,
+        "usage": {
+          "cache_creation": 5,
+          "cache_read": 50,
+          "input": 100,
+          "output": 20
+        }
+      },
+      "type": "session_ended"
+    },
+    {
+      "request": {
+        "text": "hello",
+        "type": "flash"
+      },
+      "type": "ui"
+    }
+  ],
+  "SessionInfo": [
+    {
+      "cwd": "/work",
+      "host": {
+        "features": {
+          "steer": 1
+        },
+        "version": "0.8.0"
+      },
+      "id": "3n1JkqdKt4wRBXkNUyC5Ev"
+    }
+  ],
+  "SessionSummary": [
+    {
+      "cwd": "/work",
+      "id": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "needs_input": true,
+      "state": "unreachable",
+      "title": "hello",
+      "updated_at": 1700000000000
+    }
+  ],
+  "SteerKind": [
+    "message_rewritten",
+    "message_dropped",
+    "continued",
+    "compact_deferred",
+    "compact_continued"
+  ],
+  "SubagentStatus": [
+    "done",
+    "error",
+    "cancelled"
+  ],
+  "SubscribeRequest": [
+    {
+      "rebind": "s-1",
+      "resume": {
+        "epoch": "e-1",
+        "seq": 7
+      },
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "subscriber": {
+        "asks": {
+          "auth": false,
+          "permission": true,
+          "plugin": false,
+          "question": true,
+          "trust": true
+        },
+        "attendance": "auto_allow",
+        "client": {
+          "name": "maki",
+          "version": "0.8.0"
+        },
+        "ui": {
+          "floats": true
+        }
+      }
+    }
+  ],
+  "Subscriber": [
+    {
+      "asks": {
+        "auth": false,
+        "permission": true,
+        "plugin": false,
+        "question": true,
+        "trust": true
+      },
+      "attendance": "auto_allow",
+      "client": {
+        "name": "maki",
+        "version": "0.8.0"
+      },
+      "ui": {
+        "floats": true
+      }
+    }
+  ],
+  "TaskEnd": [
+    "finished",
+    "failed",
+    "cancelled",
+    "lost"
+  ],
+  "ToolBodyPatch": [
+    {
+      "text": "hello",
+      "type": "plain"
+    }
+  ],
+  "ToolContent": [
+    {
+      "new_text": "hello",
+      "old_text": "hello",
+      "path": "/work/src/main.rs",
+      "type": "diff"
+    }
+  ],
+  "ToolStatus": [
+    "pending",
+    "running",
+    "done",
+    "error",
+    "cancelled"
+  ],
+  "TrustAnswer": [
+    "trust",
+    "not_now",
+    "never"
+  ],
+  "UiEvent": [
+    {
+      "buf": 1,
+      "type": "closed"
+    }
+  ],
+  "UiRequest": [
+    {
+      "text": "hello",
+      "type": "flash"
+    }
+  ]
+}

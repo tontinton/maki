@@ -1,0 +1,662 @@
+//! The contract between a session host and its frontends. It is plain data
+//! that can cross a wire, so no `Arc`, channel, closure or pointer, and every
+//! enum has an `Unknown` an older peer can carry (decision 2). `Message` is
+//! the one exception: it is provider data already on disk, and it follows
+//! its own `LOG_FORMAT_VERSION` rule.
+
+mod ask;
+mod command;
+mod event;
+mod ids;
+mod open_enum;
+mod session;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+mod ui;
+
+pub use ask::{
+    Ask, AskAnswer, AskKinds, AskResolver, FileContext, PermissionAnswer, PermissionAsk,
+    ProjectAnswers, Question, QuestionOption, TrustAnswer,
+};
+pub use command::{
+    CancelTarget, Command, ConfigChange, Cursor, CursorSide, Image, ImageMediaType, Mode,
+    PromptInput,
+};
+pub use event::{
+    AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
+    CompactionStage, DoneReason, EndReason, McpServer, McpStatus, ModelInfo, Origin, PlanEntry,
+    PlanPriority, PlanStatus, QueueItem, QueuedWork, RunCause, RunOutcome, Sequenced,
+    SessionConfig, SessionEvent, SteerKind, SubagentEnd, SubagentStatus, TaskEnd, ToolBodyPatch,
+    ToolCall, ToolContent, ToolInfo, ToolOutput, ToolPart, ToolStatus,
+};
+pub use ids::{
+    AskId, BtwId, BufId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId,
+    SubscriptionId, ToolCallId,
+};
+pub use session::{
+    ApiError, Attendance, BackgroundMode, ClientInfo, CommandAck, EventStream, ExcludedTools,
+    HostInfo, ListFilter, LiveState, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint,
+    SessionApi, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscriber,
+    Subscription, TokenUsage,
+};
+pub use ui::{UiEvent, UiRequest, UiSupport};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fmt::Debug;
+
+    use maki_providers::{ImageSource, Message};
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+    use strum::VariantNames;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::open_enum::{TAG, UNKNOWN, tag};
+
+    const FUTURE_TAG: &str = "_sh.maki/from_a_newer_host";
+    const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
+    const CHILD: &str = "3n1JkqdKt4wRBXkNUyC5Ew";
+    const SUBSCRIPTION: &str = "s-1";
+    const MESSAGE: &str = "m-1";
+    const CALL: &str = "toolu_01";
+    const ITEM: &str = "q-1";
+    const ASK: &str = "a-1";
+    const BTW: &str = "b-1";
+    const RUN: &str = "r-1";
+    const EPOCH: &str = "e-1";
+    const FEATURE: &str = "steer";
+    const TEXT: &str = "hello";
+    const TOOL: &str = "bash";
+    const PLUGIN: &str = "notify";
+    const MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const THINKING: &str = "high";
+    const PATH: &str = "/work/src/main.rs";
+    const CWD: &str = "/work";
+    const GATED_FILE: &str = "init.lua";
+    const IMAGE_DATA: &str = "iVBORw0KGgo=";
+    const CLIENT_NAME: &str = "maki";
+    const CLIENT_VERSION: &str = "0.8.0";
+    const PROMPT_TAG: &str = "prompt";
+    const ONE_UNKNOWN: &str = "every open enum has exactly one `unknown` variant";
+
+    trait Examples: Serialize + DeserializeOwned + PartialEq + Debug + VariantNames {
+        /// One per variant, in declaration order, `Unknown` left out.
+        fn examples() -> Vec<Self>;
+        fn unknown(raw: Value) -> Self;
+    }
+
+    /// One entry per wire type feeds both its round-trip test and the schema
+    /// snapshot, so a type cannot be in one and missing from the other.
+    macro_rules! catalog {
+        (
+            enums { $($enum_ty:ident as $name:tt => [$($example:expr),+ $(,)?]),+ $(,)? }
+            structs { $($struct_ty:ident => $value:expr),+ $(,)? }
+        ) => {
+            $(impl Examples for $enum_ty {
+                fn examples() -> Vec<Self> {
+                    vec![$($example),+]
+                }
+
+                fn unknown(raw: Value) -> Self {
+                    Self::Unknown(raw)
+                }
+            })+
+
+            $(#[test_case(wire_round_trip::<$enum_ty> ; $name)])+
+            fn every_enum_round_trips(check: fn()) {
+                check();
+            }
+
+            fn catalog() -> BTreeMap<&'static str, Vec<Value>> {
+                let enums = [$((stringify!($enum_ty), encoded::<$enum_ty>())),+];
+                let structs = [$((stringify!($struct_ty), vec![round_trip(&$value)])),+];
+                enums.into_iter().chain(structs).collect()
+            }
+        };
+    }
+
+    fn session() -> SessionId {
+        SessionId(SESSION.into())
+    }
+
+    fn subscription() -> SubscriptionId {
+        SubscriptionId(SUBSCRIPTION.into())
+    }
+
+    fn message() -> MessageId {
+        MessageId(MESSAGE.into())
+    }
+
+    fn call() -> ToolCallId {
+        ToolCallId(CALL.into())
+    }
+
+    fn item() -> QueueItemId {
+        QueueItemId(ITEM.into())
+    }
+
+    fn ask_id() -> AskId {
+        AskId(ASK.into())
+    }
+
+    fn btw_id() -> BtwId {
+        BtwId(BTW.into())
+    }
+
+    fn run() -> RunId {
+        RunId(RUN.into())
+    }
+
+    fn committed() -> CommittedMessage {
+        CommittedMessage {
+            id: message(),
+            message: Message::user(TEXT.into()),
+        }
+    }
+
+    fn cursor() -> Cursor {
+        Cursor {
+            message: message(),
+            side: CursorSide::Before,
+        }
+    }
+
+    fn input() -> PromptInput {
+        PromptInput {
+            text: TEXT.into(),
+            images: vec![Image {
+                media_type: ImageMediaType::Png,
+                data: IMAGE_DATA.into(),
+            }],
+        }
+    }
+
+    fn policy() -> Policy {
+        Policy {
+            background: BackgroundMode::Detached,
+            questions: QuestionMode::Ask,
+            tools: ExcludedTools(vec![TOOL.into()]),
+        }
+    }
+
+    fn origin() -> Origin {
+        Origin {
+            parent_tool_call: call(),
+            child: SessionId(CHILD.into()),
+            depth: 1,
+        }
+    }
+
+    fn totals() -> SessionTotals {
+        SessionTotals {
+            usage: TokenUsage {
+                input: 100,
+                output: 20,
+                cache_creation: 5,
+                cache_read: 50,
+            },
+            cost: Some(0.25),
+            list_cost: Some(0.5),
+        }
+    }
+
+    fn subscriber() -> Subscriber {
+        Subscriber {
+            attendance: Attendance::AutoAllow,
+            asks: AskKinds {
+                permission: true,
+                question: true,
+                auth: false,
+                trust: true,
+                plugin: false,
+            },
+            ui: UiSupport { floats: true },
+            client: ClientInfo {
+                name: CLIENT_NAME.into(),
+                version: CLIENT_VERSION.into(),
+            },
+        }
+    }
+
+    catalog! {
+        enums {
+            OpenSession as "open_session" => [
+                OpenSession::New { cwd: CWD.into(), policy: policy() },
+                OpenSession::Resume { id: session(), policy: policy() },
+                OpenSession::Fork { id: session(), at: cursor(), policy: policy() },
+            ],
+            CommandAck as "command_ack" => [CommandAck::Accepted, CommandAck::Queued { item: item() }],
+            ApiError as "api_error" => [
+                ApiError::NotFound { session: session() },
+                ApiError::AlreadyOpen { session: session() },
+                ApiError::Ended { session: session() },
+                ApiError::NotSubscribed { subscription: subscription() },
+                ApiError::Rejected { code: RejectCode::AlreadyResolved, message: TEXT.into() },
+                ApiError::Unsupported { feature: TEXT.into() },
+                ApiError::Transport { message: TEXT.into() },
+                ApiError::Internal { message: TEXT.into() },
+            ],
+            RejectCode as "reject_code" => [
+                RejectCode::AlreadyResolved,
+                RejectCode::CursorNotCuttable,
+                RejectCode::KeyReused,
+                RejectCode::ItemNotQueued,
+                RejectCode::NotMovable,
+            ],
+            LiveState as "live_state" => [
+                LiveState::Idle,
+                LiveState::Running,
+                LiveState::RequiresAction,
+                LiveState::Unreachable,
+            ],
+            Attendance as "attendance" => [Attendance::Interactive, Attendance::Unattended, Attendance::AutoAllow],
+            BackgroundMode as "background_mode" => [
+                BackgroundMode::Blocking,
+                BackgroundMode::Detached,
+                BackgroundMode::KeepAlive { wait_ms: 60_000 },
+            ],
+            QuestionMode as "question_mode" => [QuestionMode::Excluded, QuestionMode::Ask],
+            Ask as "ask" => [
+                Ask::Permission(Box::new(PermissionAsk {
+                    tool_call: call(),
+                    tool: TOOL.into(),
+                    raw_input: json!({ "command": TEXT }),
+                    scopes: vec![TEXT.into()],
+                    reason: Some(TEXT.into()),
+                    origin: Some(origin()),
+                    file_context: Some(FileContext { path: PATH.into(), old_text: Some(TEXT.into()) }),
+                    project_answers: ProjectAnswers::SessionUntilTrusted,
+                })),
+                Ask::Question {
+                    questions: vec![Question {
+                        question: TEXT.into(),
+                        header: TEXT.into(),
+                        options: vec![QuestionOption { label: TEXT.into(), description: TEXT.into() }],
+                        multi_select: true,
+                    }],
+                },
+                Ask::Auth { provider: MODEL.into(), url: PATH.into(), code: Some(TEXT.into()) },
+                Ask::Trust { path: CWD.into(), present: vec![GATED_FILE.into()], added: Vec::new() },
+                Ask::Plugin { plugin: PLUGIN.into(), payload: json!({ "text": TEXT }) },
+            ],
+            ProjectAnswers as "project_answers" => [
+                ProjectAnswers::Saved,
+                ProjectAnswers::SessionUntilTrusted,
+                ProjectAnswers::SessionOnly,
+            ],
+            AskAnswer as "ask_answer" => [
+                AskAnswer::Permission { answer: PermissionAnswer::AllowOnce },
+                AskAnswer::Question { answers: vec![vec![TEXT.into()]] },
+                AskAnswer::Auth { code: Some(TEXT.into()) },
+                AskAnswer::Trust { answer: TrustAnswer::NotNow },
+                AskAnswer::Plugin { value: json!(TEXT) },
+                AskAnswer::Dismissed,
+            ],
+            PermissionAnswer as "permission_answer" => [
+                PermissionAnswer::AllowOnce,
+                PermissionAnswer::AllowSession,
+                PermissionAnswer::AllowAlwaysProject,
+                PermissionAnswer::AllowAlwaysGlobal,
+                PermissionAnswer::Deny,
+                PermissionAnswer::DenyWithGuidance { guidance: TEXT.into() },
+                PermissionAnswer::DenyAlwaysProject,
+                PermissionAnswer::DenyAlwaysGlobal,
+            ],
+            TrustAnswer as "trust_answer" => [TrustAnswer::Trust, TrustAnswer::NotNow, TrustAnswer::Never],
+            AskResolver as "ask_resolver" => [AskResolver::Answered, AskResolver::Timeout, AskResolver::Withdrawn],
+            UiRequest as "ui_request" => [UiRequest::Flash { text: TEXT.into() }],
+            UiEvent as "ui_event" => [UiEvent::Closed { buf: BufId(1) }],
+            Command as "command" => [
+                Command::Prompt { input: input() },
+                Command::QueueRemove { item: item() },
+                Command::QueueMove { item: item(), to: 0 },
+                Command::Steer { input: input() },
+                Command::EndInput,
+                Command::Cancel { target: CancelTarget::All },
+                Command::Answer { ask: ask_id(), answer: AskAnswer::Dismissed },
+                Command::Config { change: ConfigChange::Fast { on: true } },
+                Command::SetDraft { text: TEXT.into() },
+                Command::Rewind { to: cursor() },
+                Command::Compact { instructions: Some(TEXT.into()) },
+                Command::Background { call: call() },
+                Command::TaskStop { call: call() },
+                Command::SubagentSend { child: SessionId(CHILD.into()), input: input() },
+                Command::Btw { id: btw_id(), question: TEXT.into() },
+                Command::Shell { command: TEXT.into() },
+                Command::Reload,
+                Command::McpToggle { server: PLUGIN.into(), enabled: false },
+                Command::Ui { event: UiEvent::Closed { buf: BufId(1) } },
+            ],
+            ImageMediaType as "image_media_type" => [
+                ImageMediaType::Png,
+                ImageMediaType::Jpeg,
+                ImageMediaType::Gif,
+                ImageMediaType::Webp,
+            ],
+            CursorSide as "cursor_side" => [CursorSide::Before, CursorSide::After],
+            CancelTarget as "cancel_target" => [
+                CancelTarget::Run { run: run() },
+                CancelTarget::Subagent { child: SessionId(CHILD.into()) },
+                CancelTarget::Tool { call: call() },
+                CancelTarget::Item { item: item() },
+                CancelTarget::Btw { id: btw_id() },
+                CancelTarget::All,
+            ],
+            ConfigChange as "config_change" => [
+                ConfigChange::Model { model: MODEL.into() },
+                ConfigChange::Mode { mode: Mode::Build },
+                ConfigChange::Thinking { thinking: THINKING.into() },
+                ConfigChange::Fast { on: true },
+                ConfigChange::Yolo { on: false },
+                ConfigChange::Workflow { on: true },
+                ConfigChange::ContextWindow { tokens: Some(100_000) },
+            ],
+            Mode as "mode" => [Mode::Build, Mode::Plan { path: PATH.into() }],
+            SessionEvent as "session_event" => [
+                SessionEvent::RunStarted { run: run(), cause: RunCause::Prompt { items: vec![item()] } },
+                SessionEvent::RunEnded {
+                    run: run(),
+                    outcome: RunOutcome::Done { reason: DoneReason::EndTurn, num_turns: 2 },
+                    totals: totals(),
+                },
+                SessionEvent::MessageChunk { message: message(), kind: ChunkKind::Text, delta: TEXT.into() },
+                SessionEvent::MessageCommitted(committed()),
+                SessionEvent::ToolCall {
+                    call: ToolCall {
+                        id: call(),
+                        tool: TOOL.into(),
+                        status: ToolStatus::Done,
+                        summary: Some(TEXT.into()),
+                        raw_input: Some(json!({ "command": TEXT })),
+                        annotation: Some(TEXT.into()),
+                        allowed_by: Some(PLUGIN.into()),
+                        written_path: Some(PATH.into()),
+                        backgrounded: true,
+                        parts: vec![ToolPart {
+                            id: ITEM.into(),
+                            name: TEXT.into(),
+                            tool: TOOL.into(),
+                            status: ToolStatus::Done,
+                        }],
+                        output: Some(ToolOutput {
+                            text: TEXT.into(),
+                            content: Some(ToolContent::Diff {
+                                path: PATH.into(),
+                                old_text: None,
+                                new_text: TEXT.into(),
+                            }),
+                        }),
+                    },
+                },
+                SessionEvent::ToolBody { call: call(), body: ToolBodyPatch::Plain { text: TEXT.into() } },
+                SessionEvent::ToolMovable { call: call(), movable: true },
+                SessionEvent::Ask {
+                    id: ask_id(),
+                    ask: Ask::Trust { path: CWD.into(), present: vec![GATED_FILE.into()], added: Vec::new() },
+                },
+                SessionEvent::AskResolved { id: ask_id(), by: AskResolver::Timeout },
+                SessionEvent::Retry { attempt: 1, delay_ms: 500, message: TEXT.into() },
+                SessionEvent::Steered { kind: SteerKind::Continued, text: TEXT.into(), item: Some(item()) },
+                SessionEvent::Observation {
+                    text: TEXT.into(),
+                    detail: Some(TEXT.into()),
+                    markdown: true,
+                    end: Some(TaskEnd::Finished),
+                },
+                SessionEvent::PromptProgress { processed: 10, total: 20, cache: 5 },
+                SessionEvent::Background {
+                    tasks: vec![BackgroundTask {
+                        call: call(),
+                        tool: TOOL.into(),
+                        name: TEXT.into(),
+                        status: ToolStatus::Running,
+                        started_at: 1_700_000_000_000,
+                    }],
+                },
+                SessionEvent::Queue {
+                    items: vec![QueueItem {
+                        id: item(),
+                        by: Some(subscription()),
+                        work: QueuedWork::Prompt { input: input(), mode: Mode::Build, workflow: false },
+                    }],
+                },
+                SessionEvent::Usage {
+                    message: message(),
+                    model: MODEL.into(),
+                    turn: totals(),
+                    totals: totals(),
+                    context_size: Some(1000),
+                    context_window: 200_000,
+                },
+                SessionEvent::Notice { text: TEXT.into() },
+                SessionEvent::Plan {
+                    entries: vec![PlanEntry {
+                        content: TEXT.into(),
+                        status: PlanStatus::InProgress,
+                        priority: PlanPriority::High,
+                    }],
+                },
+                SessionEvent::Config {
+                    config: SessionConfig {
+                        model: MODEL.into(),
+                        mode: Mode::Plan { path: PATH.into() },
+                        thinking: THINKING.into(),
+                        fast: false,
+                        yolo: true,
+                        workflow: true,
+                        context_window: Some(100_000),
+                    },
+                },
+                SessionEvent::Commands {
+                    commands: vec![CommandInfo { name: TOOL.into(), description: TEXT.into(), hint: Some(TEXT.into()) }],
+                },
+                SessionEvent::Title { title: TEXT.into() },
+                SessionEvent::Draft { text: TEXT.into() },
+                SessionEvent::Mcp {
+                    servers: vec![McpServer { name: PLUGIN.into(), status: McpStatus::Connected { tools: 3 } }],
+                },
+                SessionEvent::Btw { id: btw_id(), update: BtwUpdate::Done },
+                SessionEvent::Clients {
+                    clients: vec![AttachedClient { subscription: subscription(), subscriber: subscriber() }],
+                },
+                SessionEvent::Models { models: vec![ModelInfo { spec: MODEL.into() }] },
+                SessionEvent::Tools { tools: vec![ToolInfo { name: TOOL.into() }] },
+                SessionEvent::Subagent {
+                    origin: origin(),
+                    name: TOOL.into(),
+                    prompt: Some(TEXT.into()),
+                    model: Some(MODEL.into()),
+                    started_at: 1_700_000_000_000,
+                    context_tokens: Some(1000),
+                    ended: Some(SubagentEnd { status: SubagentStatus::Done, summary: Some(TEXT.into()) }),
+                },
+                SessionEvent::Compaction { stage: CompactionStage::Started { auto: true } },
+                SessionEvent::HistoryReset { keep_through: Some(message()), messages: vec![committed()] },
+                SessionEvent::ReplayComplete,
+                SessionEvent::SessionEnded { reason: EndReason::Closed, totals: totals() },
+                SessionEvent::Ui { request: UiRequest::Flash { text: TEXT.into() } },
+            ],
+            RunCause as "run_cause" => [
+                RunCause::Prompt { items: vec![item()] },
+                RunCause::Compact { item: item() },
+                RunCause::Wake,
+            ],
+            RunOutcome as "run_outcome" => [
+                RunOutcome::Done { reason: DoneReason::MaxTurns, num_turns: 3 },
+                RunOutcome::Error { message: TEXT.into(), auth: true },
+            ],
+            DoneReason as "done_reason" => [
+                DoneReason::EndTurn,
+                DoneReason::MaxTokens,
+                DoneReason::MaxTurns,
+                DoneReason::MaxBudget,
+                DoneReason::Cancelled,
+                DoneReason::Compact,
+                DoneReason::Dropped,
+            ],
+            ChunkKind as "chunk_kind" => [ChunkKind::Text, ChunkKind::Thinking, ChunkKind::Progress],
+            ToolContent as "tool_content" => [ToolContent::Diff {
+                path: PATH.into(),
+                old_text: Some(TEXT.into()),
+                new_text: TEXT.into(),
+            }],
+            ToolStatus as "tool_status" => [
+                ToolStatus::Pending,
+                ToolStatus::Running,
+                ToolStatus::Done,
+                ToolStatus::Error,
+                ToolStatus::Cancelled,
+            ],
+            ToolBodyPatch as "tool_body_patch" => [ToolBodyPatch::Plain { text: TEXT.into() }],
+            SteerKind as "steer_kind" => [
+                SteerKind::MessageRewritten,
+                SteerKind::MessageDropped,
+                SteerKind::Continued,
+                SteerKind::CompactDeferred,
+                SteerKind::CompactContinued,
+            ],
+            QueuedWork as "queued_work" => [
+                QueuedWork::Prompt { input: input(), mode: Mode::Plan { path: PATH.into() }, workflow: true },
+                QueuedWork::Compact { instructions: Some(TEXT.into()) },
+            ],
+            TaskEnd as "task_end" => [TaskEnd::Finished, TaskEnd::Failed, TaskEnd::Cancelled, TaskEnd::Lost],
+            PlanStatus as "plan_status" => [
+                PlanStatus::Pending,
+                PlanStatus::InProgress,
+                PlanStatus::Completed,
+                PlanStatus::Cancelled,
+            ],
+            PlanPriority as "plan_priority" => [PlanPriority::High, PlanPriority::Medium, PlanPriority::Low],
+            McpStatus as "mcp_status" => [
+                McpStatus::Connecting,
+                McpStatus::Connected { tools: 3 },
+                McpStatus::Failed { error: TEXT.into() },
+                McpStatus::Disabled,
+            ],
+            BtwUpdate as "btw_update" => [
+                BtwUpdate::Asked { question: TEXT.into() },
+                BtwUpdate::Chunk { kind: ChunkKind::Thinking, delta: TEXT.into() },
+                BtwUpdate::Done,
+                BtwUpdate::Failed { message: TEXT.into() },
+            ],
+            SubagentStatus as "subagent_status" => [
+                SubagentStatus::Done,
+                SubagentStatus::Error,
+                SubagentStatus::Cancelled,
+            ],
+            CompactionStage as "compaction_stage" => [
+                CompactionStage::Started { auto: false },
+                CompactionStage::Done {
+                    context_size_before: 150_000,
+                    context_size_after: 20_000,
+                    context_window: 200_000,
+                    summary: TEXT.into(),
+                    duration_ms: 1500,
+                    plugin: Some(PLUGIN.into()),
+                },
+            ],
+            EndReason as "end_reason" => [
+                EndReason::Closed,
+                EndReason::Completed,
+                EndReason::Deleted,
+                EndReason::Shutdown,
+                EndReason::Replaced,
+            ],
+        }
+        structs {
+            Sequenced => Sequenced {
+                seq: Seq(7),
+                origin: Some(origin()),
+                by: Some(subscription()),
+                event: SessionEvent::ReplayComplete,
+            },
+            Subscriber => subscriber(),
+            SessionInfo => SessionInfo {
+                id: session(),
+                cwd: CWD.into(),
+                host: HostInfo { version: CLIENT_VERSION.into(), features: BTreeMap::from([(FEATURE.into(), 1)]) },
+            },
+            SubscribeRequest => SubscribeRequest {
+                session: session(),
+                subscriber: subscriber(),
+                resume: Some(ResumePoint { epoch: LogEpoch(EPOCH.into()), seq: Seq(7) }),
+                rebind: Some(subscription()),
+            },
+            ListFilter => ListFilter { cwd: Some(CWD.into()), live_only: true },
+            SessionSummary => SessionSummary {
+                id: session(),
+                cwd: CWD.into(),
+                title: Some(TEXT.into()),
+                updated_at: Some(1_700_000_000_000),
+                state: Some(LiveState::Unreachable),
+                needs_input: true,
+            },
+        }
+    }
+
+    fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) -> Value {
+        let json = serde_json::to_value(value).unwrap();
+        let decoded: T = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(&decoded, value);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), json);
+        json
+    }
+
+    fn encoded<T: Examples>() -> Vec<Value> {
+        T::examples().iter().map(round_trip).collect()
+    }
+
+    fn wire_round_trip<T: Examples>() {
+        let encoded = encoded::<T>();
+        let tags: Vec<Option<&str>> = encoded.iter().map(tag).collect();
+        let known: Vec<Option<&str>> = T::VARIANTS
+            .iter()
+            .copied()
+            .filter(|name| *name != UNKNOWN)
+            .map(Some)
+            .collect();
+        assert_eq!(known.len() + 1, T::VARIANTS.len(), "{ONE_UNKNOWN}");
+        assert_eq!(tags, known);
+
+        for unknown_tag in [FUTURE_TAG, UNKNOWN] {
+            let raw = if encoded[0].is_string() {
+                json!(unknown_tag)
+            } else {
+                json!({ TAG: unknown_tag, "field": TEXT })
+            };
+            let decoded: T = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(decoded, T::unknown(raw.clone()));
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn known_tag_with_bad_body_is_an_error() {
+        let raw = json!({ TAG: PROMPT_TAG, "input": TEXT });
+        assert!(serde_json::from_value::<Command>(raw).is_err());
+    }
+
+    #[test]
+    fn image_of_unknown_type_is_unsupported() {
+        let image = Image {
+            media_type: ImageMediaType::Unknown(json!(FUTURE_TAG)),
+            data: IMAGE_DATA.into(),
+        };
+        assert!(matches!(
+            ImageSource::try_from(image),
+            Err(ApiError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn schema() {
+        // serde_json keeps insertion order only when another crate in the build
+        // turns on `preserve_order`, so a scoped run and a workspace run disagree.
+        insta::with_settings!({ sort_maps => true }, {
+            insta::assert_json_snapshot!(catalog());
+        });
+    }
+}

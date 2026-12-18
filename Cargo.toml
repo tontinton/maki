@@ -60,7 +60,9 @@ members = [
   "maki-markdown",
   "maki-otel",
   "maki-pack",
+  "maki-protocol",
   "maki-providers",
+  "maki-server",
   "maki-storage",
   "maki-ui",
 ]
@@ -123,6 +125,8 @@ maki-highlight = { path = "maki-highlight" }
 maki-markdown = { path = "maki-markdown" }
 maki-otel = { path = "maki-otel" }
 maki-pack = { path = "maki-pack" }
+maki-protocol = { path = "maki-protocol" }
+maki-server = { path = "maki-server" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 bs58 = "0.5"

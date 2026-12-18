@@ -4099,6 +4099,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "maki-protocol"
+version = "0.8.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "insta",
+ "maki-providers",
+ "serde",
+ "serde_json",
+ "strum",
+ "test-case",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "maki-providers"
 version = "0.8.0"
 dependencies = [
@@ -4140,6 +4155,13 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "webbrowser",
+]
+
+[[package]]
+name = "maki-server"
+version = "0.8.0"
+dependencies = [
+ "maki-protocol",
 ]
 
 [[package]]
