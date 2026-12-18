@@ -790,7 +790,6 @@ async fn fetch_catalog(state_dir: &StateDir) -> Result<CatalogData, AgentError> 
     Ok(CatalogData::from_index(index, state_dir))
 }
 
-// Try cache first, then fetch from remote.
 async fn init_catalog() -> CatalogData {
     let state_dir = match StateDir::resolve() {
         Ok(s) => s,
@@ -1203,8 +1202,7 @@ mod tests {
 
     use super::{
         Authentication, CatalogData, CatalogMeta, CatalogTransport, EndpointType, ProviderData,
-        ProviderQuirks, SessionRef, StateDir, available_if_warm, determine_catalog_format,
-        parse_model, quirks_for,
+        ProviderQuirks, SessionRef, StateDir, available_if_warm, parse_model, quirks_for,
     };
     use crate::model::{FactSources, Model, ModelEntry, ModelInfo, ModelPricing};
     use crate::provider::Provider;
@@ -1559,90 +1557,6 @@ mod tests {
     }
 
     #[test]
-    fn catalog_format_messages_for_anthropic() {
-        assert_eq!(
-            determine_catalog_format("@ai-sdk/anthropic"),
-            EndpointType::Messages
-        );
-    }
-
-    #[test]
-    fn catalog_format_chat_for_openai_compat() {
-        assert_eq!(
-            determine_catalog_format("@ai-sdk/openai-compatible"),
-            EndpointType::ChatCompletions
-        );
-    }
-
-    #[test]
-    fn catalog_provider_roundtrip_json() {
-        let provider = CatalogProvider {
-            name: "Test Provider".into(),
-            env: vec!["TEST_API_KEY".into()],
-            npm: "@ai-sdk/openai-compatible".into(),
-            api: Some("https://test.api/v1".into()),
-            models: HashMap::from([(
-                "test-model".into(),
-                CatalogModel {
-                    limit: Some(CatalogLimits {
-                        context: Some(128_000),
-                        input: None,
-                        output: Some(64_000),
-                    }),
-                    cost: Some(CatalogCost {
-                        input: Some(0.5),
-                        output: Some(1.5),
-                        cache_read: Some(0.1),
-                        cache_write: Some(0.2),
-                    }),
-                    provider: None,
-                    ..Default::default()
-                },
-            )]),
-        };
-
-        let json = serde_json::to_string_pretty(&provider).unwrap();
-        let deserialized: CatalogProvider = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.name, "Test Provider");
-        assert_eq!(deserialized.npm, "@ai-sdk/openai-compatible");
-        assert!(deserialized.models.contains_key("test-model"));
-        let model = &deserialized.models["test-model"];
-        let cost = model.cost.as_ref().unwrap();
-        assert_eq!(cost.input, Some(0.5));
-        assert_eq!(cost.output, Some(1.5));
-    }
-
-    #[test]
-    fn catalog_index_roundtrip_json() {
-        let mut providers: CatalogIndex = HashMap::new();
-        providers.insert(
-            "test-provider".into(),
-            CatalogProvider {
-                name: "Test".into(),
-                env: vec![],
-                npm: "@ai-sdk/openai".into(),
-                api: Some("https://test.api/v1".into()),
-                models: HashMap::from([(
-                    "test-model".into(),
-                    CatalogModel {
-                        limit: None,
-                        cost: None,
-                        provider: None,
-                        ..Default::default()
-                    },
-                )]),
-            },
-        );
-
-        let json = serde_json::to_string_pretty(&providers).unwrap();
-        let deserialized: CatalogIndex = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.len(), 1);
-        assert!(deserialized.contains_key("test-provider"));
-    }
-
-    #[test]
     fn catalog_provider_missing_optional_fields() {
         let json = r#"{
             "name": "Minimal",
@@ -1657,7 +1571,53 @@ mod tests {
     }
 
     #[test]
-    fn catalog_model_missing_cost_and_provider() {
+    fn catalog_index_survives_the_cache_roundtrip() {
+        let index: CatalogIndex = HashMap::from([(
+            ZAI_SLUG.into(),
+            CatalogProvider {
+                name: "Test".into(),
+                env: vec![UNSET_KEY_ENV.into()],
+                npm: CHAT_NPM.into(),
+                api: Some(CATALOG_API_URL.into()),
+                models: HashMap::from([(
+                    LISTED_MODEL.into(),
+                    CatalogModel {
+                        limit: Some(CatalogLimits {
+                            context: Some(PAID_CONTEXT),
+                            output: Some(PAID_OUTPUT),
+                        }),
+                        cost: Some(CatalogCost {
+                            input: Some(UNLISTED_INPUT_PRICE),
+                            output: Some(UNLISTED_OUTPUT_PRICE),
+                            cache_read: Some(UNLISTED_CACHE_READ),
+                            cache_write: None,
+                        }),
+                        ..Default::default()
+                    },
+                )]),
+            },
+        )]);
+
+        let json = serde_json::to_string(&index).unwrap();
+        let cached: CatalogIndex = serde_json::from_str(&json).unwrap();
+
+        let provider = &cached[ZAI_SLUG];
+        assert_eq!(provider.env, [UNSET_KEY_ENV]);
+        assert_eq!(provider.npm, CHAT_NPM);
+        assert_eq!(provider.api.as_deref(), Some(CATALOG_API_URL));
+        let model = &provider.models[LISTED_MODEL];
+        let limit = model.limit.as_ref().unwrap();
+        assert_eq!(limit.context, Some(PAID_CONTEXT));
+        assert_eq!(limit.output, Some(PAID_OUTPUT));
+        let cost = model.cost.as_ref().unwrap();
+        assert_eq!(cost.input, Some(UNLISTED_INPUT_PRICE));
+        assert_eq!(cost.output, Some(UNLISTED_OUTPUT_PRICE));
+        assert_eq!(cost.cache_read, Some(UNLISTED_CACHE_READ));
+        assert_eq!(cost.cache_write, None);
+    }
+
+    #[test]
+    fn catalog_model_missing_cost() {
         let json = r#"{
             "name": "Test",
             "npm": "@ai-sdk/openai",
@@ -1670,7 +1630,6 @@ mod tests {
         let model = &provider.models["m1"];
         assert_eq!(model.limit.as_ref().unwrap().context, Some(64000));
         assert!(model.cost.is_none());
-        assert!(model.provider.is_none());
     }
 
     #[test]
@@ -1844,7 +1803,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -1858,7 +1816,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -1895,7 +1852,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -1909,7 +1865,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -1951,7 +1906,6 @@ mod tests {
                         cache_read: None,
                         cache_write: None,
                     }),
-                    provider: None,
                     ..Default::default()
                 },
             ),
@@ -1965,7 +1919,6 @@ mod tests {
                         cache_read: None,
                         cache_write: None,
                     }),
-                    provider: None,
                     ..Default::default()
                 },
             ),
@@ -2237,7 +2190,6 @@ mod tests {
         CatalogModel {
             limit: Some(CatalogLimits {
                 context: Some(UNLISTED_CONTEXT),
-                input: None,
                 output: Some(UNLISTED_OUTPUT),
             }),
             cost: Some(CatalogCost {
@@ -2280,11 +2232,7 @@ mod tests {
         expected_output: Option<u32>,
     ) {
         let meta = parse_model(&CatalogModel {
-            limit: Some(CatalogLimits {
-                context,
-                input: None,
-                output,
-            }),
+            limit: Some(CatalogLimits { context, output }),
             ..Default::default()
         });
 
@@ -2445,7 +2393,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2459,7 +2406,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2502,7 +2448,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2516,7 +2461,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2565,7 +2509,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2579,7 +2522,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2646,7 +2588,6 @@ mod tests {
             CatalogModel {
                 limit: Some(CatalogLimits {
                     context: Some(64_000),
-                    input: Some(64_000),
                     output: Some(8_000),
                 }),
                 cost: Some(CatalogCost {
@@ -2655,7 +2596,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2729,7 +2669,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2764,7 +2703,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2806,7 +2744,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2848,7 +2785,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2895,7 +2831,6 @@ mod tests {
                     CatalogModel {
                         limit: None,
                         cost: None,
-                        provider: None,
                         ..Default::default()
                     },
                 )]),
@@ -2918,7 +2853,6 @@ mod tests {
                             cache_read: None,
                             cache_write: None,
                         }),
-                        provider: None,
                         ..Default::default()
                     },
                 )]),
@@ -2957,7 +2891,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2971,7 +2904,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -3011,7 +2943,6 @@ mod tests {
             CatalogModel {
                 limit: Some(CatalogLimits {
                     context: Some(128_000),
-                    input: None,
                     output: Some(16_384),
                 }),
                 cost: Some(CatalogCost {
@@ -3020,7 +2951,6 @@ mod tests {
                     cache_read: Some(0.1),
                     cache_write: Some(0.2),
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -3122,13 +3052,11 @@ pub(crate) mod schema {
         pub models: HashMap<String, CatalogModel>,
     }
 
-    /// Data types a model supports on input and output (e.g. text, image).
+    /// Data types a model supports on input (e.g. text, image).
     #[derive(Default, Deserialize, Serialize, Clone)]
     pub struct CatalogModalities {
         #[serde(default)]
         pub input: Vec<String>,
-        #[serde(default)]
-        pub output: Vec<String>,
     }
 
     #[derive(Default, Deserialize, Serialize, Clone)]
@@ -3136,8 +3064,6 @@ pub(crate) mod schema {
         pub limit: Option<CatalogLimits>,
         #[serde(default)]
         pub cost: Option<CatalogCost>,
-        #[serde(default)]
-        pub provider: Option<CatalogShape>,
         /// `None` where the row omits the flag, so a builtin keeps its spec
         /// default instead of reading an absent field as a published "no".
         pub attachment: Option<bool>,
@@ -3150,8 +3076,6 @@ pub(crate) mod schema {
     pub struct CatalogLimits {
         #[serde(default)]
         pub context: Option<u32>,
-        #[serde(default)]
-        pub input: Option<u32>,
         #[serde(default)]
         pub output: Option<u32>,
     }
@@ -3166,11 +3090,5 @@ pub(crate) mod schema {
         pub cache_read: Option<f64>,
         #[serde(default)]
         pub cache_write: Option<f64>,
-    }
-
-    #[derive(Deserialize, Serialize, Clone)]
-    pub struct CatalogShape {
-        #[serde(default)]
-        pub shape: Option<String>,
     }
 }
