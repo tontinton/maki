@@ -15,22 +15,22 @@ use std::time::Instant;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
-use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveParams};
+use maki_agent::headless::SessionSetup;
 use maki_agent::mcp;
 use maki_agent::permissions::{PermissionAnswer, PluginRuleStore, TaggedAnswer};
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
-use maki_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
+use maki_agent::tools::ToolRegistry;
 use maki_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, InputId, InputSource,
-    PermissionsConfig, RunOrigin, RunTotals, RunTracker, SessionEndReason, SessionEvents,
-    SteerKind,
+    AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, InputSource,
+    PermissionsConfig, RunOrigin, RunTotals, RunTracker, SessionEndReason, SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_lua::EventHandle;
-use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
+use maki_protocol::{Attendance, ExcludedTools, Policy, QuestionMode};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
+use maki_server::{LuaHost, RuntimeEvents, RuntimeParams, SessionRuntime, background_after_input};
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
 use maki_storage::stdin;
@@ -38,7 +38,6 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, stdout};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -635,28 +634,35 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     }
 
     let startup_model = model.clone();
-    let (handle, events) = headless::spawn_interactive(InteractiveParams {
-        model,
-        registry: Arc::clone(ToolRegistry::global_arc()),
-        config,
-        permissions_config,
-        timeouts,
-        prompt_slots: Arc::new(prompt_slots),
-        excluded_tools: vec![QUESTION_TOOL_NAME],
-        mcp_handle,
-        initial_wd: cwd.clone(),
-        resumed,
-        claim,
-        yolo: permission_mode == PermissionMode::BypassPermissions,
-        unattended: false,
-        host_prompt: cli.host_prompt(),
-        defaults,
-        model_policy: Arc::clone(&model_policy),
-        plugin_rules,
-        project_config,
-        local_tools: Default::default(),
-        background: BackgroundMode::from_wait(cli.background_wait()),
-        stop: stop.clone(),
+    let (mut handle, events) = SessionRuntime::spawn(RuntimeParams {
+        setup: SessionSetup {
+            model,
+            registry: Arc::clone(ToolRegistry::global_arc()),
+            config,
+            permissions_config,
+            timeouts,
+            prompt_slots: Arc::new(prompt_slots),
+            mcp_handle,
+            initial_wd: cwd.clone(),
+            resumed,
+            claim,
+            yolo: permission_mode == PermissionMode::BypassPermissions,
+            host_prompt: cli.host_prompt(),
+            defaults,
+            model_policy: Arc::clone(&model_policy),
+            plugin_rules,
+            project_config,
+            local_tools: Default::default(),
+            stop: stop.clone(),
+        },
+        policy: Policy {
+            background: background_after_input(cli.background_wait()),
+            questions: QuestionMode::Excluded,
+            tools: ExcludedTools::default(),
+        },
+        attendance: Attendance::Interactive,
+        mode: permission_mode.agent_mode(&cwd),
+        lua: Some(LuaHost::sole(lua_handle)),
     })
     .await;
 
@@ -672,12 +678,12 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     });
 
     let writer = SdkWriter {
-        session_id: handle.session_id.clone(),
+        session_id: handle.session_id().clone(),
         out_tx,
     };
     writer.emit(WireInner::System(init_payload(
         &working_dir,
-        &handle.tool_names,
+        handle.tool_names(),
         &startup_model.id,
         permission_mode,
     )))?;
@@ -686,26 +692,9 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         model: startup_model.clone(),
         permission_mode,
         turn_start: None,
-        permissions: Permissions::new(handle.answer_tx.clone()),
+        permissions: Permissions::new(handle.answer_tx().clone()),
     }));
 
-    let snapshot = HeadlessSnapshot::default();
-    let shared_for_mode = Arc::clone(&shared);
-    snapshot.install(
-        &lua_handle,
-        HeadlessMeta {
-            id: handle.session_id.to_string(),
-            cwd: working_dir.clone(),
-            model: startup_model.spec(),
-        },
-        // `set_permission_mode` can flip this mid-run, so read it per call.
-        move || match shared_for_mode.lock().unwrap().permission_mode {
-            PermissionMode::Plan => MODE_PLAN,
-            _ => MODE_BUILD,
-        },
-    );
-
-    let (answered_tx, mut answered_rx) = watch::channel(0);
     let pump = EventPump {
         writer: writer.clone(),
         shared: Arc::clone(&shared),
@@ -719,10 +708,6 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         carried: RunTotals::default(),
         runs: RunTracker::default(),
         request_counter: 0,
-        lua_handle: lua_handle.clone(),
-        session_id: handle.session_id.to_string(),
-        snapshot,
-        answered: answered_tx,
     }
     .spawn(events);
 
@@ -763,7 +748,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                     defaults,
                     InputSource::Headless,
                 );
-                if handle.input_tx.send(input).is_err() {
+                if handle.send(input).is_err() {
                     break;
                 }
             }
@@ -815,35 +800,15 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     // and a parked agent never ends the event stream the pump waits on.
     shared.lock().unwrap().permissions.close();
 
-    let InteractiveHandle {
-        input_tx,
-        task,
-        session_id,
-        spend,
-        ..
-    } = handle;
-    // The input ends only after the last input's run ended and its `TurnEnd`
-    // handlers ran, so a compaction one of them requests still runs. A pump
-    // that stopped answers nothing more, which ends the wait too.
-    let last_sent = input_tx.last_sent();
-    if answered_rx
-        .wait_for(|answered| *answered >= last_sent)
-        .await
-        .is_ok()
-    {
-        lua_handle.dispatched().await;
-    }
-    drop(input_tx);
+    handle.end_input().await;
     // Unbounded: the pump ends at the stream marker, which the session
     // emits once it has answered every prompt stdin queued.
     let reported = pump.await.context("event pump")?;
-    let track = headless::await_shutdown(task).await;
+    let spend = Arc::clone(handle.spend());
     // Reaps session-owned plugin jobs before the writer task ends: an
     // orphan inheriting stdout would keep an orchestrator's read blocked
     // after maki exits.
-    lua_handle
-        .end_sessions([session_id.id()], SessionEndReason::Completed)
-        .await;
+    let track = handle.shut_down(SessionEndReason::Completed).await;
     // Background work and plugin jobs are stopped by now, so nothing spends
     // any more. Dropping the track saves the full bill, also what no result
     // was left to report.
@@ -916,7 +881,7 @@ fn content_images(content: &Value) -> Vec<ImageSource> {
 async fn handle_control_request(
     cr: &InboundControlRequest,
     writer: &SdkWriter,
-    handle: &InteractiveHandle,
+    handle: &SessionRuntime,
     shared: &Mutex<Shared>,
     startup_model: &Model,
     model_policy: &ModelPolicy,
@@ -937,7 +902,7 @@ async fn handle_control_request(
             )
         }
         "interrupt" => {
-            handle.canceller.cancel();
+            handle.cancel();
             writer.emit_control_response(&cr.request_id, ok, None)
         }
         "set_permission_mode" => {
@@ -963,7 +928,7 @@ async fn handle_control_request(
                 .await
             {
                 Some(model) => {
-                    let _ = handle.model_tx.send(model.clone());
+                    let _ = handle.switch_model(model.clone());
                     shared.lock().unwrap().model = model;
                     writer.emit_control_response(&cr.request_id, ok, None)
                 }
@@ -1055,16 +1020,11 @@ struct EventPump {
     carried: RunTotals,
     runs: RunTracker,
     request_counter: u64,
-    lua_handle: EventHandle,
-    session_id: String,
-    snapshot: HeadlessSnapshot,
-    /// The newest input whose run ended, published once its ending fired.
-    answered: watch::Sender<InputId>,
 }
 
 impl EventPump {
     /// Ends with what its results reported.
-    fn spawn(mut self, mut events: SessionEvents) -> JoinHandle<RunTotals> {
+    fn spawn(mut self, mut events: RuntimeEvents) -> JoinHandle<RunTotals> {
         tokio::spawn(async move {
             while let Some(envelope) = events.next().await {
                 if let Err(e) = self.handle(envelope) {
@@ -1143,14 +1103,7 @@ impl EventPump {
     }
 
     fn handle(&mut self, envelope: Envelope) -> Result<()> {
-        // Folded in first, so a plugin handling `TurnEnd` finds the finished
-        // totals when it calls `maki.session.read()`.
-        self.snapshot.observe(&envelope);
         let origin = self.runs.observe(&envelope);
-        maki_lua::agent_autocmd::dispatch(&self.lua_handle, &self.session_id, &envelope, origin);
-        if let Some(input) = envelope.answered_input(origin) {
-            self.answered.send_replace(input);
-        }
         if matches!(origin, Some(RunOrigin::Requested)) {
             return self.handle_requested(&envelope.event);
         }
@@ -1903,7 +1856,6 @@ mod tests {
     const COMPACTION_BILLED_ONCE: &str =
         "a compaction a result carried must not be reported again at exit";
     const PROMPT_TEXT: &str = "fix the build";
-    const ANSWERED_INPUT: InputId = 3;
 
     /// Every answer in these tests belongs to the one ask `permission_request`
     /// makes, and the agent only takes an answer naming it.
@@ -1938,10 +1890,6 @@ mod tests {
             carried: RunTotals::default(),
             runs: RunTracker::default(),
             request_counter: 0,
-            lua_handle: EventHandle::disconnected_for_test(),
-            session_id: session_id.to_string(),
-            snapshot: HeadlessSnapshot::default(),
-            answered: watch::channel(0).0,
         };
         (pump, out_rx)
     }
@@ -1967,7 +1915,7 @@ mod tests {
         let (guard, events) = maki_agent::event_stream();
         let retained = guard.sender(0);
         let (pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
-        let pump = pump.spawn(events);
+        let pump = pump.spawn(events.into());
 
         retained
             .send(AgentEvent::Error {
@@ -1996,25 +1944,6 @@ mod tests {
             input,
             ..Default::default()
         }
-    }
-
-    /// Stdin's end waits on this, so only a run that answers host input
-    /// publishes it, and only once it ended.
-    #[test_case(RunOrigin::Prompt { input: ANSWERED_INPUT, text: String::new() }, ANSWERED_INPUT ; "prompt")]
-    #[test_case(RunOrigin::Compact { input: ANSWERED_INPUT }, ANSWERED_INPUT ; "host_compact")]
-    #[test_case(RunOrigin::Woken { text: String::new() }, 0 ; "woken")]
-    #[test_case(RunOrigin::Requested, 0 ; "requested")]
-    fn a_run_ending_publishes_the_input_it_answered(origin: RunOrigin, expected: InputId) {
-        let (mut pump, _out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
-        let answered = pump.answered.subscribe();
-
-        pump.handle(run_of(0, AgentEvent::RunStarted { origin }))
-            .unwrap();
-        assert_eq!(*answered.borrow(), 0);
-        pump.handle(run_of(0, run_done(RunTotals::default())))
-            .unwrap();
-
-        assert_eq!(*answered.borrow(), expected);
     }
 
     /// A plugin's compaction answers no prompt: its summary is no reply, its

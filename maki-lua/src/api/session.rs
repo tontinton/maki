@@ -34,13 +34,84 @@ use crate::plugin_permissions::{Permission, PluginPermissions, require};
 use crate::runtime::Lineage;
 use crate::session_snapshot::SessionSnapshot;
 
-/// Answers `maki.session.read` for a driver that has no UI to ask. Takes the
-/// optional session id from Lua and returns a serialized
-/// [`crate::SessionSnapshot`].
+/// Answers `maki.session.read` for one session a host runs with no UI to ask,
+/// as a serialized [`crate::SessionSnapshot`].
 pub type SessionSnapshotFn =
-    Box<dyn Fn(Option<&str>) -> Result<serde_json::Value, String> + Send + Sync + 'static>;
+    Box<dyn Fn() -> Result<serde_json::Value, String> + Send + Sync + 'static>;
 
-pub struct SessionSnapshotSlot(pub SessionSnapshotFn);
+/// The sessions headless hosts run, each answering for itself only. Only the
+/// Lua thread touches this, and an entry holds no Lua value, so dropping one
+/// never touches the VM.
+#[derive(Default)]
+pub(crate) struct SessionSnapshots {
+    hosted: HashMap<MakiId, HostedSession>,
+    /// Counts installs. An end names the install it ends, so a session
+    /// reopened before that end was handled keeps its new install.
+    installs: u64,
+}
+
+struct HostedSession {
+    provider: SessionSnapshotFn,
+    /// Answers an id-less read from outside any session's tool calls and
+    /// event handlers: the one session `maki -p` or the sdk runs. ACP runs
+    /// many and has none.
+    focused: bool,
+    install: u64,
+}
+
+impl SessionSnapshots {
+    /// Registers {session} on {lua}, in place of any earlier install of it.
+    pub(crate) fn install_on(
+        lua: &Lua,
+        session: MakiId,
+        provider: SessionSnapshotFn,
+        focused: bool,
+    ) {
+        let mut hosted = lua.remove_app_data::<Self>().unwrap_or_default();
+        hosted.install(session, provider, focused);
+        lua.set_app_data(hosted);
+    }
+
+    fn install(&mut self, session: MakiId, provider: SessionSnapshotFn, focused: bool) {
+        self.installs += 1;
+        let install = self.installs;
+        self.hosted.insert(
+            session,
+            HostedSession {
+                provider,
+                focused,
+                install,
+            },
+        );
+    }
+
+    /// The install an end requested now would remove.
+    pub(crate) fn install_of(&self, session: MakiId) -> Option<u64> {
+        self.hosted.get(&session).map(|hosted| hosted.install)
+    }
+
+    pub(crate) fn remove(&mut self, session: MakiId, install: u64) {
+        if self.install_of(session) == Some(install) {
+            self.hosted.remove(&session);
+        }
+    }
+
+    /// `None` when no session here answers: one it does not host, or no
+    /// focused one for an id-less ask.
+    fn answer(&self, session: Option<MakiId>) -> Option<Result<JsonValue, String>> {
+        let hosted = match session {
+            Some(session) => self.hosted.get(&session),
+            None => self.hosted.values().find(|hosted| hosted.focused),
+        }?;
+        Some((hosted.provider)())
+    }
+}
+
+/// The borrow of the app data ends in here, so a caller never holds it while
+/// it parks the task.
+fn hosted_snapshot(lua: &Lua, session: Option<MakiId>) -> Option<Result<JsonValue, String>> {
+    lua.app_data_ref::<SessionSnapshots>()?.answer(session)
+}
 
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
 const SESSION_REQUIRED_ERR: &str = "session is required";
@@ -181,8 +252,7 @@ async fn live(lua: Lua, #[ctx] tx: Option<UnboundedSender<UiAction>>) -> LuaResu
 
 /// A session no host here answers for: one a headless driver runs from what
 /// it publishes, any other from disk without claiming it.
-async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
-    let id = raw.parse::<MakiId>().map_err(|e| e.to_string())?;
+async fn unhosted_snapshot(lua: &Lua, id: MakiId) -> Result<JsonValue, String> {
     let snapshot = match live_header(id) {
         Some(header) => SessionSnapshot::live_headless(id, Arc::unwrap_or_clone(header)),
         None => from_disk(lua, id, |session| Ok(SessionSnapshot::stored(&session))).await?,
@@ -191,8 +261,13 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 }
 
 /// One-call snapshot of a session: queue, usage, context, cost, mode, and
-/// status. Reads the focused session, or the one you name in `session`: a
-/// background tab, or a stored session nothing has open.
+/// status.
+///
+/// Name a session in `session` to read any one, live or stored. Without it, a
+/// tool call or event handler reads the session it runs for. Anywhere else it
+/// reads the focused tab, or the one session `maki -p` and SDK mode run. ACP
+/// has no focused session, so there a read outside a tool call or event
+/// handler needs `session`.
 ///
 /// Metadata only, so it needs no permission. Not to be confused with the
 /// `session_read` permission, which guards transcript content
@@ -222,7 +297,7 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 /// `list_cost` here: the un-subsidised total for a run arrives on the
 /// `TurnEnd` autocmd, and `maki.model.info` carries the rates behind it.
 ///
-/// @param opts table? `session` (string?) Session id, live or stored. Defaults to the focused one.
+/// @param opts table? `session` (string?) Session id, live or stored. Defaults to the session your code runs for.
 /// @return (table|nil, string|nil) Snapshot table, or nil and an error.
 /// @example
 /// local s = maki.session.read()
@@ -235,30 +310,28 @@ async fn read(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
-    let id = match opts {
+    let named = match opts {
         Some(t) => t.opt::<String>("session")?,
         None => None,
     };
-    // A headless driver installs a provider for the one session it runs. The
-    // UI leaves the slot empty and answers from its event loop, which owns
-    // the live runtimes. The slot is asked in its own statement, so its
-    // borrow ends before anything below parks the task.
-    let headless = lua
-        .app_data_ref::<SessionSnapshotSlot>()
-        .map(|slot| (slot.0)(id.as_deref()));
-    // An id no host answers for may still be another driver's, or stored.
-    let reply = match (headless, id) {
-        (Some(Err(_)), Some(id)) => unhosted_snapshot(&lua, &id).await,
-        (Some(reply), _) => reply,
-        (None, id) => {
+    let session = try_pair!(named.as_deref().map(str::parse::<MakiId>).transpose())
+        .or_else(|| Lineage::current(&lua).session);
+    // A headless host answers for each session it runs. The UI registers
+    // none and answers from its event loop, which owns the live runtimes.
+    let reply = match hosted_snapshot(&lua, session) {
+        Some(reply) => reply,
+        None => {
             let asked = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::Session {
-                req: SessionRequest::Read { id: id.clone() },
+                req: SessionRequest::Read {
+                    id: session.map(|session| session.to_string()),
+                },
                 reply_tx,
             })
             .await;
-            match (asked, id) {
+            // An id no host answers for may still be another driver's, or stored.
+            match (asked, session) {
                 (Ok(reply), _) => reply,
-                (Err(NO_UI_ERR), Some(id)) => unhosted_snapshot(&lua, &id).await,
+                (Err(NO_UI_ERR), Some(session)) => unhosted_snapshot(&lua, session).await,
                 (Err(e), _) => Err(e.to_owned()),
             }
         }
@@ -272,12 +345,7 @@ async fn focused_session(
     lua: &Lua,
     tx: Option<&UnboundedSender<UiAction>>,
 ) -> Result<String, String> {
-    // Asked in its own statement, so the borrow of the app data ends before
-    // the roundtrip below parks the task.
-    let headless = lua
-        .app_data_ref::<SessionSnapshotSlot>()
-        .map(|slot| (slot.0)(None));
-    let snapshot = match headless {
+    let snapshot = match hosted_snapshot(lua, None) {
         Some(snapshot) => snapshot?,
         None => {
             ui_roundtrip(tx, |reply_tx| UiAction::Session {
@@ -1054,9 +1122,8 @@ async fn document_json(lua: &Lua, opts: &Table) -> LuaResult<Result<JsonValue, S
 /// it gets the process's directory too, never one of its sessions picked by
 /// how many happen to be open.
 fn headless_cwd(lua: &Lua) -> Result<String, String> {
-    let driver = lua
-        .app_data_ref::<SessionSnapshotSlot>()
-        .and_then(|slot| (slot.0)(None).ok())
+    let driver = hosted_snapshot(lua, None)
+        .and_then(Result::ok)
         .and_then(|snapshot| snapshot.get(CWD_KEY)?.as_str().map(str::to_owned));
     if let Some(cwd) = driver {
         return Ok(cwd);
@@ -1359,7 +1426,8 @@ lua_table! {
     /// `current`, `read`, `export`, `messages`, `windows`, `subagents`,
     /// `notify` and `new` without `prompt` or `focus` still work. ACP has no
     /// focused session, so there `current` fails and the read functions need
-    /// `session`. Hook and event payloads carry it as `session_id`.
+    /// `session`. Only `read` can leave it out, inside a tool call or event
+    /// handler. Hook and event payloads carry it as `session_id`.
     "maki.session" => pub(crate) fn create_session_table(
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,
@@ -1377,7 +1445,7 @@ lua_table! {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use arc_swap::ArcSwap;
     use base64::Engine as _;
@@ -1401,7 +1469,9 @@ mod tests {
     use crate::api::top::add_top_methods;
     use crate::api::util::fake_picker::{DOWN, ESC, PAGE_DOWN, UP, load_picker};
     use crate::plugin_permissions::denied_error;
+    use crate::runtime::{TaskCell, TaskHandle};
     use crate::session_snapshot::{MODE_PLAN, STATUS_IDLE, STATUS_STORED};
+    use maki_agent::cancel::CancelToken;
     use mlua::Value;
     use serde_json::json;
     use test_case::test_case;
@@ -1468,17 +1538,11 @@ mod tests {
 
     #[tokio::test]
     async fn data_dir_prefers_the_named_then_the_lineage_session() {
-        use crate::runtime::{TaskCell, TaskHandle};
-        use maki_agent::cancel::CancelToken;
-        use std::sync::Mutex;
-
         let (serving, focused) = (MakiId::generate(), MakiId::generate());
         let tmp = TempDir::new().unwrap();
         let lua = headless_focused_on(focused);
         lua.set_app_data(StateDir::from_path(tmp.path().to_path_buf()));
-        let mut cell = TaskCell::new(CancelToken::none(), None, None);
-        cell.lineage.session = Some(serving);
-        lua.set_app_data::<TaskHandle>(Arc::new(Mutex::new(cell)));
+        serve(&lua, serving);
 
         let (got, err): (Option<String>, Option<String>) = lua
             .load("return session.data_dir()")
@@ -1846,12 +1910,72 @@ mod tests {
     fn headless_focused_on(id: MakiId) -> Lua {
         let lua = lua_with_session(None);
         let snapshot = json!({ "id": id.to_string(), "title": FOCUSED_TEXT });
-        let provider: SessionSnapshotFn = Box::new(move |requested| {
-            assert_eq!(requested, None);
-            Ok(snapshot.clone())
-        });
-        lua.set_app_data(SessionSnapshotSlot(provider));
+        SessionSnapshots::install_on(&lua, id, Box::new(move || Ok(snapshot.clone())), true);
         lua
+    }
+
+    /// Runs what follows as a tool call or event handler of {session} does.
+    fn serve(lua: &Lua, session: MakiId) {
+        let mut cell = TaskCell::new(CancelToken::none(), None, None);
+        cell.lineage.session = Some(session);
+        lua.set_app_data::<TaskHandle>(Arc::new(Mutex::new(cell)));
+    }
+
+    /// ACP runs many sessions on one plugin host: a read answers for the
+    /// session it names, else for the one its caller serves, and no session
+    /// stands in for another.
+    #[test_case(Some(0), None, 0 ; "named_first")]
+    #[test_case(Some(1), None, 1 ; "named_second")]
+    #[test_case(None, Some(1), 1 ; "serving_second")]
+    #[test_case(Some(0), Some(1), 0 ; "named_beats_serving")]
+    #[tokio::test]
+    async fn read_answers_for_the_session_asked(
+        named: Option<usize>,
+        serving: Option<usize>,
+        answered: usize,
+    ) {
+        let sessions = [MakiId::generate(), MakiId::generate()];
+        let lua = lua_with_session(None);
+        for session in sessions {
+            let snapshot = json!({ "id": session.to_string() });
+            let provider: SessionSnapshotFn = Box::new(move || Ok(snapshot.clone()));
+            SessionSnapshots::install_on(&lua, session, provider, false);
+        }
+        if let Some(serving) = serving {
+            serve(&lua, sessions[serving]);
+        }
+        let code = match named {
+            Some(named) => format!("return session.read({{ session = '{}' }})", sessions[named]),
+            None => "return session.read()".to_owned(),
+        };
+
+        let (snapshot, err): (Option<Table>, Option<String>) =
+            lua.load(code).eval_async().await.unwrap();
+
+        assert_eq!(err, None);
+        assert_eq!(
+            snapshot.unwrap().get::<String>(ID_KEY).unwrap(),
+            sessions[answered].to_string()
+        );
+    }
+
+    /// A session reopened before its old end was handled keeps answering.
+    #[test]
+    fn an_end_removes_only_the_install_it_names() {
+        const FIRST: &str = "first";
+        const REOPENED: &str = "reopened";
+        let session = MakiId::generate();
+        let mut hosted = SessionSnapshots::default();
+        hosted.install(session, Box::new(|| Ok(json!(FIRST))), false);
+        let first = hosted.install_of(session).unwrap();
+        hosted.install(session, Box::new(|| Ok(json!(REOPENED))), false);
+
+        hosted.remove(session, first);
+        assert_eq!(hosted.answer(Some(session)), Some(Ok(json!(REOPENED))));
+
+        let reopened = hosted.install_of(session).unwrap();
+        hosted.remove(session, reopened);
+        assert_eq!(hosted.answer(Some(session)), None);
     }
 
     /// The UI answers `Current` with the bare id, not a snapshot.
@@ -2807,9 +2931,13 @@ mod tests {
     async fn headless_new_lands_in_the_driver_session_cwd() {
         const DRIVER_CWD: &str = "/driver/project";
         let (lua, _dir) = headless();
-        let provider: SessionSnapshotFn =
-            Box::new(|_| Ok(json!({ "id": MakiId::generate().to_string(), "cwd": DRIVER_CWD })));
-        lua.set_app_data(SessionSnapshotSlot(provider));
+        let id = MakiId::generate();
+        SessionSnapshots::install_on(
+            &lua,
+            id,
+            Box::new(move || Ok(json!({ "id": id.to_string(), "cwd": DRIVER_CWD }))),
+            true,
+        );
 
         let id: String = eval(
             &lua,
@@ -2821,12 +2949,20 @@ mod tests {
         assert_eq!(session.cwd, DRIVER_CWD);
     }
 
-    /// ACP installs no slot. The one session it happens to have open must not
+    /// ACP focuses no session. The one it happens to have open must not
     /// decide where an import lands, or a second open session would move it.
     #[tokio::test]
     async fn headless_new_without_a_driver_session_lands_where_maki_runs() {
+        const ACP_CWD: &str = "/acp/project";
         let (lua, _dir) = headless();
-        let _live = live_unsaved(MakiId::generate(), Vec::new());
+        let id = MakiId::generate();
+        let _live = live_unsaved(id, Vec::new());
+        SessionSnapshots::install_on(
+            &lua,
+            id,
+            Box::new(move || Ok(json!({ "id": id.to_string(), "cwd": ACP_CWD }))),
+            false,
+        );
 
         let id: String = eval(
             &lua,

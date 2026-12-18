@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::iter;
 use std::mem;
+use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,11 +63,6 @@ pub enum BackgroundMode {
 }
 
 impl BackgroundMode {
-    /// `None` is a zero `--background-timeout`: background work is off.
-    pub fn from_wait(wait: Option<Duration>) -> Self {
-        wait.map_or(Self::Blocking, Self::KeepAlive)
-    }
-
     fn seeded(&self) -> bool {
         !matches!(self, Self::Blocking)
     }
@@ -428,7 +424,7 @@ struct ContextSpec {
     slots: Arc<ResolvedPrompts>,
     config: AgentConfig,
     registry: Arc<ToolRegistry>,
-    excluded_tools: Vec<&'static str>,
+    excluded_tools: Vec<String>,
     mcp: bool,
     background: bool,
     host_prompt: HostPrompt,
@@ -443,7 +439,7 @@ impl ContextSpec {
         slots: Arc<ResolvedPrompts>,
         config: AgentConfig,
         registry: Arc<ToolRegistry>,
-        excluded_tools: Vec<&'static str>,
+        excluded_tools: Vec<String>,
         mcp: Option<&McpHandle>,
     ) -> Self {
         Self {
@@ -460,12 +456,13 @@ impl ContextSpec {
     }
 
     async fn render(&self, model: &Model, workflow: bool) -> RunContext {
+        let excluded: Vec<&str> = self.excluded_tools.iter().map(String::as_str).collect();
         let tools = RequestTools::build_with_background(
             &self.registry,
             &self.vars,
             model,
             &self.config,
-            &self.excluded_tools,
+            &excluded,
             workflow,
             self.mcp,
             self.background,
@@ -496,7 +493,8 @@ fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String>
     extract_tool_names(&probe)
 }
 
-pub struct InteractiveParams {
+/// What a session runs on, whichever host drives it.
+pub struct SessionSetup {
     pub model: Model,
     /// The plugin tools and hooks the session's runs see.
     pub registry: Arc<ToolRegistry>,
@@ -504,7 +502,6 @@ pub struct InteractiveParams {
     pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
     pub prompt_slots: Arc<ResolvedPrompts>,
-    pub excluded_tools: Vec<&'static str>,
     pub mcp_handle: Option<McpHandle>,
     pub initial_wd: PathBuf,
     pub resumed: Resumed,
@@ -512,9 +509,6 @@ pub struct InteractiveParams {
     /// transcript was read, in the dir it was read from.
     pub claim: SessionClaim,
     pub yolo: bool,
-    /// Nobody answers permission prompts, so they are denied at once instead
-    /// of waiting forever.
-    pub unattended: bool,
     pub host_prompt: HostPrompt,
     /// The `always_*` knobs. `workflow` picks the tool catalog here; the rest
     /// are what a host without toggles puts on every [`AgentInput`] it sends.
@@ -525,13 +519,24 @@ pub struct InteractiveParams {
     /// Host-side overrides that shadow a registered tool's execution while
     /// keeping its advertised schema (e.g. ACP answers `question` via elicitation).
     pub local_tools: LocalTools,
+    /// Firing it cancels the run in flight and ends the session without
+    /// waiting for background work. Inputs still queued never run.
+    pub stop: CancelToken,
+}
+
+/// The low-level session `maki_server::SessionRuntime` drives: the runtime
+/// turns its policy into the fields beside [`Self::setup`].
+pub struct InteractiveParams {
+    pub setup: SessionSetup,
+    /// Tool keys, spelled as in config, left out of the session's tool set.
+    pub excluded_tools: Vec<String>,
+    /// Nobody answers permission prompts, so they are denied at once instead
+    /// of waiting forever.
+    pub unattended: bool,
     /// While input is open, results ride the next prompt. Only
     /// [`BackgroundMode::KeepAlive`] wakes the model on its own, and only once
     /// the input has ended.
     pub background: BackgroundMode,
-    /// Firing it cancels the run in flight and ends the session without
-    /// waiting for background work. Inputs still queued never run.
-    pub stop: CancelToken,
 }
 
 /// A host's way to end its session, for a host whose stop is not a signal
@@ -542,9 +547,9 @@ pub struct SessionStop {
 }
 
 impl SessionStop {
-    /// The token goes in [`InteractiveParams::stop`].
-    pub fn new(session_id: MakiId) -> (Self, CancelToken) {
-        let (trigger, token) = CancelToken::new();
+    /// The token goes in [`SessionSetup::stop`], and {parent} fires it too.
+    pub fn under(parent: &CancelToken, session_id: MakiId) -> (Self, CancelToken) {
+        let (trigger, token) = parent.child();
         (
             Self {
                 trigger,
@@ -589,15 +594,23 @@ pub struct SessionClosed;
 
 /// Numbers each input it sends, so a cancel can name what it covers.
 pub struct InputSender {
-    tx: UnboundedSender<(InputId, SessionInput)>,
+    /// `None` once [`Self::end`] ended the input.
+    tx: Option<UnboundedSender<(InputId, SessionInput)>>,
     issued: Arc<AtomicU64>,
 }
 
 impl InputSender {
     /// Ids start at 1. Dropping the sender ends the input.
     pub fn send(&self, input: impl Into<SessionInput>) -> Result<(), SessionClosed> {
+        let tx = self.tx.as_ref().ok_or(SessionClosed)?;
         let id = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
-        self.tx.send((id, input.into())).map_err(|_| SessionClosed)
+        tx.send((id, input.into())).map_err(|_| SessionClosed)
+    }
+
+    /// Ends the input as dropping the sender does, for a holder that keeps
+    /// it for [`Self::last_sent`]. Every later send fails.
+    pub fn end(&mut self) {
+        self.tx = None;
     }
 
     /// The id of the newest input sent, 0 before the first.
@@ -633,7 +646,7 @@ pub fn input_channel() -> (InputSender, Canceller, InputReceiver) {
     let issued = Arc::new(AtomicU64::new(0));
     (
         InputSender {
-            tx,
+            tx: Some(tx),
             issued: Arc::clone(&issued),
         },
         Canceller {
@@ -673,20 +686,26 @@ impl InteractiveHandle {
 }
 
 pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, SessionEvents) {
+    let InteractiveParams {
+        setup: params,
+        excluded_tools,
+        unattended,
+        background,
+    } = params;
     let vars = template::env_vars();
     let cwd = vars.apply("{cwd}").into_owned();
     let config = params.config.instructions.clone();
     let instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
     let spec = ContextSpec {
         host_prompt: params.host_prompt,
-        background: params.background.seeded(),
+        background: background.seeded(),
         ..ContextSpec::new(
             vars,
             &instructions,
             Arc::clone(&params.prompt_slots),
             params.config.clone(),
             Arc::clone(&params.registry),
-            params.excluded_tools,
+            excluded_tools,
             params.mcp_handle.as_ref(),
         )
     };
@@ -760,7 +779,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             base_tx.clone(),
             &working_dir,
         );
-        let seed = publish_seed(&mailbox, &params.background, || {
+        let seed = publish_seed(&mailbox, &background, || {
             AgentSeed::new(
                 session_ref_clone.clone(),
                 Arc::new(ArcSwap::from_pointee(ModelSlot {
@@ -781,7 +800,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let mut inputs = Inputs {
             host: input_rx,
             modes: mode_rx,
-            keep_alive: KeepAlive::new(mailbox.clone(), params.background),
+            keep_alive: KeepAlive::new(mailbox.clone(), background),
             stop: params.stop.clone(),
         };
         let mut run_id: u64 = 0;
@@ -913,7 +932,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 .with_registry(Arc::clone(&params.registry))
                 .with_local_tools(Arc::clone(&params.local_tools))
                 .with_mcp(mcp.clone());
-                if !params.unattended {
+                if !unattended {
                     agent = agent.with_user_response_rx(Arc::clone(&answer_rx));
                 }
 
@@ -1056,6 +1075,27 @@ fn relay_cancel(
 /// never bounded: one with work left would drop prompts stdin already queued.
 pub async fn await_shutdown(task: SessionTask) -> Option<SessionTrack> {
     task.await.expect("session task panicked").shut_down().await
+}
+
+/// [`await_shutdown`] for a stopped session. A stop ends the run in flight
+/// cooperatively, but an await that does not race it (an MCP prompt preamble,
+/// a provider connect on a model switch) can outlast it, so a task still
+/// running after {grace} is aborted. Its run's ending and its track are lost
+/// with it.
+pub async fn await_stopped(mut task: SessionTask, grace: Duration) -> Option<SessionTrack> {
+    let ended = match timeout(grace, &mut task).await {
+        Ok(ended) => ended,
+        Err(_) => {
+            warn!(?grace, "stopped session still running, aborting it");
+            task.abort();
+            task.await
+        }
+    };
+    match ended {
+        Ok(end) => end.shut_down().await,
+        Err(e) if e.is_panic() => panic::resume_unwind(e.into_panic()),
+        Err(_) => None,
+    }
 }
 
 impl SessionEnd {
@@ -1500,31 +1540,33 @@ mod tests {
             None => Resumed::empty(SessionRef::from(id)),
         };
         spawn_interactive(InteractiveParams {
-            model,
-            registry,
-            config: AgentConfig {
-                max_turns: Some(max_turns),
-                ..AgentConfig::default()
+            setup: SessionSetup {
+                model,
+                registry,
+                config: AgentConfig {
+                    max_turns: Some(max_turns),
+                    ..AgentConfig::default()
+                },
+                permissions_config: PermissionsConfig::default(),
+                timeouts: Timeouts::default(),
+                prompt_slots: Arc::default(),
+                mcp_handle: None,
+                initial_wd: tmp.path().to_path_buf(),
+                resumed,
+                claim: SessionClaim::acquire(id, &dir).expect("nothing else holds it"),
+                yolo: false,
+                host_prompt: HostPrompt::default(),
+                defaults: SessionDefaults::default(),
+                model_policy: Arc::default(),
+                plugin_rules: Arc::default(),
+                project_config: project::resolve_noninteractive(tmp.path(), TrustMode::Session)
+                    .project_config,
+                local_tools: LocalTools::default(),
+                stop: CancelToken::none(),
             },
-            permissions_config: PermissionsConfig::default(),
-            timeouts: Timeouts::default(),
-            prompt_slots: Arc::default(),
             excluded_tools: Vec::new(),
-            mcp_handle: None,
-            initial_wd: tmp.path().to_path_buf(),
-            resumed,
-            claim: SessionClaim::acquire(id, &dir).expect("nothing else holds it"),
-            yolo: false,
             unattended: true,
-            host_prompt: HostPrompt::default(),
-            defaults: SessionDefaults::default(),
-            model_policy: Arc::default(),
-            plugin_rules: Arc::default(),
-            project_config: project::resolve_noninteractive(tmp.path(), TrustMode::Session)
-                .project_config,
-            local_tools: LocalTools::default(),
             background,
-            stop: CancelToken::none(),
         })
         .await
     }
@@ -2421,10 +2463,10 @@ mod tests {
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
     }
 
-    #[test_case(BackgroundMode::from_wait(None), false ; "zero_timeout")]
+    #[test_case(BackgroundMode::Blocking, false ; "blocking")]
     #[test_case(BackgroundMode::Detached, true ; "detached")]
-    #[test_case(BackgroundMode::from_wait(Some(LONG_WAIT)), true ; "keep_alive")]
-    fn only_a_zero_timeout_publishes_no_seed(background: BackgroundMode, seeded: bool) {
+    #[test_case(BackgroundMode::KeepAlive(LONG_WAIT), true ; "keep_alive")]
+    fn only_blocking_publishes_no_seed(background: BackgroundMode, seeded: bool) {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
 
@@ -2555,5 +2597,13 @@ mod tests {
         release_tx.send(()).unwrap();
         shutdown.await;
         assert!(finished.load(Ordering::SeqCst), "{TASK_DROPPED}");
+    }
+
+    /// A stopped session that never ends must not hold its closer forever.
+    #[tokio::test(start_paused = true)]
+    async fn await_stopped_aborts_a_task_that_outlasts_its_grace() {
+        let task = AbortOnDropHandle::new(tokio::spawn(pending::<SessionEnd>()));
+
+        assert!(await_stopped(task, LONG_WAIT).await.is_none());
     }
 }

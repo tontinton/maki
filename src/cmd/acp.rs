@@ -4,6 +4,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 
 use maki_acp::{AcpParams, ProjectStack, RELAYED_ENV};
+use maki_server::LuaHost;
 
 use crate::bootstrap::{Bootstrap, Mode};
 use crate::cli::Cli;
@@ -34,10 +35,7 @@ pub async fn run(cli: Cli, yolo: bool) -> Result<()> {
             plugin_rules: stack.plugin_host.plugin_rules(),
             trust_policy: Arc::new(stack.config.trust),
             yolo: yolo || stack.config.always_yolo,
-            on_session_end: Some(Arc::new(move |id, reason| {
-                let handle = lua_handle.clone();
-                Box::pin(async move { handle.end_sessions([id], reason).await })
-            })),
+            lua: Some(LuaHost::shared(lua_handle)),
         },
         launch_dir,
         child_env,

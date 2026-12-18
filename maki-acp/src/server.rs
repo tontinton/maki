@@ -20,9 +20,7 @@ use agent_client_protocol_schema::v1::{
 use color_eyre::eyre::Context;
 use futures::future::join_all;
 use maki_agent::command::{CustomCommand, discover_commands};
-use maki_agent::headless::{
-    self, BackgroundMode, InteractiveHandle, InteractiveParams, SessionInput, SessionStop,
-};
+use maki_agent::headless::{SessionInput, SessionSetup};
 use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
 use maki_agent::mcp::{self, McpHandle};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
@@ -32,15 +30,17 @@ use maki_agent::tools::{
 };
 use maki_agent::types::AgentEvent;
 use maki_agent::{
-    AgentInput, AgentMode, CostTally, Envelope, HostPrompt, ImageMediaType, ImageSource,
-    InputSource, McpPromptRef, McpSnapshotReader, RunOrigin, RunTracker, SessionEndReason,
-    SessionEvents,
+    AgentInput, AgentMode, CancelToken, CostTally, Envelope, HostPrompt, ImageMediaType,
+    ImageSource, InputSource, McpPromptRef, McpSnapshotReader, RunOrigin, RunTracker,
+    SessionEndReason,
 };
 use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{MAX_SERVER_NAME_LEN, ModelPolicy, ProjectConfig, TrustConfig};
+use maki_protocol::{Attendance, BackgroundMode, ExcludedTools, Policy, QuestionMode};
 use maki_providers::model::Model;
 use maki_providers::provider::{available_model_specs, fetch_all_models};
 use maki_providers::settle_session;
+use maki_server::{RuntimeEvents, RuntimeParams, SessionRuntime};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, SessionError};
@@ -99,8 +99,7 @@ type PendingState = Arc<Mutex<Pending>>;
 type Sessions = HashMap<SessionId, SessionState>;
 
 struct SessionState {
-    handle: InteractiveHandle,
-    stop: SessionStop,
+    handle: SessionRuntime,
     /// Stopped before a close is answered, so no update for a closed session
     /// and no update of a replaced run reaches the client.
     pump: AbortOnDropHandle<()>,
@@ -688,48 +687,55 @@ async fn start_session(
     // Without form elicitation the question tool would spin forever waiting
     // for a TUI that does not exist, so it is dropped and the model asks in
     // plain text instead.
-    let (excluded_tools, local_tools) = if srv.client_elicits_form {
+    let (questions, local_tools) = if srv.client_elicits_form {
         let tool = question_tool(srv.out_tx.downgrade(), Arc::clone(&pending));
         let map: LocalTools = Arc::new(HashMap::from([(QUESTION_TOOL_NAME.to_owned(), tool)]));
-        (Vec::new(), map)
+        (QuestionMode::Ask, map)
     } else {
-        (vec![QUESTION_TOOL_NAME], LocalTools::default())
+        (QuestionMode::Excluded, LocalTools::default())
     };
     let project_trusted = project_config.is_trusted();
     let permissions_config = maki_config::load_permissions(&project_config);
-    let (session_stop, stop) = SessionStop::new(resumed.id.id());
     let stack = &srv.stack;
-    let (handle, events) = headless::spawn_interactive(InteractiveParams {
-        model: stack.model.clone(),
-        registry: Arc::clone(ToolRegistry::global_arc()),
-        config: stack.config.clone(),
-        permissions_config,
-        timeouts: stack.timeouts,
-        prompt_slots: Arc::clone(&stack.prompt_slots),
-        excluded_tools,
-        mcp_handle: mcp.clone(),
-        initial_wd: cwd.clone(),
-        resumed,
-        claim: claim.clone(),
-        yolo: stack.yolo,
-        unattended: false,
-        host_prompt: settings.host_prompt.clone(),
-        defaults: stack.defaults,
-        model_policy: Arc::clone(&stack.model_policy),
-        plugin_rules: Arc::clone(&stack.plugin_rules),
-        project_config,
-        local_tools,
-        // Results ride the next prompt. The client never asked for a turn,
-        // so nothing wakes one.
-        background: if settings.background {
-            BackgroundMode::Detached
-        } else {
-            BackgroundMode::Blocking
+    let (handle, events) = SessionRuntime::spawn(RuntimeParams {
+        setup: SessionSetup {
+            model: stack.model.clone(),
+            registry: Arc::clone(ToolRegistry::global_arc()),
+            config: stack.config.clone(),
+            permissions_config,
+            timeouts: stack.timeouts,
+            prompt_slots: Arc::clone(&stack.prompt_slots),
+            mcp_handle: mcp.clone(),
+            initial_wd: cwd.clone(),
+            resumed,
+            claim: claim.clone(),
+            yolo: stack.yolo,
+            host_prompt: settings.host_prompt.clone(),
+            defaults: stack.defaults,
+            model_policy: Arc::clone(&stack.model_policy),
+            plugin_rules: Arc::clone(&stack.plugin_rules),
+            project_config,
+            local_tools,
+            // The session's own close stops it.
+            stop: CancelToken::none(),
         },
-        stop,
+        policy: Policy {
+            // Results ride the next prompt. The client never asked for a
+            // turn, so nothing wakes one.
+            background: if settings.background {
+                BackgroundMode::Detached
+            } else {
+                BackgroundMode::Blocking
+            },
+            questions,
+            tools: ExcludedTools::default(),
+        },
+        attendance: Attendance::Interactive,
+        mode: AgentMode::Build,
+        lua: stack.lua.clone(),
     })
     .await;
-    let sid = client_id(&handle.session_id);
+    let sid = client_id(handle.session_id());
     // Before the pump starts, so nothing the new run says lands inside the
     // history the client is still rebuilding.
     for update in replay {
@@ -747,7 +753,6 @@ async fn start_session(
     );
     let state = SessionState {
         handle,
-        stop: session_stop,
         pump: AbortOnDropHandle::new(pump),
         mcp_prompts: mcp
             .as_ref()
@@ -940,21 +945,22 @@ async fn finish_teardowns(srv: &mut Server) {
 
 /// Stops all the client can see before the close is answered: the session is
 /// stopped, the pump stopped, and the prompt answered. The slow rest (the
-/// run winding down, MCP, the `SessionEnd` hook) goes to a task in
+/// run winding down, its `SessionEnd`, MCP) goes to a task in
 /// [`Server::closing`], so every other session keeps being served meanwhile.
 async fn end_session(srv: &mut Server, state: SessionState, reason: SessionEndReason) {
     let SessionState {
         handle,
-        stop,
         pump,
         commands_watch,
         mcp,
         pending,
         ..
     } = state;
-    info!(session_id = %handle.session_id, %reason, "closing ACP session");
-    // Before the hook, so a compaction it requests is refused.
-    stop.stop();
+    info!(session_id = %handle.session_id(), %reason, "closing ACP session");
+    let id = handle.session_id().id();
+    // Stops it before the client hears back, so a compaction requested from
+    // here on is refused.
+    let closing = handle.close(reason);
     // Awaited, since an aborted task may still be inside a poll that sends.
     pump.abort();
     if let Some(watch) = &commands_watch {
@@ -969,16 +975,10 @@ async fn end_session(srv: &mut Server, state: SessionState, reason: SessionEndRe
         let resp = PromptResponse::new(StopReason::Cancelled);
         srv.respond(id, Ok(AgentResponse::PromptResponse(resp)));
     }
-    let id = handle.session_id.id();
-    let on_session_end = srv.stack.on_session_end.clone();
     let teardown = tokio::spawn(async move {
-        if let Some(hook) = on_session_end {
-            hook(id, reason).await;
-        }
-        // Only after the hook, which stops the background work the task may
-        // still wait on, so the track this drops saves the full bill.
-        handle.task.abort();
-        let _ = handle.task.await;
+        // Nothing spends once the session ended for plugins, so dropping the
+        // track saves the full bill.
+        drop(closing.await);
         if let Some(mcp) = mcp {
             mcp.shutdown().await;
         }
@@ -1104,7 +1104,6 @@ fn handle_prompt(
 
     session
         .handle
-        .input_tx
         .send(input)
         .map_err(|_| AcpError::new(-32603, "session ended"))?;
     pending.prompt = Some(id.clone());
@@ -1149,8 +1148,7 @@ async fn handle_set_config(srv: &mut Server, raw: &Value) -> Result<AgentRespons
 
     session
         .handle
-        .model_tx
-        .send(model)
+        .switch_model(model)
         .map_err(|_| AcpError::new(-32603, "session ended"))?;
     session.current_model = spec.clone();
 
@@ -1179,7 +1177,7 @@ fn handle_notification(srv: &Server, method: &str, raw: &Value) {
             // and may be parked on one, and a stale answer is tagged, so
             // whoever waits next drops it.
             Ok(req) => match srv.sessions.get(&req.session_id) {
-                Some(session) => session.handle.canceller.cancel(),
+                Some(session) => session.handle.cancel(),
                 None => warn!(session_id = %req.session_id, "cancel for an unknown session"),
             },
             Err(e) => warn!(error = ?e, "unreadable session/cancel"),
@@ -1220,7 +1218,7 @@ fn handle_incoming_response(srv: &Server, raw: &Value) {
             None,
         ),
     };
-    let _ = answer_tx.unwrap_or(&session.handle.answer_tx).send(answer);
+    let _ = answer_tx.unwrap_or(session.handle.answer_tx()).send(answer);
 }
 
 /// Our asks go out with a numeric id, but JSON-RPC ids are `string | number`
@@ -1290,7 +1288,7 @@ fn image_media_type(mime: &str) -> ImageMediaType {
 
 #[allow(clippy::too_many_arguments)]
 fn start_event_pump(
-    mut events: SessionEvents,
+    mut events: RuntimeEvents,
     sid: SessionId,
     out_tx: UnboundedSender<Value>,
     pending: PendingState,
@@ -1521,7 +1519,7 @@ mod tests {
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use maki_agent::command::{COMPACT_NAME, CommandScope};
-    use maki_agent::headless::SessionEnd;
+    use maki_agent::headless::{self, InteractiveHandle, SessionEnd, SessionTask};
     use maki_agent::mcp::{USAGE_PREFIX, test_support};
     use maki_agent::permissions::{PermissionCheck, PermissionError, PermissionManager};
     use maki_agent::tools::PermissionScopes;
@@ -1548,8 +1546,10 @@ mod tests {
     use tokio::time::timeout;
     use tokio_util::task::AbortOnDropHandle;
 
+    use maki_lua::test_support::{RequestProbe, probed_event_handle};
+    use maki_server::LuaHost;
+
     use super::*;
-    use crate::SessionEndHook;
     use crate::router::test_support::{FakeChild, event_channel, fake_spawner};
 
     const ANSWERED_ID: i64 = 1001;
@@ -1577,7 +1577,7 @@ mod tests {
     const NEXT_TURN_SCOPE: &str = "rm -rf /";
     const NEXT_TURN_TOOL_USE_ID: &str = "toolu_next_turn";
     const STALE_ALLOW: &str = "a stale answer must never allow the next turn's tool";
-    const CLOSE_WAITED: &str = "closing a session must not wait for its background work";
+    const CLOSE_WAITED: &str = "a close must not wait for good on a run that ignores it";
     const SESSION_INSTALLED: &str = "a session is installed";
     const PROMPT_TEXT: &str = "rename foo to bar";
     const UNKNOWN_SESSION_ID: &str = "no-such-session";
@@ -1591,9 +1591,10 @@ mod tests {
     const CLOSE_TAKES_SESSION: &str = "close must take the session";
     const CLOSED_SESSION_SILENT: &str = "no update for a session goes out after its close";
     const CLOSED_ASK_DROPPED: &str = "an answer for a closed session reaches nobody";
-    const HOOK_MARKER: &str = "session_end_hook";
-    const STOPPED_BEFORE_HOOK: &str =
-        "a close must stop the session and refuse compaction before SessionEnd runs";
+    const STOPPED_AT_CLOSE: &str =
+        "a close must stop the session and refuse compaction before it is answered";
+    const ENDED_FOR_PLUGINS: &str = "a closed session ends for plugins";
+    const RUN_WINDS_DOWN: &str = "a close is answered while the run still winds down";
 
     /// Where fixture servers claim their placeholder session. One dir is enough,
     /// since fresh ids never collide and nothing is written under them.
@@ -1799,6 +1800,19 @@ mod tests {
     }
 
     fn fixture_session() -> FixtureSession {
+        fixture(None, ended())
+    }
+
+    /// A fixture session whose end plugins on {lua} hear of.
+    fn fixture_session_heard_by(lua: &LuaHost) -> FixtureSession {
+        fixture(Some(lua), ended())
+    }
+
+    fn ended() -> SessionTask {
+        AbortOnDropHandle::new(tokio::spawn(async { SessionEnd::default() }))
+    }
+
+    fn fixture(lua: Option<&LuaHost>, task: SessionTask) -> FixtureSession {
         let (answer_tx, answer_rx) = unbounded_channel();
         let (input_tx, canceller, inputs) = headless::input_channel();
         let (model_tx, model_rx) = unbounded_channel();
@@ -1819,13 +1833,12 @@ mod tests {
                     .project_config,
                 Arc::default(),
             )),
-            task: AbortOnDropHandle::new(tokio::spawn(async { SessionEnd::default() })),
+            task,
             spend: Arc::default(),
         };
         FixtureSession {
             state: SessionState {
-                stop: SessionStop::new(handle.session_id.id()).0,
-                handle,
+                handle: SessionRuntime::fixture(handle, lua),
                 pump: AbortOnDropHandle::new(tokio::spawn(future::ready(()))),
                 mcp: None,
                 commands: Arc::default(),
@@ -1855,7 +1868,7 @@ mod tests {
             plugin_rules: Arc::default(),
             trust_policy: Arc::default(),
             yolo: false,
-            on_session_end: None,
+            lua: None,
         }
     }
 
@@ -1905,20 +1918,21 @@ mod tests {
     }
 
     fn install(srv: &mut Server, state: SessionState) -> SessionId {
-        let sid = client_id(&state.handle.session_id);
+        let sid = client_id(state.handle.session_id());
         srv.sessions.insert(sid.clone(), state);
         sid
     }
 
-    /// Records every `SessionEnd` the server fires.
-    fn record_session_ends(srv: &mut Server) -> UnboundedReceiver<(MakiId, SessionEndReason)> {
-        let (ended_tx, ended_rx) = unbounded_channel();
-        let hook: SessionEndHook = Arc::new(move |id, reason| {
-            let _ = ended_tx.send((id, reason));
-            Box::pin(future::ready(()))
-        });
-        srv.stack.on_session_end = Some(hook);
-        ended_rx
+    /// A plugin host that records every session ended for it. Nothing
+    /// answers the end, so a test awaiting one runs on paused time and the
+    /// wait for its handlers lapses at once.
+    fn recording_session_ends() -> (LuaHost, RequestProbe) {
+        let (handle, probe) = probed_event_handle();
+        (LuaHost::shared(handle), probe)
+    }
+
+    fn session_ends(probe: &RequestProbe) -> Vec<(MakiId, SessionEndReason)> {
+        iter::from_fn(|| probe.try_recv_end_session()).collect()
     }
 
     fn test_server() -> (Server, UnboundedReceiver<String>, UnboundedReceiver<Value>) {
@@ -2072,8 +2086,8 @@ mod tests {
         let session = only_session(srv);
         let (guard, events) = maki_agent::event_stream();
         let pump = start_event_pump(
-            events,
-            client_id(&session.handle.session_id),
+            events.into(),
+            client_id(session.handle.session_id()),
             srv.out_tx.clone(),
             Arc::clone(&session.pending),
             PathBuf::from(PUMP_CWD),
@@ -2270,7 +2284,7 @@ mod tests {
         let event_tx = guard.sender(0);
         session
             .handle
-            .permissions
+            .permissions()
             .enforce(
                 &ToolKey::native(NEXT_TURN_TOOL),
                 &PermissionScopes::single(NEXT_TURN_SCOPE.to_owned()),
@@ -2291,14 +2305,14 @@ mod tests {
     fn queue_answer(srv: &Server, request_id: &str, answer: PermissionAnswer) {
         only_session(srv)
             .handle
-            .answer_tx
+            .answer_tx()
             .send(TaggedAnswer::new(request_id, answer).encode())
             .unwrap();
     }
 
     fn next_turn_is_allowed(srv: &Server) -> bool {
         matches!(
-            only_session(srv).handle.permissions.check(
+            only_session(srv).handle.permissions().check(
                 &ToolKey::native(NEXT_TURN_TOOL),
                 NEXT_TURN_SCOPE,
                 None
@@ -2773,18 +2787,20 @@ mod tests {
         );
     }
 
-    /// Results ride the next prompt and nothing wakes a turn, so a session
-    /// closed with work out stops it rather than waiting on it. The task that
-    /// never ends stands in for that work.
-    #[tokio::test]
-    async fn shutdown_returns_at_once_with_background_work_out() {
-        let (mut srv, ..) = test_server();
-        let sid = only_sid(&srv);
-        srv.sessions
-            .get_mut(&sid)
-            .expect(SESSION_INSTALLED)
-            .handle
-            .task = AbortOnDropHandle::new(tokio::spawn(future::pending()));
+    /// A close stops the session rather than waiting on its work, and one
+    /// whose run never winds down is aborted once its grace ran out. The task
+    /// that never ends stands in for that run.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_returns_with_a_session_that_ignores_its_stop() {
+        let (mut srv, _out_rx) = empty_server();
+        install(
+            &mut srv,
+            fixture(
+                None,
+                AbortOnDropHandle::new(tokio::spawn(future::pending())),
+            )
+            .state,
+        );
 
         let closed = timeout(
             STDIN_DEADLOCK_TIMEOUT,
@@ -2796,16 +2812,19 @@ mod tests {
         assert!(closed, "{CLOSE_WAITED}");
     }
 
-    #[tokio::test]
-    async fn shutdown_awaits_every_session_end_hook() {
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_ends_every_session_for_plugins() {
         let (mut srv, _out_rx) = empty_server();
-        let mut ended_rx = record_session_ends(&mut srv);
-        let sessions = [fixture_session(), fixture_session()];
+        let (lua, probe) = recording_session_ends();
+        let sessions = [
+            fixture_session_heard_by(&lua),
+            fixture_session_heard_by(&lua),
+        ];
         let mut expected: Vec<_> = sessions
             .iter()
             .map(|fixture| {
                 (
-                    fixture.state.handle.session_id.id(),
+                    fixture.state.handle.session_id().id(),
                     SessionEndReason::Shutdown,
                 )
             })
@@ -2816,7 +2835,7 @@ mod tests {
 
         close_all_sessions(&mut srv, SessionEndReason::Shutdown).await;
 
-        let mut ended: Vec<_> = iter::from_fn(|| ended_rx.try_recv().ok()).collect();
+        let mut ended = session_ends(&probe);
         ended.sort_by_key(|(id, _)| *id);
         expected.sort_by_key(|(id, _)| *id);
         assert_eq!(ended, expected);
@@ -2829,12 +2848,12 @@ mod tests {
 
     /// A reload ends the old run of that session and waits for it to be down
     /// before it reads, while every other open session keeps running.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn reloading_one_of_several_open_sessions_replaces_only_that_one() {
         let (mut srv, _out_rx) = empty_server();
-        let mut ended_rx = record_session_ends(&mut srv);
-        let kept = fixture_session();
-        let reloaded = fixture_session();
+        let (lua, probe) = recording_session_ends();
+        let kept = fixture_session_heard_by(&lua);
+        let reloaded = fixture_session_heard_by(&lua);
         let reloaded_id = reloaded.state.claim.id();
         let kept_sid = install(&mut srv, kept.state);
         install(&mut srv, reloaded.state);
@@ -2843,8 +2862,8 @@ mod tests {
 
         assert_eq!(claim.map(|claim| claim.id()), Some(reloaded_id));
         assert_eq!(
-            ended_rx.try_recv().ok(),
-            Some((reloaded_id, SessionEndReason::Replaced))
+            session_ends(&probe),
+            [(reloaded_id, SessionEndReason::Replaced)]
         );
         assert!(srv.closing.is_empty());
         assert_eq!(
@@ -3043,13 +3062,13 @@ mod tests {
 
     /// `session/close` counts as a cancel: the prompt still running there is
     /// answered before the close is, and only that session ends.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn session_close_ends_only_the_session_it_names() {
         let (mut srv, mut out_rx) = empty_server();
-        let mut ended_rx = record_session_ends(&mut srv);
-        let kept = fixture_session();
-        let closed = fixture_session();
-        let closed_id = closed.state.handle.session_id.id();
+        let (lua, probe) = recording_session_ends();
+        let kept = fixture_session_heard_by(&lua);
+        let closed = fixture_session_heard_by(&lua);
+        let closed_id = closed.state.handle.session_id().id();
         let kept_sid = install(&mut srv, kept.state);
         let closed_sid = install(&mut srv, closed.state);
         srv.sessions[&closed_sid].pending.lock().unwrap().prompt =
@@ -3065,8 +3084,9 @@ mod tests {
         assert_eq!(wire[1]["id"], REQUEST_ID);
         assert!(wire[1]["result"].is_object(), "{wire:?}");
         assert_eq!(
-            ended_rx.try_recv().ok(),
-            Some((closed_id, SessionEndReason::Delete))
+            session_ends(&probe),
+            [(closed_id, SessionEndReason::Delete)],
+            "{ENDED_FOR_PLUGINS}"
         );
         assert_eq!(
             srv.sessions.keys().collect::<Vec<_>>(),
@@ -3075,62 +3095,80 @@ mod tests {
         );
     }
 
-    /// The hook can take seconds, so a prompt left for it to answer would
-    /// leave the client's turn spinning that long after the user closed it.
-    #[tokio::test]
-    async fn close_answers_the_running_prompt_before_the_hook_runs() {
-        let (mut srv, mut out_rx) = empty_server();
-        let sid = install(&mut srv, fixture_session().state);
-        srv.sessions[&sid].pending.lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
-        let out_tx = srv.out_tx.clone();
-        srv.stack.on_session_end = Some(Arc::new(move |_, _| {
-            let _ = out_tx.send(Value::from(HOOK_MARKER));
-            Box::pin(future::ready(()))
-        }));
-
-        close_by_request(&mut srv, &sid).await;
-        finish_teardowns(&mut srv).await;
-
-        let wire = drain(&mut out_rx);
-        let answered_at = wire.iter().position(|msg| {
-            msg["id"] == PROMPT_ID && msg["result"]["stopReason"] == STOP_CANCELLED
-        });
-        let hook_at = wire.iter().position(|msg| *msg == HOOK_MARKER);
-        assert!(
-            matches!((answered_at, hook_at), (Some(answered), Some(hook)) if answered < hook),
-            "{wire:?}"
-        );
+    /// A fixture session whose run never winds down, so its close is
+    /// answered while the session still waits on it.
+    fn winding_down(lua: &LuaHost) -> FixtureSession {
+        fixture(
+            Some(lua),
+            AbortOnDropHandle::new(tokio::spawn(future::pending())),
+        )
     }
 
-    /// A close stops the session before `SessionEnd` runs: its run is
-    /// cancelled, and a compaction the hook requests is refused rather than
-    /// started on a live mailbox.
+    /// The run can take seconds to wind down, and the client's turn must not
+    /// spin that long after the user closed it. So the close answers the
+    /// running prompt and stops the session first. A compaction a
+    /// `SessionEnd` handler requests is then refused rather than started on a
+    /// live mailbox.
     #[tokio::test]
-    async fn close_stops_the_session_before_session_end_runs() {
-        let (mut srv, _out_rx) = empty_server();
-        let mut fixture = fixture_session();
-        let id = fixture.state.handle.session_id.id();
-        let (stop, stopped) = SessionStop::new(id);
-        fixture.state.stop = stop;
+    async fn close_answers_and_stops_the_session_before_its_run_winds_down() {
+        let (mut srv, mut out_rx) = empty_server();
+        let (lua, probe) = recording_session_ends();
+        let fixture = winding_down(&lua);
+        let id = fixture.state.handle.session_id().id();
         let _mailbox = SessionMailbox::register(id);
         let sid = install(&mut srv, fixture.state);
-        let (seen_tx, mut seen_rx) = unbounded_channel();
-        srv.stack.on_session_end = Some(Arc::new(move |id, _| {
-            let refused = matches!(
-                SessionMailbox::request_compact(id, None),
-                Err(MailboxError::Session(_))
-            );
-            let _ = seen_tx.send((stopped.is_cancelled(), refused));
-            Box::pin(future::ready(()))
-        }));
+        srv.sessions[&sid].pending.lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
 
         close_by_request(&mut srv, &sid).await;
+
+        let wire = drain(&mut out_rx);
+        assert!(
+            wire.iter().any(|msg| {
+                msg["id"] == PROMPT_ID && msg["result"]["stopReason"] == STOP_CANCELLED
+            }),
+            "{wire:?}"
+        );
+        assert!(
+            matches!(
+                SessionMailbox::request_compact(id, None),
+                Err(MailboxError::Session(_))
+            ),
+            "{STOPPED_AT_CLOSE}"
+        );
+        assert!(session_ends(&probe).is_empty(), "{RUN_WINDS_DOWN}");
+    }
+
+    /// ACP's own wiring: a session it opens reports to the server's plugin
+    /// host, and closing it ends it there.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_opened_here_ends_for_plugins_when_closed() {
+        let (mut srv, _out_rx) = empty_server();
+        let (lua, probe) = recording_session_ends();
+        srv.stack.lua = Some(lua);
+        let tmp = TempDir::new().unwrap();
+        let settings = settings(StateDir::from_path(tmp.path().to_path_buf()));
+        let claim = SessionClaim::fresh(&settings.storage);
+        let id = claim.id();
+        let sid = start_session(
+            &mut srv,
+            &settings,
+            tmp.path().to_path_buf(),
+            Resumed::empty(SessionRef::from(id)),
+            claim,
+            None,
+            project::resolve_noninteractive(tmp.path(), TrustMode::Session).project_config,
+            None,
+            Vec::new(),
+        )
+        .await;
+
+        close_session(&mut srv, &sid, SessionEndReason::Delete).await;
         finish_teardowns(&mut srv).await;
 
         assert_eq!(
-            seen_rx.try_recv().ok(),
-            Some((true, true)),
-            "{STOPPED_BEFORE_HOOK}"
+            session_ends(&probe),
+            [(id, SessionEndReason::Delete)],
+            "{ENDED_FOR_PLUGINS}"
         );
     }
 
@@ -3142,7 +3180,7 @@ mod tests {
         let sid = install(&mut srv, fixture_session().state);
         let (guard, events) = maki_agent::event_stream();
         let pump = start_event_pump(
-            events,
+            events.into(),
             sid.clone(),
             srv.out_tx.clone(),
             Arc::clone(&srv.sessions[&sid].pending),

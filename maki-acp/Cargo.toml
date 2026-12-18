@@ -8,7 +8,9 @@ license.workspace = true
 maki-agent = { workspace = true }
 maki-config = { workspace = true }
 maki-otel = { workspace = true }
+maki-protocol = { workspace = true }
 maki-providers = { workspace = true }
+maki-server = { workspace = true }
 maki-storage = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 jiff = { workspace = true }
@@ -22,6 +24,8 @@ color-eyre = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+maki-lua = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use maki_agent::session::{SessionHeader, StoredSession};
 use maki_agent::{AgentEvent, Envelope};
 use maki_providers::{TokenUsage, add_cost};
-use maki_storage::id::MakiId;
+use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::StoredMode;
 use serde::Serialize;
 
@@ -119,12 +119,15 @@ pub struct SessionQueueSnapshot {
     pub count: usize,
 }
 
-/// What a headless driver knows about its session before it runs.
+/// What a headless host knows about a session before it runs.
 pub struct HeadlessMeta {
-    pub id: String,
+    pub id: SessionRef,
     pub cwd: String,
     /// Model spec (`provider/id`).
     pub model: String,
+    /// Whether an id-less read from outside the session's tool calls and
+    /// event handlers means it: only for a host that runs this one session.
+    pub focused: bool,
 }
 
 #[derive(Default)]
@@ -143,9 +146,9 @@ fn lock(totals: &Mutex<Totals>) -> MutexGuard<'_, Totals> {
     totals.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Backs `maki.session.read` for the single session headless drivers
-/// (`maki -p`, sdk mode). The driver writes while the Lua thread reads, hence
-/// the lock, though the two rarely meet.
+/// Backs `maki.session.read` for one session a headless host runs: the one of
+/// `maki -p` or sdk mode, or each of the sessions ACP runs. The host writes
+/// while the Lua thread reads, hence the lock, though the two rarely meet.
 #[derive(Clone, Default)]
 pub struct HeadlessSnapshot(Arc<Mutex<Totals>>);
 
@@ -198,12 +201,12 @@ impl HeadlessSnapshot {
         }
     }
 
-    /// Install as the provider `maki.session.read` answers from. `mode`
-    /// is a callback because sdk mode can flip between build and plan
-    /// mid-run.
+    /// Install as what `maki.session.read` answers for the session with, until
+    /// the session ends. `mode` is a callback because sdk mode and ACP can
+    /// flip between build and plan mid-run.
     ///
-    /// There is no stored session and no rename path under either driver,
-    /// so `title` stays nil rather than echoing the id back as a fake one.
+    /// No headless host has a rename path, so `title` stays nil rather than
+    /// echoing the id back as a fake one.
     pub fn install(
         &self,
         handle: &EventHandle,
@@ -211,17 +214,12 @@ impl HeadlessSnapshot {
         mode: impl Fn() -> &'static str + Send + Sync + 'static,
     ) {
         let totals = Arc::clone(&self.0);
-        handle.install_session_snapshot(Box::new(move |id| {
-            // One session here, so any other id names a tab that is not ours.
-            if let Some(want) = id
-                && want != meta.id
-            {
-                return Err(format!("session {want} not live"));
-            }
+        let (session, focused) = (meta.id.id(), meta.focused);
+        let provider = Box::new(move || {
             let mode = mode();
             let totals = lock(&totals);
             serde_json::to_value(SessionSnapshot {
-                id: meta.id.clone(),
+                id: meta.id.to_string(),
                 cwd: meta.cwd.clone(),
                 title: None,
                 model: meta.model.clone(),
@@ -233,7 +231,7 @@ impl HeadlessSnapshot {
                 } else {
                     STATUS_IDLE
                 },
-                focused: true,
+                focused: meta.focused,
                 updated_at: maki_storage::now_epoch(),
                 queue: None,
                 usage: totals.usage,
@@ -242,7 +240,8 @@ impl HeadlessSnapshot {
                 cost: totals.cost,
             })
             .map_err(|e| e.to_string())
-        }));
+        });
+        handle.install_session_snapshot(session, provider, focused);
     }
 }
 

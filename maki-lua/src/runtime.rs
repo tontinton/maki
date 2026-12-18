@@ -65,6 +65,7 @@ use crate::api::plan::{
     PlanRowHandlers, RowHandler, RowOwners, clear_plugin_rows, clear_session_rows,
     install_row_handlers, row_handler_opts, rows_from_table, rows_to_table,
 };
+use crate::api::session::{SessionSnapshotFn, SessionSnapshots};
 use crate::api::slot::{
     ChainPolicy, LayerCost, LayeredTools, Observer, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
     PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
@@ -448,10 +449,13 @@ pub enum Request {
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
     WarmJit,
-    /// Install a `SessionSnapshotSlot` on the Lua thread. Headless drivers send
-    /// one so `maki.session.read` works without a UI to ask.
+    /// Registers what `maki.session.read` answers for {session} until it
+    /// ends. Headless hosts send one per session, so reads work without a UI
+    /// to ask.
     InstallSessionSnapshot {
-        provider: crate::api::session::SessionSnapshotFn,
+        session: MakiId,
+        provider: SessionSnapshotFn,
+        focused: bool,
     },
     /// Takes the package operations Lua recorded, leaving the queue empty.
     TakePackOps {
@@ -614,6 +618,8 @@ pub enum Request {
         data: Value,
         /// A `TurnComplete` reply, which only the Lua thread can shape.
         message: Option<Message>,
+        /// The session the event is about, which its handlers run on behalf of.
+        session: Option<MakiId>,
     },
     EndSession(EndSession),
     /// Answered once every hook fired before it has been dispatched.
@@ -657,13 +663,21 @@ pub enum Request {
 /// from serving anything else, including the priority lane. One consumer
 /// keeps them in the order the host fired them.
 enum HostHook {
-    Autocmd {
-        event: String,
-        data: Value,
-        message: Option<Box<Message>>,
+    Autocmd(Box<HostAutocmd>),
+    EndSession {
+        end: EndSession,
+        /// The snapshot install the end was requested under, removed once
+        /// the `SessionEnd` handlers ran.
+        snapshot: Option<u64>,
     },
-    EndSession(EndSession),
     Flush(oneshot::Sender<()>),
+}
+
+struct HostAutocmd {
+    event: String,
+    data: Value,
+    message: Option<Message>,
+    session: Option<MakiId>,
 }
 
 /// Reap session-owned jobs and fire `SessionEnd`.
@@ -869,8 +883,9 @@ pub(crate) struct Lineage {
     /// Slash-command hops that led to this task, so `maki.api.run_command`
     /// can refuse a chain that never ends. A keybind or tool starts at 0.
     pub(crate) command_depth: u8,
-    /// The session whose tool call this task serves. Its windows go to that
-    /// session's tab, which is not always the one on screen.
+    /// The session whose tool call or host event this task serves. Its
+    /// windows go to that session's tab, which is not always the one on
+    /// screen, and an id-less `maki.session.read` answers for it.
     pub(crate) session: Option<MakiId>,
 }
 
@@ -2492,7 +2507,19 @@ impl<F: Future> Future for Narrowed<F> {
 ///
 /// [detached]: TaskScope::detached
 pub(crate) async fn run_detached<F: Future>(lua: &Lua, fut: F) -> F::Output {
-    run_scoped(lua, TaskScope::detached(lua), fut).await
+    run_on_behalf_of(lua, None, fut).await
+}
+
+/// [`run_detached`] for a callback the host fires for {session}, so an id-less
+/// `maki.session` call in it, or a task it queues, answers for that session.
+pub(crate) async fn run_on_behalf_of<F: Future>(
+    lua: &Lua,
+    session: Option<MakiId>,
+    fut: F,
+) -> F::Output {
+    let scope = TaskScope::detached(lua);
+    lock_cell(scope.handle()).lineage.session = session;
+    run_scoped(lua, scope, fut).await
 }
 
 /// The priority lane, reachable from off the Lua thread.
@@ -2631,20 +2658,21 @@ fn collect_turn_garbage(lua: &Lua) {
 
 async fn run_host_hook(lua: &Lua, hook: HostHook) {
     match hook {
-        HostHook::Autocmd {
-            event,
-            data,
-            message,
-        } => {
+        HostHook::Autocmd(autocmd) => {
+            let HostAutocmd {
+                event,
+                data,
+                message,
+                session,
+            } = *autocmd;
             let data = json_to_lua(lua, &data).unwrap_or(LuaValue::Nil);
             let is_turn_end = event == TURN_END_EVENT;
-            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message.map(|m| *m))
-                .await;
+            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message, session).await;
             if is_turn_end {
                 collect_turn_garbage(lua);
             }
         }
-        HostHook::EndSession(end) => {
+        HostHook::EndSession { end, snapshot } => {
             // Measured at dispatch, not when the request was queued, so a
             // handler is told what is left rather than what was promised.
             let deadline_ms = end
@@ -2660,8 +2688,20 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             };
             let data =
                 json_to_lua(lua, &event.payload(Some(&end.session))).unwrap_or(LuaValue::Nil);
-            crate::api::autocmd::dispatch(lua.clone(), event.name().to_owned(), None, data, None)
-                .await;
+            crate::api::autocmd::dispatch(
+                lua.clone(),
+                event.name().to_owned(),
+                None,
+                data,
+                None,
+                Some(end.session),
+            )
+            .await;
+            if let (Some(install), Some(mut hosted)) =
+                (snapshot, lua.app_data_mut::<SessionSnapshots>())
+            {
+                hosted.remove(end.session, install);
+            }
             with_jobs(lua, |store| store.kill_session(lua, end.session));
             BackgroundTasks::of(lua).end_session(end.session);
             // Nothing can pick from this session's plan form again.
@@ -6074,10 +6114,11 @@ pub fn spawn(
                     match msg {
                         Request::Shutdown => break,
                         Request::WarmJit => codegen_armed = true,
-                        Request::InstallSessionSnapshot { provider } => {
-                            rt.lua
-                                .set_app_data(crate::api::session::SessionSnapshotSlot(provider));
-                        }
+                        Request::InstallSessionSnapshot {
+                            session,
+                            provider,
+                            focused,
+                        } => SessionSnapshots::install_on(&rt.lua, session, provider, focused),
                         Request::LoadSource {
                             name,
                             chunks,
@@ -6372,15 +6413,24 @@ pub fn spawn(
                             event,
                             data,
                             message,
+                            session,
                         } => {
-                            let _ = hook_tx.send(HostHook::Autocmd {
+                            let _ = hook_tx.send(HostHook::Autocmd(Box::new(HostAutocmd {
                                 event,
                                 data,
-                                message: message.map(Box::new),
-                            });
+                                message,
+                                session,
+                            })));
                         }
                         Request::EndSession(end) => {
-                            let _ = hook_tx.send(HostHook::EndSession(end));
+                            // Read here, in order with the installs, so a
+                            // session reopened before this end is handled
+                            // keeps its own.
+                            let snapshot = rt
+                                .lua
+                                .app_data_ref::<SessionSnapshots>()
+                                .and_then(|hosted| hosted.install_of(end.session));
+                            let _ = hook_tx.send(HostHook::EndSession { end, snapshot });
                         }
                         Request::FlushHostHooks(reply) => {
                             let _ = hook_tx.send(HostHook::Flush(reply));

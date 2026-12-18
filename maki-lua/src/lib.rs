@@ -301,6 +301,7 @@ pub mod test_support {
             event: event.to_owned(),
             data,
             message: None,
+            session: None,
         });
     }
 

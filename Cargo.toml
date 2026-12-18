@@ -24,6 +24,8 @@ maki-providers = { workspace = true }
 maki-storage = { workspace = true }
 maki-lua = { workspace = true }
 maki-otel = { workspace = true }
+maki-protocol = { workspace = true }
+maki-server = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
 serde = { workspace = true }

@@ -504,11 +504,11 @@ pub enum SessionRequest {
     List,
     Live,
     Current,
-    /// UI-mode fallback for `maki.session.read` when no snapshot slot is
-    /// installed — the UI resolves the id and returns a `session_snapshot_json`
-    /// payload, or [`crate::SessionSnapshot::stored`] for an id no tab has
-    /// open. Headless drivers install a `SessionSnapshotSlot` instead so
-    /// `read` doesn't need a UI.
+    /// UI-mode fallback for `maki.session.read` when no headless host answers
+    /// for the session — the UI resolves the id and returns a
+    /// `session_snapshot_json` payload, or [`crate::SessionSnapshot::stored`]
+    /// for an id no tab has open. Headless hosts register each session they
+    /// run instead, so `read` doesn't need a UI.
     Read {
         id: Option<String>,
     },

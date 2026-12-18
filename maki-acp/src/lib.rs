@@ -12,19 +12,15 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
 use maki_agent::permissions::PluginRuleStore;
 use maki_agent::prompt::ResolvedPrompts;
-use maki_agent::{AgentConfig, CancelToken, HostPrompt, SessionEndReason};
+use maki_agent::{AgentConfig, CancelToken, HostPrompt};
 use maki_config::project::TrustMode;
 use maki_config::{ModelPolicy, SessionDefaults, TrustConfig};
 use maki_providers::Timeouts;
 use maki_providers::model::Model;
+use maki_server::LuaHost;
 use maki_storage::StateDir;
-use maki_storage::id::MakiId;
-
-pub type SessionEndHook =
-    Arc<dyn Fn(MakiId, SessionEndReason) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// What the launch folder's plugin host, `init.lua` and model give every
 /// session this process runs.
@@ -42,10 +38,10 @@ pub struct ProjectStack {
     /// so this is the only yes a cwd with no stored decision can get.
     pub trust_policy: Arc<TrustConfig>,
     pub yolo: bool,
-    /// Called with the reason when an ACP session is replaced or the server
-    /// exits. The hook answers with a future so its wait rides the executor
-    /// instead of holding stdin for the whole `SessionEnd` grace period.
-    pub on_session_end: Option<SessionEndHook>,
+    /// The plugin host that hears every session's events, and its end when
+    /// it closes, is replaced or the server exits. `None` runs sessions that
+    /// no plugin hears of.
+    pub lua: Option<LuaHost>,
 }
 
 pub struct AcpParams {

@@ -3495,3 +3495,59 @@ fn slot_reload_semantics() {
         "surviving filler re-attaches after owner reload"
     );
 }
+
+const HOSTED: &str = "hosted";
+const GONE: &str = "gone";
+
+/// Several sessions share one host, as under ACP, and none is focused: a
+/// handler's id-less read answers for the session its event is about, and a
+/// session that ended answers from its host no more.
+#[tokio::test]
+async fn a_handler_reads_the_session_its_event_is_about() {
+    let (reg, mut host) = host();
+    // No UI either, so an ended session falls back to what is stored.
+    drop(host.take_ui_action_rx());
+    let reader = format!(
+        r#"
+local log = {{}}
+maki.api.create_autocmd("TurnComplete", {{ callback = function(ev)
+    local s = maki.session.read()
+    log[#log + 1] = (s and s.id == ev.data.session_id) and "{HOSTED}" or "{GONE}"
+end }})
+{}
+"#,
+        probe_tool("read_log", "return table.concat(log, \";\")")
+    );
+    load(&host, "reader", &reader);
+    let handle = host.event_handle();
+    let sessions = [MakiId::generate(), MakiId::generate()];
+    for session in sessions {
+        let snapshot = serde_json::json!({ "id": session.to_string() });
+        handle.install_session_snapshot(session, Box::new(move || Ok(snapshot.clone())), false);
+    }
+    let reply = Message::user(PAYLOAD_VALUE.into());
+    let turn = |session: &MakiId| {
+        handle.fire(
+            Some(session),
+            HostEvent::TurnComplete {
+                message: &reply,
+                context_size: None,
+                context_window: 0,
+                id: None,
+            },
+        );
+    };
+
+    turn(&sessions[0]);
+    turn(&sessions[1]);
+    handle
+        .end_sessions([sessions[0]], SessionEndReason::Delete)
+        .await;
+    turn(&sessions[0]);
+    handle.dispatched().await;
+
+    assert_eq!(
+        run_tool(&reg, "read_log").await,
+        [HOSTED, HOSTED, GONE].join(";")
+    );
+}

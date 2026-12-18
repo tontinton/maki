@@ -24,6 +24,7 @@ use tokio::time::{timeout, timeout_at};
 use crate::agent_autocmd::HostEvent;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
+use crate::api::session::SessionSnapshotFn;
 use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
 use crate::api::ui::marks::InputRulesReader;
 use crate::api::util::command::{
@@ -41,7 +42,7 @@ use crate::runtime::{
     MoveRequest, Request, RestoreItem,
 };
 use maki_agent::prompt::ResolvedPrompts;
-use maki_storage::id::MakiId;
+use maki_storage::id::{MakiId, SessionRef};
 
 /// How long teardown waits on Lua handlers and the Lua thread, so a hung
 /// handler cannot keep maki from exiting.
@@ -1294,21 +1295,37 @@ impl EventHandle {
 
     /// The one way host code fires an event, so every field it sends is one
     /// [`HostEventKind::fields`](crate::agent_autocmd::HostEventKind::fields)
-    /// classifies. {session_id} is the session the event is about.
+    /// classifies. {session_id} is the session the event is about, and its
+    /// handlers run on its behalf.
     pub fn fire(&self, session_id: Option<&dyn Display>, event: HostEvent<'_>) {
         let _ = self.tx.send(Request::FireAutocmd {
             event: event.name().to_owned(),
             data: event.payload(session_id),
             message: event.lua_message().cloned(),
+            // Parsed as a ref, so a legacy hex id names its session too.
+            session: session_id
+                .and_then(|id| id.to_string().parse::<SessionRef>().ok())
+                .map(|session| session.id()),
         });
     }
 
-    /// Headless drivers install their own provider so `maki.session.read` has
-    /// something to answer with instead of "no interactive UI attached". The UI
-    /// leaves the slot empty and answers through its event loop, which owns the
-    /// live session runtimes.
-    pub fn install_session_snapshot(&self, provider: crate::api::session::SessionSnapshotFn) {
-        let _ = self.tx.send(Request::InstallSessionSnapshot { provider });
+    /// Headless hosts register each session they run, so `maki.session.read`
+    /// has something to answer with instead of "no interactive UI attached".
+    /// The registration lasts until the session's `SessionEnd` handlers ran.
+    /// {focused} answers an id-less read from outside any session's callbacks,
+    /// so only a host that runs one session sets it. The UI registers nothing
+    /// and answers through its event loop, which owns the live runtimes.
+    pub fn install_session_snapshot(
+        &self,
+        session: MakiId,
+        provider: SessionSnapshotFn,
+        focused: bool,
+    ) {
+        let _ = self.tx.send(Request::InstallSessionSnapshot {
+            session,
+            provider,
+            focused,
+        });
     }
 
     /// Queue the kill of session-owned jobs and the `SessionEnd` dispatch,
@@ -1468,9 +1485,9 @@ mod tests {
         }
     }
 
-    /// The session snapshot slot is the one Rust value a test can hand the
+    /// A session snapshot provider is the one Rust value a test can hand the
     /// VM, and it drops with the VM. Loading the builtins is a round trip on
-    /// the lane the slot request takes, so the slot is set before the
+    /// the lane the install request takes, so it is installed before the
     /// priority-lane `Shutdown`; it also checks that no bundled plugin keeps
     /// the VM open past the host.
     #[test]
@@ -1478,11 +1495,14 @@ mod tests {
         let (seen_tx, seen_rx) = sync_channel(1);
         let probe = RuntimeProbe(seen_tx);
         let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        host.event_handle()
-            .install_session_snapshot(Box::new(move |_| {
+        host.event_handle().install_session_snapshot(
+            MakiId::generate(),
+            Box::new(move || {
                 let _ = &probe;
                 Ok(serde_json::Value::Null)
-            }));
+            }),
+            true,
+        );
         host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
             .unwrap();
 

@@ -16,19 +16,20 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
-use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveParams};
+use maki_agent::headless::SessionSetup;
 use maki_agent::permissions::PluginRuleStore;
 use maki_agent::session::Resumed;
-use maki_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
+use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, HostPrompt, ImageSource,
     InputSource, PermissionsConfig, RunOrigin, RunTracker, SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
-use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
 use maki_lua::{EventHandle, SessionEndReason};
+use maki_protocol::{Attendance, ExcludedTools, Policy, QuestionMode};
 use maki_providers::TokenUsage;
 use maki_providers::model::Model;
+use maki_server::{LuaHost, RuntimeEvents, RuntimeParams, SessionRuntime, background_after_input};
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
 use serde::Serialize;
@@ -435,51 +436,49 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         eprintln!("MCP config error: {mcp_config_errors}");
     }
 
-    let (handle, mut events) = headless::spawn_interactive(InteractiveParams {
-        model: model.clone(),
-        registry: Arc::clone(ToolRegistry::global_arc()),
-        config,
-        permissions_config,
-        timeouts,
-        prompt_slots: Arc::new(prompt_slots),
-        excluded_tools: vec![QUESTION_TOOL_NAME],
-        mcp_handle,
-        initial_wd,
-        resumed,
-        claim,
-        yolo: false,
-        unattended: true,
-        host_prompt,
-        defaults,
-        model_policy,
-        plugin_rules,
-        project_config,
-        local_tools: Default::default(),
-        background: BackgroundMode::from_wait(background_wait),
-        stop: interrupt.stop(),
+    let (mut runtime, events) = SessionRuntime::spawn(RuntimeParams {
+        setup: SessionSetup {
+            model: model.clone(),
+            registry: Arc::clone(ToolRegistry::global_arc()),
+            config,
+            permissions_config,
+            timeouts,
+            prompt_slots: Arc::new(prompt_slots),
+            mcp_handle,
+            initial_wd,
+            resumed,
+            claim,
+            yolo: false,
+            host_prompt,
+            defaults,
+            model_policy,
+            plugin_rules,
+            project_config,
+            local_tools: Default::default(),
+            stop: interrupt.stop(),
+        },
+        policy: Policy {
+            background: background_after_input(background_wait),
+            questions: QuestionMode::Excluded,
+            tools: ExcludedTools::default(),
+        },
+        attendance: Attendance::Unattended,
+        // `maki -p` sends its one prompt in build mode and never switches.
+        mode: AgentMode::Build,
+        lua: Some(LuaHost::sole(lua_handle)),
     })
     .await;
 
-    let InteractiveHandle {
-        tool_names,
-        input_tx,
-        session_id,
-        task,
-        spend,
-        ..
-    } = handle;
-    // One prompt, and the input ends once its run did and the handlers of
-    // that ending ran, so a compaction a `TurnEnd` handler requests still
-    // runs. A session that never connected has already said why on the
-    // event stream.
-    let _ = input_tx.send(AgentInput::from_defaults(
+    let session_id = runtime.session_id().clone();
+    // A session that never connected has already said why on the event
+    // stream.
+    let _ = runtime.send(AgentInput::from_defaults(
         prompt,
         AgentMode::Build,
         images,
         defaults,
         InputSource::Headless,
     ));
-    let mut input_tx = Some(input_tx);
     let start = Instant::now();
 
     let mut out = match format {
@@ -494,7 +493,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
             subtype: "init",
             cwd: &cwd,
             session_id: &session_id,
-            tools: &tool_names,
+            tools: runtime.tool_names(),
             model: &model.id,
         })?,
         // Text mode never says which session it wrote, and a later `-r`
@@ -502,45 +501,19 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         None => eprintln!("{SESSION_LINE_PREFIX}{session_id}"),
     }
 
-    let snapshot = HeadlessSnapshot::default();
-    snapshot.install(
-        &lua_handle,
-        HeadlessMeta {
-            id: session_id.to_string(),
-            cwd: cwd.clone(),
-            model: model.spec(),
-        },
-        // `maki -p` sends its one prompt in build mode and never switches.
-        || MODE_BUILD,
-    );
-
-    let mut printer = Printer {
+    let printer = Printer {
         totals: Totals::default(),
         // The stream shows Maki's own tool names, so a task message does too.
         tasks: SubagentTasks::new(|name| name),
         out,
         session_id: &session_id,
     };
-    let mut runs = RunTracker::default();
-    while let Some(envelope) = events.next().await {
-        // Folded in first, so a plugin handling `TurnEnd` finds the finished
-        // totals when it calls `maki.session.read()`.
-        snapshot.observe(&envelope);
-        let origin = runs.observe(&envelope);
-        maki_lua::agent_autocmd::dispatch(&lua_handle, &session_id, &envelope, origin);
-        if envelope.answered_input(origin).is_some() {
-            lua_handle.dispatched().await;
-            input_tx = None;
-        }
-        if !printer.print(&envelope, origin)? {
-            break;
-        }
-    }
-    drop(input_tx);
-    let track = headless::await_shutdown(task).await;
-    lua_handle
-        .end_sessions([session_id.id()], SessionEndReason::Completed)
-        .await;
+    // The printer may stop early, at an error. The session still runs to its
+    // end, since the runtime reads the events itself.
+    let ((), printer) = tokio::join!(runtime.end_input(), print_stream(events, printer));
+    let printer = printer?;
+    let spend = Arc::clone(runtime.spend());
+    let track = runtime.shut_down(SessionEndReason::Completed).await;
     let Printer {
         totals,
         mut tasks,
@@ -597,6 +570,20 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     }
 
     Ok(interrupt)
+}
+
+/// Hands the printer back once the stream ended or the invocation failed.
+async fn print_stream<'a>(
+    mut events: RuntimeEvents,
+    mut printer: Printer<'a>,
+) -> Result<Printer<'a>> {
+    let mut runs = RunTracker::default();
+    while let Some(envelope) = events.next().await {
+        if !printer.print(&envelope, runs.observe(&envelope))? {
+            break;
+        }
+    }
+    Ok(printer)
 }
 
 /// Nothing reached the model, so the reason is the only answer there is. A

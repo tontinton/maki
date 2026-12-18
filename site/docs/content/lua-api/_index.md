@@ -5473,7 +5473,8 @@ Without a UI, most functions return `nil, "no interactive UI attached"`.
 `current`, `read`, `export`, `messages`, `windows`, `subagents`,
 `notify` and `new` without `prompt` or `focus` still work. ACP has no
 focused session, so there `current` fails and the read functions need
-`session`. Hook and event payloads carry it as `session_id`.
+`session`. Only `read` can leave it out, inside a tool call or event
+handler. Hook and event payloads carry it as `session_id`.
 
 ---
 
@@ -5547,8 +5548,13 @@ maki.session.read({opts?})
 ```
 
 One-call snapshot of a session: queue, usage, context, cost, mode, and
-status. Reads the focused session, or the one you name in `session`: a
-background tab, or a stored session nothing has open.
+status.
+
+Name a session in `session` to read any one, live or stored. Without it, a
+tool call or event handler reads the session it runs for. Anywhere else it
+reads the focused tab, or the one session `maki -p` and SDK mode run. ACP
+has no focused session, so there a read outside a tool call or event
+handler needs `session`.
 
 Metadata only, so it needs no permission. Not to be confused with the
 `session_read` permission, which guards transcript content
@@ -5580,7 +5586,7 @@ session's own, since a subagent runs its own window. There is no
 
 **Parameters:**
 
-- `{opts?}` (`table?`) `session` (string?) Session id, live or stored. Defaults to the focused one.
+- `{opts?}` (`table?`) `session` (string?) Session id, live or stored. Defaults to the session your code runs for.
 
 **Returns:** (`table|nil`, `string|nil`) Snapshot table, or nil and an error.
 
