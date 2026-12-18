@@ -337,6 +337,18 @@ impl CatalogMeta {
             ..Default::default()
         }
     }
+
+    pub(crate) fn stream_model(&self, model: &Model, id: &str) -> Model {
+        Model {
+            id: id.to_owned(),
+            // The turn budget the agent set rides along in `..model`, and
+            // [`Model::output_tokens`] clamps it to this cap on read, so
+            // reporting what the endpoint accepts is all this has to do.
+            max_output_tokens: Some(self.max_output()),
+            context_window: self.context_window(),
+            ..model.clone()
+        }
+    }
 }
 
 pub(crate) struct CatalogData {
@@ -952,19 +964,10 @@ impl Provider for CatalogProvider {
                         model.id, self.data.slug
                     ),
                 })?;
-            let stream_model = Model {
-                id: model.id.clone(),
-                // The turn budget the agent set rides along in `..model`, and
-                // [`Model::output_tokens`] clamps it to this cap on read, so
-                // reporting what the endpoint accepts is all this has to do.
-                max_output_tokens: Some(meta.max_output()),
-                context_window: meta.context_window(),
-                ..model.clone()
-            };
             self.transport
                 .stream(
                     self.data.api_format,
-                    &stream_model,
+                    &meta.stream_model(model, &model.id),
                     messages,
                     system,
                     tools,

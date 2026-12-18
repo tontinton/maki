@@ -304,19 +304,10 @@ impl Provider for Opencode {
             let mut buf = String::new();
             let system = with_prefix(&self.system_prefix, system, &mut buf);
 
-            let stream_model = Model {
-                id: actual_id.to_string(),
-                // `..model` carries the agent's turn budget, which
-                // [`Model::output_tokens`] clamps to this cap on read.
-                max_output_tokens: Some(meta.max_output()),
-                context_window: meta.context_window(),
-                ..model.clone()
-            };
-
             self.transport
                 .stream(
                     api_format,
-                    &stream_model,
+                    &meta.stream_model(model, actual_id),
                     messages,
                     system,
                     tools,
