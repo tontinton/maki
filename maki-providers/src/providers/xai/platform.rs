@@ -175,10 +175,10 @@ impl Provider for Xai {
                     .auth
                     .with_retry(|| async {
                         let auth = self.auth.current();
-                        let access = bearer_token(&auth).ok_or_else(|| AgentError::Config {
+                        let access = auth.access_token().ok_or_else(|| AgentError::Config {
                             message: "xAI OAuth token missing from resolved auth".into(),
                         })?;
-                        catalog::list_models(&access, false).await
+                        catalog::list_models(access, false).await
                     })
                     .await;
             }
@@ -227,14 +227,6 @@ impl Provider for Xai {
         });
         model.sources.thinking = FactSource::Discovery;
     }
-}
-
-fn bearer_token(auth: &ResolvedAuth) -> Option<String> {
-    let value = auth.header("authorization")?;
-    value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .map(ToOwned::to_owned)
 }
 
 #[cfg(test)]
@@ -291,14 +283,5 @@ mod tests {
         apply_grok_reasoning(&mut body, &RequestOptions::default(), &model);
         assert!(body.get("reasoning").is_none());
         assert!(body.get("include").is_none());
-    }
-
-    #[test]
-    fn bearer_token_extracts_access() {
-        let auth = ResolvedAuth::for_test(
-            None,
-            vec![("authorization".into(), "Bearer tok-123".into())],
-        );
-        assert_eq!(bearer_token(&auth).as_deref(), Some("tok-123"));
     }
 }
