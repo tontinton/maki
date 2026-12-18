@@ -283,8 +283,10 @@ impl ResolvedAuth {
     /// The access token behind the bearer header, so a 401 retry can say which
     /// token it was using.
     pub(crate) fn access_token(&self) -> Option<&str> {
-        self.header(AUTHORIZATION_HEADER)?
-            .strip_prefix(BEARER_PREFIX)
+        let (scheme, token) = self
+            .header(AUTHORIZATION_HEADER)?
+            .split_at_checked(BEARER_PREFIX.len())?;
+        scheme.eq_ignore_ascii_case(BEARER_PREFIX).then_some(token)
     }
 
     /// No credentials, not even `[<slug>.headers]`: what an auth cell holds
@@ -1023,6 +1025,15 @@ mod tests {
     #[test_case("abc", "abc"   ; "passthrough")]
     fn urlenc_encodes(input: &str, expected: &str) {
         assert_eq!(urlenc(input), expected);
+    }
+
+    #[test_case("Bearer sk-1", Some(KEY_1) ; "canonical_scheme")]
+    #[test_case("bearer sk-1", Some(KEY_1) ; "lowercase_scheme")]
+    #[test_case("Basic sk-1", None         ; "other_scheme")]
+    #[test_case("Bear", None               ; "shorter_than_the_scheme")]
+    fn access_token_ignores_scheme_case(value: &str, expected: Option<&str>) {
+        let auth = ResolvedAuth::for_test(None, vec![(AUTHORIZATION_HEADER.into(), value.into())]);
+        assert_eq!(auth.access_token(), expected);
     }
 
     #[tokio::test(start_paused = true)]
