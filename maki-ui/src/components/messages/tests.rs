@@ -16,7 +16,7 @@ use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
 use maki_providers::ImageMediaType;
 use ratatui::backend::TestBackend;
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Color;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
@@ -3416,15 +3416,11 @@ fn a_moved_row_follows_its_buf_until_its_outcome(esc_first: bool) {
     assert!(!panel.live_bufs.contains_key(MOVABLE_ID));
 }
 
-fn unstruck_cancelled(theme: &Theme) -> Style {
-    theme.todo_cancelled.remove_modifier(Modifier::CROSSED_OUT)
-}
-
 #[test_case(None, BACKGROUND_INDICATOR, |t| t.tool_dim ; "running")]
 #[test_case(Some(BackgroundOutcome::Done), TOOL_INDICATOR, |t| t.tool_success ; "done")]
 #[test_case(Some(BackgroundOutcome::Error), TOOL_INDICATOR, |t| t.tool_error ; "error")]
-#[test_case(Some(BackgroundOutcome::Cancelled), TOOL_INDICATOR, unstruck_cancelled ; "cancelled")]
-#[test_case(Some(BackgroundOutcome::Lost), TOOL_INDICATOR, unstruck_cancelled ; "lost")]
+#[test_case(Some(BackgroundOutcome::Cancelled), TOOL_INDICATOR, Theme::tool_cancelled ; "cancelled")]
+#[test_case(Some(BackgroundOutcome::Lost), TOOL_INDICATOR, Theme::tool_cancelled ; "lost")]
 fn badge_outcome_switches_indicator(
     outcome: Option<BackgroundOutcome>,
     glyph: &str,

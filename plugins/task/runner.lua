@@ -37,7 +37,7 @@ local opts = maki.api.register_options({
   live_lines = {
     default = 4,
     min = 1,
-    desc = "Lines of recent calls and text under the live card's status line, at most 12.",
+    desc = "Lines of recent calls and live activity the card shows while the subagent runs, at most 12.",
   },
   allow_background = {
     default = true,
@@ -230,7 +230,7 @@ function Runner.prepare(input, ctx)
   }
 end
 
--- Nudges go on the same card, so its counts carry over from the first prompt.
+-- Nudges go on the same card, so its calls carry over from the first prompt.
 function Runner.run(sess, prepared, card)
   local prompt_opts = Runner.live and { view = card, lines = Runner.live_lines } or nil
   local capture = prepared.capture

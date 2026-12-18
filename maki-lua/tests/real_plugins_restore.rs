@@ -294,7 +294,7 @@ fn batch_restore_renders_real_children_and_click_expands_grep() {
     );
     let text = &collapsed.body;
     assert!(text.contains("grep> "), "grep child header: {text}");
-    assert!(text.contains("bash> "), "bash child header: {text}");
+    assert!(text.contains("bash>"), "bash child header: {text}");
     // grep's real view reformats `nr:` into gutter lines.
     assert!(text.contains(" 1 fn main() {}"), "grep gutter: {text}");
     assert!(

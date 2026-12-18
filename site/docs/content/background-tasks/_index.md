@@ -90,7 +90,7 @@ Other moved calls cannot prompt. A tool they call after the move is denied unles
   Running
   ⠹ Start the dev server                    30s · bash
   Finished
-  ✓ Review the diff                23s · $0.004 · task
+  ● Review the diff                23s · $0.004 · task
 ```
 
 | Key | Effect |

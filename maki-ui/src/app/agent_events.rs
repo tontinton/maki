@@ -355,7 +355,7 @@ impl App {
             self.set_context_size(chat_idx, ctx_size);
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = subagent_id {
-                let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
+                let formatted = tc.usage.format_total_cost(self.chats[chat_idx].cost);
                 self.chats[MAIN_CHAT].set_tool_turn_usage(tool_id, formatted);
             }
         }
@@ -525,7 +525,11 @@ impl App {
         if plugin.is_none() {
             self.chat_index.insert(id.clone(), idx);
             self.chats[MAIN_CHAT].update_tool_summary(id, &subagent.name);
-            if let Some(ref model) = subagent.model {
+            // The row sits in the main chat, so its parent runs the session
+            // model, and only another model is worth naming.
+            if let Some(model) = &subagent.model
+                && *model != self.state.model.spec()
+            {
                 self.chats[MAIN_CHAT].update_tool_model(id, model);
             }
         }

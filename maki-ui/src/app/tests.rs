@@ -2238,7 +2238,7 @@ fn sub_turn_complete() -> Msg {
 /// Built with the header's own formatter: these tests pin which tool gets the
 /// usage, not how it is spelled (maki-providers covers the spelling).
 fn sub_usage_text() -> String {
-    SUB_TOKENS.format_sum_cost(SUB_COST)
+    SUB_TOKENS.format_total_cost(SUB_COST)
 }
 
 /// Each turn bills at the rates of the model that ran it, subagent tiers
@@ -2347,24 +2347,16 @@ fn status_bar_sigma_draws_the_session_cost() {
 }
 
 #[test]
-fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
+fn subagent_turn_complete_updates_matching_parent_header_with_running_cost() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(TASK_ID, "task")));
     app.update(agent_msg(tool_start("task2", "task")));
 
     app.update(sub_turn_complete());
-    // The second turn's tokens differ, so a sum or a stale first turn would fail.
-    let last = TokenUsage {
-        input: 42,
-        ..SUB_TOKENS
-    };
-    app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
-        TASK_ID,
-        Some(SUBAGENT_NAME),
-    ));
+    app.update(sub_turn_complete());
 
-    let expected = last.format_sum_cost(SUB_COST.map(|cost| cost * 2.0));
+    // A stale first turn would show a single turn's cost.
+    let expected = SUB_TOKENS.format_total_cost(SUB_COST.map(|cost| cost * 2.0));
     assert_eq!(
         app.chats[0].tool_turn_usage(TASK_ID),
         Some(expected.as_str())
@@ -4882,9 +4874,16 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-#[test]
-fn resolve_or_create_chat_sets_model_id_and_annotation() {
+/// The tab always knows its model, the row names it only when it is news.
+#[test_case(false ; "other_model_is_annotated")]
+#[test_case(true  ; "parent_model_is_not_annotated")]
+fn resolve_or_create_chat_sets_model_id_and_annotation(runs_parent_model: bool) {
     let mut app = test_app();
+    let model = if runs_parent_model {
+        app.state.model.spec()
+    } else {
+        SONNET_SPEC.to_owned()
+    };
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -4902,14 +4901,13 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         AgentEvent::TextDelta { text: "hi".into() },
         TASK_ID,
         "research",
-        "anthropic/claude-sonnet-4-20250514",
+        &model,
     ));
 
     assert_eq!(app.chats.len(), 2);
-    assert_eq!(
-        app.chats[1].model_id.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
+    assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
+    let expected = (!runs_parent_model).then_some(model.as_str());
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
 }
 
 #[test]

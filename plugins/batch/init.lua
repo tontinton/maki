@@ -14,8 +14,8 @@
 local ToolView = require("maki.tool_view")
 
 local MAX_BATCH_SIZE = 25
-local SEPARATOR = "──────────────────"
 local BODY_INDENT = "  "
+local RULE_CHAR = "─"
 local ANNOTATION_SEP = " · "
 local MARKDOWN_FORMAT = "markdown"
 -- Same floor as the host's plain text path. Errors and tools without a view
@@ -66,6 +66,10 @@ local INDICATOR = {
   [STATUS.SUCCESS] = { "● ", "tool_success" },
   [STATUS.ERROR] = { "● ", "tool_error" },
 }
+local CANCELLED_INDICATOR = { "● ", "tool_cancelled" }
+-- Matches maki-ui's header_prefix: an empty header drops the trailing space.
+local TOOL_PREFIX_FMT = "%s> "
+local TOOL_PREFIX_BARE_FMT = "%s>"
 
 local description = string.format(
   [[Executes multiple independent tool calls concurrently to reduce round-trips.
@@ -248,15 +252,40 @@ local function indented(line)
   return out
 end
 
-local function append_separator(lines)
-  lines[#lines + 1] = {}
-  lines[#lines + 1] = { { SEPARATOR, "dim" } }
-  lines[#lines + 1] = {}
+-- The divider a ToolView draws under its header is no news either: a
+-- command with no output yet is still best told by the command.
+local function is_blank(line)
+  for _, s in ipairs(line) do
+    if (s[1] or ""):gsub(RULE_CHAR, ""):find("%S") then
+      return false
+    end
+  end
+  return true
+end
+
+-- A running child's newest non-blank row is what it is doing now: a task
+-- card's latest step, a command's latest output line.
+local function now_row(body)
+  for row = #body, 1, -1 do
+    if not is_blank(body[row]) then
+      return row
+    end
+  end
+  return nil
+end
+
+local function header_text(c)
+  local parts = {}
+  for _, s in ipairs(c.header or {}) do
+    parts[#parts + 1] = s[1] or ""
+  end
+  return table.concat(parts)
 end
 
 local function child_header_line(c)
-  local ind = INDICATOR[c.status]
-  local spans = { { ind[1], ind[2] }, { c.tool .. "> ", "tool_prefix" } }
+  local ind = c.stopped and CANCELLED_INDICATOR or INDICATOR[c.status]
+  local prefix = header_text(c) == "" and TOOL_PREFIX_BARE_FMT or TOOL_PREFIX_FMT
+  local spans = { { ind[1], ind[2] }, { prefix:format(c.tool), "tool_prefix" } }
   for _, s in ipairs(c.header or {}) do
     spans[#spans + 1] = s
   end
@@ -285,21 +314,31 @@ end
 -- Lines and click ranges come out of the same pass, so the row -> child
 -- map can never drift from what is on screen. Bodies come from each
 -- child's cache; headers are one line each, cheaper to rebuild than to
--- track.
+-- track. A running child shows only its now row, and its range keeps
+-- that row's place in the child buf for the click. A blank line closes
+-- off a child taller than one body line from the next one.
 local function render_children(children)
   local lines, ranges = {}, {}
   for i, c in ipairs(children) do
-    if i > 1 then
-      append_separator(lines)
+    local prev = ranges[i - 1]
+    if prev and prev.last - prev.first > 1 then
+      lines[#lines + 1] = {}
     end
     local first = #lines + 1
-    lines[#lines + 1] = child_header_line(c)
-    if c.buf then
-      for _, l in ipairs(child_body_lines(c)) do
+    lines[first] = child_header_line(c)
+    local body = c.buf and child_body_lines(c) or {}
+    local now
+    if c.status == STATUS.RUNNING then
+      now = now_row(body)
+      if now then
+        lines[#lines + 1] = body[now]
+      end
+    else
+      for _, l in ipairs(body) do
         lines[#lines + 1] = l
       end
     end
-    ranges[i] = { first = first, last = #lines }
+    ranges[i] = { first = first, last = #lines, now = now }
   end
   return lines, ranges
 end
@@ -469,7 +508,8 @@ function Batch:route_click(row)
       if row >= r.first and row <= r.last then
         local c = self.children[i]
         if c.buf then
-          c.buf:click({ row = row - r.first })
+          local child_row = row - r.first
+          c.buf:click({ row = child_row > 0 and r.now or child_row })
         end
         return
       end
@@ -524,8 +564,6 @@ function Batch:run_child(c, ctx)
   self:rerender()
   local text, err, format = maki.agent.call_tool(ctx, c.tool, c.params, {
     output_mode = ctx:output_mode(),
-    -- Clicks on a still-streaming child are a no-op: its click handler
-    -- lives on the child's own handle, not on this wrapper buf.
     on_live_buf = function(b)
       self:watch(c, b)
       self:rerender()
@@ -663,14 +701,6 @@ function Batch:reply()
     body = self.buf,
     state = to_state(self.children),
   }
-end
-
-local function header_text(c)
-  local parts = {}
-  for _, s in ipairs(c.header or {}) do
-    parts[#parts + 1] = s[1] or ""
-  end
-  return table.concat(parts)
 end
 
 -- Once the batch moves, each child gets its own row under it in `/tasks`,

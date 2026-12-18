@@ -27,7 +27,8 @@ pub use error::{AgentError, Overflow};
 pub use maki_storage::sessions::add_cost;
 pub use model::{
     FactSource, FactSources, FastPricing, Model, ModelEntry, ModelError, ModelFamily, ModelInfo,
-    ModelPricing, ModelTier, ThinkingOption, ThinkingSupport, TokenUsage, format_tokens,
+    ModelPricing, ModelTier, ThinkingOption, ThinkingSupport, TokenUsage, format_elapsed,
+    format_tokens,
 };
 pub use pricing::{model_cost, settle_session};
 pub use providers::catalog::ProviderData;

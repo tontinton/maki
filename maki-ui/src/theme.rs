@@ -388,6 +388,7 @@ named_styles!(t => {
     "tool_success" => t.tool_success,
     "tool_error" => t.tool_error,
     "tool_annotation" => t.tool_annotation,
+    "tool_cancelled" => t.tool_cancelled(),
     "spinner" => t.spinner,
     "thinking" => t.thinking,
     "user_bg" => t.user_bg,
@@ -995,6 +996,12 @@ impl Theme {
             .or_else(|| load_from(user_dir, DEFAULT_THEME).ok())
             .unwrap_or_else(|| load_from(None, DEFAULT_THEME).expect(BUNDLED_DEFAULT_THEME_LOADS))
     }
+
+    /// The color of a cancelled todo, without its strike, which would run
+    /// through the space after a tool's dot as a stray line.
+    pub fn tool_cancelled(&self) -> Style {
+        self.todo_cancelled.remove_modifier(Modifier::CROSSED_OUT)
+    }
 }
 
 pub(crate) fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
@@ -1498,6 +1505,7 @@ diff_new_line_nr = { fg = "red" }
         assert_eq!(style_by_name("match"), t.item_match);
         assert_eq!(style_by_name("match_selected"), t.item_match_selected);
         assert_eq!(style_by_name("thinking"), t.thinking);
+        assert_eq!(style_by_name("tool_cancelled"), t.tool_cancelled());
     }
 
     #[test_case("nonexistent_style")]

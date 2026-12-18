@@ -771,6 +771,11 @@ impl Chat {
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.messages_panel.tool_turn_usage(tool_id)
     }
+
+    #[cfg(test)]
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages_panel.tool_annotation(tool_id)
+    }
 }
 
 pub fn history_to_display(
