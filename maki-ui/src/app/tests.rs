@@ -8603,6 +8603,39 @@ fn a_submitted_slash_command_runs_like_enter() {
     assert_eq!(app.input_box.buffer.value(), "");
 }
 
+const TYPED_COMMAND: &str = "/btw why";
+const WRITTEN_BY_PLUGIN: &str = "/usage";
+const AN_EARLIER_PROMPT: &str = "an earlier prompt";
+
+/// A command the user typed comes back on ↑, since its arguments can hold the
+/// whole prompt, and ↑ keeps walking the history past it.
+#[test]
+fn a_command_runs_into_history() {
+    let mut app = test_app();
+    let mut history = InputHistory::default();
+    history.push(AN_EARLIER_PROMPT.to_owned());
+    app.input_box.set_history(history);
+    type_keys(&mut app, TYPED_COMMAND);
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), TYPED_COMMAND);
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), AN_EARLIER_PROMPT);
+}
+
+/// A command a plugin wrote stays out of the history, as on a submit.
+#[test]
+fn a_command_a_plugin_wrote_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    write_as(&mut app, WRITTEN_BY_PLUGIN, named(only(Permission::Input)));
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
+}
+
 /// A plugin's submit needs what doing the same thing directly needs. Holding
 /// only those grants is enough, and lacking any one of them is not.
 #[test_case(test_app, "hello", SEND_MESSAGE, PROMPT_NEEDS ; "a_message")]
