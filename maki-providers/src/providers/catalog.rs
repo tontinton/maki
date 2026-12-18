@@ -334,10 +334,7 @@ impl CatalogMeta {
             pricing: Some(self.pricing.clone().unwrap_or_default()),
             supports_thinking: self.supports_thinking,
             supports_vision: self.supports_vision,
-            tier: None,
-            provider_info: None,
-            extra: None,
-            effort: None,
+            ..Default::default()
         }
     }
 }
