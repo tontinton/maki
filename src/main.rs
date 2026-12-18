@@ -1,3 +1,4 @@
+mod bootstrap;
 mod cli;
 mod cmd;
 mod interrupt;

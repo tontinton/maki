@@ -25,6 +25,7 @@ use maki_storage::auth::{
 use maki_storage::model::persist_model;
 use maki_storage::stdin;
 
+use crate::bootstrap;
 use crate::cli::{PromptArgs, PromptVariant};
 use crate::provider_scripts;
 
@@ -622,7 +623,7 @@ pub async fn models(
     trust_mode: TrustMode,
 ) -> Result<()> {
     // Model listing calls plugin hooks, so the host outlives the fetch.
-    let (_host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (_host, config) = bootstrap::subcommand_stack(no_plugins, no_jit, trust_mode).await?;
 
     let mut refresh_failure = None;
     if refresh {
@@ -663,7 +664,7 @@ pub async fn index(
 ) -> Result<()> {
     // Load-bearing binding: `index` is a Lua builtin, and dropping the host
     // stops the Lua thread the tool runs on.
-    let (_host, _config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (_host, _config) = bootstrap::subcommand_stack(no_plugins, no_jit, trust_mode).await?;
 
     let abs_path = Path::new(path)
         .canonicalize()
@@ -689,7 +690,7 @@ pub async fn index(
 pub async fn mcp_auth(server: &str, storage: &StateDir, trust_mode: TrustMode) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let trust = project::resolve(storage, &cwd, trust_mode);
-    super::report_warnings(trust.notices());
+    bootstrap::report_warnings(trust.notices());
     let (config, _) = mcp_config::load_config(&cwd, trust.project_config);
     let raw = config
         .mcp
@@ -754,7 +755,7 @@ pub async fn prompt(
         bail!("--plan can only be used with the 'system' prompt variant");
     }
 
-    let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (host, config) = bootstrap::subcommand_stack(no_plugins, no_jit, trust_mode).await?;
 
     let vars = template::env_vars();
     let reg = ToolRegistry::global_arc();

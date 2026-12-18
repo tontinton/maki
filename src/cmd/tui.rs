@@ -2,210 +2,27 @@ use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
 use maki_agent::command::{self, CustomCommand};
-use maki_agent::tools::ToolRegistry;
-use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
-use maki_config::{
-    Config, ProjectConfig, install_context_ceiling, load_env_files, load_permissions,
-};
-use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
-use maki_providers::model::Model;
-use maki_storage::StateDir;
 use maki_ui::{OpenSession, RunOutcome};
 
+use crate::bootstrap::{self, Bootstrap, Mode};
 use crate::cli::Cli;
+use crate::print::{self, PrintParams};
 use crate::provider_scripts;
 use crate::resume::{self, Resolved};
+use crate::sdk_mode::{self, SdkParams};
 use crate::setup;
-
-const FALLBACK_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
-const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
-const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
-const POLICY_GRANT_NOTICE: &str = "folder trusted by trust.paths pattern";
-
-/// One generation of the app: everything torn down and rebuilt on `/reload`.
-/// Dropping it joins the Lua thread via `PluginHost::drop`.
-struct Stack {
-    plugin_host: PluginHost,
-    config: Config,
-    commands: Vec<CustomCommand>,
-    model: Model,
-    needs_login: bool,
-}
-
-impl Stack {
-    fn timeouts(&self) -> maki_providers::Timeouts {
-        maki_providers::Timeouts::from(&self.config.provider)
-    }
-}
-
-/// Background teardown of the previous generation. `defer` keeps the slow
-/// drop (a Lua thread join, capped at 2s in `PluginHost::drop`) off the
-/// `/reload` hot path. Joining on replace and on drop covers every exit
-/// path, including `?` unwinds, so no VM is abandoned mid-shutdown and at
-/// most one teardown is ever in flight.
-#[derive(Default)]
-struct Teardown(Option<JoinHandle<()>>);
-
-impl Teardown {
-    fn defer(&mut self, work: impl FnOnce() + Send + 'static) {
-        self.join();
-        self.0 = Some(thread::spawn(work));
-    }
-
-    fn join(&mut self) {
-        if let Some(handle) = self.0.take()
-            && handle.join().is_err()
-        {
-            tracing::warn!("background teardown panicked");
-        }
-    }
-}
-
-impl Drop for Teardown {
-    fn drop(&mut self) {
-        self.join();
-    }
-}
 
 fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
     if disable {
         return Vec::new();
     }
     command::discover_commands(cwd)
-}
-
-fn load_config(
-    plugin_host: &PluginHost,
-    cli: &Cli,
-    init_files: InitFiles,
-    project_config: &ProjectConfig,
-    names: &super::KnownNames<'_>,
-    warnings: &mut Vec<String>,
-) -> Result<Config> {
-    let raw_config = plugin_host
-        .load_init_files(init_files, warnings)
-        .context("load init.lua files")?;
-
-    let mut config = raw_config
-        .unwrap_or_default()
-        .into_config(&names(plugin_host)?)
-        .context("invalid config")?;
-    config.permissions = load_permissions(project_config);
-
-    if cli.yolo || config.always_yolo {
-        config.permissions.yolo = true;
-    }
-    cli.apply_tool_flags(&mut config.agent)?;
-    // A turn cap would cut an interactive session short, so
-    // `Cli::check_run_path_flags` already refused it outside `-p` and SDK mode.
-    config.agent.max_turns = cli.max_turns;
-    config.agent.max_budget_usd = cli.max_budget_usd;
-    config.validate()?;
-    install_context_ceiling(config.context_window);
-    Ok(config)
-}
-
-fn config_or_fallback(
-    loaded: Result<Config>,
-    fallback: Option<Config>,
-    warnings: &mut Vec<String>,
-) -> Result<Config> {
-    match (loaded, fallback) {
-        (Ok(config), _) => Ok(config),
-        (Err(e), Some(last_good)) => {
-            warnings.push(format!("{CONFIG_FALLBACK_WARNING}: {e:#}"));
-            Ok(last_good)
-        }
-        (Err(e), None) => Err(e),
-    }
-}
-/// What every generation is built from, unchanged for the life of the process.
-struct Launch<'a> {
-    cli: &'a Cli,
-    cwd: &'a Path,
-    storage: &'a StateDir,
-    interaction: Interaction,
-}
-
-/// The one construction path for a generation: first startup passes
-/// `fallback: None` (fail-fast); `/reload` passes the last-good config and
-/// model so a broken config reopens the UI with a warning instead of exiting.
-async fn build_stack(
-    launch: &Launch<'_>,
-    trust: &ProjectDecision,
-    fallback: Option<(Config, Model)>,
-) -> Result<(Stack, Vec<String>)> {
-    let cli = launch.cli;
-    let mut plugin_host = PluginHost::start(
-        Arc::clone(ToolRegistry::global_arc()),
-        launch.interaction,
-        !cli.no_jit,
-    )
-    .context("initialize lua plugin host")?;
-
-    let (fallback_config, fallback_model) = fallback.unzip();
-    let (mut config, mut warnings) = super::load_plugins(
-        &mut plugin_host,
-        cli.no_plugins,
-        if fallback_model.is_some() {
-            super::BuiltinFailure::Warn
-        } else {
-            super::BuiltinFailure::Fatal
-        },
-        launch.interaction,
-        |host, names, warnings| {
-            warnings.extend(trust.warning.clone());
-            let loaded = load_config(
-                host,
-                cli,
-                InitFiles::resolve(&trust.project_config, cli.no_plugins),
-                &trust.project_config,
-                names,
-                warnings,
-            );
-            config_or_fallback(loaded, fallback_config, warnings)
-        },
-    )
-    .await?;
-
-    let commands = discover_commands(cli.no_commands, launch.cwd);
-
-    setup::remember_thinking(&mut config.session_defaults, launch.storage);
-    let model_result =
-        setup::resolve_model(cli.model.as_deref(), &config.provider, launch.storage).await;
-    let (model, needs_login) = match (model_result, fallback_model) {
-        (Ok((m, warning)), _) => {
-            warnings.extend(warning);
-            (m, false)
-        }
-        (Err(e), Some(last_model)) => {
-            warnings.push(format!("{MODEL_FALLBACK_WARNING}: {e:#}"));
-            (last_model, false)
-        }
-        (Err(_), None) if !cli.print => {
-            let placeholder = Model::from_spec(FALLBACK_MODEL_SPEC).expect("fallback model");
-            (placeholder, true)
-        }
-        (Err(e), None) => return Err(e),
-    };
-
-    Ok((
-        Stack {
-            plugin_host,
-            config,
-            commands,
-            model,
-            needs_login,
-        },
-        super::sanitize_warnings(&warnings),
-    ))
 }
 
 /// The tab a run opens on. Which session that is lives in [`crate::resume`],
@@ -232,243 +49,109 @@ fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<String>> {
     }
 }
 
-/// A project `.env` is loaded exactly once, when a folder that was not trusted
-/// becomes trusted. Every other rebuild must leave the process env alone.
-fn should_load_project_env(was_trusted: bool, now_trusted: bool) -> bool {
-    !was_trusted && now_trusted
-}
-
-/// Replaces a generation's stack. The only site in the binary that loads the
-/// project environment, because the ordering is the whole safety argument: the
-/// old plugin host's thread must be joined before `load_env_files` touches the
-/// process env, and the env must be in place before the new host reads config.
-async fn rebuild(
-    launch: &Launch<'_>,
-    mut stack: Stack,
-    teardown: &mut Teardown,
-    trust: &ProjectDecision,
-    was_trusted: bool,
-    pack: Option<PackPlan>,
-    fallback: Option<(Config, Model)>,
-) -> Result<(Stack, Vec<String>, Option<PackReport>)> {
-    // Shut the old host down first so nothing can repopulate the registry after
-    // the clear: its senders disconnect, the watchdog aborts in-flight
-    // callbacks, and only this thread issues loads.
-    stack.plugin_host.begin_shutdown();
-    ToolRegistry::global().clear_lua();
-
-    let load_env = should_load_project_env(was_trusted, trust.project_config.is_trusted());
-    // A package plan has to wait for the old revision leases to close, and an
-    // env load may not run beside a thread that can read the env; an ordinary
-    // reload does neither and drops the stack in the background.
-    if pack.is_some() || load_env {
-        teardown.join();
-        drop(stack);
-    } else {
-        teardown.defer(move || drop(stack));
-    }
-    let pack_report = match pack {
-        Some(plan) => Some(maki_lua::apply_pack_plan(plan).await),
-        None => None,
-    };
-
-    if load_env {
-        // This calls `std::env::set_var`. On the startup grant path nothing
-        // long-lived exists yet, so the join above is the whole story. The only
-        // site that reaches it with threads alive is `/trust`, a rare explicit
-        // action, and only after the join: tokio's worker threads and any
-        // telemetry exporter may still be parked.
-        load_env_files(&trust.project_config);
-    }
-
-    let (stack, warnings) = build_stack(launch, trust, fallback).await?;
-    Ok((stack, warnings, pack_report))
-}
-
-pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
-    let storage = StateDir::resolve().context("resolve data directory")?;
-    maki_providers::model_registry::load(&storage);
-
-    let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-
-    // Only the interactive UI can answer an install confirmation or a trust
-    // prompt. The other modes refuse the install with its reason and skip
-    // untrusted project config with a warning, terminal or not.
-    let headless = cli.print || cli.is_sdk_mode();
-    let interaction = if headless {
-        Interaction::None
-    } else {
-        Interaction::Tty
-    };
-    // `--trust` answers the question up front, so it holds wherever Maki runs.
-    // Without it the store is the only source of an answer this early.
-    let mode = if cli.trust {
-        TrustMode::Session
-    } else {
-        TrustMode::Consult
-    };
-    let mut trust = project::resolve(&storage, &cwd, mode);
-    load_env_files(&trust.project_config);
-    let mut teardown = Teardown::default();
-    let launch = Launch {
-        cli: &cli,
-        cwd: &cwd,
-        storage: &storage,
-        interaction,
-    };
-    let (mut stack, mut startup_warnings) = build_stack(&launch, &trust, None).await?;
-
-    // The card owns the terminal, so it is drawn before logging, telemetry and
-    // the panic hook claim it, and while the process is still single-threaded.
-    // Every mode settles the question here, so a policy grant reaches `-p` and
-    // the SDK exactly as it reaches the UI; only the card is TUI-only.
-    let can_ask = !headless && io::stdin().is_terminal() && io::stderr().is_terminal();
-    // Declared before the early returns so a policy grant can name its pattern
-    // in the UI's first frame. A headless run returns before the UI exists and
-    // drops it; its grant is already visible through `maki trust list`.
-    let mut notice = None;
-    let answer = match policy_grant(&trust.state, &stack.config.trust) {
-        Some(pattern) => {
-            notice = Some(format!("{POLICY_GRANT_NOTICE} {pattern}"));
-            Some(TrustAnswer::Trust)
-        }
-        // `prompt = false` silences the card only: a `paths` match is an
-        // answer given in advance, not a prompt.
-        None => trust
-            .state
-            .unanswered()
-            .filter(|_| can_ask && stack.config.trust.prompt)
-            .map(maki_ui::ask_trust),
-    };
-    match answer {
-        Some(answer) => {
-            let was_trusted = trust.project_config.is_trusted();
-            trust = project::apply_answer(&storage, trust, answer);
-            if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
-                // The untrusted build's warnings describe a config this run no
-                // longer uses, and `build_stack` reports `trust.warning` itself.
-                (stack, startup_warnings, _) = rebuild(
-                    &launch,
-                    stack,
-                    &mut teardown,
-                    &trust,
-                    was_trusted,
-                    None,
-                    None,
-                )
-                .await?;
-            } else {
-                startup_warnings.extend(trust.warning.clone());
-            }
-        }
-        // A run that cannot ask says so instead of silently dropping the files.
-        None => startup_warnings.extend(trust.state.restricted_warning()),
-    }
-
-    setup::init_logging(&stack.config.storage, trust.project_config.config_root());
-    setup::init_telemetry(&stack.config.telemetry);
-    setup::install_panic_log_hook();
-    setup::warn_ignored_provider_fields();
-
-    // Discovery runs before logging is initialized, so a package problem has
-    // no log to reach either. The TUI shows these in its first generation; a
-    // mode that never opens the UI has to report them here or a broken
-    // package fails in complete silence.
-    if cli.is_sdk_mode() || cli.print {
-        for warning in startup_warnings
-            .iter()
-            .chain(&provider_scripts::startup_warning())
-        {
-            eprintln!("warning: {warning}");
-        }
-    }
+pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
+    let mode = if cli.print { Mode::Print } else { Mode::Tui };
+    let boot = Bootstrap::start(cli, mode).await?;
 
     // Resolved before the modes diverge, so `--print`, the SDK and the UI
     // cannot pick different sessions, different ids or a different cwd to look
     // in, and all three report the same start to telemetry.
-    let cwd_str = cwd.to_string_lossy().into_owned();
-    let resolved = resume::resolve(&cli, &cwd_str, &storage)?;
+    let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
+    let resolved = resume::resolve(&boot.launch.cli, &cwd_str, &boot.launch.storage)?;
     setup::report_session_start(resolved.start_type, Some(&resolved.id));
 
-    if cli.is_sdk_mode() {
-        let prompt_slots = stack
-            .plugin_host
-            .event_handle()
-            .collect_prompt_slots(Some(resolved.id.as_str()))
-            .await;
-        let (resumed, claim) = resolved.into_resumed();
-        let timeouts = stack.timeouts();
-        let interrupt = crate::sdk_mode::run(crate::sdk_mode::SdkParams {
-            cli,
-            resumed,
-            claim,
-            model: stack.model,
-            config: stack.config.agent,
-            permissions_config: stack.config.permissions,
-            timeouts,
-            prompt_slots,
-            defaults: stack.config.session_defaults,
-            model_policy: Arc::new(stack.config.provider.model_policy.clone()),
-            plugin_rules: stack.plugin_host.plugin_rules(),
-            lua_handle: stack.plugin_host.event_handle(),
-            project_config: trust.project_config.clone(),
-        })
-        .await
-        .context("run sdk mode")?;
-        drop(stack.plugin_host);
-        teardown.join();
-        interrupt.exit_if_caught();
-        return Ok(());
+    if boot.launch.cli.is_sdk_mode() {
+        run_sdk(boot, resolved).await
+    } else if boot.launch.cli.print {
+        run_print(boot, resolved).await
+    } else {
+        run_ui(boot, resolved, &cwd_str, legacy_notice).await
     }
+}
 
-    if cli.print {
-        let (resumed, claim) = resolved.into_resumed();
-        let timeouts = stack.timeouts();
-        let background_wait = cli.background_wait();
-        let host_prompt = cli.host_prompt();
-        let interrupt = crate::print::run(crate::print::PrintParams {
-            model: stack.model,
-            prompt: cli.initial_prompt,
-            image_paths: cli.images,
-            format: cli.output_format,
-            verbose: cli.verbose,
-            config: stack.config.agent,
-            permissions_config: stack.config.permissions,
-            timeouts,
-            lua_handle: stack.plugin_host.event_handle(),
-            defaults: stack.config.session_defaults,
-            model_policy: Arc::new(stack.config.provider.model_policy.clone()),
-            plugin_rules: stack.plugin_host.plugin_rules(),
-            project_config: trust.project_config.clone(),
-            host_prompt,
-            resumed,
-            claim,
-            background_wait,
-        })
-        .await
-        .context("run print mode")?;
-        drop(stack.plugin_host);
-        teardown.join();
-        interrupt.exit_if_caught();
-        return Ok(());
-    }
+async fn run_sdk(boot: Bootstrap, resolved: Resolved) -> Result<()> {
+    let stack = boot.stack;
+    let lua_handle = stack.plugin_host.event_handle();
+    // Per session, not per process: plugin callbacks see the id they build for.
+    let prompt_slots = lua_handle
+        .collect_prompt_slots(Some(resolved.id.as_str()))
+        .await;
+    let (resumed, claim) = resolved.into_resumed();
+    let interrupt = sdk_mode::run(SdkParams {
+        timeouts: stack.timeouts(),
+        cli: boot.launch.cli,
+        resumed,
+        claim,
+        model: stack.model,
+        config: stack.config.agent,
+        permissions_config: stack.config.permissions,
+        prompt_slots,
+        defaults: stack.config.session_defaults,
+        model_policy: Arc::new(stack.config.provider.model_policy),
+        plugin_rules: stack.plugin_host.plugin_rules(),
+        lua_handle,
+        project_config: boot.trust.project_config,
+    })
+    .await
+    .context("run sdk mode")?;
+    boot.teardown.finish(stack.plugin_host);
+    interrupt.exit_if_caught();
+    Ok(())
+}
 
+async fn run_print(boot: Bootstrap, resolved: Resolved) -> Result<()> {
+    let (cli, stack) = (boot.launch.cli, boot.stack);
+    let (resumed, claim) = resolved.into_resumed();
+    let interrupt = print::run(PrintParams {
+        timeouts: stack.timeouts(),
+        host_prompt: cli.host_prompt(),
+        background_wait: cli.background_wait(),
+        model: stack.model,
+        prompt: cli.initial_prompt,
+        image_paths: cli.images,
+        format: cli.output_format,
+        verbose: cli.verbose,
+        config: stack.config.agent,
+        permissions_config: stack.config.permissions,
+        lua_handle: stack.plugin_host.event_handle(),
+        defaults: stack.config.session_defaults,
+        model_policy: Arc::new(stack.config.provider.model_policy),
+        plugin_rules: stack.plugin_host.plugin_rules(),
+        project_config: boot.trust.project_config,
+        resumed,
+        claim,
+    })
+    .await
+    .context("run print mode")?;
+    boot.teardown.finish(stack.plugin_host);
+    interrupt.exit_if_caught();
+    Ok(())
+}
+
+async fn run_ui(
+    boot: Bootstrap,
+    resolved: Resolved,
+    cwd_str: &str,
+    mut legacy_notice: Option<String>,
+) -> Result<()> {
+    let Bootstrap {
+        mut launch,
+        mut trust,
+        mut stack,
+        mut teardown,
+        mut warnings,
+        mut notice,
+        ..
+    } = boot;
     let mut tabs = vec![open_tab(
         resolved,
         &stack.model.spec(),
-        cli.model.is_some(),
-        &cwd_str,
+        launch.cli.model.is_some(),
+        cwd_str,
     )];
     let mut focused = 0;
     let mut handed_over = Vec::new();
-    let mut warnings = startup_warnings;
-    let mut initial_prompt = read_initial_prompt(cli.initial_prompt.take())?;
-    let launch = Launch {
-        cli: &cli,
-        cwd: &cwd,
-        storage: &storage,
-        interaction,
-    };
+    let mut initial_prompt = read_initial_prompt(launch.cli.initial_prompt.take())?;
 
     loop {
         for OpenSession { session, .. } in &mut tabs {
@@ -484,8 +167,8 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 // model will not resolve. Otherwise each tab runs on its own
                 // recorded spec.
                 model: stack.model.clone(),
-                needs_login: stack.needs_login,
-                commands: std::mem::take(&mut stack.commands),
+                needs_login: stack.model_error.is_some(),
+                commands: discover_commands(launch.cli.no_commands, &launch.cwd),
                 sessions: std::mem::take(&mut tabs),
                 focused,
                 startup_warnings: std::mem::take(&mut warnings),
@@ -498,20 +181,20 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                     .into_iter()
                     .flatten()
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),
-                storage: storage.clone(),
+                storage: launch.storage.clone(),
                 config: stack.config.agent.clone(),
                 ui_config: stack.config.ui.clone(),
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
                 permissions: Arc::new(maki_agent::permissions::PermissionManager::new(
                     stack.config.permissions.clone(),
-                    cwd.clone(),
+                    launch.cwd.clone(),
                     trust.project_config.clone(),
                     stack.plugin_host.plugin_rules(),
                 )),
                 timeouts: stack.timeouts(),
-                exit_on_done: cli.exit_on_done,
-                background_wait: cli.background_wait(),
+                exit_on_done: launch.cli.exit_on_done,
+                background_wait: launch.cli.background_wait(),
                 lua_command_reader: stack.plugin_host.command_reader(),
                 keymap_reader: stack.plugin_host.keymap_reader(),
                 hint_reader: stack.plugin_host.hint_reader(),
@@ -526,7 +209,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 project_config: trust.project_config.clone(),
                 trust: trust.state.clone(),
                 handed_over: std::mem::take(&mut handed_over),
-                host_prompt: cli.host_prompt(),
+                host_prompt: launch.cli.host_prompt(),
             },
             initial_prompt.take(),
         )
@@ -542,15 +225,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                         argv0.to_string_lossy()
                     );
                 }
-                let started = Instant::now();
-                drop(stack);
-                let stack_ms = started.elapsed().as_millis() as u64;
-                teardown.join();
-                tracing::info!(
-                    stack_ms,
-                    teardown_ms = started.elapsed().as_millis() as u64 - stack_ms,
-                    "plugin host and teardown joined"
-                );
+                teardown.finish(stack.plugin_host);
                 if code != 0 {
                     maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
                     std::process::exit(code);
@@ -571,8 +246,8 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 let was_trusted = trust.project_config.is_trusted();
                 // Re-read the store: a `/trust` grant, or a `maki trust add`
                 // run in another terminal, only takes effect from here.
-                trust = project::resolve(&storage, &cwd, mode);
-                let (new_stack, new_warnings, pack_report) = rebuild(
+                trust = launch.resolve_trust();
+                let (new_stack, new_warnings, pack_report) = bootstrap::rebuild(
                     &launch,
                     stack,
                     &mut teardown,
@@ -584,14 +259,14 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 .await?;
                 tabs = reloaded;
                 if tabs.is_empty() {
-                    let replacement = Resolved::fresh(&storage);
+                    let replacement = Resolved::fresh(&launch.storage);
                     setup::report_session_start(replacement.start_type, Some(&replacement.id));
-                    tabs.push(replacement.into_session(&new_stack.model.spec(), &cwd_str));
+                    tabs.push(replacement.into_session(&new_stack.model.spec(), cwd_str));
                 }
                 stack = new_stack;
                 if let Some(report) = pack_report {
                     notice = report.changed().then(|| report.summary());
-                    warnings = super::sanitize_warnings(&report.failures);
+                    warnings = bootstrap::sanitize_warnings(&report.failures);
                 }
                 warnings.extend(new_warnings);
                 focused = f.min(tabs.len() - 1);
@@ -609,15 +284,10 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
 mod tests {
     use super::*;
     use clap::Parser;
-    use color_eyre::eyre::eyre;
-    use maki_agent::tools::ToolRegistry;
-    use maki_config::RawConfig;
     use maki_providers::Message;
+    use maki_storage::StateDir;
     use maki_storage::sessions::SessionClaim;
     use maki_ui::AppSession;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::tempdir;
     use test_case::test_case;
 
@@ -625,165 +295,6 @@ mod tests {
     const STORED_SPEC: &str = "zai/glm-4.6";
     const CWD: &str = "/project";
     const STORED_MESSAGE: &str = "the turn the stored session already had";
-
-    fn no_names(_: &PluginHost) -> Result<Vec<String>> {
-        Ok(Vec::new())
-    }
-
-    #[test_case(false, false, false ; "untrusted reload leaves the env alone")]
-    #[test_case(true, true, false ; "ordinary reload of a trusted folder does not reload the env")]
-    #[test_case(true, false, false ; "a revoked folder does not reload the env")]
-    #[test_case(false, true, true ; "a fresh grant loads the project env")]
-    fn project_env_loads_only_on_the_grant(was_trusted: bool, now_trusted: bool, expected: bool) {
-        assert_eq!(should_load_project_env(was_trusted, now_trusted), expected);
-    }
-
-    /// `second_saw_first` requires both joins: `defer` joining the first
-    /// closure before spawning the second, and `Drop` joining the second
-    /// before the assert reads the flag.
-    #[test]
-    fn teardown_defer_joins_previous_and_drop_joins_last() {
-        let first_done = Arc::new(AtomicBool::new(false));
-        let second_saw_first = Arc::new(AtomicBool::new(false));
-        let mut teardown = Teardown::default();
-
-        let set = Arc::clone(&first_done);
-        teardown.defer(move || set.store(true, Ordering::Release));
-
-        let read = Arc::clone(&first_done);
-        let record = Arc::clone(&second_saw_first);
-        teardown.defer(move || record.store(read.load(Ordering::Acquire), Ordering::Release));
-
-        drop(teardown);
-        assert!(second_saw_first.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn teardown_swallows_panic_and_keeps_working() {
-        let prev_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-
-        let after_panic_ran = Arc::new(AtomicBool::new(false));
-        let mut teardown = Teardown::default();
-        teardown.defer(|| panic!("intentional"));
-        let set = Arc::clone(&after_panic_ran);
-        teardown.defer(move || set.store(true, Ordering::Release));
-        drop(teardown);
-
-        std::panic::set_hook(prev_hook);
-        assert!(after_panic_ran.load(Ordering::Acquire));
-    }
-
-    fn test_config() -> Config {
-        RawConfig::default()
-            .into_config(&[])
-            .expect("default config")
-    }
-
-    #[test]
-    fn broken_config_with_fallback_uses_last_good_and_warns() {
-        let mut last_good = test_config();
-        last_good.session_defaults.fast = true;
-        let mut warnings = Vec::new();
-
-        let config = config_or_fallback(Err(eyre!("boom")), Some(last_good), &mut warnings)
-            .expect("fallback config");
-
-        assert!(config.session_defaults.fast);
-        assert_eq!(warnings.len(), 1);
-        assert!(
-            warnings[0].starts_with(CONFIG_FALLBACK_WARNING),
-            "{warnings:?}"
-        );
-        assert!(warnings[0].contains("boom"), "{warnings:?}");
-    }
-
-    #[test]
-    fn broken_config_without_fallback_is_fatal() {
-        let mut warnings = Vec::new();
-        let err = match config_or_fallback(Err(eyre!("boom")), None, &mut warnings) {
-            Err(e) => e,
-            Ok(_) => panic!("expected error without fallback"),
-        };
-        assert!(err.to_string().contains("boom"));
-        assert!(warnings.is_empty());
-    }
-
-    /// `--no-plugins` keeps the Lua host live (tools + default keymap
-    /// still load) but skips user `init.lua`, so a broken project
-    /// `init.lua` must not be executed in that mode.
-    #[test]
-    fn no_plugins_skips_broken_init_lua_but_keeps_host_alive() {
-        let dir = tempdir().expect("tempdir");
-        let maki_dir: PathBuf = dir.path().join(".maki");
-        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
-        fs::write(
-            maki_dir.join("init.lua"),
-            "error('broken init lua must not run')",
-        )
-        .expect("write init.lua");
-
-        let cli = Cli::parse_from(["maki", "--no-plugins"]);
-        assert!(cli.no_plugins);
-
-        let mut plugin_host = PluginHost::new(Arc::new(ToolRegistry::new()))
-            .expect("live host boots under --no-plugins");
-
-        let config = load_config(
-            &plugin_host,
-            &cli,
-            InitFiles::Disabled,
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
-            &no_names,
-            &mut Vec::new(),
-        )
-        .expect("no-plugins must skip the broken init.lua and still load defaults");
-        assert!(
-            !config.plugins.names.is_empty(),
-            "default builtin plugins must still be enabled under --no-plugins"
-        );
-
-        plugin_host
-            .load_builtins(&config.plugins)
-            .expect("builtins load on the live host under --no-plugins");
-
-        plugin_host.begin_shutdown();
-    }
-
-    /// Negative control for the test above: without `--no-plugins`, the
-    /// same broken `init.lua` must surface as an error so the skip path
-    /// cannot silently regress into a tautology.
-    #[test]
-    fn broken_init_lua_errors_without_no_plugins() {
-        let dir = tempdir().expect("tempdir");
-        let maki_dir: PathBuf = dir.path().join(".maki");
-        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
-        fs::write(
-            maki_dir.join("init.lua"),
-            "error('broken init lua must not run')",
-        )
-        .expect("write init.lua");
-
-        let cli = Cli::parse_from(["maki"]);
-        assert!(!cli.no_plugins);
-
-        let mut plugin_host =
-            PluginHost::new(Arc::new(ToolRegistry::new())).expect("live host boots");
-
-        match load_config(
-            &plugin_host,
-            &cli,
-            InitFiles::GlobalAndProject(maki_dir.join("init.lua")),
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
-            &no_names,
-            &mut Vec::new(),
-        ) {
-            Err(_) => {}
-            Ok(_) => panic!("broken init.lua must error without --no-plugins"),
-        }
-
-        plugin_host.begin_shutdown();
-    }
 
     /// A session's recorded spec is the single source of truth for the model
     /// its tab runs on, so both directions matter. An explicit `--model` used
