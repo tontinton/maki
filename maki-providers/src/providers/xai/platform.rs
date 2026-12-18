@@ -142,6 +142,7 @@ impl Provider for Xai {
                             event_tx,
                             &auth,
                             stream_timeout,
+                            false,
                         )
                         .await
                     })

@@ -609,6 +609,7 @@ impl Provider for CompatProvider {
                     event_tx,
                     &auth,
                     self.compat.stream_timeout(),
+                    self.replay_reasoning,
                 )
                 .await;
             }
