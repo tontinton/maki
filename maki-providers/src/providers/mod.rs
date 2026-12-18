@@ -387,6 +387,11 @@ pub(crate) fn with_prefix<'a>(
     }
 }
 
+pub(crate) fn resolve_base_url(slug: &str) -> Option<String> {
+    let config = maki_config::providers::ProvidersConfig::load();
+    maki_config::providers::resolve_base_url(slug, config.get(slug))
+}
+
 pub(crate) fn urlenc(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {
