@@ -197,7 +197,7 @@ pub struct ProviderDecl {
     pub session_id: Option<SessionCarrier>,
     /// Send past assistant reasoning back as `reasoning` input items. Only
     /// `codec = "openai-responses"` reads it, and only some providers take
-    /// plaintext reasoning back.
+    /// reasoning back.
     #[serde(default)]
     pub replay_reasoning: bool,
     /// This and the next three describe a model no row or listing covers.

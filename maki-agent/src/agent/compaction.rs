@@ -3925,6 +3925,11 @@ mod tests {
                 ContentBlock::RedactedThinking {
                     data: "opaque".into(),
                 },
+                ContentBlock::EncryptedReasoning {
+                    reasoning_id: None,
+                    model: None,
+                    data: "opaque".into(),
+                },
             ],
             ..Default::default()
         }];

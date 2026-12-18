@@ -482,11 +482,11 @@ pub enum ContentBlock {
     EncryptedReasoning {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_id: Option<String>,
-        /// The provider that wrote `data`. Only it can read the blob back, so
-        /// replaying it anywhere else wastes the item or gets it rejected.
-        /// `None` on data from before this field, which is never replayed.
+        /// The spec of the model that wrote `data`. Only it can read the blob
+        /// back, so replaying it anywhere else wastes the item or gets it
+        /// rejected. `None` on data from before this field, never replayed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider: Option<String>,
+        model: Option<String>,
         data: String,
     },
     ToolUse {
@@ -572,7 +572,10 @@ impl Serialize for ContentBlock {
 
 impl ContentBlock {
     pub fn is_thinking(&self) -> bool {
-        matches!(self, Self::Thinking { .. } | Self::RedactedThinking { .. })
+        matches!(
+            self,
+            Self::Thinking { .. } | Self::RedactedThinking { .. } | Self::EncryptedReasoning { .. }
+        )
     }
 
     /// Why a strict reader (transcript import) must refuse this block, or
