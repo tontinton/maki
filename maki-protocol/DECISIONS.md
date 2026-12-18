@@ -301,9 +301,12 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 
 **Consequences.**
 - Every command needs a subscription. A frontend subscribes before it sends.
-- Each `QueueItem` names its sender, and `RunStarted` names its items, so the fold knows
-  whose attendance a run follows: the first item's (decision 5). Host-queued items have
-  none and follow the session default.
+- Each `QueueItem` names its sender. `RunStarted` names its items, and its `by` is the
+  first item's sender, so the fold knows whose attendance the run follows (decision 5).
+  Host-queued items have no sender and follow the session default.
+- A run opens when the agent starts it, not when the host hands over the work, so a run
+  the agent starts first (a compaction a plugin asked for) keeps its own cause. Work that
+  fails before its run starts still gets one run, which ends in the error.
 - `AskResolver::Answered` takes its answerer from `by`. Asks route by the `Clients` fold,
   which is how decision 11 keeps the routing table out of side state.
 - A counter would start over with the host, and a logged `by` would then name the wrong
@@ -312,6 +315,9 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   key with a different command is rejected with `RejectCode::KeyReused`. Keys last one
   epoch (decision 21), so after a host restart a client checks the prefix before it
   resends.
+- The cache holds a digest of each command, not the command, and a bounded number of
+  keys, oldest out first. A resend of a key that left the cache acts as a new command,
+  so a client resends only right after a lost ack.
 - `QueueItemId` is the key of the command that queued the item. No command carries an
   idempotency field of its own.
 - A subscription whose stream dropped (connection lost, or the host dropped a slow
@@ -431,6 +437,11 @@ tell a lost answer race from a bad cursor without parsing text.
 
 **Consequences.**
 - Codes so far: `already_resolved` (the ask was answered first), `cursor_not_cuttable`,
-  `key_reused`, `item_not_queued` and `not_movable`.
+  `key_reused`, `item_not_queued`, `not_movable` and `unknown_model`.
+- `feature` is always a key from `maki_protocol::feature`, never prose. A command's key
+  is its wire `type`. A variant of one of its fields adds its own name (`cancel_tool`,
+  `config_thinking`). A variant the host cannot name is refused under its wire name,
+  built the same way. What every host runs has no key: prompting, the queue,
+  `EndInput`, cancelling a run, an item or all, and answering.
 - `RejectCode` is a bare string enum and stays one (decision 19). Details go in
   `message`.

@@ -4,12 +4,13 @@
 //! tells the plugins about each one, and owns how the session ends.
 
 use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use maki_agent::headless::{
-    self, BackgroundMode as AgentBackground, InteractiveHandle, InteractiveParams, SessionClosed,
-    SessionInput, SessionSetup, SessionStop,
+    self, BackgroundMode as AgentBackground, Canceller, Connector, InteractiveHandle,
+    InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::SessionTrack;
@@ -24,6 +25,7 @@ use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tracing::warn;
 
 use crate::lua::{LuaHost, LuaSession};
@@ -66,6 +68,15 @@ pub struct RuntimeEvents(UnboundedReceiver<Envelope>);
 
 impl SessionRuntime {
     pub async fn spawn(params: RuntimeParams) -> (Self, RuntimeEvents) {
+        Self::spawn_with(params, None).await
+    }
+
+    /// [`Self::spawn`], with the session's models talking to what
+    /// {connector} hands out.
+    pub async fn spawn_with(
+        params: RuntimeParams,
+        connector: Option<Arc<dyn Connector>>,
+    ) -> (Self, RuntimeEvents) {
         let RuntimeParams {
             mut setup,
             policy,
@@ -90,6 +101,7 @@ impl SessionRuntime {
             unattended: matches!(attendance, Attendance::Unattended | Attendance::Unknown(_)),
             background: agent_background(&policy.background),
             setup,
+            connector,
         })
         .await;
         let (reader, answered, events) = Reader::spawn(events, lua.clone());
@@ -147,13 +159,25 @@ impl SessionRuntime {
         &self.handle.answer_tx
     }
 
-    pub fn send(&self, input: impl Into<SessionInput>) -> Result<(), SessionClosed> {
+    /// The id the run that answers the input names in its `RunOrigin`.
+    pub fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
         self.handle.input_tx.send(input)
     }
 
     /// See [`headless::Canceller::cancel`].
     pub fn cancel(&self) {
         self.handle.canceller.cancel();
+    }
+
+    /// Cancels like [`Self::cancel`], for a host that still cancels runs
+    /// after it handed the runtime to [`Self::finish`].
+    pub fn canceller(&self) -> Canceller {
+        self.handle.canceller.clone()
+    }
+
+    /// Whether the run of every input sent so far has ended.
+    pub fn idle(&self) -> bool {
+        *self.answered.borrow() >= self.handle.input_tx.last_sent()
     }
 
     /// Takes effect at the next run.
@@ -199,6 +223,56 @@ impl SessionRuntime {
         } = self;
         let track = headless::await_shutdown(task).await;
         drop(stop);
+        hear_out(reader, lua, reason).await;
+        track
+    }
+
+    /// [`Self::end_input`] then [`Self::shut_down`], unless {stop} resolves
+    /// first: then the session stops at once, waits at most [`CLOSE_GRACE`]
+    /// like [`Self::close`], and plugins hear the reason {stop} gave. A
+    /// keep-alive session can wait long for its background work, and a host
+    /// still has to be able to close it meanwhile.
+    pub async fn finish(
+        mut self,
+        stop: impl Future<Output = SessionEndReason>,
+    ) -> Option<SessionTrack> {
+        let mut stop = pin!(stop);
+        let stopped = tokio::select! {
+            biased;
+            reason = &mut stop => Some(reason),
+            () = self.end_input() => None,
+        };
+        let Self {
+            handle: InteractiveHandle { task, .. },
+            stop: session_stop,
+            reader,
+            lua,
+            ..
+        } = self;
+        let mut shutdown = Box::pin(headless::await_shutdown(task));
+        let reason = match stopped {
+            Some(reason) => reason,
+            None => tokio::select! {
+                biased;
+                reason = &mut stop => reason,
+                track = &mut shutdown => {
+                    drop(session_stop);
+                    hear_out(reader, lua, SessionEndReason::Completed).await;
+                    return track;
+                }
+            },
+        };
+        session_stop.stop();
+        let track = match timeout(CLOSE_GRACE, &mut shutdown).await {
+            Ok(track) => track,
+            Err(_) => {
+                warn!(grace = ?CLOSE_GRACE, "stopped session still running, aborting it");
+                None
+            }
+        };
+        // Aborts a task that outlived the grace, which ends the stream the
+        // reader is still waiting on.
+        drop(shutdown);
         hear_out(reader, lua, reason).await;
         track
     }

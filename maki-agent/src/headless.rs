@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_providers::model::Model;
-use maki_providers::provider::{self, Provider};
+use maki_providers::provider::{self, BoxFuture, Provider};
 use maki_providers::{Message, RequestOptions, Timeouts};
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
@@ -338,14 +338,32 @@ fn woken_input(like: &AgentInput) -> AgentInput {
     }
 }
 
+/// What a session's models talk to, for a host that brings its own
+/// providers, like a test's scripted one. Without one, each model's provider
+/// is built by its slug from the process's registry.
+pub trait Connector: Send + Sync {
+    fn connect<'a>(
+        &'a self,
+        model: &'a mut Model,
+        timeouts: Timeouts,
+    ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>>;
+}
+
 /// Every site that reaches a provider comes through here, so each failed
 /// connect is logged alike. Reporting it is the caller's: it ends the
 /// session, ends the run, or becomes a notice of a run that carries on.
-async fn connect(model: &mut Model, timeouts: Timeouts) -> Result<Arc<dyn Provider>, AgentError> {
-    provider::from_model_async(model, timeouts)
-        .await
-        .map(Arc::from)
-        .inspect_err(|e| error!(error = %e, model = %model.spec(), "provider error"))
+async fn connect(
+    model: &mut Model,
+    timeouts: Timeouts,
+    connector: Option<&dyn Connector>,
+) -> Result<Arc<dyn Provider>, AgentError> {
+    let connected = match connector {
+        Some(connector) => connector.connect(model, timeouts).await,
+        None => provider::from_model_async(model, timeouts)
+            .await
+            .map(Arc::from),
+    };
+    connected.inspect_err(|e| error!(error = %e, model = %model.spec(), "provider error"))
 }
 
 fn switch_failed_notice(wanted: &Model, kept: &Model, error: &AgentError) -> String {
@@ -537,6 +555,8 @@ pub struct InteractiveParams {
     /// [`BackgroundMode::KeepAlive`] wakes the model on its own, and only once
     /// the input has ended.
     pub background: BackgroundMode,
+    /// `None` builds providers from the process's registry.
+    pub connector: Option<Arc<dyn Connector>>,
 }
 
 /// A host's way to end its session, for a host whose stop is not a signal
@@ -600,11 +620,14 @@ pub struct InputSender {
 }
 
 impl InputSender {
-    /// Ids start at 1. Dropping the sender ends the input.
-    pub fn send(&self, input: impl Into<SessionInput>) -> Result<(), SessionClosed> {
+    /// The id the run that answers the input names in its `RunOrigin`. Ids
+    /// start at 1. Dropping the sender ends the input.
+    pub fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
         let tx = self.tx.as_ref().ok_or(SessionClosed)?;
         let id = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
-        tx.send((id, input.into())).map_err(|_| SessionClosed)
+        tx.send((id, input.into()))
+            .map(|()| id)
+            .map_err(|_| SessionClosed)
     }
 
     /// Ends the input as dropping the sender does, for a holder that keeps
@@ -691,6 +714,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         excluded_tools,
         unattended,
         background,
+        connector,
     } = params;
     let vars = template::env_vars();
     let cwd = vars.apply("{cwd}").into_owned();
@@ -758,7 +782,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let track_spend = Arc::clone(&spend);
     let task = tokio::spawn(run_session(guard, params.mcp_handle.clone(), async move {
         let mut model = params.model;
-        let mut provider = match connect(&mut model, params.timeouts).await {
+        let mut provider = match connect(&mut model, params.timeouts, connector.as_deref()).await {
             Ok(provider) => provider,
             // Before any run opened: the session itself fails to start.
             Err(e) => {
@@ -833,7 +857,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                         .filter(|candidate| params.model_policy.allows(&candidate.spec()))
                     && new_model.spec() != model.spec()
                 {
-                    match connect(&mut new_model, params.timeouts).await {
+                    match connect(&mut new_model, params.timeouts, connector.as_deref()).await {
                         Ok(switched) => {
                             provider = switched;
                             model = new_model;
@@ -1567,6 +1591,7 @@ mod tests {
             excluded_tools: Vec::new(),
             unattended: true,
             background,
+            connector: None,
         })
         .await
     }

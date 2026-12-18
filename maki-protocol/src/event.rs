@@ -541,8 +541,9 @@ pub struct SessionConfig {
     /// `provider/model`.
     pub model: String,
     pub mode: Mode,
-    /// Spelled as the `thinking` setting is.
-    pub thinking: String,
+    /// Spelled as the `thinking` setting is, `None` while the session leaves
+    /// it to the model's default.
+    pub thinking: Option<String>,
     pub fast: bool,
     pub yolo: bool,
     pub workflow: bool,

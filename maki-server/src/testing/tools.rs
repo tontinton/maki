@@ -1,0 +1,155 @@
+//! Tools the suite's scripted model calls: one that meets the permission
+//! prompt, and one that stands in for a subagent asking through the root.
+
+use std::borrow::Cow;
+use std::future::ready;
+use std::sync::Arc;
+
+use maki_agent::permissions::TaggedAnswer;
+use maki_agent::tools::{
+    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
+    PermissionScopes, Tool, ToolContext, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
+};
+use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolOutput};
+use maki_config::ToolKey;
+use serde_json::{Value, json};
+use tokio::sync::mpsc::unbounded_channel;
+
+pub(super) const GUARDED_TOOL: &str = "guarded";
+pub(super) const DELEGATE_TOOL: &str = "delegate";
+pub(super) const TARGET_FIELD: &str = "target";
+pub(super) const ANSWERABLE_FIELD: &str = "answerable";
+/// The call the stand-in subagent asks about, under its own session.
+pub(super) const SUBAGENT_CALL: &str = "toolu_child";
+pub(super) const GUARDED_RAN: &str = "ran";
+/// What the stand-in subagent answers when its ask came back unanswered.
+pub(super) const NO_ANSWER: &str = "no answer";
+const SUBAGENT_NAME: &str = "helper";
+const SUBAGENT_SCOPE: &str = "child.txt";
+const PLUGIN: &str = "api-suite";
+const GUARDED_DESCRIPTION: &str = "Runs once the user allows its target.";
+const DELEGATE_DESCRIPTION: &str = "Hands the work to a subagent.";
+const REGISTER_FAILED: &str = "the suite's tools must register";
+
+pub(super) fn registry() -> Arc<ToolRegistry> {
+    let registry = ToolRegistry::new();
+    let source = ToolSource {
+        plugin: Arc::from(PLUGIN),
+    };
+    let tools: [Arc<dyn Tool>; 2] = [Arc::new(Guarded), Arc::new(Delegate)];
+    for tool in tools {
+        registry
+            .register(tool, source.clone())
+            .expect(REGISTER_FAILED);
+    }
+    Arc::new(registry)
+}
+
+struct Guarded;
+
+struct GuardedCall {
+    target: String,
+}
+
+impl Tool for Guarded {
+    fn name(&self) -> &str {
+        GUARDED_TOOL
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        GUARDED_DESCRIPTION.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {TARGET_FIELD: {"type": "string"}}})
+    }
+
+    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        let target = input[TARGET_FIELD].as_str().unwrap_or_default().to_owned();
+        Ok(Box::new(GuardedCall { target }))
+    }
+}
+
+impl ToolInvocation for GuardedCall {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(GUARDED_TOOL.into()))
+    }
+
+    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        Box::pin(ready(Some(PermissionScopes::single(self.target.clone()))))
+    }
+
+    fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
+        let output = ToolOutput::Plain(GUARDED_RAN.into());
+        Box::pin(ready(ToolExecResult::from(Ok(output))))
+    }
+}
+
+/// Asks permission the way a subagent's relay does: a `PermissionRequest`
+/// stamped with the subagent, answered on its own channel, which a session
+/// nested in a subagent lacks. Its output is the answer it got.
+struct Delegate;
+
+struct DelegateCall {
+    answerable: bool,
+}
+
+impl Tool for Delegate {
+    fn name(&self) -> &str {
+        DELEGATE_TOOL
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        DELEGATE_DESCRIPTION.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {ANSWERABLE_FIELD: {"type": "boolean"}}})
+    }
+
+    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        let answerable = input[ANSWERABLE_FIELD].as_bool().unwrap_or(true);
+        Ok(Box::new(DelegateCall { answerable }))
+    }
+}
+
+impl ToolInvocation for DelegateCall {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(DELEGATE_TOOL.into()))
+    }
+
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        Box::pin(async move {
+            let (answer_tx, mut answers) = unbounded_channel();
+            let subagent = SubagentInfo {
+                parent_tool_use_id: ctx.tool_use_id.clone().unwrap_or_default(),
+                name: SUBAGENT_NAME.into(),
+                prompt: None,
+                model: None,
+                opts: None,
+                answer_tx: self.answerable.then_some(answer_tx),
+                control: Arc::default(),
+                parent_call: None,
+            };
+            let request = Envelope {
+                event: AgentEvent::PermissionRequest {
+                    id: SUBAGENT_CALL.into(),
+                    tool: ToolKey::native(GUARDED_TOOL),
+                    scopes: vec![SUBAGENT_SCOPE.into()],
+                    reason: None,
+                },
+                subagent: Some(subagent),
+                run_id: ctx.event_tx.run_id(),
+            };
+            let asked = ctx.event_tx.send_envelope(request).is_ok() && self.answerable;
+            let answer = match asked {
+                true => ctx.cancel.race(answers.recv()).await.ok().flatten(),
+                false => None,
+            };
+            let text = answer
+                .and_then(|raw| TaggedAnswer::decode(&raw))
+                .map_or_else(|| NO_ANSWER.to_owned(), |tagged| tagged.answer.encode());
+            ToolExecResult::from(Ok(ToolOutput::Plain(text.into())))
+        })
+    }
+}

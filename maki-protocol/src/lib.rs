@@ -39,7 +39,7 @@ pub use session::{
     ApiError, Attendance, BackgroundMode, ClientInfo, CommandAck, EventStream, ExcludedTools,
     HostInfo, ListFilter, LiveState, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint,
     SessionApi, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscriber,
-    Subscription, TokenUsage,
+    Subscription, TokenUsage, feature,
 };
 pub use ui::{UiEvent, UiRequest, UiSupport};
 pub use view::{
@@ -270,6 +270,7 @@ mod tests {
                 RejectCode::KeyReused,
                 RejectCode::ItemNotQueued,
                 RejectCode::NotMovable,
+                RejectCode::UnknownModel,
             ],
             LiveState as "live_state" => [
                 LiveState::Idle,
@@ -373,7 +374,7 @@ mod tests {
             ConfigChange as "config_change" => [
                 ConfigChange::Model { model: MODEL.into() },
                 ConfigChange::Mode { mode: Mode::Build },
-                ConfigChange::Thinking { thinking: THINKING.into() },
+                ConfigChange::Thinking { thinking: Some(THINKING.into()) },
                 ConfigChange::Fast { on: true },
                 ConfigChange::Yolo { on: false },
                 ConfigChange::Workflow { on: true },
@@ -463,7 +464,7 @@ mod tests {
                     config: SessionConfig {
                         model: MODEL.into(),
                         mode: Mode::Plan { path: PATH.into() },
-                        thinking: THINKING.into(),
+                        thinking: Some(THINKING.into()),
                         fast: false,
                         yolo: true,
                         workflow: true,
@@ -693,10 +694,12 @@ mod tests {
             media_type: ImageMediaType::Unknown(json!(FUTURE_TAG)),
             data: IMAGE_DATA.into(),
         };
-        assert!(matches!(
-            ImageSource::try_from(image),
-            Err(ApiError::Unsupported { .. })
-        ));
+        assert_eq!(
+            ImageSource::try_from(image).err(),
+            Some(ApiError::Unsupported {
+                feature: FUTURE_TAG.into()
+            })
+        );
     }
 
     #[test]

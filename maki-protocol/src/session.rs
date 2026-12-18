@@ -31,9 +31,11 @@ pub trait SessionApi: Send + Sync {
     async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError>;
     /// Commands go through a subscription, which names the session and the
     /// sender, so the host knows whose policy a run follows. The host keeps
-    /// the ack of each `key` and answers a resend with it, without acting
-    /// again. The same key with a different command is rejected with
-    /// `RejectCode::KeyReused`. Keys do not outlive the `LogEpoch`.
+    /// the ack of each recent `key` and answers a resend with it, without
+    /// acting again. The same key with a different command is rejected with
+    /// `RejectCode::KeyReused`. Keys do not outlive the `LogEpoch`, and a host
+    /// keeps a bounded number of them, oldest out first: a resend of a key it
+    /// no longer keeps acts as a new command.
     async fn send(
         &self,
         sub: &SubscriptionId,
@@ -125,10 +127,66 @@ pub struct SessionInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostInfo {
     pub version: String,
-    /// Feature name to version, as ACP capability `_meta` carries
+    /// [`feature`] key to version, as ACP capability `_meta` carries
     /// `"sh.maki/<feature>": version`. A command whose feature is missing
-    /// gets `ApiError::Unsupported`.
+    /// gets `ApiError::Unsupported` with its key.
     pub features: BTreeMap<String, u32>,
+}
+
+/// The keys of `HostInfo::features` and `ApiError::Unsupported` (decision
+/// 22). Prompting, the queue, `EndInput`, cancelling a run, an item or all,
+/// and answering asks are what every host does, so they have no key. A
+/// command's key is its wire `type`. A variant of one of its fields joins
+/// the command's key with its own: `cancel_tool`, `config_thinking`.
+pub mod feature {
+    use serde_json::Value;
+
+    const TYPE_TAG: &str = "type";
+    const JOINER: &str = "_";
+
+    pub const FORK: &str = "fork";
+    pub const COMPACT: &str = "compact";
+    pub const SET_DRAFT: &str = "set_draft";
+    pub const STEER: &str = "steer";
+    pub const REWIND: &str = "rewind";
+    pub const BACKGROUND: &str = "background";
+    pub const TASK_STOP: &str = "task_stop";
+    pub const SUBAGENT_SEND: &str = "subagent_send";
+    pub const BTW: &str = "btw";
+    pub const SHELL: &str = "shell";
+    pub const RELOAD: &str = "reload";
+    pub const MCP_TOGGLE: &str = "mcp_toggle";
+    pub const UI: &str = "ui";
+    pub const CANCEL: &str = "cancel";
+    pub const CANCEL_SUBAGENT: &str = "cancel_subagent";
+    pub const CANCEL_TOOL: &str = "cancel_tool";
+    pub const CANCEL_BTW: &str = "cancel_btw";
+    pub const CONFIG: &str = "config";
+    pub const CONFIG_MODEL: &str = "config_model";
+    pub const CONFIG_MODE: &str = "config_mode";
+    pub const CONFIG_YOLO: &str = "config_yolo";
+    pub const CONFIG_THINKING: &str = "config_thinking";
+    pub const CONFIG_FAST: &str = "config_fast";
+    pub const CONFIG_WORKFLOW: &str = "config_workflow";
+    pub const CONFIG_CONTEXT_WINDOW: &str = "config_context_window";
+    pub const ANSWER: &str = "answer";
+    /// More than one subscription attached to a session at once.
+    pub const SEVERAL_SUBSCRIBERS: &str = "several_subscribers";
+
+    /// The key of a variant this build cannot name, from its wire form: its
+    /// `type` tag, or the string of a unit enum. `parent` is the key of the
+    /// command it is a field of.
+    pub fn unknown(parent: Option<&str>, raw: &Value) -> String {
+        let name = raw
+            .get(TYPE_TAG)
+            .and_then(Value::as_str)
+            .or_else(|| raw.as_str())
+            .unwrap_or_default();
+        match parent {
+            Some(parent) => [parent, name].join(JOINER),
+            None => name.to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -250,6 +308,8 @@ pub enum RejectCode {
     ItemNotQueued,
     /// `Command::Background` on a call that cannot move now.
     NotMovable,
+    /// `ConfigChange::Model` named a model the host cannot run.
+    UnknownModel,
     #[serde(skip)]
     Unknown(Value),
 }

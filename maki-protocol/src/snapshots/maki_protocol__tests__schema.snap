@@ -564,7 +564,8 @@ expression: catalog()
     "cursor_not_cuttable",
     "key_reused",
     "item_not_queued",
-    "not_movable"
+    "not_movable",
+    "unknown_model"
   ],
   "RunCause": [
     {

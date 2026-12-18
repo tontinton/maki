@@ -8,7 +8,7 @@ use strum::VariantNames;
 use crate::ask::AskAnswer;
 use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ToolCallId};
 use crate::open_enum::open_enum;
-use crate::session::ApiError;
+use crate::session::{ApiError, feature};
 use crate::ui::UiEvent;
 
 /// An intent. The host answers with events, never by mutating client state.
@@ -125,7 +125,7 @@ impl TryFrom<Image> for ImageSource {
             ImageMediaType::Webp => ProviderImageMediaType::Webp,
             ImageMediaType::Unknown(raw) => {
                 return Err(ApiError::Unsupported {
-                    feature: format!("image type {raw}"),
+                    feature: feature::unknown(None, &raw),
                 });
             }
         };
@@ -226,9 +226,11 @@ pub enum ConfigChange {
     Mode {
         mode: Mode,
     },
-    /// Spelled as the `thinking` setting is, like `off`, `adaptive`, `high` or `8192`.
+    /// Spelled as the `thinking` setting is, like `off`, `adaptive`, `high` or
+    /// `8192`, as `SessionConfig::thinking` is. `None` returns to the model's
+    /// default.
     Thinking {
-        thinking: String,
+        thinking: Option<String>,
     },
     Fast {
         on: bool,

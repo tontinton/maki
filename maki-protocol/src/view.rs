@@ -10,7 +10,7 @@ use crate::event::{
     SessionConfig, SessionEvent, SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo,
     ToolStatus,
 };
-use crate::ids::{AskId, MessageId, RunId, SessionId, ToolCallId};
+use crate::ids::{AskId, MessageId, RunId, SessionId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
@@ -60,6 +60,8 @@ pub struct ThreadView {
     pub runs: Vec<RunRecord>,
     /// The session's spend so far, as its last `Usage` said.
     pub totals: SessionTotals,
+    /// The message the last `Usage` named, which may never commit.
+    pub last_usage: Option<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +89,10 @@ pub struct CallState {
 pub struct RunRecord {
     pub run: RunId,
     pub cause: RunCause,
+    /// The `by` of its `RunStarted`: the sender of the item it runs, whose
+    /// attendance its asks follow (decision 5). `None` follows the session
+    /// default.
+    pub by: Option<SubscriptionId>,
     pub ended: Option<RunEnd>,
 }
 
@@ -159,16 +165,17 @@ impl SessionView {
             }
             _ => {}
         }
+        let by = sequenced.by.as_ref();
         match &sequenced.origin {
             None => {
                 self.apply_root(event);
-                self.root.apply(event);
+                self.root.apply(event, by);
             }
             Some(origin) => self
                 .children
                 .entry(origin.child.clone())
                 .or_default()
-                .apply(event),
+                .apply(event, by),
         }
     }
 
@@ -233,11 +240,12 @@ impl SessionView {
 }
 
 impl ThreadView {
-    fn apply(&mut self, event: &SessionEvent) {
+    fn apply(&mut self, event: &SessionEvent, by: Option<&SubscriptionId>) {
         match event {
             SessionEvent::RunStarted { run, cause } => self.runs.push(RunRecord {
                 run: run.clone(),
                 cause: cause.clone(),
+                by: by.cloned(),
                 ended: None,
             }),
             SessionEvent::RunEnded {
@@ -290,7 +298,12 @@ impl ThreadView {
                     state.movable = *movable;
                 }
             }
-            SessionEvent::Usage { totals, .. } => self.totals.clone_from(totals),
+            SessionEvent::Usage {
+                message, totals, ..
+            } => {
+                self.totals.clone_from(totals);
+                self.last_usage = Some(message.clone());
+            }
             SessionEvent::Retry { .. } => {
                 self.streaming.clear();
                 self.fail_open_calls();

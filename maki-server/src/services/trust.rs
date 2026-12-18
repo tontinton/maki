@@ -1,7 +1,8 @@
 use std::path::Path;
 
-use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
+use maki_config::project::{self, TrustAnswer, TrustMode, TrustState, policy_grant};
 use maki_config::{ProjectConfig, TrustConfig};
+use maki_protocol::ProjectAnswers;
 use maki_storage::StateDir;
 use tracing::{info, warn};
 
@@ -27,6 +28,19 @@ pub fn session_project_config(
         warn!(%warning, "ACP project configuration trust warning");
     }
     decision.project_config
+}
+
+/// Where the project-wide answers of a session's permissions land, as the
+/// TUI's prompt says it. Only a folder whose trust would load nothing
+/// offers trusting it to save them. Reads the trust store.
+pub fn project_answers(project: &ProjectConfig, cwd: &Path, storage: &StateDir) -> ProjectAnswers {
+    if project.is_trusted() {
+        return ProjectAnswers::Saved;
+    }
+    match project::resolve(storage, cwd, TrustMode::Consult).state {
+        TrustState::Vacant(_) => ProjectAnswers::SessionUntilTrusted,
+        _ => ProjectAnswers::SessionOnly,
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +224,36 @@ mod tests {
             TrustStatus::Rejected,
             "the rejection must survive a matching policy"
         );
+    }
+
+    #[test_case(false, false, ProjectAnswers::SessionUntilTrusted ; "a_folder_that_ships_nothing_offers_trust")]
+    #[test_case(true, false, ProjectAnswers::SessionOnly ; "a_gated_folder_keeps_them_for_the_session")]
+    #[test_case(true, true, ProjectAnswers::Saved ; "a_trusted_folder_saves_them")]
+    fn project_answers_follow_the_folder_trust(
+        gated: bool,
+        trusted: bool,
+        expected: ProjectAnswers,
+    ) {
+        let state = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        if gated {
+            gated_project(project.path());
+        } else {
+            std::fs::create_dir(project.path().join(".git")).unwrap();
+        }
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        if trusted {
+            let folder = CanonicalFolder::resolve(project.path()).unwrap();
+            project::grant(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
+        }
+        let config = session_project_config(
+            project.path(),
+            &storage,
+            TrustMode::Consult,
+            &TrustConfig::default(),
+        );
+
+        assert_eq!(project_answers(&config, project.path(), &storage), expected);
     }
 
     fn bash_rule(rule: &PermissionRule, scope: &str, effect: Effect) -> bool {

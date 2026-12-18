@@ -1,8 +1,9 @@
 //! The agent's events as session events. Every `AgentEvent` either becomes
 //! `SessionEvent`s in `Projection::agent` or is dropped there with its
 //! reason. The projection mints the host's ids through the source it was
-//! given, and reads no clock and does no I/O: what the agent never says (a
-//! dispatch, a subagent's end) the host feeds in as an [`Input`] of its own.
+//! given, and reads no clock and does no I/O: what the agent never says (the
+//! queue items a run runs, a subagent's end) the host feeds in as an
+//! [`Input`] of its own.
 //! The transcript comes from the history's own report of each change, so it
 //! is exactly what the agent keeps.
 
@@ -40,9 +41,11 @@ pub enum Input<'a> {
         event: AgentEvent,
         subagent: Option<Child<'a>>,
     },
-    /// The host handed queued work to the idle agent. The run starts here,
-    /// not when the agent says so, so a run that fails to start still ends.
-    Dispatched { cause: RunCause },
+    /// The root agent started the run of work the host handed it, so the run
+    /// names that work. The host feeds it in place of the agent's
+    /// `RunStarted`, and ahead of an error that ended the work before its run
+    /// started, so that work still gets its one run.
+    Started { cause: RunCause },
     /// A subagent's session ended, as [`subagent_end`] reads its control.
     SubagentEnded {
         parent_tool_call: &'a str,
@@ -205,6 +208,14 @@ impl<M: FnMut() -> String> Projection<M> {
         }
     }
 
+    /// The origin of the subagent whose stamp names `parent_tool_use_id`,
+    /// once it spoke.
+    pub fn origin(&self, parent_tool_use_id: &str) -> Option<&Origin> {
+        self.subagents
+            .get(parent_tool_use_id)
+            .map(|subagent| &subagent.announced.origin)
+    }
+
     pub fn project(&mut self, input: Input<'_>) -> Vec<Projected> {
         let mut out = Out::default();
         let session = match input {
@@ -219,7 +230,7 @@ impl<M: FnMut() -> String> Projection<M> {
                 self.agent(event, session, &mut out);
                 session
             }
-            Input::Dispatched { cause } => {
+            Input::Started { cause } => {
                 self.open_run(None, cause, &mut out);
                 None
             }
@@ -246,8 +257,8 @@ impl<M: FnMut() -> String> Projection<M> {
             self.open_run(session, RunCause::Prompt { items: Vec::new() }, out);
         }
         match event {
-            // The dispatch opened the host's runs. One the host did not
-            // dispatch opens here.
+            // `Input::Started` opens the runs of the host's work. One the
+            // host did not hand over opens here.
             AgentEvent::RunStarted { origin } => {
                 if self.stream(session).0.run.is_none() {
                     let cause = self.cause(origin);
@@ -755,8 +766,9 @@ fn tool_output(output: &AgentToolOutput) -> ToolOutput {
     }
 }
 
-/// The kinds a frontend renders from fields. A diff never says whether its
-/// call created the file, so `old_text` is always there.
+/// The kinds a frontend renders from fields. A diff comes only from the edit
+/// tools, which change a file that exists, so `old_text` is always there.
+/// `write`, the one tool that creates files, answers in plain text.
 fn tool_content(output: &AgentToolOutput) -> Option<ToolContent> {
     let content = match output {
         AgentToolOutput::Diff {
@@ -906,7 +918,7 @@ fn steer_kind(kind: AgentSteerKind) -> SteerKind {
     }
 }
 
-fn spent(totals: RunTotals) -> SessionTotals {
+pub(crate) fn spent(totals: RunTotals) -> SessionTotals {
     SessionTotals {
         usage: totals.usage.into(),
         cost: totals.cost,
@@ -927,7 +939,7 @@ fn saturate(count: impl TryInto<u32>) -> u32 {
     count.try_into().unwrap_or(u32::MAX)
 }
 
-fn add(total: &mut SessionTotals, more: &SessionTotals) {
+pub(crate) fn add(total: &mut SessionTotals, more: &SessionTotals) {
     total.usage.input += more.usage.input;
     total.usage.output += more.usage.output;
     total.usage.cache_creation += more.usage.cache_creation;
@@ -1045,7 +1057,7 @@ mod tests {
     enum Step {
         Root(AgentEvent),
         Child(AgentEvent),
-        Dispatched,
+        Started,
         ChildEnded,
     }
 
@@ -1063,7 +1075,7 @@ mod tests {
                         started_at: STARTED_AT,
                     }),
                 },
-                Self::Dispatched => Input::Dispatched {
+                Self::Started => Input::Started {
                     cause: RunCause::Prompt {
                         items: vec![item()],
                     },
@@ -1288,8 +1300,7 @@ mod tests {
             ..finished(CALL, TOOL, RECEIPT)
         };
         vec![
-            Step::Dispatched,
-            root(prompt_run()),
+            Step::Started,
             root(appended(Message::user(PROMPT.into()))),
             root(pending(CALL, TOOL)),
             root(turn(calling(CALL, TOOL))),
@@ -1330,8 +1341,7 @@ mod tests {
         let read = finished(READ_CALL, READ_TOOL, FILE_TEXT);
         let task = finished(TASK_CALL, TASK_TOOL, SUBAGENT_ANSWER);
         vec![
-            Step::Dispatched,
-            root(prompt_run()),
+            Step::Started,
             root(appended(Message::user(PROMPT.into()))),
             root(pending(TASK_CALL, TASK_TOOL)),
             root(turn(calling(TASK_CALL, TASK_TOOL))),
@@ -1362,8 +1372,7 @@ mod tests {
 
     fn retry_run() -> Vec<Step> {
         vec![
-            Step::Dispatched,
-            root(prompt_run()),
+            Step::Started,
             root(appended(Message::user(PROMPT.into()))),
             root(text(STALE_DELTA)),
             root(retry()),
@@ -1377,8 +1386,7 @@ mod tests {
     /// The history reports the cut reply and the marker before the `Done`.
     fn cancel_run() -> Vec<Step> {
         vec![
-            Step::Dispatched,
-            root(prompt_run()),
+            Step::Started,
             root(appended(Message::user(PROMPT.into()))),
             root(AgentEvent::ThinkingDelta {
                 text: THOUGHT.into(),
@@ -1480,7 +1488,7 @@ mod tests {
     fn every_agent_event_maps_or_is_dropped(event: AgentEvent, expected: &[&str]) {
         let explorer = explorer();
         let mut projection = projection();
-        for step in [Step::Dispatched, root(pending(CALL, TOOL))] {
+        for step in [Step::Started, root(pending(CALL, TOOL))] {
             projection.project(step.input(&explorer));
         }
         assert_eq!(
@@ -1489,7 +1497,8 @@ mod tests {
         );
     }
 
-    #[test_case(vec![Step::Dispatched, root(prompt_run())], RunCause::Prompt { items: vec![item()] } ; "dispatch_names_its_items")]
+    #[test_case(vec![Step::Started], RunCause::Prompt { items: vec![item()] } ; "started_work_names_its_items")]
+    #[test_case(vec![root(prompt_run())], RunCause::Prompt { items: Vec::new() } ; "a_prompt_the_host_never_handed_over_names_none")]
     #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Woken { text: WAKE_RESULT.into() } })], RunCause::Wake ; "woken_is_a_wake")]
     #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Requested })], RunCause::Compact { item: QueueItemId(minted_id(1)) } ; "requested_compact_mints_its_item")]
     #[test_case(vec![child(text(SUBAGENT_ANSWER))], RunCause::Prompt { items: Vec::new() } ; "subagent_runs_from_its_first_word")]
@@ -1505,7 +1514,7 @@ mod tests {
     }
 
     #[test_case(
-        vec![Step::Dispatched, root(auth_error())],
+        vec![Step::Started, root(auth_error())],
         &[RUN_STARTED, RUN_ENDED],
         SessionEvent::RunEnded {
             run: RunId(minted_id(1)),
@@ -1566,7 +1575,7 @@ mod tests {
     fn open_calls_are_dropped_on(closing: AgentEvent) {
         let explorer = explorer();
         let mut projection = projection();
-        for step in [Step::Dispatched, root(pending(CALL, TOOL)), root(closing)] {
+        for step in [Step::Started, root(pending(CALL, TOOL)), root(closing)] {
             projection.project(step.input(&explorer));
         }
         assert!(
@@ -1579,7 +1588,7 @@ mod tests {
     #[test]
     fn call_ids_repeat_across_sessions() {
         let projected = project_all(vec![
-            Step::Dispatched,
+            Step::Started,
             root(pending(CALL, TOOL)),
             child(pending(CALL, TOOL)),
             child(tool_done(finished(CALL, TOOL, FILE_TEXT))),
@@ -1596,7 +1605,7 @@ mod tests {
     #[test]
     fn root_totals_count_every_turn_of_the_tree_once() {
         let projected = project_all(vec![
-            Step::Dispatched,
+            Step::Started,
             root(turn(calling(TASK_CALL, TASK_TOOL))),
             child(turn(assistant(SUBAGENT_ANSWER))),
             root(turn(assistant(FINAL_ANSWER))),

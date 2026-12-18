@@ -4168,12 +4168,15 @@ dependencies = [
 name = "maki-server"
 version = "0.8.0"
 dependencies = [
+ "async-trait",
+ "futures",
  "maki-agent",
  "maki-config",
  "maki-lua",
  "maki-protocol",
  "maki-providers",
  "maki-storage",
+ "serde",
  "serde_json",
  "tempfile",
  "test-case",
