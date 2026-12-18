@@ -344,14 +344,9 @@ impl LocalEndpoint {
                 Some(ModelInfo {
                     id: m.id,
                     context_window: Some(context_window),
-                    max_output_tokens: None,
                     pricing: Some(ModelPricing::ZERO),
-                    supports_thinking: None,
                     supports_vision,
-                    tier: None,
-                    provider_info: None,
-                    extra: None,
-                    effort: None,
+                    ..Default::default()
                 })
             })
             .collect();
@@ -497,14 +492,11 @@ impl LocalEndpoint {
             .map(|(m, d)| ModelInfo {
                 context_window: ollama_served_window(&loaded, &m.id).or(d.context_window),
                 id: m.id,
-                max_output_tokens: None,
                 pricing: Some(ModelPricing::ZERO),
                 supports_thinking: d.supports_thinking,
                 supports_vision: d.supports_vision,
-                tier: None,
-                provider_info: None,
-                extra: None,
                 effort: d.effort,
+                ..Default::default()
             })
             .collect();
         models.sort_by(|a, b| a.id.cmp(&b.id));

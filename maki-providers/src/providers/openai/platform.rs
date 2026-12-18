@@ -194,15 +194,11 @@ impl PlanModel {
         ModelInfo {
             id: self.slug,
             context_window: self.context_window.filter(|&window| window > 0),
-            max_output_tokens: None,
-            pricing: None,
             supports_thinking: Some(!info.efforts.is_empty()),
             supports_vision: (!self.input_modalities.is_empty())
                 .then(|| self.input_modalities.iter().any(|m| m == IMAGE_MODALITY)),
-            tier: None,
             provider_info: Some(Arc::new(info)),
-            extra: None,
-            effort: None,
+            ..Default::default()
         }
     }
 }

@@ -452,10 +452,7 @@ fn parse_models(body: &Value, overrides: &Overrides) -> Vec<ModelInfo> {
                     .supports_thinking
                     .or_else(|| routed_spec(provider_id, &ov).map(|spec| spec.supports_thinking)),
                 supports_vision: ov.supports_vision,
-                tier: None,
-                provider_info: None,
-                extra: None,
-                effort: None,
+                ..Default::default()
             })
         })
         .collect()
