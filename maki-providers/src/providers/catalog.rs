@@ -241,44 +241,34 @@ impl ProviderData {
             .with_base_url(self.base_url.clone()))
     }
 
-    pub fn build_auth(&self, state_dir: &StateDir) -> Result<Authentication, AgentError> {
-        if let Some(key) = self.resolve_api_key(state_dir) {
-            return Ok(Authentication::KeyBased(self.auth_for(&key)?));
-        }
-        match self.quirks.free_tier {
-            Some(tier) => Ok(Authentication::FreeKey(
-                self.auth_for(tier.public_key)?,
-                tier,
-            )),
-            None => Ok(Authentication::NoAuth),
-        }
-    }
-
     /// Whether [`CatalogProvider::new`] would build, asked without building
     /// it and its clients. A free tier counts opted in or not: the opt-in
     /// only picks [`CatalogAuth::FreeOnly`] over [`CatalogAuth::Gated`].
     pub(crate) fn catalog_available(&self, state_dir: &StateDir) -> bool {
-        matches!(
-            self.build_auth(state_dir),
-            Ok(Authentication::KeyBased(_) | Authentication::FreeKey(..))
-        )
+        self.catalog_auth(state_dir, false).is_ok()
     }
 
+    /// The free tier's auth is built even when it ends up [`CatalogAuth::Gated`],
+    /// so a broken `[<slug>.headers]` fails either way.
     pub(crate) fn catalog_auth(
         &self,
         state_dir: &StateDir,
         allow_free_fallback: bool,
     ) -> Result<CatalogAuth, AgentError> {
-        Ok(match self.build_auth(state_dir)? {
-            Authentication::KeyBased(auth) => CatalogAuth::Keyed(auth),
-            Authentication::FreeKey(auth, _) if allow_free_fallback => CatalogAuth::FreeOnly(auth),
-            Authentication::FreeKey(_, tier) => CatalogAuth::Gated(tier),
-            Authentication::NoAuth => {
-                let slug = &self.slug;
-                return Err(config_error(format!(
-                    "no API key configured for provider '{slug}'; run `maki auth login {slug}`"
-                )));
-            }
+        if let Some(key) = self.resolve_api_key(state_dir) {
+            return Ok(CatalogAuth::Keyed(self.auth_for(&key)?));
+        }
+        let Some(tier) = self.quirks.free_tier else {
+            let slug = &self.slug;
+            return Err(config_error(format!(
+                "no API key configured for provider '{slug}'; run `maki auth login {slug}`"
+            )));
+        };
+        let auth = self.auth_for(tier.public_key)?;
+        Ok(if allow_free_fallback {
+            CatalogAuth::FreeOnly(auth)
+        } else {
+            CatalogAuth::Gated(tier)
         })
     }
 
@@ -289,14 +279,13 @@ impl ProviderData {
     ) -> Vec<ModelInfo> {
         // A broken `[<slug>.headers]` hides the models instead of killing the
         // whole listing; creating the provider reports the real error.
-        let Ok(auth) = self.build_auth(state_dir) else {
+        let Ok(auth) = self.catalog_auth(state_dir, enable_free_models) else {
             return Vec::new();
         };
-        let unlocks = Unlocks::from_authentication(&auth);
         let mut models: Vec<ModelInfo> = self
             .models
             .iter()
-            .filter(|(_, meta)| self.lists_model(meta, unlocks, enable_free_models))
+            .filter(|(_, meta)| self.lists_model(meta, &auth, enable_free_models))
             .map(|(model_id, meta)| meta.model_info(model_id))
             .collect();
         models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -306,42 +295,20 @@ impl ProviderData {
     /// The one listing rule both wires read: a provider with a free tier treats
     /// zero-priced rows as opt-in, a freemium catalog shows them either way,
     /// and the public key unlocks only the free ones.
-    fn lists_model(&self, meta: &CatalogMeta, unlocks: Unlocks, enable_free_models: bool) -> bool {
+    fn lists_model(
+        &self,
+        meta: &CatalogMeta,
+        auth: &CatalogAuth,
+        enable_free_models: bool,
+    ) -> bool {
         let free = is_free_model(meta);
         let shows_free = self.quirks.free_tier.is_none() || enable_free_models;
         (shows_free || !free)
-            && match unlocks {
-                Unlocks::All => true,
-                Unlocks::FreeOnly => free,
-                Unlocks::Nothing => false,
+            && match auth {
+                CatalogAuth::Keyed(_) => true,
+                CatalogAuth::FreeOnly(_) => free,
+                CatalogAuth::Gated(_) => false,
             }
-    }
-}
-
-/// What a resolved credential lets a listing show, so both wires spell the auth
-/// rule once.
-#[derive(Clone, Copy)]
-enum Unlocks {
-    All,
-    FreeOnly,
-    Nothing,
-}
-
-impl Unlocks {
-    fn from_authentication(auth: &Authentication) -> Self {
-        match auth {
-            Authentication::KeyBased(_) => Self::All,
-            Authentication::FreeKey(..) => Self::FreeOnly,
-            Authentication::NoAuth => Self::Nothing,
-        }
-    }
-
-    fn from_catalog_auth(auth: &CatalogAuth) -> Self {
-        match auth {
-            CatalogAuth::Keyed(_) => Self::All,
-            CatalogAuth::FreeOnly(_) => Self::FreeOnly,
-            CatalogAuth::Gated(_) => Self::Nothing,
-        }
     }
 }
 
@@ -382,16 +349,6 @@ impl CatalogMeta {
             effort: None,
         }
     }
-}
-
-#[derive(Clone)]
-pub enum Authentication {
-    /// User has a configured API key — all models accessible
-    KeyBased(ResolvedAuth),
-    /// The provider's public token; unlocks zero-priced models only
-    FreeKey(ResolvedAuth, FreeTier),
-    /// No authentication available
-    NoAuth,
 }
 
 pub(crate) struct CatalogData {
@@ -1039,7 +996,6 @@ impl Provider for CatalogProvider {
                 true => self.served_ids().await,
                 false => None,
             };
-            let unlocks = Unlocks::from_catalog_auth(&self.auth);
             Ok(self
                 .data
                 .models
@@ -1047,7 +1003,7 @@ impl Provider for CatalogProvider {
                 .filter(|(model_id, _)| served.as_ref().is_none_or(|ids| ids.contains(*model_id)))
                 .filter(|(_, meta)| {
                     self.data
-                        .lists_model(meta, unlocks, self.free_models_enabled)
+                        .lists_model(meta, &self.auth, self.free_models_enabled)
                 })
                 .map(|(model_id, meta)| meta.model_info(model_id))
                 .collect())
@@ -1201,7 +1157,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Authentication, CatalogData, CatalogMeta, CatalogTransport, EndpointType, ProviderData,
+        CatalogAuth, CatalogData, CatalogMeta, CatalogTransport, EndpointType, ProviderData,
         ProviderQuirks, SessionRef, StateDir, available_if_warm, parse_model, quirks_for,
     };
     use crate::model::{FactSources, Model, ModelEntry, ModelInfo, ModelPricing};
@@ -1664,7 +1620,7 @@ mod tests {
                 .into_iter()
                 .map(|s| s.to_string())
                 .collect(),
-            npm: "@ai-sdk/anthropic".into(),
+            npm: MESSAGES_NPM.into(),
             api: None,
             models: HashMap::new(),
         };
@@ -1679,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_provider_build_auth_no_key_returns_none() {
+    fn catalog_auth_without_key_or_free_tier_errors() {
         let (_tmp, state_dir) = temp_state_dir();
         let provider = CatalogProvider {
             name: "Test".into(),
@@ -1694,15 +1650,11 @@ mod tests {
             EndpointType::ChatCompletions,
             HashMap::new(),
         );
-        // No env vars and no OPENCODE_API_KEY fallback — no auth
-        assert!(matches!(
-            provider_data.build_auth(&state_dir).unwrap(),
-            Authentication::NoAuth
-        ));
+        assert!(provider_data.catalog_auth(&state_dir, true).is_err());
     }
 
     #[test]
-    fn catalog_provider_build_auth_public_fallback() {
+    fn catalog_auth_public_fallback() {
         let (_tmp, state_dir) = temp_state_dir();
         let provider = CatalogProvider {
             name: "Test".into(),
@@ -1717,18 +1669,18 @@ mod tests {
             EndpointType::ChatCompletions,
             HashMap::new(),
         );
-        let auth = provider_data.build_auth(&state_dir).unwrap();
+        let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
-            Authentication::FreeKey(resolved, _) => {
+            CatalogAuth::FreeOnly(resolved) => {
                 assert_eq!(resolved.header_list()[0].0, "authorization");
                 assert_eq!(resolved.header_list()[0].1, "Bearer public");
             }
-            _ => panic!("expected FreeKey"),
+            _ => panic!("expected FreeOnly"),
         }
     }
 
     #[test]
-    fn catalog_provider_build_auth_key_based() {
+    fn catalog_auth_key_based() {
         let (_tmp, state_dir) = temp_state_dir();
         unsafe { std::env::set_var("MAKI_TEST_AUTH_KEY", "sk-real-key") };
         let provider = CatalogProvider {
@@ -1747,19 +1699,19 @@ mod tests {
             EndpointType::ChatCompletions,
             HashMap::new(),
         );
-        let auth = provider_data.build_auth(&state_dir).unwrap();
+        let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
-            Authentication::KeyBased(resolved) => {
+            CatalogAuth::Keyed(resolved) => {
                 assert_eq!(resolved.header_list()[0].0, "authorization");
                 assert_eq!(resolved.header_list()[0].1, "Bearer sk-real-key");
             }
-            _ => panic!("expected KeyBased"),
+            _ => panic!("expected Keyed"),
         }
         unsafe { std::env::remove_var("MAKI_TEST_AUTH_KEY") };
     }
 
     #[test]
-    fn catalog_provider_build_auth_x_api_key() {
+    fn catalog_auth_x_api_key() {
         let (_tmp, state_dir) = temp_state_dir();
         unsafe { std::env::set_var("MAKI_TEST_ANTHROPIC_KEY", "sk-ant-key") };
         let provider = CatalogProvider {
@@ -1768,7 +1720,7 @@ mod tests {
                 .into_iter()
                 .map(|s| s.to_string())
                 .collect(),
-            npm: "@ai-sdk/anthropic".into(),
+            npm: MESSAGES_NPM.into(),
             api: None,
             models: HashMap::new(),
         };
@@ -1778,13 +1730,13 @@ mod tests {
             EndpointType::Messages,
             HashMap::new(),
         );
-        let auth = provider_data.build_auth(&state_dir).unwrap();
+        let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
-            Authentication::KeyBased(resolved) => {
+            CatalogAuth::Keyed(resolved) => {
                 assert_eq!(resolved.header_list()[0].0, "x-api-key");
                 assert_eq!(resolved.header_list()[0].1, "sk-ant-key");
             }
-            _ => panic!("expected KeyBased"),
+            _ => panic!("expected Keyed"),
         }
         unsafe { std::env::remove_var("MAKI_TEST_ANTHROPIC_KEY") };
     }
@@ -1886,8 +1838,8 @@ mod tests {
         let opencode = result.providers.get("opencode").unwrap();
         assert_eq!(opencode.models.len(), 2, "all models included");
         assert!(matches!(
-            opencode.build_auth(&state_dir).unwrap(),
-            Authentication::FreeKey(..)
+            opencode.catalog_auth(&state_dir, false).unwrap(),
+            CatalogAuth::Gated(_)
         ));
     }
 
@@ -2430,8 +2382,8 @@ mod tests {
         assert!(opencode.models.contains_key("free-model"));
         assert!(opencode.models.contains_key("paid-model"));
         assert!(matches!(
-            opencode.build_auth(&state_dir).unwrap(),
-            Authentication::KeyBased(_)
+            opencode.catalog_auth(&state_dir, false).unwrap(),
+            CatalogAuth::Keyed(_)
         ));
         unsafe { std::env::remove_var("MAKI_TEST_OPENCODE_ALL_81274") };
     }
@@ -2488,8 +2440,8 @@ mod tests {
         assert!(opencode.models.contains_key("free-model"));
         assert!(opencode.models.contains_key("paid-model"));
         assert!(matches!(
-            opencode.build_auth(&state_dir).unwrap(),
-            Authentication::FreeKey(..)
+            opencode.catalog_auth(&state_dir, false).unwrap(),
+            CatalogAuth::Gated(_)
         ));
         // The public key unlocks only free models, and those need the opt-in.
         assert!(opencode.available_models(&state_dir, false).is_empty());
