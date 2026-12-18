@@ -37,6 +37,14 @@ const RETRY_AFTER_HEADER: &str = "retry-after";
 /// the same request fails the same way however long we wait.
 const SHOULD_RETRY_HEADER: &str = "x-should-retry";
 const SHOULD_RETRY_NO: &str = "false";
+const RESET_HEADER: &str = "anthropic-ratelimit-unified-reset";
+/// The window length Codex quotes in a `usage_limit_reached` body, in
+/// minutes: 10080 is the weekly window.
+const WEEKLY_WINDOW_MINUTES: u64 = 10080;
+/// What a 429 chain that failed on a named subscription window says instead
+/// of the generic rate-limit wording, which hides which window refused.
+const QUOTA_USER_MESSAGE: &str = "weekly usage limit reached";
+const QUOTA_RETRY_MESSAGE: &str = "Weekly usage limit reached";
 /// The request field a server names when it refuses reasoning summaries. Every
 /// Responses implementation spells the rejection with a different `code`, so
 /// the field is the only stable part of the answer.
@@ -124,6 +132,11 @@ pub enum AgentError {
         message: String,
         /// What the server's `Retry-After` header asked for, when it sent one.
         retry_after: Option<Duration>,
+        /// When the quota window that refused resets, as the refusal itself
+        /// quoted it (a header or the body). Kept apart from `retry_after`
+        /// because only quota waiting reads it: fed to the ordinary hinted
+        /// budget, a weekly window would be retried hourly for days.
+        quota_reset: Option<Duration>,
         /// The server said `x-should-retry: false`.
         retry_refused: bool,
     },
@@ -159,6 +172,7 @@ pub enum ErrorProjection {
     Api {
         status: u16,
         retry_after: Option<Duration>,
+        quota_reset: Option<Duration>,
         /// The body is read only through these answers, so two wordings that
         /// classify alike are the same error here.
         overflow: Option<Overflow>,
@@ -189,11 +203,13 @@ impl AgentError {
             Self::Api {
                 status,
                 retry_after,
+                quota_reset,
                 retry_refused,
                 ..
             } => ErrorProjection::Api {
                 status: *status,
                 retry_after: *retry_after,
+                quota_reset: *quota_reset,
                 overflow: self.overflow(),
                 quota_exhausted: self.is_quota_exhausted(),
                 auth_error: self.is_auth_error(),
@@ -222,6 +238,7 @@ impl AgentError {
             status,
             message: message.into(),
             retry_after: None,
+            quota_reset: None,
             retry_refused: false,
         }
     }
@@ -386,6 +403,13 @@ impl AgentError {
         self.non_login_error().is_some_and(|error| error.is_quota)
     }
 
+    /// A refusal waiting out a quota window could cure: a 429, or a plan
+    /// quota served on another status. A spend cap is neither, and waiting
+    /// it out is the caller's `RetryPolicy` to make, not this classifier's.
+    pub fn is_quota_refusal(&self) -> bool {
+        matches!(self, Self::Api { status: 429, .. }) || self.is_quota_exhausted()
+    }
+
     /// Every server words the refusal its own way (`parameters: ['thinking']`,
     /// `argument supplied: thinking`, `["body","thinking"]`), so we look for
     /// the name as a whole word. `-` and `_` count as part of a word, or the
@@ -434,6 +458,11 @@ impl AgentError {
         }
         match self {
             Self::Config { message } => message.clone(),
+            Self::Api {
+                status: 429,
+                retry_refused: false,
+                ..
+            } if self.is_weekly_quota() => QUOTA_USER_MESSAGE.into(),
             Self::Api {
                 status: 429,
                 retry_refused: false,
@@ -499,6 +528,7 @@ impl AgentError {
             status,
             message: body,
             retry_after: header(RETRY_AFTER_HEADER).and_then(parse_retry_after),
+            quota_reset: header(RESET_HEADER).and_then(parse_reset_header),
             retry_refused: header(SHOULD_RETRY_HEADER)
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case(SHOULD_RETRY_NO)),
         }
@@ -515,11 +545,32 @@ impl AgentError {
         }
     }
 
+    /// When the refusing quota window resets, as the refusal quoted it.
+    pub fn quota_reset(&self) -> Option<Duration> {
+        match self {
+            Self::Api { quota_reset, .. } => *quota_reset,
+            _ => None,
+        }
+    }
+
+    /// Whether this refusal names the weekly subscription window in its
+    /// body, as Codex's `usage_limit_reached` does.
+    fn is_weekly_quota(&self) -> bool {
+        let Self::Api { message, .. } = self else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(message) else {
+            return false;
+        };
+        value["error"]["limit_window_minutes"].as_u64() == Some(WEEKLY_WINDOW_MINUTES)
+    }
+
     pub fn retry_message(&self) -> String {
         if let Some(error) = self.non_login_error() {
             return error.message;
         }
         match self {
+            Self::Api { status: 429, .. } if self.is_weekly_quota() => QUOTA_RETRY_MESSAGE.into(),
             Self::Api { status: 429, .. } => "Rate limited".into(),
             Self::Api { status: 529, .. } => "Provider is overloaded".into(),
             Self::Api { status, .. } if *status >= 500 => format!("Server error ({status})"),
@@ -581,6 +632,16 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
         Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
         _ => None,
     }
+}
+
+/// Anthropic's instant the unified subscription bucket resets, as epoch
+/// seconds on a 429 from the OAuth path, read as the error's `quota_reset`.
+fn parse_reset_header(value: &str) -> Option<Duration> {
+    let reset = value.trim().parse::<i64>().ok()?;
+    let wait = reset
+        .checked_sub(jiff::Timestamp::now().as_second())
+        .filter(|wait| *wait > 0)?;
+    u64::try_from(wait).ok().map(Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -841,6 +902,25 @@ mod tests {
         );
     }
 
+    const WEEKLY_BODY: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1797793413,"eligible_promo":null,"limit_window_minutes":10080,"resets_in_seconds":482452}}"#;
+
+    #[test]
+    fn a_weekly_body_names_the_weekly_window() {
+        let err = api_msg(429, WEEKLY_BODY);
+
+        assert_eq!(err.retry_message(), QUOTA_RETRY_MESSAGE);
+        assert_eq!(err.user_message(), QUOTA_USER_MESSAGE);
+    }
+
+    #[test]
+    fn a_five_hour_body_stays_generic() {
+        const BODY: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1797206613,"eligible_promo":null,"limit_window_minutes":300,"resets_in_seconds":11580}}"#;
+        let err = api_msg(429, BODY);
+
+        assert_eq!(err.retry_message(), RATE_LIMITED_RETRY_MESSAGE);
+        assert_eq!(err.user_message(), "rate limited, try again in a moment");
+    }
+
     #[test_case(429, RetryKind::RateLimit ; "rate_limit")]
     #[test_case(500, RetryKind::Transient  ; "server_error")]
     #[test_case(529, RetryKind::Transient  ; "overloaded")]
@@ -951,6 +1031,23 @@ mod tests {
             AgentError::Api { status: 429, message, .. } if message == BODY
         ));
         assert_eq!(error.retry_after(), expected);
+    }
+
+    /// A quoted window reset must not reach the hinted budget, or a weekly
+    /// limit is retried hourly for days with quota waiting off.
+    #[test]
+    fn a_quoted_reset_is_kept_out_of_retry_after() {
+        const WAIT: Duration = Duration::from_secs(3_600);
+        let reset_at = (jiff::Timestamp::now().as_second() + WAIT.as_secs() as i64).to_string();
+        let error = AgentError::from_parts(
+            429,
+            |name| (name == RESET_HEADER).then_some(reset_at.as_str()),
+            String::new(),
+        );
+
+        assert_eq!(error.retry_after(), None);
+        let quoted = error.quota_reset().expect("the header quotes a reset");
+        assert!(quoted <= WAIT && quoted > WAIT - Duration::from_secs(5));
     }
 
     #[test_case(429, "false", false ; "rate_limit_refused")]
@@ -1116,13 +1213,16 @@ mod tests {
         for status in CORPUS_STATUSES {
             for message in messages {
                 for retry_after in [None, CORPUS_RETRY_AFTER] {
-                    for retry_refused in [false, true] {
-                        corpus.push(AgentError::Api {
-                            status,
-                            message: message.into(),
-                            retry_after,
-                            retry_refused,
-                        });
+                    for quota_reset in [None, CORPUS_RETRY_AFTER] {
+                        for retry_refused in [false, true] {
+                            corpus.push(AgentError::Api {
+                                status,
+                                message: message.into(),
+                                retry_after,
+                                quota_reset,
+                                retry_refused,
+                            });
+                        }
                     }
                 }
             }
@@ -1166,6 +1266,8 @@ mod tests {
         retry_kind: Option<RetryKind>,
         backoff_kind: Option<RetryKind>,
         retry_after: Option<Duration>,
+        quota_reset: Option<Duration>,
+        quota_refusal: bool,
         overflow: Option<Overflow>,
         quota_exhausted: bool,
         auth_error: bool,
@@ -1180,6 +1282,8 @@ mod tests {
                 retry_kind: error.retry_kind(),
                 backoff_kind: error.backoff_kind(),
                 retry_after: error.retry_after(),
+                quota_reset: error.quota_reset(),
+                quota_refusal: error.is_quota_refusal(),
                 overflow: error.overflow(),
                 quota_exhausted: error.is_quota_exhausted(),
                 auth_error: error.is_auth_error(),

@@ -697,6 +697,7 @@ mod tests {
                 status,
                 message: LISTING_FAILED.into(),
                 retry_after: None,
+                quota_reset: None,
                 retry_refused: false,
             }),
         };
