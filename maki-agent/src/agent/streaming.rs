@@ -977,7 +977,7 @@ mod tests {
     /// the first replay is immediate, later ones pause briefly — and only
     /// once it is spent is the announced reset waited out whole. The
     /// unhinted budget is zero: no ordinary retry may spend those attempts.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_quota_429_is_replayed_at_once_before_consulting_usage() {
         let server = QuotaServer {
             calls: Mutex::default(),
@@ -1041,7 +1041,7 @@ mod tests {
     /// A window still shut refuses every replay. Each burst is bounded
     /// and followed by one wait, which re-arms the burst after it, so two
     /// waits are never taken in a row on the same stale usage answer.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_quota_429_is_waited_out_when_the_user_opted_in() {
         let server = QuotaServer {
             calls: Mutex::default(),
@@ -1089,7 +1089,7 @@ mod tests {
 
     /// With waiting off, the same server fails the turn on its first refusal
     /// and usage is never read.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_quota_429_fails_fast_when_waiting_is_off() {
         let server = QuotaServer {
             calls: Mutex::default(),
@@ -1122,7 +1122,7 @@ mod tests {
     /// `x-should-retry: false` says the same request fails the same way, so
     /// the refusal is not replayed: usage names the reset and the first retry
     /// is the wait.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_refused_quota_429_waits_without_replaying() {
         let server = QuotaServer {
             calls: Mutex::default(),
@@ -1227,16 +1227,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    /// On the paused clock a timeout counts the turn's own sleeps, so it
+    /// fails if the turn sleeps out any wait longer than this.
+    const FAIL_FAST_WITHIN: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
     async fn a_weekly_saturated_quota_fails_fast_past_the_allowed_wait() {
         let server = WeeklyQuotaServer {
             calls: Mutex::default(),
             usage_calls: Mutex::default(),
         };
 
-        let started = std::time::Instant::now();
         let (result, events) = tokio::time::timeout(
-            std::time::Duration::from_secs(90),
+            FAIL_FAST_WITHIN,
             send(
                 &server,
                 &strict_model(STRICT_WINDOW),
@@ -1246,7 +1249,7 @@ mod tests {
             ),
         )
         .await
-        .expect("fails fast instead of parking on the capped hinted retry");
+        .expect("the wait is refused at once, not slept out");
 
         let Err(failure) = result else {
             panic!("the weekly reset is past the allowed wait");
@@ -1274,10 +1277,6 @@ mod tests {
             *server.calls.lock().unwrap(),
             4,
             "three probes, then a failure on the binding reset: {retries:?}"
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(30),
-            "the wait is refused at once, not slept out"
         );
     }
 

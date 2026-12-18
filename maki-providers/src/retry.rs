@@ -4,6 +4,7 @@ use maki_config::{
     DEFAULT_MAX_RETRIES, DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_QUOTA_WAIT_MAX_SECS,
     DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS, ProviderConfig,
 };
+use tokio::time::Instant;
 use tracing::warn;
 
 /// Replays of the real request after a quota refusal before a wait is
@@ -163,8 +164,9 @@ pub struct RetryState {
     spent: [u32; BUDGETS],
     /// When the quota waits started, taken from the first one. The total
     /// wait is what the user opted into, so it is not reset by a fresh 429
-    /// after waking on a stale reset.
-    quota_wait_started: Option<std::time::Instant>,
+    /// after waking on a stale reset. Read on tokio's clock, the one the
+    /// waits sleep on.
+    quota_wait_started: Option<Instant>,
     /// Quota refusals replayed at once since the last booked wait. Usage
     /// can lag the window that refused — Codex still reports a saturated
     /// window while the next real request is accepted — so the replay is
@@ -257,9 +259,7 @@ impl RetryState {
             return None;
         }
         let reset_in = reset_in.filter(|wait| !wait.is_zero())?;
-        let started = *self
-            .quota_wait_started
-            .get_or_insert_with(std::time::Instant::now);
+        let started = *self.quota_wait_started.get_or_insert_with(Instant::now);
         let remaining = self.policy.quota_wait_max.checked_sub(started.elapsed())?;
         if reset_in > remaining {
             return None;
