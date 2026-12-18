@@ -18,6 +18,7 @@ pub use components::command::{BUILTIN_COMMANDS, BuiltinCommand, PluginAccess, SU
 pub use components::keybindings;
 mod highlight;
 pub use highlight::highlight_ansi;
+mod hyperlinks;
 pub mod image;
 mod markdown;
 pub use markdown::text_to_lines;

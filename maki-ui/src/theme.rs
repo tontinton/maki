@@ -397,6 +397,7 @@ named_styles!(t => {
     "italic" => t.italic,
     "bold_italic" => t.bold_italic,
     "inline_code" => t.inline_code,
+    "link" => t.link,
     "strikethrough" => t.strikethrough,
     "heading" => t.heading,
     "list_marker" => t.list_marker,
@@ -459,6 +460,7 @@ pub struct Theme {
     pub italic: Style,
     pub bold_italic: Style,
     pub inline_code: Style,
+    pub link: Style,
     pub code_block: Style,
     pub code_gutter: Style,
     pub strikethrough: Style,
@@ -876,6 +878,11 @@ impl Theme {
                 "inline_code",
                 &["function.call", "function"],
                 Modifier::empty(),
+            ),
+            link: derived_style(
+                "link",
+                &["markup.link.url", "markup.underline.link"],
+                Modifier::UNDERLINED,
             ),
             code_block: style("code_block"),
             code_gutter: derived_style(

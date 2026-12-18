@@ -10,6 +10,7 @@ use crate::selection::{
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
+use crate::components::Action;
 use crate::components::input::InputAction;
 use crate::image;
 use crate::repaint::Dirty;
@@ -98,6 +99,9 @@ impl App {
             }
             ClickOutcome::MoveCall(id) => {
                 self.move_to_background(Some(&id));
+            }
+            ClickOutcome::OpenUrl(url) => {
+                self.pending_actions.push(Action::OpenUrl(url));
             }
             ClickOutcome::Handled | ClickOutcome::None => {}
         }
@@ -301,6 +305,22 @@ impl App {
 
     pub(super) fn zone_at(&self, row: u16, col: u16) -> Option<selection::SelectableZone> {
         self.zones.zone_at(row, col)
+    }
+
+    /// Wrap the active chat's link cells in OSC 8 escapes, after the frame is
+    /// painted and before the diff is flushed. Cells under an overlay are
+    /// left alone: the overlay owns them now.
+    pub(crate) fn mark_hyperlinks(&self, buffer: &mut ratatui::buffer::Buffer) {
+        if !self.ui_config.hyperlinks {
+            return;
+        }
+        let links = self.chats[self.active_chat].link_hitmap();
+        crate::hyperlinks::mark(buffer, links, |row, col| {
+            matches!(
+                self.zone_at(row, col).map(|z| z.zone),
+                Some(SelectionZone::Messages)
+            )
+        });
     }
 
     /// The one place a screen position becomes a document position. The

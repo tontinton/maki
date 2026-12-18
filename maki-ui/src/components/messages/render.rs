@@ -9,7 +9,9 @@ use ratatui_image::{
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
+use crate::hyperlinks::ScreenLink;
 use crate::terminal_image::InlineImage;
+use crate::wrap;
 
 use super::segment::Segment;
 
@@ -18,6 +20,8 @@ pub(super) struct RenderCursor {
     y: u16,
     bottom: u16,
     viewport: Rect,
+    /// Screen rects of the links painted so far, collected while rendering.
+    hitmap: Vec<ScreenLink>,
 }
 
 impl RenderCursor {
@@ -29,7 +33,12 @@ impl RenderCursor {
             y: viewport.y,
             bottom: viewport.y + viewport.height,
             viewport,
+            hitmap: Vec::new(),
         }
+    }
+
+    pub fn take_hitmap(&mut self) -> Vec<ScreenLink> {
+        std::mem::take(&mut self.hitmap)
     }
 
     pub fn past_bottom(&self) -> bool {
@@ -162,21 +171,64 @@ impl RenderCursor {
             base = base.add_modifier(Modifier::REVERSED);
         }
         let cols = seg.gutter_cols(self.viewport.width);
+        let seg_x = self.viewport.x + cols;
+        let seg_width = self.viewport.width - cols;
         let mut walk = seg.rows_from(self.skip, self.viewport.width);
         while self.y < self.bottom
-            && let Some((lines, rows)) = walk.next_chunk(self.bottom - self.y)
+            && let Some((lines, rows, line_rows)) = walk.next_chunk_detailed(self.bottom - self.y)
         {
+            let chunk_start = walk.chunk_start();
             // The first chunk starts at the top of the line `skip` lands in, so
             // only the rows above `skip` inside that line are left to drop.
             // `render` zeroes `skip`, so later chunks drop nothing.
             self.skip = self.skip.saturating_sub(rows.start);
+            let skip = self.skip;
             // The gutter paints from the top of what is visible, so the marker
             // only goes in while the segment's first row is on screen.
             let marker = seg
                 .gutter
                 .as_ref()
                 .filter(|_| rows.start == 0 && self.skip == 0);
+            let y0 = self.y;
             self.render(lines, rows.end - rows.start, base, cols, marker, frame);
+            // A link run is split along the rows its line wraps onto, so a
+            // label wider than the screen stays clickable piece by piece.
+            let mut row = rows.start;
+            for (j, rows_taken) in line_rows.iter().enumerate() {
+                let first_y =
+                    i32::from(y0) + i32::from(row) - i32::from(rows.start) - i32::from(skip);
+                let source = chunk_start + j;
+                let mut starts = vec![0u32];
+                if seg.links.iter().any(|l| l.line == source) {
+                    wrap::breaks(&lines[j], seg_width, |_, start| starts.push(start));
+                }
+                for (sub, &start) in starts.iter().enumerate() {
+                    let end = starts.get(sub + 1).copied().unwrap_or(u32::MAX);
+                    let y = first_y + sub as i32;
+                    if y < 0 || y as u16 >= self.bottom {
+                        continue;
+                    }
+                    for link in seg.links.iter().filter(|l| l.line == source) {
+                        let link_end = u32::from(link.x) + u32::from(link.width);
+                        let lo = u32::from(link.x).max(start);
+                        let hi = link_end.min(end);
+                        if hi <= lo {
+                            continue;
+                        }
+                        let (lo, hi) = (lo - start, (hi - start).min(u32::from(seg_width)));
+                        if lo >= hi {
+                            continue;
+                        }
+                        self.hitmap.push(ScreenLink {
+                            y: y as u16,
+                            x: seg_x + lo as u16,
+                            width: (hi - lo) as u16,
+                            url: link.url.clone(),
+                        });
+                    }
+                }
+                row += rows_taken;
+            }
         }
     }
 }
