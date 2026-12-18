@@ -1218,11 +1218,6 @@ impl BodyHook for BodyAdapter {
 
 struct PluginProvider {
     entry: Arc<PluginEntry>,
-    /// Whether the user opted into waiting out a quota reset. Read once at
-    /// build, like the retry policy the agent loop carries, because a
-    /// remapping hook cannot see the config and would otherwise turn every
-    /// quota 429 into a dead end before the loop could wait it out.
-    wait_for_quota_reset: bool,
     /// Cloned out of the auth state at `create`, so rotation shares the index
     /// with every other provider built for this slug. `None` for a declaration
     /// whose credentials come from a hook: there is no pool to walk.
@@ -1255,7 +1250,6 @@ impl PluginProvider {
                 return result;
             };
             let original = ApiError { status, message };
-            let quota_refusal = original.status == 429;
             let replacement = match hook.call(original.clone()).await {
                 Ok(mapped) => mapped,
                 Err(e) => {
@@ -1264,14 +1258,6 @@ impl PluginProvider {
                 }
             };
             let ApiError { status, message } = replacement.unwrap_or(original);
-            // With quota waiting on, a 429 the hook remapped to another
-            // status goes back to 429, so the retry loop reads the reset from
-            // usage and waits. A remap of any other status stands.
-            let status = if self.wait_for_quota_reset && quota_refusal && status != 429 {
-                429
-            } else {
-                status
-            };
             Err(AgentError::Api {
                 status,
                 message,
@@ -1475,13 +1461,7 @@ pub fn create(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, Agent
         rotating_keys = pool.is_some(),
         "built plugin provider"
     );
-    let wait_for_quota_reset = timeouts.retry.wait_for_quota_reset;
-    Ok(Box::new(PluginProvider {
-        entry,
-        wait_for_quota_reset,
-        pool,
-        inner,
-    }))
+    Ok(Box::new(PluginProvider { entry, pool, inner }))
 }
 
 /// The declaration, as the codec takes it.
@@ -2011,7 +1991,6 @@ mod tests {
     fn provider_with(hooks: ProviderHooks) -> PluginProvider {
         PluginProvider {
             entry: entry_with(hooks),
-            wait_for_quota_reset: false,
             pool: None,
             inner: Box::new(UnusedProvider),
         }
@@ -3584,50 +3563,6 @@ mod tests {
         assert_eq!(error.retry_kind(), Some(RetryKind::RateLimit));
         assert_eq!(error.retry_after(), Some(RETRY_AFTER));
         assert_eq!(error.is_retry_refused(), retry_refused);
-    }
-
-    /// With quota waiting on, only a quota 429 the plugin softened back to a
-    /// terminal status is restored, so the retry loop can still wait it out.
-    /// A remap of any other status is the plugin's call and is left alone.
-    #[tokio::test]
-    async fn map_error_restores_a_softened_quota_429_only() {
-        const REMAPPED_TO: u16 = 402;
-        let provider = PluginProvider {
-            wait_for_quota_reset: true,
-            ..provider_with(ProviderHooks {
-                map_error: Some(Arc::new(RemapHook(Some(ApiError {
-                    status: REMAPPED_TO,
-                    message: "dead end".to_string(),
-                })))),
-                ..ProviderHooks::default()
-            })
-        };
-
-        // A quota 429 softened to a terminal status is restored to 429.
-        let error = provider
-            .mapped::<()>(Err(api_error(RATE_LIMITED, None)))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            &error,
-            AgentError::Api {
-                status: RATE_LIMITED,
-                ..
-            }
-        ));
-
-        // A remap of a non-quota error keeps the status the plugin chose.
-        let error = provider
-            .mapped::<()>(Err(api_error(NOT_RETRYABLE, None)))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            &error,
-            AgentError::Api {
-                status: REMAPPED_TO,
-                ..
-            }
-        ));
     }
 
     #[test]
