@@ -19,27 +19,26 @@ use agent_client_protocol_schema::v1::{
 };
 use color_eyre::eyre::Context;
 use futures::future::join_all;
-use maki_agent::command::{CustomCommand, discover_commands};
-use maki_agent::headless::{SessionInput, SessionSetup};
+use maki_agent::headless::SessionSetup;
+use maki_agent::mcp::McpHandle;
 use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
-use maki_agent::mcp::{self, McpHandle};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::session::{Resumed, StoredSession};
-use maki_agent::tools::{
-    LocalTool, LocalTools, QUESTION_TOOL_NAME, ToolAudience, ToolRegistry, local_tool,
-};
+use maki_agent::tools::ToolRegistry;
 use maki_agent::types::AgentEvent;
 use maki_agent::{
-    AgentInput, AgentMode, CancelToken, CostTally, Envelope, HostPrompt, ImageMediaType,
-    ImageSource, InputSource, McpPromptRef, McpSnapshotReader, RunOrigin, RunTracker,
-    SessionEndReason,
+    AgentMode, CancelToken, CostTally, Envelope, HostPrompt, ImageMediaType, ImageSource,
+    InputSource, RunOrigin, RunTracker, SessionEndReason,
 };
-use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
-use maki_config::{MAX_SERVER_NAME_LEN, ModelPolicy, ProjectConfig, TrustConfig};
-use maki_protocol::{Attendance, BackgroundMode, ExcludedTools, Policy, QuestionMode};
+use maki_config::project::TrustMode;
+use maki_config::{ModelPolicy, ProjectConfig};
+use maki_protocol::{AskAnswer, Attendance, BackgroundMode, ExcludedTools, Policy, Question};
 use maki_providers::model::Model;
-use maki_providers::provider::{available_model_specs, fetch_all_models};
 use maki_providers::settle_session;
+use maki_server::services::commands::{Attached, SessionCommands};
+use maki_server::services::models::{self, ModelCatalog};
+use maki_server::services::question::{QuestionAsker, QuestionLink, QuestionScope};
+use maki_server::services::{mcp, question, trust};
 use maki_server::{RuntimeEvents, RuntimeParams, SessionRuntime};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
@@ -53,7 +52,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
-use crate::commands::{self, Invocation};
+use crate::commands;
 use crate::router::{EventSink, Relay, RelayEvent};
 use crate::{AcpParams, ProjectStack, elicitation, methods, permissions, translate};
 
@@ -67,6 +66,7 @@ const RESTORED_FAST: bool = false;
 /// already says which session and why.
 const SESSION_BUSY_CODE: i32 = -32000;
 const CWD_UNUSABLE: &str = "session cwd is not a usable folder";
+const CONNECTION_CLOSED: &str = "connection closed";
 
 /// Ids come from here and are never reused, so a late answer for a closed
 /// session cannot match a request of the session that replaced it.
@@ -104,10 +104,7 @@ struct SessionState {
     /// and no update of a replaced run reaches the client.
     pump: AbortOnDropHandle<()>,
     mcp: Option<McpHandle>,
-    /// Read once when the session opens, like the TUI does at launch.
-    commands: Arc<[CustomCommand]>,
-    /// The prompts of `mcp`, empty without it.
-    mcp_prompts: McpSnapshotReader,
+    commands: SessionCommands,
     /// Sends the command list again once MCP prompts land. Stopped with the
     /// pump, so no list goes out after a close is answered.
     commands_watch: Option<AbortOnDropHandle<()>>,
@@ -121,7 +118,7 @@ struct SessionState {
 
 struct Server {
     out_tx: UnboundedSender<Value>,
-    model_specs: Vec<String>,
+    models: ModelCatalog,
     client_elicits_form: bool,
     /// Clients keep one agent process and open every thread as its own
     /// session on it, so sessions live side by side.
@@ -215,7 +212,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     let relay = Relay::new(child_env, out_tx.clone(), relay_sink(in_tx.downgrade()));
     let mut server = Server {
         out_tx,
-        model_specs: available_model_specs(&stack.model_policy),
+        models: ModelCatalog::offline(&stack.model_policy),
         client_elicits_form: false,
         sessions: Sessions::new(),
         closing: HashMap::new(),
@@ -267,43 +264,24 @@ fn relay_sink(tx: WeakUnboundedSender<Incoming>) -> EventSink {
     })
 }
 
-/// Static manifests miss providers that only list their models over the wire
-/// (OpenRouter and friends), so the same discovery the TUI runs happens here,
-/// in the background. Each batch leaves the moment it lands: the slowest source
-/// is a cold catalog download, and a provider the client could already pick from
-/// should not wait behind it.
 fn discover_models(policy: Arc<ModelPolicy>, tx: WeakUnboundedSender<Incoming>) {
-    tokio::spawn(async move {
-        fetch_all_models(
-            &policy,
-            |batch| {
-                if let Some(tx) = tx.upgrade() {
-                    let _ = tx.send(Incoming::Models(batch.models));
-                }
-            },
-            None,
-        )
-        .await;
+    models::discover(policy, move |specs| {
+        if let Some(tx) = tx.upgrade() {
+            let _ = tx.send(Incoming::Models(specs));
+        }
     });
 }
 
-/// Discovery lands in batches after the client built its selector from the
-/// offline list, so every batch that adds something announces the fuller list.
-/// Running sessions need no push, each one reads its model from the registry
-/// again before its next turn.
+/// Every batch that adds something announces the fuller list. Running
+/// sessions need no push, each one reads its model from the registry again
+/// before its next turn.
 fn refresh_models(srv: &mut Server, batch: Vec<String>) {
-    let known = srv.model_specs.len();
-    for spec in batch {
-        if !srv.model_specs.contains(&spec) {
-            srv.model_specs.push(spec);
-        }
-    }
-    if srv.model_specs.len() == known {
+    // Merged even with no session yet, since session/new builds its selector from this list.
+    if !srv.models.merge(batch) {
         return;
     }
-    // Merged even with no session yet, since session/new builds its selector from this list.
     for (sid, session) in &srv.sessions {
-        let option = methods::model_config_option(&session.current_model, &srv.model_specs);
+        let option = methods::model_config_option(&session.current_model, srv.models.specs());
         session_update(
             &srv.out_tx,
             sid,
@@ -445,14 +423,13 @@ fn advertise_commands(srv: &mut Server, sid: &SessionId) {
     let Some(session) = srv.sessions.get_mut(sid) else {
         return;
     };
-    let snapshot = session.mcp_prompts.load_full();
-    let update = commands::available_commands(&session.commands, &snapshot.prompts);
-    session_update(&srv.out_tx, sid, update);
+    let (listed, generation) = session.commands.list();
+    session_update(&srv.out_tx, sid, commands::available_commands(listed));
     if let Some(mcp) = &session.mcp {
         let watch = watch_prompt_commands(
+            &session.commands,
             mcp.clone(),
-            snapshot.generation,
-            Arc::clone(&session.commands),
+            generation,
             sid.clone(),
             srv.out_tx.downgrade(),
         );
@@ -463,37 +440,17 @@ fn advertise_commands(srv: &mut Server, sid: &SessionId) {
 /// Weak, so a watch on a server that never connects cannot keep `serve()`
 /// alive.
 fn watch_prompt_commands(
+    offered: &SessionCommands,
     mcp: McpHandle,
     seen: u64,
-    custom: Arc<[CustomCommand]>,
     sid: SessionId,
     out_tx: WeakUnboundedSender<Value>,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        mcp.ready().await;
-        let snapshot = mcp.reader().load_full();
-        if snapshot.generation == seen {
-            return;
-        }
+    offered.watch(mcp, seen, move |listed| {
         if let Some(out_tx) = out_tx.upgrade() {
-            let update = commands::available_commands(&custom, &snapshot.prompts);
-            session_update(&out_tx, &sid, update);
+            session_update(&out_tx, &sid, commands::available_commands(listed));
         }
     })
-}
-
-/// Reads the disk, so it runs on the blocking pool.
-async fn discover_custom_commands(enabled: bool, cwd: PathBuf) -> Arc<[CustomCommand]> {
-    if !enabled {
-        return Arc::default();
-    }
-    match spawn_blocking(move || discover_commands(&cwd)).await {
-        Ok(found) => Arc::from(found),
-        Err(e) => {
-            warn!(error = %e, "custom command discovery failed");
-            Arc::default()
-        }
-    }
 }
 
 async fn new_session(
@@ -503,7 +460,12 @@ async fn new_session(
 ) -> Result<Opened, AcpError> {
     let req: NewSessionRequest = parse_params(raw)?;
     let project_config = session_project_config(srv, settings, &req.cwd);
-    let mcp = start_mcp(&req.cwd, &req.mcp_servers, project_config.clone()).await;
+    let mcp = mcp::start(
+        &req.cwd,
+        injected_servers(&req.mcp_servers),
+        project_config.clone(),
+    )
+    .await;
     let claim = SessionClaim::fresh(&settings.storage);
     let sid = start_session(
         srv,
@@ -519,8 +481,11 @@ async fn new_session(
     .await;
     maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(sid.0.as_ref()));
     let spec = srv.stack.model.spec();
-    let resp = methods::new_session_response(&sid.0)
-        .config_options(vec![methods::model_config_option(&spec, &srv.model_specs)]);
+    let resp =
+        methods::new_session_response(&sid.0).config_options(vec![methods::model_config_option(
+            &spec,
+            srv.models.specs(),
+        )]);
     Ok(Opened {
         sid,
         response: AgentResponse::NewSessionResponse(resp),
@@ -546,7 +511,12 @@ async fn load_session(
         None => claim_history(&settings.storage, session_ref.id()).await?,
     };
     let project_config = session_project_config(srv, settings, &req.cwd);
-    let mcp = start_mcp(&req.cwd, &req.mcp_servers, project_config.clone()).await;
+    let mcp = mcp::start(
+        &req.cwd,
+        injected_servers(&req.mcp_servers),
+        project_config.clone(),
+    )
+    .await;
     let home = maki_storage::paths::home();
     let replay_cwd = restored.cwd.as_deref().unwrap_or(&req.cwd);
     let replay =
@@ -580,18 +550,18 @@ async fn load_session(
     .await;
     maki_otel::emit::session_started(maki_otel::emit::START_RESUME, Some(sid.0.as_ref()));
     let spec = srv.stack.model.spec();
-    let resp = methods::load_session_response()
-        .config_options(vec![methods::model_config_option(&spec, &srv.model_specs)]);
+    let resp = methods::load_session_response().config_options(vec![methods::model_config_option(
+        &spec,
+        srv.models.specs(),
+    )]);
     Ok(Opened {
         sid,
         response: AgentResponse::LoadSessionResponse(resp),
     })
 }
 
-/// Permissions, where a saved answer lands, and MCP config follow the
-/// session's folder and its own trust decision.
 fn session_project_config(srv: &Server, settings: &Settings, cwd: &Path) -> ProjectConfig {
-    trusted_project_config(
+    trust::session_project_config(
         cwd,
         &settings.storage,
         settings.trust_mode,
@@ -683,17 +653,11 @@ async fn start_session(
     replay: Vec<SessionUpdate>,
 ) -> SessionId {
     let pending = PendingState::default();
-    let commands = discover_custom_commands(settings.commands, cwd.clone()).await;
-    // Without form elicitation the question tool would spin forever waiting
-    // for a TUI that does not exist, so it is dropped and the model asks in
-    // plain text instead.
-    let (questions, local_tools) = if srv.client_elicits_form {
-        let tool = question_tool(srv.out_tx.downgrade(), Arc::clone(&pending));
-        let map: LocalTools = Arc::new(HashMap::from([(QUESTION_TOOL_NAME.to_owned(), tool)]));
-        (QuestionMode::Ask, map)
-    } else {
-        (QuestionMode::Excluded, LocalTools::default())
-    };
+    let commands = SessionCommands::discover(settings.commands, cwd.clone(), mcp.as_ref()).await;
+    let (questions, local_tools) = question::tools(srv.client_elicits_form.then(|| ElicitAsker {
+        out_tx: srv.out_tx.downgrade(),
+        pending: Arc::clone(&pending),
+    }));
     let project_trusted = project_config.is_trusted();
     let permissions_config = maki_config::load_permissions(&project_config);
     let stack = &srv.stack;
@@ -754,9 +718,6 @@ async fn start_session(
     let state = SessionState {
         handle,
         pump: AbortOnDropHandle::new(pump),
-        mcp_prompts: mcp
-            .as_ref()
-            .map_or_else(McpSnapshotReader::empty, McpHandle::reader),
         mcp,
         commands,
         commands_watch: None,
@@ -794,58 +755,64 @@ fn ask_client(
     id
 }
 
-/// Shadows the Lua `question` tool: sends `elicitation/create` to the client
-/// and blocks the tool call until the form comes back. Serializes on the same
-/// answer channel as main-agent permissions.
+/// Puts the `question` tool's form to the client as `elicitation/create`.
 /// Weak, because `LocalTools` is captured verbatim by every `LuaCtx` a tool
 /// call parks and an idle VM never collects it. A strong clone here outlives
 /// `serve()` and leaves `writer_task` waiting on a sender nobody will drop.
-fn question_tool(out_tx: WeakUnboundedSender<Value>, pending: PendingState) -> LocalTool {
-    // The audience the Lua `question` tool carries: shadowing a tool must not
-    // widen who may call it.
-    local_tool(ToolAudience::MAIN, move |input, ctx| {
-        let out_tx = out_tx.clone();
-        let pending = Arc::clone(&pending);
-        Box::pin(async move {
-            let session_id = ctx
-                .session_id
-                .as_ref()
-                .map(ToString::to_string)
-                .ok_or("no session")?;
-            // Batch/code_execution children dispatch with an empty id; a
-            // scope pointing at a tool call the client never saw would get
-            // the elicitation rejected or dropped.
-            let tool_call_id = ctx.tool_use_id.filter(|id| !id.is_empty());
-            let out_tx = out_tx.upgrade().ok_or("connection closed")?;
-            let request = elicitation::form_request(&session_id, tool_call_id, &input)?;
-            let rx = ctx.user_response_rx.as_ref().ok_or("no answer channel")?;
-
-            let mut guard = rx.lock().await;
-            let request = AgentRequest::CreateElicitationRequest(request);
-            let id = ask_client(&out_tx, &pending, Ask::Elicitation, request);
-            let response = ctx.cancel.race(guard.recv()).await;
-            // Cleared while still holding the channel, so a stale id cannot
-            // clobber whatever ask comes next.
-            pending.lock().unwrap().asks.remove(&id);
-            drop(guard);
-
-            Ok(match response {
-                Ok(Some(raw)) => elicitation::format_response(&input, &raw),
-                _ => elicitation::DISMISSED.to_owned(),
-            })
-        })
-    })
+#[derive(Clone)]
+struct ElicitAsker {
+    out_tx: WeakUnboundedSender<Value>,
+    pending: PendingState,
 }
 
-/// Servers the client injects on `session/new` and `session/load`. A transport we
-/// cannot speak is dropped like a broken `mcp.toml` entry: losing one server beats
-/// losing the session.
+struct ElicitLink {
+    out_tx: UnboundedSender<Value>,
+    pending: PendingState,
+}
+
+impl QuestionAsker for ElicitAsker {
+    type Link = ElicitLink;
+
+    fn link(&self) -> Result<ElicitLink, String> {
+        let out_tx = self.out_tx.upgrade().ok_or(CONNECTION_CLOSED)?;
+        Ok(ElicitLink {
+            out_tx,
+            pending: Arc::clone(&self.pending),
+        })
+    }
+}
+
+impl QuestionLink for ElicitLink {
+    type Ticket = i64;
+
+    fn ask(&self, scope: &QuestionScope, questions: &[Question]) -> i64 {
+        let request = elicitation::form_request(
+            &scope.session.to_string(),
+            scope.tool_call.clone(),
+            questions,
+        );
+        let request = AgentRequest::CreateElicitationRequest(request);
+        ask_client(&self.out_tx, &self.pending, Ask::Elicitation, request)
+    }
+
+    fn withdraw(&self, id: i64) {
+        self.pending.lock().unwrap().asks.remove(&id);
+    }
+
+    fn read_answer(&self, raw: &str, questions: &[Question]) -> AskAnswer {
+        elicitation::answer(raw, questions.len())
+    }
+}
+
+/// Servers the client injects on `session/new` and `session/load`, under the
+/// names it gave them. A transport we cannot speak is dropped like a broken
+/// `mcp.toml` entry: losing one server beats losing the session.
 fn injected_servers(servers: &[McpServer]) -> Vec<(String, RawTransport)> {
     servers
         .iter()
         .filter_map(|server| match server {
             McpServer::Http(http) => Some((
-                server_name(&http.name),
+                http.name.clone(),
                 RawTransport::Http(RawHttpFields {
                     url: http.url.clone(),
                     headers: pairs(&http.headers, |h| (&h.name, &h.value)),
@@ -854,7 +821,7 @@ fn injected_servers(servers: &[McpServer]) -> Vec<(String, RawTransport)> {
                 }),
             )),
             McpServer::Stdio(stdio) => Some((
-                server_name(&stdio.name),
+                stdio.name.clone(),
                 RawTransport::Stdio(RawStdioFields {
                     command: iter::once(stdio.command.to_string_lossy().into_owned())
                         .chain(stdio.args.iter().cloned())
@@ -870,14 +837,6 @@ fn injected_servers(servers: &[McpServer]) -> Vec<(String, RawTransport)> {
         .collect()
 }
 
-/// Clients name their servers freely, maki names them like `mcp.toml` does.
-fn server_name(name: &str) -> String {
-    name.chars()
-        .take(MAX_SERVER_NAME_LEN)
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
 fn pairs<T>(items: &[T], split: impl Fn(&T) -> (&String, &String)) -> HashMap<String, String> {
     items
         .iter()
@@ -886,42 +845,6 @@ fn pairs<T>(items: &[T], split: impl Fn(&T) -> (&String, &String)) -> HashMap<St
             (name.clone(), value.clone())
         })
         .collect()
-}
-
-/// MCP is per session: the client picks the cwd and may inject its own servers.
-/// Returns as soon as the config is read, the first prompt waits for the tools.
-async fn start_mcp(
-    cwd: &Path,
-    servers: &[McpServer],
-    project_config: ProjectConfig,
-) -> Option<McpHandle> {
-    let (handle, errors) =
-        mcp::start_with_extra(cwd, project_config, injected_servers(servers)).await;
-    if !errors.is_empty() {
-        warn!(%errors, "MCP config errors");
-    }
-    handle
-}
-
-fn trusted_project_config(
-    cwd: &Path,
-    storage: &StateDir,
-    mode: TrustMode,
-    policy: &TrustConfig,
-) -> ProjectConfig {
-    let mut decision = project::resolve(storage, cwd, mode);
-    if let Some(pattern) = policy_grant(&decision.state, policy) {
-        // ACP has no card, so policy is the only yes a cwd with no stored
-        // decision can get. Recorded like any other yes so `maki trust list`
-        // shows what this server trusted on the client's behalf.
-        info!(%pattern, cwd = %cwd.display(), "ACP folder trusted by trust.paths policy");
-        decision = project::apply_answer(storage, decision, TrustAnswer::Trust);
-    }
-    // ACP never asks, so the restriction notice is part of what it reports.
-    for warning in decision.notices() {
-        warn!(%warning, "ACP project configuration trust warning");
-    }
-    decision.project_config
 }
 
 async fn close_session(srv: &mut Server, sid: &SessionId, reason: SessionEndReason) {
@@ -1068,37 +991,22 @@ fn handle_prompt(
         Some((ContentBlock::Text(TextContent { text, .. }), rest)) => (text.as_str(), rest),
         _ => ("", req.prompt.as_slice()),
     };
-    let snapshot = session.mcp_prompts.load_full();
-    let invocation = match commands::parse(command_line, &session.commands, &snapshot.prompts) {
-        Ok(invocation) => invocation,
+    let content = |attached| match attached {
+        Attached::All => extract_prompt_content(&req.prompt),
+        Attached::AfterCommand => extract_prompt_content(rest),
+    };
+    let input = match session.commands.input(
+        command_line,
+        content,
+        &session.current_mode,
+        srv.stack.defaults,
+        InputSource::Acp,
+    ) {
+        Ok(input) => input,
         Err(usage) => {
             session_update(&srv.out_tx, &req.session_id, translate::text_delta(&usage));
             let resp = PromptResponse::new(StopReason::EndTurn);
             return Ok(Some(AgentResponse::PromptResponse(resp)));
-        }
-    };
-    let prompt_input = |lead: &str, blocks: &[ContentBlock], prompt: Option<McpPromptRef>| {
-        let (attached, images) = extract_prompt_content(blocks);
-        let mut message = lead.to_owned();
-        if !attached.is_empty() {
-            append(&mut message, &attached);
-        }
-        let mut input = AgentInput::from_defaults(
-            message,
-            session.current_mode.clone(),
-            images,
-            srv.stack.defaults,
-            InputSource::Acp,
-        );
-        input.prompt = prompt.map(Box::new);
-        SessionInput::Prompt(input)
-    };
-    let input = match invocation {
-        None => prompt_input("", &req.prompt, None),
-        Some(Invocation::Compact { instructions }) => SessionInput::Compact(instructions),
-        Some(Invocation::Prompt { message }) => prompt_input(&message, rest, None),
-        Some(Invocation::McpPrompt(prompt)) => {
-            prompt_input(command_line.trim(), rest, Some(prompt))
         }
     };
 
@@ -1155,7 +1063,7 @@ async fn handle_set_config(srv: &mut Server, raw: &Value) -> Result<AgentRespons
     Ok(AgentResponse::SetSessionConfigOptionResponse(
         SetSessionConfigOptionResponse::new(vec![methods::model_config_option(
             &spec,
-            &srv.model_specs,
+            srv.models.specs(),
         )]),
     ))
 }
@@ -1515,25 +1423,24 @@ fn internal_error(e: &impl Display) -> AcpError {
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
-    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
 
     use agent_client_protocol_schema::v1::ErrorCode;
-    use maki_agent::command::{COMPACT_NAME, CommandScope};
-    use maki_agent::headless::{self, InteractiveHandle, SessionEnd, SessionTask};
+    use maki_agent::command::{COMPACT_NAME, CommandScope, CustomCommand};
+    use maki_agent::headless::{self, InteractiveHandle, SessionEnd, SessionInput, SessionTask};
     use maki_agent::mcp::{USAGE_PREFIX, test_support};
     use maki_agent::permissions::{PermissionCheck, PermissionError, PermissionManager};
     use maki_agent::tools::PermissionScopes;
+    use maki_agent::{AgentInput, McpPromptInfo, McpPromptRef, McpSnapshot, McpSnapshotReader};
     use maki_agent::{
         CancelToken, DoneReason, EventSender, HostPrompt, InputId, MailboxError, RunTotals,
         SessionMailbox, SubagentInfo, ToolStartEvent, TurnCompleteEvent,
     };
-    use maki_agent::{McpPromptInfo, McpSnapshot};
-    use maki_config::project::TrustQuestion;
-    use maki_config::{AgentConfig, Effect, ToolKey, TrustFileConfig};
+    use maki_config::project;
+    use maki_config::{AgentConfig, ToolKey};
     use maki_providers::{ContentBlock as MsgBlock, Message, Role, Timeouts, TokenUsage};
     use maki_storage::StateDir;
     use maki_storage::sessions::{Session, StoredTokenUsage};
-    use maki_storage::trusted_folders::{CanonicalFolder, TrustStatus, TrustedFolders};
     use std::future;
     use std::iter;
     use tokio::sync::watch;
@@ -1552,6 +1459,7 @@ mod tests {
     use super::*;
     use crate::router::test_support::{FakeChild, event_channel, fake_spawner};
 
+    const SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
     const ANSWERED_ID: i64 = 1001;
     const UNKNOWN_ID: i64 = 1002;
     const DISCOVERED_SPEC: &str = "openrouter/discovered-model";
@@ -1563,14 +1471,6 @@ mod tests {
     const RETIRED_SPEC: &str = "retired-vendor/retired-model-9000";
     const RETIRED_MODEL_ID: &str = "retired-model-9000";
     const RECORDED_COST: f64 = 1.25;
-    /// Generous on purpose: the work under test is a few file reads, so any
-    /// wait near this long is the deadlock and not a slow machine.
-    const STDIN_DEADLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-    const DENY_SCOPE: &str = "acp-session-trust-boundary-test-deny";
-    const ALLOW_SCOPE: &str = "acp-session-trust-boundary-test-allow";
-    const POLICY_MATCH_GLOB: &str = "**";
-    const POLICY_MISS_GLOB: &str = "/nowhere/*";
-    const GATED_INIT_SOURCE: &str = "return {}";
     /// The tool a later turn asks about. Nothing allows `bash` by default, so
     /// an `Ok` here can only come from an answer that was applied.
     const NEXT_TURN_TOOL: &str = "bash";
@@ -1599,175 +1499,6 @@ mod tests {
     /// Where fixture servers claim their placeholder session. One dir is enough,
     /// since fresh ids never collide and nothing is written under them.
     static FIXTURE_CLAIMS: LazyLock<TempDir> = LazyLock::new(|| TempDir::new().unwrap());
-
-    /// The client picks the session cwd, so that folder's stored trust decides
-    /// whether its `.maki` may widen permissions. Its deny rules need no trust:
-    /// a repository can only narrow what the agent may do.
-    #[test]
-    fn session_project_config_follows_stored_folder_trust() {
-        let state = TempDir::new().unwrap();
-        let project = TempDir::new().unwrap();
-        let maki_dir = project.path().join(".maki");
-        std::fs::create_dir(project.path().join(".git")).unwrap();
-        std::fs::create_dir(&maki_dir).unwrap();
-        std::fs::write(
-            maki_dir.join("permissions.toml"),
-            format!("[bash]\ndeny = [\"{DENY_SCOPE}\"]\nallow = [\"{ALLOW_SCOPE}\"]\n"),
-        )
-        .unwrap();
-        let storage = StateDir::from_path(state.path().to_path_buf());
-
-        let untrusted = trusted_project_config(
-            project.path(),
-            &storage,
-            TrustMode::Consult,
-            &TrustConfig::default(),
-        );
-        assert!(!untrusted.is_trusted());
-        let rules = maki_config::load_permissions(&untrusted).rules;
-        assert!(
-            rules
-                .iter()
-                .any(|rule| bash_rule(rule, DENY_SCOPE, Effect::Deny))
-        );
-        assert!(
-            !rules
-                .iter()
-                .any(|rule| rule.scope.as_deref() == Some(ALLOW_SCOPE))
-        );
-
-        let folder = CanonicalFolder::resolve(project.path()).unwrap();
-        project::grant(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
-
-        let trusted = trusted_project_config(
-            project.path(),
-            &storage,
-            TrustMode::Consult,
-            &TrustConfig::default(),
-        );
-        assert!(trusted.is_trusted());
-        assert_eq!(
-            trusted.config_root(),
-            ProjectConfig::discover(project.path()).config_root()
-        );
-        let rules = maki_config::load_permissions(&trusted).rules;
-        assert!(
-            rules
-                .iter()
-                .any(|rule| bash_rule(rule, DENY_SCOPE, Effect::Deny))
-        );
-        assert!(
-            rules
-                .iter()
-                .any(|rule| bash_rule(rule, ALLOW_SCOPE, Effect::Allow))
-        );
-    }
-
-    /// ACP resolves folder trust from its dispatch loop, on the same executor
-    /// that another thread is blocking on a whole stdin read. Reaching for
-    /// stdin on a path that can never ask a question parked the loop until the
-    /// client sent bytes it was only going to send after our answer, so the
-    /// first session hung forever.
-    #[test]
-    fn resolving_trust_without_a_prompt_does_not_wait_for_stdin() {
-        let state = TempDir::new().unwrap();
-        let project = TempDir::new().unwrap();
-        std::fs::create_dir(project.path().join(".git")).unwrap();
-        std::fs::create_dir(project.path().join(".maki")).unwrap();
-        std::fs::write(project.path().join(".maki/init.lua"), "return {}").unwrap();
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        let cwd = project.path().to_path_buf();
-
-        let held = std::io::stdin().lock();
-        let (done_tx, done_rx) = sync_channel(1);
-        let worker = std::thread::spawn(move || {
-            let config =
-                trusted_project_config(&cwd, &storage, TrustMode::Consult, &TrustConfig::default());
-            let _ = done_tx.send(config.is_trusted());
-        });
-
-        let finished = done_rx.recv_timeout(STDIN_DEADLOCK_TIMEOUT);
-        drop(held);
-        worker.join().unwrap();
-
-        assert_eq!(
-            finished,
-            Ok(false),
-            "a non-interactive trust resolution must not touch stdin"
-        );
-    }
-
-    /// A session cwd shipping one gated file, so a start there has a real
-    /// question for the policy to answer.
-    fn gated_project(project: &Path) {
-        std::fs::create_dir(project.join(".git")).unwrap();
-        std::fs::create_dir(project.join(".maki")).unwrap();
-        std::fs::write(project.join(".maki/init.lua"), GATED_INIT_SOURCE).unwrap();
-    }
-
-    fn trust_policy(pattern: &str) -> TrustConfig {
-        TrustConfig::from_file(TrustFileConfig {
-            paths: Some(vec![pattern.to_owned()]),
-            prompt: Some(false),
-        })
-        .expect("valid trust pattern")
-    }
-
-    /// The container image's global `init.lua` is the only thing that can
-    /// answer for an ACP run, and its answer has to reach the store: the next
-    /// start consults that alone, and `maki trust list` has to show it.
-    #[test_case(POLICY_MATCH_GLOB, true ; "a_matching_pattern_grants_without_asking")]
-    #[test_case(POLICY_MISS_GLOB, false ; "a_non_matching_pattern_leaves_the_folder_untrusted")]
-    fn policy_answers_a_session_cwd(pattern: &str, expected_trusted: bool) {
-        let state = TempDir::new().unwrap();
-        let project = TempDir::new().unwrap();
-        gated_project(project.path());
-        let storage = StateDir::from_path(state.path().to_path_buf());
-
-        let config = trusted_project_config(
-            project.path(),
-            &storage,
-            TrustMode::Consult,
-            &trust_policy(pattern),
-        );
-
-        assert_eq!(config.is_trusted(), expected_trusted);
-        let recorded = project::resolve(&storage, project.path(), TrustMode::Consult);
-        assert_eq!(recorded.project_config.is_trusted(), expected_trusted);
-    }
-
-    /// A recorded `Never` is an answer, and `grant` replaces a rejection in the
-    /// store. A policy that overturned one would delete the decision the user
-    /// went out of their way to give, on every session the client opens.
-    #[test]
-    fn policy_does_not_overturn_a_recorded_rejection() {
-        let state = TempDir::new().unwrap();
-        let project = TempDir::new().unwrap();
-        gated_project(project.path());
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        let folder = CanonicalFolder::resolve(project.path()).unwrap();
-        project::deny(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
-
-        let config = trusted_project_config(
-            project.path(),
-            &storage,
-            TrustMode::Consult,
-            &trust_policy(POLICY_MATCH_GLOB),
-        );
-
-        assert!(!config.is_trusted());
-        assert_eq!(
-            TrustedFolders::new(&storage).status(&folder).unwrap(),
-            TrustStatus::Rejected,
-            "the rejection must survive a matching policy"
-        );
-    }
-
-    fn bash_rule(rule: &maki_config::PermissionRule, scope: &str, effect: Effect) -> bool {
-        rule.tool == ToolKey::native("bash")
-            && rule.scope.as_deref() == Some(scope)
-            && rule.effect == effect
-    }
 
     fn allow_once(id: i64) -> Value {
         serde_json::json!({
@@ -1841,8 +1572,7 @@ mod tests {
                 handle: SessionRuntime::fixture(handle, lua),
                 pump: AbortOnDropHandle::new(tokio::spawn(future::ready(()))),
                 mcp: None,
-                commands: Arc::default(),
-                mcp_prompts: McpSnapshotReader::empty(),
+                commands: no_commands(),
                 commands_watch: None,
                 current_mode: AgentMode::Build,
                 current_model: String::new(),
@@ -1855,6 +1585,10 @@ mod tests {
             model_rx,
             mode_rx,
         }
+    }
+
+    fn no_commands() -> SessionCommands {
+        SessionCommands::new(Arc::default(), McpSnapshotReader::empty())
     }
 
     fn test_stack() -> ProjectStack {
@@ -1888,7 +1622,7 @@ mod tests {
             let srv = Server {
                 relay: Relay::with_spawner(spawner, out_tx.clone(), sink),
                 out_tx,
-                model_specs: Vec::new(),
+                models: ModelCatalog::default(),
                 client_elicits_form: false,
                 sessions: Sessions::new(),
                 closing: HashMap::new(),
@@ -2803,7 +2537,7 @@ mod tests {
         );
 
         let closed = timeout(
-            STDIN_DEADLOCK_TIMEOUT,
+            SHUTDOWN_BOUND,
             close_all_sessions(&mut srv, SessionEndReason::Shutdown),
         )
         .await
@@ -3266,7 +3000,7 @@ mod tests {
     /// argument.
     fn command_session() -> FixtureSession {
         let mut fixture = fixture_session();
-        fixture.state.commands = Arc::from(vec![CustomCommand {
+        let custom = Arc::from(vec![CustomCommand {
             name: REVIEW_NAME.into(),
             description: String::new(),
             content: REVIEW_CONTENT.into(),
@@ -3274,7 +3008,7 @@ mod tests {
             accepts_args: true,
             argument_hint: None,
         }]);
-        fixture.state.mcp_prompts = McpSnapshotReader::from_snapshot(McpSnapshot {
+        let prompts = McpSnapshotReader::from_snapshot(McpSnapshot {
             prompts: vec![McpPromptInfo::new(
                 GREET,
                 GREET_QUALIFIED,
@@ -3282,6 +3016,7 @@ mod tests {
             )],
             ..McpSnapshot::default()
         });
+        fixture.state.commands = SessionCommands::new(custom, prompts);
         fixture
     }
 
@@ -3423,7 +3158,7 @@ mod tests {
         let unseen = mcp.reader().load().generation.wrapping_add(1);
         let sid = SessionId::from(UNKNOWN_SESSION_ID);
 
-        watch_prompt_commands(mcp, unseen, Arc::default(), sid, srv.out_tx.downgrade())
+        watch_prompt_commands(&no_commands(), mcp, unseen, sid, srv.out_tx.downgrade())
             .await
             .unwrap();
 
@@ -3446,9 +3181,9 @@ mod tests {
         let mcp = McpHandle::clone(&test_support::stub_session(&[]));
         let unseen = mcp.reader().load().generation.wrapping_add(1);
         let watch = watch_prompt_commands(
+            &no_commands(),
             mcp,
             unseen,
-            Arc::default(),
             sid.clone(),
             srv.out_tx.downgrade(),
         );
@@ -3544,7 +3279,7 @@ mod tests {
     #[tokio::test]
     async fn discovered_models_are_pushed_to_the_client() {
         let (mut srv, .., mut out_rx) = test_server();
-        srv.model_specs = vec![OFFLINE_SPEC.to_owned()];
+        srv.models.merge(vec![OFFLINE_SPEC.to_owned()]);
         let batch = vec![DISCOVERED_SPEC.to_owned()];
 
         refresh_models(&mut srv, batch.clone());
@@ -3801,7 +3536,7 @@ mod tests {
         let (name, RawTransport::Http(http)) = &servers[0] else {
             panic!("expected http transport");
         };
-        assert_eq!(name, "kan-dev-mcp", "wire names are coerced to valid ones");
+        assert_eq!(name, "kan.dev/mcp", "the host coerces wire names");
         assert_eq!(http.url, "http://127.0.0.1:41012");
         assert_eq!(
             http.headers.get("Authorization").map(String::as_str),

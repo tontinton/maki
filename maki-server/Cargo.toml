@@ -6,17 +6,18 @@ license.workspace = true
 
 [dependencies]
 maki-agent = { workspace = true }
+maki-config = { workspace = true }
 maki-protocol = { workspace = true }
 maki-lua = { workspace = true }
 maki-providers = { workspace = true }
 maki-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-maki-config = { workspace = true }
 maki-protocol = { workspace = true, features = ["testing"] }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 
