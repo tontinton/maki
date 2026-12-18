@@ -388,6 +388,9 @@ pub struct RetryInfo {
     pub attempt: u32,
     pub message: String,
     pub deadline: Instant,
+    /// The chat whose wait this is, so any other event from it ends the banner
+    /// and a subagent's later work cannot leave "Rate limited" up.
+    pub chat: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

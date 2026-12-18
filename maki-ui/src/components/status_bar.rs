@@ -50,6 +50,18 @@ pub struct UsageStats {
 /// Everything on the bar that moves with the clock. The view draws from it and
 /// the cadence asks for frames from it, so a spinner can't freeze and an idle
 /// bar can't keep painting.
+/// A wait the user will sit through reads as a duration, not a raw second
+/// count: `in 9h 59m` says parked, `in 35959s` says broken.
+fn human_countdown(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 90 {
+        format!("{}m", secs.div_ceil(60))
+    } else {
+        format!("{secs}s")
+    }
+}
+
 pub struct Motion<'a> {
     pub working: bool,
     pub restoring: bool,
@@ -181,7 +193,12 @@ impl StatusBar {
     pub fn view(&self, frame: &mut Frame, area: Rect, ctx: &StatusBarContext) {
         let mut left_spans = Vec::new();
 
-        if ctx.motion.working {
+        // A pending retry means nothing is in flight: the run is parked until
+        // the moment it named, so the working spinner would lie about being
+        // connected. A still glyph says waiting instead.
+        if ctx.motion.retry.is_some() {
+            left_spans.push(Span::styled(" ⏳", theme::current().status_notice));
+        } else if ctx.motion.working {
             let ch = spinner_frame(self.started_at.elapsed().as_millis());
             left_spans.push(Span::styled(format!(" {ch}"), theme::current().spinner));
         }
@@ -223,7 +240,7 @@ impl StatusBar {
                 .saturating_duration_since(Instant::now())
                 .as_secs();
             let countdown = if secs > 0 {
-                format!(" in {secs}s")
+                format!(" in {}", human_countdown(secs))
             } else {
                 String::new()
             };
@@ -796,6 +813,7 @@ mod tests {
             attempt: RETRY_ATTEMPT,
             message: RETRY_MESSAGE.into(),
             deadline: Instant::now() + delay,
+            chat: 0,
         };
         let mut ctx = context(&Status::Streaming, None, false, false);
         ctx.motion.retry = Some(&retry);
