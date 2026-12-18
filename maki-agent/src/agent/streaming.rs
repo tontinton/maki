@@ -339,44 +339,35 @@ pub(crate) async fn stream_with_retry(
                 let rotated = e.should_rotate_key()
                     && retry.book_rotation()
                     && provider.keys().is_some_and(|keys| keys.rotate());
+                let quota_refusal = !rotated && wait_for_quota_reset && e.is_quota_refusal();
+                // After a quota wait, a refusal is replayed at the ordinary
+                // short backoff before usage is read again: Codex usage can
+                // still call a window shut for a moment after it reopened. A
+                // `Retry-After` or `x-should-retry: false` is obeyed instead.
+                let quota_replay =
+                    if quota_refusal && e.retry_after().is_none() && !e.is_retry_refused() {
+                        retry.quota_replay()
+                    } else {
+                        None
+                    };
+                let quota_reset = if quota_refusal && quota_replay.is_none() {
+                    quota_reset(provider, &e, cancel).await
+                } else {
+                    None
+                };
                 // Every arm below only decides what the next attempt costs, so
                 // the one tail after them is the only way round the loop.
-                // The refusal itself is the real request, so armed replays
-                // go out before usage is consulted: usage can lag the
-                // window that just cleared, and Codex in particular still
-                // reports a saturated window while the next real request
-                // is accepted. A bounded burst of those replays, with a
-                // short growing pause between them, is tried first; only
-                // once they are spent does `fetch_usage` name the reset
-                // to wait out, and that wait re-arms the burst after it. A
-                // refusal marked `x-should-retry: false` is not replayed.
-                let quota_probe = if rotated || !e.is_quota_refusal() || e.is_retry_refused() {
-                    None
-                } else {
-                    retry.quota_probe()
-                };
-                // A saturated window that resets past the allowed total fails
-                // the turn at once: the hinted retry would wake into the same
-                // refusal. Usage names that window even when the 429 body
-                // quotes a nearer reset for another window.
-                let quota_reset_in = if rotated || quota_probe.is_some() {
-                    None
-                } else {
-                    quota_reset(provider, &e, wait_for_quota_reset, cancel).await
-                };
-                let quota_wait = quota_reset_in
-                    .as_ref()
-                    .and_then(|reset| retry.quota_delay(Some(reset.wait)));
-                let (message, delay) = if rotated || quota_probe.is_some() {
-                    (
-                        quota_retry_message(&e, quota_reset_in.as_ref()),
-                        quota_probe.unwrap_or_default(),
-                    )
-                } else if let Some(wait) = quota_wait {
-                    retry.arm_quota_probe();
-                    (quota_wait_message(wait, quota_reset_in.as_ref()), wait)
-                } else if let Some(reset) = &quota_reset_in {
-                    return Err(quota_failure(&e, reset).into());
+                let (message, delay) = if rotated {
+                    (e.retry_message(), Duration::ZERO)
+                } else if let Some(delay) = quota_replay {
+                    (e.retry_message(), delay)
+                } else if let Some(reset) = quota_reset {
+                    // A reset past the allowed total fails the turn at once:
+                    // any retry would wake into the same refusal.
+                    let Some(wait) = retry.quota_delay(reset.wait) else {
+                        return Err(quota_failure(&e, &reset).into());
+                    };
+                    (quota_wait_message(wait, &reset), wait)
                 } else if let Some(kind) = e.backoff_kind() {
                     let Some(delay) = retry.next_delay(kind, e.retry_after()) else {
                         return Err(e.into());
@@ -439,56 +430,46 @@ pub(crate) async fn stream_with_retry(
     }
 }
 
-/// The binding reset that refused this request, when waiting for it is on:
-/// how long until it clears, and the window's own label when usage names
-/// one. Usage is asked first: its binding saturated reset names the window
-/// that refuses longest, which a body quoting only another window's reset
-/// (Codex does, in `resets_in_seconds`) would understate. The error's own
-/// hint — a `Retry-After` header, an Anthropic unified-reset header, or a
-/// reset the 429 body itself quotes — is the fallback for a provider with
-/// no usage endpoint, and its `None` leaves the ordinary budgets to decide.
+/// The reset that refused this request: the latest saturated window usage
+/// reports, or the reset the refusal quoted itself (a header or the body),
+/// whichever is later, and never sooner than its `Retry-After`. Usage is
+/// read even when the refusal quotes a reset, because Codex quotes one
+/// window's reset while another, later one is also saturated. `None` when
+/// neither names a reset, which leaves the ordinary budgets to decide, so a
+/// per-minute 429 with only a `Retry-After` keeps its usual hinted retry.
 async fn quota_reset(
     provider: &dyn Provider,
     error: &AgentError,
-    enabled: bool,
     cancel: &CancelToken,
 ) -> Option<QuotaReset> {
-    if !enabled || !error.is_quota_refusal() {
-        return None;
-    }
     let now_millis = jiff::Timestamp::now().as_millisecond().max(0) as u64;
     let usage_reset = match cancel.race(provider.fetch_usage()).await {
         Ok(Ok(Some(usage))) => usage.quota_reset_in(now_millis),
         _ => None,
     };
-    match (usage_reset, error.retry_after().max(error.quota_reset())) {
-        (Some(mut reset), Some(hint)) => {
-            reset.wait = reset.wait.max(hint);
-            Some(reset)
+    let quoted = error.quota_reset().map(|wait| QuotaReset {
+        wait,
+        label: String::new(),
+    });
+    let mut reset = match (usage_reset, quoted) {
+        (Some(mut usage), Some(quoted)) => {
+            usage.wait = usage.wait.max(quoted.wait);
+            usage
         }
-        (reset, hint) => reset.or_else(|| {
-            hint.map(|wait| QuotaReset {
-                wait,
-                label: String::new(),
-            })
-        }),
+        (usage, quoted) => usage.or(quoted)?,
+    };
+    reset.wait = reset.wait.max(error.retry_after().unwrap_or_default());
+    Some(reset)
+}
+
+fn quota_window_suffix(reset: &QuotaReset) -> String {
+    if reset.label.is_empty() {
+        return String::new();
     }
+    format!("{QUOTA_WINDOW_SUFFIX}{}{QUOTA_WINDOW_CLOSE}", reset.label)
 }
 
-fn quota_window_suffix(reset: Option<&QuotaReset>) -> String {
-    match reset {
-        Some(reset) if !reset.label.is_empty() => {
-            format!("{QUOTA_WINDOW_SUFFIX}{}{QUOTA_WINDOW_CLOSE}", reset.label)
-        }
-        _ => String::new(),
-    }
-}
-
-fn quota_retry_message(error: &AgentError, reset: Option<&QuotaReset>) -> String {
-    format!("{}{}", error.retry_message(), quota_window_suffix(reset))
-}
-
-fn quota_wait_message(wait: Duration, reset: Option<&QuotaReset>) -> String {
+fn quota_wait_message(wait: Duration, reset: &QuotaReset) -> String {
     format!(
         "{QUOTA_WAIT_MESSAGE}{QUOTA_RESET_SUFFIX}{}s{}",
         wait.as_secs(),
@@ -501,7 +482,7 @@ fn quota_failure(error: &AgentError, reset: &QuotaReset) -> AgentError {
         message: format!(
             "{}{}{QUOTA_RESET_SUFFIX}{}s",
             error.user_message(),
-            quota_window_suffix(Some(reset)),
+            quota_window_suffix(reset),
             reset.wait.as_secs()
         ),
     }
@@ -890,13 +871,26 @@ mod tests {
     /// A subscription provider that refuses with a bare 429 `refusals`
     /// times, then answers, and reports a reset one second out through
     /// `fetch_usage`. `usage_calls` counts that endpoint, so a test can
-    /// assert the replays happen before it is read. `retry_refused` marks the
-    /// refusals `x-should-retry: false`.
+    /// assert when it is read. `retry_after` and `retry_refused` are the
+    /// `Retry-After` and `x-should-retry: false` of every refusal.
     struct QuotaServer {
         calls: Mutex<u32>,
         refusals: u32,
         usage_calls: Mutex<u32>,
+        retry_after: Option<Duration>,
         retry_refused: bool,
+    }
+
+    impl QuotaServer {
+        fn refusing(refusals: u32) -> Self {
+            Self {
+                calls: Mutex::default(),
+                refusals,
+                usage_calls: Mutex::default(),
+                retry_after: None,
+                retry_refused: false,
+            }
+        }
     }
 
     impl Provider for QuotaServer {
@@ -917,7 +911,7 @@ mod tests {
                     return Err(AgentError::Api {
                         status: 429,
                         message: "rate limited".into(),
-                        retry_after: None,
+                        retry_after: self.retry_after,
                         quota_reset: None,
                         retry_refused: self.retry_refused,
                     });
@@ -971,84 +965,58 @@ mod tests {
         }
     }
 
-    /// Refusals are replayed at once, before usage is consulted at all:
-    /// the real request is the only proof a window usage still calls shut
-    /// has cleared, and Codex does exactly that. The burst is bounded —
-    /// the first replay is immediate, later ones pause briefly — and only
-    /// once it is spent is the announced reset waited out whole. The
-    /// unhinted budget is zero: no ordinary retry may spend those attempts.
+    fn is_quota_wait(retry: &(u32, &str, u64)) -> bool {
+        retry.1.starts_with(QUOTA_WAIT_MESSAGE)
+    }
+
+    /// The first refusal reads usage and waits for its reset, whole. The
+    /// refusals after the wake are replayed at the ordinary short backoff,
+    /// because usage can still call a reopened window shut, and none of it
+    /// draws on the unhinted budget, which is zero here.
     #[tokio::test(start_paused = true)]
-    async fn a_quota_429_is_replayed_at_once_before_consulting_usage() {
-        let server = QuotaServer {
-            calls: Mutex::default(),
-            refusals: 4,
-            usage_calls: Mutex::default(),
-            retry_refused: false,
+    async fn a_quota_429_waits_once_then_replays_at_a_short_backoff() {
+        let server = QuotaServer::refusing(4);
+        let policy = RetryPolicy {
+            max_retries: 0,
+            ..quota_waiting_policy()
         };
 
         let (result, events) = send(
             &server,
             &strict_model(STRICT_WINDOW),
             None,
-            RetryPolicy {
-                max_retries: 0,
-                ..quota_waiting_policy()
-            },
+            policy,
             OutputBudget::Planned(TURN_BUDGET),
         )
         .await;
 
         result.expect("the turn resumes after the wait");
         let retries = retries_of(&events);
-        assert_eq!(
-            retries.len(),
-            4,
-            "three replays, then the wait, got {retries:?}"
+        assert_eq!(retries.len(), 4, "a wait, then three replays: {retries:?}");
+        assert!(
+            is_quota_wait(&retries[0]) && retries[0].2 > NO_WAIT,
+            "the first refusal waits for the reset: {retries:?}"
         );
-        assert_eq!(retries[0].2, NO_WAIT, "the first replay waits for nothing");
-        for retry in &retries[..3] {
+        for replay in &retries[1..] {
+            assert!(!is_quota_wait(replay), "a replay is not a wait: {replay:?}");
             assert!(
-                !retry.1.starts_with(QUOTA_WAIT_MESSAGE),
-                "a replay is not a wait: {}",
-                retry.1
+                replay.2 <= policy.max_delay.as_millis() as u64,
+                "a replay is a short backoff: {replay:?}"
             );
         }
-        assert!(
-            retries[1].2 > NO_WAIT && retries[1].2 < 60_000,
-            "later replays pause briefly, not for an hour: {retries:?}"
-        );
-        assert!(
-            retries[3].1.starts_with(QUOTA_WAIT_MESSAGE),
-            "a spent burst earns the wait: {}",
-            retries[3].1
-        );
-        assert!(
-            retries[3].2 > NO_WAIT,
-            "the wait sleeps to the announced reset: {retries:?}"
-        );
-        assert_eq!(
-            *server.calls.lock().unwrap(),
-            5,
-            "refused four times, answered by the replay after the wait"
-        );
+        assert_eq!(*server.calls.lock().unwrap(), 5);
         assert_eq!(
             *server.usage_calls.lock().unwrap(),
             1,
-            "usage is read only for the wait that follows the spent burst"
+            "usage is read for the wait, not for the replays"
         );
     }
 
-    /// A window still shut refuses every replay. Each burst is bounded
-    /// and followed by one wait, which re-arms the burst after it, so two
-    /// waits are never taken in a row on the same stale usage answer.
+    /// A window still shut once the replays are spent reads usage again and
+    /// waits for the reset it names.
     #[tokio::test(start_paused = true)]
-    async fn a_quota_429_is_waited_out_when_the_user_opted_in() {
-        let server = QuotaServer {
-            calls: Mutex::default(),
-            refusals: 5,
-            usage_calls: Mutex::default(),
-            retry_refused: false,
-        };
+    async fn a_window_still_shut_after_the_replays_is_waited_out_again() {
+        let server = QuotaServer::refusing(5);
 
         let (result, events) = send(
             &server,
@@ -1059,44 +1027,18 @@ mod tests {
         )
         .await;
 
-        result.expect("the turn resumes after the wait");
-        let retries = retries_of(&events);
-        assert_eq!(
-            retries.len(),
-            5,
-            "three replays, a wait, one replay, then the answer, got {retries:?}"
-        );
-        assert!(
-            retries[3].1.starts_with(QUOTA_WAIT_MESSAGE),
-            "a spent burst earns the wait: {}",
-            retries[3].1
-        );
-        assert_eq!(
-            retries[4].2, NO_WAIT,
-            "the replay after the wait is at once"
-        );
-        assert!(
-            !retries[4].1.starts_with(QUOTA_WAIT_MESSAGE),
-            "a replay is not a wait: {}",
-            retries[4].1
-        );
-        assert_eq!(
-            *server.calls.lock().unwrap(),
-            6,
-            "refused five times over burst/wait/burst, then answered"
-        );
+        result.expect("the turn resumes after the second wait");
+        let waits: Vec<bool> = retries_of(&events).iter().map(is_quota_wait).collect();
+        assert_eq!(waits, [true, false, false, false, true]);
+        assert_eq!(*server.calls.lock().unwrap(), 6);
+        assert_eq!(*server.usage_calls.lock().unwrap(), 2);
     }
 
     /// With waiting off, the same server fails the turn on its first refusal
     /// and usage is never read.
     #[tokio::test(start_paused = true)]
     async fn a_quota_429_fails_fast_when_waiting_is_off() {
-        let server = QuotaServer {
-            calls: Mutex::default(),
-            refusals: 1,
-            usage_calls: Mutex::default(),
-            retry_refused: false,
-        };
+        let server = QuotaServer::refusing(1);
 
         let (result, _events) = send(
             &server,
@@ -1120,15 +1062,13 @@ mod tests {
     }
 
     /// `x-should-retry: false` says the same request fails the same way, so
-    /// the refusal is not replayed: usage names the reset and the first retry
-    /// is the wait.
+    /// even after a wake the refusal is not replayed: usage is read again and
+    /// every retry is a wait.
     #[tokio::test(start_paused = true)]
     async fn a_refused_quota_429_waits_without_replaying() {
         let server = QuotaServer {
-            calls: Mutex::default(),
-            refusals: 1,
-            usage_calls: Mutex::default(),
             retry_refused: true,
+            ..QuotaServer::refusing(2)
         };
 
         let (result, events) = send(
@@ -1140,20 +1080,45 @@ mod tests {
         )
         .await;
 
-        result.expect("the turn resumes after the wait");
+        result.expect("the turn resumes after the waits");
         let retries = retries_of(&events);
-        assert_eq!(retries.len(), 1, "one wait and no replay: {retries:?}");
         assert!(
-            retries[0].1.starts_with(QUOTA_WAIT_MESSAGE),
-            "the first retry is the wait: {}",
-            retries[0].1
+            retries.len() == 2 && retries.iter().all(is_quota_wait),
+            "two waits and no replay: {retries:?}"
         );
-        assert_eq!(*server.usage_calls.lock().unwrap(), 1, "usage named it");
-        assert_eq!(
-            *server.calls.lock().unwrap(),
-            2,
-            "refused once, answered after the wait"
+        assert_eq!(*server.calls.lock().unwrap(), 3);
+        assert_eq!(*server.usage_calls.lock().unwrap(), 2);
+    }
+
+    /// A `Retry-After` is what the server asked for, so no retry comes back
+    /// sooner, not even a replay after a wake.
+    #[tokio::test(start_paused = true)]
+    async fn a_quota_429_is_never_retried_before_its_retry_after() {
+        const RETRY_AFTER: Duration = Duration::from_secs(30);
+        let server = QuotaServer {
+            retry_after: Some(RETRY_AFTER),
+            ..QuotaServer::refusing(2)
+        };
+
+        let (result, events) = send(
+            &server,
+            &strict_model(STRICT_WINDOW),
+            None,
+            quota_waiting_policy(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
+
+        result.expect("the turn resumes after the waits");
+        let retries = retries_of(&events);
+        assert_eq!(retries.len(), 2, "{retries:?}");
+        assert!(
+            retries
+                .iter()
+                .all(|retry| retry.2 >= RETRY_AFTER.as_millis() as u64),
+            "every retry waits out the Retry-After: {retries:?}"
         );
+        assert_eq!(*server.calls.lock().unwrap(), 3);
     }
 
     /// A refusal whose body names the weekly window, while usage shows that
@@ -1262,22 +1227,12 @@ mod tests {
             failure.contains("weekly usage limit reached (Weekly usage), resets in "),
             "the failure names the weekly window and its reset: {failure}"
         );
-        let retries = retries_of(&events);
         assert!(
-            retries
-                .iter()
-                .all(|retry| retry.1.contains("Weekly usage limit reached")),
-            "probes name the weekly window from the body: {retries:?}"
+            retries_of(&events).is_empty(),
+            "no retry before the failure: {events:?}"
         );
-        assert!(
-            retries.iter().all(|retry| retry.2 < 3_600_000),
-            "no hour-long hinted retry: {retries:?}"
-        );
-        assert_eq!(
-            *server.calls.lock().unwrap(),
-            4,
-            "three probes, then a failure on the binding reset: {retries:?}"
-        );
+        assert_eq!(*server.calls.lock().unwrap(), 1);
+        assert_eq!(*server.usage_calls.lock().unwrap(), 1);
     }
 
     const FIRST_ATTEMPT: u32 = 1;
