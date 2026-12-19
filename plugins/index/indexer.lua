@@ -85,9 +85,19 @@ local function line_start(node)
   return row + 1
 end
 
+-- Some nodes, such as a C `#define`, take their newline and so end at
+-- column 0 of the next line. That line is not part of them.
+local function last_line(first_row, last_row, last_col)
+  if last_col == 0 and last_row > first_row then
+    return last_row
+  end
+  return last_row + 1
+end
+
 local function line_end(node)
-  local row = node:end_()
-  return row + 1
+  local first_row = node:start()
+  local last_row, last_col = node:end_()
+  return last_line(first_row, last_row, last_col)
 end
 
 local function format_range(s, e)
@@ -693,9 +703,10 @@ local KIND_SECTION = {
   constant = SECTION.Constant,
   module = SECTION.Module,
   macro = SECTION.Macro,
+  variable = SECTION.Constant,
 }
 local MEMBER = { method = true, field = true, variant = true }
-local CONTAINER = { type = true, trait = true, impl = true, class = true, routine = true }
+local CONTAINER = { type = true, trait = true, impl = true, class = true, routine = true, variable = true }
 local DEFINITION_PREFIX = "definition."
 local IMPORT = "import"
 local IMPORT_PATH = "path"
@@ -728,9 +739,9 @@ local TOP_LEVEL = { max_start_depth = 1 }
 -- Every method call on a node finds it in the tree again, so one call fetches
 -- all that the engine needs to know about where {node} is, onto {item}.
 local function locate(item, node)
-  local first_row, _, first, last_row, _, last = node:range(true)
+  local first_row, _, first, last_row, last_col, last = node:range(true)
   item.first, item.last = first, last
-  item.line_start, item.line_end = first_row + 1, last_row + 1
+  item.line_start, item.line_end = first_row + 1, last_line(first_row, last_row, last_col)
 end
 
 local function by_first(a, b)
