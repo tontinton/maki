@@ -12,9 +12,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use maki_agent::{AgentMode, Envelope, RunOrigin, SessionEndReason};
 use maki_lua::EventHandle;
-use maki_lua::agent_autocmd;
+use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
+use maki_protocol::{Ask, AskId, SessionId};
 use maki_storage::id::SessionRef;
+
+const ASK_PERMISSION: &str = "permission";
+const ASK_QUESTION: &str = "question";
+const ASK_AUTH: &str = "auth";
+const ASK_TRUST: &str = "trust";
+const ASK_PLUGIN: &str = "plugin";
+const ASK_UNKNOWN: &str = "unknown";
 
 /// The plugin host of a process, shared by every session runtime it runs.
 #[derive(Clone)]
@@ -37,6 +45,35 @@ impl LuaHost {
             handle,
             sole: false,
         }
+    }
+
+    /// `AskPending`: `ask` waits and no attached client answers it, so a
+    /// notifier can reach the user elsewhere (decision 7). A queued request,
+    /// like every fire.
+    pub(crate) fn ask_pending(
+        &self,
+        session: &SessionId,
+        id: &AskId,
+        ask: &Ask,
+        title: Option<&str>,
+    ) {
+        let (kind, tool) = match ask {
+            Ask::Permission(permission) => (ASK_PERMISSION, Some(permission.tool.as_str())),
+            Ask::Question { .. } => (ASK_QUESTION, None),
+            Ask::Auth { .. } => (ASK_AUTH, None),
+            Ask::Trust { .. } => (ASK_TRUST, None),
+            Ask::Plugin { .. } => (ASK_PLUGIN, None),
+            Ask::Unknown(_) => (ASK_UNKNOWN, None),
+        };
+        self.handle.fire(
+            Some(session),
+            HostEvent::AskPending {
+                id: &id.0,
+                kind,
+                tool,
+                title,
+            },
+        );
     }
 
     /// An install is a queued request, so this never waits on the Lua thread.

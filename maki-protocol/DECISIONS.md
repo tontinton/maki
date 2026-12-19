@@ -92,8 +92,12 @@ answering policies.
 
 **Consequences.**
 - An ask follows the policy of the client whose prompt started the run.
-- Background wakes follow the session default.
+- Background wakes follow the session default: only `Interactive` subscribers attend
+  their asks. With none attached, `unattended_asks` decides (decision 7).
 - `AutoAllow` answers allow-once. It never writes `session_rules` or `yolo`.
+- `AutoAllow` attends only the runs it started. With only such scripts attached, the
+  asks of other runs count as unattended for `needs_input`, `AskPending` and
+  `deny_after`.
 
 ## 6. Tool set frozen per frame
 
@@ -116,7 +120,8 @@ progress over waiting can opt into a timed deny.
 
 **Consequences.**
 - Sessions expose `needs_input`.
-- A bundled `AskPending` notifier hook ships.
+- A bundled `AskPending` notifier hook ships. It fires only for an ask that waits, so a
+  zero `deny_after` denies with no notice.
 - Nested ctx sessions with no answer channel are still denied, not parked (82baf5d).
 
 ## 8. Which side applies each setting
@@ -423,6 +428,10 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
 - The host drops a subscriber that falls too far behind instead of buffering without
   bound. Its stream ends without `SessionEnded`, and it resumes and rebinds like after
   any dropped connection.
+- Each feed keeps a slot for `SessionEnded`, so a subscriber still attached at the end
+  always reads it.
+- The log keeps only its newest events, within a host budget of events and bytes. A
+  resume from before them gets the prefix.
 
 ## 22. Capabilities and refusals
 

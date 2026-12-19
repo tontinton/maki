@@ -1,10 +1,10 @@
 //! `SessionApi` in process. Each open session runs on its own [`Driver`]
-//! task, and the API reaches it with [`Request`]s, so the view, the queue
-//! and the asks change in one place and in one order.
+//! task, and the API reaches it with [`Request`]s, so the view, the queue,
+//! the asks and who is attached change in one place and in one order.
 //!
-//! One subscriber per session and no replay log yet: every subscribe gets
-//! the prefix the fold builds, whatever its resume point. WP10 adds the log,
-//! replay from a `seq`, several subscribers and the rebind grace period.
+//! A session takes any number of subscribers. Each resumes from its log
+//! within the epoch, or gets the prefix the fold builds. A stream that
+//! drops keeps its subscription for [`HostSettings::rebind_grace`].
 
 mod acks;
 mod driver;
@@ -13,17 +13,19 @@ mod log;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{AgentMode, SessionEndReason};
+use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, Attendance, Command, CommandAck, CommandKey, Cursor, EndReason, HostInfo, ListFilter,
-    LiveState, OpenSession, Policy, QuestionMode, RejectCode, SessionApi, SessionId, SessionInfo,
-    SessionSummary, SessionTotals, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
-    feature,
+    LiveState, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId,
+    SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId, feature,
 };
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
@@ -49,10 +51,22 @@ const FEATURES: &[&str] = &[
     feature::CONFIG_MODEL,
     feature::CONFIG_MODE,
     feature::CONFIG_YOLO,
+    feature::SEVERAL_SUBSCRIBERS,
 ];
 const MS_PER_SECOND: u64 = 1000;
 const NOT_SAVED_YET: &str = "the cursor is past what the session saved so far";
 const NOT_OPEN_HERE: &str = "a fork resolves its cursor against the session open in this host";
+/// Long enough to ride out a reconnect or a laptop lid, short enough that
+/// a client that never comes back hands its asks on.
+const DEFAULT_REBIND_GRACE: Duration = Duration::from_secs(5 * 60);
+/// Live events a subscriber may fall behind. A streaming turn sends a few
+/// per token, so a reader that pauses for seconds stays well under it.
+const DEFAULT_FEED_CAPACITY: usize = 4096;
+/// Many times the feed, so a subscriber dropped for falling behind still
+/// resumes from the log rather than the prefix.
+const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
+/// What one session's log may hold on to, measured on the wire.
+const DEFAULT_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Builds what a session runs on: model, tools, config and the rest of the
 /// process's stack. The host owns ids, claims and transcripts, and hands
@@ -78,6 +92,51 @@ pub struct HostParams {
     pub storage: StateDir,
     /// `None` runs sessions no plugin hears of.
     pub lua: Option<LuaHost>,
+    pub settings: HostSettings,
+}
+
+impl HostParams {
+    /// What every host needs. The rest defaults: no plugins and
+    /// [`HostSettings::default`], so a caller names only what it changes.
+    pub fn new(factory: Arc<dyn SessionFactory>, storage: StateDir) -> Self {
+        Self {
+            factory,
+            storage,
+            lua: None,
+            settings: HostSettings::default(),
+        }
+    }
+}
+
+/// How a host treats its subscribers. None of it is on the wire.
+#[derive(Debug, Clone)]
+pub struct HostSettings {
+    /// What an ask nobody attached answers does (decision 7). A process
+    /// nobody can attach to (`maki -p`) denies at once with a zero
+    /// `deny_after`.
+    pub unattended_asks: UnattendedAsks,
+    /// How long a subscription whose stream dropped stays in `Clients`,
+    /// rebindable and attending its asks (decision 15).
+    pub rebind_grace: Duration,
+    /// Live events a subscriber may fall behind before the host drops it
+    /// (decision 21).
+    pub feed_capacity: usize,
+    /// The log keeps its newest events within both of these. A resume from
+    /// before them gets the prefix instead (decision 21).
+    pub retained_events: usize,
+    pub retained_bytes: usize,
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self {
+            unattended_asks: UnattendedAsks::default(),
+            rebind_grace: DEFAULT_REBIND_GRACE,
+            feed_capacity: DEFAULT_FEED_CAPACITY,
+            retained_events: DEFAULT_RETAINED_EVENTS,
+            retained_bytes: DEFAULT_RETAINED_BYTES,
+        }
+    }
 }
 
 /// The host a process runs its own sessions on. Dropping it ends them.
@@ -131,12 +190,19 @@ impl Registration {
         }
     }
 
-    fn ended(&self, session: &SessionId, subscription: Option<&SubscriptionId>) {
+    fn ended<'a>(
+        &self,
+        session: &SessionId,
+        subscriptions: impl IntoIterator<Item = &'a SubscriptionId>,
+    ) {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        if let Some(subscription) = subscription {
-            registry.subscriptions().remove(subscription);
+        {
+            let mut registered = registry.subscriptions();
+            for subscription in subscriptions {
+                registered.remove(subscription);
+            }
         }
         let Some(own) = self.requests.upgrade() else {
             return;
@@ -166,8 +232,9 @@ impl Hosted {
 enum Request {
     Subscribe {
         subscriber: Subscriber,
+        resume: Option<ResumePoint>,
         rebind: Option<SubscriptionId>,
-        reply: oneshot::Sender<Result<Subscription, ApiError>>,
+        reply: oneshot::Sender<Subscription>,
     },
     Command {
         by: SubscriptionId,
@@ -309,6 +376,8 @@ impl LocalHost {
             title,
             settled,
             project_answers,
+            settings: self.params.settings.clone(),
+            lua: self.params.lua.clone(),
         };
         let (runtime, events) = SessionRuntime::spawn_with(
             RuntimeParams {
@@ -446,23 +515,22 @@ impl SessionApi for LocalHost {
         .await?
     }
 
-    /// The driver registers the subscription it hands out. No replay log
-    /// yet, so a resume point gets the prefix like no resume point does
-    /// (decision 21).
+    /// The driver registers the subscription it hands out.
     async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError> {
         let SubscribeRequest {
             session,
             subscriber,
-            resume: _,
+            resume,
             rebind,
         } = req;
         let hosted = self.hosted(&session).await?;
         request(&hosted.requests, &session, |reply| Request::Subscribe {
             subscriber,
+            resume,
             rebind,
             reply,
         })
-        .await?
+        .await
     }
 
     async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError> {
@@ -624,23 +692,38 @@ fn unknown(parent: Option<&str>, raw: &Value) -> ApiError {
 mod tests {
     use futures::StreamExt;
     use maki_protocol::{
-        AskKinds, BackgroundMode, ClientInfo, ExcludedTools, PromptInput, UiSupport,
+        AskAnswer, AskId, AskKinds, BackgroundMode, ClientInfo, ExcludedTools, PermissionAnswer,
+        PromptInput, SessionEvent, UiSupport,
     };
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::time;
 
     use super::*;
-    use crate::testing::{Case, Interim, ScriptedProvider, Turn, local_host};
+    use crate::testing::{Case, ScriptedProvider, Turn, guarded_call, local_host};
 
     const FIRST: &str = "k-1";
     const SECOND: &str = "k-2";
+    const THIRD: &str = "k-3";
     const CLIENT: &str = "host-tests";
     const REPLY: &str = "done";
+    const GUARDED_CALL: &str = "toolu_guarded";
+    const NOT_ASKED: &str = "the run asks before it ends";
+    const GRACE_MARGIN: Duration = Duration::from_secs(1);
+
+    fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
+        local_host(
+            provider,
+            StateDir::from_path(state.path().to_path_buf()),
+            settings,
+        )
+    }
 
     fn scripted_host(script: Vec<Turn>, state: &TempDir) -> LocalHost {
-        local_host(
+        host(
             ScriptedProvider::new(script),
-            StateDir::from_path(state.path().to_path_buf()),
+            state,
+            HostSettings::default(),
         )
     }
 
@@ -654,54 +737,77 @@ mod tests {
     #[test_case(Case::EndInputDrainsTheQueue ; "end_input_drains_the_queue")]
     #[test_case(Case::DetachIsFinal ; "detach_is_final")]
     #[test_case(Case::UnknownCommandIsUnsupported ; "unknown_command_is_unsupported")]
-    #[tokio::test]
+    #[test_case(Case::SeveralSubscribersShareOneLog ; "several_subscribers_share_one_log")]
+    #[test_case(Case::AnswerRaceFirstWins ; "answer_race_first_wins")]
+    #[test_case(Case::AutoAllowAnswersOnlyItsOwnRuns ; "auto_allow_answers_only_its_own_runs")]
+    #[test_case(Case::UnattendedAskWaits ; "unattended_ask_waits")]
+    #[test_case(Case::UnrenderedAskWaits ; "unrendered_ask_waits")]
+    #[test_case(Case::UnattendedAskDeniedAfter ; "unattended_ask_denied_after")]
+    #[test_case(Case::DroppedStreamRebinds ; "dropped_stream_rebinds")]
+    #[test_case(Case::ResumeFromEverySeq ; "resume_from_every_seq")]
+    #[test_case(Case::SlowSubscriberResumes ; "slow_subscriber_resumes")]
+    #[tokio::test(start_paused = true)]
     async fn the_api_suite_passes_on_a_local_host(case: Case) {
         let state = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
-        case.run(&scripted_host(case.script(), &state), cwd.path())
-            .await;
+        let host = host(
+            ScriptedProvider::new(case.script()),
+            &state,
+            case.settings(),
+        );
+        case.run(&host, cwd.path()).await;
     }
 
-    #[test_case(Interim::UnattendedDeniesPermission ; "unattended_denies_permission")]
-    #[test_case(Interim::UnrenderablePermissionIsDenied ; "unrenderable_permission_is_denied")]
-    #[test_case(Interim::SecondSubscriberIsUnsupported ; "second_subscriber_is_unsupported")]
-    #[tokio::test]
-    async fn the_interim_behaviour_holds_on_a_local_host(case: Interim) {
-        let state = TempDir::new().unwrap();
-        let cwd = TempDir::new().unwrap();
-        case.run(&scripted_host(case.script(), &state), cwd.path())
-            .await;
+    fn policy() -> Policy {
+        Policy {
+            background: BackgroundMode::Blocking,
+            questions: QuestionMode::Excluded,
+            tools: ExcludedTools::default(),
+        }
+    }
+
+    fn subscriber(attendance: Attendance, asks: AskKinds) -> Subscriber {
+        Subscriber {
+            attendance,
+            asks,
+            ui: UiSupport::default(),
+            client: ClientInfo {
+                name: CLIENT.into(),
+                version: CLIENT.into(),
+            },
+        }
+    }
+
+    fn interactive() -> Subscriber {
+        subscriber(
+            Attendance::Interactive,
+            AskKinds {
+                permission: true,
+                ..AskKinds::default()
+            },
+        )
+    }
+
+    async fn attach(host: &LocalHost, session: &SessionId, subscriber: Subscriber) -> Subscription {
+        host.subscribe(SubscribeRequest {
+            session: session.clone(),
+            subscriber,
+            resume: None,
+            rebind: None,
+        })
+        .await
+        .unwrap()
     }
 
     async fn subscribed(host: &LocalHost, cwd: &TempDir) -> (SessionId, Subscription) {
         let info = host
             .open(OpenSession::New {
                 cwd: cwd.path().to_path_buf(),
-                policy: Policy {
-                    background: BackgroundMode::Blocking,
-                    questions: QuestionMode::Excluded,
-                    tools: ExcludedTools::default(),
-                },
+                policy: policy(),
             })
             .await
             .unwrap();
-        let subscription = host
-            .subscribe(SubscribeRequest {
-                session: info.id.clone(),
-                subscriber: Subscriber {
-                    attendance: Attendance::Interactive,
-                    asks: AskKinds::default(),
-                    ui: UiSupport::default(),
-                    client: ClientInfo {
-                        name: CLIENT.into(),
-                        version: CLIENT.into(),
-                    },
-                },
-                resume: None,
-                rebind: None,
-            })
-            .await
-            .unwrap();
+        let subscription = attach(host, &info.id, interactive()).await;
         (info.id, subscription)
     }
 
@@ -709,6 +815,46 @@ mod tests {
         host.send(&subscription.id, CommandKey(key.into()), command)
             .await
             .unwrap();
+    }
+
+    fn prompt() -> Command {
+        Command::Prompt {
+            input: PromptInput {
+                text: REPLY.into(),
+                images: Vec::new(),
+            },
+        }
+    }
+
+    fn guarded_then_reply() -> Vec<Turn> {
+        vec![guarded_call(GUARDED_CALL), Turn::Text(REPLY)]
+    }
+
+    /// The id of the next ask, before the run ends.
+    async fn next_ask(subscription: &mut Subscription) -> AskId {
+        while let Some(event) = subscription.events.next().await {
+            match event.event {
+                SessionEvent::Ask { id, .. } => return id,
+                SessionEvent::RunEnded { .. } if event.origin.is_none() => break,
+                _ => {}
+            }
+        }
+        panic!("{NOT_ASKED}");
+    }
+
+    async fn next_run_end(subscription: &mut Subscription) {
+        while let Some(event) = subscription.events.next().await {
+            if matches!(event.event, SessionEvent::RunEnded { .. }) && event.origin.is_none() {
+                return;
+            }
+        }
+    }
+
+    fn live() -> ListFilter {
+        ListFilter {
+            cwd: None,
+            live_only: true,
+        }
     }
 
     #[tokio::test]
@@ -725,21 +871,104 @@ mod tests {
         assert!(host.registry.subscriptions().is_empty());
     }
 
-    /// The listing is a request the driver takes only after it let the
-    /// dropped subscriber go.
-    #[tokio::test]
-    async fn a_dropped_stream_leaves_the_host_and_the_session_stays() {
+    /// A dropped stream keeps its subscription, and the ask it attends,
+    /// for the grace period. Then the subscription leaves, the session
+    /// stays, and the ask waits for someone else.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_stream_hands_its_ask_on_after_its_grace() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(guarded_then_reply(), &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_ask(&mut subscription).await;
+        let dropped = subscription.id.clone();
+        drop(subscription);
+
+        assert!(!host.list(live()).await.unwrap()[0].needs_input);
+        assert!(host.registry.subscriptions().contains_key(&dropped));
+
+        time::sleep(DEFAULT_REBIND_GRACE + GRACE_MARGIN).await;
+
+        assert!(host.list(live()).await.unwrap()[0].needs_input);
+        assert!(host.registry.subscriptions().is_empty());
+        assert_eq!(host.detach(&dropped).await, Err(not_subscribed(&dropped)));
+        host.close(session).await.unwrap();
+    }
+
+    /// A caller that gave up before the reply leaves no client behind to
+    /// attend asks for a grace period.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_nobody_waits_for_leaves_no_client() {
         let state = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
         let host = scripted_host(Vec::new(), &state);
-        drop(subscribed(&host, &cwd).await);
+        let (session, watching) = subscribed(&host, &cwd).await;
+        let hosted = host.live(&session).unwrap();
+        let (reply, abandoned) = oneshot::channel();
+        drop(abandoned);
 
-        let live = ListFilter {
-            cwd: None,
-            live_only: true,
+        let subscribe = Request::Subscribe {
+            subscriber: interactive(),
+            resume: None,
+            rebind: None,
+            reply,
         };
-        assert_eq!(host.list(live).await.unwrap().len(), 1);
-        assert!(host.registry.subscriptions().is_empty());
+        hosted.requests.send(subscribe).unwrap();
+        request(&hosted.requests, &session, |reply| Request::Summary {
+            reply,
+        })
+        .await
+        .unwrap();
+
+        let registered: Vec<SubscriptionId> =
+            host.registry.subscriptions().keys().cloned().collect();
+        assert_eq!(registered, [watching.id.clone()]);
+        host.close(session).await.unwrap();
+    }
+
+    /// A client that renders more, answers otherwise and draws floats
+    /// attaches mid-run. The tool set and every earlier message stay as
+    /// they were, so the prompt cache holds (decision 6).
+    #[tokio::test(start_paused = true)]
+    async fn attaching_another_client_keeps_requests_append_only() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let mut script = guarded_then_reply();
+        script.push(Turn::Text(REPLY));
+        let provider = ScriptedProvider::new(script);
+        let host = host(provider.clone(), &state, HostSettings::default());
+        let (session, mut first) = subscribed(&host, &cwd).await;
+        send(&host, &first, FIRST, prompt()).await;
+        let ask = next_ask(&mut first).await;
+
+        let richer = Subscriber {
+            attendance: Attendance::AutoAllow,
+            asks: AskKinds {
+                permission: true,
+                question: true,
+                auth: true,
+                trust: true,
+                plugin: true,
+            },
+            ui: UiSupport { floats: true },
+            ..interactive()
+        };
+        let second = attach(&host, &session, richer).await;
+        let allow = Command::Answer {
+            ask,
+            answer: AskAnswer::Permission {
+                answer: PermissionAnswer::AllowOnce,
+            },
+        };
+        send(&host, &first, SECOND, allow).await;
+        next_run_end(&mut first).await;
+        send(&host, &second, THIRD, prompt()).await;
+        next_run_end(&mut first).await;
+
+        assert_eq!(provider.requests(), 3);
+        provider.assert_append_only();
+        host.close(session).await.unwrap();
     }
 
     /// The prompt makes the session write itself to storage.
@@ -749,13 +978,7 @@ mod tests {
         let cwd = TempDir::new().unwrap();
         let host = scripted_host(vec![Turn::Text(REPLY)], &state);
         let (session, mut subscription) = subscribed(&host, &cwd).await;
-        let prompt = Command::Prompt {
-            input: PromptInput {
-                text: REPLY.into(),
-                images: Vec::new(),
-            },
-        };
-        send(&host, &subscription, FIRST, prompt).await;
+        send(&host, &subscription, FIRST, prompt()).await;
         send(&host, &subscription, SECOND, Command::EndInput).await;
         while subscription.events.next().await.is_some() {}
 

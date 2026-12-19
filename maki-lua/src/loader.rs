@@ -210,6 +210,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         name: "list",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/list"),
     },
+    BundledPlugin {
+        name: "ask_notify",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/ask_notify"),
+    },
     // The rest register no tool. They declare a provider maki ships, on
     // the same surface a third-party plugin declares one with, which is what
     // keeps that surface honest.

@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use jiff::SignedDuration;
 use maki_config_macro::{ConfigSection, Merge};
 use maki_storage::paths;
 use maki_storage::sessions::{SessionMeta, StoredThinking, ThinkingParseError};
@@ -22,6 +23,12 @@ pub const PROJECT_DIR: &str = ".maki";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
 const OLD_MCP_PREFIX: &str = "mcp:";
+const UNATTENDED_WAIT: &str = "wait";
+/// A week. Anything longer acts like `wait`, and the cap keeps every
+/// deadline in the clock's range.
+const MAX_DENY_AFTER_HOURS: u64 = 7 * 24;
+const SECS_PER_HOUR: u64 = 60 * 60;
+const MAX_DENY_AFTER: Duration = Duration::from_secs(MAX_DENY_AFTER_HOURS * SECS_PER_HOUR);
 pub const UNTRUSTED_PROJECT_WRITE: &str =
     "folder is not trusted, so nothing was saved to .maki/permissions.toml";
 
@@ -120,6 +127,7 @@ pub const MIN_RETRY_BASE_MS: u64 = 1;
 pub const MIN_RETRY_MAX_MS: u64 = 1;
 
 pub const DEFAULT_BUILTINS: &[&str] = &[
+    "ask_notify",
     "bash",
     "batch",
     "code_execution",
@@ -167,6 +175,7 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
 /// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
 /// register no tool, so their names stay free for MCP servers and are not valid tool names.
 pub const NON_TOOL_BUILTINS: &[&str] = &[
+    "ask_notify",
     "compaction",
     "completion",
     "languages",
@@ -427,7 +436,70 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         description: "Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size)",
     },
+    ConfigField {
+        name: "unattended_asks",
+        ty: "string | table",
+        default: ConfigValue::Str(UNATTENDED_WAIT),
+        min: None,
+        env: None,
+        description: "What a session does with a permission or question that no attached client can answer, for example after every client detached. `\"wait\"` keeps it open until a client that can answer attaches. `{ deny_after = \"10m\" }` denies it once it waited that long, at most `168h`. The bundled `ask_notify` plugin can notify you while it waits",
+    },
 ];
+
+/// `unattended_asks`: what a hosted session does with an ask no attached
+/// client can answer (decision 7 of the remote design).
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(try_from = "UnattendedAsksSpec")]
+pub enum UnattendedAsks {
+    /// Until a client that can answer attaches.
+    #[default]
+    Wait,
+    /// Denied once it waited this long with nobody to answer it.
+    DenyAfter(Duration),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UnattendedAsksSpec {
+    Mode(String),
+    Deny(DenyAfterSpec),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenyAfterSpec {
+    deny_after: String,
+}
+
+impl TryFrom<UnattendedAsksSpec> for UnattendedAsks {
+    type Error = String;
+
+    fn try_from(spec: UnattendedAsksSpec) -> Result<Self, Self::Error> {
+        match spec {
+            UnattendedAsksSpec::Mode(mode) if mode == UNATTENDED_WAIT => Ok(Self::Wait),
+            UnattendedAsksSpec::Mode(mode) => Err(format!(
+                "unattended_asks must be \"{UNATTENDED_WAIT}\" or {{ deny_after = \"<duration>\" }}, got {mode:?}"
+            )),
+            UnattendedAsksSpec::Deny(DenyAfterSpec { deny_after }) => {
+                let after = deny_after
+                    .parse::<SignedDuration>()
+                    .ok()
+                    .and_then(|after| Duration::try_from(after).ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "unattended_asks.deny_after must be a duration like \"90s\" or \"10m\", got {deny_after:?}"
+                        )
+                    })?;
+                if after > MAX_DENY_AFTER {
+                    return Err(format!(
+                        "unattended_asks.deny_after must be at most {MAX_DENY_AFTER_HOURS}h, got {deny_after:?}. Use \"{UNATTENDED_WAIT}\" to never deny"
+                    ));
+                }
+                Ok(Self::DenyAfter(after))
+            }
+        }
+    }
+}
 
 /// Expand `${VAR}` references in a config value from the process environment.
 /// A variable that is unset OR set to empty fails with `Err(var)`, so callers
@@ -590,6 +662,7 @@ pub struct RawConfig {
     /// Ceiling for every model that does not state its own window. A
     /// provider's `context_window` replaces it for that provider.
     pub context_window: Option<u32>,
+    pub unattended_asks: Option<UnattendedAsks>,
     #[serde(default)]
     #[merge(nested)]
     pub ui: UiFileConfig,
@@ -636,6 +709,7 @@ impl RawConfig {
         Ok(Config {
             always_yolo: self.always_yolo.unwrap_or(false),
             context_window: self.context_window.filter(|window| *window > 0),
+            unattended_asks: self.unattended_asks.unwrap_or_default(),
             session_defaults: SessionDefaults {
                 fast: self.always_fast.unwrap_or(false),
                 workflow: self.always_workflow.unwrap_or(false),
@@ -1260,6 +1334,7 @@ pub struct Config {
     pub always_yolo: bool,
     /// Tokens. `None` means no global ceiling.
     pub context_window: Option<u32>,
+    pub unattended_asks: UnattendedAsks,
     pub session_defaults: SessionDefaults,
     pub ui: UiConfig,
     pub agent: AgentConfig,
@@ -3150,6 +3225,25 @@ mod tests {
         assert_eq!(raw.into_config(&[]).unwrap().ui.notifications, expected);
     }
 
+    #[test_case("", UnattendedAsks::Wait ; "unset_waits")]
+    #[test_case("unattended_asks = \"wait\"", UnattendedAsks::Wait ; "wait")]
+    #[test_case("unattended_asks = { deny_after = \"10m\" }", UnattendedAsks::DenyAfter(Duration::from_secs(600)) ; "deny_after_minutes")]
+    #[test_case("unattended_asks = { deny_after = \"0s\" }", UnattendedAsks::DenyAfter(Duration::ZERO) ; "deny_at_once")]
+    #[test_case("unattended_asks = { deny_after = \"168h\" }", UnattendedAsks::DenyAfter(MAX_DENY_AFTER) ; "a_week")]
+    fn unattended_asks_deserialize(line: &str, expected: UnattendedAsks) {
+        let raw: RawConfig = toml::from_str(line).unwrap();
+        assert_eq!(raw.into_config(&[]).unwrap().unattended_asks, expected);
+    }
+
+    #[test_case("unattended_asks = \"deny\"" ; "unknown_mode")]
+    #[test_case("unattended_asks = { deny_after = \"soon\" }" ; "not_a_duration")]
+    #[test_case("unattended_asks = { deny_after = \"-5m\" }" ; "negative")]
+    #[test_case("unattended_asks = { deny_after = \"169h\" }" ; "longer_than_a_week")]
+    #[test_case("unattended_asks = { deny_after = \"5m\", notify = true }" ; "unknown_key")]
+    fn unattended_asks_rejects(line: &str) {
+        assert!(toml::from_str::<RawConfig>(line).is_err());
+    }
+
     #[test]
     fn notifications_reject_unknown_value() {
         let result: Result<RawConfig, _> = toml::from_str("[ui]\nnotifications = \"desktop\"\n");
@@ -3765,6 +3859,7 @@ mod tests {
         let mut config = Config {
             always_yolo: false,
             context_window: None,
+            unattended_asks: UnattendedAsks::default(),
             session_defaults: SessionDefaults::default(),
             ui: UiConfig::default(),
             agent: AgentConfig::default(),

@@ -25,6 +25,9 @@ const MAX_OUTPUT_TOKENS: u32 = 8_192;
 const INPUT_TOKENS: u64 = 120;
 const OUTPUT_TOKENS: u64 = 30;
 const SCRIPT_EXHAUSTED: &str = "the script has no turn left for this request";
+const SYSTEM_CHANGED: &str = "system changed between requests";
+const TOOLS_EDITED: &str = "tools were edited between requests";
+const MESSAGES_EDITED: &str = "earlier messages were edited between requests";
 
 /// One answer to one model request. Text ends the turn, a tool call asks
 /// for its result.
@@ -45,17 +48,55 @@ impl Turn {
     }
 }
 
-/// Clones share the script.
+/// What one model request carried.
+struct Request {
+    system: String,
+    tools: Value,
+    messages: Vec<Message>,
+}
+
+/// Clones share the script and the requests it answered.
 #[derive(Clone)]
 pub struct ScriptedProvider {
     turns: Arc<Mutex<VecDeque<Turn>>>,
+    requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl ScriptedProvider {
     pub fn new(turns: Vec<Turn>) -> Self {
         Self {
             turns: Arc::new(Mutex::new(VecDeque::from(turns))),
+            requests: Arc::default(),
         }
+    }
+
+    /// The contract that keeps the prompt cache and every thinking block
+    /// valid: from one request to the next, `system` stays the same, and
+    /// `tools` and the messages only grow at the end.
+    #[track_caller]
+    pub fn assert_append_only(&self) {
+        let requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        for pair in requests.windows(2) {
+            let (before, after) = (&pair[0], &pair[1]);
+            assert_eq!(before.system, after.system, "{SYSTEM_CHANGED}");
+            let grown = match (before.tools.as_array(), after.tools.as_array()) {
+                (Some(before), Some(after)) => after.starts_with(before),
+                _ => before.tools == after.tools,
+            };
+            assert!(grown, "{TOOLS_EDITED}");
+            assert!(
+                after.messages.starts_with(&before.messages),
+                "{MESSAGES_EDITED}"
+            );
+        }
+    }
+
+    /// How many requests the model answered.
+    pub fn requests(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Its one model, named by a slug no registry knows, so a session that
@@ -93,13 +134,21 @@ impl Provider for ScriptedProvider {
     fn stream_message<'a>(
         &'a self,
         _model: &'a Model,
-        _messages: &'a [Message],
-        _system: &'a str,
-        _tools: &'a Value,
+        messages: &'a [Message],
+        system: &'a str,
+        tools: &'a Value,
         event_tx: &'a UnboundedSender<ProviderEvent>,
         _opts: RequestOptions,
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Request {
+                system: system.to_owned(),
+                tools: tools.clone(),
+                messages: messages.to_vec(),
+            });
         let turn = self.next_turn();
         Box::pin(async move {
             match turn {

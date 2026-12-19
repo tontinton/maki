@@ -1,146 +1,378 @@
-//! A session's numbered events, the view they fold to, and the subscriber
-//! they go to.
+//! A session's numbered events, the view they fold to, and the
+//! subscribers they go to.
+//!
+//! The log keeps the newest events of its epoch, within the host's
+//! retention budget, so a resume inside that tail replays a slice of it.
+//! An older resume, and history from before the epoch, reach a subscriber
+//! through the prefix the fold builds (decision 21).
 
-use std::future::pending;
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::mem;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use std::vec;
 
-use futures::stream;
+use futures::Stream;
 use maki_protocol::{
-    ApiError, Ask, AttachedClient, ContextFill, LogEpoch, Origin, Seq, Sequenced, SessionEvent,
-    SessionTotals, SessionView, Subscriber, Subscription, SubscriptionId, ThreadView,
-    ToolBodyPatch, feature,
+    Ask, AttachedClient, ContextFill, EndReason, LogEpoch, Origin, ResumePoint, Seq, Sequenced,
+    SessionEvent, SessionTotals, SessionView, Subscriber, Subscription, SubscriptionId, ThreadView,
+    ToolBodyPatch,
 };
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
+use tokio::time::Instant;
 
-use super::{mint, unsupported};
+use super::{HostSettings, mint};
 
-pub(super) struct Log {
+/// Each feed keeps one slot free for `SessionEnded`, so the end reaches
+/// even a subscriber whose feed is otherwise full.
+const END_SLOT: usize = 1;
+
+pub(super) struct EventLog {
     epoch: LogEpoch,
-    seq: u64,
+    head: Seq,
+    /// The newest events, oldest first, within the retention budget.
+    /// Subscribers share them, so a catch-up copies no event.
+    tail: VecDeque<Logged>,
+    tail_bytes: usize,
+    retained_events: usize,
+    retained_bytes: usize,
     pub(super) view: SessionView,
-    pub(super) attached: Option<Attached>,
+    clients: Vec<Client>,
+    /// Numbers each stream handed out, so the drop of a stream a rebind
+    /// replaced never touches its successor.
+    streams: u64,
+    feed_capacity: usize,
+    rebind_grace: Duration,
+    gone: UnboundedSender<Gone>,
 }
 
-pub(super) struct Attached {
+struct Logged {
+    event: Arc<Sequenced>,
+    /// Its size on the wire, which is what a resume would send again.
+    bytes: usize,
+}
+
+/// A subscription in `Clients`, attached or within its rebind grace.
+pub(super) struct Client {
     pub(super) id: SubscriptionId,
     pub(super) subscriber: Subscriber,
-    feed: UnboundedSender<Sequenced>,
+    stream: u64,
+    link: Link,
 }
 
-impl Attached {
-    pub(super) fn live(&self) -> bool {
-        !self.feed.is_closed()
-    }
+enum Link {
+    Live(Sender<Arc<Sequenced>>),
+    /// Its stream ended without a detach. It leaves `Clients` at `until`
+    /// unless a rebind takes it over first. `None` when the grace is too
+    /// long for the clock, and then it stays.
+    Dropped {
+        until: Option<Instant>,
+    },
 }
 
-impl Log {
-    pub(super) fn new() -> Self {
+/// A stream handed out for `subscription` was dropped by its reader.
+pub(super) struct Gone {
+    subscription: SubscriptionId,
+    stream: u64,
+}
+
+impl EventLog {
+    pub(super) fn new(settings: &HostSettings, gone: UnboundedSender<Gone>) -> Self {
         Self {
             epoch: LogEpoch(mint()),
-            seq: 0,
+            head: Seq(0),
+            tail: VecDeque::new(),
+            tail_bytes: 0,
+            retained_events: settings.retained_events,
+            retained_bytes: settings.retained_bytes,
             view: SessionView::default(),
-            attached: None,
+            clients: Vec::new(),
+            streams: 0,
+            feed_capacity: settings.feed_capacity,
+            rebind_grace: settings.rebind_grace,
+            gone,
         }
     }
 
+    /// A subscriber that fell `feed_capacity` events behind is dropped
+    /// rather than buffered without bound (decision 21). It resumes and
+    /// rebinds like after any lost connection.
     pub(super) fn publish(
         &mut self,
         origin: Option<Origin>,
         by: Option<SubscriptionId>,
         event: SessionEvent,
     ) {
-        self.seq += 1;
-        let sequenced = Sequenced {
-            seq: Seq(self.seq),
+        self.append(origin, by, event, END_SLOT);
+    }
+
+    /// The last event: it takes the slot every feed kept for it.
+    pub(super) fn end(&mut self, reason: EndReason, totals: SessionTotals) {
+        let end = SessionEvent::SessionEnded {
+            reason,
+            failure: None,
+            totals,
+        };
+        self.append(None, None, end, 0);
+    }
+
+    /// `reserve` is how many free slots a feed must keep after this event.
+    fn append(
+        &mut self,
+        origin: Option<Origin>,
+        by: Option<SubscriptionId>,
+        event: SessionEvent,
+        reserve: usize,
+    ) {
+        self.head = Seq(self.head.0 + 1);
+        let sequenced = Arc::new(Sequenced {
+            seq: self.head,
             origin,
             by,
             event,
-        };
+        });
         self.view.apply(&sequenced);
-        if let Some(attached) = &self.attached {
-            let _ = attached.feed.send(sequenced);
+        let until = grace_end(self.rebind_grace);
+        for client in &mut self.clients {
+            if let Link::Live(feed) = &client.link
+                && (feed.capacity() <= reserve || feed.try_send(Arc::clone(&sequenced)).is_err())
+            {
+                client.link = Link::Dropped { until };
+            }
+        }
+        self.retain(sequenced);
+    }
+
+    /// Drops the oldest events past either budget.
+    fn retain(&mut self, event: Arc<Sequenced>) {
+        let bytes = wire_bytes(&event);
+        self.tail.push_back(Logged { event, bytes });
+        self.tail_bytes += bytes;
+        while self.tail.len() > self.retained_events || self.tail_bytes > self.retained_bytes {
+            let Some(evicted) = self.tail.pop_front() else {
+                break;
+            };
+            self.tail_bytes -= evicted.bytes;
         }
     }
 
-    pub(super) fn live_subscriber(&self) -> Option<&Attached> {
-        self.attached.as_ref().filter(|attached| attached.live())
+    /// The logged events after `seq`, `None` once the tail no longer holds
+    /// them all, or for a `seq` past the head.
+    fn after(&self, seq: Seq) -> Option<Vec<Arc<Sequenced>>> {
+        let evicted = self.head.0 - self.tail.len() as u64;
+        let skip = usize::try_from(seq.0.checked_sub(evicted)?)
+            .ok()
+            .filter(|&skip| skip <= self.tail.len())?;
+        Some(
+            self.tail
+                .range(skip..)
+                .map(|logged| Arc::clone(&logged.event))
+                .collect(),
+        )
     }
 
-    /// Resolves once the attached subscriber's stream is dropped.
-    pub(super) async fn dropped(&self) {
-        match &self.attached {
-            Some(attached) => attached.feed.closed().await,
-            None => pending().await,
-        }
+    pub(super) fn clients(&self) -> &[Client] {
+        &self.clients
     }
 
-    /// A rebind of the attached subscription takes it over and ends its old
-    /// stream. Any other subscribe while one is attached is refused until
-    /// WP10.
+    pub(super) fn client(&self, subscription: &SubscriptionId) -> Option<&Client> {
+        self.clients
+            .iter()
+            .find(|client| client.id == *subscription)
+    }
+
+    /// Catch-up first: the logged events after a resume point of this
+    /// epoch, or else the prefix the fold builds (decision 21), then
+    /// `ReplayComplete`. A rebind of a subscription in `Clients` takes it
+    /// over and ends the stream it had. Any other subscribe gets a fresh id.
     pub(super) fn attach(
         &mut self,
         subscriber: Subscriber,
+        resume: Option<ResumePoint>,
         rebind: Option<SubscriptionId>,
-    ) -> Result<Subscription, ApiError> {
-        let id = match (&self.attached, rebind) {
-            (Some(attached), Some(rebind)) if attached.id == rebind => rebind,
-            (Some(_), _) => return Err(unsupported(feature::SEVERAL_SUBSCRIBERS)),
-            (None, _) => SubscriptionId(mint()),
-        };
-        let (feed, mut events) = unbounded_channel();
-        let head = Seq(self.seq);
-        let replay_complete = Sequenced {
+    ) -> Subscription {
+        let head = self.head;
+        let mut catchup = resume
+            .filter(|point| point.epoch == self.epoch)
+            .and_then(|point| self.after(point.seq))
+            .unwrap_or_else(|| prefix(&self.view, head).into_iter().map(Arc::new).collect());
+        catchup.push(Arc::new(Sequenced {
             seq: head,
             origin: None,
             by: None,
             event: SessionEvent::ReplayComplete,
+        }));
+        let (feed, live) = channel(self.feed_capacity + END_SLOT);
+        self.streams += 1;
+        let stream = self.streams;
+        let rebound = rebind.and_then(|id| self.clients.iter().position(|client| client.id == id));
+        let (id, changed) = match rebound {
+            Some(index) => {
+                let client = &mut self.clients[index];
+                let changed = client.subscriber != subscriber;
+                client.subscriber = subscriber;
+                client.stream = stream;
+                client.link = Link::Live(feed);
+                (client.id.clone(), changed)
+            }
+            None => {
+                let id = SubscriptionId(mint());
+                self.clients.push(Client {
+                    id: id.clone(),
+                    subscriber,
+                    stream,
+                    link: Link::Live(feed),
+                });
+                (id, true)
+            }
         };
-        for sequenced in prefix(&self.view, head)
-            .into_iter()
-            .chain([replay_complete])
-        {
-            let _ = feed.send(sequenced);
+        if changed {
+            self.publish_clients(&id);
         }
-        let client = AttachedClient {
-            subscription: id.clone(),
-            subscriber: subscriber.clone(),
-        };
-        self.attached = Some(Attached {
+        Subscription {
             id: id.clone(),
-            subscriber,
-            feed,
-        });
-        self.publish(
-            None,
-            Some(id.clone()),
-            SessionEvent::Clients {
-                clients: vec![client],
-            },
-        );
-        Ok(Subscription {
-            id,
             epoch: self.epoch.clone(),
-            events: Box::pin(stream::poll_fn(move |cx| events.poll_recv(cx))),
-        })
+            events: Box::pin(Feed {
+                catchup: catchup.into_iter(),
+                live,
+                _gone: GoneGuard {
+                    gone: self.gone.clone(),
+                    subscription: id,
+                    stream,
+                },
+            }),
+        }
     }
 
-    /// `false` when `subscription` is not the attached one.
+    /// `false` when `subscription` is not in `Clients`. Final: it leaves at
+    /// once and its stream ends.
     pub(super) fn detach(&mut self, subscription: &SubscriptionId) -> bool {
-        if self
-            .attached
-            .as_ref()
-            .is_none_or(|attached| attached.id != *subscription)
-        {
+        let before = self.clients.len();
+        self.clients.retain(|client| client.id != *subscription);
+        if self.clients.len() == before {
             return false;
         }
-        self.attached = None;
-        self.publish(
-            None,
-            Some(subscription.clone()),
-            SessionEvent::Clients {
-                clients: Vec::new(),
-            },
-        );
+        self.publish_clients(subscription);
         true
+    }
+
+    /// Starts the grace of a subscription whose current stream was dropped.
+    pub(super) fn gone(&mut self, gone: &Gone) {
+        let until = grace_end(self.rebind_grace);
+        if let Some(client) = self.clients.iter_mut().find(|client| {
+            client.id == gone.subscription
+                && client.stream == gone.stream
+                && matches!(client.link, Link::Live(_))
+        }) {
+            client.link = Link::Dropped { until };
+        }
+    }
+
+    pub(super) fn next_expiry(&self) -> Option<Instant> {
+        self.clients
+            .iter()
+            .filter_map(|client| match client.link {
+                Link::Dropped { until } => until,
+                Link::Live(_) => None,
+            })
+            .min()
+    }
+
+    /// The dropped subscriptions whose grace ran out, which leave `Clients`.
+    pub(super) fn expire(&mut self) -> Vec<SubscriptionId> {
+        let now = Instant::now();
+        let (expired, kept): (Vec<Client>, Vec<Client>) = mem::take(&mut self.clients)
+            .into_iter()
+            .partition(|client| {
+                matches!(client.link, Link::Dropped { until: Some(until) } if until <= now)
+            });
+        self.clients = kept;
+        if !expired.is_empty() {
+            let clients = self.attached();
+            self.publish(None, None, SessionEvent::Clients { clients });
+        }
+        expired.into_iter().map(|client| client.id).collect()
+    }
+
+    fn attached(&self) -> Vec<AttachedClient> {
+        self.clients
+            .iter()
+            .map(|client| AttachedClient {
+                subscription: client.id.clone(),
+                subscriber: client.subscriber.clone(),
+            })
+            .collect()
+    }
+
+    fn publish_clients(&mut self, by: &SubscriptionId) {
+        let clients = self.attached();
+        self.publish(None, Some(by.clone()), SessionEvent::Clients { clients });
+    }
+}
+
+fn grace_end(grace: Duration) -> Option<Instant> {
+    Instant::now().checked_add(grace)
+}
+
+/// Serialized length, counted without building the bytes.
+fn wire_bytes(event: &Sequenced) -> usize {
+    let mut counter = ByteCounter(0);
+    // Writing to a counter cannot fail, and every event serializes.
+    let _ = serde_json::to_writer(&mut counter, event);
+    counter.0
+}
+
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One subscription's events: its catch-up, then the live feed. Events are
+/// copied out of the shared log only as the reader takes them.
+struct Feed {
+    catchup: vec::IntoIter<Arc<Sequenced>>,
+    live: Receiver<Arc<Sequenced>>,
+    _gone: GoneGuard,
+}
+
+impl Stream for Feed {
+    type Item = Sequenced;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Sequenced>> {
+        if let Some(event) = self.catchup.next() {
+            return Poll::Ready(Some(Arc::unwrap_or_clone(event)));
+        }
+        self.live
+            .poll_recv(cx)
+            .map(|event| event.map(Arc::unwrap_or_clone))
+    }
+}
+
+/// Tells the driver when its stream is dropped. Its drop only sends, so a
+/// reader may drop the stream anywhere, a Lua collector sweep included.
+struct GoneGuard {
+    gone: UnboundedSender<Gone>,
+    subscription: SubscriptionId,
+    stream: u64,
+}
+
+impl Drop for GoneGuard {
+    fn drop(&mut self) {
+        let _ = self.gone.send(Gone {
+            subscription: self.subscription.clone(),
+            stream: self.stream,
+        });
     }
 }
 
@@ -351,10 +583,179 @@ impl Prefix {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
     use maki_protocol::testing::fixtures::{Fixture, load};
+    use maki_protocol::{AskKinds, Attendance, ClientInfo, UiSupport};
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
+
+    const CLIENT: &str = "log-tests";
+    const TITLE: &str = "a title";
+    const CAPACITY: usize = 4;
+    const GRACE: Duration = Duration::from_secs(60);
+    const TITLES: u64 = 6;
+    /// Fewer than `TITLES`, so the oldest titles leave the tail.
+    const RETAINED: usize = 4;
+    const EVICTED: u64 = TITLES - RETAINED as u64;
+    const OTHER_EPOCH: &str = "an epoch of another host";
+
+    fn settings() -> HostSettings {
+        HostSettings {
+            feed_capacity: CAPACITY,
+            rebind_grace: GRACE,
+            retained_events: RETAINED,
+            ..HostSettings::default()
+        }
+    }
+
+    fn log() -> EventLog {
+        EventLog::new(&settings(), unbounded_channel().0)
+    }
+
+    fn subscriber() -> Subscriber {
+        Subscriber {
+            attendance: Attendance::Interactive,
+            asks: AskKinds::default(),
+            ui: UiSupport::default(),
+            client: ClientInfo {
+                name: CLIENT.into(),
+                version: CLIENT.into(),
+            },
+        }
+    }
+
+    fn titled(log: &mut EventLog, count: u64) {
+        for _ in 0..count {
+            let title = SessionEvent::Title {
+                title: TITLE.into(),
+            };
+            log.publish(None, None, title);
+        }
+    }
+
+    /// The catch-up, `ReplayComplete` left out.
+    async fn catch_up(subscription: &mut Subscription) -> Vec<Seq> {
+        let mut seqs = Vec::new();
+        while let Some(event) = subscription.events.next().await {
+            if matches!(event.event, SessionEvent::ReplayComplete) {
+                break;
+            }
+            seqs.push(event.seq);
+        }
+        seqs
+    }
+
+    #[test_case(EVICTED ; "from_the_oldest_kept")]
+    #[test_case(EVICTED + 1 ; "from_the_middle")]
+    #[test_case(TITLES ; "from_the_head")]
+    #[tokio::test]
+    async fn a_resume_in_the_epoch_replays_what_followed_it(after: u64) {
+        let mut log = log();
+        titled(&mut log, TITLES);
+        let resume = ResumePoint {
+            epoch: log.epoch.clone(),
+            seq: Seq(after),
+        };
+
+        let mut subscription = log.attach(subscriber(), Some(resume), None);
+
+        let expected: Vec<Seq> = (after + 1..=TITLES).map(Seq).collect();
+        assert_eq!(catch_up(&mut subscription).await, expected);
+    }
+
+    #[test_case(Some(false), 1 ; "another_epoch")]
+    #[test_case(None, 1 ; "no_resume_point")]
+    #[test_case(Some(true), TITLES + 1 ; "past_the_head")]
+    #[test_case(Some(true), EVICTED - 1 ; "older_than_the_tail")]
+    #[tokio::test]
+    async fn an_unservable_resume_gets_the_prefix(own_epoch: Option<bool>, seq: u64) {
+        let mut log = log();
+        titled(&mut log, TITLES);
+        let resume = own_epoch.map(|own| ResumePoint {
+            epoch: if own {
+                log.epoch.clone()
+            } else {
+                LogEpoch(OTHER_EPOCH.into())
+            },
+            seq: Seq(seq),
+        });
+
+        let mut subscription = log.attach(subscriber(), resume, None);
+
+        let seqs = catch_up(&mut subscription).await;
+        assert!(!seqs.is_empty());
+        assert!(seqs.iter().all(|seq| *seq == Seq(TITLES)), "{seqs:?}");
+    }
+
+    /// A rebind takes the subscription over, and the drop of the stream it
+    /// replaced starts no grace.
+    #[tokio::test]
+    async fn a_rebind_outlives_the_stream_it_replaced() {
+        let (gone_tx, mut gone) = unbounded_channel();
+        let mut log = EventLog::new(&settings(), gone_tx);
+        let first = log.attach(subscriber(), None, None);
+        let id = first.id.clone();
+
+        let again = log.attach(subscriber(), None, Some(id.clone()));
+        drop(first);
+        log.gone(&gone.recv().await.unwrap());
+
+        assert_eq!(again.id, id);
+        assert_eq!(log.clients().len(), 1);
+        assert_eq!(log.next_expiry(), None);
+    }
+
+    /// The feed is full with the `Clients` it joined with and the titles,
+    /// yet the end still gets through.
+    #[tokio::test]
+    async fn the_end_reaches_a_subscriber_whose_feed_is_full() {
+        let mut log = log();
+        let mut full = log.attach(subscriber(), None, None);
+        titled(&mut log, CAPACITY as u64 - 1);
+
+        log.end(EndReason::Completed, SessionTotals::default());
+        drop(log);
+
+        catch_up(&mut full).await;
+        let read: Vec<Sequenced> = full.events.collect().await;
+        assert_eq!(read.len(), CAPACITY + END_SLOT);
+        assert!(
+            matches!(
+                read.last().map(|event| &event.event),
+                Some(SessionEvent::SessionEnded { .. })
+            ),
+            "{read:?}"
+        );
+    }
+
+    #[test_case(false ; "by_count")]
+    #[test_case(true ; "by_bytes")]
+    fn the_log_keeps_only_a_tail_within_its_budget(by_bytes: bool) {
+        let mut one = log();
+        titled(&mut one, 1);
+        let settings = if by_bytes {
+            HostSettings {
+                retained_events: usize::MAX,
+                retained_bytes: one.tail_bytes * RETAINED,
+                ..settings()
+            }
+        } else {
+            settings()
+        };
+        let mut log = EventLog::new(&settings, unbounded_channel().0);
+
+        titled(&mut log, TITLES);
+
+        let replayed = |seq| {
+            log.after(Seq(seq))
+                .map(|events| events.iter().map(|event| event.seq).collect::<Vec<_>>())
+        };
+        let kept: Vec<Seq> = (EVICTED + 1..=TITLES).map(Seq).collect();
+        assert_eq!(replayed(EVICTED), Some(kept));
+        assert_eq!(replayed(EVICTED - 1), None);
+    }
 
     fn fold(events: impl IntoIterator<Item = Sequenced>) -> SessionView {
         let mut view = SessionView::default();

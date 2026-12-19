@@ -68,6 +68,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `always_workflow` | bool | `false` | Start every session with workflow mode (task callable inside code_execution) |
 | `always_thinking` | bool \| string | `none` | Pin the thinking level of every new session: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Unset, new sessions start at the last `/thinking` level |
 | `context_window` | u32 | `none` | Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size) |
+| `unattended_asks` | string \| table | `wait` | What a session does with a permission or question that no attached client can answer, for example after every client detached. `"wait"` keeps it open until a client that can answer attaches. `{ deny_after = "10m" }` denies it once it waited that long, at most `168h`. The bundled `ask_notify` plugin can notify you while it waits |
 
 ### `ui`
 
@@ -291,6 +292,13 @@ maki.setup({
     },
 })
 ```
+
+### `plugins.ask_notify`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `ntfy_url` | string | `""` | - | ntfy topic that gets a notification when a session waits for an answer and no attached client can give it, like `https://ntfy.sh/my-secret-topic`. Anyone who knows the topic can read it, so pick a name that is hard to guess. A server on your LAN also needs its host in `net.allowed_private_hosts`. The plugin sends nothing until this or `webhook_url` is set. |
+| `webhook_url` | string | `""` | - | URL that gets a JSON POST in the same case, with the fields of the `AskPending` event: `session_id`, `id`, `kind`, and `tool` and `title` when known. |
 
 ### `plugins.bash`
 

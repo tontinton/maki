@@ -17,6 +17,7 @@ tracing = { workspace = true }
 dotenvy = { workspace = true }
 inventory = { workspace = true }
 globset = { workspace = true }
+jiff = { workspace = true }
 strum = { workspace = true }
 
 [dev-dependencies]

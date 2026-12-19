@@ -165,6 +165,15 @@ pub enum HostEvent<'a> {
         crashed: bool,
         truncated: bool,
     },
+    /// An ask waits and no attached client answers it.
+    AskPending {
+        id: &'a str,
+        kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+    },
 }
 
 impl HostEvent<'_> {
@@ -263,6 +272,7 @@ impl HostEventKind {
             ),
             Self::ModeChanged => (&[], &["old_mode", "new_mode"]),
             Self::FileIndexReady => (&[], &["root", "files", "crashed", "truncated"]),
+            Self::AskPending => (&[], &["id", "kind", "tool", "title"]),
         };
         EventFields { content, metadata }
     }
@@ -715,6 +725,12 @@ mod tests {
                 files: 0,
                 crashed: false,
                 truncated: false,
+            },
+            HostEventKind::AskPending => HostEvent::AskPending {
+                id: SAMPLE_TEXT,
+                kind: SAMPLE_TEXT,
+                tool: Some(SAMPLE_TEXT),
+                title: Some(SAMPLE_TEXT),
             },
         }
     }

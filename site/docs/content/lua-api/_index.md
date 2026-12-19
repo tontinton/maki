@@ -911,7 +911,7 @@ Built-in events fired by the host: `"TurnStart"`, `"TurnEnd"`,
 `"AutoCompacting"`, `"CompactionDone"`, `"PlanReady"`, `"SessionReset"`, `"SessionEnd"`,
 `"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionTitleChanged"`,
 `"SessionCwdChanged"`, `"TaskStatusChanged"`, `"TaskStopped"`, `"TaskFocusChanged"`, `"ModelChanged"`, `"InputChanged"`,
-`"ModeChanged"`, `"FileIndexReady"`, `"JobStart"` and `"JobExit"`. Plugins can also fire their own
+`"ModeChanged"`, `"FileIndexReady"`, `"AskPending"`, `"JobStart"` and `"JobExit"`. Plugins can also fire their own
 events with `exec_autocmds`.
 
 Every host event carries `data.session_id` except `"FileIndexReady"`,
@@ -1019,6 +1019,15 @@ name the session now running or focused. What each event adds:
   the `root` of the call that asked for the walk, so a plugin matching
   the two takes an event without a root as a reason to ask again. Asking
   again only ever re-reads the root the plugin passed.
+- `"AskPending"`: a session waits on a permission or a question that no
+  attached client can answer, for example after the last client
+  detached. `data.id` names the ask. `data.kind` is `"permission"`,
+  `"question"`, `"auth"`, `"trust"` or `"plugin"`. A permission adds
+  `data.tool`, and a session with a title adds `data.title`. It fires
+  each time the ask is left with nobody to answer it. The
+  `unattended_asks` config key decides how long the ask waits. With a
+  zero `deny_after` the ask is denied at once and this never fires.
+  The bundled `ask_notify` plugin sends it to ntfy or a webhook.
 
 Conversation content needs the `session_read` permission. Without it a
 host event still arrives, carrying only its metadata fields:

@@ -21,19 +21,20 @@ use maki_storage::StateDir;
 use maki_storage::sessions::SessionClaim;
 
 pub use provider::{ScriptedProvider, Turn};
-pub use suite::Case;
-#[cfg(test)]
-pub(crate) use suite::Interim;
+pub use suite::{Case, guarded_call};
 
-use crate::host::{HostParams, LocalHost, SessionFactory};
+use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory};
 
 /// A host whose sessions run on `provider` and the suite's tools, keeping
 /// their files in `storage`.
-pub fn local_host(provider: ScriptedProvider, storage: StateDir) -> LocalHost {
+pub fn local_host(
+    provider: ScriptedProvider,
+    storage: StateDir,
+    settings: HostSettings,
+) -> LocalHost {
     LocalHost::new(HostParams {
-        factory: Arc::new(ScriptedStack::new(provider)),
-        storage,
-        lua: None,
+        settings,
+        ..HostParams::new(Arc::new(ScriptedStack::new(provider)), storage)
     })
 }
 

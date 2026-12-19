@@ -17,26 +17,28 @@ use maki_agent::{
     SessionControl, SessionDefaults, SessionEndReason, SubagentInfo,
 };
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, CancelTarget, Command,
-    CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, EndReason,
-    ImageMediaType, MessageId, Mode, Origin, PermissionAnswer, PermissionAsk, ProjectAnswers,
-    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, RunCause, RunRecord,
-    SessionConfig, SessionEvent, SessionId, SessionTotals, Subscriber, Subscription,
-    SubscriptionId, ToolCallId, ToolInfo, feature,
+    ApiError, Ask, AskId, AskResolver, Attendance, CancelTarget, Command, CommandAck, CommandKey,
+    CommittedMessage, ConfigChange, Cursor, CursorSide, EndReason, ImageMediaType, MessageId, Mode,
+    Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork,
+    RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig, SessionEvent, SessionId,
+    SessionTotals, Subscriber, Subscription, SubscriptionId, ToolCallId, ToolInfo, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message};
 use maki_storage::paths;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
+use tokio::time::{self, sleep_until};
 use tracing::warn;
 
 use super::acks::{Acks, digest};
-use super::log::Log;
+use super::log::{EventLog, Gone};
 use super::{
-    LiveSummary, Registration, Request, ended, mint, not_subscribed, rejected, unknown, unsupported,
+    HostSettings, LiveSummary, Registration, Request, ended, mint, not_subscribed, rejected,
+    unknown, unsupported,
 };
-use crate::asks::{AskKind, AskRouter, RaisedQuestion, Route, Waiter, file_context, route};
+use crate::asks::{AskKind, AskRouter, Audience, RaisedQuestion, Waiter, answers, file_context};
+use crate::lua::LuaHost;
 use crate::projection::{self, Child, Input, Projected, Projection, subagent_end};
 use crate::runtime::{RuntimeEvents, SessionRuntime};
 
@@ -58,6 +60,9 @@ pub(super) struct Opening {
     pub(super) settled: SessionTotals,
     /// Trust is fixed for the frame (decision 10), so this is too.
     pub(super) project_answers: ProjectAnswers,
+    pub(super) settings: HostSettings,
+    /// Hears of asks nobody attends.
+    pub(super) lua: Option<LuaHost>,
 }
 
 type Track = Pin<Box<dyn Future<Output = Option<SessionTrack>> + Send>>;
@@ -103,7 +108,10 @@ pub(super) struct Driver {
     session: SessionId,
     cwd: PathBuf,
     home: Option<PathBuf>,
-    log: Log,
+    log: EventLog,
+    /// Streams their readers dropped, which start a rebind grace.
+    gone: UnboundedReceiver<Gone>,
+    lua: Option<LuaHost>,
     projection: Projection<fn() -> String>,
     lifecycle: Lifecycle,
     events: RuntimeEvents,
@@ -126,6 +134,13 @@ pub(super) struct Driver {
     input_ended: bool,
     end_reason: Option<EndReason>,
     closers: Vec<oneshot::Sender<SessionTotals>>,
+}
+
+/// An ask the router left for someone to answer.
+struct Admitted {
+    waiter: Waiter,
+    audience: Audience,
+    attended: bool,
 }
 
 struct PermissionRequest {
@@ -153,8 +168,11 @@ impl Driver {
             title,
             settled,
             project_answers,
+            settings,
+            lua,
         } = opening;
-        let mut log = Log::new();
+        let (gone_tx, gone) = unbounded_channel();
+        let mut log = EventLog::new(&settings, gone_tx);
         let tools = runtime
             .tool_names()
             .iter()
@@ -193,8 +211,10 @@ impl Driver {
             cwd,
             home: paths::home(),
             log,
+            gone,
+            lua,
             projection: Projection::new(mint as fn() -> String, settled.clone()),
-            router: AskRouter::new(runtime.answer_tx().clone()),
+            router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
             canceller: runtime.canceller(),
             spend: Arc::clone(runtime.spend()),
             lifecycle: Lifecycle::Running(Box::new(runtime)),
@@ -219,11 +239,12 @@ impl Driver {
     /// The select is biased, and its order is the point. The agent's events
     /// come first, so a question or a command meets the state they led to,
     /// and a question whose call already ended is seen as ended. A dropped
-    /// stream is let go before any request, so no command or ask is routed
-    /// to a subscriber that left. The end comes last, once the session said
-    /// everything.
+    /// stream starts its grace before any request is taken. Deadlines come
+    /// after requests, so an answer that arrives with its `deny_after` still
+    /// wins. The end comes last, once the session said everything.
     pub(super) async fn run(mut self) {
         while !(self.events_ended && matches!(self.lifecycle, Lifecycle::Finished)) {
+            let deadline = self.next_deadline();
             tokio::select! {
                 biased;
                 envelope = self.events.next(), if !self.events_ended => match envelope {
@@ -235,7 +256,7 @@ impl Driver {
                     }
                 },
                 Some(raised) = self.raised.recv() => self.on_question(raised),
-                () = self.log.dropped() => self.let_go_if_dropped(),
+                Some(gone) = self.gone.recv() => self.log.gone(&gone),
                 request = self.requests.recv(), if !self.requests_ended => match request {
                     Some(request) => self.on_request(request),
                     None => {
@@ -243,6 +264,7 @@ impl Driver {
                         self.stop(SessionEndReason::Shutdown, EndReason::Shutdown);
                     }
                 },
+                () = until(deadline) => self.on_deadline(),
                 // Dropping the track writes the full bill, now that nothing
                 // spends any more.
                 _track = finished(&mut self.lifecycle) => self.lifecycle = Lifecycle::Finished,
@@ -256,14 +278,11 @@ impl Driver {
         projection::add(&mut totals, &projection::spent(self.spend.totals()));
         // Nobody ended it, so it was stopped from outside.
         let reason = self.end_reason.unwrap_or(EndReason::Shutdown);
-        let subscription = self.log.attached.as_ref().map(|attached| &attached.id);
-        self.registration.ended(&self.session, subscription);
-        let end = SessionEvent::SessionEnded {
-            reason,
-            failure: None,
-            totals: totals.clone(),
-        };
-        self.log.publish(None, None, end);
+        self.registration.ended(
+            &self.session,
+            self.log.clients().iter().map(|client| &client.id),
+        );
+        self.log.end(reason, totals.clone());
         for closer in self.closers {
             let _ = closer.send(totals.clone());
         }
@@ -525,10 +544,19 @@ impl Driver {
         match request {
             Request::Subscribe {
                 subscriber,
+                resume,
                 rebind,
                 reply,
             } => {
-                let _ = reply.send(self.subscribe(subscriber, rebind));
+                let rebinding = rebind.clone();
+                if let Err(unclaimed) = reply.send(self.subscribe(subscriber, resume, rebind))
+                    && rebinding.as_ref() != Some(&unclaimed.id)
+                {
+                    // Nobody got this new subscription, so it must not
+                    // attend asks for a whole grace. A rebind whose reply
+                    // was lost keeps its grace, like any lost stream.
+                    let _ = self.detach(&unclaimed.id);
+                }
             }
             Request::Command {
                 by,
@@ -556,7 +584,7 @@ impl Driver {
                 let _ = reply.send(LiveSummary {
                     title: self.log.view.title.clone(),
                     state: self.log.view.state(),
-                    needs_input: !self.log.view.asks.is_empty() && self.renderer().is_none(),
+                    needs_input: self.router.needs_input(),
                 });
             }
             Request::Cut { at, reply } => {
@@ -565,42 +593,84 @@ impl Driver {
         }
     }
 
-    /// A stream that dropped since the select last looked is let go first,
-    /// so its id never lingers in the registry.
+    /// Streams dropped since the select last looked start their grace
+    /// first, so a rebind finds them dropped.
     fn subscribe(
         &mut self,
         subscriber: Subscriber,
+        resume: Option<ResumePoint>,
         rebind: Option<SubscriptionId>,
-    ) -> Result<Subscription, ApiError> {
-        self.let_go_if_dropped();
-        let subscription = self.log.attach(subscriber, rebind)?;
+    ) -> Subscription {
+        while let Ok(gone) = self.gone.try_recv() {
+            self.log.gone(&gone);
+        }
+        let subscription = self.log.attach(subscriber, resume, rebind);
         self.registration
             .subscribed(&self.session, &subscription.id);
-        Ok(subscription)
+        self.reattend();
+        subscription
     }
 
-    /// Its asks reroute at once per `unattended_asks`, which denies them
-    /// until WP10 adds waiting.
+    /// Final: its asks reroute at once per `unattended_asks`, and its items
+    /// follow the session default.
     fn detach(&mut self, subscription: &SubscriptionId) -> Result<(), ApiError> {
         if !self.log.detach(subscription) {
             return Err(not_subscribed(subscription));
         }
         self.registration.unsubscribed(subscription);
-        let unanswered = self.router.unanswer_all();
-        self.publish_withdrawn(unanswered);
+        self.reattend();
         Ok(())
     }
 
-    /// No grace period yet (WP10), so a dropped stream detaches.
-    fn let_go_if_dropped(&mut self) {
-        let dropped = self
-            .log
-            .attached
-            .as_ref()
-            .filter(|attached| !attached.live())
-            .map(|attached| attached.id.clone());
-        if let Some(subscription) = dropped {
-            let _ = self.detach(&subscription);
+    fn next_deadline(&self) -> Option<time::Instant> {
+        self.log
+            .next_expiry()
+            .into_iter()
+            .chain(self.router.next_deadline())
+            .min()
+    }
+
+    /// Subscriptions whose grace ran out leave first, so the asks they
+    /// attended start their own wait.
+    fn on_deadline(&mut self) {
+        let expired = self.log.expire();
+        for subscription in &expired {
+            self.registration.unsubscribed(subscription);
+        }
+        if !expired.is_empty() {
+            self.reattend();
+        }
+        for (id, origin) in self.router.expire() {
+            let resolved = SessionEvent::AskResolved {
+                id,
+                by: AskResolver::Timeout,
+            };
+            self.log.publish(origin, None, resolved);
+        }
+    }
+
+    /// Follows a change of `Clients`. An ask nobody attends any more starts
+    /// its wait, and plugins hear of it.
+    fn reattend(&mut self) {
+        let log = &self.log;
+        let deserted = self.router.reattend(|audience| attended(log, audience));
+        for id in deserted {
+            self.announce_pending(&id);
+        }
+    }
+
+    /// Fires `AskPending` for an ask nobody attends.
+    fn announce_pending(&self, id: &AskId) {
+        let Some(lua) = &self.lua else {
+            return;
+        };
+        if let Some(pending) = self.log.view.asks.iter().find(|pending| pending.id == *id) {
+            lua.ask_pending(
+                &self.session,
+                id,
+                &pending.ask,
+                self.log.view.title.as_deref(),
+            );
         }
     }
 
@@ -610,12 +680,7 @@ impl Driver {
         key: CommandKey,
         command: Command,
     ) -> Result<CommandAck, ApiError> {
-        if self
-            .log
-            .attached
-            .as_ref()
-            .is_none_or(|attached| attached.id != by)
-        {
+        if self.log.client(&by).is_none() {
             return Err(not_subscribed(&by));
         }
         let sent = digest(&command);
@@ -872,66 +937,95 @@ impl Driver {
     }
 
     /// The attendance of the open run's sender, read from the fold. `None`
-    /// for a run no subscriber started, or one whose sender left.
+    /// for a run no subscriber started, or one whose sender left `Clients`.
     fn starter(&self) -> Option<&Attendance> {
         let by = self.open_root_run()?.by.as_ref()?;
         self.log
-            .live_subscriber()
-            .filter(|attached| attached.id == *by)
-            .map(|attached| &attached.subscriber.attendance)
+            .client(by)
+            .map(|client| &client.subscriber.attendance)
     }
 
-    fn renderer(&self) -> Option<&AskKinds> {
-        self.log
-            .live_subscriber()
-            .map(|attached| &attached.subscriber.asks)
+    /// The waiter the router did not settle, with who may answer it. A
+    /// subagent's ask waits inside the root run, so the root run's sender
+    /// decides.
+    fn admit(&self, kind: AskKind, waiter: Waiter) -> Option<Admitted> {
+        let audience = Audience {
+            kind,
+            run_by: self.open_root_run().and_then(|record| record.by.clone()),
+        };
+        let attended = attended(&self.log, &audience);
+        let waiter = self.router.admit(kind, self.starter(), attended, waiter)?;
+        Some(Admitted {
+            waiter,
+            audience,
+            attended,
+        })
     }
 
-    /// An answer decided here raises no event, since nobody had to see it.
+    fn raise(
+        &mut self,
+        ask: Ask,
+        origin: Option<Origin>,
+        call: Option<ToolCallId>,
+        admitted: Admitted,
+    ) {
+        let Admitted {
+            waiter,
+            audience,
+            attended,
+        } = admitted;
+        let id = AskId(mint());
+        self.router
+            .park(id.clone(), origin.clone(), call, audience, waiter, attended);
+        self.log.publish(
+            origin,
+            None,
+            SessionEvent::Ask {
+                id: id.clone(),
+                ask,
+            },
+        );
+        if !attended {
+            self.announce_pending(&id);
+        }
+    }
+
     async fn ask_permission(
         &mut self,
         request: PermissionRequest,
         subagent: Option<&SubagentInfo>,
     ) {
-        let Some(waiter) = self.router.permission_waiter(&request.id, subagent) else {
+        let Some(admitted) = self
+            .router
+            .permission_waiter(&request.id, subagent)
+            .and_then(|waiter| self.admit(AskKind::Permission, waiter))
+        else {
             return;
         };
-        match route(AskKind::Permission, self.starter(), self.renderer()) {
-            Route::AllowOnce => waiter.settle(AskAnswer::Permission {
-                answer: PermissionAnswer::AllowOnce,
-            }),
-            Route::Unanswered => waiter.unanswered(),
-            Route::Forward => {
-                let origin = subagent
-                    .and_then(|info| self.projection.origin(&info.parent_tool_use_id))
-                    .cloned();
-                let call = ToolCallId(request.id);
-                let raw_input = self
-                    .log
-                    .view
-                    .thread(origin.as_ref())
-                    .and_then(|thread| thread.calls.get(&call))
-                    .and_then(|state| state.call.raw_input.clone())
-                    .unwrap_or_default();
-                let file_context =
-                    file_context(&request.tool, &raw_input, &self.cwd, self.home.as_deref()).await;
-                let ask = Ask::Permission(Box::new(PermissionAsk {
-                    tool_call: call.clone(),
-                    tool: request.tool,
-                    raw_input,
-                    scopes: request.scopes,
-                    reason: request.reason,
-                    origin: origin.clone(),
-                    file_context,
-                    project_answers: self.project_answers.clone(),
-                }));
-                let id = AskId(mint());
-                self.router
-                    .park(id.clone(), origin.clone(), Some(call), waiter);
-                self.log
-                    .publish(origin, None, SessionEvent::Ask { id, ask });
-            }
-        }
+        let origin = subagent
+            .and_then(|info| self.projection.origin(&info.parent_tool_use_id))
+            .cloned();
+        let call = ToolCallId(request.id);
+        let raw_input = self
+            .log
+            .view
+            .thread(origin.as_ref())
+            .and_then(|thread| thread.calls.get(&call))
+            .and_then(|state| state.call.raw_input.clone())
+            .unwrap_or_default();
+        let file_context =
+            file_context(&request.tool, &raw_input, &self.cwd, self.home.as_deref()).await;
+        let ask = Ask::Permission(Box::new(PermissionAsk {
+            tool_call: call.clone(),
+            tool: request.tool,
+            raw_input,
+            scopes: request.scopes,
+            reason: request.reason,
+            origin: origin.clone(),
+            file_context,
+            project_answers: self.project_answers.clone(),
+        }));
+        self.raise(ask, origin, Some(call), admitted);
     }
 
     fn on_question(&mut self, raised: RaisedQuestion) {
@@ -944,16 +1038,23 @@ impl Driver {
         if reply.is_closed() {
             return;
         }
-        let waiter = Waiter::Question(reply);
-        match route(AskKind::Question, self.starter(), self.renderer()) {
-            Route::Forward => {
-                let id = AskId(mint());
-                self.router.park(id.clone(), None, call, waiter);
-                let ask = Ask::Question { questions };
-                self.log.publish(None, None, SessionEvent::Ask { id, ask });
-            }
-            Route::AllowOnce | Route::Unanswered => waiter.unanswered(),
+        if let Some(admitted) = self.admit(AskKind::Question, Waiter::Question(reply)) {
+            self.raise(Ask::Question { questions }, None, call, admitted);
         }
+    }
+}
+
+fn attended(log: &EventLog, audience: &Audience) -> bool {
+    log.clients()
+        .iter()
+        .any(|client| answers(&client.id, &client.subscriber, audience))
+}
+
+/// Resolves at `deadline`, never without one.
+async fn until(deadline: Option<time::Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => pending().await,
     }
 }
 

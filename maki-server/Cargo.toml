@@ -27,6 +27,7 @@ tracing = { workspace = true }
 maki-protocol = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
