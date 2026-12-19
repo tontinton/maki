@@ -4,78 +4,151 @@
 
 pub mod codec;
 mod negotiate;
+mod pump;
+mod server;
+mod translate;
 
 pub(crate) use negotiate::Negotiated;
+pub(crate) use server::Frontend;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v2::{
-    AGENT_METHOD_NAMES, AgentCapabilities, Implementation, InitializeResponse,
+    AGENT_METHOD_NAMES, AgentCapabilities, ClientCapabilities, Implementation, InitializeResponse,
+    ListSessionsRequest, McpCapabilities, McpHttpCapabilities, McpStdioCapabilities,
+    PromptCapabilities, PromptEmbeddedContextCapabilities, PromptImageCapabilities,
+    SessionCapabilities, SessionDeleteCapabilities, SessionForkCapabilities,
 };
+use futures::future::BoxFuture;
+use maki_protocol::{ListFilter, SessionApi, Subscriber};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::connection::{Handler, INVALID_PARAMS, Request, RpcError, lock};
+use crate::connection::{INVALID_PARAMS, RpcError, lock};
+use crate::front::{api_error, invalid_params, parse};
 use crate::pump::encode;
+use crate::router::Owner;
+use crate::server::SHUTTING_DOWN;
 use crate::v2::codec::Peer;
 
-/// Whether a client asking for v2 gets it. Off until the v2 session methods
-/// land, since a v2 client could do nothing past `initialize`.
-pub(crate) const V2_ENABLED: bool = false;
 const AGENT_NAME: &str = "maki";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INITIALIZE: &str = AGENT_METHOD_NAMES.initialize;
 const PROTOCOL_VERSION: &str = "protocolVersion";
+const CAPABILITIES: &str = "/capabilities";
 const CAPABILITIES_META: &str = "/capabilities/_meta";
+const INFO: &str = "/info";
+const NO_PAGES: &str = "every session is listed at once, so no cursor was ever issued";
 
-/// Serves a v2 connection. So far it answers `initialize` and learns what
-/// the client reads. Every other method is not found until WP9's session
-/// methods land.
-#[derive(Default)]
-pub(crate) struct Front {
-    /// How the session pumps encode for this client.
-    peer: Mutex<Peer>,
+/// What the client's `initialize` said it reads and answers.
+#[derive(Clone)]
+pub(crate) struct Client {
+    /// How the codec encodes for it.
+    pub(crate) peer: Peer,
+    pub(crate) subscriber: Subscriber,
 }
 
-impl Front {
+impl Default for Client {
+    fn default() -> Self {
+        Self {
+            peer: Peer::default(),
+            subscriber: translate::subscriber(None, None),
+        }
+    }
+}
+
+impl Client {
     /// Only `protocolVersion` must parse. The rest of the request is read
     /// as far as it can be, as v2 asks of a receiver, so a client with an
     /// odd capability still gets in.
-    fn initialize(&self, params: &Value) -> Result<Value, RpcError> {
+    fn initialize(params: &Value) -> Result<Self, RpcError> {
         let version = params
             .get(PROTOCOL_VERSION)
             .ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("no `{PROTOCOL_VERSION}`")))?;
         serde_json::from_value::<ProtocolVersion>(version.clone())
             .map_err(|e| RpcError::new(INVALID_PARAMS, e.to_string()))?;
         let meta = params.pointer(CAPABILITIES_META).and_then(Value::as_object);
-        *lock(&self.peer) = Peer::from_capabilities(meta);
+        let capabilities = readable::<ClientCapabilities>(params, CAPABILITIES);
+        let info = readable::<Implementation>(params, INFO);
+        Ok(Self {
+            peer: Peer::from_capabilities(meta),
+            subscriber: translate::subscriber(capabilities.as_ref(), info.as_ref()),
+        })
+    }
+}
+
+fn readable<T: DeserializeOwned>(params: &Value, pointer: &str) -> Option<T> {
+    serde_json::from_value(params.pointer(pointer)?.clone()).ok()
+}
+
+/// What the router asks of this process for a v2 client: the `initialize`
+/// answer and the sessions the host knows.
+pub(crate) struct Local {
+    /// Weak, so the client connection never keeps the host up at shutdown.
+    host: Weak<dyn SessionApi>,
+    client: Arc<Mutex<Client>>,
+}
+
+impl Owner for Local {
+    fn initialize(&self, params: &Value) -> Result<Value, RpcError> {
+        *lock(&self.client) = Client::initialize(params)?;
         encode(initialize_response())
     }
-}
 
-impl Handler for Front {
-    fn request(&self, request: Request) -> Option<Request> {
-        if request.method != INITIALIZE {
-            return Some(request);
-        }
-        let Request {
-            params, responder, ..
-        } = request;
-        responder.respond(self.initialize(&params));
-        None
+    fn stored_sessions(&self, params: &Value) -> BoxFuture<'static, Result<Vec<Value>, RpcError>> {
+        let request = parse::<ListSessionsRequest>(params.clone());
+        let host = self.host.upgrade();
+        Box::pin(async move {
+            let request = request?;
+            if request.cursor.is_some() {
+                return Err(invalid_params(&NO_PAGES));
+            }
+            let host = host.ok_or_else(|| RpcError::internal(SHUTTING_DOWN))?;
+            let filter = ListFilter {
+                cwd: request.cwd.map(|cwd| cwd.0),
+                live_only: false,
+            };
+            let summaries = host.list(filter).await.map_err(|e| api_error(&e))?;
+            summaries
+                .into_iter()
+                .map(translate::listed)
+                .map(encode)
+                .collect()
+        })
     }
 }
 
+/// The baseline session methods, `session/delete` and `session/fork`. No
+/// `authMethods`: the host has no login a client can start yet.
 fn initialize_response() -> InitializeResponse {
+    let session = SessionCapabilities::new()
+        .prompt(
+            PromptCapabilities::new()
+                .image(PromptImageCapabilities::new())
+                .embedded_context(PromptEmbeddedContextCapabilities::new()),
+        )
+        .mcp(
+            McpCapabilities::new()
+                .stdio(McpStdioCapabilities::new())
+                .http(McpHttpCapabilities::new()),
+        )
+        .delete(SessionDeleteCapabilities::new())
+        .fork(SessionForkCapabilities::new());
     InitializeResponse::new(
         ProtocolVersion::V2,
         Implementation::new(AGENT_NAME, VERSION),
     )
-    .capabilities(AgentCapabilities::new().meta(codec::advertised()))
+    .capabilities(
+        AgentCapabilities::new()
+            .session(session)
+            .meta(codec::advertised()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use maki_server::LocalHost;
     use serde_json::json;
     use test_case::test_case;
 
@@ -89,6 +162,16 @@ mod tests {
     const CAPABILITIES_FIELD: &str = "capabilities";
     const AUTH_FIELD: &str = "auth";
     const META_FIELD: &str = "_meta";
+    const CLIENT_NAME: &str = "zed";
+    const CLIENT_VERSION: &str = "1.0.0";
+    const LIST_CURSOR: &str = "cursor";
+
+    fn local() -> Local {
+        Local {
+            host: Weak::<LocalHost>::new(),
+            client: Arc::default(),
+        }
+    }
 
     #[test_case(json!({ PROTOCOL_VERSION: V2 }), Peer::Plain ; "version_alone")]
     #[test_case(
@@ -99,16 +182,43 @@ mod tests {
     #[test_case(json!({ PROTOCOL_VERSION: V2, CAPABILITIES_FIELD: ODD }), Peer::Plain ; "unreadable_capabilities")]
     #[test_case(json!({ PROTOCOL_VERSION: V2, CAPABILITIES_FIELD: { META_FIELD: ODD } }), Peer::Plain ; "unreadable_meta")]
     fn initialize_reads_what_it_can(params: Value, peer: Peer) {
-        let front = Front::default();
-        let answer = front.initialize(&params).unwrap();
+        let local = local();
+        let answer = local.initialize(&params).unwrap();
         assert_eq!(answer.pointer(RESULT_VERSION), Some(&json!(V2)));
-        assert_eq!(*lock(&front.peer), peer);
+        assert_eq!(lock(&local.client).peer, peer);
     }
 
     #[test_case(json!({}) ; "no_version")]
     #[test_case(json!({ PROTOCOL_VERSION: ODD }) ; "unreadable_version")]
     fn initialize_needs_a_version(params: Value) {
-        let error = Front::default().initialize(&params).unwrap_err();
+        let error = local().initialize(&params).unwrap_err();
         assert_eq!(error.code, INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn a_list_takes_no_cursor_it_never_issued() {
+        let error = local()
+            .stored_sessions(&json!({ LIST_CURSOR: ODD }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, INVALID_PARAMS);
+    }
+
+    #[test_case(json!({}), false, false ; "no_elicitation")]
+    #[test_case(json!({"elicitation": {"form": {}}}), true, false ; "forms")]
+    #[test_case(json!({"elicitation": {"form": {}, "url": {}}}), true, true ; "forms_and_pages")]
+    fn a_client_is_asked_what_it_renders(capabilities: Value, question: bool, auth: bool) {
+        let params = json!({
+            PROTOCOL_VERSION: V2,
+            CAPABILITIES_FIELD: capabilities,
+            INFO_FIELD: {"name": CLIENT_NAME, "version": CLIENT_VERSION},
+        });
+
+        let client = Client::initialize(&params).unwrap();
+
+        let asks = &client.subscriber.asks;
+        assert!(asks.permission);
+        assert_eq!((asks.question, asks.auth), (question, auth));
+        assert_eq!(client.subscriber.client.name, CLIENT_NAME);
     }
 }

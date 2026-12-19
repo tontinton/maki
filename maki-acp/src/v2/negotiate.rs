@@ -1,13 +1,12 @@
 //! Picks the frontend of a client connection by the protocol version its
-//! `initialize` asks for. Until [`V2_ENABLED`], a client asking for v2 gets
-//! v1, which ACP lets an agent answer with when it lacks the version asked.
+//! `initialize` asks for.
 
 use std::sync::Mutex;
 
 use serde_json::Value;
 
 use crate::connection::{Handler, Notification, Request, RpcError, lock};
-use crate::v2::{INITIALIZE, PROTOCOL_VERSION, V2_ENABLED};
+use crate::v2::{INITIALIZE, PROTOCOL_VERSION};
 /// The first version the v2 frontend serves. A client asking for a newer
 /// one gets v2 too, and decides whether it speaks it.
 const FIRST_V2: u64 = 2;
@@ -57,7 +56,7 @@ impl<A: Handler, B: Handler> Negotiated<A, B> {
 
 fn requested(params: &Value) -> Version {
     match params.get(PROTOCOL_VERSION).and_then(Value::as_u64) {
-        Some(version) if V2_ENABLED && version >= FIRST_V2 => Version::V2,
+        Some(version) if version >= FIRST_V2 => Version::V2,
         _ => Version::V1,
     }
 }
@@ -100,8 +99,6 @@ mod tests {
 
     const V1_FRONTEND: &str = "v1";
     const V2_FRONTEND: &str = "v2";
-    /// Who serves a client asking for v2.
-    const NEWEST_FRONTEND: &str = if V2_ENABLED { V2_FRONTEND } else { V1_FRONTEND };
     const SESSION_NEW: &str = "session/new";
 
     /// Answers every request with its own name.
@@ -115,18 +112,18 @@ mod tests {
     }
 
     #[test_case(&[(INITIALIZE, Some(1))], &[V1_FRONTEND] ; "v1_initialize")]
-    #[test_case(&[(INITIALIZE, Some(2))], &[NEWEST_FRONTEND] ; "v2_initialize")]
-    #[test_case(&[(INITIALIZE, Some(3))], &[NEWEST_FRONTEND] ; "newer_than_v2_gets_the_newest")]
+    #[test_case(&[(INITIALIZE, Some(2))], &[V2_FRONTEND] ; "v2_initialize")]
+    #[test_case(&[(INITIALIZE, Some(3))], &[V2_FRONTEND] ; "newer_than_v2_gets_v2")]
     #[test_case(&[(INITIALIZE, None)], &[V1_FRONTEND] ; "no_version_gets_v1")]
     #[test_case(&[(SESSION_NEW, None)], &[V1_FRONTEND] ; "no_initialize_gets_v1")]
     #[test_case(
         &[(INITIALIZE, Some(1)), (INITIALIZE, Some(2)), (SESSION_NEW, None)],
-        &[V1_FRONTEND, NEWEST_FRONTEND, NEWEST_FRONTEND]
+        &[V1_FRONTEND, V2_FRONTEND, V2_FRONTEND]
         ; "a_repeated_initialize_wins"
     )]
     #[test_case(
         &[(INITIALIZE, Some(2)), (SESSION_NEW, None), (INITIALIZE, Some(1))],
-        &[NEWEST_FRONTEND, NEWEST_FRONTEND, NEWEST_FRONTEND]
+        &[V2_FRONTEND, V2_FRONTEND, V2_FRONTEND]
         ; "another_request_fixes_the_pick"
     )]
     #[tokio::test]

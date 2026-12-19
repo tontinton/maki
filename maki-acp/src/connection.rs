@@ -485,6 +485,13 @@ impl Connection {
     pub async fn closed(&self) {
         self.inner.closed.cancelled().await;
     }
+
+    /// Whether the peer went away. True already while the callbacks of
+    /// [`Responder::on_cancel`] run for it, so one can tell a peer that left
+    /// from one that cancelled.
+    pub fn is_closed(&self) -> bool {
+        matches!(*lock(&self.inner.outgoing), Outgoing::Closed(_))
+    }
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

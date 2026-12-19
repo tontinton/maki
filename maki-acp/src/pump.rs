@@ -76,9 +76,10 @@ struct Pump {
 }
 
 /// How the client's answer to an ask reads.
-enum Reading {
+pub(crate) enum Reading {
     Permission,
     Question { count: usize },
+    Login,
 }
 
 impl Reading {
@@ -86,6 +87,7 @@ impl Reading {
         match self {
             Self::Permission => permissions::answer(result.ok()),
             Self::Question { count } => elicitation::answer(result.ok(), count),
+            Self::Login => elicitation::login_answer(result.ok()),
         }
     }
 }
@@ -290,24 +292,16 @@ impl Pump {
         let Ok(params) = serde_json::to_value(&request) else {
             return;
         };
-        let response = self.params.conn.request(request.method(), params);
-        let host = Weak::clone(&self.params.host);
-        let subscription = self.params.subscription.clone();
-        let answered = id.clone();
-        let answering = tokio::spawn(async move {
-            let answer = reading.answer(response.await);
-            let Some(host) = host.upgrade() else {
-                return;
-            };
-            let command = Command::Answer {
-                ask: answered,
-                answer,
-            };
-            if let Err(e) = host.send(&subscription, command_key(), command).await {
-                debug!(error = %e, "the host took no answer");
-            }
-        });
-        self.asks.insert(id, AbortOnDropHandle::new(answering));
+        let answering = put_ask(
+            &self.params.conn,
+            request.method(),
+            params,
+            reading,
+            Weak::clone(&self.params.host),
+            self.params.subscription.clone(),
+            id.clone(),
+        );
+        self.asks.insert(id, answering);
     }
 
     /// A child's own tool call never reached the client, so its permission
@@ -321,13 +315,7 @@ impl Pump {
             view,
             ..
         } = &self.params;
-        let scope = format!("{}: {}", ask.tool, ask.scopes.join(", "));
-        // A plugin escalated this call, and its reason is what the user most
-        // needs to read.
-        let scope = match &ask.reason {
-            Some(reason) => format!("{reason} ({scope})"),
-            None => scope,
-        };
+        let scope = permissions::scope(ask);
         let update = match &ask.origin {
             Some(origin) => {
                 let name = view
@@ -360,6 +348,38 @@ impl Pump {
     fn notify(&self, update: SessionUpdate) {
         session_update(&self.params.conn, &self.params.session, update);
     }
+}
+
+/// Puts an ask to the client, and its answer, however it reads, to the host
+/// as `subscription`'s. Dropping the handle withdraws the request with
+/// `$/cancel_request`. A client that went away answered nothing: leaving
+/// only detaches (decision 4), so the ask waits for another client or for
+/// `unattended_asks` (decision 7), never denied for it.
+pub(crate) fn put_ask(
+    conn: &Connection,
+    method: &str,
+    params: Value,
+    reading: Reading,
+    host: Weak<dyn SessionApi>,
+    subscription: SubscriptionId,
+    ask: AskId,
+) -> AbortOnDropHandle<()> {
+    let response = conn.request(method, params);
+    let conn = conn.clone();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let response = response.await;
+        if response.is_err() && conn.is_closed() {
+            return;
+        }
+        let answer = reading.answer(response);
+        let Some(host) = host.upgrade() else {
+            return;
+        };
+        let command = Command::Answer { ask, answer };
+        if let Err(e) = host.send(&subscription, command_key(), command).await {
+            debug!(error = %e, "the host took no answer");
+        }
+    }))
 }
 
 pub(crate) fn session_update(conn: &Connection, session: &SessionId, update: SessionUpdate) {
@@ -401,7 +421,7 @@ pub(crate) fn rpc_error(error: AcpError) -> RpcError {
 
 /// Clients show `message`, not `data`, so a failure other than auth puts
 /// its own message there.
-fn prompt_error(message: &str, auth: bool) -> RpcError {
+pub(crate) fn prompt_error(message: &str, auth: bool) -> RpcError {
     let mut error = if auth {
         AcpError::auth_required()
     } else {
@@ -423,7 +443,7 @@ fn prompt_answer(outcome: &RunOutcome) -> Result<Value, RpcError> {
 }
 
 /// Whether a run of `cause` took `item`.
-fn runs_item(cause: &RunCause, item: &QueueItemId) -> bool {
+pub(crate) fn runs_item(cause: &RunCause, item: &QueueItemId) -> bool {
     match cause {
         RunCause::Prompt { items } => items.contains(item),
         RunCause::Compact { item: compacted } => compacted == item,

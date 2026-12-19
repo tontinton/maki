@@ -2,12 +2,10 @@
 //! of the launch folder run here, those of other folders in a worker per
 //! folder through the [`Router`]. What the client sees of a session is its
 //! pump's translation of the host's events. A client whose `initialize` asks
-//! for v2 is served by [`crate::v2`] instead, once `v2::V2_ENABLED`.
+//! for v2 is served by [`crate::v2`] instead.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fmt::Display;
-use std::fs;
 use std::io::Cursor;
 use std::mem;
 use std::path::PathBuf;
@@ -22,70 +20,62 @@ use agent_client_protocol_schema::v1::{
     SetSessionModeResponse,
 };
 use color_eyre::eyre::eyre;
-use futures::future::{BoxFuture, join_all};
+use futures::future::{BoxFuture, join, join_all};
 use futures::{StreamExt, stream};
 use maki_agent::CancelToken;
 use maki_config::ModelPolicy;
 use maki_otel::emit::{START_FRESH, START_RESUME, session_started};
 use maki_protocol::{
-    ApiError, BackgroundMode, CancelTarget, Command, ConfigChange, EventStream, ExcludedTools,
-    ListFilter, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, SessionApi,
-    SessionEvent, SessionId as HostSessionId, SessionInfo, SessionView, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TokenUsage,
+    ApiError, CancelTarget, Command, ConfigChange, EventStream, ListFilter, OpenSession, Policy,
+    QueueItemId, RejectCode, SessionApi, SessionEvent, SessionId as HostSessionId, SessionInfo,
+    SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    TokenUsage,
 };
 use maki_server::LocalHost;
 use maki_server::services::models::{self, ModelCatalog};
 use maki_storage::stdin;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, stdout};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::io::StreamReader;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
-use crate::connection::{
-    Connection, Handler, INVALID_PARAMS, Notification, Request, Responder, RpcError, lock,
+use crate::connection::{Connection, INVALID_PARAMS, Request, Responder, RpcError, lock};
+use crate::front::{
+    self, Front, Held, Incoming, Leftover, Methods, api_error, invalid_params, not_found, parse,
 };
 use crate::pump::{self, PendingPrompt, PumpParams, SharedPrompt, command_key, encode, rpc_error};
-use crate::router::{ClientHandler, Owner, Protocol, Router};
+use crate::router::{Owner, Protocol, Router};
 use crate::v2::{self, Negotiated};
 use crate::{AcpParams, methods, translate};
 
 const CLIENT_PEER: &str = "the ACP client";
-/// From JSON-RPC's range for application errors. A session another maki holds
-/// is not an internal error (`-32603`), nothing broke here, and the message
-/// already says which session and why.
-const SESSION_BUSY_CODE: i32 = -32000;
 const PROMPT_RUNNING: &str = "a prompt is already running";
-const SESSION_ENDED: &str = "session ended";
 const UNKNOWN_MODE: &str = "unknown mode";
 const UNKNOWN_CONFIG: &str = "unknown config option";
 const MODEL_NOT_VALUE_ID: &str = "model must be a value id";
-const SHUTTING_DOWN: &str = "the agent is shutting down";
+pub(crate) const SHUTTING_DOWN: &str = "the agent is shutting down";
 const NO_ROUTER: &str = "the client connection built no router";
-const SESSION_ID_FIELD: &str = "sessionId";
-const CWD_FIELD: &str = "cwd";
-const INITIALIZE: &str = AGENT_METHOD_NAMES.initialize;
 const SESSION_NEW: &str = AGENT_METHOD_NAMES.session_new;
 const SESSION_LOAD: &str = AGENT_METHOD_NAMES.session_load;
-const SESSION_LIST: &str = AGENT_METHOD_NAMES.session_list;
 const SESSION_PROMPT: &str = AGENT_METHOD_NAMES.session_prompt;
-const SESSION_CANCEL: &str = AGENT_METHOD_NAMES.session_cancel;
 const SESSION_SET_MODE: &str = AGENT_METHOD_NAMES.session_set_mode;
 const SESSION_SET_CONFIG_OPTION: &str = AGENT_METHOD_NAMES.session_set_config_option;
 const SESSION_CLOSE: &str = AGENT_METHOD_NAMES.session_close;
-/// What the dispatch loop answers. The router and the owner answer the rest.
-const SERVED: &[&str] = &[
-    SESSION_NEW,
-    SESSION_LOAD,
-    SESSION_PROMPT,
-    SESSION_SET_MODE,
-    SESSION_SET_CONFIG_OPTION,
-    SESSION_CLOSE,
-];
+const METHODS: Methods = Methods {
+    opens: &[SESSION_NEW, SESSION_LOAD],
+    served: &[
+        SESSION_NEW,
+        SESSION_LOAD,
+        SESSION_PROMPT,
+        SESSION_SET_MODE,
+        SESSION_SET_CONFIG_OPTION,
+        SESSION_CLOSE,
+    ],
+};
 
 /// Keyed by the id the client names the session with, the host's own.
 type Sessions = Arc<Mutex<HashMap<SessionId, Session>>>;
@@ -121,71 +111,9 @@ struct Opened {
     draining: Vec<AbortOnDropHandle<()>>,
 }
 
-enum Incoming {
-    Request(Request),
-    Cancel(Value),
-}
-
-/// The client connection's handler. It runs on the reader, so it decides
-/// where each message goes and leaves the work to the dispatch loop, which
-/// takes them in arrival order.
-struct Front {
-    relay: ClientHandler<Local>,
-    router: Router,
-    inbox: UnboundedSender<Incoming>,
-    sessions: Sessions,
-    launch_dir: PathBuf,
-    relay_enabled: bool,
-}
-
-impl Front {
-    /// A session open here stays here, whatever cwd the request names: a
-    /// worker could not take its claim. With no cwd it stays, and parsing
-    /// reports the error.
-    fn runs_elsewhere(&self, params: &Value) -> bool {
-        if !self.relay_enabled {
-            return false;
-        }
-        let named = params.get(SESSION_ID_FIELD).and_then(Value::as_str);
-        if named
-            .is_some_and(|sid| lock(&self.sessions).contains_key(&SessionId::from(sid.to_owned())))
-        {
-            return false;
-        }
-        let Some(cwd) = params.get(CWD_FIELD).and_then(Value::as_str) else {
-            return false;
-        };
-        !fs::canonicalize(cwd).is_ok_and(|folder| folder == self.launch_dir)
-    }
-}
-
-impl Handler for Front {
-    fn request(&self, request: Request) -> Option<Request> {
-        if matches!(request.method.as_str(), INITIALIZE | SESSION_LIST) {
-            return self.relay.request(request);
-        }
-        let request = self.router.route(request)?;
-        let opens = matches!(request.method.as_str(), SESSION_NEW | SESSION_LOAD);
-        if opens && self.runs_elsewhere(&request.params) {
-            return self.relay.request(request);
-        }
-        if !SERVED.contains(&request.method.as_str()) {
-            return Some(request);
-        }
-        let _ = self.inbox.send(Incoming::Request(request));
-        None
-    }
-
-    fn notification(&self, notification: Notification) {
-        let Some(notification) = self.router.route_notification(notification) else {
-            return;
-        };
-        match notification.method.as_str() {
-            SESSION_CANCEL => {
-                let _ = self.inbox.send(Incoming::Cancel(notification.params));
-            }
-            method => debug!(method, "unknown notification"),
-        }
+impl Held for Sessions {
+    fn holds(&self, sid: &str) -> bool {
+        lock(self).contains_key(&SessionId::from(sid.to_owned()))
     }
 }
 
@@ -226,15 +154,15 @@ impl Owner for Local {
 }
 
 /// What the client connection is served with, whatever it runs over.
-struct Service {
-    host: Arc<dyn SessionApi>,
-    catalog: Arc<watch::Sender<ModelCatalog>>,
-    launch_dir: PathBuf,
-    child_env: Vec<(OsString, OsString)>,
-    relay: bool,
+pub(crate) struct Service {
+    pub(crate) host: Arc<dyn SessionApi>,
+    pub(crate) catalog: Arc<watch::Sender<ModelCatalog>>,
+    pub(crate) launch_dir: PathBuf,
+    pub(crate) child_env: Vec<(OsString, OsString)>,
+    pub(crate) relay: bool,
     /// `false` keeps every tool call blocking.
-    background: bool,
-    home: Option<PathBuf>,
+    pub(crate) background: bool,
+    pub(crate) home: Option<PathBuf>,
 }
 
 /// Owned by the dispatch loop, which takes one request at a time like the
@@ -279,7 +207,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
 /// Returns once the client's input ended, every session wound down, and
 /// everything owed to the client is written.
-async fn serve_on(
+pub(crate) async fn serve_on(
     service: Service,
     reader: impl AsyncRead + Send + Unpin + 'static,
     writer: impl AsyncWrite + Send + Unpin + 'static,
@@ -298,27 +226,33 @@ async fn serve_on(
         None,
     )));
     let sessions = Sessions::default();
-    let (inbox, mut incoming) = unbounded_channel();
-    let mut router = None;
+    let v2 = v2::Frontend::new(Arc::clone(&host), home.clone(), background);
+    let (inbox, incoming) = unbounded_channel();
+    let (v2_inbox, v2_incoming) = unbounded_channel();
+    let mut routers = None;
     let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
-        let relay_router = Router::new(Protocol::V1, conn.clone(), child_env);
-        router = Some(relay_router.clone());
+        let v1_router = Router::new(Protocol::V1, conn.clone(), child_env.clone());
+        let v2_router = Router::new(Protocol::V2, conn.clone(), child_env);
+        routers = Some((v1_router.clone(), v2_router.clone()));
         let local = Local {
             host: Arc::downgrade(&host),
             subscriber: Arc::clone(&subscriber),
         };
-        let v1 = Front {
-            relay: relay_router.handler(local),
-            router: relay_router,
+        let v1_front = Front {
+            relay: v1_router.handler(local),
+            router: v1_router,
             inbox,
-            sessions: Arc::clone(&sessions),
-            launch_dir,
+            held: Arc::clone(&sessions),
+            launch_dir: launch_dir.clone(),
             relay_enabled: relay,
+            methods: &METHODS,
         };
-        Negotiated::new(v1, v2::Front::default())
+        let v2_front = v2.front(v2_router, v2_inbox, launch_dir, relay);
+        Negotiated::new(v1_front, v2_front)
     });
-    let router = router.ok_or_else(|| eyre!(NO_ROUTER))?;
-    let mut server = Server {
+    let (v1_router, v2_router) = routers.ok_or_else(|| eyre!(NO_ROUTER))?;
+    let weak_host = Arc::downgrade(&host);
+    let server = Server {
         conn: conn.clone(),
         host,
         home,
@@ -328,14 +262,9 @@ async fn serve_on(
         sessions,
         closing: HashMap::new(),
     };
-    while let Some(next) = incoming.recv().await {
-        match next {
-            Incoming::Request(request) => server.handle(request).await,
-            Incoming::Cancel(params) => server.cancel(params).await,
-        }
-    }
-    server.shutdown().await;
-    router.shutdown().await;
+    let (v1_left, v2_left) = join(server.run(incoming), v2.run(conn.clone(), v2_incoming)).await;
+    front::wind_down(weak_host, vec![v1_left, v2_left]).await;
+    join(v1_router.shutdown(), v2_router.shutdown()).await;
     conn.close_and_flush().await;
     Ok(())
 }
@@ -371,6 +300,29 @@ fn discover_models(policy: Arc<ModelPolicy>, catalog: Weak<watch::Sender<ModelCa
 }
 
 impl Server {
+    /// Serves the client until its input ends. Every close it started is
+    /// done by the time this returns, and the host is let go.
+    async fn run(mut self, mut incoming: UnboundedReceiver<Incoming>) -> Leftover {
+        while let Some(next) = incoming.recv().await {
+            match next {
+                Incoming::Request(request) => self.handle(request).await,
+                Incoming::Cancel(params) => self.cancel(params).await,
+            }
+        }
+        let Self {
+            sessions, closing, ..
+        } = self;
+        join_all(closing.into_values()).await;
+        mem::take(&mut *lock(&sessions)).into_values().fold(
+            Leftover::default(),
+            |mut leftover, session| {
+                leftover.subscriptions.push(session.subscription);
+                leftover.pumps.extend(session.pumps);
+                leftover
+            },
+        )
+    }
+
     async fn handle(&mut self, request: Request) {
         let Request {
             method,
@@ -556,7 +508,7 @@ impl Server {
         let (subscription, prompt) = {
             let sessions = self.sessions();
             let Some(session) = sessions.get(&sid) else {
-                return responder.respond(Err(not_found(&sid)));
+                return responder.respond(Err(not_found(&sid.0)));
             };
             // ACP v1 has one prompt in flight per session.
             if lock(&session.prompt).is_some() {
@@ -650,7 +602,7 @@ impl Server {
     }
 
     async fn configure(&self, sid: &SessionId, change: ConfigChange) -> Result<(), RpcError> {
-        let subscription = self.subscription(sid).ok_or_else(|| not_found(sid))?;
+        let subscription = self.subscription(sid).ok_or_else(|| not_found(&sid.0))?;
         self.host
             .send(&subscription, command_key(), Command::Config { change })
             .await
@@ -682,41 +634,8 @@ impl Server {
         encode(CloseSessionResponse::new())
     }
 
-    /// The host goes, which ends every session for plugins as a shutdown.
-    /// Each pump then drains its session to `SessionEnded`, so every
-    /// transcript is saved before this returns.
-    async fn shutdown(self) {
-        let Self {
-            host,
-            sessions,
-            closing,
-            ..
-        } = self;
-        let pumps: Vec<_> = mem::take(&mut *lock(&sessions))
-            .into_values()
-            .flat_map(|session| session.pumps)
-            .collect();
-        join_all(closing.into_values()).await;
-        drop(host);
-        join_all(pumps).await;
-    }
-
     fn policy(&self) -> Policy {
-        Policy {
-            // Results ride the next prompt. The client never asked for a
-            // turn, so nothing wakes one.
-            background: if self.background {
-                BackgroundMode::Detached
-            } else {
-                BackgroundMode::Blocking
-            },
-            questions: if lock(&self.subscriber).asks.question {
-                QuestionMode::Ask
-            } else {
-                QuestionMode::Excluded
-            },
-            tools: ExcludedTools::default(),
-        }
+        front::policy(self.background, lock(&self.subscriber).asks.question)
     }
 }
 
@@ -737,34 +656,6 @@ fn carried_spend(view: &SessionView) -> Option<SessionUpdate> {
     ))
 }
 
-fn api_error(error: &ApiError) -> RpcError {
-    match error {
-        // `not found` would send the client looking for a session it can see
-        // right there in the list.
-        ApiError::AlreadyOpen { .. } => RpcError::new(SESSION_BUSY_CODE, error.to_string()),
-        ApiError::NotFound { session } => not_found(&SessionId::from(session.0.clone())),
-        ApiError::Ended { .. } => RpcError::internal(SESSION_ENDED),
-        // A value the host refuses, like a model its policy does not allow.
-        ApiError::Rejected {
-            code: RejectCode::UnknownModel | RejectCode::InvalidValue,
-            message,
-        } => invalid_params(message),
-        _ => rpc_error(AcpError::internal_error().data(Value::String(error.to_string()))),
-    }
-}
-
-fn not_found(sid: &SessionId) -> RpcError {
-    rpc_error(AcpError::session_not_found(sid.clone()))
-}
-
-fn invalid_params(detail: &impl Display) -> RpcError {
-    rpc_error(AcpError::invalid_params().data(Value::String(detail.to_string())))
-}
-
-fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
-    serde_json::from_value(params).map_err(|e| invalid_params(&e))
-}
-
 #[cfg(test)]
 mod tests {
     use maki_protocol::PromptInput;
@@ -778,6 +669,7 @@ mod tests {
     use super::*;
     use crate::connection::test_support::{RawPeer, notification, pipe, request};
     use crate::connection::{ID, METHOD};
+    use crate::front::{INITIALIZE, SESSION_CANCEL};
 
     const INITIALIZE_ID: u64 = 0;
     const NEW_ID: u64 = 1;
@@ -998,7 +890,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_initialize_asking_for_v2_is_answered_in_the_newest_version_served() {
+    async fn an_initialize_asking_for_v2_is_answered_in_v2() {
         let mut agent = Agent::spawn(Vec::new());
         let initialize = json!({
             "protocolVersion": V2_PROTOCOL_VERSION,
@@ -1007,12 +899,10 @@ mod tests {
 
         let seen = agent.call(INITIALIZE_ID, INITIALIZE, initialize).await;
 
-        let served = if v2::V2_ENABLED {
-            V2_PROTOCOL_VERSION
-        } else {
-            PROTOCOL_VERSION
-        };
-        assert_eq!(answer(&seen).pointer(RESULT_VERSION), Some(&json!(served)));
+        assert_eq!(
+            answer(&seen).pointer(RESULT_VERSION),
+            Some(&json!(V2_PROTOCOL_VERSION))
+        );
         agent.finish().await;
     }
 

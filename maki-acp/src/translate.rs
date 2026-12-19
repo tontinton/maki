@@ -602,26 +602,30 @@ pub(crate) fn mime_type(media: &ImageMediaType) -> &'static str {
 /// Permissions always, forms when the client renders them. The rest of the
 /// kinds v1 has no way to put.
 pub fn subscriber(capabilities: &ClientCapabilities, info: Option<&Implementation>) -> Subscriber {
+    let asks = AskKinds {
+        permission: true,
+        question: elicitation::supports_form(capabilities),
+        ..AskKinds::default()
+    };
+    acp_subscriber(
+        asks,
+        info.map(|info| (info.name.as_str(), info.version.as_str())),
+    )
+}
+
+/// An ACP client, interactive, taking `asks`. `info` is the name and
+/// version it gave, if it did.
+pub(crate) fn acp_subscriber(asks: AskKinds, info: Option<(&str, &str)>) -> Subscriber {
+    let (name, version) = info.unwrap_or((UNNAMED_CLIENT, ""));
     Subscriber {
         attendance: Attendance::Interactive,
-        asks: AskKinds {
-            permission: true,
-            question: elicitation::supports_form(capabilities),
-            ..AskKinds::default()
-        },
+        asks,
         ui: UiSupport::default(),
-        client: info.map_or_else(
-            || ClientInfo {
-                name: UNNAMED_CLIENT.into(),
-                version: String::new(),
-                kind: ClientKind::Acp,
-            },
-            |info| ClientInfo {
-                name: info.name.clone(),
-                version: info.version.clone(),
-                kind: ClientKind::Acp,
-            },
-        ),
+        client: ClientInfo {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            kind: ClientKind::Acp,
+        },
     }
 }
 
@@ -651,14 +655,14 @@ pub fn prompt_input(blocks: &[ContentBlock]) -> PromptInput {
     PromptInput { text, images }
 }
 
-fn append(text: &mut String, part: &str) {
+pub(crate) fn append(text: &mut String, part: &str) {
     if !text.is_empty() {
         text.push('\n');
     }
     text.push_str(part);
 }
 
-fn image_media_type(mime: &str) -> PromptMediaType {
+pub(crate) fn image_media_type(mime: &str) -> PromptMediaType {
     match mime {
         "image/png" => PromptMediaType::Png,
         "image/gif" => PromptMediaType::Gif,
@@ -747,7 +751,7 @@ pub fn listed(summary: SessionSummary) -> ListedSession {
 /// ACP requires an ISO 8601 string. The store writes 0 when a transcript's
 /// tail meta could not be read, meaning "unknown", which must not be
 /// rendered as 1970-01-01.
-fn iso_from_epoch_ms(ms: u64) -> Option<String> {
+pub(crate) fn iso_from_epoch_ms(ms: u64) -> Option<String> {
     if ms == 0 {
         return None;
     }

@@ -73,6 +73,16 @@ pub fn form_request(
     CreateElicitationRequest::new(ElicitationFormMode::new(scope, schema), message)
 }
 
+/// Reads the client's answer to a sign-in page it was sent to. An accept
+/// only says the user went there: the provider tells the host whether the
+/// login went through, so no code comes back this way (decision 9).
+pub fn login_answer(result: Option<Value>) -> AskAnswer {
+    match result {
+        Some(response) if response["action"] == ACCEPT_ACTION => AskAnswer::Auth { code: None },
+        _ => AskAnswer::Dismissed,
+    }
+}
+
 fn answer_values(value: Option<ElicitationContentValue>) -> Vec<String> {
     match value {
         Some(ElicitationContentValue::String(s)) if !s.is_empty() => vec![s],
@@ -192,6 +202,13 @@ mod tests {
     #[test_case(None ; "error_response")]
     fn non_accept_is_dismissed(result: Option<Value>) {
         assert_eq!(answer(result, QUESTION_COUNT), AskAnswer::Dismissed);
+    }
+
+    #[test_case(Some(serde_json::json!({ "action": "accept" })), AskAnswer::Auth { code: None } ; "went_to_the_page")]
+    #[test_case(Some(serde_json::json!({ "action": "decline" })), AskAnswer::Dismissed ; "decline")]
+    #[test_case(None, AskAnswer::Dismissed ; "error_response")]
+    fn a_sign_in_page_is_answered_without_a_code(result: Option<Value>, expected: AskAnswer) {
+        assert_eq!(login_answer(result), expected);
     }
 
     #[test]

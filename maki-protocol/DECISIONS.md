@@ -353,6 +353,12 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   sessions do not wait for each other.
 - The host caches the ack per key and answers a resend with it, acting once. The same
   key with a different command is rejected with `RejectCode::KeyReused`.
+- The host puts the events a command caused on the streams before it returns the
+  command's ack. So a frontend that holds the ack finds those events in its stream
+  already, and once it read what its stream holds, its fold tells what the command did.
+  Frontends rely on this: the v2 pump settles a resent prompt key this way (the prompt
+  waits, runs, ran, or left the queue before this client heard of it). Any
+  `RemoteHost` must keep the order, so it hands over a command's events before its ack.
 - `Command::Ui` is the exception to both rules above. A keystroke is no retried
   intent, so it keeps no ack and never evicts a prompt's. And it does not wait behind a
   command still resolving, so typing in a float never stalls on a model switch.

@@ -2,7 +2,8 @@ use agent_client_protocol_schema::v1::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
     RequestPermissionResponse,
 };
-use maki_protocol::{AskAnswer, PermissionAnswer, ProjectAnswers};
+use agent_client_protocol_schema::v2::PermissionOption as V2PermissionOption;
+use maki_protocol::{AskAnswer, PermissionAnswer, PermissionAsk, ProjectAnswers};
 use serde_json::Value;
 
 const ALLOW_ONCE_ID: &str = "allow_once";
@@ -44,6 +45,23 @@ pub fn permission_options(project_answers: &ProjectAnswers) -> Vec<PermissionOpt
             PermissionOptionKind::RejectAlways,
         ),
     ]
+}
+
+/// [`permission_options`] in ACP v2, which reads them in the same shape.
+pub fn v2_permission_options(project_answers: &ProjectAnswers) -> Vec<V2PermissionOption> {
+    serde_json::to_value(permission_options(project_answers))
+        .and_then(serde_json::from_value)
+        .unwrap_or_default()
+}
+
+/// What the user is asked to allow. A plugin that escalated the call gives
+/// its reason first, since that is what the user most needs to read.
+pub fn scope(ask: &PermissionAsk) -> String {
+    let scope = format!("{}: {}", ask.tool, ask.scopes.join(", "));
+    match &ask.reason {
+        Some(reason) => format!("{reason} ({scope})"),
+        None => scope,
+    }
 }
 
 /// A response we cannot read, or none at all, still has to answer the agent,
@@ -90,6 +108,7 @@ mod tests {
         ALLOW_ALWAYS_ID, ALLOW_ONCE_ID, AskAnswer, PermissionAnswer, ProjectAnswers,
         REJECT_ALWAYS_ID, REJECT_ALWAYS_LABEL, REJECT_ONCE_ID, REJECT_SESSION_LABEL,
         RequestPermissionOutcome, Value, answer, outcome_to_answer, permission_options,
+        v2_permission_options,
     };
 
     /// An ACP client cannot be told about folder trust, so the always-answers
@@ -123,6 +142,20 @@ mod tests {
             .expect("reject always is offered");
 
         assert_eq!(reject.name, expected);
+    }
+
+    #[test_case(ProjectAnswers::Saved ; "trusted_folder")]
+    #[test_case(ProjectAnswers::SessionOnly ; "folder_never_trusted")]
+    fn v2_offers_the_v1_options(answers: ProjectAnswers) {
+        let v1: Vec<(String, String)> = permission_options(&answers)
+            .into_iter()
+            .map(|option| (option.option_id.0.to_string(), option.name))
+            .collect();
+        let v2: Vec<(String, String)> = v2_permission_options(&answers)
+            .into_iter()
+            .map(|option| (option.option_id.0.to_string(), option.name))
+            .collect();
+        assert_eq!(v2, v1);
     }
 
     #[test_case(Some(json!({"outcome": {"outcome": "selected", "optionId": ALLOW_ONCE_ID}})), PermissionAnswer::AllowOnce ; "selected_option")]

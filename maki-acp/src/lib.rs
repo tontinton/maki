@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod connection;
 pub mod elicitation;
+mod front;
 pub mod methods;
 pub mod permissions;
 mod pump;

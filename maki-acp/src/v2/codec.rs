@@ -24,36 +24,45 @@
 //! of the event. The frontend puts each [`Wire::Ask`] to a client that can
 //! answer its kind, and withdraws it on [`Wire::CancelAsk`] with
 //! `$/cancel_request`.
+//!
+//! What a client may do to what it is told, like cancel a call or fork at a
+//! message, is advertised per entity, and only as far as the host's
+//! [`Abilities`] reach.
 
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
+use std::mem;
 use std::path::{Path, PathBuf};
+use std::slice;
 
 use agent_client_protocol_schema::MaybeUndefined;
 use agent_client_protocol_schema::v2::{
     AbsolutePath, AgentMessage, AgentThought, AvailableCommand, AvailableCommandInput,
-    AvailableCommandsUpdate, BackgroundToolCall, BackgroundWork, Command as AcpCommand,
-    CompactionStatus, CompactionUpdate, ConfigOptionUpdate, ContentBlock, ContentChunk, Cost,
-    CumulativeUsage, Diff, DiffChange, DiffFileType, Error as AcpError, ErrorStopReason,
-    IdleStateUpdate, ImageContent, Meta, Notice, NoticeSeverity, OtherSessionUpdate,
-    PlanEntry as AcpPlanEntry, PlanEntryPriority, PlanEntryStatus, PlanItems, PlanUpdate,
-    PlanUpdateContent, ReplayComplete, RequiresActionStateUpdate, RunningStateUpdate,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionId as AcpSessionId, SessionInfoUpdate, SessionMessage, SessionUpdate, StateUpdate,
-    StopReason as AcpStopReason, SubagentUpdate, Terminal, TerminalExitStatus, TerminalOutput,
-    TerminalOutputChunk, TerminalUpdate, TextCommandInput, TokenUsage as AcpTokenUsage,
-    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
-    UpdateSessionNotification, Usage as AcpUsage, UsageUpdate, UserMessage,
+    AvailableCommandsUpdate, BackgroundTerminal, BackgroundToolCall, BackgroundWork,
+    Command as AcpCommand, CompactionStatus, CompactionUpdate, ConfigOptionUpdate, ContentBlock,
+    ContentChunk, Cost, CumulativeUsage, CursorAnchor, CursorAnchorPosition, CursorCapabilities,
+    CursorForkCapabilities, CursorMessageAnchor, CursorUpdate, Diff, DiffChange, DiffFileType,
+    Error as AcpError, ErrorStopReason, IdleStateUpdate, ImageContent, Meta, Notice,
+    NoticeSeverity, OtherSessionUpdate, PlanEntry as AcpPlanEntry, PlanEntryPriority,
+    PlanEntryStatus, PlanItems, PlanUpdate, PlanUpdateContent, ReplayComplete,
+    RequiresActionStateUpdate, RunningStateUpdate, SessionCancelCapabilities, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionId as AcpSessionId,
+    SessionInfoUpdate, SessionMessage, SessionUpdate, StateUpdate, StopReason as AcpStopReason,
+    SubagentSessionCapabilities, SubagentUpdate, Terminal, TerminalCancelCapabilities,
+    TerminalCapabilities, TerminalExitStatus, TerminalOutput, TerminalOutputChunk, TerminalUpdate,
+    TextCommandInput, TokenUsage as AcpTokenUsage, ToolCallCancelCapabilities,
+    ToolCallCapabilities, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolKind, UpdateSessionNotification, Usage as AcpUsage, UsageUpdate, UserMessage,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use maki_agent::tools::ToolRegistry;
 use maki_protocol::{
-    Ask, AskId, ChunkKind, CommandInfo, CommittedMessage, CompactionStage, DoneReason, MessageId,
-    ModelInfo, Origin, PlanEntry, PlanPriority, PlanStatus, RunOutcome, Seq, Sequenced,
-    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, StyledLine, SubagentEnd,
-    SubagentStatus, SubscriptionId, TokenUsage, ToolBodyPatch, ToolCall, ToolCallId, ToolOutput,
-    ToolStatus,
+    Ask, AskId, ChunkKind, CommandInfo, CommittedMessage, CompactionStage, Cursor, CursorSide,
+    DoneReason, HostInfo, MessageId, ModelInfo, Origin, PermissionAsk, PlanEntry, PlanPriority,
+    PlanStatus, RunOutcome, Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals,
+    SessionView, StyledLine, SubagentEnd, SubagentStatus, SubscriptionId, TokenUsage,
+    ToolBodyPatch, ToolCall, ToolCallId, ToolOutput, ToolStatus, feature,
 };
 use maki_providers::{ContentBlock as MsgBlock, Message, Role};
 use serde_json::{Map, Value};
@@ -79,6 +88,12 @@ pub const CALL_KEY: &str = "sh.maki/call";
 /// Where an update carries its `ToolBody` event, a patch to the call's body.
 pub const BODY_KEY: &str = "sh.maki/body";
 const SEQ_KEY: &str = "sh.maki/seq";
+/// Where a maki peer reads the `LogEpoch` every `seq` it is sent belongs to,
+/// in the `_meta` of the answer that opened the session.
+pub const EPOCH_KEY: &str = "sh.maki/epoch";
+/// The `replayFrom` of a maki peer that resumes after the `{ epoch, seq }`
+/// it last read.
+pub const SEQ_REPLAY: &str = "_sh.maki/seq";
 const BY_KEY: &str = "sh.maki/by";
 const ORIGIN_KEY: &str = "sh.maki/origin";
 /// The `sessionUpdate` of an event v2 has no update for, before its type,
@@ -117,12 +132,40 @@ const NEW_FILE_MODE: &str = "new file mode 100644\n";
 const CURRENCY: &str = "USD";
 /// What a value this build cannot name reads as.
 const UNKNOWN: &str = "unknown";
-const MODE_CONFIG: &str = "mode";
-const YOLO_CONFIG: &str = "yolo";
+pub const MODE_CONFIG: &str = "mode";
+pub const YOLO_CONFIG: &str = "yolo";
 const MODEL_NAME: &str = "Model";
 const MODE_NAME: &str = "Mode";
 const YOLO_NAME: &str = "Yolo";
 const MODES: [(&str, &str); 2] = [(MODE_BUILD, "Build"), (MODE_PLAN, "Plan")];
+/// A cursor's id is its side and its message: the host cuts at any message,
+/// so the cursor needs no state to find again.
+const CURSOR_SEPARATOR: char = ':';
+const BEFORE: &str = "before";
+const AFTER: &str = "after";
+/// What a child that failed with no summary says it ended with.
+const SUBAGENT_FAILED: &str = "the subagent failed";
+
+/// What the host lets a client do to what it is told, from
+/// `HostInfo::features`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Abilities {
+    /// Fork at a message, so each gets a cursor.
+    pub fork: bool,
+    pub cancel_tool: bool,
+    pub cancel_subagent: bool,
+}
+
+impl Abilities {
+    pub fn of(host: &HostInfo) -> Self {
+        let has = |key: &str| host.features.contains_key(key);
+        Self {
+            fork: has(feature::FORK),
+            cancel_tool: has(feature::CANCEL_TOOL),
+            cancel_subagent: has(feature::CANCEL_SUBAGENT),
+        }
+    }
+}
 
 /// What the client said it reads, in its capability `_meta`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -193,6 +236,13 @@ pub struct Encoder {
     transcripts: HashMap<SessionId, Vec<SentMessage>>,
     /// Plain peers only: the `session_message` ids already sent.
     relayed: HashSet<String>,
+    /// The root's cursors the client holds, so a reset withdraws those it
+    /// cut.
+    cursors: Vec<Cursor>,
+    /// The moved `bash` calls last listed as background terminals, so one
+    /// that leaves the list is told exited first, as v2 asks.
+    terminals: Vec<ToolCallId>,
+    abilities: Abilities,
 }
 
 impl Encoder {
@@ -202,6 +252,7 @@ impl Encoder {
         peer: Peer,
         cwd: PathBuf,
         home: Option<PathBuf>,
+        abilities: Abilities,
     ) -> Self {
         Self {
             root,
@@ -212,6 +263,9 @@ impl Encoder {
             compactions: HashMap::new(),
             transcripts: HashMap::new(),
             relayed: HashSet::new(),
+            cursors: Vec::new(),
+            terminals: Vec::new(),
+            abilities,
         }
     }
 
@@ -249,7 +303,26 @@ impl Encoder {
                     .collect()
             }
         };
+        if origin.is_none() {
+            wire.extend(
+                self.cursors(view, event)
+                    .into_iter()
+                    .map(|update| notification(&session, update, None)),
+            );
+        }
         match event {
+            // Each child the replay announced has its own end of replay,
+            // ahead of the root's.
+            SessionEvent::ReplayComplete if origin.is_none() => {
+                let children = view.subagents.keys().map(|child| {
+                    notification(
+                        child,
+                        SessionUpdate::ReplayComplete(ReplayComplete::new()),
+                        None,
+                    )
+                });
+                wire = children.chain(wire).collect();
+            }
             SessionEvent::Ask { id, ask } => wire.push(Wire::Ask {
                 id: id.clone(),
                 ask: ask.clone(),
@@ -293,14 +366,31 @@ impl Encoder {
                 None => return Vec::new(),
             },
             SessionEvent::MessageCommitted(committed) => return message_upserts(committed),
-            SessionEvent::ToolCall { call } => return self.tool_call(call),
+            SessionEvent::ToolCall { call } => return self.tool_call(call, root),
             SessionEvent::ToolBody { call, body } => return tool_body(view, origin, call, body),
             SessionEvent::Retry { message, .. } => notice(NoticeSeverity::Warning, message, None),
             SessionEvent::Observation { text, detail, .. } => {
                 notice(NoticeSeverity::Info, text, detail.clone())
             }
             SessionEvent::Notice { text } => notice(NoticeSeverity::Info, text, None),
-            SessionEvent::Background { .. } if root => SessionUpdate::StateUpdate(root_state(view)),
+            SessionEvent::Background { tasks } if root => {
+                let running: Vec<ToolCallId> = tasks
+                    .iter()
+                    .filter(|task| task.tool == BASH_TOOL)
+                    .map(|task| task.call.clone())
+                    .collect();
+                let listed = mem::replace(&mut self.terminals, running);
+                return listed
+                    .into_iter()
+                    .filter(|call| !self.terminals.contains(call))
+                    .map(|call| {
+                        SessionUpdate::TerminalUpdate(
+                            TerminalUpdate::new(call.0).exit_status(TerminalExitStatus::new()),
+                        )
+                    })
+                    .chain(once(SessionUpdate::StateUpdate(root_state(view))))
+                    .collect();
+            }
             SessionEvent::Usage { model, turn, .. } => SessionUpdate::TokenUsage(
                 AcpTokenUsage::new(usage(&turn.usage)).model(model.clone()),
             ),
@@ -319,12 +409,23 @@ impl Encoder {
                 name,
                 ended,
                 ..
-            } => subagent_update(origin, name, ended.as_ref()),
+            } => subagent_update(origin, name, ended.as_ref(), self.abilities.cancel_subagent),
             SessionEvent::Compaction { stage } => match self.compaction(session, seq, stage) {
                 Some(update) => update,
                 None => return Vec::new(),
             },
             SessionEvent::ReplayComplete => SessionUpdate::ReplayComplete(ReplayComplete::new()),
+            // A run the end cut off never ends on its own, and the client
+            // that closed the session stopped it (v2 `cancelled`).
+            SessionEvent::SessionEnded { failure, .. } if root && root_running(view) => {
+                let reason = match failure {
+                    Some(failure) => error_stop(&failure.message, failure.auth),
+                    None => AcpStopReason::Cancelled,
+                };
+                SessionUpdate::StateUpdate(StateUpdate::Idle(
+                    IdleStateUpdate::new().stop_reason(reason),
+                ))
+            }
             _ => return Vec::new(),
         };
         vec![update]
@@ -383,7 +484,9 @@ impl Encoder {
 
     /// The call's whole state. Its content is the output once it ended, and
     /// left to its body until then. A `bash` call's body is a terminal.
-    fn tool_call(&self, call: &ToolCall) -> Vec<SessionUpdate> {
+    /// Only a `root` call is offered to cancel: a child's is reached by
+    /// cancelling the child (decision 25).
+    fn tool_call(&self, call: &ToolCall, root: bool) -> Vec<SessionUpdate> {
         let id = &call.id.0;
         let bash = call.tool == BASH_TOOL;
         let mut update = ToolCallUpdate::new(id.clone())
@@ -393,6 +496,11 @@ impl Encoder {
             .raw_input(call.raw_input.clone());
         if let Some(status) = tool_status(&call.status) {
             update = update.status(status);
+        }
+        if root && self.abilities.cancel_tool {
+            let cancel = cancellable(call, false)
+                .then(|| ToolCallCapabilities::new().cancel(ToolCallCancelCapabilities::new()));
+            update = update.capabilities(cancel);
         }
         let terminal = (bash && (call.output.is_none() || call.backgrounded))
             .then(|| ToolCallContent::from(Terminal::new(id.clone())));
@@ -420,7 +528,10 @@ impl Encoder {
         if !bash {
             return vec![update];
         }
-        vec![SessionUpdate::TerminalUpdate(self.terminal(call)), update]
+        vec![
+            SessionUpdate::TerminalUpdate(self.terminal(call, root)),
+            update,
+        ]
     }
 
     /// As v1 shows it: a diff for a file change, else the text fenced.
@@ -458,9 +569,7 @@ impl Encoder {
             .collect()
     }
 
-    /// A moved call's command runs on, so only an ended call in place has
-    /// exited.
-    fn terminal(&self, call: &ToolCall) -> TerminalUpdate {
+    fn terminal(&self, call: &ToolCall, root: bool) -> TerminalUpdate {
         let mut terminal =
             TerminalUpdate::new(call.id.0.clone()).cwd(AbsolutePath::new(self.cwd.clone()));
         if let Some(command) = call
@@ -471,10 +580,91 @@ impl Encoder {
         {
             terminal = terminal.command(command);
         }
-        if call.output.is_some() && !call.backgrounded {
+        if exited(call) {
             terminal = terminal.exit_status(TerminalExitStatus::new());
         }
+        if root && self.abilities.cancel_tool {
+            let cancel = cancellable(call, true)
+                .then(|| TerminalCapabilities::new().cancel(TerminalCancelCapabilities::new()));
+            terminal = terminal.capabilities(cancel);
+        }
         terminal
+    }
+
+    /// A cursor to fork at for each message the client now holds: before a
+    /// prompt, to ask it again, and after a reply, to go on from there. A
+    /// reset withdraws the cursors of the messages it cut, since the host
+    /// refuses them now.
+    fn cursors(&mut self, view: &SessionView, event: &SessionEvent) -> Vec<SessionUpdate> {
+        if !self.abilities.fork {
+            return Vec::new();
+        }
+        let (withdrawn, messages) = match event {
+            SessionEvent::MessageCommitted(committed) => (Vec::new(), slice::from_ref(committed)),
+            SessionEvent::HistoryReset { messages, .. } => {
+                let held = |cursor: &Cursor| {
+                    view.root
+                        .transcript
+                        .iter()
+                        .any(|committed| committed.id == cursor.message)
+                };
+                let (kept, cut): (Vec<Cursor>, Vec<Cursor>) =
+                    mem::take(&mut self.cursors).into_iter().partition(held);
+                self.cursors = kept;
+                (cut, messages.as_slice())
+            }
+            _ => return Vec::new(),
+        };
+        let mut updates: Vec<SessionUpdate> = withdrawn
+            .iter()
+            .map(|cursor| {
+                SessionUpdate::CursorUpdate(
+                    CursorUpdate::new(cursor_id(cursor)).capabilities(None::<CursorCapabilities>),
+                )
+            })
+            .collect();
+        for (cursor, update) in messages.iter().filter_map(cursor_update) {
+            if !self.cursors.contains(&cursor) {
+                self.cursors.push(cursor);
+            }
+            updates.push(update);
+        }
+        updates
+    }
+
+    /// What a client that resumed is told of the session as it is now: the
+    /// background work, each call announced before the list names it, then
+    /// the root's state.
+    pub fn current_state(&self, view: &SessionView) -> Vec<Wire> {
+        view.background
+            .iter()
+            .filter_map(|task| view.root.calls.get(&task.call))
+            .flat_map(|state| self.tool_call(&state.call, true))
+            .chain(once(SessionUpdate::StateUpdate(root_state(view))))
+            .map(|update| notification(&self.root, update, None))
+            .collect()
+    }
+
+    /// The call a permission asks about, as its upsert shows it, so the
+    /// client applies it like one.
+    pub fn permission_call(&self, view: &SessionView, ask: &PermissionAsk) -> ToolCallUpdate {
+        view.thread(ask.origin.as_ref())
+            .and_then(|thread| thread.calls.get(&ask.tool_call))
+            .and_then(|state| {
+                self.tool_call(&state.call, ask.origin.is_none())
+                    .into_iter()
+                    .find_map(|update| match update {
+                        SessionUpdate::ToolCallUpdate(call) => Some(call),
+                        _ => None,
+                    })
+            })
+            .unwrap_or_else(|| {
+                ToolCallUpdate::new(ask.tool_call.0.clone())
+                    .name(ask.tool.clone())
+                    .title(ask.tool.clone())
+                    .kind(tool_kind(&ask.tool))
+                    .raw_input(ask.raw_input.clone())
+            })
     }
 
     /// Named by the `seq` of its start, which every replay of the log
@@ -795,10 +985,16 @@ fn blocks_foreground(view: &SessionView, ask: &Ask) -> bool {
     !call.is_some_and(|call| view.background.iter().any(|task| task.call == *call))
 }
 
+/// A moved `bash` call runs on as the process of its terminal, so it is
+/// listed by the terminal, which says when it exits. Any other moved call
+/// has no process of its own.
 fn background(view: &SessionView) -> Vec<BackgroundWork> {
     view.background
         .iter()
-        .map(|task| BackgroundWork::ToolCall(BackgroundToolCall::new(task.call.0.clone())))
+        .map(|task| match task.tool.as_str() {
+            BASH_TOOL => BackgroundWork::Terminal(BackgroundTerminal::new(task.call.0.clone())),
+            _ => BackgroundWork::ToolCall(BackgroundToolCall::new(task.call.0.clone())),
+        })
         .collect()
 }
 
@@ -1017,28 +1213,37 @@ fn tool_status(status: &ToolStatus) -> Option<ToolCallStatus> {
     })
 }
 
-fn stop_reason(outcome: &RunOutcome) -> AcpStopReason {
+/// `None` for an end v2 has no reason for, which leaves `stopReason` out
+/// rather than claim the turn simply ended. A failure the provider's
+/// credentials caused is `auth_required`, so the client offers to sign in.
+fn stop_reason(outcome: &RunOutcome) -> Option<AcpStopReason> {
     match outcome {
         RunOutcome::Done { reason, .. } => done_reason(reason),
-        RunOutcome::Error { message, .. } => AcpStopReason::Error(
-            ErrorStopReason::new().error(AcpError::new(INTERNAL_ERROR, message.clone())),
-        ),
-        RunOutcome::Unknown(_) => AcpStopReason::EndTurn,
+        RunOutcome::Error { message, auth } => Some(error_stop(message, *auth)),
+        RunOutcome::Unknown(_) => None,
     }
 }
 
+fn error_stop(message: &str, auth: bool) -> AcpStopReason {
+    let error = if auth {
+        AcpError::auth_required().data(Value::String(message.to_owned()))
+    } else {
+        AcpError::new(INTERNAL_ERROR, message.to_owned())
+    };
+    AcpStopReason::Error(ErrorStopReason::new().error(error))
+}
+
 /// As v1 maps them (`translate::stop_reason`), but a dropped prompt: v2
-/// keeps `refusal` for the model declining, and the turn simply ended.
-fn done_reason(reason: &DoneReason) -> AcpStopReason {
-    match reason {
+/// keeps `refusal` for the model declining, and the turn simply ended. A
+/// spent budget is no model request limit, and v2 has no name for it.
+fn done_reason(reason: &DoneReason) -> Option<AcpStopReason> {
+    Some(match reason {
         DoneReason::MaxTokens => AcpStopReason::MaxTokens,
-        DoneReason::MaxTurns | DoneReason::MaxBudget => AcpStopReason::MaxTurnRequests,
+        DoneReason::MaxTurns => AcpStopReason::MaxTurnRequests,
         DoneReason::Cancelled => AcpStopReason::Cancelled,
-        DoneReason::EndTurn
-        | DoneReason::Compact
-        | DoneReason::Dropped
-        | DoneReason::Unknown(_) => AcpStopReason::EndTurn,
-    }
+        DoneReason::EndTurn | DoneReason::Compact | DoneReason::Dropped => AcpStopReason::EndTurn,
+        DoneReason::MaxBudget | DoneReason::Unknown(_) => return None,
+    })
 }
 
 fn notice(severity: NoticeSeverity, title: &str, description: Option<String>) -> SessionUpdate {
@@ -1115,9 +1320,14 @@ fn extension_value(raw: &Value) -> String {
     format!("{EXTENSION_PREFIX}{}", raw.as_str().unwrap_or(UNKNOWN))
 }
 
-/// The options `session/set_config_option` takes: the model among those the
-/// session offers, the mode, and yolo.
 fn config_update(config: &SessionConfig, models: &[ModelInfo]) -> SessionUpdate {
+    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(config_options(config, models)))
+}
+
+/// The options `session/set_config_option` takes: the model among those the
+/// session offers, the mode, and yolo, a boolean since v2 has them. Model
+/// and mode take v2's categories, and nothing in v2 names yolo's.
+pub fn config_options(config: &SessionConfig, models: &[ModelInfo]) -> Vec<SessionConfigOption> {
     let mut specs: Vec<SessionConfigSelectOption> = models
         .iter()
         .map(|model| select_option(&model.spec))
@@ -1129,13 +1339,13 @@ fn config_update(config: &SessionConfig, models: &[ModelInfo]) -> SessionUpdate 
         .iter()
         .map(|&(id, name)| SessionConfigSelectOption::new(id, name))
         .collect();
-    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(vec![
+    vec![
         SessionConfigOption::select(MODEL_CONFIG_ID, MODEL_NAME, config.model.clone(), specs)
             .category(SessionConfigOptionCategory::Model),
         SessionConfigOption::select(MODE_CONFIG, MODE_NAME, mode_id(Some(&config.mode)), modes)
             .category(SessionConfigOptionCategory::Mode),
         SessionConfigOption::boolean(YOLO_CONFIG, YOLO_NAME, config.yolo),
-    ]))
+    ]
 }
 
 fn select_option(value: &str) -> SessionConfigSelectOption {
@@ -1143,7 +1353,11 @@ fn select_option(value: &str) -> SessionConfigSelectOption {
 }
 
 fn available_commands(commands: &[CommandInfo]) -> SessionUpdate {
-    let available = commands
+    SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands_offered(commands)))
+}
+
+pub fn commands_offered(commands: &[CommandInfo]) -> Vec<AvailableCommand> {
+    commands
         .iter()
         .map(|command| {
             let input = command
@@ -1154,31 +1368,109 @@ fn available_commands(commands: &[CommandInfo]) -> SessionUpdate {
                 AcpCommand::new(command.name.clone(), command.description.clone()).input(input),
             )
         })
-        .collect();
-    SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(available))
+        .collect()
 }
 
 /// The prompt it was sent goes as a `session_message`, not a description.
-fn subagent_update(origin: &Origin, name: &str, ended: Option<&SubagentEnd>) -> SessionUpdate {
+/// A running child can be cancelled on its own if the host can (per-child
+/// capabilities, v2 "Restricted methods").
+fn subagent_update(
+    origin: &Origin,
+    name: &str,
+    ended: Option<&SubagentEnd>,
+    cancellable: bool,
+) -> SessionUpdate {
     let state = match ended {
         None => StateUpdate::Running(RunningStateUpdate::new()),
-        Some(end) => {
-            StateUpdate::Idle(IdleStateUpdate::new().stop_reason(subagent_stop(&end.status)))
-        }
+        Some(end) => StateUpdate::Idle(IdleStateUpdate::new().stop_reason(subagent_stop(end))),
     };
-    SessionUpdate::SubagentUpdate(
-        SubagentUpdate::new(origin.child.0.clone())
-            .title(name.to_owned())
-            .state(state),
-    )
+    let mut update = SubagentUpdate::new(origin.child.0.clone())
+        .title(name.to_owned())
+        .state(state);
+    if cancellable {
+        let cancel = ended
+            .is_none()
+            .then(|| SubagentSessionCapabilities::new().cancel(SessionCancelCapabilities::new()));
+        update = update.capabilities(cancel);
+    }
+    SessionUpdate::SubagentUpdate(update)
 }
 
-fn subagent_stop(status: &SubagentStatus) -> AcpStopReason {
-    match status {
+/// Whether a cancel can still stop the call's work, or with `terminal` the
+/// process of its terminal, as v2 `tool_call/cancel` and `terminal/cancel`
+/// ask.
+pub fn cancellable(call: &ToolCall, terminal: bool) -> bool {
+    let runs = matches!(call.status, ToolStatus::Pending | ToolStatus::Running);
+    runs && (!terminal || (call.tool == BASH_TOOL && !exited(call)))
+}
+
+/// A moved call's command runs on, so only an ended call in place has
+/// exited.
+fn exited(call: &ToolCall) -> bool {
+    call.output.is_some() && !call.backgrounded
+}
+
+/// A user message the client was sent is anchored before, an agent message
+/// after. Host text, like tool results, has no message to anchor to.
+fn cursor_update(committed: &CommittedMessage) -> Option<(Cursor, SessionUpdate)> {
+    let CommittedMessage { id, message } = committed;
+    let (side, position) = match message.role {
+        Role::User if message.is_from_host() || user_content(message).is_empty() => return None,
+        Role::User => (CursorSide::Before, CursorAnchorPosition::Before),
+        // A fork never splits a call from its result.
+        Role::Assistant if message.has_tool_calls() => return None,
+        Role::Assistant => (CursorSide::After, CursorAnchorPosition::After),
+    };
+    let anchored = CursorMessageAnchor::new(id.0.clone(), position);
+    let anchor = match side {
+        CursorSide::Before => CursorAnchor::UserMessage(anchored),
+        _ => CursorAnchor::AgentMessage(anchored),
+    };
+    let cursor = Cursor {
+        message: id.clone(),
+        side,
+    };
+    let update = SessionUpdate::CursorUpdate(
+        CursorUpdate::new(cursor_id(&cursor))
+            .capabilities(CursorCapabilities::new().fork(CursorForkCapabilities::new()))
+            .anchor(anchor),
+    );
+    Some((cursor, update))
+}
+
+fn cursor_id(cursor: &Cursor) -> String {
+    let side = match cursor.side {
+        CursorSide::Before => BEFORE,
+        _ => AFTER,
+    };
+    format!("{side}{CURSOR_SEPARATOR}{}", cursor.message)
+}
+
+/// The position a cursor this codec announced names. `None` for any other
+/// id, which the client must not have made up.
+pub fn cursor(id: &str) -> Option<Cursor> {
+    let (side, message) = id.split_once(CURSOR_SEPARATOR)?;
+    let side = match side {
+        BEFORE => CursorSide::Before,
+        AFTER => CursorSide::After,
+        _ => return None,
+    };
+    Some(Cursor {
+        message: MessageId(message.to_owned()),
+        side,
+    })
+}
+
+/// A child that failed says why, with its summary when it left one.
+fn subagent_stop(end: &SubagentEnd) -> Option<AcpStopReason> {
+    Some(match end.status {
+        SubagentStatus::Done => AcpStopReason::EndTurn,
         SubagentStatus::Cancelled => AcpStopReason::Cancelled,
-        SubagentStatus::Error => AcpStopReason::Error(ErrorStopReason::new()),
-        SubagentStatus::Done | SubagentStatus::Unknown(_) => AcpStopReason::EndTurn,
-    }
+        SubagentStatus::Error => {
+            error_stop(end.summary.as_deref().unwrap_or(SUBAGENT_FAILED), false)
+        }
+        SubagentStatus::Unknown(_) => return None,
+    })
 }
 
 #[cfg(test)]
@@ -1285,10 +1577,32 @@ mod tests {
     const PLAN_STATUS_POINTER: &str = "/update/plan/entries/0/status";
     const PLAN_PRIORITY_POINTER: &str = "/update/plan/entries/0/priority";
     const UPDATE_META_POINTER: &str = "/update/_meta";
+    const CURSOR_ID_POINTER: &str = "/update/cursorId";
+    const ANCHOR_TYPE_POINTER: &str = "/update/anchor/type";
+    const FORK_POINTER: &str = "/update/capabilities/fork";
+    const CANCEL_POINTER: &str = "/update/capabilities/cancel";
+    const CAPABILITIES_POINTER: &str = "/update/capabilities";
+    const SESSION_POINTER: &str = "/sessionId";
+    const CURSOR_UPDATE: &str = "cursor_update";
+    const REPLAY_COMPLETE: &str = "replay_complete";
+    const USER_ANCHOR: &str = "user_message";
+    const AGENT_ANCHOR: &str = "agent_message";
     const PATH_FIELD: &str = "path";
     const OFFSET_FIELD: &str = "offset";
     const LINE_FIELD: &str = "line";
     const READ_OFFSET: u32 = 5;
+    const AUTH_REQUIRED: i32 = -32000;
+    const ERROR_STOP: &str = "error";
+    const CANCELLED_STOP: &str = "cancelled";
+    const ERROR_CODE_POINTER: &str = "/update/error/code";
+    const CHILD_STOP_POINTER: &str = "/update/state/stopReason";
+    const CHILD_ERROR_POINTER: &str = "/update/state/error/message";
+    const FIRST_BACKGROUND_POINTER: &str = "/update/background/0";
+    const EXIT_STATUS_POINTER: &str = "/update/exitStatus";
+    const TERMINAL_WORK: &str = "terminal";
+    const TOOL_CALL_WORK: &str = "tool_call";
+    const TERMINAL_ID_FIELD: &str = "terminalId";
+    const TOOL_CALL_ID_FIELD: &str = "toolCallId";
 
     fn root() -> SessionId {
         SessionId(ROOT.into())
@@ -1527,9 +1841,20 @@ mod tests {
 
     impl Wired {
         fn new(peer: Peer) -> Self {
+            Self::able(peer, Abilities::default())
+        }
+
+        fn able(peer: Peer, abilities: Abilities) -> Self {
             Self {
                 view: SessionView::default(),
-                encoder: Encoder::new(root(), own(), peer, CWD.into(), Some(HOME.into())),
+                encoder: Encoder::new(
+                    root(),
+                    own(),
+                    peer,
+                    CWD.into(),
+                    Some(HOME.into()),
+                    abilities,
+                ),
             }
         }
 
@@ -2214,5 +2539,268 @@ mod tests {
     fn a_peer_reads_extensions_once_it_advertises_them(meta: Option<Value>, peer: Peer) {
         let meta: Option<Meta> = meta.map(|meta| serde_json::from_value(meta).unwrap());
         assert_eq!(Peer::from_capabilities(meta.as_ref()), peer);
+    }
+
+    fn forking() -> Abilities {
+        Abilities {
+            fork: true,
+            ..Abilities::default()
+        }
+    }
+
+    fn cursor_of(updates: &[Value]) -> Option<&Value> {
+        updates
+            .iter()
+            .find(|update| update.pointer(KIND_POINTER) == Some(&json!(CURSOR_UPDATE)))
+    }
+
+    #[test_case(SessionEvent::MessageCommitted(user(MESSAGE, TEXT)), MESSAGE, CursorSide::Before, USER_ANCHOR ; "before_a_prompt")]
+    #[test_case(SessionEvent::MessageCommitted(thinking_assistant(REPLY_MESSAGE)), REPLY_MESSAGE, CursorSide::After, AGENT_ANCHOR ; "after_a_reply")]
+    #[test_case(SessionEvent::HistoryReset { keep_through: None, messages: vec![user(MESSAGE, TEXT)] }, MESSAGE, CursorSide::Before, USER_ANCHOR ; "for_each_replayed_message")]
+    fn a_fork_can_cut_at_each_message_it_announces(
+        event: SessionEvent,
+        message: &str,
+        side: CursorSide,
+        anchor: &str,
+    ) {
+        for peer in [Peer::Plain, Peer::Maki] {
+            let mut wired = Wired::able(peer, forking());
+            let updates = wired.event(event.clone());
+            let announced = cursor_of(&updates).expect("a cursor is announced");
+
+            assert_eq!(announced.pointer(ANCHOR_TYPE_POINTER), Some(&json!(anchor)));
+            assert_eq!(announced.pointer(FORK_POINTER), Some(&json!({})));
+            let id = announced
+                .pointer(CURSOR_ID_POINTER)
+                .unwrap()
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                cursor(id),
+                Some(Cursor {
+                    message: MessageId(message.into()),
+                    side: side.clone(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_that_cannot_fork_announces_no_cursor() {
+        let mut wired = Wired::new(Peer::Plain);
+        let updates = wired.event(SessionEvent::MessageCommitted(user(MESSAGE, TEXT)));
+        assert_eq!(cursor_of(&updates), None);
+    }
+
+    #[test_case("" ; "empty")]
+    #[test_case(MESSAGE ; "no_side")]
+    #[test_case("sideways:m-1" ; "unknown_side")]
+    fn an_id_this_codec_never_made_names_no_cursor(id: &str) {
+        assert_eq!(cursor(id), None);
+    }
+
+    #[test]
+    fn a_call_can_be_cancelled_until_it_ends() {
+        let cancelling = Abilities {
+            cancel_tool: true,
+            ..Abilities::default()
+        };
+        let mut wired = Wired::able(Peer::Plain, cancelling);
+        let running = wired.event(tool_call(GREP_TOOL, None, None)).remove(0);
+        assert_eq!(running.pointer(CANCEL_POINTER), Some(&json!({})));
+
+        let output = ToolOutput {
+            text: TEXT.into(),
+            content: None,
+        };
+        let done = wired
+            .event(tool_call(GREP_TOOL, None, Some(output)))
+            .remove(0);
+        assert_eq!(done.pointer(CAPABILITIES_POINTER), Some(&Value::Null));
+    }
+
+    #[test]
+    fn a_call_is_not_offered_to_cancel_by_a_host_that_cannot() {
+        let mut wired = Wired::new(Peer::Plain);
+        let running = wired.event(tool_call(GREP_TOOL, None, None)).remove(0);
+        assert_eq!(running.pointer(CAPABILITIES_POINTER), None);
+    }
+
+    #[test]
+    fn each_child_ends_its_replay_before_the_root() {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(subagent(None));
+        let updates = wired.event(SessionEvent::ReplayComplete);
+
+        let sessions: Vec<&Value> = updates
+            .iter()
+            .filter(|update| update.pointer(KIND_POINTER) == Some(&json!(REPLAY_COMPLETE)))
+            .filter_map(|update| update.pointer(SESSION_POINTER))
+            .collect();
+        assert_eq!(sessions, [&json!(CHILD), &json!(ROOT)]);
+    }
+
+    #[test]
+    fn a_resumed_client_hears_the_state_last() {
+        let wired = Wired::new(Peer::Plain);
+        let sync = updates(&wired.encoder.current_state(&wired.view));
+        assert_eq!(kinds(&sync), [STATE_UPDATE]);
+        assert_eq!(states(&sync), [IDLE]);
+    }
+
+    #[test]
+    fn a_child_call_is_cancelled_through_its_child() {
+        let cancelling = Abilities {
+            cancel_tool: true,
+            ..Abilities::default()
+        };
+        let mut wired = Wired::able(Peer::Plain, cancelling);
+        let called = at(Some(child_origin()), None, tool_call(GREP_TOOL, None, None));
+        let running = updates(&wired.send(&called)).remove(0);
+        assert_eq!(running.pointer(CAPABILITIES_POINTER), None);
+    }
+
+    #[test]
+    fn a_reset_withdraws_the_cursors_of_what_it_cut() {
+        for peer in [Peer::Plain, Peer::Maki] {
+            let mut wired = Wired::able(peer, forking());
+            for committed in [user(MESSAGE, TEXT), assistant(REPLY_MESSAGE, REPLY)] {
+                wired.event(SessionEvent::MessageCommitted(committed));
+            }
+            let reset = SessionEvent::HistoryReset {
+                keep_through: Some(message()),
+                messages: Vec::new(),
+            };
+
+            let updates = wired.event(reset);
+
+            let cut = Cursor {
+                message: MessageId(REPLY_MESSAGE.into()),
+                side: CursorSide::After,
+            };
+            let withdrawn: Vec<(Option<&Value>, Option<&Value>)> = updates
+                .iter()
+                .filter(|update| update.pointer(KIND_POINTER) == Some(&json!(CURSOR_UPDATE)))
+                .map(|update| {
+                    (
+                        update.pointer(CURSOR_ID_POINTER),
+                        update.pointer(CAPABILITIES_POINTER),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                withdrawn,
+                [(Some(&json!(cursor_id(&cut))), Some(&Value::Null))]
+            );
+        }
+    }
+
+    #[test_case(RunOutcome::Unknown(json!(FUTURE_TAG)) ; "unknown_outcome")]
+    #[test_case(RunOutcome::Done { reason: DoneReason::Unknown(json!(FUTURE_TAG)), num_turns: 1 } ; "unknown_reason")]
+    #[test_case(RunOutcome::Done { reason: DoneReason::MaxBudget, num_turns: 1 } ; "spent_budget")]
+    fn an_end_v2_has_no_reason_for_leaves_it_out(outcome: RunOutcome) {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(run_started());
+        let ended = SessionEvent::RunEnded {
+            run: RunId(RUN.into()),
+            outcome,
+            totals: totals(),
+        };
+
+        let idle = wired.event(ended).remove(0);
+
+        assert_eq!(idle.pointer(STATE_POINTER), Some(&json!(IDLE)));
+        assert_eq!(idle.pointer(STOP_REASON_POINTER), None);
+    }
+
+    #[test_case(true, AUTH_REQUIRED ; "credentials")]
+    #[test_case(false, INTERNAL_ERROR ; "anything_else")]
+    fn a_failed_run_says_why(auth: bool, code: i32) {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(run_started());
+        let ended = SessionEvent::RunEnded {
+            run: RunId(RUN.into()),
+            outcome: RunOutcome::Error {
+                message: TEXT.into(),
+                auth,
+            },
+            totals: totals(),
+        };
+
+        let idle = wired.event(ended).remove(0);
+
+        assert_eq!(idle.pointer(STOP_REASON_POINTER), Some(&json!(ERROR_STOP)));
+        assert_eq!(idle.pointer(ERROR_CODE_POINTER), Some(&json!(code)));
+    }
+
+    #[test]
+    fn a_run_the_end_cut_off_is_told_cancelled() {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(run_started());
+        let end = SessionEvent::SessionEnded {
+            reason: EndReason::Closed,
+            failure: None,
+            totals: totals(),
+        };
+
+        let told = wired.event(end);
+
+        assert_eq!(states(&told), [IDLE]);
+        assert_eq!(
+            told[0].pointer(STOP_REASON_POINTER),
+            Some(&json!(CANCELLED_STOP))
+        );
+    }
+
+    #[test]
+    fn a_failed_child_says_why() {
+        let mut wired = Wired::new(Peer::Plain);
+        let end = SubagentEnd {
+            status: SubagentStatus::Error,
+            summary: Some(REPLY.into()),
+        };
+
+        let updates = wired.event(subagent(Some(end)));
+
+        let announced = updates
+            .iter()
+            .find(|update| update.pointer(KIND_POINTER) == Some(&json!(SUBAGENT_UPDATE)))
+            .unwrap();
+        assert_eq!(
+            announced.pointer(CHILD_STOP_POINTER),
+            Some(&json!(ERROR_STOP))
+        );
+        assert_eq!(announced.pointer(CHILD_ERROR_POINTER), Some(&json!(REPLY)));
+    }
+
+    #[test_case(TOOL, TERMINAL_WORK, TERMINAL_ID_FIELD ; "a_process")]
+    #[test_case(GREP_TOOL, TOOL_CALL_WORK, TOOL_CALL_ID_FIELD ; "other_work")]
+    fn background_work_is_listed_by_what_runs_it(tool: &str, kind: &str, id_field: &str) {
+        let mut wired = Wired::new(Peer::Plain);
+        let task = BackgroundTask {
+            tool: tool.into(),
+            ..background_task()
+        };
+
+        let idle = wired
+            .event(SessionEvent::Background { tasks: vec![task] })
+            .remove(0);
+
+        let work = idle.pointer(FIRST_BACKGROUND_POINTER).unwrap();
+        assert_eq!(work[TYPE], kind);
+        assert_eq!(work[id_field], CALL);
+    }
+
+    #[test]
+    fn a_background_terminal_exits_before_it_leaves_the_list() {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(SessionEvent::Background {
+            tasks: vec![background_task()],
+        });
+
+        let left = wired.event(SessionEvent::Background { tasks: Vec::new() });
+
+        assert_eq!(kinds(&left), [TERMINAL_UPDATE, STATE_UPDATE]);
+        assert!(left[0].pointer(EXIT_STATUS_POINTER).is_some());
     }
 }

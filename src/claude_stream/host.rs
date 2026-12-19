@@ -1,7 +1,6 @@
 //! The session a headless run drives: one `LocalHost` session built from the
 //! startup stack, and the subscription it is driven through.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use color_eyre::Result;
@@ -45,7 +44,6 @@ pub struct HeadlessSession {
     host: LocalHost,
     id: SessionId,
     subscription: SubscriptionId,
-    client: ClientInfo,
     feed: Feed,
 }
 
@@ -106,7 +104,7 @@ impl HeadlessSession {
         let subscription = host
             .subscribe(SubscribeRequest {
                 session: info.id.clone(),
-                subscriber: subscriber(frontend.attendance, true, &client),
+                subscriber: subscriber(frontend.attendance, true, client),
                 resume: None,
                 rebind: None,
             })
@@ -118,7 +116,6 @@ impl HeadlessSession {
             host,
             id: info.id,
             subscription: subscription.id,
-            client,
             feed,
         })
     }
@@ -138,21 +135,14 @@ impl HeadlessSession {
         self.host.send(&self.subscription, key, command).await
     }
 
-    /// Takes the subscription over under a new attendance. `answers` is
-    /// whether anyone still reads the asks it is sent.
+    /// Attends asks anew on the same subscription, with no catch-up to
+    /// fold again. `answers` is whether anyone still reads the asks it is
+    /// sent.
     pub async fn attend(&mut self, attendance: Attendance, answers: bool) -> Result<(), ApiError> {
-        let subscription = self
-            .host
-            .subscribe(SubscribeRequest {
-                session: self.id.clone(),
-                subscriber: subscriber(attendance, answers, &self.client),
-                resume: None,
-                rebind: Some(self.subscription.clone()),
-            })
-            .await?;
-        self.subscription = subscription.id;
-        self.feed.handed.push_back(subscription.events);
-        Ok(())
+        let asks = asks(&attendance, answers);
+        self.send(Command::Attend { attendance, asks })
+            .await
+            .map(drop)
     }
 
     /// The next live event, folded into [`Self::view`]. `None` once the
@@ -194,34 +184,27 @@ fn open_error(error: ApiError, id: &SessionId) -> Report {
 /// before the session starts, so a permission is the one ask they take, and
 /// only while someone reads them. Advertising none otherwise leaves a wake's
 /// ask to `unattended_asks`, never parked on a client that cannot answer.
-fn subscriber(attendance: Attendance, answers: bool, client: &ClientInfo) -> Subscriber {
-    let permission = answers && attendance != Attendance::Unattended;
+fn subscriber(attendance: Attendance, answers: bool, client: ClientInfo) -> Subscriber {
     Subscriber {
+        asks: asks(&attendance, answers),
         attendance,
-        asks: AskKinds {
-            permission,
-            ..AskKinds::default()
-        },
         ui: UiSupport::default(),
-        client: client.clone(),
+        client,
     }
 }
 
-/// A subscription's events, each catch-up folded silently: what it restates
+fn asks(attendance: &Attendance, answers: bool) -> AskKinds {
+    AskKinds {
+        permission: answers && *attendance != Attendance::Unattended,
+        ..AskKinds::default()
+    }
+}
+
+/// A subscription's events, its catch-up folded silently: what it restates
 /// already went out.
 struct Feed {
     view: SessionView,
-    /// The catch-up being folded, from scratch since it restates the whole
-    /// session. It replaces `view` at its `ReplayComplete`, so a read between
-    /// two of its events still sees the last whole view.
-    pending: Option<SessionView>,
     events: EventStream,
-    /// The streams rebinds handed over, oldest first. Each one starts where
-    /// the one before it ends, so none is read before its predecessor ran
-    /// dry.
-    handed: VecDeque<EventStream>,
-    /// Read from a stream a rebind handed over.
-    rebound: bool,
     /// The spend the session had before this process opened it.
     carried: SessionTotals,
 }
@@ -230,59 +213,31 @@ impl Feed {
     fn new(events: EventStream) -> Self {
         Self {
             view: SessionView::default(),
-            pending: Some(SessionView::default()),
             events,
-            handed: VecDeque::new(),
-            rebound: false,
             carried: SessionTotals::default(),
         }
     }
 
     async fn catch_up(&mut self) {
-        while self.pending.is_some()
-            && let Some(event) = self.events.next().await
-        {
-            self.fold(event);
-        }
-    }
-
-    /// Cancel safe: state changes only once an event arrived, and a dropped
-    /// call leaves the catch-up in `pending` for the next one to finish.
-    async fn next(&mut self) -> Option<Sequenced> {
-        loop {
-            match self.events.next().await {
-                Some(event) => {
-                    if let Some(live) = self.fold(event) {
-                        return Some(live);
-                    }
-                }
-                None => {
-                    self.events = self.handed.pop_front()?;
-                    self.pending = Some(SessionView::default());
-                    self.rebound = true;
-                }
+        while let Some(event) = self.events.next().await {
+            let caught_up = matches!(event.event, SessionEvent::ReplayComplete);
+            self.fold(&event);
+            if caught_up {
+                return;
             }
         }
     }
 
-    /// Hands `event` back when it is live, not part of a catch-up.
-    fn fold(&mut self, event: Sequenced) -> Option<Sequenced> {
-        let Some(pending) = &mut self.pending else {
-            carry(&mut self.carried, &self.view, &event);
-            self.view.apply(&event);
-            return Some(event);
-        };
-        // A rebind's catch-up restates spend this feed already counted.
-        if !self.rebound {
-            carry(&mut self.carried, pending, &event);
-        }
-        pending.apply(&event);
-        if matches!(event.event, SessionEvent::ReplayComplete)
-            && let Some(caught_up) = self.pending.take()
-        {
-            self.view = caught_up;
-        }
-        None
+    /// Cancel safe: state changes only once an event arrived.
+    async fn next(&mut self) -> Option<Sequenced> {
+        let event = self.events.next().await?;
+        self.fold(&event);
+        Some(event)
+    }
+
+    fn fold(&mut self, event: &Sequenced) {
+        carry(&mut self.carried, &self.view, event);
+        self.view.apply(event);
     }
 }
 
@@ -298,14 +253,12 @@ fn carry(carried: &mut SessionTotals, view: &SessionView, event: &Sequenced) {
 
 #[cfg(test)]
 mod tests {
-    use futures::channel::mpsc;
-    use futures::{FutureExt, stream};
+    use futures::stream;
     use maki_protocol::Seq;
 
     use super::*;
 
-    const OLD_TITLE: &str = "before the rebind";
-    const NEW_TITLE: &str = "after the rebind";
+    const TITLE: &str = "from the catch-up";
     const LIVE_DRAFT: &str = "typed after the catch-up";
 
     fn root(event: SessionEvent) -> Sequenced {
@@ -317,33 +270,25 @@ mod tests {
         }
     }
 
-    fn title(title: &str) -> Sequenced {
-        root(SessionEvent::Title {
-            title: title.into(),
-        })
-    }
-
     #[tokio::test]
-    async fn dropped_next_mid_catch_up_keeps_the_old_view() {
-        let first = stream::iter([title(OLD_TITLE), root(SessionEvent::ReplayComplete)]);
-        let mut feed = Feed::new(Box::pin(first));
-        feed.catch_up().await;
-        let (rebound, events) = mpsc::unbounded();
-        feed.handed.push_back(Box::pin(events));
-        rebound.unbounded_send(title(NEW_TITLE)).unwrap();
-
-        assert_eq!(feed.next().now_or_never(), None);
-        assert_eq!(feed.view.title.as_deref(), Some(OLD_TITLE));
-
+    async fn the_catch_up_is_folded_and_only_live_events_come_next() {
         let live = root(SessionEvent::Draft {
             text: LIVE_DRAFT.into(),
         });
-        rebound
-            .unbounded_send(root(SessionEvent::ReplayComplete))
-            .unwrap();
-        rebound.unbounded_send(live.clone()).unwrap();
+        let events = stream::iter([
+            root(SessionEvent::Title {
+                title: TITLE.into(),
+            }),
+            root(SessionEvent::ReplayComplete),
+            live.clone(),
+        ]);
+        let mut feed = Feed::new(Box::pin(events));
+
+        feed.catch_up().await;
+        assert_eq!(feed.view.title.as_deref(), Some(TITLE));
+
         assert_eq!(feed.next().await, Some(live));
-        assert_eq!(feed.view.title.as_deref(), Some(NEW_TITLE));
         assert_eq!(feed.view.draft, LIVE_DRAFT);
+        assert_eq!(feed.next().await, None);
     }
 }
