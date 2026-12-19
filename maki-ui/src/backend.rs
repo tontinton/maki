@@ -1,16 +1,16 @@
-//! Works around ratatui#2651. When a wide cluster holding VS16 (U+FE0F)
-//! changes, ratatui's diff also writes the column the cluster covers, and the
-//! crossterm backend sends that write with no cursor move. A terminal that
-//! draws the cluster two columns wide is already past that column, so the
-//! rest of the run lands one column right, over cells the diff left alone: a
-//! `⚠️` table row reads `againstt300` and its border shifts. A terminal that
-//! draws it one column wide needs that write, or the column keeps the last
-//! frame's glyph.
+//! Works around ratatui#2651. An emoji like `⚠️` ends in VS16 (U+FE0F), and
+//! terminals don't agree on its width. Some draw it two columns wide, some
+//! draw it one. ratatui's diff plays it safe and also writes the column the
+//! emoji covers. The backend skips the cursor move between neighbours, so on
+//! a terminal that drew the emoji two wide, that write lands one column too
+//! far right and drags the rest of the row with it. A table row then reads
+//! `againstt300` and its border moves.
 //!
-//! So the covered columns are written first, then the cluster, and the next
-//! write moves the cursor, which is right whichever width the terminal picks.
-//! Upstream fixed it the same way (ratatui#2686, ratatui#2721); drop this once
-//! a ratatui release carries both.
+//! The fix is to write the covered columns before the emoji. Whatever comes
+//! after the emoji is then never its neighbour, so the backend moves the
+//! cursor there, and both kinds of terminal end up right. Upstream fixed it
+//! the same way in ratatui#2686 and ratatui#2721. Drop this once a ratatui
+//! release has both.
 
 use std::io::{self, Stdout, Write};
 
@@ -23,60 +23,31 @@ const VS16: char = '\u{FE0F}';
 
 pub(crate) type Tui = Terminal<Vs16SafeBackend<CrosstermBackend<Stdout>>>;
 
-pub(crate) struct Vs16SafeBackend<B>(B);
-
-impl<B> Vs16SafeBackend<B> {
-    pub(crate) fn new(inner: B) -> Self {
-        Self(inner)
-    }
-}
-
-type Update<'a> = (u16, u16, &'a Cell);
-
-fn is_vs16_cluster(cell: &Cell) -> bool {
-    cell.cell_width() > 1 && cell.symbol().contains(VS16)
-}
-
-impl<B: Backend> Vs16SafeBackend<B> {
-    /// Every call starts with a cursor move, so a run never trusts where the
-    /// terminal left the cursor after the previous one.
-    fn draw_run(&mut self, run: &[Update]) -> Result<(), B::Error> {
-        if run.is_empty() {
-            return Ok(());
-        }
-        self.0.draw(run.iter().copied())
-    }
-}
+pub(crate) struct Vs16SafeBackend<B>(pub(crate) B);
 
 impl<B: Backend> Backend for Vs16SafeBackend<B> {
     type Error = B::Error;
 
     fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
     where
-        I: Iterator<Item = Update<'a>>,
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        let updates: Vec<Update> = content.collect();
-        let mut run_start = 0;
+        let mut updates: Vec<_> = content.collect();
         let mut i = 0;
-        while i < updates.len() {
-            let (x, y, cell) = updates[i];
-            if !is_vs16_cluster(cell) {
-                i += 1;
+        while let Some(&(x, y, cell)) = updates.get(i) {
+            i += 1;
+            if cell.cell_width() < 2 || !cell.symbol().contains(VS16) {
                 continue;
             }
             let covered_end = x.saturating_add(cell.cell_width());
-            let covered = updates[i + 1..]
+            let covered = updates[i..]
                 .iter()
                 .take_while(|&&(cx, cy, _)| cy == y && cx < covered_end)
                 .count();
-            let next_run = i + 1 + covered;
-            self.draw_run(&updates[run_start..i])?;
-            self.draw_run(&updates[i + 1..next_run])?;
-            self.draw_run(&updates[i..=i])?;
-            run_start = next_run;
-            i = next_run;
+            updates[i - 1..i + covered].rotate_left(1);
+            i += covered;
         }
-        self.draw_run(&updates[run_start..])
+        self.0.draw(updates.into_iter())
     }
 
     fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
@@ -147,10 +118,11 @@ mod tests {
     const WARNING_ROW: &str = "⚠️ against 300 |";
     const PLAIN_ROW: &str = "about 128 req/s|";
     const SHIFTED_WARNING_ROW: &str = "ab⚠️ against 30|";
+    const NARROW_WARNING_SCREEN: &str = "⚠️  against 300 |";
 
-    /// Replays what the backend wrote the way a terminal would, drawing a
-    /// VS16 cluster `vs16_width` columns wide. A covered column is empty, and
-    /// writing over half a wide glyph blanks the other half, like terminals do.
+    /// A tiny terminal for one row that draws a VS16 emoji `vs16_width`
+    /// columns wide. A covered column holds "", and writing over half of a
+    /// wide glyph blanks the other half, like real terminals do.
     fn replay(bytes: &[u8], vs16_width: usize) -> String {
         let text = String::from_utf8(bytes.to_vec()).expect("the backend writes UTF-8");
         let mut row = vec![" ".to_string(); WIDTH as usize];
@@ -194,20 +166,16 @@ mod tests {
         row.concat()
     }
 
-    fn row(text: &str) -> Buffer {
-        Buffer::with_lines([text])
-    }
-
-    #[test_case(PLAIN_ROW, 2, "⚠️ against 300 |" ; "wide_terminal_keeps_the_row_in_place")]
-    #[test_case(PLAIN_ROW, 1, "⚠️  against 300 |" ; "narrow_terminal_blanks_the_covered_column")]
-    #[test_case(SHIFTED_WARNING_ROW, 2, "⚠️ against 300 |" ; "wide_terminal_scrolling_emoji")]
-    #[test_case(SHIFTED_WARNING_ROW, 1, "⚠️  against 300 |" ; "narrow_terminal_scrolling_emoji")]
+    #[test_case(PLAIN_ROW, 2, WARNING_ROW ; "wide_terminal_keeps_the_row_in_place")]
+    #[test_case(PLAIN_ROW, 1, NARROW_WARNING_SCREEN ; "narrow_terminal_blanks_the_covered_column")]
+    #[test_case(SHIFTED_WARNING_ROW, 2, WARNING_ROW ; "wide_terminal_scrolling_emoji")]
+    #[test_case(SHIFTED_WARNING_ROW, 1, NARROW_WARNING_SCREEN ; "narrow_terminal_scrolling_emoji")]
     fn vs16_cluster_lands_where_the_buffer_put_it(previous: &str, vs16_width: usize, screen: &str) {
         let blank = Buffer::empty(Rect::new(0, 0, WIDTH, 1));
-        let previous = row(previous);
-        let next = row(WARNING_ROW);
+        let previous = Buffer::with_lines([previous]);
+        let next = Buffer::with_lines([WARNING_ROW]);
         let mut bytes = Vec::new();
-        let mut backend = Vs16SafeBackend::new(CrosstermBackend::new(&mut bytes));
+        let mut backend = Vs16SafeBackend(CrosstermBackend::new(&mut bytes));
         backend.draw(blank.diff(&previous).into_iter()).unwrap();
         backend.draw(previous.diff(&next).into_iter()).unwrap();
         assert_eq!(replay(&bytes, vs16_width), screen);

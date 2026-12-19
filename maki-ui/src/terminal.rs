@@ -532,11 +532,11 @@ impl TerminalMux {
 
 impl TerminalGuard {
     pub(crate) fn init(max_log_bytes: u64) -> Result<(Self, Tui)> {
-        let terminal = init_tui().inspect_err(|_| ratatui::restore())?;
-        // Runs before the restore hook init_tui just chained, so its
-        // errors and the panic message reach the screen. A grammar thread
-        // catches its own panics and reports them as errors, so tearing
-        // down the screen for one would leave maki running without a UI.
+        let terminal = enter_tui().inspect_err(|_| ratatui::restore())?;
+        // A grammar thread catches its own panics and reports them as errors,
+        // so tearing down the screen for one would leave maki running without
+        // a UI. Any other panic gets the screen back first, so its message
+        // is readable.
         let restore_hook = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             if thread::current().name() == Some(GRAMMAR_THREAD_NAME) {
@@ -544,6 +544,7 @@ impl TerminalGuard {
                 return;
             }
             stderr::unmute();
+            ratatui::restore();
             restore_hook(info);
         }));
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
@@ -556,16 +557,12 @@ impl TerminalGuard {
     }
 }
 
-/// `ratatui::init`, on the backend that keeps VS16 emoji in place.
-fn init_tui() -> io::Result<Tui> {
-    let restore_hook = panic::take_hook();
-    panic::set_hook(Box::new(move |info| {
-        ratatui::restore();
-        restore_hook(info);
-    }));
+/// `ratatui::init` without its panic hook, on the backend that keeps VS16
+/// emoji in place.
+fn enter_tui() -> io::Result<Tui> {
     terminal::enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
-    Terminal::new(Vs16SafeBackend::new(CrosstermBackend::new(stdout())))
+    Terminal::new(Vs16SafeBackend(CrosstermBackend::new(stdout())))
 }
 
 impl Drop for TerminalGuard {

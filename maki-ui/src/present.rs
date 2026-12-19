@@ -130,7 +130,7 @@ mod tests {
             delivered: Rc::clone(&delivered),
         };
         let mut terminal = Terminal::with_options(
-            Vs16SafeBackend::new(CrosstermBackend::new(sink)),
+            Vs16SafeBackend(CrosstermBackend::new(sink)),
             TerminalOptions {
                 viewport: Viewport::Fixed(AREA),
             },
