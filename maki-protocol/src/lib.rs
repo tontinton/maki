@@ -56,6 +56,8 @@ pub use view::{
 mod tests {
     use std::collections::BTreeMap;
     use std::fmt::Debug;
+    use std::fs;
+    use std::path::PathBuf;
 
     use maki_providers::{ImageSource, Message};
     use serde::Serialize;
@@ -102,6 +104,19 @@ mod tests {
     const LOGIN_PROVIDER: &str = "openai";
     const LOGIN_NAME: &str = "OpenAI";
     const ONE_UNKNOWN: &str = "every open enum has exactly one `unknown` variant";
+    const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    const SOURCE_EXTENSION: &str = "rs";
+    const ATTRIBUTE: &str = "#[";
+    const COMMENT: &str = "//";
+    const VISIBILITY: &str = "pub";
+    const STRUCT: &str = "struct";
+    const ENUM: &str = "enum";
+    const IMPL: &str = "impl";
+    const MACRO_DEFINITION: &str = "macro_rules!";
+    const MACRO_VARIABLE: char = '$';
+    const SERDE_DERIVES: [&str; 2] = ["Serialize", "Deserialize"];
+    const SERDE_IMPLS: [&str; 2] = ["Serialize for ", "Deserialize<'de> for "];
+    const OPTIONAL_FIELD_MARKERS: [&str; 2] = ["Option<", "serde(default"];
 
     trait Examples: Serialize + DeserializeOwned + PartialEq + Debug + VariantNames {
         /// One per variant, in declaration order, `Unknown` left out.
@@ -111,10 +126,14 @@ mod tests {
 
     /// One entry per wire type feeds both its round-trip test and the schema
     /// snapshot, so a type cannot be in one and missing from the other.
+    /// `catalog_lists_every_wire_type` fails on a serde type left out. A
+    /// struct lists one full example, then a minimal one (every `Option`
+    /// `None`, every serde default at its default) if it has such a field,
+    /// so the snapshot shows how an absent field is written.
     macro_rules! catalog {
         (
             enums { $($enum_ty:ident as $name:tt => [$($example:expr),+ $(,)?]),+ $(,)? }
-            structs { $($struct_ty:ident => $value:expr),+ $(,)? }
+            structs { $($struct_ty:ident => [$($value:expr),+ $(,)?]),+ $(,)? }
         ) => {
             $(impl Examples for $enum_ty {
                 fn examples() -> Vec<Self> {
@@ -133,7 +152,7 @@ mod tests {
 
             fn catalog() -> BTreeMap<&'static str, Vec<Value>> {
                 let enums = [$((stringify!($enum_ty), encoded::<$enum_ty>())),+];
-                let structs = [$((stringify!($struct_ty), vec![round_trip(&$value)])),+];
+                let structs = [$((stringify!($struct_ty), vec![$(round_trip::<$struct_ty>(&$value)),+])),+];
                 enums.into_iter().chain(structs).collect()
             }
         };
@@ -252,10 +271,7 @@ mod tests {
 
     fn styled_line() -> StyledLine {
         StyledLine {
-            spans: vec![StyledSpan {
-                text: TEXT.into(),
-                style: SpanStyle::Named { name: STYLE.into() },
-            }],
+            spans: vec![styled_span()],
         }
     }
 
@@ -264,7 +280,7 @@ mod tests {
             width: FloatSize::Percent { n: 60 },
             height: FloatSize::Cells { n: 10 },
             row: Some(-1),
-            col: None,
+            col: Some(2),
             anchor: FloatAnchor::InputCaret,
             border: FloatBorder::Rounded,
             title: TEXT.into(),
@@ -345,6 +361,300 @@ mod tests {
         }
     }
 
+    fn file_context() -> FileContext {
+        FileContext {
+            path: PATH.into(),
+            old_text: Some(TEXT.into()),
+        }
+    }
+
+    fn permission_ask() -> PermissionAsk {
+        PermissionAsk {
+            tool_call: call(),
+            tool: TOOL.into(),
+            raw_input: json!({ "command": TEXT }),
+            scopes: vec![TEXT.into()],
+            reason: Some(TEXT.into()),
+            origin: Some(origin()),
+            file_context: Some(file_context()),
+            project_answers: ProjectAnswers::SessionUntilTrusted,
+        }
+    }
+
+    fn question_option() -> QuestionOption {
+        QuestionOption {
+            label: TEXT.into(),
+            description: TEXT.into(),
+        }
+    }
+
+    fn question() -> Question {
+        Question {
+            question: TEXT.into(),
+            header: TEXT.into(),
+            options: vec![question_option()],
+            multi_select: true,
+        }
+    }
+
+    fn sequenced() -> Sequenced {
+        Sequenced {
+            seq: Seq(7),
+            origin: Some(origin()),
+            by: Some(subscription()),
+            event: SessionEvent::ReplayComplete,
+        }
+    }
+
+    fn tool_part() -> ToolPart {
+        ToolPart {
+            id: ITEM.into(),
+            name: TEXT.into(),
+            tool: TOOL.into(),
+            status: ToolStatus::Done,
+        }
+    }
+
+    fn tool_output() -> ToolOutput {
+        ToolOutput {
+            text: TEXT.into(),
+            content: Some(ToolContent::Diff {
+                path: PATH.into(),
+                old_text: None,
+                new_text: TEXT.into(),
+                summary: TEXT.into(),
+            }),
+        }
+    }
+
+    fn tool_call() -> ToolCall {
+        ToolCall {
+            id: call(),
+            tool: TOOL.into(),
+            status: ToolStatus::Done,
+            summary: Some(TEXT.into()),
+            raw_input: Some(json!({ "command": TEXT })),
+            annotation: Some(TEXT.into()),
+            allowed_by: Some(PLUGIN.into()),
+            written_path: Some(PATH.into()),
+            backgrounded: true,
+            parts: vec![tool_part()],
+            output: Some(tool_output()),
+        }
+    }
+
+    fn grep_line() -> GrepLine {
+        GrepLine {
+            line: 3,
+            text: TEXT.into(),
+            is_match: true,
+            cut: false,
+        }
+    }
+
+    fn grep_file() -> GrepFile {
+        GrepFile {
+            path: PATH.into(),
+            groups: vec![vec![grep_line()]],
+        }
+    }
+
+    fn background_task() -> BackgroundTask {
+        BackgroundTask {
+            call: call(),
+            tool: TOOL.into(),
+            name: TEXT.into(),
+            status: ToolStatus::Running,
+            started_at: 1_700_000_000_000,
+        }
+    }
+
+    fn queue_item() -> QueueItem {
+        QueueItem {
+            id: item(),
+            by: Some(subscription()),
+            work: QueuedWork::Prompt {
+                input: input(),
+                mode: Mode::Build,
+                workflow: false,
+                command: None,
+            },
+            steer: true,
+        }
+    }
+
+    fn session_config() -> SessionConfig {
+        SessionConfig {
+            model: MODEL.into(),
+            mode: Mode::Plan {
+                path: Some(PATH.into()),
+            },
+            thinking: Some(THINKING.into()),
+            fast: false,
+            yolo: true,
+            workflow: true,
+            context_window: Some(100_000),
+        }
+    }
+
+    fn command_info() -> CommandInfo {
+        CommandInfo {
+            name: COMMAND.into(),
+            description: TEXT.into(),
+            hint: Some(TEXT.into()),
+            plugin: Some(PLUGIN.into()),
+            max_args: Some(1),
+        }
+    }
+
+    fn hint() -> Hint {
+        Hint {
+            plugin: PLUGIN.into(),
+            session: Some(session()),
+            keys: vec![key_hint()],
+        }
+    }
+
+    fn segment() -> Segment {
+        Segment {
+            plugin: PLUGIN.into(),
+            id: TEXT.into(),
+            session: Some(session()),
+            text: TEXT.into(),
+            style: STYLE.into(),
+        }
+    }
+
+    fn mcp_server() -> McpServer {
+        McpServer {
+            name: PLUGIN.into(),
+            status: McpStatus::Connected { tools: 3 },
+        }
+    }
+
+    fn attached_client() -> AttachedClient {
+        AttachedClient {
+            subscription: subscription(),
+            subscriber: subscriber(),
+        }
+    }
+
+    fn subagent_options() -> SubagentOptions {
+        SubagentOptions {
+            thinking: THINKING.into(),
+            fast: true,
+        }
+    }
+
+    fn subagent_end() -> SubagentEnd {
+        SubagentEnd {
+            status: SubagentStatus::Done,
+            summary: Some(TEXT.into()),
+        }
+    }
+
+    fn failure() -> Failure {
+        Failure {
+            message: TEXT.into(),
+            auth: true,
+        }
+    }
+
+    fn login_provider() -> LoginProvider {
+        LoginProvider {
+            id: LOGIN_PROVIDER.into(),
+            name: LOGIN_NAME.into(),
+        }
+    }
+
+    fn login_page() -> LoginPage {
+        LoginPage {
+            url: URL.into(),
+            code: Some(TEXT.into()),
+            paste: true,
+        }
+    }
+
+    fn resume_point() -> ResumePoint {
+        ResumePoint {
+            epoch: LogEpoch(EPOCH.into()),
+            seq: Seq(7),
+        }
+    }
+
+    fn subscribe_request() -> SubscribeRequest {
+        SubscribeRequest {
+            session: session(),
+            subscriber: subscriber(),
+            resume: Some(resume_point()),
+            rebind: Some(subscription()),
+        }
+    }
+
+    fn host_info() -> HostInfo {
+        HostInfo {
+            version: CLIENT_VERSION.into(),
+            features: BTreeMap::from([(FEATURE.into(), 1)]),
+            logins: vec![login_provider()],
+        }
+    }
+
+    fn session_info() -> SessionInfo {
+        SessionInfo {
+            id: session(),
+            cwd: CWD.into(),
+            history_cwd: Some(PATH.into()),
+            host: host_info(),
+        }
+    }
+
+    fn list_filter() -> ListFilter {
+        ListFilter {
+            cwd: Some(CWD.into()),
+            live_only: true,
+        }
+    }
+
+    fn session_summary() -> SessionSummary {
+        SessionSummary {
+            id: session(),
+            cwd: CWD.into(),
+            title: Some(TEXT.into()),
+            updated_at: Some(1_700_000_000_000),
+            state: Some(LiveState::Unreachable),
+            needs_input: true,
+        }
+    }
+
+    fn styled_span() -> StyledSpan {
+        StyledSpan {
+            text: TEXT.into(),
+            style: SpanStyle::Named { name: STYLE.into() },
+        }
+    }
+
+    fn float_patch() -> FloatPatch {
+        FloatPatch {
+            width: Some(FloatSize::Cells { n: 40 }),
+            height: Some(FloatSize::Percent { n: 50 }),
+            row: Some(1),
+            col: Some(2),
+            anchor: Some(FloatAnchor::Nw),
+            border: Some(FloatBorder::Single),
+            title: Some(TEXT.into()),
+            title_pos: Some(TitlePos::Left),
+            footer: Some(vec![key_hint()]),
+            zindex: Some(60),
+            cursor_line: Some(false),
+            reserved_top: Some(2),
+            reserved_bottom: Some(1),
+            split: Some(FloatSplit::Below),
+            order: Some(10),
+            visible: Some(false),
+            needs_input: Some(true),
+        }
+    }
+
     catalog! {
         enums {
             OpenSession as "open_session" => [
@@ -422,25 +732,8 @@ mod tests {
             ],
             QuestionMode as "question_mode" => [QuestionMode::Excluded, QuestionMode::Ask],
             Ask as "ask" => [
-                Ask::Permission(Box::new(PermissionAsk {
-                    tool_call: call(),
-                    tool: TOOL.into(),
-                    raw_input: json!({ "command": TEXT }),
-                    scopes: vec![TEXT.into()],
-                    reason: Some(TEXT.into()),
-                    origin: Some(origin()),
-                    file_context: Some(FileContext { path: PATH.into(), old_text: Some(TEXT.into()) }),
-                    project_answers: ProjectAnswers::SessionUntilTrusted,
-                })),
-                Ask::Question {
-                    questions: vec![Question {
-                        question: TEXT.into(),
-                        header: TEXT.into(),
-                        options: vec![QuestionOption { label: TEXT.into(), description: TEXT.into() }],
-                        multi_select: true,
-                    }],
-                    tool_call: Some(call()),
-                },
+                Ask::Permission(Box::new(permission_ask())),
+                Ask::Question { questions: vec![question()], tool_call: Some(call()) },
                 Ask::Auth { provider: MODEL.into(), url: PATH.into(), code: Some(TEXT.into()) },
                 Ask::Trust { path: CWD.into(), present: vec![GATED_FILE.into()], added: Vec::new() },
                 Ask::Plugin { plugin: PLUGIN.into(), payload: json!({ "text": TEXT }) },
@@ -601,34 +894,7 @@ mod tests {
                 },
                 SessionEvent::MessageChunk { message: message(), kind: ChunkKind::Text, delta: TEXT.into() },
                 SessionEvent::MessageCommitted(committed()),
-                SessionEvent::ToolCall {
-                    call: ToolCall {
-                        id: call(),
-                        tool: TOOL.into(),
-                        status: ToolStatus::Done,
-                        summary: Some(TEXT.into()),
-                        raw_input: Some(json!({ "command": TEXT })),
-                        annotation: Some(TEXT.into()),
-                        allowed_by: Some(PLUGIN.into()),
-                        written_path: Some(PATH.into()),
-                        backgrounded: true,
-                        parts: vec![ToolPart {
-                            id: ITEM.into(),
-                            name: TEXT.into(),
-                            tool: TOOL.into(),
-                            status: ToolStatus::Done,
-                        }],
-                        output: Some(ToolOutput {
-                            text: TEXT.into(),
-                            content: Some(ToolContent::Diff {
-                                path: PATH.into(),
-                                old_text: None,
-                                new_text: TEXT.into(),
-                                summary: TEXT.into(),
-                            }),
-                        }),
-                    },
-                },
+                SessionEvent::ToolCall { call: tool_call() },
                 SessionEvent::ToolBody { call: call(), body: ToolBodyPatch::Replace { head: 1, lines: vec![styled_line()] } },
                 SessionEvent::ToolMovable { call: call(), movable: true },
                 SessionEvent::Ask {
@@ -645,23 +911,8 @@ mod tests {
                     end: Some(TaskEnd::Finished),
                 },
                 SessionEvent::PromptProgress { processed: 10, total: 20, cache: 5 },
-                SessionEvent::Background {
-                    tasks: vec![BackgroundTask {
-                        call: call(),
-                        tool: TOOL.into(),
-                        name: TEXT.into(),
-                        status: ToolStatus::Running,
-                        started_at: 1_700_000_000_000,
-                    }],
-                },
-                SessionEvent::Queue {
-                    items: vec![QueueItem {
-                        id: item(),
-                        by: Some(subscription()),
-                        work: QueuedWork::Prompt { input: input(), mode: Mode::Build, workflow: false, command: None },
-                        steer: false,
-                    }],
-                },
+                SessionEvent::Background { tasks: vec![background_task()] },
+                SessionEvent::Queue { items: vec![queue_item()] },
                 SessionEvent::ItemDropped { item: item(), reason: DropReason::Cancelled },
                 SessionEvent::Usage {
                     message: message(),
@@ -674,17 +925,7 @@ mod tests {
                 },
                 SessionEvent::Notice { text: TEXT.into() },
                 SessionEvent::Plan { entries: vec![plan_entry()] },
-                SessionEvent::Config {
-                    config: SessionConfig {
-                        model: MODEL.into(),
-                        mode: Mode::Plan { path: Some(PATH.into()) },
-                        thinking: Some(THINKING.into()),
-                        fast: false,
-                        yolo: true,
-                        workflow: true,
-                        context_window: Some(100_000),
-                    },
-                },
+                SessionEvent::Config { config: session_config() },
                 SessionEvent::Commands {
                     commands: vec![
                         CommandInfo { name: TOOL.into(), description: TEXT.into(), hint: Some(TEXT.into()), ..CommandInfo::default() },
@@ -698,25 +939,12 @@ mod tests {
                     ],
                 },
                 SessionEvent::Keymaps { keymaps: vec![keymap()] },
-                SessionEvent::Hints {
-                    hints: vec![Hint { plugin: PLUGIN.into(), session: Some(session()), keys: vec![key_hint()] }],
-                    segments: vec![Segment {
-                        plugin: PLUGIN.into(),
-                        id: TEXT.into(),
-                        session: None,
-                        text: TEXT.into(),
-                        style: STYLE.into(),
-                    }],
-                },
+                SessionEvent::Hints { hints: vec![hint()], segments: vec![segment()] },
                 SessionEvent::Title { title: TEXT.into() },
                 SessionEvent::Draft { text: TEXT.into() },
-                SessionEvent::Mcp {
-                    servers: vec![McpServer { name: PLUGIN.into(), status: McpStatus::Connected { tools: 3 } }],
-                },
+                SessionEvent::Mcp { servers: vec![mcp_server()] },
                 SessionEvent::Btw { id: btw_id(), update: BtwUpdate::Done },
-                SessionEvent::Clients {
-                    clients: vec![AttachedClient { subscription: subscription(), subscriber: subscriber() }],
-                },
+                SessionEvent::Clients { clients: vec![attached_client()] },
                 SessionEvent::Models { models: vec![ModelInfo { spec: MODEL.into() }] },
                 SessionEvent::Tools { tools: vec![ToolInfo { name: TOOL.into() }] },
                 SessionEvent::Subagent {
@@ -725,17 +953,17 @@ mod tests {
                     prompt: Some(TEXT.into()),
                     model: Some(MODEL.into()),
                     parent_call: Some(call()),
-                    options: Some(SubagentOptions { thinking: THINKING.into(), fast: true }),
+                    options: Some(subagent_options()),
                     started_at: 1_700_000_000_000,
                     context_tokens: Some(1000),
-                    ended: Some(SubagentEnd { status: SubagentStatus::Done, summary: Some(TEXT.into()) }),
+                    ended: Some(subagent_end()),
                 },
                 SessionEvent::Compaction { stage: CompactionStage::Started { auto: true } },
                 SessionEvent::HistoryReset { keep_through: Some(message()), messages: vec![committed()] },
                 SessionEvent::ReplayComplete,
                 SessionEvent::SessionEnded {
                     reason: EndReason::Failed,
-                    failure: Some(Failure { message: TEXT.into(), auth: true }),
+                    failure: Some(failure()),
                     totals: totals(),
                 },
                 SessionEvent::Ui { request: UiRequest::Flash { text: TEXT.into() } },
@@ -782,12 +1010,7 @@ mod tests {
                 },
                 ToolContent::WriteCode { path: PATH.into(), byte_count: 5, lines: vec![TEXT.into()] },
                 ToolContent::TodoList { entries: vec![plan_entry()] },
-                ToolContent::GrepResult {
-                    files: vec![GrepFile {
-                        path: PATH.into(),
-                        groups: vec![vec![GrepLine { line: 3, text: TEXT.into(), is_match: true, cut: false }]],
-                    }],
-                },
+                ToolContent::GrepResult { files: vec![grep_file()] },
                 ToolContent::Image { image: image() },
                 ToolContent::Markdown,
                 ToolContent::Instructions { files: vec![instruction_file()] },
@@ -866,42 +1089,102 @@ mod tests {
             ],
         }
         structs {
-            Sequenced => Sequenced {
-                seq: Seq(7),
-                origin: Some(origin()),
-                by: Some(subscription()),
-                event: SessionEvent::ReplayComplete,
-            },
-            Subscriber => subscriber(),
-            StartConfig => start_config(),
-            SessionInfo => SessionInfo {
-                id: session(),
-                cwd: CWD.into(),
-                history_cwd: Some(PATH.into()),
-                host: HostInfo {
-                    version: CLIENT_VERSION.into(),
-                    features: BTreeMap::from([(FEATURE.into(), 1)]),
-                    logins: vec![LoginProvider { id: LOGIN_PROVIDER.into(), name: LOGIN_NAME.into() }],
+            PermissionAsk => [
+                permission_ask(),
+                PermissionAsk { reason: None, origin: None, file_context: None, ..permission_ask() },
+            ],
+            FileContext => [file_context(), FileContext { old_text: None, ..file_context() }],
+            Question => [question()],
+            QuestionOption => [question_option()],
+            AskKinds => [ask_kinds(), AskKinds::default()],
+            PromptInput => [input(), PromptInput { images: Vec::new(), ..input() }],
+            Image => [image()],
+            Cursor => [cursor()],
+            Sequenced => [sequenced(), Sequenced { origin: None, by: None, ..sequenced() }],
+            Origin => [origin()],
+            CommittedMessage => [committed()],
+            ToolCall => [
+                tool_call(),
+                ToolCall {
+                    summary: None,
+                    raw_input: None,
+                    annotation: None,
+                    allowed_by: None,
+                    written_path: None,
+                    output: None,
+                    ..tool_call()
                 },
-            },
-            LoginRequest => LoginRequest { provider: LOGIN_PROVIDER.into() },
-            LoginPage => LoginPage { url: URL.into(), code: Some(TEXT.into()), paste: true },
-            SubscribeRequest => SubscribeRequest {
-                session: session(),
-                subscriber: subscriber(),
-                resume: Some(ResumePoint { epoch: LogEpoch(EPOCH.into()), seq: Seq(7) }),
-                rebind: Some(subscription()),
-            },
-            ListFilter => ListFilter { cwd: Some(CWD.into()), live_only: true },
-            Viewport => Viewport { scroll_top: 10, line_count: 200, height: 40, auto_scroll: false },
-            SessionSummary => SessionSummary {
-                id: session(),
-                cwd: CWD.into(),
-                title: Some(TEXT.into()),
-                updated_at: Some(1_700_000_000_000),
-                state: Some(LiveState::Unreachable),
-                needs_input: true,
-            },
+            ],
+            ToolOutput => [tool_output(), ToolOutput { content: None, ..tool_output() }],
+            InstructionFile => [instruction_file()],
+            GrepFile => [grep_file()],
+            GrepLine => [grep_line()],
+            ToolPart => [tool_part()],
+            BackgroundTask => [background_task()],
+            QueueItem => [queue_item(), QueueItem { by: None, steer: false, ..queue_item() }],
+            PlanEntry => [plan_entry()],
+            SessionConfig => [
+                session_config(),
+                SessionConfig { thinking: None, context_window: None, ..session_config() },
+            ],
+            AttachedClient => [attached_client()],
+            ModelInfo => [ModelInfo { spec: MODEL.into() }],
+            ToolInfo => [ToolInfo { name: TOOL.into() }],
+            CommandInfo => [
+                command_info(),
+                CommandInfo { hint: None, plugin: None, max_args: None, ..command_info() },
+            ],
+            McpServer => [mcp_server()],
+            SubagentOptions => [subagent_options()],
+            SubagentEnd => [subagent_end(), SubagentEnd { summary: None, ..subagent_end() }],
+            Failure => [failure()],
+            LoginProvider => [login_provider()],
+            LoginRequest => [LoginRequest { provider: LOGIN_PROVIDER.into() }],
+            LoginPage => [login_page(), LoginPage { code: None, ..login_page() }],
+            StartConfig => [start_config(), StartConfig::default()],
+            NameValue => [name_value(KEY)],
+            SubscribeRequest => [
+                subscribe_request(),
+                SubscribeRequest { resume: None, rebind: None, ..subscribe_request() },
+            ],
+            ResumePoint => [resume_point()],
+            SessionInfo => [session_info(), SessionInfo { history_cwd: None, ..session_info() }],
+            HostInfo => [host_info(), HostInfo { logins: Vec::new(), ..host_info() }],
+            ListFilter => [list_filter(), ListFilter { cwd: None, ..list_filter() }],
+            SessionSummary => [
+                session_summary(),
+                SessionSummary { title: None, updated_at: None, state: None, ..session_summary() },
+            ],
+            SessionTotals => [totals(), SessionTotals { cost: None, list_cost: None, ..totals() }],
+            TokenUsage => [totals().usage],
+            Subscriber => [subscriber()],
+            ClientInfo => [subscriber().client],
+            Policy => [policy()],
+            ExcludedTools => [policy().tools],
+            UiCallId => [UiCallId(2)],
+            UiSupport => [subscriber().ui, UiSupport::default()],
+            FloatOptions => [float_options(), FloatOptions { row: None, col: None, ..float_options() }],
+            FloatPatch => [float_patch(), FloatPatch::default()],
+            KeyHint => [key_hint()],
+            StyledLine => [styled_line()],
+            StyledSpan => [styled_span()],
+            Hint => [hint(), Hint { session: None, ..hint() }],
+            Segment => [segment(), Segment { session: None, ..segment() }],
+            Keymap => [keymap(), Keymap { buf: None, ..keymap() }],
+            Viewport => [Viewport { scroll_top: 10, line_count: 200, height: 40, auto_scroll: false }],
+            SessionId => [session()],
+            MessageId => [message()],
+            RunId => [run()],
+            ToolCallId => [call()],
+            QueueItemId => [item()],
+            AskId => [ask_id()],
+            BufId => [BufId(1)],
+            WinId => [WinId(3)],
+            BtwId => [btw_id()],
+            CommandKey => [CommandKey(ITEM.into())],
+            Seq => [Seq(7)],
+            LogEpoch => [LogEpoch(EPOCH.into())],
+            SubscriptionId => [subscription()],
         }
     }
 
@@ -939,6 +1222,135 @@ mod tests {
             assert_eq!(decoded, T::unknown(raw.clone()));
             assert_eq!(serde_json::to_value(&decoded).unwrap(), raw);
         }
+    }
+
+    /// The serde types the crate's source declares, each with the examples it
+    /// needs: `None` for an enum, which `wire_round_trip` holds to one per
+    /// variant, and for a struct one, plus a minimal one if a field is
+    /// optional. Read from the source, so no list of them can go stale.
+    fn declared_wire_types() -> BTreeMap<String, Option<usize>> {
+        let mut types = BTreeMap::new();
+        let mut dirs = vec![PathBuf::from(SOURCE_DIR)];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == SOURCE_EXTENSION) {
+                    scan_wire_types(&fs::read_to_string(path).unwrap(), &mut types);
+                }
+            }
+        }
+        types
+    }
+
+    /// A type a `macro_rules!` declares at `$name` is named by each call of
+    /// that macro, like the ids of `id!`.
+    fn scan_wire_types(source: &str, types: &mut BTreeMap<String, Option<usize>>) {
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let mut type_macros = Vec::new();
+        let mut current_macro = "";
+        let mut attributes = String::new();
+        let mut open_brackets = 0;
+        for (at, line) in lines.iter().enumerate() {
+            if let Some(rest) = line.strip_prefix(MACRO_DEFINITION) {
+                current_macro = ident(rest);
+            }
+            if open_brackets > 0 || line.starts_with(ATTRIBUTE) {
+                open_brackets += line.matches('[').count();
+                open_brackets -= line.matches(']').count();
+                attributes.push_str(line);
+                continue;
+            }
+            if line.is_empty() || line.starts_with(COMMENT) {
+                continue;
+            }
+            let derives_serde = SERDE_DERIVES
+                .iter()
+                .any(|derive| attributes.contains(derive));
+            if let Some((kind, name)) = declared_item(line)
+                && derives_serde
+            {
+                let examples = (kind == STRUCT).then(|| {
+                    let body_len = lines[at..].iter().position(|body_line| *body_line == "}");
+                    let end = if line.ends_with('{') {
+                        body_len.map_or(at, |len| at + len)
+                    } else {
+                        at
+                    };
+                    let optional = lines[at..=end]
+                        .iter()
+                        .filter(|body_line| !body_line.starts_with(COMMENT))
+                        .chain([&attributes.as_str()])
+                        .any(|text| {
+                            OPTIONAL_FIELD_MARKERS
+                                .iter()
+                                .any(|marker| text.contains(marker))
+                        });
+                    1 + usize::from(optional)
+                });
+                if name.starts_with(MACRO_VARIABLE) {
+                    type_macros.push((current_macro, examples));
+                } else {
+                    types.insert(name.to_owned(), examples);
+                }
+            } else if line.starts_with(IMPL)
+                && let Some((_, rest)) = SERDE_IMPLS
+                    .iter()
+                    .find_map(|serde_impl| line.split_once(serde_impl))
+                && !rest.starts_with(MACRO_VARIABLE)
+            {
+                types.entry(ident(rest).to_owned()).or_insert(None);
+            }
+            attributes.clear();
+        }
+        for (macro_name, examples) in type_macros {
+            let call = format!("{macro_name}!");
+            for (at, line) in lines.iter().enumerate() {
+                let Some(arguments) = line.strip_prefix(&call) else {
+                    continue;
+                };
+                let name = [arguments.trim_start_matches(['(', '{', '['])]
+                    .into_iter()
+                    .chain(lines[at + 1..].iter().copied())
+                    .find(|argument| !argument.is_empty() && !argument.starts_with(COMMENT))
+                    .map(ident)
+                    .unwrap();
+                types.insert(name.to_owned(), examples);
+            }
+        }
+    }
+
+    fn declared_item(line: &str) -> Option<(&str, &str)> {
+        let mut words = line
+            .split_whitespace()
+            .skip_while(|word| word.starts_with(VISIBILITY));
+        let kind = words.next().filter(|kind| [STRUCT, ENUM].contains(kind))?;
+        Some((kind, ident(words.next()?)))
+    }
+
+    fn ident(text: &str) -> &str {
+        let text = text.trim_start();
+        let end = text
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == MACRO_VARIABLE))
+            .unwrap_or(text.len());
+        &text[..end]
+    }
+
+    #[test]
+    fn catalog_lists_every_wire_type() {
+        let listed: BTreeMap<String, usize> = catalog()
+            .into_iter()
+            .map(|(name, examples)| (name.to_owned(), examples.len()))
+            .collect();
+        let declared: BTreeMap<String, usize> = declared_wire_types()
+            .into_iter()
+            .map(|(name, examples)| {
+                let examples = examples.or_else(|| listed.get(&name).copied());
+                (name, examples.unwrap_or_default())
+            })
+            .collect();
+        assert_eq!(listed, declared);
     }
 
     #[test]

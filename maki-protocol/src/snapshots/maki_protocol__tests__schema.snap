@@ -131,6 +131,25 @@ expression: catalog()
       "type": "dismissed"
     }
   ],
+  "AskId": [
+    "a-1"
+  ],
+  "AskKinds": [
+    {
+      "auth": false,
+      "permission": true,
+      "plugin": false,
+      "question": true,
+      "trust": true
+    },
+    {
+      "auth": false,
+      "permission": false,
+      "plugin": false,
+      "question": false,
+      "trust": false
+    }
+  ],
   "AskResolver": [
     {
       "type": "answered"
@@ -140,6 +159,30 @@ expression: catalog()
     },
     {
       "type": "withdrawn"
+    }
+  ],
+  "AttachedClient": [
+    {
+      "subscriber": {
+        "asks": {
+          "auth": false,
+          "permission": true,
+          "plugin": false,
+          "question": true,
+          "trust": true
+        },
+        "attendance": "auto_allow",
+        "client": {
+          "kind": "acp",
+          "name": "maki",
+          "version": "0.8.0"
+        },
+        "ui": {
+          "calls": true,
+          "floats": true
+        }
+      },
+      "subscription": "s-1"
     }
   ],
   "Attendance": [
@@ -159,6 +202,18 @@ expression: catalog()
       "wait_ms": 60000
     }
   ],
+  "BackgroundTask": [
+    {
+      "call": "toolu_01",
+      "name": "hello",
+      "started_at": 1700000000000,
+      "status": "running",
+      "tool": "bash"
+    }
+  ],
+  "BtwId": [
+    "b-1"
+  ],
   "BtwUpdate": [
     {
       "question": "hello",
@@ -176,6 +231,9 @@ expression: catalog()
       "message": "hello",
       "type": "failed"
     }
+  ],
+  "BufId": [
+    1
   ],
   "CancelTarget": [
     {
@@ -206,6 +264,13 @@ expression: catalog()
     "text",
     "thinking",
     "progress"
+  ],
+  "ClientInfo": [
+    {
+      "kind": "acp",
+      "name": "maki",
+      "version": "0.8.0"
+    }
   ],
   "ClientKind": [
     "tui",
@@ -351,6 +416,37 @@ expression: catalog()
       "type": "queued"
     }
   ],
+  "CommandInfo": [
+    {
+      "description": "hello",
+      "hint": "hello",
+      "max_args": 1,
+      "name": "notify",
+      "plugin": "notify"
+    },
+    {
+      "description": "hello",
+      "hint": null,
+      "name": "notify"
+    }
+  ],
+  "CommandKey": [
+    "q-1"
+  ],
+  "CommittedMessage": [
+    {
+      "id": "m-1",
+      "message": {
+        "content": [
+          {
+            "text": "hello",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    }
+  ],
   "CompactionStage": [
     {
       "auto": false,
@@ -398,6 +494,12 @@ expression: catalog()
       "type": "context_window"
     }
   ],
+  "Cursor": [
+    {
+      "message": "m-1",
+      "side": "before"
+    }
+  ],
   "CursorSide": [
     "before",
     "after"
@@ -434,6 +536,27 @@ expression: catalog()
     "replaced",
     "failed"
   ],
+  "ExcludedTools": [
+    [
+      "bash"
+    ]
+  ],
+  "Failure": [
+    {
+      "auth": true,
+      "message": "hello"
+    }
+  ],
+  "FileContext": [
+    {
+      "old_text": "hello",
+      "path": "/work/src/main.rs"
+    },
+    {
+      "old_text": null,
+      "path": "/work/src/main.rs"
+    }
+  ],
   "FloatAnchor": [
     "nw",
     "ne",
@@ -446,6 +569,109 @@ expression: catalog()
     "single",
     "double",
     "rounded"
+  ],
+  "FloatOptions": [
+    {
+      "anchor": "input_caret",
+      "border": "rounded",
+      "col": 2,
+      "cursor_line": true,
+      "footer": [
+        {
+          "key": "<C-n>",
+          "label": "hello"
+        }
+      ],
+      "height": {
+        "n": 10,
+        "type": "cells"
+      },
+      "keys": [
+        "<C-n>"
+      ],
+      "needs_input": false,
+      "order": 50,
+      "reserved_bottom": 0,
+      "reserved_top": 1,
+      "row": -1,
+      "split": "panel",
+      "stack": true,
+      "title": "hello",
+      "title_pos": "center",
+      "visible": true,
+      "width": {
+        "n": 60,
+        "type": "percent"
+      },
+      "zindex": 50
+    },
+    {
+      "anchor": "input_caret",
+      "border": "rounded",
+      "col": null,
+      "cursor_line": true,
+      "footer": [
+        {
+          "key": "<C-n>",
+          "label": "hello"
+        }
+      ],
+      "height": {
+        "n": 10,
+        "type": "cells"
+      },
+      "keys": [
+        "<C-n>"
+      ],
+      "needs_input": false,
+      "order": 50,
+      "reserved_bottom": 0,
+      "reserved_top": 1,
+      "row": null,
+      "split": "panel",
+      "stack": true,
+      "title": "hello",
+      "title_pos": "center",
+      "visible": true,
+      "width": {
+        "n": 60,
+        "type": "percent"
+      },
+      "zindex": 50
+    }
+  ],
+  "FloatPatch": [
+    {
+      "anchor": "nw",
+      "border": "single",
+      "col": 2,
+      "cursor_line": false,
+      "footer": [
+        {
+          "key": "<C-n>",
+          "label": "hello"
+        }
+      ],
+      "height": {
+        "n": 50,
+        "type": "percent"
+      },
+      "needs_input": true,
+      "order": 10,
+      "reserved_bottom": 1,
+      "reserved_top": 2,
+      "row": 1,
+      "split": "below",
+      "title": "hello",
+      "title_pos": "left",
+      "visible": false,
+      "width": {
+        "n": 40,
+        "type": "cells"
+      },
+      "zindex": 60
+    },
+    {}
   ],
   "FloatSize": [
     {
@@ -465,15 +691,120 @@ expression: catalog()
     "right",
     "panel"
   ],
+  "GrepFile": [
+    {
+      "groups": [
+        [
+          {
+            "cut": false,
+            "is_match": true,
+            "line": 3,
+            "text": "hello"
+          }
+        ]
+      ],
+      "path": "/work/src/main.rs"
+    }
+  ],
+  "GrepLine": [
+    {
+      "cut": false,
+      "is_match": true,
+      "line": 3,
+      "text": "hello"
+    }
+  ],
+  "Hint": [
+    {
+      "keys": [
+        {
+          "key": "<C-n>",
+          "label": "hello"
+        }
+      ],
+      "plugin": "notify",
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev"
+    },
+    {
+      "keys": [
+        {
+          "key": "<C-n>",
+          "label": "hello"
+        }
+      ],
+      "plugin": "notify",
+      "session": null
+    }
+  ],
+  "HostInfo": [
+    {
+      "features": {
+        "steer": 1
+      },
+      "logins": [
+        {
+          "id": "openai",
+          "name": "OpenAI"
+        }
+      ],
+      "version": "0.8.0"
+    },
+    {
+      "features": {
+        "steer": 1
+      },
+      "version": "0.8.0"
+    }
+  ],
+  "Image": [
+    {
+      "data": "iVBORw0KGgo=",
+      "media_type": "image/png"
+    }
+  ],
   "ImageMediaType": [
     "image/png",
     "image/jpeg",
     "image/gif",
     "image/webp"
   ],
+  "InstructionFile": [
+    {
+      "content": "hello",
+      "path": "/work/src/main.rs"
+    }
+  ],
+  "KeyHint": [
+    {
+      "key": "<C-n>",
+      "label": "hello"
+    }
+  ],
+  "Keymap": [
+    {
+      "buf": 1,
+      "desc": "hello",
+      "id": 4,
+      "key": "<C-n>",
+      "mode": "n",
+      "plugin": "notify"
+    },
+    {
+      "buf": null,
+      "desc": "hello",
+      "id": 4,
+      "key": "<C-n>",
+      "mode": "n",
+      "plugin": "notify"
+    }
+  ],
   "ListFilter": [
     {
       "cwd": "/work",
+      "live_only": true
+    },
+    {
+      "cwd": null,
       "live_only": true
     }
   ],
@@ -483,16 +814,39 @@ expression: catalog()
     "requires_action",
     "unreachable"
   ],
+  "LogEpoch": [
+    "e-1"
+  ],
   "LoginPage": [
     {
       "code": "hello",
       "paste": true,
       "url": "https://mcp.example.com"
+    },
+    {
+      "code": null,
+      "paste": true,
+      "url": "https://mcp.example.com"
+    }
+  ],
+  "LoginProvider": [
+    {
+      "id": "openai",
+      "name": "OpenAI"
     }
   ],
   "LoginRequest": [
     {
       "provider": "openai"
+    }
+  ],
+  "McpServer": [
+    {
+      "name": "notify",
+      "status": {
+        "tools": 3,
+        "type": "connected"
+      }
     }
   ],
   "McpServerConfig": [
@@ -544,6 +898,9 @@ expression: catalog()
       "type": "disabled"
     }
   ],
+  "MessageId": [
+    "m-1"
+  ],
   "Mode": [
     {
       "type": "build"
@@ -551,6 +908,17 @@ expression: catalog()
     {
       "path": "/work/src/main.rs",
       "type": "plan"
+    }
+  ],
+  "ModelInfo": [
+    {
+      "spec": "anthropic/claude-sonnet-4-5"
+    }
+  ],
+  "NameValue": [
+    {
+      "name": "<C-n>",
+      "value": "hello"
     }
   ],
   "OpenSession": [
@@ -646,6 +1014,13 @@ expression: catalog()
       "type": "fork"
     }
   ],
+  "Origin": [
+    {
+      "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+      "depth": 1,
+      "parent_tool_call": "toolu_01"
+    }
+  ],
   "PermissionAnswer": [
     {
       "type": "allow_once"
@@ -673,6 +1048,50 @@ expression: catalog()
       "type": "deny_always_global"
     }
   ],
+  "PermissionAsk": [
+    {
+      "file_context": {
+        "old_text": "hello",
+        "path": "/work/src/main.rs"
+      },
+      "origin": {
+        "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+        "depth": 1,
+        "parent_tool_call": "toolu_01"
+      },
+      "project_answers": "session_until_trusted",
+      "raw_input": {
+        "command": "hello"
+      },
+      "reason": "hello",
+      "scopes": [
+        "hello"
+      ],
+      "tool": "bash",
+      "tool_call": "toolu_01"
+    },
+    {
+      "file_context": null,
+      "origin": null,
+      "project_answers": "session_until_trusted",
+      "raw_input": {
+        "command": "hello"
+      },
+      "reason": null,
+      "scopes": [
+        "hello"
+      ],
+      "tool": "bash",
+      "tool_call": "toolu_01"
+    }
+  ],
+  "PlanEntry": [
+    {
+      "content": "hello",
+      "priority": "high",
+      "status": "in_progress"
+    }
+  ],
   "PlanPriority": [
     "high",
     "medium",
@@ -684,14 +1103,104 @@ expression: catalog()
     "completed",
     "cancelled"
   ],
+  "Policy": [
+    {
+      "background": {
+        "type": "detached"
+      },
+      "questions": "ask",
+      "tools": [
+        "bash"
+      ]
+    }
+  ],
   "ProjectAnswers": [
     "saved",
     "session_until_trusted",
     "session_only"
   ],
+  "PromptInput": [
+    {
+      "images": [
+        {
+          "data": "iVBORw0KGgo=",
+          "media_type": "image/png"
+        }
+      ],
+      "text": "hello"
+    },
+    {
+      "text": "hello"
+    }
+  ],
+  "Question": [
+    {
+      "header": "hello",
+      "multi_select": true,
+      "options": [
+        {
+          "description": "hello",
+          "label": "hello"
+        }
+      ],
+      "question": "hello"
+    }
+  ],
   "QuestionMode": [
     "excluded",
     "ask"
+  ],
+  "QuestionOption": [
+    {
+      "description": "hello",
+      "label": "hello"
+    }
+  ],
+  "QueueItem": [
+    {
+      "by": "s-1",
+      "id": "q-1",
+      "steer": true,
+      "work": {
+        "input": {
+          "images": [
+            {
+              "data": "iVBORw0KGgo=",
+              "media_type": "image/png"
+            }
+          ],
+          "text": "hello"
+        },
+        "mode": {
+          "type": "build"
+        },
+        "type": "prompt",
+        "workflow": false
+      }
+    },
+    {
+      "by": null,
+      "id": "q-1",
+      "work": {
+        "input": {
+          "images": [
+            {
+              "data": "iVBORw0KGgo=",
+              "media_type": "image/png"
+            }
+          ],
+          "text": "hello"
+        },
+        "mode": {
+          "type": "build"
+        },
+        "type": "prompt",
+        "workflow": false
+      }
+    }
+  ],
+  "QueueItemId": [
+    "q-1"
   ],
   "QueuedWork": [
     {
@@ -732,6 +1241,12 @@ expression: catalog()
     "login_failed",
     "login_in_progress"
   ],
+  "ResumePoint": [
+    {
+      "epoch": "e-1",
+      "seq": 7
+    }
+  ],
   "RunCause": [
     {
       "items": [
@@ -747,6 +1262,9 @@ expression: catalog()
       "type": "wake"
     }
   ],
+  "RunId": [
+    "r-1"
+  ],
   "RunOutcome": [
     {
       "num_turns": 3,
@@ -758,6 +1276,25 @@ expression: catalog()
       "message": "hello",
       "type": "error"
     }
+  ],
+  "Segment": [
+    {
+      "id": "hello",
+      "plugin": "notify",
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "style": "keyword",
+      "text": "hello"
+    },
+    {
+      "id": "hello",
+      "plugin": "notify",
+      "session": null,
+      "style": "keyword",
+      "text": "hello"
+    }
+  ],
+  "Seq": [
+    7
   ],
   "Sequenced": [
     {
@@ -771,6 +1308,38 @@ expression: catalog()
         "parent_tool_call": "toolu_01"
       },
       "seq": 7
+    },
+    {
+      "event": {
+        "type": "replay_complete"
+      },
+      "seq": 7
+    }
+  ],
+  "SessionConfig": [
+    {
+      "context_window": 100000,
+      "fast": false,
+      "mode": {
+        "path": "/work/src/main.rs",
+        "type": "plan"
+      },
+      "model": "anthropic/claude-sonnet-4-5",
+      "thinking": "high",
+      "workflow": true,
+      "yolo": true
+    },
+    {
+      "context_window": null,
+      "fast": false,
+      "mode": {
+        "path": "/work/src/main.rs",
+        "type": "plan"
+      },
+      "model": "anthropic/claude-sonnet-4-5",
+      "thinking": null,
+      "workflow": true,
+      "yolo": true
     }
   ],
   "SessionEvent": [
@@ -943,6 +1512,7 @@ expression: catalog()
         {
           "by": "s-1",
           "id": "q-1",
+          "steer": true,
           "work": {
             "input": {
               "images": [
@@ -1074,7 +1644,7 @@ expression: catalog()
         {
           "id": "hello",
           "plugin": "notify",
-          "session": null,
+          "session": "3n1JkqdKt4wRBXkNUyC5Ev",
           "style": "keyword",
           "text": "hello"
         }
@@ -1227,10 +1797,29 @@ expression: catalog()
       "type": "ui"
     }
   ],
+  "SessionId": [
+    "3n1JkqdKt4wRBXkNUyC5Ev"
+  ],
   "SessionInfo": [
     {
       "cwd": "/work",
       "history_cwd": "/work/src/main.rs",
+      "host": {
+        "features": {
+          "steer": 1
+        },
+        "logins": [
+          {
+            "id": "openai",
+            "name": "OpenAI"
+          }
+        ],
+        "version": "0.8.0"
+      },
+      "id": "3n1JkqdKt4wRBXkNUyC5Ev"
+    },
+    {
+      "cwd": "/work",
       "host": {
         "features": {
           "steer": 1
@@ -1254,6 +1843,36 @@ expression: catalog()
       "state": "unreachable",
       "title": "hello",
       "updated_at": 1700000000000
+    },
+    {
+      "cwd": "/work",
+      "id": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "needs_input": true,
+      "state": null,
+      "title": null,
+      "updated_at": null
+    }
+  ],
+  "SessionTotals": [
+    {
+      "cost": 0.25,
+      "list_cost": 0.5,
+      "usage": {
+        "cache_creation": 5,
+        "cache_read": 50,
+        "input": 100,
+        "output": 20
+      }
+    },
+    {
+      "cost": null,
+      "list_cost": null,
+      "usage": {
+        "cache_creation": 5,
+        "cache_read": 50,
+        "input": 100,
+        "output": 20
+      }
     }
   ],
   "SpanColor": [
@@ -1305,7 +1924,8 @@ expression: catalog()
       "model": "anthropic/claude-sonnet-4-5",
       "thinking": "high",
       "yolo": false
-    }
+    },
+    {}
   ],
   "SteerKind": [
     "message_rewritten",
@@ -1320,6 +1940,44 @@ expression: catalog()
     "tool_use",
     "max_tokens"
   ],
+  "StyledLine": [
+    {
+      "spans": [
+        {
+          "style": {
+            "name": "keyword",
+            "type": "named"
+          },
+          "text": "hello"
+        }
+      ]
+    }
+  ],
+  "StyledSpan": [
+    {
+      "style": {
+        "name": "keyword",
+        "type": "named"
+      },
+      "text": "hello"
+    }
+  ],
+  "SubagentEnd": [
+    {
+      "status": "done",
+      "summary": "hello"
+    },
+    {
+      "status": "done",
+      "summary": null
+    }
+  ],
+  "SubagentOptions": [
+    {
+      "fast": true,
+      "thinking": "high"
+    }
+  ],
   "SubagentStatus": [
     "done",
     "error",
@@ -1332,6 +1990,30 @@ expression: catalog()
         "epoch": "e-1",
         "seq": 7
       },
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "subscriber": {
+        "asks": {
+          "auth": false,
+          "permission": true,
+          "plugin": false,
+          "question": true,
+          "trust": true
+        },
+        "attendance": "auto_allow",
+        "client": {
+          "kind": "acp",
+          "name": "maki",
+          "version": "0.8.0"
+        },
+        "ui": {
+          "calls": true,
+          "floats": true
+        }
+      }
+    },
+    {
+      "rebind": null,
+      "resume": null,
       "session": "3n1JkqdKt4wRBXkNUyC5Ev",
       "subscriber": {
         "asks": {
@@ -1375,6 +2057,9 @@ expression: catalog()
       }
     }
   ],
+  "SubscriptionId": [
+    "s-1"
+  ],
   "TaskEnd": [
     "finished",
     "failed",
@@ -1385,6 +2070,14 @@ expression: catalog()
     "left",
     "center",
     "right"
+  ],
+  "TokenUsage": [
+    {
+      "cache_creation": 5,
+      "cache_read": 50,
+      "input": 100,
+      "output": 20
+    }
   ],
   "ToolBodyPatch": [
     {
@@ -1420,6 +2113,62 @@ expression: catalog()
       ],
       "type": "replace"
     }
+  ],
+  "ToolCall": [
+    {
+      "allowed_by": "notify",
+      "annotation": "hello",
+      "backgrounded": true,
+      "id": "toolu_01",
+      "output": {
+        "content": {
+          "new_text": "hello",
+          "old_text": null,
+          "path": "/work/src/main.rs",
+          "summary": "hello",
+          "type": "diff"
+        },
+        "text": "hello"
+      },
+      "parts": [
+        {
+          "id": "q-1",
+          "name": "hello",
+          "status": "done",
+          "tool": "bash"
+        }
+      ],
+      "raw_input": {
+        "command": "hello"
+      },
+      "status": "done",
+      "summary": "hello",
+      "tool": "bash",
+      "written_path": "/work/src/main.rs"
+    },
+    {
+      "allowed_by": null,
+      "annotation": null,
+      "backgrounded": true,
+      "id": "toolu_01",
+      "output": null,
+      "parts": [
+        {
+          "id": "q-1",
+          "name": "hello",
+          "status": "done",
+          "tool": "bash"
+        }
+      ],
+      "raw_input": null,
+      "status": "done",
+      "summary": null,
+      "tool": "bash",
+      "written_path": null
+    }
+  ],
+  "ToolCallId": [
+    "toolu_01"
   ],
   "ToolContent": [
     {
@@ -1500,6 +2249,35 @@ expression: catalog()
       "type": "instructions"
     }
   ],
+  "ToolInfo": [
+    {
+      "name": "bash"
+    }
+  ],
+  "ToolOutput": [
+    {
+      "content": {
+        "new_text": "hello",
+        "old_text": null,
+        "path": "/work/src/main.rs",
+        "summary": "hello",
+        "type": "diff"
+      },
+      "text": "hello"
+    },
+    {
+      "content": null,
+      "text": "hello"
+    }
+  ],
+  "ToolPart": [
+    {
+      "id": "q-1",
+      "name": "hello",
+      "status": "done",
+      "tool": "bash"
+    }
+  ],
   "ToolStatus": [
     "pending",
     "running",
@@ -1511,6 +2289,9 @@ expression: catalog()
     "trust",
     "not_now",
     "never"
+  ],
+  "UiCallId": [
+    2
   ],
   "UiEvent": [
     {
@@ -1576,7 +2357,7 @@ expression: catalog()
       "options": {
         "anchor": "input_caret",
         "border": "rounded",
-        "col": null,
+        "col": 2,
         "cursor_line": true,
         "footer": [
           {
@@ -1670,6 +2451,16 @@ expression: catalog()
       "type": "cancel"
     }
   ],
+  "UiSupport": [
+    {
+      "calls": true,
+      "floats": true
+    },
+    {
+      "calls": false,
+      "floats": false
+    }
+  ],
   "Viewport": [
     {
       "auto_scroll": false,
@@ -1677,5 +2468,8 @@ expression: catalog()
       "line_count": 200,
       "scroll_top": 10
     }
+  ],
+  "WinId": [
+    3
   ]
 }
