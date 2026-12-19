@@ -50,8 +50,26 @@ const PARKJOB_HL_TOOL: &str = "parkjob_hl";
 const CMD_TOOL: &str = "cmd";
 const BOOM_TOOL: &str = "boom";
 const BOOM_ERR: &str = "stub tool exploded";
+const BOOM_LINES_TOOL: &str = "boom_lines";
+const BOOM_DETAIL: &str = "while reading the second line";
 const PARTIAL_TOOL: &str = "partial";
 const PARTIAL_ERR: &str = "half the output [cancelled by user after 3s, output above is partial]";
+const STOPPED_TOOL: &str = "stopped";
+/// Opens with `ToolView.STOPPED_LEAD`, the way the task plugin words a
+/// subagent someone stopped on purpose.
+const STOPPED_ERR: &str = "sub-agent stopped by user";
+/// The notes a task reply opens with for the model alone, ahead of its reason.
+const RESUME_NOTE: &str = "After the problem clears, call task with {\"resume\":\"s1\"}.\n";
+const FOREGROUND_NOTE: &str =
+    "[Could not start in the background (no runtime). Ran in the foreground.]\n\n";
+/// Starts a subagent through `on_task`, like the task tool does.
+const SUBAGENT_TOOL: &str = "subagent";
+const SUBAGENT_TASK_ID: &str = "t1";
+const SUBAGENT_ANSWER: &str = "s1\ns2\ns3";
+const PLAIN_OUTPUT: &str = "a1\na2";
+/// Mirrors batch's `BOARD_ROW_COLS`.
+const BOARD_ROW_COLS: usize = 72;
+const ELLIPSIS: &str = "…";
 const CHILD_USAGE: &str = "12.3k↑ 456↓ $0.123";
 /// Wildly generous vs the expected kill (one poll plus one
 /// [`KILL_GRACE`]); only a watchdog that never fires gets here.
@@ -100,7 +118,11 @@ const STREAM_NOW_LINE: &str = "newest output";
 /// draws it second, right under the child's header.
 const STREAM_NOW_ROW: usize = 3;
 const BATCH_NOW_ROW: usize = 2;
+/// Batch header, first child's header, the blank parting the children.
+const SECOND_VIEWER_ROW: usize = 3;
 const CLICKED_PREFIX: &str = "clicked row ";
+const RUNNING_ICON: &str = "· ";
+const FINISHED_ICON: &str = "● ";
 
 const SPINNER_STYLE: &str = "spinner";
 const ERROR_STYLE: &str = "tool_error";
@@ -142,6 +164,13 @@ maki.agent.call_tool = function(ctx, name, input, opts)
     return "released_done"
   elseif name == "boom" then
     return nil, "@BOOM_ERR@"
+  elseif name == "boom_lines" then
+    return nil, "@BOOM_ERR@\n@BOOM_DETAIL@"
+  elseif name == "stopped" then
+    return nil, (input.notes or "") .. "@STOPPED_ERR@"
+  elseif name == "subagent" then
+    opts.on_task("@SUBAGENT_TASK_ID@")
+    return "@SUBAGENT_ANSWER@"
   elseif name:find("^parkjob") then
     -- Parks in an await that ignores the token, like a real child tool
     -- waiting on a request. Any `parkjob*` name parks, so a test can give
@@ -231,8 +260,12 @@ fn load_batch_host_as(
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
         .replace("@BOOM_ERR@", BOOM_ERR)
+        .replace("@BOOM_DETAIL@", BOOM_DETAIL)
         .replace("@CHILD_USAGE@", CHILD_USAGE)
         .replace("@PARTIAL_ERR@", PARTIAL_ERR)
+        .replace("@STOPPED_ERR@", STOPPED_ERR)
+        .replace("@SUBAGENT_TASK_ID@", SUBAGENT_TASK_ID)
+        .replace("@SUBAGENT_ANSWER@", &SUBAGENT_ANSWER.replace('\n', "\\n"))
         .replace("@PARK_SECS@", &PARK_SECS.to_string());
     load_source_as_bundled(
         &host,
@@ -884,6 +917,103 @@ fn restore_child_body_equals_child_restore_view() {
     );
 }
 
+/// A subagent stopped on its own was cut short, not broken: it wears the
+/// cancelled mark like a child a whole-batch Esc cut, and keeps it after a
+/// reload. The notes for the model ahead of the stop change nothing.
+#[test_case("" ; "bare")]
+#[test_case(RESUME_NOTE ; "behind_the_resume_hint")]
+#[test_case(&format!("{FOREGROUND_NOTE}{RESUME_NOTE}") ; "behind_the_foreground_note")]
+fn a_stopped_child_reads_cancelled_and_keeps_it_on_restore(notes: &str) {
+    let (reg, host) = load_batch_host();
+    let calls = json!([
+        { "tool": STOPPED_TOOL, "parameters": { "notes": notes } },
+        { "tool": BOOM_TOOL, "parameters": {} },
+    ]);
+    let state = run_batch_state(&reg, calls.clone());
+    let lines = restore_snapshot_lines(&host, batch_input(calls), "irrelevant", Some(state));
+    let marks: Vec<SpanStyle> = lines
+        .iter()
+        .filter_map(|line| line.first())
+        .filter(|(text, _)| text == FINISHED_ICON)
+        .map(|(_, style)| style.clone())
+        .collect();
+    assert_eq!(
+        marks,
+        [CANCELLED_STYLE, ERROR_STYLE].map(|style| SpanStyle::Named(style.to_owned()))
+    );
+}
+
+/// A moved batch stays a board once settled, and after a reload: each result
+/// already reached the model as a notice, so the full report would only
+/// repeat them. A failure keeps its newest row, cut to one screen line, and a
+/// stop or a success shows just its header.
+#[test]
+fn a_moved_batch_stays_a_board_once_settled() {
+    let (_reg, host) = load_batch_host();
+    let long = "x".repeat(2 * BOARD_ROW_COLS);
+    let lines = restore_snapshot_lines(
+        &host,
+        batch_input(json!([
+            { "tool": OK_TOOL, "parameters": {} },
+            { "tool": BOOM_TOOL, "parameters": {} },
+            { "tool": STOPPED_TOOL, "parameters": {} },
+        ])),
+        "irrelevant",
+        Some(json!({ "moved": true, "children": [
+            { "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": PLAIN_OUTPUT },
+            { "tool": BOOM_TOOL, "status": STATUS_ERROR, "output": format!("{BOOM_ERR}\n{long}") },
+            { "tool": STOPPED_TOOL, "status": STATUS_ERROR, "output": STOPPED_ERR, "stopped": true },
+        ] })),
+    );
+    let cut = format!(
+        "{}{ELLIPSIS}",
+        "x".repeat(BOARD_ROW_COLS - ELLIPSIS.chars().count())
+    );
+    assert_eq!(
+        line_texts(&lines),
+        [
+            child_header(FINISHED_ICON, OK_TOOL),
+            String::new(),
+            child_header(FINISHED_ICON, BOOM_TOOL),
+            body_line(&cut),
+            String::new(),
+            child_header(FINISHED_ICON, STOPPED_TOOL),
+        ]
+    );
+}
+
+/// A click opens a folded child and a click on its header folds it again,
+/// on a moved board and for a subagent in a settled report alike. The batch
+/// header reaches only children drawn in full, so a folded one never toggles
+/// out of sight and still opens collapsed. The blank line before it stays
+/// put, so the header stays where it was clicked.
+#[test_case(true, &[SECOND_VIEWER_ROW], true ; "a_click_opens_a_folded_board_child")]
+#[test_case(true, &[SECOND_VIEWER_ROW, SECOND_VIEWER_ROW], false ; "its_header_folds_the_board_child_again")]
+#[test_case(true, &[0, SECOND_VIEWER_ROW], true ; "the_batch_header_leaves_folded_board_children_alone")]
+#[test_case(false, &[SECOND_VIEWER_ROW], true ; "a_click_opens_a_folded_subagent")]
+#[test_case(false, &[SECOND_VIEWER_ROW, SECOND_VIEWER_ROW], false ; "its_header_folds_the_subagent_again")]
+#[test_case(false, &[0, SECOND_VIEWER_ROW], true ; "the_batch_header_leaves_folded_subagents_alone")]
+fn clicks_open_and_fold_folded_children(moved: bool, clicks: &[usize], opened: bool) {
+    let (_reg, host) = load_batch_host();
+    let (input, mut state) = two_truncated_viewers();
+    if moved {
+        state["moved"] = json!(true);
+    } else {
+        for child in state["children"].as_array_mut().unwrap() {
+            child["subagent"] = json!(true);
+        }
+    }
+    let text = lines_text(&restore_snapshot_lines_opts(
+        &host,
+        input,
+        "irrelevant",
+        Some(state),
+        clicks.to_vec(),
+    ));
+    assert_eq!(text.contains("b1"), opened, "{text}");
+    assert!(!text.contains("a1") && !text.contains("b5"), "{text}");
+}
+
 #[test]
 fn usage_renders_inline_on_matching_child() {
     let (reg, host) = load_batch_host();
@@ -1135,40 +1265,113 @@ fn header_click_toggles_all_children() {
     );
 }
 
-/// A blank line follows only a child taller than one body line, and never
-/// the last child: short children stack tight and nothing trails the batch.
+fn child_header(icon: &str, tool: &str) -> String {
+    format!("{icon}{tool}> {tool}")
+}
+
+fn body_line(text: &str) -> String {
+    format!("{BODY_INDENT}{text}")
+}
+
+/// A blank line parts every pair of children, short ones included, on a
+/// board as in a settled report, so the spacing never changes as the batch
+/// settles or a child opens. Nothing ever trails the last child.
+#[test_case(false ; "in_a_settled_report")]
+#[test_case(true ; "on_a_board")]
+fn a_blank_line_parts_every_pair_of_children(moved: bool) {
+    let outputs = ["a1", "b1", "c1"];
+    let (_reg, host) = load_batch_host();
+    let calls: Vec<Value> = outputs
+        .iter()
+        .map(|_| json!({ "tool": OK_TOOL, "parameters": {} }))
+        .collect();
+    let children: Vec<Value> = outputs
+        .iter()
+        .map(|output| json!({ "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": output }))
+        .collect();
+    let lines = restore_snapshot_lines(
+        &host,
+        json!({ "tool_calls": calls }),
+        "irrelevant",
+        Some(json!({ "moved": moved, "children": children })),
+    );
+    let mut expected = Vec::new();
+    for (i, output) in outputs.iter().enumerate() {
+        if i > 0 {
+            expected.push(String::new());
+        }
+        expected.push(child_header(FINISHED_ICON, OK_TOOL));
+        if !moved {
+            expected.push(body_line(output));
+        }
+    }
+    assert_eq!(line_texts(&lines), expected);
+}
+
+/// A subagent's answer is for the model to sum up, so its child stays folded
+/// once the batch settles, the way the board showed it, and the state keeps
+/// it that way after a reload. A plain tool beside it still shows its body.
 #[test]
-fn blank_line_follows_only_children_taller_than_one_line() {
+fn a_settled_subagent_stays_folded_and_restores_folded() {
+    let (reg, host) = load_batch_host();
+    let (event_tx, mut events) = unbounded_channel();
+    let event_tx = EventSender::new(event_tx, 0);
+    let calls = json!([
+        { "tool": SUBAGENT_TOOL, "parameters": {} },
+        { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+    ]);
+    let input = batch_input(calls.clone());
+    let call = thread::spawn(move || {
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
+        exec_with_ctx(&reg, BATCH_TOOL, input, &ctx)
+            .expect("batch failed")
+            .state()
+            .cloned()
+            .expect("no state on batch output")
+    });
+    let body = recv_live_buf(&mut events);
+    let state = call.join().expect("batch thread");
+    let expected = [
+        child_header(FINISHED_ICON, SUBAGENT_TOOL),
+        String::new(),
+        child_header(FINISHED_ICON, OK_TOOL),
+        body_line("ok:a"),
+    ];
+    let live = poll_lines(&body, "the settled batch never drew its report", |l| {
+        l.first() == Some(&expected[0])
+    });
+    assert_eq!(live, expected);
+    let restored = restore_snapshot_lines(&host, batch_input(calls), "irrelevant", Some(state));
+    assert_eq!(line_texts(&restored), expected);
+}
+
+/// A folded subagent that failed on its own keeps why, one row like on the
+/// board, while a plain tool beside it still shows its body.
+#[test]
+fn a_failed_subagent_keeps_its_reason_when_folded() {
     let (_reg, host) = load_batch_host();
     let lines = restore_snapshot_lines(
         &host,
-        json!({ "tool_calls": [
+        batch_input(json!([
+            { "tool": SUBAGENT_TOOL, "parameters": {} },
             { "tool": OK_TOOL, "parameters": {} },
-            { "tool": OK_TOOL, "parameters": {} },
-            { "tool": OK_TOOL, "parameters": {} },
-        ] }),
+        ])),
         "irrelevant",
         Some(json!({ "children": [
-            { "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": "a1\na2" },
-            { "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": "b1" },
-            { "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": "c1\nc2" },
+            { "tool": SUBAGENT_TOOL, "status": STATUS_ERROR, "output": BOOM_ERR, "subagent": true },
+            { "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": PLAIN_OUTPUT },
         ] })),
     );
-    let texts = line_texts(&lines);
-    let header = texts[0].clone();
-    let body = |text: &str| format!("{BODY_INDENT}{text}");
-    let expected = vec![
-        header.clone(),
-        body("a1"),
-        body("a2"),
+    let expected: Vec<String> = [
+        child_header(FINISHED_ICON, SUBAGENT_TOOL),
+        body_line(BOOM_ERR),
         String::new(),
-        header.clone(),
-        body("b1"),
-        header,
-        body("c1"),
-        body("c2"),
-    ];
-    assert_eq!(texts, expected);
+        child_header(FINISHED_ICON, OK_TOOL),
+    ]
+    .into_iter()
+    .chain(PLAIN_OUTPUT.lines().map(body_line))
+    .collect();
+    assert_eq!(line_texts(&lines), expected);
 }
 
 /// A running child's buf: an older line, then its now line, each followed by
@@ -1193,11 +1396,22 @@ do
 end
 "#;
 
-/// A running child shows only its newest non-blank line, so it takes no more
-/// room than a one-line child and gets no blank line after it. A click on
-/// that line reaches the row it really is in the child's own buf.
+fn poll_lines(body: &SharedBuf, what: &str, ready: impl Fn(&[String]) -> bool) -> Vec<String> {
+    poll_until(what, || {
+        let lines = line_texts(&snapshot_lines(&body.take()));
+        ready(&lines).then_some(lines)
+    })
+}
+
+/// While a sibling runs the batch is a status board with one row per child at
+/// most: the running child and a child that failed show
+/// their newest non-blank line, a finished one just its header. A click on
+/// the running child's line reaches the row it really is in the child's own
+/// buf, a click on a folded child opens it, and a click on the batch header
+/// reaches neither, since both are cut. Once every child settled, the full
+/// report comes back.
 #[test]
-fn running_child_shows_only_its_now_line_and_routes_clicks_to_its_row() {
+fn live_batch_folds_finished_children_until_every_child_settles() {
     let src = STREAMER_CHILD_SRC
         .replace("@STREAMER@", STREAMER_TOOL)
         .replace("@OLD@", STREAM_OLD_LINE)
@@ -1211,37 +1425,94 @@ fn running_child_shows_only_its_now_line_and_routes_clicks_to_its_row() {
         let input = batch_input(json!([
             { "tool": STREAMER_TOOL, "parameters": {} },
             { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+            { "tool": BOOM_LINES_TOOL, "parameters": {} },
         ]));
         exec_with_ctx(&reg, BATCH_TOOL, input, &ctx).map(output_text)
     });
     let body = recv_live_buf(&mut events);
-    let now_line = format!("{BODY_INDENT}{STREAM_NOW_LINE}");
-    let settled_line = format!("{BODY_INDENT}ok:a");
-    let shown = poll_until("the running child never drew its now line", || {
-        let lines = line_texts(&snapshot_lines(&body.take()));
-        (lines.contains(&now_line) && lines.contains(&settled_line)).then_some(lines)
-    });
-    let body_lines: Vec<&String> = shown
-        .iter()
-        .filter(|l| l.starts_with(BODY_INDENT))
-        .collect();
-    assert_eq!(body_lines, [&now_line, &settled_line], "{shown:?}");
-    assert!(
-        !shown.iter().any(String::is_empty),
-        "no blank line: {shown:?}"
+    let ok_header = child_header(FINISHED_ICON, OK_TOOL);
+    let boom_header = child_header(FINISHED_ICON, BOOM_LINES_TOOL);
+    let now_line = body_line(STREAM_NOW_LINE);
+    let board = poll_lines(
+        &body,
+        "the siblings never settled beside the running child",
+        |l| {
+            [&ok_header, &boom_header, &now_line]
+                .iter()
+                .all(|want| l.contains(*want))
+        },
     );
-    assert_eq!(shown[BATCH_NOW_ROW - 1], now_line, "{shown:?}");
+    assert_eq!(
+        board,
+        [
+            child_header(RUNNING_ICON, STREAMER_TOOL),
+            now_line.clone(),
+            String::new(),
+            ok_header.clone(),
+            String::new(),
+            boom_header.clone(),
+            body_line(BOOM_DETAIL),
+        ]
+    );
+    assert_eq!(board[BATCH_NOW_ROW - 1], now_line);
 
+    let ok_row = 1 + board.iter().position(|l| *l == ok_header).unwrap();
+    host.event_handle()
+        .request_click(BATCH_ID.to_owned(), ok_row);
+    let ok_line = body_line("ok:a");
+    let opened = poll_lines(&body, "a click never opened the folded child", |l| {
+        l.contains(&ok_line)
+    });
+    assert_eq!(
+        opened,
+        [
+            child_header(RUNNING_ICON, STREAMER_TOOL),
+            now_line,
+            String::new(),
+            ok_header.clone(),
+            ok_line.clone(),
+            String::new(),
+            boom_header.clone(),
+            body_line(BOOM_DETAIL),
+        ]
+    );
+
+    // Clicks run in order, so had this one reached the streamer it would
+    // answer with row 0 below.
+    host.event_handle().request_click(BATCH_ID.to_owned(), 0);
     host.event_handle()
         .request_click(BATCH_ID.to_owned(), BATCH_NOW_ROW);
-
+    let clicked = format!("{CLICKED_PREFIX}{STREAM_NOW_ROW}");
     let expected = format!(
-        "{}{}{}",
-        section(STREAMER_TOOL, &format!("{CLICKED_PREFIX}{STREAM_NOW_ROW}")),
+        "{}{}{}{}",
+        section(STREAMER_TOOL, &clicked),
         section(OK_TOOL, "ok:a"),
-        summary_all_ok(2)
+        section(
+            BOOM_LINES_TOOL,
+            &format!("{ERROR_PREFIX}{BOOM_ERR}\n{BOOM_DETAIL}")
+        ),
+        summary_mixed(2, 3, 1)
     );
     assert_eq!(call.join().expect("batch thread"), Ok(expected));
+
+    let streamer_done = child_header(FINISHED_ICON, STREAMER_TOOL);
+    let report = poll_lines(&body, "the settled batch never drew its report", |l| {
+        l.contains(&streamer_done)
+    });
+    assert_eq!(
+        report,
+        [
+            streamer_done,
+            body_line(&clicked),
+            String::new(),
+            ok_header,
+            ok_line,
+            String::new(),
+            boom_header,
+            body_line(BOOM_ERR),
+            body_line(BOOM_DETAIL),
+        ]
+    );
 }
 /// Regression: an edit child's body must show the code change (old lines
 /// in `diff_old`, new lines in `diff_new`), not the llm summary. Runs the
@@ -1767,6 +2038,17 @@ fn batch_moves_with_finished_results_inline_and_replies_with_the_late_children()
         )
     );
     assert_eq!(batch.mailbox.drain().len(), 1);
+    assert_eq!(
+        line_texts(&snapshot_lines(&batch.body.take())),
+        [
+            child_header(FINISHED_ICON, OK_TOOL),
+            String::new(),
+            format!("{FINISHED_ICON}{HOOKED_TOOL}> early"),
+            String::new(),
+            format!("{FINISHED_ICON}{HOOKED_TOOL}> late"),
+        ],
+        "a moved batch stays a board once settled"
+    );
 }
 
 /// An early child reads just like a call that moved alone, so the model and

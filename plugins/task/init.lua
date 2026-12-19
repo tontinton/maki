@@ -25,12 +25,12 @@ local MOVED_RECEIPT = "Subagent %s"
 -- The runtime tail names task_stop beside the id tag; the plugin's own line
 -- anchors task_message there, where the model first learns the id.
 local STEER_NOTE = ". Message it with task_message while it runs"
-local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
+local FOREGROUND_NOTE = ToolView.FOREGROUND_LEAD .. "%s). Ran in the foreground.]"
 
 local failed = {}
 local CONTINUE = "Continue the original task from where you stopped."
-local RESUME_HINT =
-  '\n\nAfter the problem clears, call task with {"resume":%q, "description":"resume","prompt":"new instructions"}. `description` is ignored; use `prompt` for new instructions.'
+local RESUME_HINT = ToolView.RESUME_LEAD
+  .. '{"resume":%q, "description":"resume","prompt":"new instructions"}. `description` is ignored; use `prompt` for new instructions.'
 local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
 
 maki.api.create_autocmd("SessionEnd", {
@@ -60,15 +60,49 @@ local examples = {
   },
 }
 
+local function output_lines(ctx)
+  local tol = ctx:tool_output_lines()
+  return (tol and tol.task) or DEFAULT_OUTPUT_LINES
+end
+
 -- Standalone runs render markdown on the Rust side (format = "markdown").
 -- This mirrors it for restore, batch children and a row that drew a card.
-local function result_body(output, is_error, ctx)
-  local tol = ctx:tool_output_lines()
-  return ToolView.restore_markdown(output, is_error, {
-    max_lines = (tol and tol.task) or DEFAULT_OUTPUT_LINES,
+local function result_body(output, ctx)
+  return ToolView.restore_markdown(output, false, {
+    max_lines = output_lines(ctx),
     keep = "head",
     max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES,
   })
+end
+
+-- What the user sees of a failed or stopped run: the card's last {frame}, if
+-- it drew one, then the reply without the notes that talk to the model. The
+-- user already watched the card run where it ran. The reason goes last, where
+-- a batch board looks for a child's newest row. The host writes the whole
+-- reply once more under a body that lacks the reply's last line, so the view
+-- keeps the tail and never cuts a line short.
+local function failure_body(output, ctx, frame)
+  local reason, lines = ToolView.task_reply(output)
+  while #lines > 0 and not lines[#lines]:find("%S") do
+    lines[#lines] = nil
+  end
+  local buf = maki.ui.buf()
+  local view = ToolView.new(buf, {
+    max_lines = output_lines(ctx),
+    keep = "tail",
+  })
+  if frame and #frame > 0 then
+    view:set_header(frame)
+  end
+  for _, line in ipairs(lines) do
+    view:append(line)
+  end
+  view:append(reason)
+  view:finish()
+  buf:on("click", function()
+    view:toggle()
+  end)
+  return buf
 end
 
 local function handler(input, ctx)
@@ -160,6 +194,8 @@ local function handler(input, ctx)
     return Runner.run(sess, prepared, card)
   end)
 
+  -- A stopped task keeps its checkpoint too, so the model can pick the work
+  -- back up if whoever stopped it changes their mind.
   if ok and out.is_error and sid and not ctx:cancelled() then
     local checkpoint = sess:checkpoint()
     if checkpoint then
@@ -171,7 +207,8 @@ local function handler(input, ctx)
         input = task_input,
         value = prepared.capture and prepared.capture.value,
       }
-      out.llm_output = out.llm_output .. RESUME_HINT:format(id)
+      -- First, so the reply's last line is one the failure body shows.
+      out.llm_output = RESUME_HINT:format(id) .. "\n" .. out.llm_output
     end
   end
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
@@ -181,11 +218,12 @@ local function handler(input, ctx)
   if not ok then
     error(out, 0)
   end
-  -- A good run hands the row back empty, so it needs a body. A failed one
-  -- keeps its card, and the host writes the error under it, so a body would
-  -- show that error twice.
-  if not out.is_error then
-    out.body = result_body(out.llm_output, out.is_error, ctx)
+  -- The card stays on the row until the reply's body replaces it: a good run
+  -- shows its result, a failed one the card's last frame above why it failed.
+  if out.is_error then
+    out.body = failure_body(out.llm_output, ctx, card:get_lines())
+  else
+    out.body = result_body(out.llm_output, ctx)
   end
   if foreground_note then
     out.llm_output = foreground_note .. "\n\n" .. out.llm_output
@@ -198,7 +236,17 @@ local function header(input)
 end
 
 local function restore(_input, output, is_error, ctx)
-  return result_body(output, is_error, ctx)
+  if is_error then
+    -- Older builds put the hint last. The failure body leaves it out, so the
+    -- host would print the whole reply again below it. With no body, the
+    -- host prints it just once.
+    local last = output:match("([^\n]*)%s*$") or ""
+    if last:sub(1, #ToolView.RESUME_LEAD) == ToolView.RESUME_LEAD then
+      return nil
+    end
+    return failure_body(output, ctx)
+  end
+  return result_body(output, ctx)
 end
 
 maki.api.register_tool({

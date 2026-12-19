@@ -1956,14 +1956,18 @@ session, or the end of the task that opened it, stops such calls.
 
 With `view`, maki draws a live card of the run into that buffer, in the
 same marks as the chat's own tool rows: the latest tool calls, and while no
-call runs, what the subagent does instead (thinking, a retry, or the first
-line of the text it writes). A step that runs 10 seconds or more shows how
-long it has run. Show the card on the tool call's row with
+call runs, what the subagent does instead. The card shows `thinking` from
+the moment the run starts. Once there are calls, thinking trails the newest
+call's row (`· thinking`), and a retry or the first line of the text it
+writes takes a line of its own. A step that runs 10 seconds or more shows
+how long it has run. Each line is cut to 72 columns, so it fits one row
+even inside a batch. Show the card on the tool call's row with
 `ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
 so the row stays empty until the card has something to show. Pass the same
-buffer to the next prompt to keep its calls. A successful run empties the
-buffer, so the tool's reply can use the row. A failed or cancelled run
-leaves its last frame there.
+buffer to the next prompt to keep its calls. Every run leaves its last
+frame in the buffer, a failed or cancelled one with its unfinished calls
+marked cancelled. So return the answer as the tool reply's `body`: it
+takes the row over from the card in one step.
 
 **Parameters:**
 
@@ -10083,6 +10087,22 @@ function Toast.show(text: unknown, opts: Opts?)
 -- stays a pure flag flip + re-render, deterministic across replays.
 -- Async highlighting goes through `maki.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
+
+-- The shape of a task's reply lives here, because the task and batch plugins
+-- both load this file and must read a reply the same way. A reply may open
+-- with notes only the model reads: how to resume the task, and why it ran in
+-- the foreground. The line after them says why the task ended.
+ToolView.RESUME_LEAD = "After the problem clears, call task with "
+ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
+
+-- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,
+-- `task_stop`) did not fail, and batch draws it as stopped.
+ToolView.STOPPED_LEAD = "sub-agent stopped by "
+
+-- The reason a task's reply gives, past the model's notes, and the lines
+-- that follow it.
+function ToolView.task_reply(output: string): (string, { string })
+function ToolView.is_stopped(output: string?): boolean
 
 -- Right aligned, so the content column stays put when a number gains a digit.
 -- Formats the number alone, callers add their own separator.

@@ -1,7 +1,7 @@
 use super::{BackgroundBadge, BackgroundOutcome, DisplayMessage, ToolStatus};
 
 use super::code_view;
-use crate::animation::spinner_str;
+use crate::animation::{SPINNER_FRAME, spinner_str};
 use crate::theme;
 use code_view::RenderLimits;
 use code_view::SectionFlags;
@@ -346,8 +346,14 @@ fn outcome_label(outcome: BackgroundOutcome) -> &'static str {
 /// The dot a background task's result notice opens with, colored the way
 /// the moved row's own dot ends.
 pub fn outcome_glyph(outcome: BackgroundOutcome) -> Span<'static> {
-    let indicator = Indicator::from(Some(outcome));
+    let indicator = Indicator::from(outcome);
     Span::styled(finished_glyph(indicator), finished_style(indicator))
+}
+
+/// A moved task may run for hours, so its spinners step once a second with
+/// its clock instead of repainting at the spinner rate.
+pub(crate) fn moved_spinner(secs: u64) -> &'static str {
+    spinner_str(u128::from(secs) * SPINNER_FRAME.as_millis())
 }
 
 #[derive(Clone, Copy)]
@@ -356,7 +362,10 @@ enum Indicator {
     Success,
     Error,
     Cancelled,
-    Moved,
+    /// Still running in the background, with the clock's start and the
+    /// second it shows, read once so the header and the spinners agree.
+    /// `None` after a restore.
+    Moved(Option<(Instant, u64)>),
 }
 
 impl From<ToolStatus> for Indicator {
@@ -369,13 +378,34 @@ impl From<ToolStatus> for Indicator {
     }
 }
 
-impl From<Option<BackgroundOutcome>> for Indicator {
-    fn from(outcome: Option<BackgroundOutcome>) -> Self {
+impl From<BackgroundOutcome> for Indicator {
+    fn from(outcome: BackgroundOutcome) -> Self {
         match outcome {
-            None => Self::Moved,
-            Some(BackgroundOutcome::Done) => Self::Success,
-            Some(BackgroundOutcome::Error) => Self::Error,
-            Some(BackgroundOutcome::Cancelled | BackgroundOutcome::Lost) => Self::Cancelled,
+            BackgroundOutcome::Done => Self::Success,
+            BackgroundOutcome::Error => Self::Error,
+            BackgroundOutcome::Cancelled | BackgroundOutcome::Lost => Self::Cancelled,
+        }
+    }
+}
+
+impl Indicator {
+    fn of_badge(badge: &BackgroundBadge) -> Self {
+        match badge.outcome {
+            None => Self::Moved(
+                badge
+                    .started_at
+                    .map(|since| (since, since.elapsed().as_secs())),
+            ),
+            Some(outcome) => outcome.into(),
+        }
+    }
+
+    /// The frame a `"spinner"` span shows, or `None` when nothing will step it.
+    fn spinner(self, live_frame: &'static str) -> Option<&'static str> {
+        match self {
+            Self::InProgress => Some(live_frame),
+            Self::Moved(clock) => clock.map(|(_, secs)| moved_spinner(secs)),
+            Self::Success | Self::Error | Self::Cancelled => None,
         }
     }
 }
@@ -524,10 +554,10 @@ impl ToolLineBuilder {
         let Some(header) = self.lines.first_mut() else {
             return;
         };
-        let ticking = badge
-            .started_at
-            .filter(|_| badge.outcome.is_none())
-            .map(|since| (since, since.elapsed().as_secs()));
+        let ticking = match self.indicator {
+            Indicator::Moved(clock) => clock,
+            _ => None,
+        };
         self.elapsed = ticking.map(|(since, shown_secs)| ElapsedSpan {
             span: header.spans.len(),
             since,
@@ -639,29 +669,26 @@ fn push_text_lines(lines: &mut Vec<Line<'static>>, text: &str) {
     );
 }
 
-/// Bakes snapshot spans onto `out`. `"spinner"`-styled spans bake to the
-/// current frame while a tool is in progress, and `on_spinner` gets their
-/// span index in the same pass, so animation offsets can never drift from
-/// the baked spans. Finished tools bake a static dot instead and record no
-/// spinner position, so a stale `"spinner"` span can never keep animating.
+/// Bakes snapshot spans onto `out`. A `"spinner"`-styled span bakes to the
+/// frame [`Indicator::spinner`] gives, and `on_spinner` gets its span index in
+/// the same pass, so animation offsets can never drift from the baked spans.
+/// Without a frame it bakes still and records no spinner position, so a stale
+/// `"spinner"` span can never keep animating.
 fn bake_spans(
     src: &[SnapshotSpan],
     out: &mut Vec<Span<'static>>,
-    spinner_frame: &'static str,
+    live_frame: &'static str,
     indicator: Indicator,
     mut on_spinner: impl FnMut(usize),
 ) {
     for span in src {
         if matches!(&span.style, SpanStyle::Named(n) if n == SPINNER_STYLE_NAME) {
-            match indicator {
-                Indicator::InProgress => {
+            match indicator.spinner(live_frame) {
+                Some(frame) => {
                     on_spinner(out.len());
-                    out.push(Span::styled(spinner_frame, theme::current().spinner));
+                    out.push(Span::styled(frame, theme::current().spinner));
                 }
-                finished => out.push(Span::styled(
-                    finished_glyph(finished),
-                    finished_style(finished),
-                )),
+                None => out.push(still_mark(indicator, &span.text)),
             }
         } else {
             out.push(Span::styled(
@@ -672,8 +699,18 @@ fn bake_spans(
     }
 }
 
+/// A restored moved row lost its clock but may still run, so it keeps the
+/// tool's own dim placeholder rather than claiming an ending it never saw. A
+/// frozen spinner frame would read as hung.
+fn still_mark(indicator: Indicator, placeholder: &str) -> Span<'static> {
+    match indicator {
+        Indicator::Moved(_) => Span::styled(placeholder.to_owned(), theme::current().tool_dim),
+        ended => Span::styled(finished_glyph(ended), finished_style(ended)),
+    }
+}
+
 fn finished_glyph(indicator: Indicator) -> &'static str {
-    if matches!(indicator, Indicator::Moved) {
+    if matches!(indicator, Indicator::Moved(_)) {
         BACKGROUND_INDICATOR
     } else {
         TOOL_INDICATOR
@@ -684,7 +721,7 @@ fn finished_style(indicator: Indicator) -> Style {
     match indicator {
         Indicator::Error => theme::current().tool_error,
         Indicator::Cancelled => theme::current().tool_cancelled(),
-        Indicator::Moved => theme::current().tool_dim,
+        Indicator::Moved(_) => theme::current().tool_dim,
         Indicator::InProgress | Indicator::Success => theme::current().tool_success,
     }
 }
@@ -692,7 +729,7 @@ fn finished_style(indicator: Indicator) -> Style {
 fn snapshot_to_lines_range(
     snapshot: &BufferSnapshot,
     range: std::ops::Range<usize>,
-    spinner_frame: &'static str,
+    live_frame: &'static str,
     indicator: Indicator,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let mut spinners = Vec::new();
@@ -704,7 +741,7 @@ fn snapshot_to_lines_range(
             bake_spans(
                 &sline.spans,
                 &mut spans,
-                spinner_frame,
+                live_frame,
                 indicator,
                 |span_idx| {
                     spinners.push((i, span_idx));
@@ -773,7 +810,7 @@ pub fn build_tool_lines(
         rctx.tool_output_lines.get(tool_name),
         msg.background
             .as_ref()
-            .map_or_else(|| status.into(), |badge| badge.outcome.into()),
+            .map_or_else(|| status.into(), Indicator::of_badge),
     );
     // A moved row only points at its task. The output streams in the task's
     // tab and the result comes back as a notice. The row keeps the head, like
@@ -1013,9 +1050,11 @@ mod tests {
     const TOL: ToolOutputLines = ToolOutputLines::DEFAULT;
     use crate::components::{DisplayRole, ToolRole};
     use crate::markdown::TRUNCATION_PREFIX;
+    use crate::theme::Theme;
     use maki_agent::tools::{BASH_TOOL_NAME, READ_TOOL_NAME, TASK_TOOL_NAME};
     use maki_agent::types::{DefaultColor, InlineStyle};
     use maki_agent::{SnapshotLine, SnapshotSpan, TextOutput, ToolInput, ToolOutput};
+    use std::time::Duration;
     use test_case::test_case;
 
     fn test_rctx(width: u16) -> RenderCtx<'static> {
@@ -2225,6 +2264,77 @@ mod tests {
         let header_line = tl.lines.first().expect("header line");
         let dot = header_line.spans.last().expect("baked dot span");
         assert_eq!(dot.content.as_ref(), TOOL_INDICATOR);
+    }
+
+    const MOVED_SECS: u64 = 73;
+    const MOVED_SPINNER: (usize, usize) = (1, 1);
+    const SPINNER_PLACEHOLDER: &str = "· ";
+
+    /// A moved row whose head line carries a `"spinner"` span.
+    fn moved_spinner_lines(
+        started_at: Option<Instant>,
+        outcome: Option<BackgroundOutcome>,
+    ) -> ToolLines {
+        let head = make_snapshot(vec![vec![
+            SnapshotSpan {
+                text: "child ".into(),
+                style: SpanStyle::Default,
+            },
+            SnapshotSpan {
+                text: SPINNER_PLACEHOLDER.into(),
+                style: SpanStyle::Named(SPINNER_STYLE_NAME.into()),
+            },
+        ]]);
+        let msg = DisplayMessage {
+            background: Some(BackgroundBadge {
+                id: "t1".into(),
+                started_at,
+                outcome,
+            }),
+            ..snapshot_msg(BufferSnapshot { head: 1, ..head })
+        };
+        build_tool_lines(
+            &msg,
+            ToolStatus::Success,
+            &test_rctx(80),
+            SectionFlags::default(),
+        )
+    }
+
+    #[test]
+    fn a_moved_row_spins_on_its_clock_under_a_still_gutter() {
+        let started_at = Instant::now().checked_sub(Duration::from_secs(MOVED_SECS));
+        let tl = moved_spinner_lines(started_at, None);
+
+        let shown_secs = tl.elapsed.as_ref().expect("a ticking clock").shown_secs;
+        assert_eq!(tl.spinner_lines, vec![MOVED_SPINNER]);
+        let spinner = &tl.lines[MOVED_SPINNER.0].spans[MOVED_SPINNER.1];
+        assert_eq!(spinner.content, moved_spinner(shown_secs));
+        assert_eq!(spinner.style, theme::current().spinner);
+        assert_eq!(tl.gutter.content, BACKGROUND_INDICATOR);
+        assert!(!tl.gutter_spins);
+    }
+
+    #[test]
+    fn moved_spinner_steps_one_frame_per_second() {
+        assert_ne!(moved_spinner(MOVED_SECS), moved_spinner(MOVED_SECS + 1));
+    }
+
+    #[test_case(None,                               SPINNER_PLACEHOLDER, |t| t.tool_dim   ; "restored_holds_its_dim_placeholder")]
+    #[test_case(Some(BackgroundOutcome::Done),      TOOL_INDICATOR, |t| t.tool_success    ; "done_bakes_dot")]
+    #[test_case(Some(BackgroundOutcome::Error),     TOOL_INDICATOR, |t| t.tool_error      ; "failed_bakes_dot")]
+    #[test_case(Some(BackgroundOutcome::Cancelled), TOOL_INDICATOR, Theme::tool_cancelled ; "cancelled_bakes_dot")]
+    fn a_moved_row_without_a_clock_records_no_spinner(
+        outcome: Option<BackgroundOutcome>,
+        glyph: &str,
+        style: fn(&Theme) -> Style,
+    ) {
+        let tl = moved_spinner_lines(None, outcome);
+
+        assert_eq!(tl.spinner_lines, vec![]);
+        let mark = &tl.lines[MOVED_SPINNER.0].spans[MOVED_SPINNER.1];
+        assert_eq!(mark.content, glyph);
+        assert_eq!(mark.style, style(&theme::current()));
     }
 
     const HEADER_TEXT: &str = "head";

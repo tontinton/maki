@@ -12,6 +12,40 @@
 local ToolView = {}
 ToolView.__index = ToolView
 
+-- The shape of a task's reply lives here, because the task and batch plugins
+-- both load this file and must read a reply the same way. A reply may open
+-- with notes only the model reads: how to resume the task, and why it ran in
+-- the foreground. The line after them says why the task ended.
+ToolView.RESUME_LEAD = "After the problem clears, call task with "
+ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
+-- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,
+-- `task_stop`) did not fail, and batch draws it as stopped.
+ToolView.STOPPED_LEAD = "sub-agent stopped by "
+
+local function starts_with(text: string, lead: string): boolean
+  return text:sub(1, #lead) == lead
+end
+
+-- The reason a task's reply gives, past the model's notes, and the lines
+-- that follow it.
+function ToolView.task_reply(output: string): (string, { string })
+  local lines = maki.split(output, "\n")
+  for i, line in ipairs(lines) do
+    if
+      line:find("%S")
+      and not starts_with(line, ToolView.RESUME_LEAD)
+      and not starts_with(line, ToolView.FOREGROUND_LEAD)
+    then
+      return line, table.move(lines, i + 1, #lines, 1, {})
+    end
+  end
+  return "", {}
+end
+
+function ToolView.is_stopped(output: string?): boolean
+  return output ~= nil and starts_with((ToolView.task_reply(output)), ToolView.STOPPED_LEAD)
+end
+
 -- A span is plain text or `{ text, style }`, a line is plain text or a list of spans.
 export type Span = string | { string }
 export type Line = string | { Span }

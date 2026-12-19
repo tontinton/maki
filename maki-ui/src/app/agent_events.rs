@@ -527,10 +527,12 @@ impl App {
             self.chats[MAIN_CHAT].update_tool_summary(id, &subagent.name);
             // The row sits in the main chat, so its parent runs the session
             // model, and only another model is worth naming.
-            if let Some(model) = &subagent.model
-                && *model != self.state.model.spec()
+            if let Some(label) = subagent
+                .model
+                .as_deref()
+                .and_then(|model| self.state.model.subagent_label(model))
             {
-                self.chats[MAIN_CHAT].update_tool_model(id, model);
+                self.chats[MAIN_CHAT].update_tool_model(id, label);
             }
         }
         let mut chat = Chat::new(

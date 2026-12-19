@@ -555,6 +555,32 @@ fn failed_call_restores_without_a_body(tool: &str) {
     assert!(r.header.starts_with(MISSING_PATH), "header: {}", r.header);
 }
 
+const TASK_TOOL: &str = "task";
+const TASK_FAILURE: &str = "sub-agent error: overloaded";
+const TASK_RESUME_HINT: &str = "After the problem clears, call task with {\"resume\":\"s1\"}.";
+const TASK_FOREGROUND_NOTE: &str =
+    "[Could not start in the background (no runtime). Ran in the foreground.]";
+
+/// The host draws a failed reply again under a body that lacks its last line.
+/// A task's body leaves out the notes meant for the model, so a reply that
+/// ends on the hint, as older builds wrote it, gets no body and the host
+/// draws it once.
+#[test_case(&format!("{TASK_RESUME_HINT}\n{TASK_FAILURE}"), TASK_FAILURE ; "hint_first_restores_the_reason")]
+#[test_case(&format!("{TASK_FOREGROUND_NOTE}\n\n{TASK_RESUME_HINT}\n{TASK_FAILURE}"), TASK_FAILURE ; "a_foreground_note_is_no_reason")]
+#[test_case(&format!("{TASK_FAILURE}\n\n{TASK_RESUME_HINT}"), "" ; "hint_last_is_left_to_the_host")]
+fn failed_task_restores_without_its_resume_hint(output: &str, body: &str) {
+    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let mut item = restore_item(
+        TASK_TOOL,
+        json!({ "description": "audit", "prompt": "audit it" }),
+        output,
+        None,
+        Vec::new(),
+    );
+    item.is_error = true;
+    assert_eq!(run_restore(&host, item).body, body);
+}
+
 /// The panel shows the live list, so a call's list stays folded under its
 /// header in the chat. Each recorded click on the row flips it, and restore
 /// replays them, so it builds the list from the input alone and a failed call
