@@ -2,7 +2,8 @@
 //! of the launch folder run here, those of other folders in a worker per
 //! folder through the [`Router`]. What the client sees of a session is its
 //! pump's translation of the host's events. A client whose `initialize` asks
-//! for v2 is served by [`crate::v2`] instead.
+//! for v2 is served by [`crate::v2`] instead, and a maki peer by the native
+//! wire.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -20,7 +21,7 @@ use agent_client_protocol_schema::v1::{
     SetSessionModeResponse,
 };
 use color_eyre::eyre::eyre;
-use futures::future::{BoxFuture, join, join_all};
+use futures::future::{BoxFuture, join, join_all, join3};
 use futures::{StreamExt, stream};
 use maki_agent::CancelToken;
 use maki_config::ModelPolicy;
@@ -45,12 +46,13 @@ use tracing::{debug, info, warn};
 
 use crate::connection::{Connection, INVALID_PARAMS, Request, Responder, RpcError, lock};
 use crate::front::{
-    self, Front, Held, Incoming, Leftover, Methods, api_error, invalid_params, not_found, parse,
+    self, ByPeer, Front, Held, Incoming, Leftover, Methods, api_error, invalid_params, not_found,
+    parse,
 };
 use crate::pump::{self, PendingPrompt, PumpParams, SharedPrompt, command_key, encode, rpc_error};
 use crate::router::{Owner, Protocol, Router};
 use crate::v2::{self, Negotiated};
-use crate::{AcpParams, methods, translate};
+use crate::{AcpParams, methods, native, translate};
 
 const CLIENT_PEER: &str = "the ACP client";
 const PROMPT_RUNNING: &str = "a prompt is already running";
@@ -234,11 +236,13 @@ pub(crate) async fn serve_on(
     let v2 = v2::Frontend::new(Arc::clone(&host), home.clone(), background, login_site);
     let (inbox, incoming) = unbounded_channel();
     let (v2_inbox, v2_incoming) = unbounded_channel();
-    let mut routers = None;
+    let mut built = None;
     let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
         let v1_router = Router::new(Protocol::V1, conn.clone(), child_env.clone());
         let v2_router = Router::new(Protocol::V2, conn.clone(), child_env);
-        routers = Some((v1_router.clone(), v2_router.clone()));
+        let (native_front, native_writer) =
+            native::frontend(Arc::clone(&host), login_site, conn.clone());
+        built = Some((v1_router.clone(), v2_router.clone(), native_writer));
         let local = Local {
             host: Arc::downgrade(&host),
             subscriber: Arc::clone(&subscriber),
@@ -253,9 +257,9 @@ pub(crate) async fn serve_on(
             methods: &METHODS,
         };
         let v2_front = v2.front(v2_router, v2_inbox, launch_dir, relay);
-        Negotiated::new(v1_front, v2_front)
+        ByPeer::new(native_front, Negotiated::new(v1_front, v2_front))
     });
-    let (v1_router, v2_router) = routers.ok_or_else(|| eyre!(NO_ROUTER))?;
+    let (v1_router, v2_router, native_writer) = built.ok_or_else(|| eyre!(NO_ROUTER))?;
     let weak_host = Arc::downgrade(&host);
     let server = Server {
         conn: conn.clone(),
@@ -267,7 +271,12 @@ pub(crate) async fn serve_on(
         sessions,
         closing: HashMap::new(),
     };
-    let (v1_left, v2_left) = join(server.run(incoming), v2.run(conn.clone(), v2_incoming)).await;
+    let (v1_left, v2_left, ()) = join3(
+        server.run(incoming),
+        v2.run(conn.clone(), v2_incoming),
+        native_writer.run(),
+    )
+    .await;
     front::wind_down(weak_host, vec![v1_left, v2_left]).await;
     join(v1_router.shutdown(), v2_router.shutdown()).await;
     conn.close_and_flush().await;

@@ -1,11 +1,13 @@
 //! What the frontends of every ACP version share: how a client connection's
 //! messages split between the relay and the version's dispatch loop, how
-//! the host's refusals read on the wire, and how serving winds down.
+//! the host's refusals read on the wire, and how serving winds down. And
+//! which frontend a connection gets: a maki peer the native wire, everyone
+//! else ACP.
 
 use std::fmt::Display;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Weak;
+use std::sync::{Mutex, Weak};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId as AcpSessionId};
 use futures::future::join_all;
@@ -19,7 +21,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 
-use crate::connection::{Handler, INVALID_PARAMS, Notification, Request, RpcError};
+use crate::connection::{Handler, INVALID_PARAMS, Notification, Request, RpcError, lock};
+use crate::native;
 use crate::pump::rpc_error;
 use crate::router::{ClientHandler, Owner, Router};
 
@@ -112,6 +115,71 @@ impl<O: Owner, H: Held> Handler for Front<O, H> {
     }
 }
 
+/// Serves the native wire to a maki peer that asks for it in `initialize`
+/// (decision 26), and ACP to everyone else. As with the ACP versions, each
+/// `initialize` picks again, until another request fixes the last pick.
+pub(crate) struct ByPeer<N, A> {
+    /// Dropped before `acp`, so the host it holds is let go before the ACP
+    /// dispatch loops see their input end and serving winds down.
+    native: N,
+    acp: A,
+    choice: Mutex<PeerChoice>,
+}
+
+#[derive(Default)]
+struct PeerChoice {
+    native: bool,
+    /// Set by the first request other than `initialize`.
+    fixed: bool,
+}
+
+impl<N: Handler, A: Handler> ByPeer<N, A> {
+    pub(crate) fn new(native: N, acp: A) -> Self {
+        Self {
+            native,
+            acp,
+            choice: Mutex::default(),
+        }
+    }
+
+    fn native(&self, request: &Request) -> bool {
+        let mut choice = lock(&self.choice);
+        match request.method.as_str() {
+            INITIALIZE if !choice.fixed => choice.native = native::offered(&request.params),
+            INITIALIZE => {}
+            _ => choice.fixed = true,
+        }
+        choice.native
+    }
+}
+
+impl<N: Handler, A: Handler> Handler for ByPeer<N, A> {
+    fn request(&self, request: Request) -> Option<Request> {
+        match self.native(&request) {
+            true => self.native.request(request),
+            false => self.acp.request(request),
+        }
+    }
+
+    fn notification(&self, notification: Notification) {
+        let native = lock(&self.choice).native;
+        match native {
+            true => self.native.notification(notification),
+            false => self.acp.notification(notification),
+        }
+    }
+
+    fn output_ended(&self) {
+        self.native.output_ended();
+        self.acp.output_ended();
+    }
+
+    fn closed(&self, error: &RpcError) {
+        self.native.closed(error);
+        self.acp.closed(error);
+    }
+}
+
 /// What a dispatch loop leaves once the client's input ended: the
 /// subscriptions it held and the pumps telling them.
 #[derive(Default)]
@@ -198,4 +266,60 @@ pub(crate) fn invalid_params(detail: &impl Display) -> RpcError {
 
 pub(crate) fn parse<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| invalid_params(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::connection::RESULT;
+    use crate::connection::test_support::{connect, request};
+
+    const NATIVE_FRONTEND: &str = "native";
+    const ACP_FRONTEND: &str = "acp";
+    const OTHER: &str = "maki/info";
+
+    /// Answers every request with its own name.
+    struct Named(&'static str);
+
+    impl Handler for Named {
+        fn request(&self, request: Request) -> Option<Request> {
+            request.respond(Ok(json!(self.0)));
+            None
+        }
+    }
+
+    #[test_case(&[(INITIALIZE, true)], &[NATIVE_FRONTEND] ; "maki_peer")]
+    #[test_case(&[(INITIALIZE, false)], &[ACP_FRONTEND] ; "acp_client")]
+    #[test_case(&[(OTHER, true)], &[ACP_FRONTEND] ; "no_initialize_gets_acp")]
+    #[test_case(
+        &[(INITIALIZE, false), (INITIALIZE, true), (OTHER, false)],
+        &[ACP_FRONTEND, NATIVE_FRONTEND, NATIVE_FRONTEND]
+        ; "a_repeated_initialize_wins"
+    )]
+    #[test_case(
+        &[(INITIALIZE, true), (OTHER, false), (INITIALIZE, false)],
+        &[NATIVE_FRONTEND, NATIVE_FRONTEND, NATIVE_FRONTEND]
+        ; "another_request_fixes_the_pick"
+    )]
+    #[tokio::test]
+    async fn a_maki_peer_gets_the_native_wire(sent: &[(&str, bool)], served_by: &[&str]) {
+        let (_conn, mut peer) =
+            connect(|_| ByPeer::new(Named(NATIVE_FRONTEND), Named(ACP_FRONTEND)));
+        let mut answers = Vec::new();
+        for (id, (method, maki)) in sent.iter().enumerate() {
+            let params = match maki {
+                true => native::initialize(),
+                false => json!({}),
+            };
+            peer.send(&request(json!(id), method, params)).await;
+            answers.push(peer.recv().await[RESULT].clone());
+        }
+        assert_eq!(
+            answers,
+            served_by.iter().map(|name| json!(name)).collect::<Vec<_>>()
+        );
+    }
 }

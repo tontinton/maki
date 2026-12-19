@@ -16,7 +16,7 @@ use std::future::ready;
 use std::io;
 use std::mem;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
@@ -29,7 +29,7 @@ use tokio::io::{
     Take,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -223,8 +223,10 @@ struct Inner {
     name: String,
     /// Unbounded, so a handler or a lock holder never waits on a slow peer.
     /// The host bounds it by dropping a subscriber that falls too far behind
-    /// (`maki-protocol/DECISIONS.md`).
+    /// (`maki-protocol/DECISIONS.md`), once a frontend stops reading its
+    /// streams at [`Connection::below`].
     out: UnboundedSender<String>,
+    backlog: Arc<Backlog>,
     next_id: AtomicI64,
     outgoing: Mutex<Outgoing>,
     /// Requests of the peer not answered yet, keyed by their id's JSON.
@@ -237,10 +239,18 @@ struct Inner {
     flushed: CancellationToken,
 }
 
+/// What `out` holds: bytes queued and not written to the peer yet.
+#[derive(Default)]
+struct Backlog {
+    bytes: AtomicUsize,
+    written: Notify,
+}
+
 impl Inner {
     fn write(&self, message: &Value) {
         let mut line = message.to_string();
         line.push('\n');
+        self.backlog.bytes.fetch_add(line.len(), Ordering::AcqRel);
         let _ = self.out.send(line);
     }
 
@@ -396,10 +406,12 @@ impl Connection {
         handler: impl FnOnce(&Self) -> H,
     ) -> Self {
         let (out, lines) = unbounded_channel();
+        let backlog = Arc::new(Backlog::default());
         let conn = Self {
             inner: Arc::new(Inner {
                 name: name.into(),
                 out,
+                backlog: Arc::clone(&backlog),
                 next_id: AtomicI64::new(0),
                 outgoing: Mutex::new(Outgoing::Open(HashMap::new())),
                 inbound: Mutex::default(),
@@ -412,6 +424,7 @@ impl Connection {
         tokio::spawn(write_lines(
             writer,
             lines,
+            backlog,
             conn.inner.closing.clone(),
             conn.inner.flushed.clone(),
         ));
@@ -438,6 +451,19 @@ impl Connection {
 
     pub fn notify(&self, method: &str, params: Value) {
         self.inner.write(&message(None, method, params));
+    }
+
+    /// Resolves once fewer than `budget` bytes wait to be written to the
+    /// peer. A peer that stopped reading never lets it resolve.
+    pub(crate) async fn below(&self, budget: usize) {
+        let backlog = &self.inner.backlog;
+        loop {
+            let written = backlog.written.notified();
+            if backlog.bytes.load(Ordering::Acquire) < budget {
+                return;
+            }
+            written.await;
+        }
     }
 
     /// Sends a request of another connection's peer on to this one, under an
@@ -708,16 +734,18 @@ impl<'de> Visitor<'de> for &mut Head {
 async fn write_lines(
     writer: impl AsyncWrite + Unpin,
     lines: UnboundedReceiver<String>,
+    backlog: Arc<Backlog>,
     closing: CancellationToken,
     flushed: CancellationToken,
 ) {
-    drain_lines(writer, lines, closing).await;
+    drain_lines(writer, lines, &backlog, closing).await;
     flushed.cancel();
 }
 
 async fn drain_lines(
     mut writer: impl AsyncWrite + Unpin,
     mut lines: UnboundedReceiver<String>,
+    backlog: &Backlog,
     closing: CancellationToken,
 ) {
     loop {
@@ -733,6 +761,8 @@ async fn drain_lines(
             debug!(error = %e, "peer stopped reading");
             return;
         }
+        backlog.bytes.fetch_sub(line.len(), Ordering::AcqRel);
+        backlog.written.notify_waiters();
     }
     let _ = writer.shutdown().await;
 }

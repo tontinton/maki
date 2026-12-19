@@ -32,8 +32,8 @@ use serde_json::json;
 use super::EXCLUDED_MODEL;
 use super::provider::Turn;
 use super::tools::{
-    ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, NO_ANSWER,
-    SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD,
+    ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, LIVE_LINES, LIVE_TOOL,
+    NO_ANSWER, SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD,
 };
 use super::ui::{
     BIND_KEY, BROADCAST_KEY, CALL_KEY, FLASH_KEY, FLOAT_KEY, REFUSED, hint, keymap, plugin_command,
@@ -55,6 +55,9 @@ const GUARDED_CALL: &str = "toolu_guarded";
 const SECOND_GUARDED_CALL: &str = "toolu_guarded_again";
 const DELEGATE_CALL: &str = "toolu_delegate";
 const HELD_CALL: &str = "toolu_held";
+const LIVE_CALL: &str = "toolu_live";
+/// What streams before the provider fails and the agent retries.
+const PARTIAL: &str = "half an answer";
 const UNKNOWN_CALL: &str = "toolu_never_made";
 const UNKNOWN_CHILD: &str = "a child nobody announced";
 const UNKNOWN_MESSAGE: &str = "a message nobody committed";
@@ -117,6 +120,8 @@ const IDS_CHANGED: &str = "a reopen announces the ids the session had";
 const RESEND_ACTED: &str = "a prompt resent after a reopen acts no more";
 const MCP_DROPPED: &str = "an MCP server the host would not run is refused at open";
 const NOT_ADVERTISED: &str = "the host advertises what it runs";
+const NOT_LIVE: &str = "the output arrived while the call ran";
+const TRANSCRIPT_DIVERGED: &str = "the folded transcript differs from the stored history";
 /// Any window: the scripted plugin only closes it.
 const WINDOW: WinId = WinId(0);
 /// Long on the scripted model's clock, which the paused runtime skips.
@@ -165,6 +170,58 @@ pub enum Case {
     QueuedPromptsShareOneRun,
     SteerJoinsTheRun,
     RemoveNeverCutsTheRun,
+    LiveOutputStreamsWhileQuiet,
+    RetryAndCancelKeepTheTranscript,
+}
+
+/// Runs a test once per [`Case`], which the caller has in scope, so a case
+/// added here runs on every host that runs the suite.
+#[macro_export]
+macro_rules! every_case {
+    ($(#[$attr:meta])* async fn $name:ident($case:ident: Case) $body:block) => {
+        #[test_case::test_case(Case::PromptRunEndsWithTotals ; "prompt_run_ends_with_totals")]
+        #[test_case::test_case(Case::KeyActsOnce ; "key_acts_once")]
+        #[test_case::test_case(Case::CancelQueuedItemThenRun ; "cancel_queued_item_then_run")]
+        #[test_case::test_case(Case::PermissionIsForwarded ; "permission_is_forwarded")]
+        #[test_case::test_case(Case::AutoAllowPersistsNothing ; "auto_allow_persists_nothing")]
+        #[test_case::test_case(Case::SubagentAskCarriesOrigin ; "subagent_ask_carries_origin")]
+        #[test_case::test_case(Case::NestedAskWithoutChannelIsDenied ; "nested_ask_without_channel_is_denied")]
+        #[test_case::test_case(Case::EndInputDrainsTheQueue ; "end_input_drains_the_queue")]
+        #[test_case::test_case(Case::DetachIsFinal ; "detach_is_final")]
+        #[test_case::test_case(Case::UnknownCommandIsUnsupported ; "unknown_command_is_unsupported")]
+        #[test_case::test_case(Case::SeveralSubscribersShareOneLog ; "several_subscribers_share_one_log")]
+        #[test_case::test_case(Case::AnswerRaceFirstWins ; "answer_race_first_wins")]
+        #[test_case::test_case(Case::AutoAllowAnswersOnlyItsOwnRuns ; "auto_allow_answers_only_its_own_runs")]
+        #[test_case::test_case(Case::UnattendedAskWaits ; "unattended_ask_waits")]
+        #[test_case::test_case(Case::UnrenderedAskWaits ; "unrendered_ask_waits")]
+        #[test_case::test_case(Case::UnattendedAskDeniedAfter ; "unattended_ask_denied_after")]
+        #[test_case::test_case(Case::DroppedStreamRebinds ; "dropped_stream_rebinds")]
+        #[test_case::test_case(Case::ResumeFromEverySeq ; "resume_from_every_seq")]
+        #[test_case::test_case(Case::SlowSubscriberResumes ; "slow_subscriber_resumes")]
+        #[test_case::test_case(Case::ProposedIdIsKept ; "proposed_id_is_kept")]
+        #[test_case::test_case(Case::StartConfigApplies ; "start_config_applies")]
+        #[test_case::test_case(Case::ResumeRunsWhereTheClientIs ; "resume_runs_where_the_client_is")]
+        #[test_case::test_case(Case::ModelPolicyIsEnforced ; "model_policy_is_enforced")]
+        #[test_case::test_case(Case::SlashCommandsExpandOnTheHost ; "slash_commands_expand_on_the_host")]
+        #[test_case::test_case(Case::EveryItemEndsOnce ; "every_item_ends_once")]
+        #[test_case::test_case(Case::UiGoesToItsAudience ; "ui_goes_to_its_audience")]
+        #[test_case::test_case(Case::PluginListsSurviveAReconnect ; "plugin_lists_survive_a_reconnect")]
+        #[test_case::test_case(Case::AttendReroutesAPendingAsk ; "attend_reroutes_a_pending_ask")]
+        #[test_case::test_case(Case::RebindAppliesItsAttendance ; "rebind_applies_its_attendance")]
+        #[test_case::test_case(Case::IdsSurviveAReopen ; "ids_survive_a_reopen")]
+        #[test_case::test_case(Case::ForkCutsWhereAsked ; "fork_cuts_where_asked")]
+        #[test_case::test_case(Case::CancelToolStopsOneCall ; "cancel_tool_stops_one_call")]
+        #[test_case::test_case(Case::CancelSubagentStopsIt ; "cancel_subagent_stops_it")]
+        #[test_case::test_case(Case::McpServersAreCheckedAtOpen ; "mcp_servers_are_checked_at_open")]
+        #[test_case::test_case(Case::QueuedPromptSteersTheRun ; "queued_prompt_steers_the_run")]
+        #[test_case::test_case(Case::QueuedPromptsShareOneRun ; "queued_prompts_share_one_run")]
+        #[test_case::test_case(Case::SteerJoinsTheRun ; "steer_joins_the_run")]
+        #[test_case::test_case(Case::RemoveNeverCutsTheRun ; "remove_never_cuts_the_run")]
+        #[test_case::test_case(Case::LiveOutputStreamsWhileQuiet ; "live_output_streams_while_quiet")]
+        #[test_case::test_case(Case::RetryAndCancelKeepTheTranscript ; "retry_and_cancel_keep_the_transcript")]
+        $(#[$attr])*
+        async fn $name($case: Case) $body
+    };
 }
 
 impl Case {
@@ -197,6 +254,15 @@ impl Case {
             | Self::SteerJoinsTheRun
             | Self::RemoveNeverCutsTheRun => held_then_reply(false).into(),
             Self::QueuedPromptsShareOneRun => vec![Turn::Stall(THINKING), Turn::Text(REPLY)],
+            Self::LiveOutputStreamsWhileQuiet => vec![
+                Turn::tool(LIVE_CALL, LIVE_TOOL, json!({})),
+                Turn::Text(REPLY),
+            ],
+            Self::RetryAndCancelKeepTheTranscript => vec![
+                Turn::Flake(PARTIAL),
+                Turn::Text(REPLY),
+                Turn::Stall(THINKING),
+            ],
             Self::ResumeRunsWhereTheClientIs => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::SlashCommandsExpandOnTheHost => vec![Turn::Text(REPLY), Turn::Text(SUMMARY)],
             Self::EveryItemEndsOnce => vec![Turn::Stall(THINKING)],
@@ -289,6 +355,10 @@ impl Case {
             Self::QueuedPromptsShareOneRun => queued_prompts_share_one_run(api, cwd).await,
             Self::SteerJoinsTheRun => steer_joins_the_run(api, cwd).await,
             Self::RemoveNeverCutsTheRun => remove_never_cuts_the_run(api, cwd).await,
+            Self::LiveOutputStreamsWhileQuiet => live_output_streams_while_quiet(api, cwd).await,
+            Self::RetryAndCancelKeepTheTranscript => {
+                retry_and_cancel_keep_the_transcript(api, cwd).await;
+            }
         }
     }
 }
@@ -2255,4 +2325,84 @@ fn read_under_its_key(view: &SessionView, item: &str) -> bool {
                 .first_text_content()
                 .is_some_and(|text| text.contains(FOLLOW_UP))
     })
+}
+
+/// A tool's live output reaches subscribers while the run says nothing
+/// else, as a long `bash` streams: the host samples the buffer whenever it
+/// changes, not only on the agent's next event.
+async fn live_output_streams_while_quiet(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    while body_lines(&watch.view, LIVE_CALL) != LIVE_LINES {
+        watch
+            .find(|event| match &event.event {
+                SessionEvent::ToolBody { call, .. } if call.0 == LIVE_CALL => Some(()),
+                _ => None,
+            })
+            .await;
+    }
+    assert_eq!(
+        watch.call(LIVE_CALL).status,
+        ToolStatus::Running,
+        "{NOT_LIVE}"
+    );
+
+    let stopped = api.send(&watch.id, key(SECOND), stop_call(LIVE_CALL)).await;
+    assert_eq!(stopped, Ok(CommandAck::Accepted));
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// The plain text of a root call's body, line by line.
+fn body_lines(view: &SessionView, call: &str) -> Vec<String> {
+    view.root
+        .calls
+        .get(&ToolCallId(call.into()))
+        .and_then(|state| state.body.as_ref())
+        .map(|body| {
+            body.lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a subscriber folded through a retry and a cancel is the history
+/// the host stored: the retry dropped what streamed before it, and the cut
+/// turn reads the same live as reopened.
+async fn retry_and_cancel_keep_the_transcript(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    watch
+        .find(|event| matches!(event.event, SessionEvent::Retry { .. }).then_some(()))
+        .await;
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+
+    api.send(&watch.id, key(SECOND), prompt_text(FOLLOW_UP))
+        .await
+        .expect(SEND_FAILED);
+    let run = streaming_run(&mut watch).await;
+    api.send(&watch.id, key(THIRD), cancel(CancelTarget::Run { run }))
+        .await
+        .expect(SEND_FAILED);
+    watch.run_ended().await;
+    api.close(session.clone()).await.expect(CLOSE_FAILED);
+
+    let info = api.open(resume(&session)).await.expect(OPEN_FAILED);
+    let stored = Watch::attach(api, &info.id, interactive()).await;
+    assert_eq!(
+        watch.view.root.transcript, stored.view.root.transcript,
+        "{TRANSCRIPT_DIVERGED}"
+    );
+    api.close(info.id).await.expect(CLOSE_FAILED);
 }

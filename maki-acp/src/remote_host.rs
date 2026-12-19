@@ -1,0 +1,863 @@
+//! [`SessionApi`] on a host in another process, through its native wire
+//! (decision 26). Each call is its `maki/*` method, and each `maki/event`
+//! goes to the stream it names. Nothing is mapped. A lost connection is
+//! dialed again, and each stream a caller still reads rebinds its
+//! subscription from where it left off.
+
+use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::channel::mpsc::unbounded as paste_channel;
+use futures::future::join_all;
+use futures::{Stream, StreamExt};
+use maki_protocol::{
+    ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, LoginFlow, LoginRequest,
+    LoginSite, OpenSession, RejectCode, ResumePoint, Seq, Sequenced, SessionApi, SessionEvent,
+    SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
+    Subscriber, Subscription, SubscriptionId,
+};
+use maki_storage::id::MakiId;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{debug, warn};
+
+use crate::connection::{Connection, Handler, Notification, lock};
+use crate::front::INITIALIZE;
+use crate::native::{
+    self, CLOSE, DELETE, DETACH, DROP, Detach, END, EVENT, Event, INFO, LIST, LOGIN, LOGIN_DONE,
+    LOGIN_PASTE, LOGOUT, Login, LoginId, Logout, OPEN, Paste, SEND, SUBSCRIBE, SendParams, Session,
+    StreamTag, Subscribe, Subscribed, Tagged, api_error,
+};
+
+const PEER: &str = "the maki host";
+/// The first redial is at once, the next after this, doubling up to
+/// [`RECONNECT_MAX`].
+const RECONNECT_FIRST: Duration = Duration::from_millis(100);
+const RECONNECT_MAX: Duration = Duration::from_secs(5);
+/// About a minute of tries before the host counts as gone.
+const RECONNECT_ATTEMPTS: u32 = 16;
+/// For the dial, `initialize` and `maki/info` together.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const REBIND_TIMEOUT: Duration = Duration::from_secs(10);
+const UNREADABLE: &str = "unreadable answer";
+const HOST_GONE: &str = "the connection to the host is gone";
+pub(crate) const TIMED_OUT: &str = "did not answer in time";
+
+pub type DialedReader = Box<dyn AsyncRead + Send + Unpin>;
+pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// Opens a byte stream to a host that serves the native wire, like a
+/// `maki acp` child's stdio or the daemon's socket: once to connect, and
+/// again after each lost connection.
+#[async_trait]
+pub trait Dialer: Send + Sync + 'static {
+    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)>;
+}
+
+pub struct RemoteHost {
+    shared: Arc<Shared>,
+    _redial: AbortOnDropHandle<()>,
+}
+
+struct Shared {
+    link: watch::Sender<Link>,
+    info: Mutex<HostInfo>,
+    feeds: Mutex<Feeds>,
+    /// Live events a caller may leave unread on one stream before it is let
+    /// go, as a host drops a subscriber that falls behind (decision 21).
+    feed_capacity: usize,
+}
+
+enum Link {
+    Up(Connection),
+    /// Connected again and taking the subscriptions back. Calls wait, so a
+    /// command's events still reach its stream before its ack.
+    Rejoining(Connection),
+    Down,
+    Gone(ApiError),
+}
+
+impl Link {
+    fn connected(&self) -> Option<&Connection> {
+        match self {
+            Self::Up(conn) | Self::Rejoining(conn) => Some(conn),
+            Self::Down | Self::Gone(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Feeds {
+    last_tag: StreamTag,
+    open: HashMap<StreamTag, Feed>,
+}
+
+/// One stream, as its caller reads it.
+struct Feed {
+    items: UnboundedSender<Item>,
+    /// Live events handed over and not read yet.
+    unread: Arc<AtomicUsize>,
+    /// Its `subscriber` is the attendance the host last took (decision 5).
+    request: SubscribeRequest,
+    /// The last `Attend` sent and not answered yet, under its key. A rebind
+    /// sends it, since the host may have applied it and lost the ack.
+    asked: Option<(CommandKey, Subscriber)>,
+    /// Set once the host answered the subscribe.
+    joined: Option<Subscribed>,
+    /// The `seq` of the last event handed over, where a rebind resumes.
+    /// `None` until the first catch-up ends.
+    resume: Option<Seq>,
+    /// Set while a rebind is checked. What the new stream sends waits here
+    /// until it is clear that it goes on from `resume`.
+    rejoining: Option<Rejoining>,
+}
+
+#[derive(Default)]
+struct Rejoining {
+    held: Vec<Sequenced>,
+    answered: bool,
+    ended: bool,
+}
+
+struct Item {
+    event: Sequenced,
+    /// A live event, which counts against the feed's capacity.
+    counted: bool,
+}
+
+/// What becomes of a feed.
+enum Fate {
+    Keep,
+    /// The host ended the stream.
+    End,
+    /// This side lets the stream go and tells the host to drop it, which
+    /// leaves its subscription rebindable.
+    Release,
+}
+
+impl Feed {
+    fn serves(&self, subscription: &SubscriptionId) -> bool {
+        self.joined
+            .as_ref()
+            .is_some_and(|joined| joined.id == *subscription)
+    }
+
+    fn take(&mut self, event: Sequenced, capacity: usize) -> Fate {
+        if let Some(rejoining) = &mut self.rejoining {
+            rejoining.held.push(event);
+            return self.settle(capacity);
+        }
+        if self.resume.is_some() {
+            return self.live(event, capacity);
+        }
+        if matches!(event.event, SessionEvent::ReplayComplete) {
+            self.resume = Some(event.seq);
+        }
+        self.hand(event, false)
+    }
+
+    /// `SessionEnded` always gets through, so a caller still attached at
+    /// the end reads it (decision 21).
+    fn live(&mut self, event: Sequenced, capacity: usize) -> Fate {
+        let last = matches!(event.event, SessionEvent::SessionEnded { .. });
+        if !last && self.unread.load(Ordering::Acquire) >= capacity {
+            return Fate::Release;
+        }
+        self.resume = Some(event.seq);
+        self.hand(event, true)
+    }
+
+    fn hand(&self, event: Sequenced, counted: bool) -> Fate {
+        if counted {
+            self.unread.fetch_add(1, Ordering::AcqRel);
+        }
+        match self.items.send(Item { event, counted }) {
+            Ok(()) => Fate::Keep,
+            Err(_) => Fate::Release,
+        }
+    }
+
+    fn end(&mut self, capacity: usize) -> Fate {
+        match &mut self.rejoining {
+            Some(rejoining) => {
+                rejoining.ended = true;
+                self.settle(capacity)
+            }
+            None => Fate::End,
+        }
+    }
+
+    fn answered(&mut self, capacity: usize) -> Fate {
+        if let Some(rejoining) = &mut self.rejoining {
+            rejoining.answered = true;
+        }
+        self.settle(capacity)
+    }
+
+    /// A rebound stream goes on only when its catch-up is exactly the
+    /// logged events right after `resume`. Then its `ReplayComplete` tells
+    /// the caller nothing new. Any other catch-up, like a log that lost
+    /// those events, is a new view the caller must fold from scratch, so
+    /// the stream ends and the caller subscribes again.
+    fn settle(&mut self, capacity: usize) -> Fate {
+        let Some(Rejoining { held, ended, .. }) = self.rejoining.take_if(|rejoining| {
+            rejoining.answered && (rejoining.ended || replay_complete(&rejoining.held).is_some())
+        }) else {
+            return Fate::Keep;
+        };
+        let complete = replay_complete(&held);
+        let replayed = complete.unwrap_or(held.len());
+        let after = self.resume.map_or(0, |seq| seq.0);
+        let exact = held[..replayed]
+            .iter()
+            .zip(after + 1..)
+            .all(|(event, seq)| event.seq.0 == seq)
+            && complete.is_none_or(|at| held[at].seq.0 == after + at as u64);
+        if !exact {
+            return Fate::Release;
+        }
+        for (index, event) in held.into_iter().enumerate() {
+            if Some(index) != complete && matches!(self.live(event, capacity), Fate::Release) {
+                return Fate::Release;
+            }
+        }
+        match ended {
+            true => Fate::End,
+            false => Fate::Keep,
+        }
+    }
+
+    /// The subscribe that takes this stream's subscription back on a new
+    /// connection. `None` before the first catch-up ended, since there is
+    /// no point to resume from.
+    fn rejoin(&mut self, tag: StreamTag) -> Option<Subscribe> {
+        let (Some(joined), Some(seq)) = (&self.joined, self.resume) else {
+            return None;
+        };
+        let mut request = self.request.clone();
+        if let Some((_, asked)) = &self.asked {
+            request.subscriber = asked.clone();
+        }
+        request.resume = Some(ResumePoint {
+            epoch: joined.epoch.clone(),
+            seq,
+        });
+        request.rebind = Some(joined.id.clone());
+        self.rejoining = Some(Rejoining::default());
+        Some(Subscribe {
+            stream: tag,
+            request,
+        })
+    }
+}
+
+fn replay_complete(events: &[Sequenced]) -> Option<usize> {
+    events
+        .iter()
+        .position(|event| matches!(event.event, SessionEvent::ReplayComplete))
+}
+
+/// Why a dial gave no connection.
+enum Unreached {
+    Lost(ApiError),
+    /// The peer is no maki host, or an older one, so dialing again changes
+    /// nothing.
+    Refused(ApiError),
+}
+
+impl From<Unreached> for ApiError {
+    fn from(unreached: Unreached) -> Self {
+        match unreached {
+            Unreached::Lost(e) | Unreached::Refused(e) => e,
+        }
+    }
+}
+
+impl Shared {
+    /// Never one that closed already: the redial is about to replace it.
+    async fn connection(&self) -> Result<Connection, ApiError> {
+        let mut link = self.link.subscribe();
+        loop {
+            match &*link.borrow_and_update() {
+                Link::Up(conn) if !conn.is_closed() => return Ok(conn.clone()),
+                Link::Gone(error) => return Err(error.clone()),
+                Link::Up(_) | Link::Rejoining(_) | Link::Down => {}
+            }
+            if link.changed().await.is_err() {
+                return Err(transport(HOST_GONE));
+            }
+        }
+    }
+
+    async fn handshake(self: &Arc<Self>, dialer: &dyn Dialer) -> Result<Connection, Unreached> {
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let (reader, writer) = timeout_at(deadline, dialer.dial())
+            .await
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)))
+            .map_err(|e| Unreached::Lost(transport(&format!("{PEER}: {e}"))))?;
+        let demux = Demux {
+            shared: Arc::downgrade(self),
+        };
+        let conn = Connection::new(PEER, reader, writer, |_| demux);
+        let introduced = timeout_at(deadline, introduce(&conn))
+            .await
+            .unwrap_or_else(|_| Err(Unreached::Lost(timed_out())));
+        match introduced {
+            Ok(info) => {
+                *lock(&self.info) = info;
+                Ok(conn)
+            }
+            Err(e) => {
+                conn.close();
+                Err(e)
+            }
+        }
+    }
+
+    fn open_feed(self: &Arc<Self>, request: &SubscribeRequest) -> (StreamTag, FeedStream) {
+        let (items, received) = unbounded_channel();
+        let unread = Arc::new(AtomicUsize::new(0));
+        let mut feeds = lock(&self.feeds);
+        feeds.last_tag += 1;
+        let tag = feeds.last_tag;
+        let feed = Feed {
+            items,
+            unread: Arc::clone(&unread),
+            request: request.clone(),
+            asked: None,
+            joined: None,
+            resume: None,
+            rejoining: None,
+        };
+        feeds.open.insert(tag, feed);
+        let stream = FeedStream {
+            received,
+            unread,
+            _guard: FeedGuard {
+                shared: Arc::downgrade(self),
+                tag,
+            },
+        };
+        (tag, stream)
+    }
+
+    fn joined(&self, tag: StreamTag, subscribed: &Subscribed) {
+        if let Some(feed) = lock(&self.feeds).open.get_mut(&tag) {
+            feed.joined = Some(subscribed.clone());
+        }
+    }
+
+    /// From the moment an `Attend` goes out, a rebind sends it.
+    fn asked(&self, sent: &SendParams) {
+        let Command::Attend { attendance, asks } = &sent.command else {
+            return;
+        };
+        let mut feeds = lock(&self.feeds);
+        for feed in feeds
+            .open
+            .values_mut()
+            .filter(|feed| feed.serves(&sent.subscription))
+        {
+            let mut subscriber = feed.request.subscriber.clone();
+            subscriber.attendance = attendance.clone();
+            subscriber.asks = asks.clone();
+            feed.asked = Some((sent.key.clone(), subscriber));
+        }
+    }
+
+    /// An ack makes an `Attend` the attendance, also one the host answered
+    /// from its ack cache. A refusal drops it. A lost answer leaves it
+    /// asked, since the host may still have applied it.
+    fn answered(&self, sent: &SendParams, acked: &Result<CommandAck, ApiError>) {
+        let Command::Attend { attendance, asks } = &sent.command else {
+            return;
+        };
+        if matches!(acked, Err(ApiError::Transport { .. })) {
+            return;
+        }
+        let mut feeds = lock(&self.feeds);
+        for feed in feeds
+            .open
+            .values_mut()
+            .filter(|feed| feed.serves(&sent.subscription))
+        {
+            if acked.is_ok() {
+                feed.request.subscriber.attendance = attendance.clone();
+                feed.request.subscriber.asks = asks.clone();
+            }
+            if feed.asked.as_ref().is_some_and(|(key, _)| *key == sent.key) {
+                feed.asked = None;
+            }
+        }
+    }
+
+    /// An event this build cannot read, of a variant it knows, means a
+    /// broken peer. Ending its stream shows that, where skipping it would
+    /// hide a gap.
+    fn event(&self, params: Value) {
+        let Event { stream, sequenced } = match serde_json::from_value::<Event<Value>>(params) {
+            Ok(event) => event,
+            Err(e) => {
+                warn!(error = %e, "unreadable event");
+                return;
+            }
+        };
+        match serde_json::from_value::<Sequenced>(sequenced) {
+            Ok(sequenced) => {
+                self.with_feed(stream, |feed, capacity| feed.take(sequenced, capacity))
+            }
+            Err(e) => {
+                warn!(stream, error = %e, "unreadable event");
+                self.with_feed(stream, |_, _| Fate::Release);
+            }
+        }
+    }
+
+    fn with_feed(&self, tag: StreamTag, act: impl FnOnce(&mut Feed, usize) -> Fate) {
+        let fate = {
+            let mut feeds = lock(&self.feeds);
+            let Some(feed) = feeds.open.get_mut(&tag) else {
+                return;
+            };
+            let fate = act(feed, self.feed_capacity);
+            if !matches!(fate, Fate::Keep) {
+                feeds.open.remove(&tag);
+            }
+            fate
+        };
+        if matches!(fate, Fate::Release) {
+            self.tell(DROP, Tagged { stream: tag });
+        }
+    }
+
+    /// The caller let its stream go.
+    fn release(&self, tag: StreamTag) {
+        if lock(&self.feeds).open.remove(&tag).is_some() {
+            self.tell(DROP, Tagged { stream: tag });
+        }
+    }
+
+    /// Nothing to tell while dialing again: the lost connection dropped
+    /// every stream.
+    fn tell(&self, method: &str, params: impl Serialize) {
+        let link = self.link.borrow();
+        let Some(conn) = link.connected() else {
+            return;
+        };
+        match serde_json::to_value(params) {
+            Ok(params) => conn.notify(method, params),
+            Err(e) => warn!(method, error = %e, "could not encode a notification"),
+        }
+    }
+
+    /// Takes back the subscription of every stream a caller still reads.
+    async fn rejoin(&self, conn: &Connection) {
+        let mut rebinds = Vec::new();
+        lock(&self.feeds)
+            .open
+            .retain(|tag, feed| match feed.rejoin(*tag) {
+                Some(subscribe) => {
+                    rebinds.push((subscribe, feed.items.clone()));
+                    true
+                }
+                None => false,
+            });
+        let rebinds = rebinds
+            .into_iter()
+            .map(|(subscribe, items)| self.rebind(conn, subscribe, items));
+        join_all(rebinds).await;
+    }
+
+    /// The host took the subscription back when it answers with the same
+    /// id in the same epoch. Otherwise the grace period ran out or the host
+    /// restarted: the stream ends, and a fresh subscription nobody asked
+    /// for is detached. A connection lost again leaves the stream to the
+    /// next one. A caller that drops the stream meanwhile cancels the
+    /// request, so the host attaches nothing nobody reads.
+    async fn rebind(&self, conn: &Connection, subscribe: Subscribe, items: UnboundedSender<Item>) {
+        let answer = tokio::select! {
+            () = items.closed() => return,
+            answer = timeout(REBIND_TIMEOUT, call::<Subscribed>(conn, SUBSCRIBE, &subscribe)) => {
+                answer.unwrap_or_else(|_| Err(timed_out()))
+            }
+        };
+        let Subscribe { stream, request } = subscribe;
+        match answer {
+            Ok(joined)
+                if request.rebind.as_ref() == Some(&joined.id)
+                    && request
+                        .resume
+                        .as_ref()
+                        .is_some_and(|resume| resume.epoch == joined.epoch) =>
+            {
+                self.with_feed(stream, Feed::answered);
+            }
+            Err(ApiError::Transport { .. }) if conn.is_closed() => {
+                debug!(stream, "lost the host again while rebinding");
+            }
+            answer => {
+                debug!(stream, "the host did not take the subscription back");
+                self.with_feed(stream, |_, _| Fate::End);
+                if let Ok(stray) = answer {
+                    let detach = Detach {
+                        subscription: stray.id,
+                    };
+                    if let Err(e) = call::<()>(conn, DETACH, &detach).await {
+                        debug!(stream, error = %e, "could not detach a stray subscription");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dials again each time the connection is lost, until the host stays out
+/// of reach or refuses the native wire.
+async fn redial(shared: Arc<Shared>, dialer: Arc<dyn Dialer>, mut conn: Connection) {
+    loop {
+        conn.closed().await;
+        shared.link.send_replace(Link::Down);
+        conn = match reconnect(&shared, &*dialer).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                warn!(error = %e, "gave up on the host");
+                shared.link.send_replace(Link::Gone(e));
+                lock(&shared.feeds).open.clear();
+                return;
+            }
+        };
+        shared.link.send_replace(Link::Rejoining(conn.clone()));
+        shared.rejoin(&conn).await;
+        if !conn.is_closed() {
+            shared.link.send_replace(Link::Up(conn.clone()));
+        }
+    }
+}
+
+async fn reconnect(shared: &Arc<Shared>, dialer: &dyn Dialer) -> Result<Connection, ApiError> {
+    let mut delay = RECONNECT_FIRST;
+    let mut attempt = 1;
+    loop {
+        match shared.handshake(dialer).await {
+            Ok(conn) => return Ok(conn),
+            Err(Unreached::Refused(e)) => return Err(e),
+            Err(Unreached::Lost(e)) if attempt >= RECONNECT_ATTEMPTS => return Err(e),
+            Err(Unreached::Lost(e)) => {
+                debug!(attempt, error = %e, "could not reach the host again")
+            }
+        }
+        sleep(delay).await;
+        delay = (delay * 2).min(RECONNECT_MAX);
+        attempt += 1;
+    }
+}
+
+/// Makes sure the peer serves the native wire, and learns what it does.
+async fn introduce(conn: &Connection) -> Result<HostInfo, Unreached> {
+    let answer = conn
+        .request(INITIALIZE, native::initialize())
+        .await
+        .map_err(|e| Unreached::Lost(api_error(e)))?;
+    native::check_initialized(&answer, PEER).map_err(Unreached::Refused)?;
+    call(conn, INFO, Map::new()).await.map_err(Unreached::Lost)
+}
+
+impl RemoteHost {
+    /// `feed_capacity` is how many live events a caller may leave unread on
+    /// one stream before the stream is let go, like
+    /// `HostSettings::feed_capacity` on the host.
+    pub async fn connect(dialer: Arc<dyn Dialer>, feed_capacity: usize) -> Result<Self, ApiError> {
+        let shared = Arc::new(Shared {
+            link: watch::channel(Link::Down).0,
+            info: Mutex::default(),
+            feeds: Mutex::default(),
+            feed_capacity,
+        });
+        let conn = shared.handshake(&*dialer).await?;
+        shared.link.send_replace(Link::Up(conn.clone()));
+        let redial = tokio::spawn(redial(Arc::clone(&shared), dialer, conn));
+        Ok(Self {
+            shared,
+            _redial: AbortOnDropHandle::new(redial),
+        })
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<T, ApiError> {
+        let conn = self.shared.connection().await?;
+        call(&conn, method, params).await
+    }
+}
+
+/// The connection's reader holds a handle to it, so it only ends once this
+/// side closes it.
+impl Drop for RemoteHost {
+    fn drop(&mut self) {
+        if let Some(conn) = self.shared.link.borrow().connected() {
+            conn.close();
+        }
+    }
+}
+
+#[async_trait]
+impl SessionApi for RemoteHost {
+    /// A new session always goes under an id proposed here, so an open
+    /// whose answer was lost with its connection can be sent again as is.
+    /// If the first one made the session, the host answers `SessionExists`
+    /// and a resume of that id returns it.
+    async fn open(&self, mut req: OpenSession) -> Result<SessionInfo, ApiError> {
+        let OpenSession::New { id, policy, .. } = &mut req else {
+            return self.call(OPEN, req).await;
+        };
+        let made = OpenSession::Resume {
+            id: id
+                .get_or_insert_with(|| SessionId(MakiId::generate().to_string()))
+                .clone(),
+            cwd: None,
+            policy: policy.clone(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let mut maybe_made = false;
+        loop {
+            let conn = self.shared.connection().await?;
+            match call(&conn, OPEN, &req).await {
+                Err(ApiError::Transport { .. }) if conn.is_closed() => maybe_made = true,
+                Err(ApiError::Rejected {
+                    code: RejectCode::SessionExists,
+                    ..
+                }) if maybe_made => return call(&conn, OPEN, made).await,
+                opened => return opened,
+            }
+        }
+    }
+
+    async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
+        self.call(LIST, filter).await
+    }
+
+    async fn send(
+        &self,
+        sub: &SubscriptionId,
+        key: CommandKey,
+        cmd: Command,
+    ) -> Result<CommandAck, ApiError> {
+        let sent = SendParams {
+            subscription: sub.clone(),
+            key,
+            command: cmd,
+        };
+        self.shared.asked(&sent);
+        let acked = self.call(SEND, &sent).await;
+        self.shared.answered(&sent, &acked);
+        acked
+    }
+
+    /// The stream is registered before the request goes out, so the events
+    /// that beat the answer already have a home.
+    async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError> {
+        let conn = self.shared.connection().await?;
+        let (tag, events) = self.shared.open_feed(&req);
+        let subscribe = Subscribe {
+            stream: tag,
+            request: req,
+        };
+        let subscribed: Subscribed = call(&conn, SUBSCRIBE, subscribe).await?;
+        self.shared.joined(tag, &subscribed);
+        let Subscribed { id, epoch } = subscribed;
+        Ok(Subscription {
+            id,
+            epoch,
+            events: Box::pin(events),
+        })
+    }
+
+    async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError> {
+        let detach = Detach {
+            subscription: sub.clone(),
+        };
+        self.call(DETACH, detach).await
+    }
+
+    async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError> {
+        self.call(CLOSE, Session { session: id }).await
+    }
+
+    async fn delete(&self, id: SessionId) -> Result<(), ApiError> {
+        self.call(DELETE, Session { session: id }).await
+    }
+
+    fn info(&self) -> HostInfo {
+        lock(&self.shared.info).clone()
+    }
+
+    /// Where the user sits is for the host's transport to say (decision 9),
+    /// so `site` goes no further.
+    async fn login(&self, req: LoginRequest, _site: LoginSite) -> Result<LoginFlow, ApiError> {
+        let conn = self.shared.connection().await?;
+        let Login { login, page } = call::<Login>(&conn, LOGIN, req).await?;
+        let waiting = serde_json::to_value(LoginId { login }).map_err(|e| internal(&e))?;
+        let done = conn.request(LOGIN_DONE, waiting);
+        let (paste, mut pastes) = paste_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(text) = pastes.next().await {
+                match serde_json::to_value(Paste { login, text }) {
+                    Ok(params) => conn.notify(LOGIN_PASTE, params),
+                    Err(e) => warn!(error = %e, "could not encode a paste"),
+                }
+            }
+        });
+        Ok(LoginFlow {
+            page,
+            paste,
+            done: Box::pin(async move { done.await.map(|_| ()).map_err(api_error) }),
+        })
+    }
+
+    async fn logout(&self, provider: &str) -> Result<(), ApiError> {
+        let logout = Logout {
+            provider: provider.to_owned(),
+        };
+        self.call(LOGOUT, logout).await
+    }
+}
+
+async fn call<T: DeserializeOwned>(
+    conn: &Connection,
+    method: &str,
+    params: impl Serialize,
+) -> Result<T, ApiError> {
+    let params = serde_json::to_value(params).map_err(|e| internal(&e))?;
+    let answer = conn.request(method, params).await.map_err(api_error)?;
+    serde_json::from_value(answer).map_err(|e| transport(&format!("{UNREADABLE} to {method}: {e}")))
+}
+
+fn transport(message: &str) -> ApiError {
+    ApiError::Transport {
+        message: message.to_owned(),
+    }
+}
+
+fn timed_out() -> ApiError {
+    transport(&format!("{PEER} {TIMED_OUT}"))
+}
+
+fn internal(error: &serde_json::Error) -> ApiError {
+    ApiError::Internal {
+        message: error.to_string(),
+    }
+}
+
+/// One connection's handler: hands each event to its stream.
+struct Demux {
+    shared: Weak<Shared>,
+}
+
+impl Handler for Demux {
+    fn notification(&self, notification: Notification) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let Notification { method, params } = notification;
+        match method.as_str() {
+            EVENT => shared.event(params),
+            END => match serde_json::from_value::<Tagged>(params) {
+                Ok(Tagged { stream }) => shared.with_feed(stream, Feed::end),
+                Err(e) => warn!(error = %e, "unreadable stream end"),
+            },
+            _ => debug!(method = %method, "unknown notification"),
+        }
+    }
+}
+
+struct FeedStream {
+    received: UnboundedReceiver<Item>,
+    unread: Arc<AtomicUsize>,
+    _guard: FeedGuard,
+}
+
+impl Stream for FeedStream {
+    type Item = Sequenced;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Sequenced>> {
+        let this = self.get_mut();
+        this.received.poll_recv(cx).map(|item| {
+            item.map(|Item { event, counted }| {
+                if counted {
+                    this.unread.fetch_sub(1, Ordering::AcqRel);
+                }
+                event
+            })
+        })
+    }
+}
+
+/// Dropping a stream lets it go on the host too, which keeps its
+/// subscription rebindable. It also cancels a rebind in flight, which
+/// waits on `received` closing.
+struct FeedGuard {
+    shared: Weak<Shared>,
+    tag: StreamTag,
+}
+
+impl Drop for FeedGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.release(self.tag);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+
+    use super::*;
+    use crate::connection::test_support::connect;
+
+    const HANDED_OUT: &str = "a call got a connection that closed";
+    const NOT_HANDED: &str = "a call never got the new connection";
+
+    fn idle(_: &Connection) -> Demux {
+        Demux {
+            shared: Weak::new(),
+        }
+    }
+
+    /// The redial has not seen the close yet, so the link still names the
+    /// closed connection. A call waits for the next one instead.
+    #[tokio::test]
+    async fn a_closed_connection_is_never_handed_to_a_call() {
+        let (closed, peer) = connect(idle);
+        drop(peer);
+        closed.closed().await;
+        let shared = Shared {
+            link: watch::channel(Link::Up(closed)).0,
+            info: Mutex::default(),
+            feeds: Mutex::default(),
+            feed_capacity: 0,
+        };
+        let mut waiting = Box::pin(shared.connection());
+        assert!(waiting.as_mut().now_or_never().is_none(), "{HANDED_OUT}");
+
+        let (next, _peer) = connect(idle);
+        shared.link.send_replace(Link::Up(next));
+        let handed = waiting.await.expect(NOT_HANDED);
+        assert!(!handed.is_closed(), "{HANDED_OUT}");
+    }
+}

@@ -1,7 +1,7 @@
 # Remote maki: decision record
 
-Internal record for the remote maki work (one session host, thin frontends, ACP v2 on
-the wire). Recorded in WP1. Until WP11 (decision 2) a decision is edited in place. From
+Internal record for the remote maki work (one session host, thin frontends, ACP v2 for
+other clients and the `SessionApi` itself between maki processes). Recorded in WP1. Until WP11 (decision 2) a decision is edited in place. From
 then on it changes only by a new entry here that names the one it replaces.
 
 ## Background
@@ -23,17 +23,27 @@ then on it changes only by a new entry here that names the one it replaces.
 
 ## 1. Wire
 
-**Decision.** Every client speaks ACP v2. The in-memory model is
-`maki-protocol::SessionEvent`, and v2 is one lossless codec of it.
+**Decision.** Clients of other makers (Zed, JetBrains, web, phone) speak ACP v2. Between
+maki processes the wire is the `SessionApi` itself (decision 26), which a maki peer asks
+for at `initialize`. Either way the in-memory model is `maki-protocol::SessionEvent`, and
+v2 is one lossless codec of it. (Rev 8, WP11: maki peers spoke v2 before.)
 
-**Why.** A native wire would rebuild the same ideas and still need an ACP adapter. On v2,
-Zed, JetBrains, web and phone clients see the same stream as the TUI, minus maki
-extensions. `SessionEvent` is not a v2 mirror, because a mirror loses the committed
-provider `Message`s that `-p --verbose` and the SDK print.
+**Why.** On v2, other clients see the same stream as the TUI, minus maki extensions.
+`SessionEvent` is not a v2 mirror, because a mirror loses the committed provider
+`Message`s that `-p --verbose` and the SDK print. Between maki processes v2 could not
+keep a remote fold equal to a local one: it carried no subscription id, flattened error
+codes, answered before the events of a command, served one subscriber per connection,
+could not rebind, and had no method for many commands. Fixing that took a `_sh.maki/*`
+method for every `SessionApi` call, and the tripwire of decision 12 fired.
 
 **Consequences.**
 - `SessionEvent` is `AgentEvent` minus pointers, plus ids, run lifecycle and origin.
-- `_meta` carries what v2 has no field for.
+- Both wires share the `Connection`, the daemon and the relay. `initialize` picks the
+  frontend of each connection: `"sh.maki/session_api"` in the client's capability
+  `_meta` gets the native wire, a protocol version gets ACP v1 or v2.
+- `RemoteHost` speaks only the native wire. A host that answers with ACP is refused,
+  and the error names the version it offered, so an older maki reads as one.
+- On v2, `_meta` carries what v2 has no field for.
 - Extension names:
   - methods: `_sh.maki/<area>/<verb>`
   - enum values: `_sh.maki/<name>`
@@ -45,7 +55,7 @@ provider `Message`s that `-p --verbose` and the SDK print.
   own name when every host does it (`queue_move`, `auth_code`). A connection is served
   one only when the client is a maki peer that advertised its key, and the host does
   the command, so a command the host lacks is never offered. Everyone else gets
-  `-32601`.
+  `-32601`. The extensions serve v2 clients that know maki, never a maki peer.
 - `_sh.maki/queue/move` breaks v2's rule that held prompts run in the order received.
   A client that sends it asked for that.
 - Rewind is v2's `session/rewind` with `session_rewound`, never an extension, and is
@@ -304,16 +314,22 @@ Mutable host state kept beside the log drifts from what clients see.
 
 ## 12. Tripwire for a native wire
 
-**Decision.** Stay on ACP v2. Switch to a native wire only if:
-- maki-only extensions dominate traffic between maki processes, or
-- v2 breaks things faster than both ends can be upgraded together.
+**Decision.** The tripwire fired in WP11 (rev 8), so maki processes speak the native wire
+(decision 26) and other clients stay on ACP v2. Clients of other makers move off v2 only
+if v2 breaks things faster than both ends can be upgraded together.
 
-**Why.** Either case means ACP no longer pays for itself.
+**Why.** The tripwire was maki-only extensions dominating the traffic between maki
+processes. Keeping a remote fold equal to a local one on v2 needed a `_sh.maki/*` method
+for each `SessionApi` call, which is that. The native wire costs nothing to keep
+lossless, because the `maki-protocol` types are its schema.
 
 **Consequences.**
 - Pin the v2 schema and upgrade host and client together. WP9's round trip and acp-tck
   catch drift. acp-tck is experimental, so its failures get triaged first.
-- `SessionEvent` stays wire-independent, so a switch replaces a codec, not the model.
+- `SessionEvent` stays wire-independent: the native wire carries it as it is, and v2
+  through its codec.
+- The native wire changes only as the protocol types do, append-only from WP11
+  (decision 2). An older peer reads a newer one, with `Unknown` for what it cannot name.
 
 ## 13. `/move` is not scheduled
 
@@ -765,3 +781,90 @@ that already came.
 - The host decides "not running" from what it can stop now, not from the fold alone, so
   a call that ended between the event and the cancel is refused, never acknowledged
   with nothing done.
+
+## 26. The native wire
+
+**Decision.** A maki peer asks for the native wire with capability `_meta`
+`"sh.maki/session_api": 1` in an `initialize` shaped as v2's. A host that serves it
+answers with the same entry. From then on the connection carries one JSON-RPC method per
+`SessionApi` call, and its params and result are the `maki-protocol` types:
+
+| Method | Params | Result |
+|---|---|---|
+| `maki/info` | `{}` | `HostInfo` |
+| `maki/open` | `OpenSession` | `SessionInfo` |
+| `maki/list` | `ListFilter` | `[SessionSummary]` |
+| `maki/send` | `{ subscription, key, command }` | `CommandAck` |
+| `maki/subscribe` | `{ stream, request: SubscribeRequest }` | `{ id, epoch }` |
+| `maki/detach` | `{ subscription }` | `null` |
+| `maki/close` | `{ session }` | `SessionTotals` |
+| `maki/delete` | `{ session }` | `null` |
+| `maki/login` | `LoginRequest` | `{ login, page: LoginPage? }` |
+| `maki/login/done` | `{ login }` | `null`, once the login ended |
+| `maki/logout` | `{ provider }` | `null` |
+
+The client also sends the notifications `maki/login/paste { login, text }` and
+`maki/drop { stream }`. The host sends `maki/event { stream, sequenced }` and
+`maki/end { stream }`.
+
+**Why.** Nothing is mapped, so nothing is lost, and a type added to the protocol is on
+the wire at once. Open enums keep what one side cannot name (decision 2).
+
+**Consequences.**
+- **Streams.** The client numbers each subscribe with a `stream`, unique on its
+  connection, before the request goes out. So it can read the events that beat the
+  answer, and a rebind that reuses a `SubscriptionId` never mixes in the old stream's
+  last events. `maki/end` says the host ended the stream: a detach, `SessionEnded`, or a
+  rebind that took it over.
+- **Errors.** A refusal of the host is code `-32001` with the whole `ApiError` as `data`,
+  so the client gets the very error back, an `Unknown` included. Anything else (no such
+  method, bad params, a lost connection) reads as `ApiError::Transport`.
+- **Order.** One writer per connection writes all the host side owes. Before it answers
+  a call, it writes the events already on the streams the call touched: the
+  subscription's for `send` and `detach`, the session's for `close` and `delete`. So a
+  command's events reach the client before its ack (decision 15). It reads them outside
+  tokio's coop budget, which would otherwise report a full stream as empty. A
+  subscribe's answer goes out before its stream's first event.
+- **Backpressure.** Apart from that drain, which only writes what the host already holds,
+  the writer reads a stream only while less than 1 MiB of output waits for the client. A
+  slow client falls behind on the host, which drops it after `feed_capacity` events and
+  lets it resume (decision 21). The host's process never buffers its events.
+- **Command order.** A subscription's commands reach the host one at a time, in the order
+  they came, so a client need not wait for an ack to send the next. Keystrokes
+  (`Command::Ui`) keep their own order and never wait behind a command.
+- **Detach versus drop.** `maki/detach` is final. `maki/drop`, a lost connection and the
+  end of the client's input only drop the host's stream, and the subscription stays
+  rebindable for the grace period (decision 4).
+- **A subscribe given up** by a `maki/drop` before its answer, a `$/cancel_request` or
+  the end of the client's input never attaches. If the host minted its id, the client
+  never learned it, so the frontend detaches it rather than let it hold asks for the
+  grace period. A rebind that got its own id back is only dropped.
+- **Login.** The site is the transport's (decision 9), so `maki/login` carries none.
+  Pastes go as notifications. Cancelling `maki/login/done`, or losing the connection,
+  gives the login up, as dropping `LoginFlow::done` does.
+- **`RemoteHost`** is a thin transport. Per stream it keeps only the resume point and the
+  `Subscriber` it attends with. A lost connection is dialed again with backoff, and each
+  stream rebinds from its resume point. Calls wait for that, and never get a connection
+  that already closed. Calls in flight fail with `ApiError::Transport`, and the caller
+  sends again under the same key.
+- **A rebound stream goes on** only if the host takes the same id back in the same epoch
+  and the catch-up is exactly the logged events after the resume point, so the caller
+  has nothing new to fold. Else the stream ends and the caller subscribes again, as after
+  any lost connection. A connection lost again mid-rebind leaves the stream to the next
+  one. A caller that drops its stream cancels its rebind.
+- **Attendance across a rebind.** A rebind sends the last `Attend` asked for, not the
+  last one acked: the host may have applied one whose ack was lost, and `Attend` is
+  idempotent. Only the host's refusal undoes it.
+- **Open is idempotent.** `RemoteHost` sends every `OpenSession::New` under an id it
+  proposes, so an open lost with its connection can go again as it was. If the host
+  answers `SessionExists`, the first one made the session, and a `Resume` of that id
+  returns it.
+- **Reaching the host.** The dial, `initialize` and `maki/info` share one deadline. A
+  peer that answers without the native wire (ACP v1 or v2) is refused for good:
+  `RemoteHost` stops dialing, and every call fails with that error.
+- A caller that leaves `feed_capacity` live events unread loses its stream, and
+  `RemoteHost` drops it on the host too (decision 21).
+- A native connection serves the host of its own process. Relaying a maki peer to another
+  folder's worker is the daemon's job (WP13).
+- Later versions add methods and fields under the same rules as the types. An unknown
+  method gets `-32601`, which reads as `ApiError::Transport`.

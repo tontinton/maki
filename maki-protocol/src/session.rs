@@ -394,8 +394,8 @@ pub enum LiveState {
     RequiresAction,
     /// The host that owns the session stopped answering, like a crashed
     /// worker. ACP v2 calls this `unknown`, but it is not our `Unknown`,
-    /// which is a state this build cannot name. The relay or `RemoteHost`
-    /// says it, never the owning host.
+    /// which is a state this build cannot name. The relay (WP13) says it
+    /// for a session whose worker died, never the owning host.
     Unreachable,
     #[serde(skip)]
     Unknown(Value),

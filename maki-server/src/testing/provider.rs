@@ -28,6 +28,9 @@ const SCRIPT_EXHAUSTED: &str = "the script has no turn left for this request";
 const SYSTEM_CHANGED: &str = "system changed between requests";
 const TOOLS_EDITED: &str = "tools were edited between requests";
 const MESSAGES_EDITED: &str = "earlier messages were edited between requests";
+/// A status the agent retries after.
+const OVERLOADED: u16 = 529;
+const OVERLOADED_MESSAGE: &str = "overloaded";
 
 /// One answer to one model request. Text ends the turn, a tool call asks
 /// for its result.
@@ -40,6 +43,9 @@ pub enum Turn {
     },
     /// Streams the text, then never answers, so a cancel lands mid-stream.
     Stall(&'static str),
+    /// Streams the text, then fails as an overloaded provider does, so the
+    /// agent drops what streamed and retries with the next turn.
+    Flake(&'static str),
 }
 
 impl Turn {
@@ -166,6 +172,15 @@ impl Provider for ScriptedProvider {
                 Some(Turn::Stall(text)) => {
                     let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
                     pending().await
+                }
+                Some(Turn::Flake(text)) => {
+                    let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
+                    Err(AgentError::Api {
+                        status: OVERLOADED,
+                        message: OVERLOADED_MESSAGE.into(),
+                        retry_after: None,
+                        retry_refused: false,
+                    })
                 }
                 None => Err(AgentError::Tool {
                     tool: SLUG.into(),

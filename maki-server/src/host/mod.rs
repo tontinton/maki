@@ -1221,54 +1221,18 @@ mod tests {
         )
     }
 
-    #[test_case(Case::PromptRunEndsWithTotals ; "prompt_run_ends_with_totals")]
-    #[test_case(Case::KeyActsOnce ; "key_acts_once")]
-    #[test_case(Case::CancelQueuedItemThenRun ; "cancel_queued_item_then_run")]
-    #[test_case(Case::PermissionIsForwarded ; "permission_is_forwarded")]
-    #[test_case(Case::AutoAllowPersistsNothing ; "auto_allow_persists_nothing")]
-    #[test_case(Case::SubagentAskCarriesOrigin ; "subagent_ask_carries_origin")]
-    #[test_case(Case::NestedAskWithoutChannelIsDenied ; "nested_ask_without_channel_is_denied")]
-    #[test_case(Case::EndInputDrainsTheQueue ; "end_input_drains_the_queue")]
-    #[test_case(Case::DetachIsFinal ; "detach_is_final")]
-    #[test_case(Case::UnknownCommandIsUnsupported ; "unknown_command_is_unsupported")]
-    #[test_case(Case::SeveralSubscribersShareOneLog ; "several_subscribers_share_one_log")]
-    #[test_case(Case::AnswerRaceFirstWins ; "answer_race_first_wins")]
-    #[test_case(Case::AutoAllowAnswersOnlyItsOwnRuns ; "auto_allow_answers_only_its_own_runs")]
-    #[test_case(Case::UnattendedAskWaits ; "unattended_ask_waits")]
-    #[test_case(Case::UnrenderedAskWaits ; "unrendered_ask_waits")]
-    #[test_case(Case::UnattendedAskDeniedAfter ; "unattended_ask_denied_after")]
-    #[test_case(Case::DroppedStreamRebinds ; "dropped_stream_rebinds")]
-    #[test_case(Case::ResumeFromEverySeq ; "resume_from_every_seq")]
-    #[test_case(Case::SlowSubscriberResumes ; "slow_subscriber_resumes")]
-    #[test_case(Case::ProposedIdIsKept ; "proposed_id_is_kept")]
-    #[test_case(Case::StartConfigApplies ; "start_config_applies")]
-    #[test_case(Case::ResumeRunsWhereTheClientIs ; "resume_runs_where_the_client_is")]
-    #[test_case(Case::ModelPolicyIsEnforced ; "model_policy_is_enforced")]
-    #[test_case(Case::SlashCommandsExpandOnTheHost ; "slash_commands_expand_on_the_host")]
-    #[test_case(Case::EveryItemEndsOnce ; "every_item_ends_once")]
-    #[test_case(Case::UiGoesToItsAudience ; "ui_goes_to_its_audience")]
-    #[test_case(Case::PluginListsSurviveAReconnect ; "plugin_lists_survive_a_reconnect")]
-    #[test_case(Case::AttendReroutesAPendingAsk ; "attend_reroutes_a_pending_ask")]
-    #[test_case(Case::RebindAppliesItsAttendance ; "rebind_applies_its_attendance")]
-    #[test_case(Case::IdsSurviveAReopen ; "ids_survive_a_reopen")]
-    #[test_case(Case::ForkCutsWhereAsked ; "fork_cuts_where_asked")]
-    #[test_case(Case::CancelToolStopsOneCall ; "cancel_tool_stops_one_call")]
-    #[test_case(Case::CancelSubagentStopsIt ; "cancel_subagent_stops_it")]
-    #[test_case(Case::McpServersAreCheckedAtOpen ; "mcp_servers_are_checked_at_open")]
-    #[test_case(Case::QueuedPromptSteersTheRun ; "queued_prompt_steers_the_run")]
-    #[test_case(Case::QueuedPromptsShareOneRun ; "queued_prompts_share_one_run")]
-    #[test_case(Case::SteerJoinsTheRun ; "steer_joins_the_run")]
-    #[test_case(Case::RemoveNeverCutsTheRun ; "remove_never_cuts_the_run")]
-    #[tokio::test(start_paused = true)]
-    async fn the_api_suite_passes_on_a_local_host(case: Case) {
-        let state = TempDir::new().unwrap();
-        let cwd = TempDir::new().unwrap();
-        let host = host(
-            ScriptedProvider::new(case.script()),
-            &state,
-            case.settings(),
-        );
-        case.run(&host, cwd.path()).await;
+    crate::every_case! {
+        #[tokio::test(start_paused = true)]
+        async fn the_api_suite_passes_on_a_local_host(case: Case) {
+            let state = TempDir::new().unwrap();
+            let cwd = TempDir::new().unwrap();
+            let host = host(
+                ScriptedProvider::new(case.script()),
+                &state,
+                case.settings(),
+            );
+            case.run(&host, cwd.path()).await;
+        }
     }
 
     fn policy() -> Policy {

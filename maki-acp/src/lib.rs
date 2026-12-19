@@ -3,13 +3,16 @@ pub mod connection;
 pub mod elicitation;
 mod front;
 pub mod methods;
+mod native;
 pub mod permissions;
 mod pump;
+pub mod remote_host;
 pub mod router;
 pub mod server;
 pub mod translate;
 pub mod v2;
 
+pub use remote_host::{Dialer, RemoteHost};
 pub use router::RELAYED_ENV;
 
 use std::ffi::OsString;

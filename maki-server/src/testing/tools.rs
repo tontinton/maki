@@ -1,24 +1,32 @@
 //! Tools the suite's scripted model calls: one that meets the permission
-//! prompt, one that stands in for a subagent asking through the root, and
-//! one that works until it is stopped.
+//! prompt, one that stands in for a subagent asking through the root, one
+//! that works until it is stopped, and one that streams to a live buffer
+//! while the run is otherwise quiet, like a chatty `bash`.
 
 use std::borrow::Cow;
 use std::future::ready;
 use std::sync::Arc;
+use std::time::Duration;
 
 use maki_agent::permissions::TaggedAnswer;
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
     PermissionScopes, Tool, ToolContext, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
 };
-use maki_agent::{AgentEvent, Envelope, SessionControl, SubagentInfo, ToolOutput};
+use maki_agent::{
+    AgentEvent, Envelope, SessionControl, SharedBuf, SnapshotLine, SubagentInfo, ToolOutput,
+};
 use maki_config::ToolKey;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::time::sleep;
 
 pub(super) const GUARDED_TOOL: &str = "guarded";
 pub(super) const DELEGATE_TOOL: &str = "delegate";
 pub(super) const HOLD_TOOL: &str = "hold";
+pub(super) const LIVE_TOOL: &str = "live";
+/// What a live call writes to its buffer, a line at a time.
+pub(super) const LIVE_LINES: [&str; 3] = ["compiling", "linking", "finished"];
 /// `true` makes a held call open a stand-in subagent and wait on it.
 pub(super) const SUBAGENT_FIELD: &str = "subagent";
 /// What a held call answers once it was stopped.
@@ -36,6 +44,9 @@ const PLUGIN: &str = "api-suite";
 const GUARDED_DESCRIPTION: &str = "Runs once the user allows its target.";
 const DELEGATE_DESCRIPTION: &str = "Hands the work to a subagent.";
 const HOLD_DESCRIPTION: &str = "Works until it is stopped.";
+const LIVE_DESCRIPTION: &str = "Streams its output until it is stopped.";
+/// Before each line of a live call, on the paused clock the suite runs on.
+const LIVE_LINE_GAP: Duration = Duration::from_secs(1);
 const REGISTER_FAILED: &str = "the suite's tools must register";
 
 pub(super) fn registry() -> Arc<ToolRegistry> {
@@ -43,7 +54,12 @@ pub(super) fn registry() -> Arc<ToolRegistry> {
     let source = ToolSource {
         plugin: Arc::from(PLUGIN),
     };
-    let tools: [Arc<dyn Tool>; 3] = [Arc::new(Guarded), Arc::new(Delegate), Arc::new(Hold)];
+    let tools: [Arc<dyn Tool>; 4] = [
+        Arc::new(Guarded),
+        Arc::new(Delegate),
+        Arc::new(Hold),
+        Arc::new(Live),
+    ];
     for tool in tools {
         registry
             .register(tool, source.clone())
@@ -201,6 +217,52 @@ impl ToolInvocation for HoldCall {
             } else {
                 ctx.cancel.cancelled().await;
             }
+            ToolExecResult::from(Ok(ToolOutput::Plain(STOPPED.into())))
+        })
+    }
+}
+
+/// Hands the host a live buffer and writes [`LIVE_LINES`] to it, a line
+/// at a time, saying nothing else. Then it works until it is stopped.
+struct Live;
+
+struct LiveCall;
+
+impl Tool for Live {
+    fn name(&self) -> &str {
+        LIVE_TOOL
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        LIVE_DESCRIPTION.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        Ok(Box::new(LiveCall))
+    }
+}
+
+impl ToolInvocation for LiveCall {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(LIVE_TOOL.into()))
+    }
+
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        Box::pin(async move {
+            let buf = Arc::new(SharedBuf::default());
+            let _ = ctx.event_tx.send(AgentEvent::LiveToolBuf {
+                id: ctx.tool_use_id.clone().unwrap_or_default(),
+                body: Arc::clone(&buf),
+            });
+            for line in LIVE_LINES {
+                sleep(LIVE_LINE_GAP).await;
+                buf.append(SnapshotLine::plain(line.into()));
+            }
+            ctx.cancel.cancelled().await;
             ToolExecResult::from(Ok(ToolOutput::Plain(STOPPED.into())))
         })
     }
