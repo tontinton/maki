@@ -4,7 +4,9 @@ use crate::components::keybindings::key;
 use crate::components::messages::ScrollPos;
 use crate::components::modal::Modal;
 use crate::components::scrollbar::render_vertical_scrollbar;
-use crate::components::{Overlay, render_field};
+use crate::components::{
+    LABEL_INDENT, Overlay, build_highlighted_line, pick_display_line, render_field,
+};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -21,7 +23,6 @@ const MODAL_MAX_HEIGHT_PERCENT: u16 = 60;
 const SEARCH_ROW: u16 = 1;
 const SEARCH_PREFIX: &str = "/ ";
 const NO_MATCHES: &str = "  No matches";
-const LABEL_INDENT: &str = "  ";
 
 struct SearchMatch {
     segment_index: usize,
@@ -284,70 +285,6 @@ impl Overlay for SearchModal {
     fn close(&mut self) {
         self.close()
     }
-}
-
-fn pick_display_line(text: &str, indices: &[u32]) -> (String, Vec<u32>) {
-    let first_idx = indices.iter().copied().min().unwrap_or(0);
-    let mut char_offset = 0u32;
-    for line in text.lines() {
-        let line_char_count = line.chars().count() as u32;
-        if first_idx < char_offset + line_char_count {
-            let remapped: Vec<u32> = indices
-                .iter()
-                .filter(|&&i| i >= char_offset && i < char_offset + line_char_count)
-                .map(|&i| i - char_offset)
-                .collect();
-            return (line.to_string(), remapped);
-        }
-        char_offset += line_char_count + 1;
-    }
-    let first_line = text.lines().next().unwrap_or("").to_string();
-    (first_line, Vec::new())
-}
-
-fn build_highlighted_line<'a>(
-    text: &str,
-    indices: &[u32],
-    max_width: usize,
-    is_selected: bool,
-    t: &'a theme::Theme,
-) -> Line<'a> {
-    let index_set: std::collections::HashSet<u32> = indices.iter().copied().collect();
-    let (base_style, match_style) = if is_selected {
-        (t.item_selected, t.item_match_selected)
-    } else {
-        (t.item, t.item_match)
-    };
-
-    let mut spans = vec![Span::styled(LABEL_INDENT, base_style)];
-    let mut current_highlighted = false;
-    let mut run = String::new();
-
-    for (char_pos, ch) in text.chars().enumerate().take(max_width) {
-        let is_match = index_set.contains(&(char_pos as u32));
-
-        if is_match != current_highlighted && !run.is_empty() {
-            let style = if current_highlighted {
-                match_style
-            } else {
-                base_style
-            };
-            spans.push(Span::styled(std::mem::take(&mut run), style));
-        }
-        current_highlighted = is_match;
-        run.push(ch);
-    }
-
-    if !run.is_empty() {
-        let style = if current_highlighted {
-            match_style
-        } else {
-            base_style
-        };
-        spans.push(Span::styled(run, style));
-    }
-
-    Line::from(spans)
 }
 
 #[cfg(test)]
