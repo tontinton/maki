@@ -232,6 +232,7 @@ declare maki: {
     input_submit: @checked (opts: any) -> (boolean?, string?),
     chat_item: @checked (opts: any) -> (),
     status_segment: @checked (opts: any) -> (),
+    status_override: @checked (opts: any) -> (),
   },
   uv: {
     cwd: @checked () -> (string?),
