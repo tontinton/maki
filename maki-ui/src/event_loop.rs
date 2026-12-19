@@ -53,7 +53,7 @@ use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::normalize_title;
+use maki_storage::sessions::{SessionClaim, normalize_title};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use serde_json::json;
@@ -309,6 +309,9 @@ fn live_entry(app: &App, focused: bool) -> serde_json::Value {
         "resumable": session_has_content(session),
         "updated_at": session.updated_at,
         "focused": focused,
+        // A live session is held by this process, so the picker never marks
+        // it open elsewhere; only a stored session can be.
+        "held": false,
     })
 }
 
@@ -1853,7 +1856,21 @@ impl<'t, W: Write> EventLoop<'t, W> {
                     let cwd = std::env::current_dir().unwrap_or_default();
                     let reply = AppSession::list(&cwd.to_string_lossy(), &storage)
                         .map_err(|e| e.to_string())
-                        .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
+                        .and_then(|list| {
+                            // A session another maki holds open cannot be taken
+                            // here, so the picker marks it and steps over it.
+                            let marked: Vec<_> = list
+                                .iter()
+                                .map(|entry| {
+                                    let mut value =
+                                        serde_json::to_value(entry).map_err(|e| e.to_string())?;
+                                    value["held"] =
+                                        json!(SessionClaim::is_held(entry.id, &storage));
+                                    Ok(value)
+                                })
+                                .collect::<Result<Vec<_>, String>>()?;
+                            serde_json::to_value(marked).map_err(|e| e.to_string())
+                        });
                     let _ = reply_tx.send(reply);
                 });
             }

@@ -15,6 +15,7 @@ local EMPTY_HINT = "  No sessions yet. Press Ctrl+N to start one."
 local NO_MATCHES_HINT = "  No matches"
 local LOADING_HINT = "  Loading sessions…"
 local CURRENT_LABEL = "current"
+local HELD_LABEL = "open elsewhere"
 local TICK_MS = 100
 local AGE_TICKS = 10
 -- Placeholder only: the host swaps "spinner:*"-styled spans for the live
@@ -179,8 +180,9 @@ local function render()
     local selected = s.id == board.sel_id
     local icon, icon_style, spinning = icon_of(s)
     local base = selected and "selected" or "item"
-    local right = s.focused and CURRENT_LABEL or age(s.updated_at)
-    local right_style = selected and "selected" or (s.focused and "accent" or "dim")
+    local right = s.held and HELD_LABEL or (s.focused and CURRENT_LABEL or age(s.updated_at))
+    local right_style =
+      selected and "selected" or (s.held and "error" or (s.focused and "accent" or "dim"))
     if selected then
       icon_style = "selected"
     end
@@ -295,8 +297,19 @@ local function selected()
   return idx and board.items[idx] or nil
 end
 
+-- Arrow steps land on the next row this maki can take: a session another
+-- maki holds open is marked, and the cursor steps over it.
 local function set_sel(i)
-  board.sel_id = board.items[i] and board.items[i].id or nil
+  local from = sel_index() or i
+  local step = i
+  local dir = step >= from and 1 or -1
+  while step >= 1 and step <= #board.items and board.items[step].held do
+    step = step + dir
+  end
+  if step < 1 or step > #board.items then
+    step = from
+  end
+  board.sel_id = board.items[step] and board.items[step].id or nil
   board.confirm = nil
   render()
 end

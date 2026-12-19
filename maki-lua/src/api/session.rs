@@ -171,7 +171,7 @@ async fn list(lua: Lua, #[ctx] tx: Option<UnboundedSender<UiAction>>) -> LuaResu
 /// `resumable` is true once the session has a transcript `maki -r <id>` can
 /// open.
 ///
-/// @return (table|nil, string|nil) Array of `{id, title, status, attention, resumable, updated_at, focused}`, or nil and an error.
+/// @return (table|nil, string|nil) Array of `{id, title, status, attention, resumable, updated_at, focused, held}`, or nil and an error.
 /// @example
 /// local live, err = maki.session.live()
 #[lua_fn]
@@ -2880,7 +2880,7 @@ mod tests {
         call: &str,
         target: Option<&str>,
     ) {
-        let lua = sessions_lua(keys);
+        let lua = sessions_lua(keys, None);
         lua.load("open_sessions()").exec().unwrap();
 
         let globals = lua.globals();
@@ -2894,11 +2894,28 @@ mod tests {
         );
     }
 
+    /// A session another maki holds open is marked, and an arrow step lands
+    /// on the next row this maki can take instead of on it.
+    #[test]
+    fn arrows_skip_a_session_another_maki_holds() {
+        let lua = sessions_lua(&[DOWN, ENTER], Some(MIDDLE_SESSION));
+        lua.load("open_sessions()").exec().unwrap();
+
+        let globals = lua.globals();
+        assert_eq!(
+            globals
+                .get::<Option<String>>("called_id")
+                .unwrap()
+                .as_deref(),
+            Some(OLDEST_SESSION)
+        );
+    }
+
     /// The picker previews the row the cursor lands on as it moves, so the
     /// background shows it before Enter commits to a tab.
     #[test]
     fn navigating_previews_the_row_before_committing() {
-        let lua = sessions_lua(&[DOWN, ENTER]);
+        let lua = sessions_lua(&[DOWN, ENTER], None);
         lua.load("open_sessions()").exec().unwrap();
 
         let globals = lua.globals();
@@ -2915,7 +2932,7 @@ mod tests {
     /// sessions are `RECENCY_ORDER`, and presses {keys}. The fake records the
     /// last `maki.session` focus, new or delete as `called` and the session it
     /// named as `called_id`, and raises on any flash.
-    fn sessions_lua(keys: &[&str]) -> Lua {
+    fn sessions_lua(keys: &[&str], held: Option<&str>) -> Lua {
         let lua = Lua::new();
         lua.globals()
             .set(
@@ -2923,13 +2940,16 @@ mod tests {
                 lua.create_sequence_from(RECENCY_ORDER).unwrap(),
             )
             .unwrap();
+        if let Some(held) = held {
+            lua.globals().set("held_id", held).unwrap();
+        }
         load_picker(
             &lua,
             keys,
             r#"
             local sessions = {}
             for i, id in ipairs(session_ids) do
-                sessions[i] = {id = id, title = id, updated_at = #session_ids - i}
+                sessions[i] = {id = id, title = id, updated_at = #session_ids - i, held = held_id == id}
             end
             local session = {
                 live = function() return sessions end,
