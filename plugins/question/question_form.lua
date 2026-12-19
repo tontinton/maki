@@ -5,7 +5,9 @@ local QuestionForm = {}
 
 local MAX_HEIGHT_RATIO = 0.75
 local CUSTOM_OPTION = "Type your own answer"
-local CHROME = 3
+local BORDER_ROWS = 2
+local TOGGLE_KEY = "<M-q>"
+local TOGGLE_LABEL = "Alt+Q"
 local DESC_SEP = " - "
 local DESC_SEP_WIDTH = 3
 local ARROW_PREFIX = "    → "
@@ -529,11 +531,9 @@ local function render_selecting(state, width)
     end
 
     if custom_cur then
-      focus_row = #lines + 1
+      focus_row = #lines
     end
   end
-
-  lines[#lines + 1] = {}
 
   local footer
   if state.mode == MODE.EDITING_CUSTOM then
@@ -573,16 +573,36 @@ local function render_confirming(state, width)
     end
   end
 
-  lines[#lines + 1] = {}
   local footer = { { "Enter", "submit" }, { "Shift+Tab", "back" }, { "Esc", "dismiss" } }
   return { lines = lines, focus_row = 1, reserved_top = 2, footer = footer }
 end
 
 local function render(state, width)
-  if state.mode == MODE.CONFIRMING then
-    return render_confirming(state, width)
-  end
-  return render_selecting(state, width)
+  local result = state.mode == MODE.CONFIRMING and render_confirming(state, width) or render_selecting(state, width)
+  result.footer[#result.footer + 1] = { TOGGLE_LABEL, "hide" }
+  return result
+end
+
+-- A hidden window reads no keys, so a one-row notice takes the toggle key back.
+-- It also keeps the session marked as waiting while the form is out of sight.
+local function hide(win)
+  local buf = maki.ui.buf({ scratch = true })
+  buf:set_lines({
+    { { " Question waiting, ", "bold" }, { TOGGLE_LABEL, "keybind_key" }, { " to show", "dim" } },
+  })
+  local notice = maki.ui.open_win(buf, {
+    split = "panel",
+    height = 1,
+    border = "none",
+    focus = false,
+    needs_input = true,
+  })
+  maki.keymap.set({ "n", "i" }, TOGGLE_KEY, function()
+    win:show()
+    notice:close()
+  end, { buffer = buf, desc = "Show the question" })
+  win:hide()
+  return notice
 end
 
 QuestionForm._initial_state = initial_state
@@ -602,17 +622,17 @@ function QuestionForm.open(questions)
     height = max_h,
     width = "100%",
     border = "rounded",
-    reserved_bottom = 1,
     focus = true,
     needs_input = true,
     split = "below",
   })
 
   local width = win.width
+  local notice
   while true do
     local result = render(state, width)
     win:set_config({
-      height = math.min(#result.lines + CHROME, max_h),
+      height = math.min(#result.lines + BORDER_ROWS, max_h),
       reserved_top = result.reserved_top,
       footer = result.footer,
     })
@@ -621,6 +641,9 @@ function QuestionForm.open(questions)
 
     local ev = win:recv()
     if not ev or ev.type == "close" then
+      if notice then
+        notice:close()
+      end
       return { type = "dismiss" }
     end
 
@@ -629,6 +652,8 @@ function QuestionForm.open(questions)
       max_h = math.floor(maki.ui.terminal_size().rows * MAX_HEIGHT_RATIO)
     elseif ev.type == "paste" and state.mode == MODE.EDITING_CUSTOM then
       state.custom_input:insert_text(ev.text)
+    elseif ev.type == "key" and ev.key == TOGGLE_KEY then
+      notice = hide(win)
     elseif ev.type == "key" then
       state = handle_key(state, ev.key)
       if state.done then
