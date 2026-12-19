@@ -12,7 +12,7 @@ mod log;
 mod ui;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -23,13 +23,13 @@ use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{AgentMode, SessionEndReason};
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, EndReason, HostInfo,
-    ListFilter, LiveState, McpServerConfig, Mode, OpenSession, Policy, QuestionMode, RejectCode,
-    ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiRequest, feature,
+    ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, EndReason,
+    HostInfo, ListFilter, LiveState, McpServerConfig, Mode, OpenSession, Policy, QuestionMode,
+    RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals,
+    StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
-use maki_providers::{TokenUsage as ProviderTokenUsage, settle_session};
+use maki_providers::{Message, TokenUsage as ProviderTokenUsage, settle_session};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
@@ -47,7 +47,7 @@ use crate::lua::LuaHost;
 use crate::persist::StorageWriter;
 use crate::runtime::{RuntimeParams, SessionRuntime};
 use crate::services::commands::SessionCommands;
-use crate::services::trust;
+use crate::services::{mcp, trust};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FEATURE_VERSION: u32 = 1;
@@ -61,10 +61,16 @@ const FEATURES: &[&str] = &[
     feature::CONFIG_YOLO,
     feature::SEVERAL_SUBSCRIBERS,
     feature::ATTEND,
+    feature::CANCEL_TOOL,
+    feature::CANCEL_SUBAGENT,
 ];
 const MS_PER_SECOND: u64 = 1000;
-const NOT_SAVED_YET: &str = "the cursor is past what the session saved so far";
-const NOT_OPEN_HERE: &str = "a fork resolves its cursor against the session open in this host";
+const UNKNOWN_MESSAGE: &str = "the cursor names no message this session committed";
+const CUT_AT_A_CALL: &str = "the cursor cuts between a tool call and its result";
+/// Joins a session id and a place in its history into the id of a message
+/// stored before the host kept ids. Minted ids are base58, which has no
+/// dash, so the two never meet.
+const STORED_ID_SEPARATOR: &str = "-";
 const SESSION_EXISTS: &str = "a session already has this id";
 const BAD_SESSION_ID: &str = "not a session id";
 const BAD_THINKING: &str = "not a thinking setting";
@@ -307,10 +313,9 @@ enum Request {
     Summary {
         reply: oneshot::Sender<LiveSummary>,
     },
-    /// How many messages of the history a fork at the cursor keeps.
-    Cut {
-        at: Cursor,
-        reply: oneshot::Sender<Result<usize, ApiError>>,
+    /// The history as clients were told it, for a fork.
+    Transcript {
+        reply: oneshot::Sender<Transcript>,
     },
     /// Plugin UI for subscription `to`, or every subscriber with `None`.
     Ui {
@@ -322,6 +327,15 @@ enum Request {
     },
     /// The plugins' lists changed, so the driver folds them in again.
     PluginLists,
+}
+
+/// A live session's history as its clients know it, each message under its
+/// id, and the model it runs on.
+struct Transcript {
+    messages: Vec<Message>,
+    model: String,
+    /// The live session's own copy, see [`SessionRuntime::kept`].
+    kept: Option<Arc<StoredSession>>,
 }
 
 struct LiveSummary {
@@ -489,22 +503,30 @@ impl LocalHost {
         }
     }
 
+    /// A fork of `source` as this host knows it: the history its live
+    /// session announced, or the stored one when none is open here.
     async fn fork(
         &self,
-        id: &SessionId,
-        at: Cursor,
+        source: &SessionId,
+        cwd: Option<PathBuf>,
+        at: Option<Cursor>,
     ) -> Result<(PathBuf, Resumed, SessionClaim), ApiError> {
-        let hosted = self
-            .live(id)
-            .ok_or_else(|| rejected(RejectCode::CursorNotCuttable, NOT_OPEN_HERE))?;
-        let keep = request(&hosted.requests, id, |reply| Request::Cut { at, reply }).await??;
-        let source = session_ref(id)?.id();
+        let live = match self.live(source) {
+            Some(hosted) => {
+                let transcript = request(&hosted.requests, source, |reply| Request::Transcript {
+                    reply,
+                })
+                .await?;
+                Some((transcript, hosted.cwd))
+            }
+            None => None,
+        };
         let storage = self.params.storage.clone();
-        let cwd = hosted.cwd.clone();
-        let (session, claim) =
-            blocking(move || fork_stored(source, keep, &cwd, &storage)).await??;
+        let source = source.clone();
+        let (session, claim, cwd) =
+            blocking(move || fork_stored(&source, live, cwd, at.as_ref(), &storage)).await??;
         let resumed = Resumed::stored(SessionRef::from(claim.id()), session);
-        Ok((hosted.cwd, resumed, claim))
+        Ok((cwd, resumed, claim))
     }
 
     /// A fresh session, under the id the client proposed if it did. An id
@@ -539,7 +561,7 @@ impl LocalHost {
     async fn spawn(&self, launch: Launch) -> Result<SessionInfo, ApiError> {
         let Launch {
             cwd,
-            resumed,
+            mut resumed,
             claim,
             policy,
             config,
@@ -547,6 +569,7 @@ impl LocalHost {
         } = launch;
         // Every refusal comes before the factory starts MCP servers, and
         // before a plan file exists.
+        mcp::check(&mcp_servers)?;
         let thinking = config.thinking.as_deref().map(parse_thinking).transpose()?;
         let model_policy = self.params.factory.model_policy();
         let model = match &config.model {
@@ -555,6 +578,7 @@ impl LocalHost {
         };
         let mode = runnable_mode(config.mode)?;
         let session = SessionId(resumed.id.to_string());
+        name_stored(&mut resumed.history, resumed.id.id());
         let stored = resumed.session.as_ref();
         let title = stored.map(|stored| stored.title.clone());
         let history_cwd = stored
@@ -707,13 +731,16 @@ impl SessionApi for LocalHost {
                 }
             }
             OpenSession::Fork {
-                id,
+                source,
+                cwd,
                 at,
                 policy,
                 config,
                 mcp_servers,
             } => {
-                let (cwd, resumed, claim) = self.fork(&id, at).await?;
+                // Before the fork is written, so a refused one leaves none.
+                mcp::check(&mcp_servers)?;
+                let (cwd, resumed, claim) = self.fork(&source, cwd, at).await?;
                 Launch {
                     cwd,
                     resumed,
@@ -901,23 +928,90 @@ async fn blocking<T: Send + 'static>(
     task::spawn_blocking(work).await.map_err(|e| internal(&e))
 }
 
+/// Writes the fork of `source` cut at `at`, and says where it runs: `cwd`,
+/// or where the source runs. A `live` source gives the history its clients
+/// were told, which may be ahead of storage. It forks from the live
+/// session's own copy, so tool outputs and meta that are not saved yet come
+/// along too. A source that is only stored forks from storage, under the
+/// ids a reopen gives it.
 fn fork_stored(
-    source: MakiId,
-    keep: usize,
-    cwd: &Path,
+    source: &SessionId,
+    live: Option<(Transcript, PathBuf)>,
+    cwd: Option<PathBuf>,
+    at: Option<&Cursor>,
     storage: &StateDir,
-) -> Result<(StoredSession, SessionClaim), ApiError> {
-    let session = StoredSession::read_only(source, storage).map_err(|e| internal(&e))?;
-    if session.messages().len() < keep {
-        return Err(rejected(RejectCode::CursorNotCuttable, NOT_SAVED_YET));
-    }
+) -> Result<(StoredSession, SessionClaim, PathBuf), ApiError> {
+    let source_id = session_ref(source)?.id();
+    let (base, mut messages, ran_in) = match live {
+        Some((transcript, ran_in)) => {
+            let base = match transcript.kept {
+                Some(kept) => Arc::unwrap_or_clone(kept),
+                None => match StoredSession::read_only(source_id, storage) {
+                    Ok(stored) => stored,
+                    Err(e) if e.is_not_found() => {
+                        StoredSession::new(&transcript.model, &ran_in.to_string_lossy())
+                    }
+                    Err(e) => return Err(storage_error(source, &e)),
+                },
+            };
+            (base, transcript.messages, ran_in)
+        }
+        None => {
+            let mut stored = StoredSession::read_only(source_id, storage)
+                .map_err(|e| storage_error(source, &e))?;
+            let mut messages = stored.drain_messages();
+            name_stored(&mut messages, source_id);
+            let ran_in = PathBuf::from(&stored.cwd);
+            (stored, messages, ran_in)
+        }
+    };
+    messages.truncate(cut_at(&messages, at)?);
+    let cwd = cwd.unwrap_or(ran_in);
     let claim = SessionClaim::fresh(storage);
-    let mut fork = session
+    let mut fork = base
         .fork(claim.id(), &cwd.to_string_lossy(), storage)
         .map_err(|e| internal(&e))?;
-    fork.truncate_messages(keep);
+    fork.replace_messages(messages);
     fork.save(&claim, storage).map_err(|e| internal(&e))?;
-    Ok((fork, claim))
+    Ok((fork, claim, cwd))
+}
+
+/// How many of `messages` a cut at `at` keeps. A cut never splits a tool
+/// call from its result, and `None` cuts at the latest point that holds.
+fn cut_at(messages: &[Message], at: Option<&Cursor>) -> Result<usize, ApiError> {
+    let cuttable = |keep: usize| keep == 0 || !messages[keep - 1].has_tool_calls();
+    let Some(at) = at else {
+        return Ok((0..=messages.len())
+            .rev()
+            .find(|&keep| cuttable(keep))
+            .unwrap_or_default());
+    };
+    let index = messages
+        .iter()
+        .position(|message| message.message_id.as_ref() == Some(&at.message.0))
+        .ok_or_else(|| rejected(RejectCode::InvalidCursor, UNKNOWN_MESSAGE))?;
+    let keep = match &at.side {
+        CursorSide::Before => index,
+        CursorSide::After => index + 1,
+        CursorSide::Unknown(raw) => return Err(unknown(None, raw)),
+    };
+    if !cuttable(keep) {
+        return Err(rejected(RejectCode::CursorNotCuttable, CUT_AT_A_CALL));
+    }
+    Ok(keep)
+}
+
+/// Names the messages a session stored before ids were kept, as
+/// `<session>-<index>`, so every reopen gives the same ids and the next save
+/// stores them. `session` is the canonical id, not how the client wrote it:
+/// a UUID and its base58 form name the same session and must give the same
+/// message ids.
+fn name_stored(messages: &mut [Message], session: MakiId) {
+    for (index, message) in messages.iter_mut().enumerate() {
+        message
+            .message_id
+            .get_or_insert_with(|| format!("{session}{STORED_ID_SEPARATOR}{index}"));
+    }
 }
 
 /// Like `/model`: a spec the policy does not allow, or no provider serves
@@ -1033,14 +1127,18 @@ fn unknown(parent: Option<&str>, raw: &Value) -> ApiError {
 #[cfg(test)]
 mod tests {
     use std::iter;
+    use std::path::Path;
     use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::{FutureExt, StreamExt};
+    use maki_agent::ToolOutput;
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
-        ExcludedTools, PermissionAnswer, PromptInput, SessionEvent, UiEvent, UiSupport, WinId,
+        ExcludedTools, MessageId, PermissionAnswer, PromptInput, SessionEvent, UiEvent, UiSupport,
+        WinId,
     };
+    use maki_providers::{ContentBlock, Role};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::time;
@@ -1056,6 +1154,8 @@ mod tests {
     const CLIENT: &str = "host-tests";
     const REPLY: &str = "done";
     const GUARDED_CALL: &str = "toolu_guarded";
+    const PROMPTED: &str = "m-prompt";
+    const CALLING: &str = "m-calling";
     const NOT_ASKED: &str = "the run asks before it ends";
     const GRACE_MARGIN: Duration = Duration::from_secs(1);
     const FUTURE_MODE: &str = "_sh.maki/from_a_newer_client";
@@ -1066,6 +1166,8 @@ mod tests {
     /// Real time, since the test that waits on it runs on an unpaused clock.
     const HANG_GUARD: Duration = Duration::from_secs(10);
     const KEYSTROKE_WAITED: &str = "a keystroke waited on a command still resolving";
+    const ANSWERED: &str = "m-answered";
+    const KEPT_CONTEXT: u32 = 4321;
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
         local_host(
@@ -1112,6 +1214,11 @@ mod tests {
     #[test_case(Case::PluginListsSurviveAReconnect ; "plugin_lists_survive_a_reconnect")]
     #[test_case(Case::AttendReroutesAPendingAsk ; "attend_reroutes_a_pending_ask")]
     #[test_case(Case::RebindAppliesItsAttendance ; "rebind_applies_its_attendance")]
+    #[test_case(Case::IdsSurviveAReopen ; "ids_survive_a_reopen")]
+    #[test_case(Case::ForkCutsWhereAsked ; "fork_cuts_where_asked")]
+    #[test_case(Case::CancelToolStopsOneCall ; "cancel_tool_stops_one_call")]
+    #[test_case(Case::CancelSubagentStopsIt ; "cancel_subagent_stops_it")]
+    #[test_case(Case::McpServersAreCheckedAtOpen ; "mcp_servers_are_checked_at_open")]
     #[tokio::test(start_paused = true)]
     async fn the_api_suite_passes_on_a_local_host(case: Case) {
         let state = TempDir::new().unwrap();
@@ -1497,6 +1604,166 @@ mod tests {
 
         assert!(opened.is_err(), "{opened:?}");
         assert_eq!(factory.setups.load(Ordering::Relaxed), 0);
+    }
+
+    fn named(id: &str, message: Message) -> Message {
+        Message {
+            message_id: Some(id.into()),
+            ..message
+        }
+    }
+
+    /// A prompt, then a reply that called a tool whose result has not come.
+    fn mid_call() -> Vec<Message> {
+        let calling = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: GUARDED_CALL.into(),
+                name: GUARDED_CALL.into(),
+                input: Value::Null,
+                thought_signature: None,
+                input_error: None,
+            }],
+            ..Message::default()
+        };
+        vec![
+            named(PROMPTED, Message::user(REPLY.into())),
+            named(CALLING, calling),
+        ]
+    }
+
+    fn at(message: &str, side: CursorSide) -> Option<Cursor> {
+        Some(Cursor {
+            message: MessageId(message.into()),
+            side,
+        })
+    }
+
+    #[test_case(None, Ok(1) ; "latest_stops_before_an_open_call")]
+    #[test_case(at(PROMPTED, CursorSide::Before), Ok(0) ; "before_the_first")]
+    #[test_case(at(PROMPTED, CursorSide::After), Ok(1) ; "after_a_prompt")]
+    #[test_case(at(CALLING, CursorSide::After), Err(RejectCode::CursorNotCuttable) ; "between_a_call_and_its_result")]
+    #[test_case(at(GUARDED_CALL, CursorSide::After), Err(RejectCode::InvalidCursor) ; "a_message_never_announced")]
+    fn a_cut_keeps_whole_tool_calls(at: Option<Cursor>, kept: Result<usize, RejectCode>) {
+        let cut = cut_at(&mid_call(), at.as_ref()).map_err(|refused| match refused {
+            ApiError::Rejected { code, .. } => code,
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(cut, kept);
+    }
+
+    /// Ids a stored history lacked come from the session and the place, so
+    /// every reopen gives the same, and ids it kept stay.
+    #[test]
+    fn stored_messages_are_named_the_same_on_every_reopen() {
+        let session = MakiId::generate();
+        let stored = || {
+            vec![
+                Message::user(REPLY.into()),
+                named(PROMPTED, Message::user(REPLY.into())),
+            ]
+        };
+        let (mut once, mut again) = (stored(), stored());
+        name_stored(&mut once, session);
+        name_stored(&mut again, session);
+
+        assert_eq!(once, again);
+        assert_eq!(once[1].message_id.as_deref(), Some(PROMPTED));
+        assert_ne!(once[0].message_id, None);
+    }
+
+    /// A session stored in `cwd` with `messages`, as written before the host
+    /// kept message ids.
+    fn store(storage: &StateDir, cwd: &Path, messages: Vec<Message>) -> StoredSession {
+        let mut stored = StoredSession::new(OTHER_MODEL, &cwd.to_string_lossy());
+        for message in messages {
+            stored.push_message(message);
+        }
+        let claim = SessionClaim::acquire(stored.id, storage).unwrap();
+        stored.save(&claim, storage).unwrap();
+        stored
+    }
+
+    /// The ids of the history a fork of `source` starts with.
+    async fn forked_ids(host: &LocalHost, source: &SessionId) -> Vec<Option<String>> {
+        let (_, resumed, _) = host.fork(source, None, None).await.unwrap();
+        resumed
+            .history
+            .into_iter()
+            .map(|message| message.message_id)
+            .collect()
+    }
+
+    /// A stored history is named from the session id itself, so a client
+    /// that spells it as a UUID is told, and forks, the ids a base58 one is.
+    #[tokio::test]
+    async fn stored_names_ignore_how_the_client_spelled_the_session() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let stored = store(&storage, cwd.path(), vec![Message::user(REPLY.into())]);
+        let as_uuid = SessionId(
+            stored
+                .id
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        );
+        let canonical = vec![Some(format!("{}{STORED_ID_SEPARATOR}0", stored.id))];
+        let host = scripted_host(Vec::new(), &state);
+
+        assert_eq!(forked_ids(&host, &as_uuid).await, canonical);
+        let resumed = host
+            .open(OpenSession::Resume {
+                id: as_uuid,
+                cwd: None,
+                policy: policy(),
+                config: StartConfig::default(),
+                mcp_servers: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(forked_ids(&host, &resumed.id).await, canonical);
+    }
+
+    /// A live source forks from its own copy, so what it holds that storage
+    /// has not yet (a tool's output, the context it measured) comes along.
+    #[test]
+    fn a_live_fork_keeps_what_storage_has_not_yet() {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let stored = store(
+            &storage,
+            state.path(),
+            vec![named(PROMPTED, Message::user(REPLY.into()))],
+        );
+        let mut kept = stored.clone();
+        kept.insert_tool_output(
+            GUARDED_CALL.into(),
+            Arc::new(ToolOutput::Plain(REPLY.into())),
+        );
+        kept.meta.context_size = KEPT_CONTEXT;
+        let answer = Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)],
+            ..Message::default()
+        };
+        let mut messages = mid_call();
+        messages.push(named(ANSWERED, answer));
+        let live = Transcript {
+            messages: messages.clone(),
+            model: OTHER_MODEL.into(),
+            kept: Some(Arc::new(kept)),
+        };
+
+        let source = SessionId(stored.id.to_string());
+        let ran_in = state.path().to_path_buf();
+        let (fork, ..) = fork_stored(&source, Some((live, ran_in)), None, None, &storage).unwrap();
+
+        assert_eq!(fork.messages(), messages.as_slice());
+        assert!(fork.tool_outputs().contains_key(GUARDED_CALL));
+        assert_eq!(fork.meta.context_size, KEPT_CONTEXT);
     }
 
     /// The prompt makes the session write itself to storage.

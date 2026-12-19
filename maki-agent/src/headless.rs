@@ -217,7 +217,9 @@ impl KeepAlive {
 }
 
 enum Next {
-    Prompt(InputId, AgentInput),
+    /// With the key its message joins the history under, if the host gave
+    /// one.
+    Prompt(InputId, AgentInput, Option<String>),
     /// Prompts a host queued back to back, answered by one run.
     Batch(InputId, Batch),
     Woken(AgentInput),
@@ -232,7 +234,8 @@ enum Next {
 impl Next {
     fn asked(id: InputId, input: SessionInput) -> Self {
         match input {
-            SessionInput::Prompt(input) => Self::Prompt(id, input),
+            SessionInput::Prompt(input) => Self::Prompt(id, input, None),
+            SessionInput::Keyed { key, input } => Self::Prompt(id, input, Some(key)),
             SessionInput::Batch(batch) => Self::Batch(id, batch),
             SessionInput::Compact(guidance) => {
                 Self::Compact(id, CompactTrigger::Manual(guidance), None)
@@ -247,7 +250,7 @@ impl Next {
     /// host queued answers nobody, yet a cancel covering it still ends it.
     fn input(&self) -> Option<InputId> {
         match self {
-            Self::Prompt(input, _) | Self::Batch(input, _) | Self::Compact(input, ..) => {
+            Self::Prompt(input, ..) | Self::Batch(input, _) | Self::Compact(input, ..) => {
                 Some(*input)
             }
             Self::Woken(_) | Self::Requested(_) => None,
@@ -256,7 +259,7 @@ impl Next {
 
     fn origin(&self) -> RunOrigin {
         match self {
-            Self::Prompt(input, agent_input) => RunOrigin::Prompt {
+            Self::Prompt(input, agent_input, _) => RunOrigin::Prompt {
                 input: *input,
                 text: agent_input.message.clone(),
             },
@@ -296,17 +299,18 @@ impl Next {
         match self {
             Self::Compact(_, trigger, workflow) => Work::Compact(trigger, workflow),
             Self::Requested(request) => Work::Compact(CompactTrigger::Requested(request), None),
-            Self::Prompt(_, input) | Self::Woken(input) => Work::Turn(input),
-            Self::Batch(_, batch) => Work::Turn(batch.input),
+            Self::Prompt(_, input, key) => Work::Turn(input, key),
+            Self::Woken(input) => Work::Turn(input, None),
+            Self::Batch(_, batch) => Work::Turn(batch.input, None),
         }
     }
 }
 
 /// What a run does: a compaction, under the workflow a host named if it
-/// did, or a turn on its input.
+/// did, or a turn on its input, with the key its prompt joins under.
 enum Work {
     Compact(CompactTrigger, Option<bool>),
-    Turn(AgentInput),
+    Turn(AgentInput, Option<String>),
 }
 
 /// Where an interactive session's turns come from.
@@ -669,6 +673,13 @@ impl SessionStop {
 /// unless the session is stopped.
 pub enum SessionInput {
     Prompt(AgentInput),
+    /// A prompt a host queued under `key`: its message joins the history
+    /// with `key` as its id, so a client finds its prompt by the key it
+    /// sent, after a reopen too.
+    Keyed {
+        key: String,
+        input: AgentInput,
+    },
     /// A `/compact` with the user's guidance for the summary, cancelled by
     /// [`Canceller::cancel`]. It ends in `Done` with
     /// [`DoneReason::Compact`] (an empty transcript too, untouched), `Done`
@@ -880,6 +891,11 @@ pub struct InteractiveHandle {
     /// What the session spends in this process, background work included.
     /// Final once that work is stopped.
     pub spend: Arc<RunLedger>,
+    /// Stops one subagent by the call id that opened it. Each run's end
+    /// stops what is left.
+    pub subagent_cancels: Arc<CancelMap<String>>,
+    /// Stops one running call by its id, see [`SessionMailbox::cancel_call`].
+    pub mailbox: SessionMailbox,
 }
 
 impl InteractiveHandle {
@@ -958,6 +974,9 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
 
     let session_ref_clone = session_ref.clone();
     let task_permissions = Arc::clone(&permissions);
+    let subagent_cancels = Arc::new(CancelMap::new());
+    let session_subagents = Arc::clone(&subagent_cancels);
+    let handle_mailbox = mailbox.clone();
     let spend = Arc::new(
         params
             .config
@@ -1039,7 +1058,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             answers: Arc::new(Mutex::new(answer_rx)),
             reauth: false,
             interrupts: None,
-            subagent_cancels: None,
+            subagent_cancels: Some(session_subagents),
             config: params.config,
             tool_output_lines: ToolOutputLines::default(),
             permissions: task_permissions,
@@ -1065,6 +1084,8 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             permissions,
             task: AbortOnDropHandle::new(task),
             spend,
+            subagent_cancels,
+            mailbox: handle_mailbox,
         },
         events,
     )
@@ -1594,7 +1615,7 @@ impl Driver {
             Ok(picked) => picked,
             Err(e) => return (Err(e), RunTotals::default()),
         };
-        let mut input = match next.into_work() {
+        let (mut input, key) = match next.into_work() {
             Work::Compact(trigger, workflow) => {
                 return compact_session(
                     &mut self.keeper,
@@ -1615,7 +1636,7 @@ impl Driver {
                 )
                 .await;
             }
-            Work::Turn(input) => input,
+            Work::Turn(input, key) => (input, key),
         };
         // An ask holds this lock from before its request goes out until its
         // answer lands, so a free lock means nothing queued has a taker. A
@@ -1663,7 +1684,8 @@ impl Driver {
         .with_local_tools(Arc::clone(&self.local_tools))
         .with_mcp(self.mcp.clone())
         .with_reauth(self.reauth)
-        .with_user_response_rx(Arc::clone(&self.answers));
+        .with_user_response_rx(Arc::clone(&self.answers))
+        .with_prompt_key(key);
         if let Some(interrupts) = &self.interrupts {
             agent = agent.with_interrupt_source(Arc::clone(interrupts));
         }
@@ -3150,7 +3172,7 @@ mod tests {
     impl Next {
         fn into_input(self) -> AgentInput {
             match self {
-                Self::Prompt(_, input) | Self::Woken(input) => input,
+                Self::Prompt(_, input, _) | Self::Woken(input) => input,
                 Self::Batch(_, batch) => batch.input,
                 Self::Compact(..) | Self::Requested(_) => panic!("{COMPACT_HAS_NO_INPUT}"),
             }

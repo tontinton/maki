@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::agent::default_instruction_files;
-use crate::cancel::CancelToken;
+use crate::cancel::{CancelHandle, CancelToken};
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
 use crate::tools::registry::HeaderFuture;
@@ -53,6 +53,9 @@ struct LiveSession {
     seed: Mutex<Weak<AgentSeed>>,
     /// Fires on every change a [`SessionMailbox::next_wake`] waiter waits for.
     changed: Notify,
+    /// The model calls running now, a moved one until its work settles, by
+    /// call id, so a host stops one of them and nothing else.
+    calls: Mutex<HashMap<String, CancelHandle>>,
 }
 
 /// Besides the notices, it tracks every background receipt the model holds
@@ -556,6 +559,7 @@ impl SessionMailbox {
     /// tracks is dropped, so a result never answers a call the model no
     /// longer made.
     pub fn settle(&self, id: &str, notice: Option<BackgroundNotice<'_>>) {
+        lock(&self.live.calls).remove(id);
         self.change(|state| {
             if !state.untrack(id) {
                 tracing::debug!(id, "result of a background task nobody waits for");
@@ -587,6 +591,23 @@ impl SessionMailbox {
             );
             true
         })
+    }
+
+    /// Makes the model call `id` stoppable by [`Self::cancel_call`] while it
+    /// runs. A call that moved stays so until its work settles here.
+    pub fn hold_call(&self, id: &str, call: CancelHandle) -> CallHold {
+        lock(&self.live.calls).insert(id.to_owned(), call);
+        CallHold {
+            mailbox: Some(self.clone()),
+            id: id.to_owned(),
+        }
+    }
+
+    /// Stops the running call `id`, moved or not, and only it. `false` when
+    /// no call of this session runs under that id.
+    pub fn cancel_call(&self, id: &str) -> bool {
+        let call = lock(&self.live.calls).remove(id);
+        call.inspect(CancelHandle::fire).is_some()
     }
 
     /// The receipt for `id` left the history (a rewind): nothing may answer it.
@@ -733,6 +754,29 @@ impl SessionMailbox {
 
     pub fn seed(&self) -> Option<Arc<AgentSeed>> {
         lock(&self.live.seed).upgrade()
+    }
+}
+
+/// A call's place in [`SessionMailbox::hold_call`]. Dropping it releases the
+/// place, so a call that returns or is aborted leaves nothing to stop.
+pub struct CallHold {
+    mailbox: Option<SessionMailbox>,
+    id: String,
+}
+
+impl CallHold {
+    /// The call moved to the background: its place stays until its work
+    /// settles in the mailbox.
+    pub fn moved(mut self) {
+        self.mailbox = None;
+    }
+}
+
+impl Drop for CallHold {
+    fn drop(&mut self) {
+        if let Some(mailbox) = &self.mailbox {
+            lock(&mailbox.live.calls).remove(&self.id);
+        }
     }
 }
 

@@ -163,7 +163,9 @@ impl SessionApi for FakeHost {
     async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
         match req {
             OpenSession::New { .. } => {}
-            OpenSession::Resume { id, .. } | OpenSession::Fork { id, .. } => self.known(&id)?,
+            OpenSession::Resume { id, .. } | OpenSession::Fork { source: id, .. } => {
+                self.known(&id)?
+            }
             OpenSession::Unknown(raw) => {
                 return Err(ApiError::Unsupported {
                     feature: feature::unknown(None, &raw),

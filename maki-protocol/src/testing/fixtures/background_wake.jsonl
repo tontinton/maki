@@ -1,20 +1,20 @@
 {"seq":1,"event":{"type":"run_started","run":"id-1","cause":{"type":"prompt","items":["key-1"]}}}
-{"seq":2,"event":{"type":"message_committed","id":"id-2","message":{"role":"user","content":[{"type":"text","text":"build it and find the auth check"}]}}}
+{"seq":2,"event":{"type":"message_committed","id":"id-2","message":{"role":"user","content":[{"type":"text","text":"build it and find the auth check"}],"message_id":"id-2"}}}
 {"seq":3,"event":{"type":"tool_call","call":{"id":"toolu_bash","tool":"bash","status":"pending","summary":null,"raw_input":null,"annotation":null,"allowed_by":null,"written_path":null,"backgrounded":false,"parts":[],"output":null}}}
 {"seq":4,"event":{"type":"usage","message":"id-3","model":"anthropic/claude-sonnet","turn":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01},"totals":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01},"context_size":1200,"context_window":200000}}
-{"seq":5,"event":{"type":"message_committed","id":"id-3","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bash","name":"bash","input":{}}]}}}
+{"seq":5,"event":{"type":"message_committed","id":"id-3","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bash","name":"bash","input":{}}],"message_id":"id-3"}}}
 {"seq":6,"event":{"type":"tool_call","call":{"id":"toolu_bash","tool":"bash","status":"running","summary":"make","raw_input":{"command":"make"},"annotation":null,"allowed_by":null,"written_path":null,"backgrounded":false,"parts":[],"output":null}}}
 {"seq":7,"event":{"type":"tool_movable","call":"toolu_bash","movable":true}}
 {"seq":8,"event":{"type":"tool_call","call":{"id":"toolu_bash","tool":"bash","status":"done","summary":"make","raw_input":{"command":"make"},"annotation":null,"allowed_by":null,"written_path":null,"backgrounded":true,"parts":[],"output":{"text":"moved to the background","content":null}}}}
-{"seq":9,"event":{"type":"message_committed","id":"id-4","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bash","content":"moved to the background"}],"receipts":["toolu_bash"]}}}
+{"seq":9,"event":{"type":"message_committed","id":"id-4","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bash","content":"moved to the background"}],"receipts":["toolu_bash"],"message_id":"id-4"}}}
 {"seq":10,"event":{"type":"message_chunk","message":"id-5","kind":"text","delta":"Started the build."}}
 {"seq":11,"event":{"type":"usage","message":"id-5","model":"anthropic/claude-sonnet","turn":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01},"totals":{"usage":{"input":2000,"output":400,"cache_creation":0,"cache_read":0},"cost":0.02,"list_cost":0.02},"context_size":1200,"context_window":200000}}
-{"seq":12,"event":{"type":"message_committed","id":"id-5","message":{"role":"assistant","content":[{"type":"text","text":"Started the build."}]}}}
+{"seq":12,"event":{"type":"message_committed","id":"id-5","message":{"role":"assistant","content":[{"type":"text","text":"Started the build."}],"message_id":"id-5"}}}
 {"seq":13,"event":{"type":"run_ended","run":"id-1","outcome":{"type":"done","reason":"end_turn","num_turns":2},"totals":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01}}}
 {"seq":14,"event":{"type":"run_started","run":"id-6","cause":{"type":"wake"}}}
-{"seq":15,"event":{"type":"message_committed","id":"id-7","message":{"role":"user","content":[{"type":"text","text":"make finished with exit code 0"}],"display_text":""}}}
+{"seq":15,"event":{"type":"message_committed","id":"id-7","message":{"role":"user","content":[{"type":"text","text":"make finished with exit code 0"}],"display_text":"","message_id":"id-7"}}}
 {"seq":16,"event":{"type":"observation","text":"bash finished","detail":"make finished with exit code 0","markdown":false,"end":"finished"}}
 {"seq":17,"event":{"type":"message_chunk","message":"id-8","kind":"text","delta":"The build passed."}}
 {"seq":18,"event":{"type":"usage","message":"id-8","model":"anthropic/claude-sonnet","turn":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01},"totals":{"usage":{"input":3000,"output":600,"cache_creation":0,"cache_read":0},"cost":0.03,"list_cost":0.03},"context_size":1200,"context_window":200000}}
-{"seq":19,"event":{"type":"message_committed","id":"id-8","message":{"role":"assistant","content":[{"type":"text","text":"The build passed."}]}}}
+{"seq":19,"event":{"type":"message_committed","id":"id-8","message":{"role":"assistant","content":[{"type":"text","text":"The build passed."}],"message_id":"id-8"}}}
 {"seq":20,"event":{"type":"run_ended","run":"id-6","outcome":{"type":"done","reason":"end_turn","num_turns":1},"totals":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01}}}

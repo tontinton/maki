@@ -2016,7 +2016,9 @@ mod tests {
             .collect();
         let [
             AgentEvent::CompactionStarted,
+            AgentEvent::ReplyStarted { .. },
             AgentEvent::TurnComplete(first),
+            AgentEvent::ReplyStarted { .. },
             AgentEvent::TurnComplete(retry),
         ] = events.as_slice()
         else {
@@ -2556,6 +2558,7 @@ mod tests {
             .collect();
         let [
             AgentEvent::CompactionStarted,
+            AgentEvent::ReplyStarted { .. },
             AgentEvent::TurnComplete(turn),
             AgentEvent::HistoryReplaced { messages: landed },
             AgentEvent::CompactionDone {

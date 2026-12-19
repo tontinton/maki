@@ -60,6 +60,8 @@ const LOG_BLOATED: &str = "too many stale meta records";
 const MAX_APPENDS: usize = 512;
 /// Where a rewrite that drops turns parks the log first, as `archive/<id>/`.
 const ARCHIVE_DIR: &str = "archive";
+/// The field of a message that names it, see [`head_changed`].
+const MESSAGE_ID_FIELD: &str = "message_id";
 /// Beside `<seq>.jsonl`, what sealed that window.
 const ARCHIVE_META_EXT: &str = "meta";
 /// Where plugins keep session-scoped data, as `data/<id>/<plugin>/`, swept on
@@ -1021,7 +1023,8 @@ where
 /// copy the whole log into the archive on each run. That is why the old head is read
 /// and written again the way this build writes it: a head an older build
 /// wrote in another shape is still the same head. A head this build cannot
-/// read gives no verdict and leaves it to the count.
+/// read gives no verdict and leaves it to the count. Its message id is no part
+/// of it: a head stored before ids were kept is named when the session opens.
 fn head_changed<M>(line: &[u8], next_head: &M) -> bool
 where
     M: Serialize + DeserializeOwned,
@@ -1029,7 +1032,15 @@ where
     let Ok(MsgLine { d: head }) = serde_json::from_slice::<MsgLine<M>>(line) else {
         return false;
     };
-    serde_json::to_vec(&head).ok() != serde_json::to_vec(next_head).ok()
+    without_message_id(&head) != without_message_id(next_head)
+}
+
+fn without_message_id<M: Serialize>(message: &M) -> Option<Value> {
+    let mut value = serde_json::to_value(message).ok()?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove(MESSAGE_ID_FIELD);
+    }
+    Some(value)
 }
 
 /// The archive is a second name for the log's current inode. The rewrite
@@ -2711,6 +2722,7 @@ mod tests {
     use std::process;
 
     use super::Effort;
+    use super::MESSAGE_ID_FIELD;
     use super::StoredFrame;
     use super::StoredThinking;
     use super::ThinkingParseError;
@@ -3792,6 +3804,24 @@ mod tests {
         assert_ne!(respelled, log);
         fs::write(&path, respelled).unwrap();
 
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert!(!archive_dir_for(dir, session.id).exists());
+    }
+
+    /// A session stored before message ids is named at open, so its first
+    /// write carries a head that differs from the stored one only in its id.
+    #[test]
+    fn head_named_after_it_was_stored_does_not_archive() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("one"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let mut named = user_message("one");
+        named[MESSAGE_ID_FIELD] = format!("{}-0", session.id).into();
+        session.replace_messages(vec![named]);
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
         assert!(!archive_dir_for(dir, session.id).exists());

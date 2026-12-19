@@ -216,9 +216,15 @@ pub enum CancelTarget {
     Run {
         run: RunId,
     },
+    /// One running subagent, by the `Origin::child` it was announced under.
+    /// Its parent run goes on with whatever the subagent's call answers.
+    /// One that is unknown or already ended is `RejectCode::NotRunning`.
     Subagent {
         child: SessionId,
     },
+    /// One running tool call of the root session, a call moved to the
+    /// background too. The run goes on with the call's cancelled result.
+    /// One that is unknown or already done is `RejectCode::NotRunning`.
     Tool {
         call: ToolCallId,
     },

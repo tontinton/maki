@@ -471,7 +471,7 @@ impl History {
     /// so it only hears the new messages.
     fn edit(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
         let old_len = self.len();
-        self.change(f);
+        self.change(old_len, f);
         if let Some(reports) = &self.reports {
             for message in self.as_slice().iter().skip(old_len) {
                 reports.try_send(AgentEvent::HistoryAppended {
@@ -484,7 +484,7 @@ impl History {
     /// Any other change, so a consumer has to start the list over.
     fn rewrite(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
         self.snapshot.epoch = next_epoch();
-        self.change(f);
+        self.change(0, f);
         if let Some(reports) = &self.reports {
             reports.try_send(AgentEvent::HistoryReplaced {
                 messages: self.as_slice().to_vec(),
@@ -492,9 +492,16 @@ impl History {
         }
     }
 
-    /// Every change goes through here, so the mirror never misses one.
-    fn change(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
-        f(Arc::make_mut(&mut self.snapshot.messages));
+    /// Every change goes through here, so the mirror never misses one. The
+    /// messages from `changed_from` on get an id if a host hears of them.
+    fn change(&mut self, changed_from: usize, f: impl FnOnce(&mut Vec<Message>)) {
+        let messages = Arc::make_mut(&mut self.snapshot.messages);
+        f(messages);
+        if self.reports.is_some()
+            && let Some(changed) = messages.get_mut(changed_from..)
+        {
+            name_unnamed(changed);
+        }
         self.publish();
     }
 
@@ -658,6 +665,15 @@ pub(super) fn sanitize_restored(messages: &mut Vec<Message>) {
 pub fn close_dangling_tool_calls(messages: &mut Vec<Message>, note: &str) {
     if let Some(results) = dangling_results(messages, note) {
         messages.push(results);
+    }
+}
+
+/// Gives each message without an id the one clients will know it by. The id
+/// is stored with the message, so it stays the same after a restart. A
+/// message that has one, like a prompt under its queue item, keeps it.
+fn name_unnamed(messages: &mut [Message]) {
+    for message in messages.iter_mut().filter(|m| m.message_id.is_none()) {
+        message.message_id = Some(MakiId::generate().to_string());
     }
 }
 

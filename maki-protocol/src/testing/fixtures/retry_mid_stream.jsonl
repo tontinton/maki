@@ -1,8 +1,8 @@
 {"seq":1,"event":{"type":"run_started","run":"id-1","cause":{"type":"prompt","items":["key-1"]}}}
-{"seq":2,"event":{"type":"message_committed","id":"id-2","message":{"role":"user","content":[{"type":"text","text":"build it and find the auth check"}]}}}
+{"seq":2,"event":{"type":"message_committed","id":"id-2","message":{"role":"user","content":[{"type":"text","text":"build it and find the auth check"}],"message_id":"id-2"}}}
 {"seq":3,"event":{"type":"message_chunk","message":"id-3","kind":"text","delta":"Started the bu"}}
 {"seq":4,"event":{"type":"retry","attempt":1,"delay_ms":1000,"message":"overloaded"}}
 {"seq":5,"event":{"type":"message_chunk","message":"id-4","kind":"text","delta":"Started the build."}}
 {"seq":6,"event":{"type":"usage","message":"id-4","model":"anthropic/claude-sonnet","turn":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01},"totals":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01},"context_size":1200,"context_window":200000}}
-{"seq":7,"event":{"type":"message_committed","id":"id-4","message":{"role":"assistant","content":[{"type":"text","text":"Started the build."}]}}}
+{"seq":7,"event":{"type":"message_committed","id":"id-4","message":{"role":"assistant","content":[{"type":"text","text":"Started the build."}],"message_id":"id-4"}}}
 {"seq":8,"event":{"type":"run_ended","run":"id-1","outcome":{"type":"done","reason":"end_turn","num_turns":1},"totals":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01}}}

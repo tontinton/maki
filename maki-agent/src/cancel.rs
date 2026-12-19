@@ -261,14 +261,18 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
     }
 
     /// Cancels every registration under {id} and marks the id, so a session
-    /// registering under it later is born cancelled too.
-    pub fn cancel(&self, id: K) {
+    /// registering under it later is born cancelled too. Says whether it
+    /// stopped anything, so a host can tell a stop that landed from one that
+    /// came after the work ended.
+    pub fn cancel(&self, id: K) -> bool {
         let mut map = self.lock();
         let entry = map.entry(id).or_default();
         entry.cancelled = true;
+        let reached = !entry.registrations.is_empty();
         for (_, registration) in entry.registrations.drain(..) {
             registration.fire();
         }
+        reached
     }
 
     /// A plugin that loads again needs this, or every task it starts would be

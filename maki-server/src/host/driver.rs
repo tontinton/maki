@@ -17,14 +17,14 @@ use maki_agent::{
 };
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, CancelTarget, ClientKind, Command,
-    CommandAck, CommandInfo, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide,
-    DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers,
-    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
-    SessionConfig, SessionEvent, SessionId, SessionTotals, Subscriber, Subscription,
-    SubscriptionId, ToolCallId, ToolInfo, feature,
+    CommandAck, CommandInfo, CommandKey, CommittedMessage, ConfigChange, DropReason, EndReason,
+    ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
+    QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig,
+    SessionEvent, SessionId, SessionTotals, Subscriber, Subscription, SubscriptionId, ToolCallId,
+    ToolInfo, feature,
 };
 use maki_providers::model::Model;
-use maki_providers::{ImageSource, Message};
+use maki_providers::{ImageSource, Message, Role};
 use maki_storage::{StateDir, paths};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
@@ -34,8 +34,8 @@ use super::acks::{Acks, digest};
 use super::log::{EventLog, Gone};
 use super::ui::{PluginLists, PluginUi};
 use super::{
-    HostSettings, LiveSummary, Registration, Request, agent_mode, ended, internal, mint,
-    not_subscribed, rejected, unknown, unsupported, with_plan_file,
+    HostSettings, LiveSummary, Registration, Request, Transcript, agent_mode, ended, internal,
+    mint, not_subscribed, rejected, unknown, unsupported, with_plan_file,
 };
 use crate::asks::{AskKind, AskRouter, Audience, RaisedQuestion, Waiter, answers, file_context};
 use crate::lua::LuaHost;
@@ -44,8 +44,8 @@ use crate::runtime::{RuntimeEvents, SessionRuntime};
 use crate::services::commands::{Attached, Queued, SessionCommands};
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
-const UNKNOWN_MESSAGE: &str = "the cursor names no message this session committed";
-const CUT_AT_A_CALL: &str = "the cursor cuts between a tool call and its result";
+const CALL_NOT_RUNNING: &str = "no call of the session runs under this id";
+const SUBAGENT_NOT_RUNNING: &str = "no subagent of the session runs under this id";
 const NO_CONFIG: &str = "the session announced no config";
 const NEVER_STARTED: &str = "the session ended before this work started";
 const UNRUNNABLE_WORK: &str = "this host cannot run the queued work";
@@ -240,8 +240,8 @@ impl Driver {
         log.publish(None, None, SessionEvent::Commands { commands: offered });
         let messages: Vec<CommittedMessage> = history
             .into_iter()
-            .map(|message| CommittedMessage {
-                id: MessageId(mint()),
+            .map(|mut message| CommittedMessage {
+                id: projection::named(&mut message, || MessageId(mint())),
                 message,
             })
             .collect();
@@ -619,8 +619,17 @@ impl Driver {
                     continue;
                 }
             };
+            // The prompt joins the history under its item, so clients find
+            // it by the key they sent, after a reopen too.
+            let input = match input {
+                SessionInput::Prompt(input) => SessionInput::Keyed {
+                    key: id.0.clone(),
+                    input,
+                },
+                other => other,
+            };
             let cause = match &input {
-                SessionInput::Prompt(_) | SessionInput::Batch(_) => {
+                SessionInput::Prompt(_) | SessionInput::Keyed { .. } | SessionInput::Batch(_) => {
                     RunCause::Prompt { items: vec![id] }
                 }
                 SessionInput::Compact(_) | SessionInput::Compaction { .. } => {
@@ -787,8 +796,8 @@ impl Driver {
                     updated_at: self.log.updated_at(),
                 });
             }
-            Request::Cut { at, reply } => {
-                let _ = reply.send(self.cut(&at));
+            Request::Transcript { reply } => {
+                let _ = reply.send(self.transcript());
             }
             Request::Ui { to, request, call } => {
                 if self.log.deliver(to.as_ref(), *request)
@@ -1054,17 +1063,22 @@ impl Driver {
         }
     }
 
-    /// The item is the command's key (decision 15).
+    /// The item is the command's key (decision 15). A key the session
+    /// already queued, runs or committed a prompt under is a resend, even
+    /// one the ack cache lost, like after a reopen, so it acts once.
     fn enqueue(
         &mut self,
         by: &SubscriptionId,
         key: &CommandKey,
         work: QueuedWork,
     ) -> Result<CommandAck, ApiError> {
+        let id = QueueItemId(key.0.clone());
+        if self.knows_item(&id) {
+            return Ok(CommandAck::Queued { item: id });
+        }
         if self.input_ended || self.runtime().is_none() {
             return Err(ended(&self.session));
         }
-        let id = QueueItemId(key.0.clone());
         let mut items = self.log.view.queue.clone();
         items.push(QueueItem {
             id: id.clone(),
@@ -1131,12 +1145,42 @@ impl Driver {
                 self.drop_queue(DropReason::Cancelled, Some(by));
                 self.end_if_drained();
             }
-            CancelTarget::Subagent { .. } => return Err(unsupported(feature::CANCEL_SUBAGENT)),
-            CancelTarget::Tool { .. } => return Err(unsupported(feature::CANCEL_TOOL)),
+            CancelTarget::Subagent { child } => {
+                let not_running = || rejected(RejectCode::NotRunning, SUBAGENT_NOT_RUNNING);
+                let call = self
+                    .log
+                    .view
+                    .subagents
+                    .get(&child)
+                    .filter(|subagent| subagent.ended.is_none())
+                    .map(|subagent| subagent.origin.parent_tool_call.0.clone())
+                    .ok_or_else(not_running)?;
+                let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
+                if !runtime.cancel_subagent(&call) {
+                    return Err(not_running());
+                }
+            }
+            CancelTarget::Tool { call } => {
+                let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
+                if !runtime.cancel_call(&call.0) {
+                    return Err(rejected(RejectCode::NotRunning, CALL_NOT_RUNNING));
+                }
+            }
             CancelTarget::Btw { .. } => return Err(unsupported(feature::CANCEL_BTW)),
             CancelTarget::Unknown(raw) => return Err(unknown(Some(feature::CANCEL), &raw)),
         }
         Ok(CommandAck::Accepted)
+    }
+
+    /// Whether `item` is queued, held by the agent, or a prompt the history
+    /// committed under it.
+    fn knows_item(&self, item: &QueueItemId) -> bool {
+        self.log.view.queue.iter().any(|queued| queued.id == *item)
+            || self.holds(item)
+            || self.log.view.root.transcript.iter().any(|committed| {
+                committed.message.role == Role::User
+                    && committed.message.message_id.as_ref() == Some(&item.0)
+            })
     }
 
     /// Whether the agent holds `item`: handed over, and its run not ended.
@@ -1195,23 +1239,29 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
-    /// How many messages a fork at `at` keeps. A cut never splits a tool
-    /// call from its result.
-    fn cut(&self, at: &Cursor) -> Result<usize, ApiError> {
-        let transcript = &self.log.view.root.transcript;
-        let index = transcript
+    /// The root history as clients were told it, and the model the session
+    /// runs on. A committed message carries its id, see [`projection::named`].
+    fn transcript(&self) -> Transcript {
+        let messages = self
+            .log
+            .view
+            .root
+            .transcript
             .iter()
-            .position(|committed| committed.id == at.message)
-            .ok_or_else(|| rejected(RejectCode::CursorNotCuttable, UNKNOWN_MESSAGE))?;
-        let keep = match &at.side {
-            CursorSide::Before => index,
-            CursorSide::After => index + 1,
-            CursorSide::Unknown(raw) => return Err(unknown(None, raw)),
-        };
-        if keep > 0 && transcript[keep - 1].message.has_tool_calls() {
-            return Err(rejected(RejectCode::CursorNotCuttable, CUT_AT_A_CALL));
+            .map(|committed| committed.message.clone())
+            .collect();
+        let model = self
+            .log
+            .view
+            .config
+            .as_ref()
+            .map(|config| config.model.clone())
+            .unwrap_or_default();
+        Transcript {
+            messages,
+            model,
+            kept: self.runtime().and_then(SessionRuntime::kept),
         }
-        Ok(keep)
     }
 
     /// The attendance of the open run's sender, read from the fold. `None`

@@ -1,6 +1,6 @@
 ---
 source: tests/golden/print.rs
-expression: "sandbox.golden(&provider, run)"
+expression: "sandbox.golden(&provider, run, schemas)"
 ---
 exit code: Some(0)
 
@@ -794,7 +794,8 @@ session: [SESSION_ID]
             "text": "Create hello.txt, then run echo hi"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_1]"
       }
     },
     {
@@ -812,7 +813,8 @@ session: [SESSION_ID]
             }
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_2]"
       }
     },
     {
@@ -826,7 +828,8 @@ session: [SESSION_ID]
             "content": "wrote 6 bytes to hello.txt"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_3]"
       }
     },
     {
@@ -843,7 +846,8 @@ session: [SESSION_ID]
             }
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_4]"
       }
     },
     {
@@ -858,7 +862,8 @@ session: [SESSION_ID]
             "is_error": true
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_5]"
       }
     },
     {
@@ -871,7 +876,8 @@ session: [SESSION_ID]
             "text": "Created hello.txt. Running echo was denied."
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_6]"
       }
     }
   ],

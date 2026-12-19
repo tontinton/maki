@@ -16,13 +16,14 @@ use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode,
-    CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
-    DoneReason, DropReason, EndReason, EventStream, ExcludedTools, ListFilter, LogEpoch, Mode,
-    OpenSession, Origin, PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode,
-    QueueItemId, RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCall, ToolStatus, UiEvent,
-    UiRequest, UiSupport, WinId, feature,
+    CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange, Cursor,
+    CursorSide, DoneReason, DropReason, EndReason, EventStream, ExcludedTools, ListFilter,
+    LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin, PermissionAnswer,
+    PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode, ResumePoint,
+    RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, SessionView, StartConfig, SubagentStatus, SubscribeRequest,
+    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolStatus, UiEvent, UiRequest,
+    UiSupport, WinId, feature,
 };
 use maki_providers::Role;
 use maki_storage::id::MakiId;
@@ -31,8 +32,8 @@ use serde_json::json;
 use super::EXCLUDED_MODEL;
 use super::provider::Turn;
 use super::tools::{
-    ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, NO_ANSWER, SUBAGENT_CALL,
-    TARGET_FIELD,
+    ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, NO_ANSWER,
+    SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD,
 };
 use super::ui::{
     BIND_KEY, BROADCAST_KEY, CALL_KEY, FLASH_KEY, FLOAT_KEY, REFUSED, hint, keymap, plugin_command,
@@ -52,6 +53,13 @@ const THINKING: &str = "thinking it over";
 const GUARDED_CALL: &str = "toolu_guarded";
 const SECOND_GUARDED_CALL: &str = "toolu_guarded_again";
 const DELEGATE_CALL: &str = "toolu_delegate";
+const HELD_CALL: &str = "toolu_held";
+const UNKNOWN_CALL: &str = "toolu_never_made";
+const UNKNOWN_CHILD: &str = "a child nobody announced";
+const UNKNOWN_MESSAGE: &str = "a message nobody committed";
+const MCP_NAME: &str = "client-tools";
+const MCP_COMMAND: &str = "client-tools-server";
+const MCP_URL: &str = "https://mcp.example.com";
 const TARGET: &str = "notes.txt";
 const CLIENT: &str = "api-suite";
 const TYPE_FIELD: &str = "type";
@@ -97,6 +105,11 @@ const UI_LOGGED: &str = "plugin ui is never logged, so no catch-up holds it";
 const LISTS_LOST: &str = "the plugins' lists come back with the prefix";
 const REPLAYED: &str = "attend changes the subscription without a replay";
 const NOT_REANNOUNCED: &str = "clients announces the sender's new attendance";
+const PROMPT_UNNAMED: &str = "a prompt's message has its queue item's id";
+const IDS_CHANGED: &str = "a reopen announces the ids the session had";
+const RESEND_ACTED: &str = "a prompt resent after a reopen acts no more";
+const MCP_DROPPED: &str = "an MCP server the host would not run is refused at open";
+const NOT_ADVERTISED: &str = "the host advertises what it runs";
 /// Any window: the scripted plugin only closes it.
 const WINDOW: WinId = WinId(0);
 /// Long on the scripted model's clock, which the paused runtime skips.
@@ -136,6 +149,11 @@ pub enum Case {
     PluginListsSurviveAReconnect,
     AttendReroutesAPendingAsk,
     RebindAppliesItsAttendance,
+    IdsSurviveAReopen,
+    ForkCutsWhereAsked,
+    CancelToolStopsOneCall,
+    CancelSubagentStopsIt,
+    McpServersAreCheckedAtOpen,
 }
 
 impl Case {
@@ -159,7 +177,11 @@ impl Case {
             | Self::StartConfigApplies
             | Self::ModelPolicyIsEnforced
             | Self::UiGoesToItsAudience
-            | Self::PluginListsSurviveAReconnect => Vec::new(),
+            | Self::PluginListsSurviveAReconnect
+            | Self::McpServersAreCheckedAtOpen => Vec::new(),
+            Self::IdsSurviveAReopen | Self::ForkCutsWhereAsked => vec![Turn::Text(REPLY)],
+            Self::CancelToolStopsOneCall => held_then_reply(false).into(),
+            Self::CancelSubagentStopsIt => held_then_reply(true).into(),
             Self::ResumeRunsWhereTheClientIs => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::SlashCommandsExpandOnTheHost => vec![Turn::Text(REPLY), Turn::Text(SUMMARY)],
             Self::EveryItemEndsOnce => vec![Turn::Stall(THINKING)],
@@ -243,6 +265,11 @@ impl Case {
             }
             Self::AttendReroutesAPendingAsk => attend_reroutes_a_pending_ask(api, cwd).await,
             Self::RebindAppliesItsAttendance => rebind_applies_its_attendance(api, cwd).await,
+            Self::IdsSurviveAReopen => ids_survive_a_reopen(api, cwd).await,
+            Self::ForkCutsWhereAsked => fork_cuts_where_asked(api, cwd).await,
+            Self::CancelToolStopsOneCall => cancel_tool_stops_one_call(api, cwd).await,
+            Self::CancelSubagentStopsIt => cancel_subagent_stops_it(api, cwd).await,
+            Self::McpServersAreCheckedAtOpen => mcp_servers_are_checked_at_open(api, cwd).await,
         }
     }
 }
@@ -254,6 +281,13 @@ pub fn guarded_call(call: &'static str) -> Turn {
 
 fn guarded_then_reply(call: &'static str) -> [Turn; 2] {
     [guarded_call(call), Turn::Text(REPLY)]
+}
+
+fn held_then_reply(subagent: bool) -> [Turn; 2] {
+    [
+        Turn::tool(HELD_CALL, HOLD_TOOL, json!({ SUBAGENT_FIELD: subagent })),
+        Turn::Text(REPLY),
+    ]
 }
 
 fn delegate_then_reply(answerable: bool) -> [Turn; 2] {
@@ -1372,7 +1406,7 @@ async fn resume_runs_where_the_client_is(api: &dyn SessionApi, cwd: &Path) {
 
     let mut back = Watch::attach(api, &info.id, interactive()).await;
     assert_eq!(back.view.root.totals.usage, spent.usage, "{SPEND_HIDDEN}");
-    api.send(&back.id, key(FIRST), prompt())
+    api.send(&back.id, key(SECOND), prompt())
         .await
         .expect(SEND_FAILED);
     back.run_ended().await;
@@ -1683,4 +1717,260 @@ async fn rebind_applies_its_attendance(api: &dyn SessionApi, cwd: &Path) {
     assert_eq!(back.call(GUARDED_CALL).status, ToolStatus::Done);
 
     api.close(session).await.expect(CLOSE_FAILED);
+}
+
+fn transcript_ids(view: &SessionView) -> Vec<MessageId> {
+    view.root
+        .transcript
+        .iter()
+        .map(|committed| committed.id.clone())
+        .collect()
+}
+
+fn resume(session: &SessionId) -> OpenSession {
+    OpenSession::Resume {
+        id: session.clone(),
+        cwd: None,
+        policy: policy(),
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    }
+}
+
+fn fork(source: &SessionId, at: Option<Cursor>) -> OpenSession {
+    OpenSession::Fork {
+        source: source.clone(),
+        cwd: None,
+        at,
+        policy: policy(),
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    }
+}
+
+fn cursor(message: &str, side: CursorSide) -> Cursor {
+    Cursor {
+        message: MessageId(message.into()),
+        side,
+    }
+}
+
+/// The ids of the history a fork of `source` at `at` starts with.
+async fn forked(api: &dyn SessionApi, source: &SessionId, at: Option<Cursor>) -> Vec<MessageId> {
+    let info = api.open(fork(source, at)).await.expect(OPEN_FAILED);
+    assert_ne!(info.id, *source);
+    let watch = Watch::attach(api, &info.id, interactive()).await;
+    api.close(info.id).await.expect(CLOSE_FAILED);
+    transcript_ids(&watch.view)
+}
+
+fn cancel(target: CancelTarget) -> Command {
+    Command::Cancel { target }
+}
+
+fn stop_call(call: &str) -> Command {
+    cancel(CancelTarget::Tool {
+        call: ToolCallId(call.into()),
+    })
+}
+
+fn stop_subagent(child: &SessionId) -> Command {
+    cancel(CancelTarget::Subagent {
+        child: child.clone(),
+    })
+}
+
+/// A run that ended on its own, not by a cancel of the whole run.
+fn ended_on_its_own(outcome: &RunOutcome) -> bool {
+    matches!(
+        outcome,
+        RunOutcome::Done {
+            reason: DoneReason::EndTurn,
+            ..
+        }
+    )
+}
+
+/// A prompt's message has its queue item's id, and every message keeps its
+/// id across a close and a reopen, so cursors and replay ids hold. A prompt
+/// resent after the reopen, when no ack is cached any more, is known by its
+/// message and acts no more.
+async fn ids_survive_a_reopen(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut first = Watch::attach(api, &session, interactive()).await;
+    api.send(&first.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    first.run_ended().await;
+    let told = transcript_ids(&first.view);
+    assert_eq!(
+        told.first(),
+        Some(&MessageId(FIRST.into())),
+        "{PROMPT_UNNAMED}"
+    );
+    api.close(session.clone()).await.expect(CLOSE_FAILED);
+
+    let info = api.open(resume(&session)).await.expect(OPEN_FAILED);
+    let mut back = Watch::attach(api, &info.id, interactive()).await;
+    assert_eq!(transcript_ids(&back.view), told, "{IDS_CHANGED}");
+    let resent = api.send(&back.id, key(FIRST), prompt()).await;
+    assert_eq!(resent, Ok(queued(FIRST)));
+    api.send(&back.id, key(SECOND), Command::EndInput)
+        .await
+        .expect(SEND_FAILED);
+    back.rest().await;
+    assert_eq!(back.runs_started(), 0, "{RESEND_ACTED}");
+}
+
+/// A fork starts with the source's history up to its cursor, under the ids
+/// the source announced, or with all of it the host can cut when no cursor
+/// is given, whether the source is open here or only stored. A cursor the
+/// source never announced is refused.
+async fn fork_cuts_where_asked(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut source = Watch::attach(api, &session, interactive()).await;
+    api.send(&source.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    source.run_ended().await;
+    let told = transcript_ids(&source.view);
+
+    let after_prompt = cursor(FIRST, CursorSide::After);
+    assert_eq!(forked(api, &session, Some(after_prompt)).await, told[..1]);
+    assert_eq!(forked(api, &session, None).await, told);
+    let unknown = cursor(UNKNOWN_MESSAGE, CursorSide::Before);
+    let refused = api.open(fork(&session, Some(unknown))).await;
+    assert!(
+        rejected_with(&refused, &RejectCode::InvalidCursor),
+        "{refused:?}"
+    );
+
+    api.close(session.clone()).await.expect(CLOSE_FAILED);
+    assert_eq!(forked(api, &session, None).await, told);
+    let before_prompt = cursor(FIRST, CursorSide::Before);
+    assert!(forked(api, &session, Some(before_prompt)).await.is_empty());
+}
+
+/// A cancel stops the one call it names, and the run goes on to its end.
+/// A call that is done, or was never made, is refused as not running.
+async fn cancel_tool_stops_one_call(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    assert!(
+        info.host.features.contains_key(feature::CANCEL_TOOL),
+        "{NOT_ADVERTISED}"
+    );
+    let mut watch = Watch::attach(api, &info.id, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    watch
+        .find(|event| match &event.event {
+            SessionEvent::ToolCall { call }
+                if call.id.0 == HELD_CALL && call.status == ToolStatus::Running =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    let stopped = api.send(&watch.id, key(SECOND), stop_call(HELD_CALL)).await;
+    assert_eq!(stopped, Ok(CommandAck::Accepted));
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    let again = api.send(&watch.id, key(THIRD), stop_call(HELD_CALL)).await;
+    assert!(rejected_with(&again, &RejectCode::NotRunning), "{again:?}");
+    let never = api
+        .send(&watch.id, key(FOURTH), stop_call(UNKNOWN_CALL))
+        .await;
+    assert!(rejected_with(&never, &RejectCode::NotRunning), "{never:?}");
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// A cancel stops the one subagent it names, which ends cancelled, and its
+/// parent run goes on to its end. A subagent that ended, or was never
+/// announced, is refused as not running.
+async fn cancel_subagent_stops_it(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    assert!(
+        info.host.features.contains_key(feature::CANCEL_SUBAGENT),
+        "{NOT_ADVERTISED}"
+    );
+    let mut watch = Watch::attach(api, &info.id, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let child = watch
+        .find(|event| match &event.event {
+            SessionEvent::Subagent {
+                origin,
+                ended: None,
+                ..
+            } => Some(origin.child.clone()),
+            _ => None,
+        })
+        .await;
+
+    let stopped = api
+        .send(&watch.id, key(SECOND), stop_subagent(&child))
+        .await;
+    assert_eq!(stopped, Ok(CommandAck::Accepted));
+    let status = watch
+        .find(|event| match &event.event {
+            SessionEvent::Subagent {
+                origin,
+                ended: Some(end),
+                ..
+            } if origin.child == child => Some(end.status.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(status, SubagentStatus::Cancelled);
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    let again = api.send(&watch.id, key(THIRD), stop_subagent(&child)).await;
+    assert!(rejected_with(&again, &RejectCode::NotRunning), "{again:?}");
+    let nobody = SessionId(UNKNOWN_CHILD.into());
+    let never = api
+        .send(&watch.id, key(FOURTH), stop_subagent(&nobody))
+        .await;
+    assert!(rejected_with(&never, &RejectCode::NotRunning), "{never:?}");
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// A client's MCP server the host would not run as given, of a transport it
+/// cannot speak or under a name another one has, fails the open and names
+/// the server, rather than going missing from the tools.
+async fn mcp_servers_are_checked_at_open(api: &dyn SessionApi, cwd: &Path) {
+    let stdio = McpServerConfig::Stdio {
+        name: MCP_NAME.into(),
+        command: MCP_COMMAND.into(),
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    let sse = McpServerConfig::Sse {
+        name: MCP_NAME.into(),
+        url: MCP_URL.into(),
+        headers: Vec::new(),
+    };
+    for mcp_servers in [vec![sse], vec![stdio.clone(), stdio]] {
+        let open = OpenSession::New {
+            id: None,
+            cwd: cwd.to_path_buf(),
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers,
+        };
+        let refused = api.open(open).await;
+        let Err(ApiError::Rejected {
+            code: RejectCode::InvalidValue,
+            message,
+        }) = &refused
+        else {
+            panic!("{MCP_DROPPED}: {refused:?}");
+        };
+        assert!(message.contains(MCP_NAME), "{message}");
+    }
 }

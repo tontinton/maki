@@ -7,7 +7,7 @@ use maki_providers::{
     ContentBlock, ContextGauge, Message, Model, Overflow, ProviderEvent, RequestOptions, Role,
     StreamResponse, TokenUsage, estimate_message_tokens, estimate_prompt_tokens,
 };
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
@@ -79,6 +79,8 @@ impl Streamed {
 pub(crate) struct CutReply {
     estimated_prompt: u32,
     pub streamed: Streamed,
+    /// What it streamed under, see [`AgentEvent::ReplyStarted`].
+    message_id: String,
 }
 
 impl CutReply {
@@ -90,7 +92,10 @@ impl CutReply {
             input: self.estimated_prompt.into(),
             ..TokenUsage::default()
         });
-        let message = self.streamed.into_message();
+        let message = Message {
+            message_id: Some(self.message_id),
+            ..self.streamed.into_message()
+        };
         let usage = TokenUsage {
             output: estimate_message_tokens(from_ref(&message)).into(),
             ..prompt
@@ -101,14 +106,25 @@ impl CutReply {
 
 /// Returns what the attempt streamed, or `None` when the server sent nothing
 /// back at all. A call announces itself only where it `runs_tools`: a fork
-/// lists the session's tools only to share its prompt cache.
+/// lists the session's tools only to share its prompt cache. The reply
+/// announces `message_id` before the first thing it streams.
 async fn forward_provider_events(
     mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
     runs_tools: bool,
+    message_id: String,
 ) -> Option<Streamed> {
     let mut streamed: Option<Streamed> = None;
     while let Some(pe) = prx.recv().await {
+        if streamed.is_none()
+            && event_tx
+                .send(AgentEvent::ReplyStarted {
+                    id: message_id.clone(),
+                })
+                .is_err()
+        {
+            break;
+        }
         let reply = streamed.get_or_insert_default();
         let ae = match pe {
             ProviderEvent::TextDelta { text } => {
@@ -162,7 +178,7 @@ async fn forward_provider_events(
 #[derive(Debug)]
 pub(crate) enum StreamError {
     Cancelled {
-        cut: Option<CutReply>,
+        cut: Option<Box<CutReply>>,
     },
     /// The server turned the body down before sending anything back. Only
     /// then can the body be the cause. An error frame after the reply began
@@ -353,9 +369,12 @@ pub(crate) async fn stream_with_retry(
         let model = &fitted;
         let started = Instant::now();
         let (ptx, prx) = unbounded_channel();
+        // Per attempt: a `Retry` drops what the last one streamed.
+        let message_id = MakiId::generate().to_string();
         let forwarder = tokio::spawn({
             let event_tx = event_tx.clone();
-            async move { forward_provider_events(prx, &event_tx, runs_tools).await }
+            let message_id = message_id.clone();
+            async move { forward_provider_events(prx, &event_tx, runs_tools, message_id).await }
         });
         // `race` checks the token before it polls, so a run cancelled while a
         // retry slept on a server `Retry-After` never pays for the attempt it
@@ -369,6 +388,14 @@ pub(crate) async fn stream_with_retry(
         match result {
             Ok(mut r) => {
                 canonicalize_tool_names(&mut r.message);
+                // A reply that streamed nothing is announced now, so its
+                // `Usage` and its commit still share the id.
+                if streamed.is_none() {
+                    event_tx.send(AgentEvent::ReplyStarted {
+                        id: message_id.clone(),
+                    })?;
+                }
+                r.message.message_id = Some(message_id);
                 emit_api_request(model, &r, opts, started.elapsed());
                 if let Some(gauge) = gauge.as_deref_mut() {
                     gauge.record(r.usage.total_input().min(u32::MAX as u64) as u32);
@@ -382,9 +409,12 @@ pub(crate) async fn stream_with_retry(
             }
             Err(AgentError::Cancelled) => {
                 return Err(StreamError::Cancelled {
-                    cut: streamed.map(|streamed| CutReply {
-                        estimated_prompt: prompt,
-                        streamed,
+                    cut: streamed.map(|streamed| {
+                        Box::new(CutReply {
+                            estimated_prompt: prompt,
+                            streamed,
+                            message_id,
+                        })
                     }),
                 });
             }

@@ -22,7 +22,9 @@ id!(
     SessionId(String)
 );
 id!(
-    /// Stable across replays, and what a `Cursor` points at.
+    /// What a `Cursor` points at. Stable across replays and reopens: the
+    /// host keeps it in the stored message. A prompt's message has its
+    /// `QueueItemId`.
     MessageId(String)
 );
 id!(

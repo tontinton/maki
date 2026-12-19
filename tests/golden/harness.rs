@@ -1,6 +1,7 @@
 //! What every golden shares: a sandbox the binary cannot see past, a peer that
 //! drives it over stdio, and the redactions that make two runs read the same.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -80,6 +81,10 @@ const VOLATILE_KEYS: [&str; 6] = [
 ];
 const SESSION_ID_PLACEHOLDER: &str = "[SESSION_ID]";
 const SESSION_ID_FIELD: &str = "session_id";
+/// Numbered by first appearance, so a golden still shows which messages
+/// share an id.
+const MESSAGE_ID_PLACEHOLDER: &str = "MESSAGE_ID";
+const MESSAGE_ID_FIELDS: [&str; 2] = ["message_id", "messageId"];
 const CWD_PLACEHOLDER: &str = "[CWD]";
 const HOME_PLACEHOLDER: &str = "[HOME]";
 const ROOT_PLACEHOLDER: &str = "[ROOT]";
@@ -250,11 +255,18 @@ impl Sandbox {
         let session = self.session();
         // `cwd` and `home` sit inside `root`, so they go first.
         let mut replacements = vec![
-            (display(&self.cwd), CWD_PLACEHOLDER),
-            (display(&self.home), HOME_PLACEHOLDER),
-            (display(&self.root), ROOT_PLACEHOLDER),
-            (provider.origin().to_owned(), PROVIDER_PLACEHOLDER),
+            (display(&self.cwd), CWD_PLACEHOLDER.to_owned()),
+            (display(&self.home), HOME_PLACEHOLDER.to_owned()),
+            (display(&self.root), ROOT_PLACEHOLDER.to_owned()),
+            (
+                provider.origin().to_owned(),
+                PROVIDER_PLACEHOLDER.to_owned(),
+            ),
         ];
+        // Before the session id, which a stored message's id may hold.
+        let shown = run.transcript.iter().filter_map(Line::value);
+        let records = session.iter().map(|(_, records)| records);
+        replacements.extend(message_id_placeholders(shown.chain(records)));
         // A run that failed before any answer leaves no file, so its id is
         // only in what the run printed.
         let id = session
@@ -262,7 +274,7 @@ impl Sandbox {
             .map(|(id, _)| id.clone())
             .or_else(|| run.reported_session_id());
         if let Some(id) = id {
-            replacements.push((id, SESSION_ID_PLACEHOLDER));
+            replacements.push((id, SESSION_ID_PLACEHOLDER.to_owned()));
         }
         let redactor = Redactor { replacements };
         let requests = provider.requests();
@@ -435,8 +447,48 @@ fn without_shared_prefix(requests: &[Value]) -> Vec<Value> {
     shown
 }
 
+/// Each distinct message id in `values` and its placeholder. A longer id
+/// is replaced first, so one that starts another, like `s-1` and `s-10`,
+/// leaves it whole.
+fn message_id_placeholders<'a>(values: impl Iterator<Item = &'a Value>) -> Vec<(String, String)> {
+    let mut ids = Vec::new();
+    for value in values {
+        collect_message_ids(value, &mut ids);
+    }
+    let mut placeholders: Vec<(String, String)> = ids
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| (id, format!("[{MESSAGE_ID_PLACEHOLDER}_{}]", index + 1)))
+        .collect();
+    placeholders.sort_by_key(|(id, _)| Reverse(id.len()));
+    placeholders
+}
+
+fn collect_message_ids(value: &Value, ids: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_message_ids(item, ids);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                match field.as_str() {
+                    Some(id) if MESSAGE_ID_FIELDS.contains(&key.as_str()) => {
+                        if !ids.iter().any(|known| known == id) {
+                            ids.push(id.to_owned());
+                        }
+                    }
+                    _ => collect_message_ids(field, ids),
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
 struct Redactor {
-    replacements: Vec<(String, &'static str)>,
+    replacements: Vec<(String, String)>,
 }
 
 impl Redactor {
@@ -516,6 +568,15 @@ pub enum Line {
     Received(Value),
     /// Stdout that is not JSON, like `-p` text output.
     Raw(String),
+}
+
+impl Line {
+    fn value(&self) -> Option<&Value> {
+        match self {
+            Self::Sent(value) | Self::Received(value) => Some(value),
+            Self::Raw(_) => None,
+        }
+    }
 }
 
 pub struct Run {

@@ -360,8 +360,9 @@ mod tests {
                     mcp_servers: Vec::new(),
                 },
                 OpenSession::Fork {
-                    id: session(),
-                    at: cursor(),
+                    source: session(),
+                    cwd: Some(CWD.into()),
+                    at: Some(cursor()),
                     policy: policy(),
                     config: start_config(),
                     mcp_servers: vec![http_server()],
@@ -392,6 +393,7 @@ mod tests {
             RejectCode as "reject_code" => [
                 RejectCode::AlreadyResolved,
                 RejectCode::CursorNotCuttable,
+                RejectCode::InvalidCursor,
                 RejectCode::KeyReused,
                 RejectCode::ItemNotQueued,
                 RejectCode::NotMovable,
@@ -399,6 +401,7 @@ mod tests {
                 RejectCode::SessionExists,
                 RejectCode::InvalidValue,
                 RejectCode::CommandUsage,
+                RejectCode::NotRunning,
             ],
             LiveState as "live_state" => [
                 LiveState::Idle,

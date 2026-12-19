@@ -17,6 +17,7 @@ use maki_protocol::{
 };
 use maki_server::services::mcp::McpStartup;
 use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
+use maki_storage::id::MakiId;
 
 use super::{add, since};
 use crate::bootstrap::Bootstrap;
@@ -46,7 +47,6 @@ pub struct HeadlessSession {
     subscription: SubscriptionId,
     client: ClientInfo,
     feed: Feed,
-    keys: u64,
 }
 
 impl HeadlessSession {
@@ -120,7 +120,6 @@ impl HeadlessSession {
             subscription: subscription.id,
             client,
             feed,
-            keys: 0,
         })
     }
 
@@ -133,8 +132,9 @@ impl HeadlessSession {
     }
 
     pub async fn send(&mut self, command: Command) -> Result<CommandAck, ApiError> {
-        self.keys += 1;
-        let key = CommandKey(self.keys.to_string());
+        // Never reused, not even by a later process resuming the session:
+        // the host knows a prompt by its key after a reopen too.
+        let key = CommandKey(MakiId::generate().to_string());
         self.host.send(&self.subscription, key, command).await
     }
 

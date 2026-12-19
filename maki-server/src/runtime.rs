@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::panic;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use maki_agent::headless::{
@@ -15,14 +15,16 @@ use maki_agent::headless::{
     no_prompt_slots,
 };
 use maki_agent::permissions::PermissionManager;
+use maki_agent::session::{Persist, StoredSession};
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentMode, CancelTrigger, Envelope, InputId, RunLedger, RunTracker, SessionEndReason,
-    SessionEvents,
+    AgentMode, CancelTrigger, Envelope, HistorySnapshot, InputId, RunLedger, RunTracker,
+    SessionEndReason, SessionEvents,
 };
 use maki_protocol::{BackgroundMode, Policy, QuestionMode};
+use maki_providers::TokenUsage;
 use maki_providers::model::Model;
-use maki_storage::sessions::SAVE_FAILED;
+use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionMeta};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -68,6 +70,32 @@ pub(crate) struct SessionRuntime {
     reader: JoinHandle<()>,
     lua: Option<LuaSession>,
     writer: Arc<StorageWriter>,
+    kept: Kept,
+}
+
+/// The session as its keeper last took it, which may be ahead of storage.
+/// Holding it costs the session one copy at its next edit, as a queued write
+/// does.
+type Kept = Arc<Mutex<Option<Arc<StoredSession>>>>;
+
+/// A [`SessionKeeper`] that leaves what it took in [`Kept`].
+struct Keeping {
+    keeper: SessionKeeper,
+    kept: Kept,
+}
+
+impl Persist for Keeping {
+    fn keep(
+        &mut self,
+        session: &mut Arc<StoredSession>,
+        claim: &SessionClaim,
+        transcript: &HistorySnapshot,
+        meta: SessionMeta,
+        usage: TokenUsage,
+    ) {
+        self.keeper.keep(session, claim, transcript, meta, usage);
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(session));
+    }
 }
 
 /// The session's events, each passed on after the plugins heard of it.
@@ -96,6 +124,7 @@ impl SessionRuntime {
         });
         let (stop, token) = SessionStop::under(&setup.stop, setup.resumed.id.id());
         setup.stop = token;
+        let kept = Kept::default();
         let (handle, events) = headless::spawn_interactive(InteractiveParams {
             excluded_tools: excluded_tools(&policy),
             prompt_slots: lua
@@ -104,7 +133,10 @@ impl SessionRuntime {
             background: agent_background(&policy.background),
             setup,
             connector,
-            persist: Box::new(SessionKeeper::new(Arc::clone(&writer))),
+            persist: Box::new(Keeping {
+                keeper: SessionKeeper::new(Arc::clone(&writer)),
+                kept: Arc::clone(&kept),
+            }),
         })
         .await;
         let (reader, answered, events) = Reader::spawn(events, lua.clone());
@@ -116,9 +148,19 @@ impl SessionRuntime {
                 reader,
                 lua,
                 writer,
+                kept,
             },
             events,
         )
+    }
+
+    /// The session with all it holds besides its transcript (tool outputs,
+    /// meta), as of the last turn it kept. `None` before the first.
+    pub(crate) fn kept(&self) -> Option<Arc<StoredSession>> {
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn tool_names(&self) -> &[String] {
@@ -148,6 +190,21 @@ impl SessionRuntime {
     /// still cancels runs after it handed the runtime to [`Self::finish`].
     pub(crate) fn canceller(&self) -> Canceller {
         self.handle.canceller.clone()
+    }
+
+    /// Stops one running call of the root session, a moved one too, and the
+    /// run goes on with its cancelled result. `false` when none runs under
+    /// `call`.
+    pub(crate) fn cancel_call(&self, call: &str) -> bool {
+        self.handle.mailbox.cancel_call(call)
+    }
+
+    /// Stops the subagent sessions the root call `call` opened. `false` when
+    /// nothing runs under it.
+    pub(crate) fn cancel_subagent(&self, call: &str) -> bool {
+        // The map forgets a call when its run ends, so the subagents of a
+        // call moved to the background are stopped through the call.
+        self.handle.subagent_cancels.cancel(call.to_owned()) || self.cancel_call(call)
     }
 
     /// Whether the run of every input sent so far has ended.

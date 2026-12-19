@@ -355,12 +355,22 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   key with a different command is rejected with `RejectCode::KeyReused`.
 - `Command::Ui` is the exception to both rules above. A keystroke is no retried
   intent, so it keeps no ack and never evicts a prompt's. And it does not wait behind a
-  command still resolving, so typing in a float never stalls on a model switch. Keys last one
-  epoch (decision 21), so after a host restart a client checks the prefix before it
-  resends.
+  command still resolving, so typing in a float never stalls on a model switch.
+- Acks last one epoch (decision 21), but a prompt outlives it: its message keeps its key
+  as `Message.message_id` (decision 17). A prompt resent after a host restart, or from
+  another connection, is known by its message, answered `Queued { item }` and not run
+  again. Any other command resent after a restart acts again, so a client checks the
+  prefix before it resends one.
+- A resend is known only while its prompt is in the transcript. Once a compaction drops
+  the prompt, a resend after a restart runs again. That is fine: a client resends right
+  after a lost ack, long before a compaction.
+- So a key must be unique in its session forever, never a per-process counter: a resumed
+  session would take a counter's `1` for the prompt it stored under `1`. Clients mint
+  `MakiId`s.
 - The cache holds a digest of each command, not the command, and a bounded number of
   keys, oldest out first. A resend of a key that left the cache acts as a new command,
-  so a client resends only right after a lost ack.
+  unless the key names an item still queued, one the agent runs, or a committed prompt.
+  So a client resends only right after a lost ack.
 - `QueueItemId` is the key of the command that queued the item. No command carries an
   idempotency field of its own.
 - A subscription whose stream dropped (connection lost, or the host dropped a slow
@@ -419,9 +429,30 @@ cursors and a client can never hold one nobody told it about. ACP v2 cursors are
 anchored next to a message, so the codec maps `cursorId` and `anchor` one to one.
 
 **Consequences.**
-- The host rejects a cursor it cannot cut at, like between a tool call and its result,
-  with `RejectCode::CursorNotCuttable`. WP9's `cursor_update` advertises which ones it
-  accepts.
+- A message id is stable for the life of the session, across replays, reopens and host
+  restarts, so the cursors and replay ids a client holds stay good.
+  - The id is stored with the message, in `Message.message_id`. The agent's history
+    names each message it adds, but only when a host hears its changes. The projection
+    takes the id from the message and mints one only when none came.
+  - A prompt's message is named by its queue item, so `QueueItemId == MessageId` and a
+    client finds its prompt by the key it sent (`SessionInput::Keyed`).
+  - A reply is named when it starts streaming (`AgentEvent::ReplyStarted`), so its
+    chunks, its `Usage` and its commit share the id. Each attempt gets a new one, since
+    a `Retry` drops what the last one streamed.
+  - A message stored before ids were kept is named at open as `<session>-<index>`, the
+    same at every open, and keeps that name once the history is saved again.
+    `<session>` is the canonical id, never the client's spelling, since a UUID names the
+    same session.
+- The host checks a cursor against its own transcript, never one a client sends. A
+  cursor naming no message of it was never announced and gets `invalid_cursor`. One it
+  cannot cut at, like between a tool call and its result, gets `cursor_not_cuttable`.
+  WP9's `cursor_update` advertises which ones it accepts.
+- `OpenSession::Fork { source, cwd, at }` copies the source's history up to `at`, under
+  the source's ids. With no `at` it cuts at the latest point it can: the end, unless a
+  call there still waits for its result. So a fork never fails for want of a cursor. A
+  live source forks from its own copy, with the history its clients were told, which
+  may be ahead of storage. Any other source forks from storage. `cwd` defaults to where
+  the source runs or ran.
 - `Rewind` answers with a `HistoryReset` that keeps the history up to the cursor and
   carries no messages.
 
@@ -505,9 +536,10 @@ tell a lost answer race from a bad cursor without parsing text.
 
 **Consequences.**
 - Codes so far: `already_resolved` (the ask was answered first), `cursor_not_cuttable`,
-  `key_reused`, `item_not_queued`, `not_movable`, `unknown_model` (no provider serves
-  it, or the host's model policy refuses it), `session_exists`, `invalid_value` and
-  `command_usage`.
+  `invalid_cursor` (the cursor names no message of the session), `key_reused`,
+  `item_not_queued`, `not_movable`, `unknown_model` (no provider serves it, or the
+  host's model policy refuses it), `session_exists`, `invalid_value`, `command_usage` and
+  `not_running` (a cancel named a call or subagent that is unknown or finished).
 - `feature` is always a key from `maki_protocol::feature`, never prose. A command's key
   is its wire `type`. A variant of one of its fields adds its own name (`cancel_tool`,
   `config_thinking`). A variant the host cannot name is refused under its wire name,
@@ -605,7 +637,7 @@ key. And a `oneshot` owned by Lua is a hold the Lua collector can drop at any ti
 **Decision.** `OpenSession` carries everything a frontend sets at start. Every variant
 carries a `StartConfig` (model, mode, thinking, fast, yolo) and the client's own
 `mcp_servers` (plain data mirroring ACP `session/new`). `New` may propose the id, and
-`Resume` may name a new `cwd`. The host checks every model against its model policy with
+`Resume` and `Fork` may name a new `cwd`. The host checks every model against its model policy with
 the catalog warmed, at open and on `ConfigChange::Model`.
 
 **Why.** Frontends used to open and then send config commands, or stage MCP servers on
@@ -615,6 +647,10 @@ starts before its config lands runs with the wrong one.
 **Consequences.**
 - A proposed id a session already has (live, claimed or stored) is refused with
   `session_exists`, a malformed one with `invalid_value`.
+- An MCP server the host would not run as given is refused with `invalid_value` naming
+  it: a transport it cannot speak (`sse`, or one this build cannot read), or a name
+  another of the client's servers has once made an `mcp.toml` name. Dropping it would
+  leave the client looking for tools that never come.
 - A `StartConfig` value the host refuses fails the open with the code its `ConfigChange`
   would get. That happens before the factory sets anything up, so no MCP server starts
   and no plan file is made. The model policy is the factory's
@@ -629,3 +665,30 @@ starts before its config lands runs with the wrong one.
   host path it cannot know. What the host reports always names the file.
 - The host passes the open to its `SessionFactory` as one `SetupRequest`, MCP servers
   included, so no factory keeps per-open state.
+
+## 25. Stopping one part of a run
+
+**Decision.** `CancelTarget::Tool { call }` stops one running tool call of the root
+session, and `CancelTarget::Subagent { child }` one subagent, by the `Origin::child` it
+was announced under. The run goes on with what the stopped part answers. A target that
+is unknown or finished gets `RejectCode::NotRunning`. A host that runs them advertises
+`cancel_tool` and `cancel_subagent`.
+
+**Why.** ACP v2's `tool_call/cancel` and a child session's `cancel` stop one part, and
+the TUI already stops a subagent by its call. Stopping the run for them loses the work
+around it. A silent no-op on a stale target would leave a client waiting for an end
+that already came.
+
+**Consequences.**
+- The agent keeps one stop per running call in the session's mailbox, from before the
+  call starts until it returns, or, for a call moved to the background, until its work
+  settles. So the same cancel stops background work, and `Command::TaskStop` stays for
+  what a plugin owns.
+- Subagents are stopped through the session's subagent cancel map, keyed by the call
+  that opened them, as the TUI does. The run's end clears that map, so the subagents of
+  a call moved to the background are stopped through the call.
+- Only root calls are named: ids repeat across sessions of the tree, so a child's call
+  is reached by cancelling the child.
+- The host decides "not running" from what it can stop now, not from the fold alone, so
+  a call that ended between the event and the cancel is refused, never acknowledged
+  with nothing done.

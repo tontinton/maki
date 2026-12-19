@@ -772,6 +772,13 @@ pub enum AgentEvent {
     RunStarted {
         origin: RunOrigin,
     },
+    /// A reply began streaming, ahead of its first delta, or ahead of its
+    /// `TurnComplete` when nothing streamed. Its assistant message joins the
+    /// history under `id`, so a host names the deltas, the turn's usage and
+    /// the commit alike. Each attempt has its own.
+    ReplyStarted {
+        id: String,
+    },
     TextDelta {
         text: String,
     },

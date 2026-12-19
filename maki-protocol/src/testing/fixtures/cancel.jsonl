@@ -1,8 +1,8 @@
 {"seq":1,"event":{"type":"run_started","run":"id-1","cause":{"type":"prompt","items":["key-1"]}}}
-{"seq":2,"event":{"type":"message_committed","id":"id-2","message":{"role":"user","content":[{"type":"text","text":"build it and find the auth check"}]}}}
+{"seq":2,"event":{"type":"message_committed","id":"id-2","message":{"role":"user","content":[{"type":"text","text":"build it and find the auth check"}],"message_id":"id-2"}}}
 {"seq":3,"event":{"type":"message_chunk","message":"id-3","kind":"thinking","delta":"thinking it over"}}
 {"seq":4,"event":{"type":"message_chunk","message":"id-3","kind":"text","delta":"Partial answer  "}}
 {"seq":5,"event":{"type":"usage","message":"id-3","model":"anthropic/claude-sonnet","turn":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01},"totals":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01},"context_size":1200,"context_window":200000}}
-{"seq":6,"event":{"type":"message_committed","id":"id-3","message":{"role":"assistant","content":[{"type":"text","text":"Partial answer\n\n[Response cut off by user cancel]"}]}}}
-{"seq":7,"event":{"type":"message_committed","id":"id-4","message":{"role":"user","content":[{"type":"text","text":"[Cancelled by user]"}],"display_text":""}}}
+{"seq":6,"event":{"type":"message_committed","id":"id-3","message":{"role":"assistant","content":[{"type":"text","text":"Partial answer\n\n[Response cut off by user cancel]"}],"message_id":"id-3"}}}
+{"seq":7,"event":{"type":"message_committed","id":"id-4","message":{"role":"user","content":[{"type":"text","text":"[Cancelled by user]"}],"display_text":"","message_id":"id-4"}}}
 {"seq":8,"event":{"type":"run_ended","run":"id-1","outcome":{"type":"done","reason":"cancelled","num_turns":0},"totals":{"usage":{"input":1000,"output":200,"cache_creation":0,"cache_read":0},"cost":0.01,"list_cost":0.01}}}

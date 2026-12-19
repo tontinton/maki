@@ -99,9 +99,21 @@ pub enum OpenSession {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mcp_servers: Vec<McpServerConfig>,
     },
+    /// A new session that starts with the source's history up to `at`. The
+    /// source may be live in this host or only stored.
     Fork {
-        id: SessionId,
-        at: Cursor,
+        source: SessionId,
+        /// Where the fork runs. `None` runs it where the source runs, or
+        /// ran last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+        /// Checked against the source's history as this host keeps it: one
+        /// naming no message of it is `RejectCode::InvalidCursor`, one between
+        /// a call and its result `RejectCode::CursorNotCuttable`. `None` cuts
+        /// at the latest point the host can, so it never fails for want of a
+        /// cursor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Cursor>,
         policy: Policy,
         #[serde(default)]
         config: StartConfig,
@@ -394,7 +406,12 @@ pub enum ApiError {
 pub enum RejectCode {
     /// The ask was resolved first, like by another subscriber's answer.
     AlreadyResolved,
+    /// The cursor names a message of the session, but the host cannot cut
+    /// there, like between a tool call and its result.
     CursorNotCuttable,
+    /// The cursor names no message the session committed, so the host never
+    /// announced it.
+    InvalidCursor,
     /// The `CommandKey` was sent before with a different command.
     KeyReused,
     /// The item already left the queue.
@@ -407,11 +424,16 @@ pub enum RejectCode {
     /// `OpenSession::New` proposed an id a session already has.
     SessionExists,
     /// A value the host cannot read, like a malformed session id or a
-    /// `thinking` it cannot parse.
+    /// `thinking` it cannot parse, or one it will not take, like an MCP
+    /// server of a transport it cannot speak or a name another server has.
+    /// `message` names the value.
     InvalidValue,
     /// A prompt led by a slash command that cannot run as typed, like an MCP
     /// prompt missing a required argument. `message` is its usage line.
     CommandUsage,
+    /// A cancel named a tool call or subagent that is not running: unknown,
+    /// or already finished.
+    NotRunning,
     #[serde(skip)]
     Unknown(Value),
 }

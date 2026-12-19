@@ -616,7 +616,8 @@ exit code: Some(0)
             "text": "Run echo asked"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_1]"
       }
     },
     {
@@ -633,7 +634,8 @@ exit code: Some(0)
             }
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_2]"
       }
     },
     {
@@ -647,7 +649,8 @@ exit code: Some(0)
             "content": "asked"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_3]"
       }
     },
     {
@@ -660,7 +663,8 @@ exit code: Some(0)
             "text": "Ran it after asking."
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_4]"
       }
     },
     {
@@ -677,7 +681,8 @@ exit code: Some(0)
         "facts": {
           "model": "anthropic/claude-haiku-4-5"
         },
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_5]"
       }
     },
     {
@@ -690,7 +695,8 @@ exit code: Some(0)
             "text": "Run echo bypassed"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_6]"
       }
     },
     {
@@ -707,7 +713,8 @@ exit code: Some(0)
             }
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_7]"
       }
     },
     {
@@ -721,7 +728,8 @@ exit code: Some(0)
             "content": "bypassed"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_8]"
       }
     },
     {
@@ -734,7 +742,8 @@ exit code: Some(0)
             "text": "Ran it without asking."
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_9]"
       }
     }
   ],

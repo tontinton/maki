@@ -1,5 +1,6 @@
 //! Tools the suite's scripted model calls: one that meets the permission
-//! prompt, and one that stands in for a subagent asking through the root.
+//! prompt, one that stands in for a subagent asking through the root, and
+//! one that works until it is stopped.
 
 use std::borrow::Cow;
 use std::future::ready;
@@ -10,13 +11,18 @@ use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
     PermissionScopes, Tool, ToolContext, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
 };
-use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolOutput};
+use maki_agent::{AgentEvent, Envelope, SessionControl, SubagentInfo, ToolOutput};
 use maki_config::ToolKey;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
 pub(super) const GUARDED_TOOL: &str = "guarded";
 pub(super) const DELEGATE_TOOL: &str = "delegate";
+pub(super) const HOLD_TOOL: &str = "hold";
+/// `true` makes a held call open a stand-in subagent and wait on it.
+pub(super) const SUBAGENT_FIELD: &str = "subagent";
+/// What a held call answers once it was stopped.
+pub(super) const STOPPED: &str = "stopped";
 pub(super) const TARGET_FIELD: &str = "target";
 pub(super) const ANSWERABLE_FIELD: &str = "answerable";
 /// The call the stand-in subagent asks about, under its own session.
@@ -29,6 +35,7 @@ const SUBAGENT_SCOPE: &str = "child.txt";
 const PLUGIN: &str = "api-suite";
 const GUARDED_DESCRIPTION: &str = "Runs once the user allows its target.";
 const DELEGATE_DESCRIPTION: &str = "Hands the work to a subagent.";
+const HOLD_DESCRIPTION: &str = "Works until it is stopped.";
 const REGISTER_FAILED: &str = "the suite's tools must register";
 
 pub(super) fn registry() -> Arc<ToolRegistry> {
@@ -36,7 +43,7 @@ pub(super) fn registry() -> Arc<ToolRegistry> {
     let source = ToolSource {
         plugin: Arc::from(PLUGIN),
     };
-    let tools: [Arc<dyn Tool>; 2] = [Arc::new(Guarded), Arc::new(Delegate)];
+    let tools: [Arc<dyn Tool>; 3] = [Arc::new(Guarded), Arc::new(Delegate), Arc::new(Hold)];
     for tool in tools {
         registry
             .register(tool, source.clone())
@@ -152,4 +159,83 @@ impl ToolInvocation for DelegateCall {
             ToolExecResult::from(Ok(ToolOutput::Plain(text.into())))
         })
     }
+}
+
+/// Works until it is stopped. With `subagent` it opens a stand-in subagent
+/// session where a host stops subagents, by its call's id, and waits on
+/// that session instead of its own call.
+struct Hold;
+
+struct HoldCall {
+    subagent: bool,
+}
+
+impl Tool for Hold {
+    fn name(&self) -> &str {
+        HOLD_TOOL
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        HOLD_DESCRIPTION.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {SUBAGENT_FIELD: {"type": "boolean"}}})
+    }
+
+    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        let subagent = input[SUBAGENT_FIELD].as_bool().unwrap_or_default();
+        Ok(Box::new(HoldCall { subagent }))
+    }
+}
+
+impl ToolInvocation for HoldCall {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(HOLD_TOOL.into()))
+    }
+
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        Box::pin(async move {
+            if self.subagent {
+                hold_subagent(ctx).await;
+            } else {
+                ctx.cancel.cancelled().await;
+            }
+            ToolExecResult::from(Ok(ToolOutput::Plain(STOPPED.into())))
+        })
+    }
+}
+
+/// Speaks once as a subagent, so the host announces it, waits for its
+/// stop, and closes its stream, as a real subagent's relay does.
+async fn hold_subagent(ctx: &ToolContext) {
+    let call = ctx.tool_use_id.clone().unwrap_or_default();
+    let control = Arc::new(SessionControl::new(&ctx.cancel));
+    let slot = ctx
+        .subagent_cancels
+        .insert_handle(call.clone(), control.handle());
+    let info = SubagentInfo {
+        parent_tool_use_id: call.clone(),
+        name: SUBAGENT_NAME.into(),
+        prompt: None,
+        model: None,
+        opts: None,
+        answer_tx: None,
+        control: Arc::clone(&control),
+        parent_call: None,
+    };
+    let stamped = |event| Envelope {
+        event,
+        subagent: Some(info.clone()),
+        run_id: ctx.event_tx.run_id(),
+    };
+    let text = AgentEvent::TextDelta {
+        text: SUBAGENT_NAME.into(),
+    };
+    let _ = ctx.event_tx.send_envelope(stamped(text));
+    control.token().cancelled().await;
+    ctx.subagent_cancels.retire(&call, slot);
+    let _ = ctx
+        .event_tx
+        .send_envelope(stamped(AgentEvent::StreamClosed));
 }

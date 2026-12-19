@@ -607,7 +607,7 @@ expression: catalog()
         "thinking": "high",
         "yolo": false
       },
-      "id": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "cwd": "/work",
       "mcp_servers": [
         {
           "headers": [
@@ -630,6 +630,7 @@ expression: catalog()
           "bash"
         ]
       },
+      "source": "3n1JkqdKt4wRBXkNUyC5Ev",
       "type": "fork"
     }
   ],
@@ -707,13 +708,15 @@ expression: catalog()
   "RejectCode": [
     "already_resolved",
     "cursor_not_cuttable",
+    "invalid_cursor",
     "key_reused",
     "item_not_queued",
     "not_movable",
     "unknown_model",
     "session_exists",
     "invalid_value",
-    "command_usage"
+    "command_usage",
+    "not_running"
   ],
   "RunCause": [
     {

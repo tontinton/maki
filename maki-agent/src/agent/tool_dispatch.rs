@@ -1423,12 +1423,23 @@ pub(super) async fn process_tool_calls(
             call: Some(Arc::clone(&scope)),
             ..ctx.clone()
         };
+        // Before the call starts, so a host that heard of it can stop it.
+        let hold = ctx
+            .mailbox
+            .as_ref()
+            .zip(scope.handle())
+            .map(|(mailbox, handle)| mailbox.hold_call(&id, handle));
         let guard = CallGuard::new(scope);
         ids.push(id.clone());
         // Abort on drop, so a run that ends mid-turn takes its calls with it.
         calls.push(AbortOnDropHandle::new(tokio::spawn(async move {
             let _guard = guard;
             let done = run(id, &name, &input, &tool_ctx, CallOrigin::Model).await;
+            if let Some(hold) = hold
+                && done.backgrounded
+            {
+                hold.moved();
+            }
             event_tx_clone.try_send(AgentEvent::ToolDone(Box::new(done.clone())));
             done
         })));

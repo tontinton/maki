@@ -209,6 +209,8 @@ pub struct Agent<'h> {
     /// The last tool round moved a call to the background. Its receipt tells
     /// the model to end the turn, so an empty reply after it is no stall.
     moved_last_round: bool,
+    /// See [`Self::with_prompt_key`].
+    prompt_key: Option<String>,
 }
 
 impl<'h> Agent<'h> {
@@ -258,7 +260,16 @@ impl<'h> Agent<'h> {
             model_sync: None,
             stop_continuations: 0,
             moved_last_round: false,
+            prompt_key: None,
         }
+    }
+
+    /// The run's prompt joins the history with `key` as its id: the host's
+    /// queue item, which clients know it by. Messages queued before it in
+    /// the same burst get ids of their own.
+    pub fn with_prompt_key(mut self, key: Option<String>) -> Self {
+        self.prompt_key = key;
+        self
     }
 
     /// Lets the run follow the frontend's model picker. Without it the run
@@ -342,10 +353,10 @@ impl<'h> Agent<'h> {
         // enough for the run to go on.
         let burst = earlier
             .into_iter()
-            .map(|e| (e.message, e.images, e.preamble))
-            .chain([(message, images, preamble)]);
+            .map(|e| (e.message, e.images, e.preamble, None))
+            .chain([(message, images, preamble, self.prompt_key.take())]);
         let mut prompt = None;
-        for (message, images, preamble) in burst {
+        for (message, images, preamble, key) in burst {
             let kept = match self
                 .filter_user_message(&message, images.len(), source)
                 .await
@@ -365,7 +376,10 @@ impl<'h> Agent<'h> {
             let kept = kept.map(|text| {
                 self.history.offer_title_source(&message, &text);
                 prompt = Some(text.clone());
-                Message::user_with_images(text, images)
+                Message {
+                    message_id: key,
+                    ..Message::user_with_images(text, images)
+                }
             });
             self.land_input(preamble, kept, true)?;
         }
@@ -757,7 +771,11 @@ impl<'h> Agent<'h> {
                     let text = cut.streamed.text.trim_end().to_owned();
                     // Reported before the note joins history: the turn is
                     // what streamed, and the note is only for the model.
+                    // The note takes the id the reply streamed under, so
+                    // clients see it replace the chunks, and its `Usage`
+                    // names the same message.
                     let (message, usage) = cut.into_turn();
+                    let message_id = message.message_id.clone();
                     self.emit_turn_complete(message, usage, None)?;
                     if !text.is_empty() {
                         let note = self.cutter().cut_reply_note();
@@ -766,6 +784,7 @@ impl<'h> Agent<'h> {
                             content: vec![ContentBlock::Text {
                                 text: format!("{text}\n\n{note}"),
                             }],
+                            message_id,
                             ..Default::default()
                         });
                     }
@@ -4757,7 +4776,7 @@ mod tests {
             ..Default::default()
         };
         let mut history = History::new(Vec::new());
-        let (agent, _event_rx) = make_agent(provider, &mut history);
+        let (agent, mut event_rx) = make_agent(provider, &mut history);
         let mut agent = agent.with_cancel(cancel);
 
         assert_eq!(
@@ -4768,6 +4787,21 @@ mod tests {
         assert_ends_with_cancel_marker(&history);
         let messages = history.as_slice();
         let partial = &messages[messages.len() - 2];
+        let events = drain_events(&mut event_rx);
+        let streamed_under = events.iter().find_map(|e| match &e.event {
+            AgentEvent::ReplyStarted { id } => Some(id.clone()),
+            _ => None,
+        });
+        let reported_under = events.iter().find_map(|e| match &e.event {
+            AgentEvent::TurnComplete(turn) => turn.message.message_id.clone(),
+            _ => None,
+        });
+        assert!(streamed_under.is_some());
+        assert_eq!(reported_under, streamed_under);
+        assert_eq!(
+            partial.message_id, streamed_under,
+            "the kept text commits over the reply that streamed, as the turn it billed"
+        );
         assert!(matches!(partial.role, Role::Assistant));
         let expected = format!("{PARTIAL}\n\n{}", Cutter::User.cut_reply_note());
         assert!(
@@ -4828,7 +4862,12 @@ mod tests {
             }
         }
         let cut = cut.expect(NO_CUT_TURN);
-        assert_eq!(cut.message, streamed.into_message());
+        assert!(cut.message.message_id.is_some());
+        let unnamed = Message {
+            message_id: None,
+            ..cut.message
+        };
+        assert_eq!(unnamed, streamed.into_message());
         assert_eq!(cut.stop_reason, None);
         assert!(cut.usage.output > 0, "{:?}", cut.usage);
         let prompt = TokenUsage {
@@ -6243,11 +6282,13 @@ mod tests {
     }
 
     /// Messages are compared by content and order here; the append paths stamp
-    /// `created_at`, and pinning that is compaction.rs and history.rs's job.
-    fn without_clock(msgs: &[Message]) -> Vec<Message> {
+    /// `created_at` and mint `message_id`, and pinning those is compaction.rs,
+    /// history.rs and streaming.rs's job.
+    fn without_stamps(msgs: &[Message]) -> Vec<Message> {
         msgs.iter()
             .map(|m| Message {
                 created_at: None,
+                message_id: None,
                 ..m.clone()
             })
             .collect()
@@ -6287,8 +6328,8 @@ mod tests {
 
         let messages = agent.history.as_slice();
         assert_eq!(
-            without_clock(&messages[1..agent.carry_from]),
-            without_clock(&[
+            without_stamps(&messages[1..agent.carry_from]),
+            without_stamps(&[
                 Message {
                     compaction: Some(CompactionMark {
                         len: OWN_SUMMARY_LEN,
@@ -6308,8 +6349,8 @@ mod tests {
             carried
         };
         assert_eq!(
-            without_clock(&messages[agent.carry_from..]),
-            without_clock(&expected_tail)
+            without_stamps(&messages[agent.carry_from..]),
+            without_stamps(&expected_tail)
         );
     }
 

@@ -120,8 +120,8 @@ impl Stream {
         self.calls.retain(|_, call| !is_open(call));
     }
 
-    /// The first chunk of a message mints its id, or the turn's `Usage` when
-    /// nothing streamed.
+    /// The id `ReplyStarted` named. Without one, the first chunk of a
+    /// message mints it, or the turn's `Usage` when nothing streamed.
     fn message_id(&mut self, mut mint: impl FnMut() -> String) -> MessageId {
         self.message
             .get_or_insert_with(|| MessageId(mint()))
@@ -372,6 +372,7 @@ impl<M: FnMut() -> String> Projection<M> {
                     self.open_run(session, cause, out);
                 }
             }
+            AgentEvent::ReplyStarted { id } => self.stream(session).0.message = Some(MessageId(id)),
             AgentEvent::TextDelta { text } => self.chunk(session, ChunkKind::Text, text, out),
             AgentEvent::ThinkingDelta { text } => {
                 self.chunk(session, ChunkKind::Thinking, text, out);
@@ -437,8 +438,8 @@ impl<M: FnMut() -> String> Projection<M> {
                 stream.message = None;
                 let messages = messages
                     .into_iter()
-                    .map(|message| CommittedMessage {
-                        id: MessageId(mint()),
+                    .map(|mut message| CommittedMessage {
+                        id: named(&mut message, || MessageId(mint())),
                         message,
                     })
                     .collect();
@@ -708,15 +709,18 @@ impl<M: FnMut() -> String> Projection<M> {
         });
     }
 
-    /// An assistant message commits under the id its chunks streamed with,
-    /// so it replaces them. Anything else is new.
-    fn commit(&mut self, session: Option<&str>, message: Message, out: &mut Out) {
+    /// A message commits under the id history gave it, which for a reply is
+    /// the one its chunks streamed under, so it replaces them. One history
+    /// left unnamed commits under the streamed id or a new one.
+    fn commit(&mut self, session: Option<&str>, mut message: Message, out: &mut Out) {
         let (stream, mint) = self.stream(session);
         let streamed = match message.role {
             Role::Assistant => stream.message.take(),
             Role::User => None,
         };
-        let id = streamed.unwrap_or_else(|| MessageId(mint()));
+        let id = named(&mut message, || {
+            streamed.unwrap_or_else(|| MessageId(mint()))
+        });
         out.push(SessionEvent::MessageCommitted(CommittedMessage {
             id,
             message,
@@ -849,7 +853,8 @@ impl<M: FnMut() -> String> Projection<M> {
 fn opens_run(event: &AgentEvent, root: bool) -> bool {
     match event {
         AgentEvent::Error { .. } => !root,
-        AgentEvent::TextDelta { .. }
+        AgentEvent::ReplyStarted { .. }
+        | AgentEvent::TextDelta { .. }
         | AgentEvent::ThinkingDelta { .. }
         | AgentEvent::ProgressUpdate { .. }
         | AgentEvent::ToolPending { .. }
@@ -888,6 +893,17 @@ fn opens_run(event: &AgentEvent, root: bool) -> bool {
         | AgentEvent::LiveToolBuf { .. }
         | AgentEvent::StreamClosed => false,
     }
+}
+
+/// The id `message` carries, or one `mint` makes, stamped on it, so the
+/// message a client holds names itself as its event does.
+pub(crate) fn named(message: &mut Message, mint: impl FnOnce() -> MessageId) -> MessageId {
+    if let Some(id) = &message.message_id {
+        return MessageId(id.clone());
+    }
+    let id = mint();
+    message.message_id = Some(id.0.clone());
+    id
 }
 
 fn tool_body(id: &str, body: ToolBodyPatch) -> SessionEvent {
@@ -1232,6 +1248,7 @@ mod tests {
     const CHUNK: &str = "message_chunk";
     const COMMITTED: &str = "message_committed";
     const HISTORY_RESET: &str = "history_reset";
+    const NAMED_REPLY: &str = "reply-named-by-the-agent";
     const USAGE: &str = "usage";
     const TOOL_CALL: &str = "tool_call";
     const TOOL_BODY: &str = "tool_body";
@@ -1713,6 +1730,7 @@ mod tests {
     #[test_case(AgentEvent::LiveToolBuf { id: CALL.into(), body: Arc::new(SharedBuf::default()) }, &[] ; "live_tool_buf")]
     #[test_case(AgentEvent::PromptProgress { processed: PROCESSED, total: TOTAL, cache: CACHED }, &[PROMPT_PROGRESS] ; "prompt_progress")]
     #[test_case(AgentEvent::StreamClosed, &[] ; "stream_closed")]
+    #[test_case(AgentEvent::ReplyStarted { id: NAMED_REPLY.into() }, &[] ; "reply_started")]
     fn every_agent_event_maps_or_is_dropped(event: AgentEvent, expected: &[&str]) {
         let explorer = explorer();
         let mut projection = projection();
@@ -1879,7 +1897,11 @@ mod tests {
     fn cancel_commits_the_persisted_text_over_its_chunks() {
         let projected = project_all(cancel_run());
         let committed = last_assistant_commit(&projected);
-        assert_eq!(committed.message, cut_reply());
+        let stamped = Message {
+            message_id: Some(committed.id.0.clone()),
+            ..cut_reply()
+        };
+        assert_eq!(committed.message, stamped);
         assert!(
             chunk_ids(&projected).iter().all(|id| **id == committed.id),
             "the cut reply replaces what streamed"
@@ -1894,6 +1916,30 @@ mod tests {
         };
         assert_ne!(stale, answer);
         assert_eq!(last_assistant_commit(&projected).id, *answer);
+    }
+
+    /// The agent names a reply before it streams, and the commit carries
+    /// that name, so chunks, commit and a reopen all agree on the id.
+    #[test]
+    fn a_named_reply_streams_and_commits_under_its_name() {
+        let reply = Message {
+            message_id: Some(NAMED_REPLY.into()),
+            ..assistant(ANSWER)
+        };
+        let projected = project_all(vec![
+            root(AgentEvent::ReplyStarted {
+                id: NAMED_REPLY.into(),
+            }),
+            root(AgentEvent::TextDelta {
+                text: ANSWER.into(),
+            }),
+            root(appended(reply.clone())),
+        ]);
+        let named = MessageId(NAMED_REPLY.into());
+        assert_eq!(chunk_ids(&projected), [&named]);
+        let committed = last_assistant_commit(&projected);
+        assert_eq!(committed.id, named);
+        assert_eq!(committed.message, reply);
     }
 
     #[test_case(retry() ; "retry")]

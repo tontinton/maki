@@ -8,7 +8,7 @@ use maki_storage::id::MakiId;
 use thiserror::Error;
 use tokio::sync::SetOnce;
 
-use crate::cancel::{CancelToken, CancelTrigger};
+use crate::cancel::{CancelHandle, CancelToken, CancelTrigger};
 use crate::session_control::SessionControl;
 use crate::types::SubagentInfo;
 
@@ -72,6 +72,15 @@ impl CallScope {
 
     pub fn cancel(&self) -> &CancelToken {
         &self.cancel
+    }
+
+    /// Stops the call from outside, moved or not. `None` once it ended.
+    pub fn handle(&self) -> Option<CancelHandle> {
+        self.trigger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(CancelTrigger::handle)
     }
 
     pub fn owner(&self) -> &CancelToken {

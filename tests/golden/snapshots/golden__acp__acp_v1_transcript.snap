@@ -559,7 +559,8 @@ exit code: Some(0)
             "text": "Rewrite notes.txt in my home"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_1]"
       }
     },
     {
@@ -577,7 +578,8 @@ exit code: Some(0)
             }
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_2]"
       }
     },
     {
@@ -591,7 +593,8 @@ exit code: Some(0)
             "content": "wrote 9 bytes to ~/notes.txt"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_3]"
       }
     },
     {
@@ -604,7 +607,8 @@ exit code: Some(0)
             "text": "Rewrote the notes."
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_4]"
       }
     },
     {
@@ -617,7 +621,8 @@ exit code: Some(0)
             "text": "Think it over slowly"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_5]"
       }
     },
     {
@@ -630,7 +635,8 @@ exit code: Some(0)
             "text": "Thinking it over\n\n[Response cut off by user cancel]"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_6]"
       }
     },
     {
@@ -644,7 +650,8 @@ exit code: Some(0)
           }
         ],
         "display_text": "",
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_7]"
       }
     }
   ],

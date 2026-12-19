@@ -360,7 +360,8 @@ exit code: Some(0)
             "text": "Create hello.txt, then run echo hi"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_1]"
       }
     },
     {
@@ -378,7 +379,8 @@ exit code: Some(0)
             }
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_2]"
       }
     },
     {
@@ -392,7 +394,8 @@ exit code: Some(0)
             "content": "wrote 6 bytes to hello.txt"
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_3]"
       }
     },
     {
@@ -409,7 +412,8 @@ exit code: Some(0)
             }
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_4]"
       }
     },
     {
@@ -424,7 +428,8 @@ exit code: Some(0)
             "is_error": true
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_5]"
       }
     },
     {
@@ -437,7 +442,8 @@ exit code: Some(0)
             "text": "Created hello.txt. Running echo was denied."
           }
         ],
-        "created_at": "[created_at]"
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_6]"
       }
     }
   ],
