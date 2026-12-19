@@ -12,7 +12,7 @@ use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::vec;
 
 use futures::Stream;
@@ -47,6 +47,8 @@ pub(super) struct EventLog {
     feed_capacity: usize,
     rebind_grace: Duration,
     gone: UnboundedSender<Gone>,
+    /// Epoch milliseconds of the last event, by the host's clock.
+    updated_at: u64,
 }
 
 struct Logged {
@@ -94,7 +96,12 @@ impl EventLog {
             feed_capacity: settings.feed_capacity,
             rebind_grace: settings.rebind_grace,
             gone,
+            updated_at: now_ms(),
         }
+    }
+
+    pub(super) fn updated_at(&self) -> u64 {
+        self.updated_at
     }
 
     /// A subscriber that fell `feed_capacity` events behind is dropped
@@ -128,6 +135,7 @@ impl EventLog {
         reserve: usize,
     ) {
         self.head = Seq(self.head.0 + 1);
+        self.updated_at = now_ms();
         let sequenced = Arc::new(Sequenced {
             seq: self.head,
             origin,
@@ -311,6 +319,14 @@ impl EventLog {
         let clients = self.attached();
         self.publish(None, Some(by.clone()), SessionEvent::Clients { clients });
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 fn grace_end(grace: Duration) -> Option<Instant> {
@@ -563,6 +579,7 @@ impl Prefix {
                     totals: thread.totals.clone(),
                     context_size: context.and_then(|context| context.size),
                     context_window: context.map_or(0, |context| context.window),
+                    stop_reason: None,
                 },
             );
         }
@@ -585,7 +602,7 @@ impl Prefix {
 mod tests {
     use futures::StreamExt;
     use maki_protocol::testing::fixtures::{Fixture, load};
-    use maki_protocol::{AskKinds, Attendance, ClientInfo, UiSupport};
+    use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, UiSupport};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -622,6 +639,7 @@ mod tests {
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),
+                kind: ClientKind::Tui,
             },
         }
     }

@@ -7,6 +7,7 @@
 //! We adopt new fields when Claude Code adds them but never invent our own.
 //! Check their docs before changing anything here.
 
+use std::future::pending;
 use std::io::{self, Read};
 use std::mem;
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use maki_agent::{
     InputSource, PermissionsConfig, RunOrigin, RunTracker, SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
-use maki_lua::{EventHandle, SessionEndReason};
+use maki_lua::EventHandle;
 use maki_protocol::{Attendance, ExcludedTools, Policy, QuestionMode};
 use maki_providers::TokenUsage;
 use maki_providers::model::Model;
@@ -181,8 +182,14 @@ struct Totals {
 }
 
 impl Totals {
-    /// `false` once the invocation failed, which ends it.
+    /// `false` once the invocation failed, which ends it. A subagent's run
+    /// ends are its own, and the invocation's run bills them.
     fn fold(&mut self, event: &AgentEvent, parent_tool_use_id: Option<&str>) -> bool {
+        if parent_tool_use_id.is_some()
+            && matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. })
+        {
+            return true;
+        }
         match event {
             AgentEvent::TextDelta { text } if parent_tool_use_id.is_none() => {
                 self.run_text.push_str(text);
@@ -264,7 +271,9 @@ impl Printer<'_> {
             event, subagent, ..
         } = envelope;
         if matches!(origin, Some(RunOrigin::Requested)) {
-            if let (AgentEvent::Error { message, .. }, Some(out)) = (event, &mut self.out) {
+            if let (AgentEvent::Error { message, .. }, None, Some(out)) =
+                (event, subagent, &mut self.out)
+            {
                 out.emit_notice(message, self.session_id)?;
             }
             return Ok(true);
@@ -436,7 +445,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         eprintln!("MCP config error: {mcp_config_errors}");
     }
 
-    let (mut runtime, events) = SessionRuntime::spawn(RuntimeParams {
+    let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
         setup: SessionSetup {
             model: model.clone(),
             registry: Arc::clone(ToolRegistry::global_arc()),
@@ -510,10 +519,9 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     };
     // The printer may stop early, at an error. The session still runs to its
     // end, since the runtime reads the events itself.
-    let ((), printer) = tokio::join!(runtime.end_input(), print_stream(events, printer));
-    let printer = printer?;
     let spend = Arc::clone(runtime.spend());
-    let track = runtime.shut_down(SessionEndReason::Completed).await;
+    let (track, printer) = tokio::join!(runtime.finish(pending()), print_stream(events, printer));
+    let printer = printer?;
     let Printer {
         totals,
         mut tasks,
@@ -693,6 +701,7 @@ mod tests {
             subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
+            stop_reason: None,
         };
         print_run(
             &mut printer,
@@ -777,6 +786,26 @@ mod tests {
         assert_eq!(totals.num_turns, RUN_TURNS * RUNS);
         assert_eq!(totals.stop_reason, Some(DoneReason::EndTurn));
         assert!(!totals.is_error);
+    }
+
+    /// A subagent's run ends are its own: they neither end the invocation
+    /// nor count as its turns or its answer.
+    #[test]
+    fn a_subagent_run_end_is_not_the_invocation() {
+        let mut totals = Totals::default();
+        let error = AgentEvent::Error {
+            message: ERROR_MESSAGE.into(),
+            auth: false,
+            totals: RunTotals::default(),
+        };
+        for event in [run_done(DoneReason::Cancelled), error] {
+            assert!(totals.fold(&event, Some(PARENT_TOOL_USE_ID)));
+        }
+
+        assert_eq!(totals.num_turns, 0);
+        assert_eq!(totals.stop_reason, None);
+        assert!(!totals.is_error);
+        assert!(totals.result_text.is_empty());
     }
 
     #[test]

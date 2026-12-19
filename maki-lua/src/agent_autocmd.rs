@@ -465,6 +465,7 @@ mod tests {
             subsidised_list_cost: None,
             context_size,
             context_window: 200_000,
+            stop_reason: None,
         }))
     }
 

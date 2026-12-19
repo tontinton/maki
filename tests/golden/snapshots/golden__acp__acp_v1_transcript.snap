@@ -330,6 +330,22 @@ exit code: Some(0)
 }
 << {
   "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "usage_update",
+      "used": 120,
+      "size": 200000,
+      "cost": {
+        "amount": 0.00204,
+        "currency": "USD"
+      }
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
   "id": 3,
   "result": {
     "stopReason": "cancelled"
@@ -638,8 +654,8 @@ exit code: Some(0)
     "t": "meta",
     "title": "Rewrite notes.txt in my home",
     "token_usage": {
-      "input_tokens": 240,
-      "output_tokens": 60,
+      "input_tokens": 360,
+      "output_tokens": 64,
       "cache_creation_input_tokens": 0,
       "cache_read_input_tokens": 0
     },

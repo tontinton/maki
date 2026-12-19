@@ -2,7 +2,6 @@
 //! folds them into the log and answers the host's requests. It is the only
 //! writer of the session's view, queue and asks.
 
-use std::collections::HashMap;
 use std::future::{Future, pending};
 use std::mem;
 use std::path::PathBuf;
@@ -11,58 +10,92 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use maki_agent::headless::{Canceller, SessionInput};
+use maki_agent::mcp::McpHandle;
 use maki_agent::session::SessionTrack;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, Envelope, InputId, InputSource, RunLedger, RunTotals,
-    SessionControl, SessionDefaults, SessionEndReason, SubagentInfo,
+    AgentEvent, Envelope, InputId, InputSource, RunLedger, RunTotals, SessionDefaults,
+    SessionEndReason, SubagentInfo,
 };
 use maki_protocol::{
-    ApiError, Ask, AskId, AskResolver, Attendance, CancelTarget, Command, CommandAck, CommandKey,
-    CommittedMessage, ConfigChange, Cursor, CursorSide, EndReason, ImageMediaType, MessageId, Mode,
-    Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork,
-    RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig, SessionEvent, SessionId,
-    SessionTotals, Subscriber, Subscription, SubscriptionId, ToolCallId, ToolInfo, feature,
+    ApiError, Ask, AskId, AskResolver, Attendance, CancelTarget, ClientKind, Command, CommandAck,
+    CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DropReason, EndReason,
+    ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
+    QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig,
+    SessionEvent, SessionId, SessionTotals, Subscriber, Subscription, SubscriptionId, ToolCallId,
+    ToolInfo, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message};
-use maki_storage::paths;
+use maki_storage::{StateDir, paths};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::time::{self, sleep_until};
-use tracing::warn;
 
 use super::acks::{Acks, digest};
 use super::log::{EventLog, Gone};
 use super::{
-    HostSettings, LiveSummary, Registration, Request, ended, mint, not_subscribed, rejected,
-    unknown, unsupported,
+    HostSettings, LiveSummary, Registration, Request, agent_mode, ended, internal, mint,
+    not_subscribed, rejected, unknown, unsupported, with_plan_file,
 };
 use crate::asks::{AskKind, AskRouter, Audience, RaisedQuestion, Waiter, answers, file_context};
 use crate::lua::LuaHost;
-use crate::projection::{self, Child, Input, Projected, Projection, subagent_end};
+use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{RuntimeEvents, SessionRuntime};
+use crate::services::commands::{Attached, Queued, SessionCommands};
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
 const UNKNOWN_MESSAGE: &str = "the cursor names no message this session committed";
 const CUT_AT_A_CALL: &str = "the cursor cuts between a tool call and its result";
 const NO_CONFIG: &str = "the session announced no config";
 const NEVER_STARTED: &str = "the session ended before this work started";
+const UNRUNNABLE_WORK: &str = "this host cannot run the queued work";
+const UNRESOLVED_MODEL: &str = "the host did not resolve the model";
 
 /// What a driver starts from, besides its runtime.
 pub(super) struct Opening {
     pub(super) session: SessionId,
     pub(super) cwd: PathBuf,
     pub(super) model: String,
+    /// With its plan file named.
+    pub(super) mode: Mode,
     pub(super) defaults: SessionDefaults,
+    /// Read once at open, like the TUI does at launch.
+    pub(super) commands: SessionCommands,
+    /// Whose prompts join the commands once its servers are up.
+    pub(super) mcp: Option<McpHandle>,
+    /// Where plan files start.
+    pub(super) storage: StateDir,
     pub(super) history: Vec<Message>,
     pub(super) title: Option<String>,
-    /// What the session spent before this host opened it.
-    pub(super) settled: SessionTotals,
+    /// The window of the model it runs on.
+    pub(super) context_window: u32,
+    /// What a stored session spent before this host opened it.
+    pub(super) carried: Option<Carried>,
     /// Trust is fixed for the frame (decision 10), so this is too.
     pub(super) project_answers: ProjectAnswers,
     pub(super) settings: HostSettings,
     /// Hears of asks nobody attends.
     pub(super) lua: Option<LuaHost>,
+}
+
+/// What a stored session spent before this open, as it recorded it.
+pub(super) struct Carried {
+    /// Priced unless `pricing` is still at it.
+    pub(super) totals: SessionTotals,
+    /// `provider/model` it recorded, which prices it.
+    pub(super) model: String,
+    pub(super) pricing: Option<PendingCost>,
+}
+
+/// A cost the open did not wait for. `None` when no provider serves the
+/// recorded model any more: the cost stays unknown rather than priced at
+/// another model's rates.
+pub(super) type PendingCost = Pin<Box<dyn Future<Output = Option<f64>> + Send>>;
+
+/// The carried spend, still being priced.
+struct Pricing {
+    model: String,
+    cost: PendingCost,
 }
 
 type Track = Pin<Box<dyn Future<Output = Option<SessionTrack>> + Send>>;
@@ -120,7 +153,12 @@ pub(super) struct Driver {
     canceller: Canceller,
     spend: Arc<RunLedger>,
     settled: SessionTotals,
+    pricing: Option<Pricing>,
     defaults: SessionDefaults,
+    commands: SessionCommands,
+    /// Taken once its servers are up, when their prompts join `commands`.
+    mcp_pending: Option<McpHandle>,
+    storage: StateDir,
     project_answers: ProjectAnswers,
     router: AskRouter,
     raised: UnboundedReceiver<RaisedQuestion>,
@@ -129,8 +167,6 @@ pub(super) struct Driver {
     registration: Registration,
     acks: Acks,
     dispatched: Option<Dispatch>,
-    /// Subagents whose end the host has not projected yet.
-    subagents: HashMap<String, Arc<SessionControl>>,
     input_ended: bool,
     end_reason: Option<EndReason>,
     closers: Vec<oneshot::Sender<SessionTotals>>,
@@ -163,10 +199,15 @@ impl Driver {
             session,
             cwd,
             model,
+            mode,
             defaults,
+            commands,
+            mcp,
+            storage,
             history,
             title,
-            settled,
+            context_window,
+            carried,
             project_answers,
             settings,
             lua,
@@ -181,7 +222,7 @@ impl Driver {
         log.publish(None, None, SessionEvent::Tools { tools });
         let config = SessionConfig {
             model,
-            mode: Mode::Build,
+            mode,
             thinking: defaults.thinking.map(|thinking| thinking.to_string()),
             fast: defaults.fast,
             yolo: runtime.permissions().is_yolo(),
@@ -189,14 +230,23 @@ impl Driver {
             context_window: None,
         };
         log.publish(None, None, SessionEvent::Config { config });
-        if !history.is_empty() {
-            let messages = history
-                .into_iter()
-                .map(|message| CommittedMessage {
-                    id: MessageId(mint()),
-                    message,
-                })
-                .collect();
+        let commands_now = commands.list().0;
+        log.publish(
+            None,
+            None,
+            SessionEvent::Commands {
+                commands: commands_now,
+            },
+        );
+        let messages: Vec<CommittedMessage> = history
+            .into_iter()
+            .map(|message| CommittedMessage {
+                id: MessageId(mint()),
+                message,
+            })
+            .collect();
+        let last_message = messages.last().map(|committed| committed.id.clone());
+        if !messages.is_empty() {
             let reset = SessionEvent::HistoryReset {
                 keep_through: None,
                 messages,
@@ -206,6 +256,32 @@ impl Driver {
         if let Some(title) = title {
             log.publish(None, None, SessionEvent::Title { title });
         }
+        let (settled, pricing) = match carried {
+            Some(Carried {
+                totals,
+                model,
+                pricing,
+            }) => {
+                // Spent before, so it rides a `Usage` whose turn spent
+                // nothing, and the view shows it from the first event.
+                log.publish(
+                    None,
+                    None,
+                    SessionEvent::Usage {
+                        message: last_message.unwrap_or_else(|| MessageId(mint())),
+                        model: model.clone(),
+                        turn: SessionTotals::default(),
+                        totals: totals.clone(),
+                        context_size: None,
+                        context_window,
+                        stop_reason: None,
+                    },
+                );
+                let pricing = pricing.map(|cost| Pricing { model, cost });
+                (totals, pricing)
+            }
+            None => (SessionTotals::default(), None),
+        };
         Self {
             session,
             cwd,
@@ -221,7 +297,11 @@ impl Driver {
             events,
             events_ended: false,
             settled,
+            pricing,
             defaults,
+            commands,
+            mcp_pending: mcp,
+            storage,
             project_answers,
             raised,
             requests,
@@ -229,7 +309,6 @@ impl Driver {
             registration,
             acks: Acks::default(),
             dispatched: None,
-            subagents: HashMap::new(),
             input_ended: false,
             end_reason: None,
             closers: Vec::new(),
@@ -257,6 +336,11 @@ impl Driver {
                 },
                 Some(raised) = self.raised.recv() => self.on_question(raised),
                 Some(gone) = self.gone.recv() => self.log.gone(&gone),
+                () = mcp_ready(self.mcp_pending.as_ref()), if self.mcp_pending.is_some() => {
+                    self.mcp_pending = None;
+                    self.publish_commands();
+                }
+                cost = priced(self.pricing.as_mut()), if self.pricing.is_some() => self.on_priced(cost),
                 request = self.requests.recv(), if !self.requests_ended => match request {
                     Some(request) => self.on_request(request),
                     None => {
@@ -274,6 +358,7 @@ impl Driver {
     }
 
     fn finalize(mut self) {
+        self.drop_queue(DropReason::SessionEnded, None);
         let mut totals = self.settled;
         projection::add(&mut totals, &projection::spent(self.spend.totals()));
         // Nobody ended it, so it was stopped from outside.
@@ -313,12 +398,6 @@ impl Driver {
             }),
             _ => None,
         };
-        if let Some(info) = &subagent
-            && !self.subagents.contains_key(&info.parent_tool_use_id)
-        {
-            self.subagents
-                .insert(info.parent_tool_use_id.clone(), Arc::clone(&info.control));
-        }
         if subagent.is_none() {
             let running = self.root_running();
             if let Some(dispatch) = self
@@ -343,7 +422,6 @@ impl Driver {
         if let Some(permission) = permission {
             self.ask_permission(permission, subagent.as_ref()).await;
         }
-        self.end_subagents();
     }
 
     /// Opens the run of dispatched work, as its sender's.
@@ -404,21 +482,57 @@ impl Driver {
         }
     }
 
-    /// The agent never says when a subagent's session ended. Its control
-    /// does.
-    fn end_subagents(&mut self) {
-        let ended: Vec<_> = self
-            .subagents
-            .iter()
-            .filter_map(|(key, control)| subagent_end(control).map(|end| (key.clone(), end)))
-            .collect();
-        for (key, end) in ended {
-            self.subagents.remove(&key);
-            let projected = self.projection.project(Input::SubagentEnded {
-                parent_tool_call: &key,
-                end,
-            });
-            self.publish_projected(projected, None);
+    /// Each change replaces the whole list, so an unchanged one says nothing.
+    fn publish_commands(&mut self) {
+        let (commands, _) = self.commands.list();
+        if commands != self.log.view.commands {
+            self.log
+                .publish(None, None, SessionEvent::Commands { commands });
+        }
+    }
+
+    /// The carried spend's cost came in, so the root's totals grow by it, on
+    /// a `Usage` that spent nothing under the message the last one named.
+    /// A cost nobody can price stays unknown.
+    fn on_priced(&mut self, cost: Option<f64>) {
+        let (Some(Pricing { model, .. }), Some(cost)) = (self.pricing.take(), cost) else {
+            return;
+        };
+        let priced = SessionTotals {
+            cost: Some(cost),
+            list_cost: Some(cost),
+            ..SessionTotals::default()
+        };
+        projection::add(&mut self.settled, &priced);
+        let totals = self.projection.settle(&priced).clone();
+        let view = &self.log.view;
+        let usage = SessionEvent::Usage {
+            message: view
+                .root
+                .last_usage
+                .clone()
+                .unwrap_or_else(|| MessageId(mint())),
+            model,
+            turn: SessionTotals::default(),
+            totals,
+            context_size: view.context.as_ref().and_then(|context| context.size),
+            context_window: view.context.as_ref().map_or(0, |context| context.window),
+            stop_reason: None,
+        };
+        self.log.publish(None, None, usage);
+    }
+
+    /// The item's one terminal fact when it never runs.
+    fn drop_item(&mut self, item: QueueItemId, reason: DropReason, by: Option<&SubscriptionId>) {
+        self.log
+            .publish(None, by.cloned(), SessionEvent::ItemDropped { item, reason });
+    }
+
+    fn drop_queue(&mut self, reason: DropReason, by: Option<&SubscriptionId>) {
+        let queued: Vec<QueueItemId> =
+            self.log.view.queue.iter().map(|item| item.id.clone()).collect();
+        for item in queued {
+            self.drop_item(item, reason.clone(), by);
         }
     }
 
@@ -436,65 +550,93 @@ impl Driver {
     }
 
     /// Hands the oldest queued item to the agent once it answered every
-    /// input before, so a run's cause names exactly the items it runs.
+    /// input before, so a run's cause names exactly the items it runs. An
+    /// item that cannot run any more leaves the queue, and the next one goes.
     fn dispatch(&mut self) {
-        let idle = self.runtime().is_some_and(SessionRuntime::idle);
-        if !idle
-            || self.dispatched.is_some()
-            || self.root_running()
-            || self.log.view.queue.is_empty()
+        while self.runtime().is_some_and(SessionRuntime::idle)
+            && self.dispatched.is_none()
+            && !self.root_running()
+            && !self.log.view.queue.is_empty()
         {
-            return;
+            let mut items = self.log.view.queue.clone();
+            let QueueItem { id, by, work } = items.remove(0);
+            let input = match self.session_input(work, by.as_ref()) {
+                Ok(input) => input,
+                Err(message) => {
+                    self.drop_item(id, DropReason::Failed { message }, None);
+                    continue;
+                }
+            };
+            let cause = match &input {
+                SessionInput::Prompt(_) => RunCause::Prompt { items: vec![id] },
+                SessionInput::Compact(_) => RunCause::Compact { item: id },
+            };
+            let Some(Ok(sent)) = self.runtime().map(|runtime| runtime.send(input)) else {
+                return;
+            };
+            self.log.publish(None, None, SessionEvent::Queue { items });
+            self.dispatched = Some(Dispatch {
+                input: sent,
+                cause,
+                by,
+            });
         }
-        let mut items = self.log.view.queue.clone();
-        let QueueItem { id, by, work } = items.remove(0);
-        let (input, cause) = match work {
+    }
+
+    /// What the agent runs for a queued item. A prompt's leading slash
+    /// command expands now, against the commands the session offers now,
+    /// and the run is its sender's: plugins read where it came from.
+    fn session_input(
+        &self,
+        work: QueuedWork,
+        by: Option<&SubscriptionId>,
+    ) -> Result<SessionInput, String> {
+        let (PromptInput { text, images }, mode, workflow, command) = match work {
             QueuedWork::Prompt {
                 input,
                 mode,
                 workflow,
-            } => (
-                SessionInput::Prompt(self.agent_input(input, &mode, workflow)),
-                RunCause::Prompt { items: vec![id] },
-            ),
-            QueuedWork::Compact { instructions } => (
-                SessionInput::Compact(instructions),
-                RunCause::Compact { item: id },
-            ),
-            // Only this host queues, and it queues nothing it cannot run.
-            QueuedWork::Unknown(raw) => {
-                warn!(%raw, item = %id, "dropping queued work this host cannot run");
-                self.log.publish(None, None, SessionEvent::Queue { items });
-                return;
-            }
+                command,
+            } => (input, mode, workflow, command),
+            QueuedWork::Compact { instructions } => return Ok(SessionInput::Compact(instructions)),
+            QueuedWork::Unknown(raw) => return Err(format!("{UNRUNNABLE_WORK}: {raw}")),
         };
-        let Some(Ok(sent)) = self.runtime().map(|runtime| runtime.send(input)) else {
-            return;
-        };
-        self.log.publish(None, None, SessionEvent::Queue { items });
-        self.dispatched = Some(Dispatch {
-            input: sent,
-            cause,
-            by,
-        });
-    }
-
-    fn agent_input(&self, input: PromptInput, mode: &Mode, workflow: bool) -> AgentInput {
-        let images = input
-            .images
+        let images: Vec<ImageSource> = images
             .into_iter()
             .filter_map(|image| ImageSource::try_from(image).ok())
             .collect();
-        AgentInput::from_defaults(
-            input.text,
-            agent_mode(mode).unwrap_or_default(),
-            images,
-            SessionDefaults {
-                workflow,
-                ..self.defaults
-            },
-            InputSource::Headless,
+        // A command's expansion already used the whole line, so only the
+        // images follow it.
+        let content = |attached| match attached {
+            Attached::All => (text.clone(), images),
+            Attached::AfterCommand => (String::new(), images),
+        };
+        let defaults = SessionDefaults {
+            workflow,
+            ..self.defaults
+        };
+        let mode = agent_mode(&mode).map_err(|e| e.to_string())?;
+        self.commands.input(
+            &text,
+            command.as_deref(),
+            content,
+            &mode,
+            defaults,
+            self.source(by),
         )
+    }
+
+    /// Where plugins read a prompt came from: the frontend that sent it. An
+    /// item whose sender left reads as headless, since nobody is there.
+    fn source(&self, by: Option<&SubscriptionId>) -> InputSource {
+        let client = by.and_then(|by| self.log.client(by));
+        match client.map(|client| &client.subscriber.client.kind) {
+            Some(ClientKind::Tui) => InputSource::Tui,
+            Some(ClientKind::Acp) => InputSource::Acp,
+            Some(ClientKind::Print | ClientKind::Sdk | ClientKind::Unknown(_)) | None => {
+                InputSource::Headless
+            }
+        }
     }
 
     fn end_if_drained(&mut self) {
@@ -562,9 +704,10 @@ impl Driver {
                 by,
                 key,
                 command,
+                model,
                 reply,
             } => {
-                let _ = reply.send(self.command(by, key, command));
+                let _ = reply.send(self.command(by, key, command, model));
             }
             Request::Detach {
                 subscription,
@@ -585,6 +728,7 @@ impl Driver {
                     title: self.log.view.title.clone(),
                     state: self.log.view.state(),
                     needs_input: self.router.needs_input(),
+                    updated_at: self.log.updated_at(),
                 });
             }
             Request::Cut { at, reply } => {
@@ -674,11 +818,14 @@ impl Driver {
         }
     }
 
+    /// `model` is what a `ConfigChange::Model` names, resolved by the host
+    /// before the command got here.
     fn command(
         &mut self,
         by: SubscriptionId,
         key: CommandKey,
         command: Command,
+        model: Option<Model>,
     ) -> Result<CommandAck, ApiError> {
         if self.log.client(&by).is_none() {
             return Err(not_subscribed(&by));
@@ -687,7 +834,7 @@ impl Driver {
         if let Some(resent) = self.acks.resend(&key, sent) {
             return resent;
         }
-        let ack = self.act(&by, &key, command)?;
+        let ack = self.act(&by, &key, command, model)?;
         self.acks.keep(key, sent, ack.clone());
         Ok(ack)
     }
@@ -697,6 +844,7 @@ impl Driver {
         by: &SubscriptionId,
         key: &CommandKey,
         command: Command,
+        model: Option<Model>,
     ) -> Result<CommandAck, ApiError> {
         match command {
             Command::Prompt { input } => {
@@ -710,6 +858,17 @@ impl Driver {
                 {
                     return Err(unknown(None, raw));
                 }
+                let queued = self
+                    .commands
+                    .queued(&input.text)
+                    .map_err(|usage| rejected(RejectCode::CommandUsage, &usage))?;
+                let command = match queued {
+                    Queued::Compact(instructions) => {
+                        return self.enqueue(by, key, QueuedWork::Compact { instructions });
+                    }
+                    Queued::Command(name) => Some(name),
+                    Queued::Prompt => None,
+                };
                 let (mode, workflow) = self
                     .log
                     .view
@@ -722,6 +881,7 @@ impl Driver {
                     input,
                     mode,
                     workflow,
+                    command,
                 };
                 self.enqueue(by, key, work)
             }
@@ -729,7 +889,7 @@ impl Driver {
                 self.enqueue(by, key, QueuedWork::Compact { instructions })
             }
             Command::QueueRemove { item } => {
-                if !self.unqueue(&item, by) {
+                if !self.unqueue(item, DropReason::Removed, by) {
                     return Err(rejected(RejectCode::ItemNotQueued, ITEM_NOT_QUEUED));
                 }
                 Ok(CommandAck::Accepted)
@@ -750,7 +910,7 @@ impl Driver {
                 self.log.publish(origin, Some(by.clone()), resolved);
                 Ok(CommandAck::Accepted)
             }
-            Command::Config { change } => self.configure(change, by),
+            Command::Config { change } => self.configure(change, model, by),
             Command::SetDraft { text } => {
                 self.log
                     .publish(None, Some(by.clone()), SessionEvent::Draft { text });
@@ -793,15 +953,11 @@ impl Driver {
         Ok(CommandAck::Queued { item: id })
     }
 
-    fn unqueue(&mut self, item: &QueueItemId, by: &SubscriptionId) -> bool {
-        let mut items = self.log.view.queue.clone();
-        let before = items.len();
-        items.retain(|queued| queued.id != *item);
-        if items.len() == before {
+    fn unqueue(&mut self, item: QueueItemId, reason: DropReason, by: &SubscriptionId) -> bool {
+        if !self.log.view.queue.iter().any(|queued| queued.id == item) {
             return false;
         }
-        self.log
-            .publish(None, Some(by.clone()), SessionEvent::Queue { items });
+        self.drop_item(item, reason, Some(by));
         self.end_if_drained();
         true
     }
@@ -825,7 +981,7 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
-    /// `All` stops the work in flight and empties the queue.
+    /// `All` stops the work in flight and drops every queued item.
     fn cancel(
         &mut self,
         target: CancelTarget,
@@ -841,18 +997,15 @@ impl Driver {
                 if self.holds(&item) {
                     self.canceller.cancel();
                 } else {
-                    self.unqueue(&item, by);
+                    self.unqueue(item, DropReason::Cancelled, by);
                 }
             }
             CancelTarget::All => {
                 if self.root_running() || self.dispatched.is_some() {
                     self.canceller.cancel();
                 }
-                if !self.log.view.queue.is_empty() {
-                    let emptied = SessionEvent::Queue { items: Vec::new() };
-                    self.log.publish(None, Some(by.clone()), emptied);
-                    self.end_if_drained();
-                }
+                self.drop_queue(DropReason::Cancelled, Some(by));
+                self.end_if_drained();
             }
             CancelTarget::Subagent { .. } => return Err(unsupported(feature::CANCEL_SUBAGENT)),
             CancelTarget::Tool { .. } => return Err(unsupported(feature::CANCEL_TOOL)),
@@ -875,6 +1028,7 @@ impl Driver {
     fn configure(
         &mut self,
         change: ConfigChange,
+        model: Option<Model>,
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
@@ -887,15 +1041,15 @@ impl Driver {
                 message: NO_CONFIG.into(),
             })?;
         match change {
-            ConfigChange::Model { model } => {
-                let switched = Model::from_spec(&model)
-                    .map_err(|e| rejected(RejectCode::UnknownModel, &format!("{model}: {e}")))?;
+            ConfigChange::Model { model: spec } => {
+                let switched = model.ok_or_else(|| internal(&UNRESOLVED_MODEL))?;
                 runtime
                     .switch_model(switched)
                     .map_err(|_| ended(&self.session))?;
-                config.model = model;
+                config.model = spec;
             }
             ConfigChange::Mode { mode } => {
+                let mode = with_plan_file(mode, &self.storage)?;
                 runtime.switch_mode(agent_mode(&mode)?);
                 config.mode = mode;
             }
@@ -1039,7 +1193,11 @@ impl Driver {
             return;
         }
         if let Some(admitted) = self.admit(AskKind::Question, Waiter::Question(reply)) {
-            self.raise(Ask::Question { questions }, None, call, admitted);
+            let ask = Ask::Question {
+                questions,
+                tool_call: call.clone(),
+            };
+            self.raise(ask, None, call, admitted);
         }
     }
 }
@@ -1058,6 +1216,22 @@ async fn until(deadline: Option<time::Instant>) {
     }
 }
 
+/// Resolves once the servers' first connect pass published, never without
+/// servers to wait on.
+async fn mcp_ready(mcp: Option<&McpHandle>) {
+    match mcp {
+        Some(mcp) => mcp.ready().await,
+        None => pending().await,
+    }
+}
+
+async fn priced(pricing: Option<&mut Pricing>) -> Option<f64> {
+    match pricing {
+        Some(pricing) => (&mut pricing.cost).await,
+        None => pending().await,
+    }
+}
+
 async fn finished(lifecycle: &mut Lifecycle) -> Option<SessionTrack> {
     match lifecycle {
         Lifecycle::Finishing { track, .. } => track.await,
@@ -1071,14 +1245,6 @@ fn runs(cause: &RunCause, item: &QueueItemId) -> bool {
         RunCause::Prompt { items } => items.contains(item),
         RunCause::Compact { item: compacted } => compacted == item,
         RunCause::Wake | RunCause::Unknown(_) => false,
-    }
-}
-
-fn agent_mode(mode: &Mode) -> Result<AgentMode, ApiError> {
-    match mode {
-        Mode::Build => Ok(AgentMode::Build),
-        Mode::Plan { path } => Ok(AgentMode::Plan(path.clone())),
-        Mode::Unknown(raw) => Err(unknown(Some(feature::CONFIG_MODE), raw)),
     }
 }
 

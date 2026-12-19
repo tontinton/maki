@@ -735,8 +735,8 @@ fn until_history(events: &mut UnboundedReceiver<Envelope>) -> Vec<Envelope> {
 }
 
 /// What a headless driver gets of a moved task: its events stamped with
-/// the call's id, as a foreground task's are, and never a `Done`, an `Error`
-/// or a `StreamClosed`, which would read as the chat's own.
+/// the call's id, as a foreground task's are, its run's end included. An
+/// unstamped `Done`, `Error` or `StreamClosed` would read as the chat's own.
 fn assert_reported_as_a_task(seen: &[Envelope]) {
     let stamped: Vec<_> = seen
         .iter()
@@ -753,8 +753,8 @@ fn assert_reported_as_a_task(seen: &[Envelope]) {
         !seen.iter().any(|envelope| matches!(
             envelope.event,
             AgentEvent::Done { .. } | AgentEvent::Error { .. } | AgentEvent::StreamClosed
-        ) && envelope.subagent.is_some()),
-        "a run end of the task reached the chat"
+        ) && envelope.subagent.is_none()),
+        "a run end of the task reached the chat as the chat's own"
     );
 }
 

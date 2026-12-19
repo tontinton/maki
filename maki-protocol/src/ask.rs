@@ -19,6 +19,10 @@ pub enum Ask {
     /// The `question` tool. The host formats the answer for the model.
     Question {
         questions: Vec<Question>,
+        /// The call that asked. `None` for one inside a `batch` or
+        /// `code_execution`, which the user never saw as a call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call: Option<ToolCallId>,
     },
     Auth {
         provider: String,

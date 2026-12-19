@@ -214,10 +214,25 @@ Mutable host state kept beside the log drifts from what clients see.
 - No event restates what others imply. Running or idle follows from `RunStarted` and
   `RunEnded`, waiting on a person from `Ask` and `AskResolved`, the stop reason from
   `RunOutcome`. There is no `State` event.
-- `Usage` carries the turn's spend and the cumulative `SessionTotals` of the session its
-  origin names. The root's totals include every descendant's, summed by the host. A fold
-  keeps the last value per session and never adds, so a host resumed from disk rebuilds
-  the totals from its log. `SessionEnded` carries the final ones.
+- `Usage` carries the turn's spend, its provider stop reason, and the cumulative
+  `SessionTotals` of the session its origin names. The root's totals include every
+  descendant's, summed by the host, and start from what a stored session spent. A fold
+  keeps the last value per session and never adds. `SessionEnded` carries the final ones.
+- A stored session's spend shows from its first event. At open the host publishes a
+  `Usage` whose turn spent nothing and whose totals carry it, so the prefix has it too.
+  It is priced at the model the session recorded, never the current one. The open does
+  not wait on the catalog: a recorded model other than the current one is priced in the
+  background, and a later `Usage` adds the cost. If no provider serves that model any
+  more, the cost stays unknown.
+- A turn cut mid-stream was still billed, so the agent reports it like any turn, at an
+  estimate and with no stop reason. Every billed request is one `Usage`. Its message is
+  what streamed (thinking and text). The note that tells the model its reply was cut
+  lives in history only.
+- A subagent's runs end on its own stamped `Done` or `Error`, so each ends with its real
+  outcome and bill. A nested session's ends stay with the subagent above it, whose stamp
+  its events carry. A subagent ends as a session on its own stamped `StreamClosed`, the
+  last event it sends, never by polling its control, so its end never overtakes its last
+  commit. A frontend never takes a stamped end for the root's.
 - Every session of the tree, root or child, runs between a `RunStarted` and its one
   `RunEnded`. A root run starts when the host dispatches its items, so a run that fails
   to start still ends. An error with no run to carry it ends the session as
@@ -316,6 +331,10 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   which is how decision 11 keeps the routing table out of side state.
 - A counter would start over with the host, and a logged `by` would then name the wrong
   client. Hence a string.
+- The host applies one session's commands one at a time, in the order their `send` calls
+  began, whatever each waits on first (a model switch warming the catalog). A remote
+  host keeps the order its connection delivered them in. Commands of different
+  sessions do not wait for each other.
 - The host caches the ack per key and answers a resend with it, acting once. The same
   key with a different command is rejected with `RejectCode::KeyReused`. Keys last one
   epoch (decision 21), so after a host restart a client checks the prefix before it
@@ -347,8 +366,24 @@ nothing once it finished.
 answer from a background wake. Esc right after Enter must stop that prompt and never a
 later run, which the agent's input-id watermark does today.
 
-**Consequences.** Mode is a permission boundary and workflow picks the tool catalog, so
-items only share a run when both match, as `shared_queue` batches them today.
+**Consequences.**
+- Mode is a permission boundary and workflow picks the tool catalog, so items only share
+  a run when both match, as `shared_queue` batches them today.
+- Every queued item ends with exactly one terminal fact: the `RunEnded` of the run that
+  names it, or `ItemDropped { item, reason }` when it leaves the queue without running
+  (`DropReason`: cancelled, removed, session ended, failed). The fold removes a dropped
+  item, so no `Queue` restates it. Frontends resolve their prompts on these facts and
+  never diff `Queue` snapshots.
+- Slash commands are the host's. It publishes `Commands` (full replace) at open and when
+  its MCP prompts arrive. `PromptInput` stays plain text: the host queues a leading
+  `/compact` as a compaction, expands any other command when the item runs, and refuses
+  one that cannot run as typed with `RejectCode::CommandUsage`. A queued prompt names the
+  command it was read as (`QueuedWork::Prompt::command`). If that command stopped being
+  offered before its turn, the item drops as failed. Text that was no command when queued
+  reaches the model as typed.
+- Plugins read where a prompt came from (`InputSource`) by its sender's
+  `ClientInfo::kind`, not the client's own name: an ACP client names itself, not maki's
+  frontend. An item whose sender left reads as headless.
 
 ## 17. Cursors are message positions
 
@@ -446,7 +481,9 @@ tell a lost answer race from a bad cursor without parsing text.
 
 **Consequences.**
 - Codes so far: `already_resolved` (the ask was answered first), `cursor_not_cuttable`,
-  `key_reused`, `item_not_queued`, `not_movable` and `unknown_model`.
+  `key_reused`, `item_not_queued`, `not_movable`, `unknown_model` (no provider serves
+  it, or the host's model policy refuses it), `session_exists`, `invalid_value` and
+  `command_usage`.
 - `feature` is always a key from `maki_protocol::feature`, never prose. A command's key
   is its wire `type`. A variant of one of its fields adds its own name (`cancel_tool`,
   `config_thinking`). A variant the host cannot name is refused under its wire name,
@@ -509,3 +546,33 @@ key. And a `oneshot` owned by Lua is a hold the Lua collector can drop at any ti
 - Input rules, the input mode and cursor shape, and the host requests still left in
   `maki_lua::UiAction` (session, model, plan, task) move to the wire in WP16 commit 2
   and WP14.
+
+## 24. A session starts from the open request alone
+
+**Decision.** `OpenSession` carries everything a frontend sets at start. Every variant
+carries a `StartConfig` (model, mode, thinking, fast, yolo) and the client's own
+`mcp_servers` (plain data mirroring ACP `session/new`). `New` may propose the id, and
+`Resume` may name a new `cwd`. The host checks every model against its model policy with
+the catalog warmed, at open and on `ConfigChange::Model`.
+
+**Why.** Frontends used to open and then send config commands, or stage MCP servers on
+the session factory beside the open. A remote client can do neither, and a session that
+starts before its config lands runs with the wrong one.
+
+**Consequences.**
+- A proposed id a session already has (live, claimed or stored) is refused with
+  `session_exists`, a malformed one with `invalid_value`.
+- A `StartConfig` value the host refuses fails the open with the code its `ConfigChange`
+  would get. That happens before the factory sets anything up, so no MCP server starts
+  and no plan file is made. The model policy is the factory's
+  (`SessionFactory::model_policy`), and the session runs under the one its open was
+  checked against.
+- `Resume { cwd }` runs the session there, like `maki -r X` from another folder.
+  `SessionInfo::history_cwd` names the absolute folder the stored history ran in, which
+  earlier tool inputs resolve against.
+- A `Resume` of a session live in the host returns it as it runs and ignores the rest
+  (decision 6).
+- `Mode::Plan { path: None }` asks the host for a fresh plan file. A client never names a
+  host path it cannot know. What the host reports always names the file.
+- The host passes the open to its `SessionFactory` as one `SetupRequest`, MCP servers
+  included, so no factory keeps per-open state.

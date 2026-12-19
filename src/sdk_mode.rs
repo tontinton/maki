@@ -8,6 +8,7 @@
 //! `MakiId` canonical form.
 
 use std::collections::HashMap;
+use std::future::pending;
 use std::mem;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -23,7 +24,7 @@ use maki_agent::session::Resumed;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, InputSource,
-    PermissionsConfig, RunOrigin, RunTotals, RunTracker, SessionEndReason, SteerKind,
+    PermissionsConfig, RunOrigin, RunTotals, RunTracker, SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_lua::EventHandle;
@@ -634,7 +635,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     }
 
     let startup_model = model.clone();
-    let (mut handle, events) = SessionRuntime::spawn(RuntimeParams {
+    let (handle, events) = SessionRuntime::spawn(RuntimeParams {
         setup: SessionSetup {
             model,
             registry: Arc::clone(ToolRegistry::global_arc()),
@@ -800,15 +801,14 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     // and a parked agent never ends the event stream the pump waits on.
     shared.lock().unwrap().permissions.close();
 
-    handle.end_input().await;
-    // Unbounded: the pump ends at the stream marker, which the session
-    // emits once it has answered every prompt stdin queued.
-    let reported = pump.await.context("event pump")?;
     let spend = Arc::clone(handle.spend());
     // Reaps session-owned plugin jobs before the writer task ends: an
     // orphan inheriting stdout would keep an orchestrator's read blocked
     // after maki exits.
-    let track = handle.shut_down(SessionEndReason::Completed).await;
+    let track = handle.finish(pending()).await;
+    // Unbounded: the pump ends at the stream marker, which the session
+    // emits once it has answered every prompt stdin queued.
+    let reported = pump.await.context("event pump")?;
     // Background work and plugin jobs are stopped by now, so nothing spends
     // any more. Dropping the track saves the full bill, also what no result
     // was left to report.
@@ -1105,7 +1105,10 @@ impl EventPump {
     fn handle(&mut self, envelope: Envelope) -> Result<()> {
         let origin = self.runs.observe(&envelope);
         if matches!(origin, Some(RunOrigin::Requested)) {
-            return self.handle_requested(&envelope.event);
+            return match envelope.subagent {
+                None => self.handle_requested(&envelope.event),
+                Some(_) => Ok(()),
+            };
         }
         let task_messages = self.tasks.observe(&envelope);
         self.emit_tasks(task_messages.before)?;
@@ -1340,6 +1343,8 @@ impl EventPump {
                         },
                     }))?;
             }
+            // A subagent's run ends are its own. Its parent's run bills them.
+            AgentEvent::Done { .. } | AgentEvent::Error { .. } if parent_tool_use_id.is_some() => {}
             AgentEvent::Done {
                 usage,
                 cost,
@@ -1983,6 +1988,7 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                stop_reason: None,
             })),
             ending,
         ] {
@@ -2274,6 +2280,38 @@ mod tests {
         assert_eq!(wire["is_error"], is_error);
     }
 
+    /// A subagent's run ends are its own: only the prompt's run answers it
+    /// with a result.
+    #[test]
+    fn a_subagent_run_end_sends_no_result() {
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+
+        for event in [
+            AgentEvent::Done {
+                usage: TokenUsage::default(),
+                cost: None,
+                list_cost: None,
+                context_size: 0,
+                context_window: 0,
+                num_turns: 1,
+                reason: DoneReason::Cancelled,
+            },
+            AgentEvent::Error {
+                message: String::new(),
+                auth: false,
+                totals: RunTotals::default(),
+            },
+        ] {
+            pump.handle(from_subagent(TASK_A, event)).unwrap();
+        }
+
+        let results: Vec<Value> = iter::from_fn(|| out_rx.try_recv().ok())
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .filter(|message| message["type"] == RESULT_TYPE)
+            .collect();
+        assert!(results.is_empty(), "{results:?}");
+    }
+
     /// The SDK has no history replay, so the line goes out live as a system
     /// message. A host notice and a child's line stay out.
     #[test]
@@ -2478,6 +2516,7 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                stop_reason: None,
             })),
         ))
         .unwrap();

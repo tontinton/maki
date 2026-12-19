@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use maki_providers::{Message, TaskEnd as ProviderTaskEnd};
+use maki_providers::{Message, StopReason as ProviderStopReason, TaskEnd as ProviderTaskEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::VariantNames;
@@ -129,6 +129,14 @@ pub enum SessionEvent {
     Queue {
         items: Vec<QueueItem>,
     },
+    /// The item left the queue and will never run. Each queued item ends
+    /// with exactly one terminal fact: this, or the `RunEnded` of the run
+    /// that names it. It removes the item from the queue, so no `Queue`
+    /// restates it.
+    ItemDropped {
+        item: QueueItemId,
+        reason: DropReason,
+    },
     /// What the assistant turn `message` spent. It comes before the turn's
     /// `MessageCommitted`, which reuses the id. A turn history does not keep,
     /// like a compaction's summary, never commits under it.
@@ -143,6 +151,11 @@ pub enum SessionEvent {
         totals: SessionTotals,
         context_size: Option<u32>,
         context_window: u32,
+        /// Why the model stopped, as its provider said. `None` for a turn
+        /// cut short, whose spend is the host's estimate, or a provider that
+        /// did not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<StopReason>,
     },
     /// Something the host did that the transcript won't show.
     Notice {
@@ -279,6 +292,45 @@ pub enum DoneReason {
     Compact,
     /// Nothing new reached the model.
     Dropped,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+/// Why a model ended one turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+impl From<ProviderStopReason> for StopReason {
+    fn from(reason: ProviderStopReason) -> Self {
+        match reason {
+            ProviderStopReason::EndTurn => Self::EndTurn,
+            ProviderStopReason::ToolUse => Self::ToolUse,
+            ProviderStopReason::MaxTokens => Self::MaxTokens,
+        }
+    }
+}
+
+/// Why a queued item left the queue without running.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum DropReason {
+    /// `CancelTarget::Item` or `CancelTarget::All`.
+    Cancelled,
+    /// `Command::QueueRemove`.
+    Removed,
+    /// The session ended before the item's turn came.
+    SessionEnded,
+    /// The host could not run it, like a slash command no longer offered.
+    Failed { message: String },
     #[serde(skip)]
     Unknown(Value),
 }
@@ -473,6 +525,12 @@ pub enum QueuedWork {
         input: PromptInput,
         mode: Mode,
         workflow: bool,
+        /// The command the host read the text as when it queued it, by the
+        /// name it was typed with. If the session no longer offers it at
+        /// the item's turn, the item drops as failed instead of reaching
+        /// the model as a bare command line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
     },
     Compact {
         instructions: Option<String>,
@@ -691,6 +749,8 @@ open_enum!(
     RunCause,
     RunOutcome,
     DoneReason,
+    StopReason,
+    DropReason,
     ChunkKind,
     ToolStatus,
     ToolContent,

@@ -1089,7 +1089,8 @@ data: [DONE]\n\n";
                 ProviderEvent::TextDelta { text } => text_deltas.push(text),
                 ProviderEvent::ProgressUpdate { .. }
                 | ProviderEvent::ToolUseStart { .. }
-                | ProviderEvent::PromptProgress { .. } => {}
+                | ProviderEvent::PromptProgress { .. }
+                | ProviderEvent::PromptUsage { .. } => {}
             }
         }
         assert_eq!(thinking, vec!["Let me think", "..."]);

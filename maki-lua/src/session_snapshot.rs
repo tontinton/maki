@@ -170,7 +170,11 @@ impl HeadlessSnapshot {
         // Each run ending carries that run's whole bill, subagents and
         // compaction included, so summing them lands on the exact session
         // total. A failed run paid for its rounds too. Summing `TurnComplete`
-        // would miss compaction.
+        // would miss compaction. A subagent's own ends are in its parent's,
+        // and its gauge is not the session's.
+        if envelope.subagent.is_some() {
+            return;
+        }
         match event {
             AgentEvent::Done {
                 usage,
@@ -181,19 +185,14 @@ impl HeadlessSnapshot {
             } => {
                 totals.usage += *usage;
                 add_cost(&mut totals.cost, *cost);
-                // The bill sums across runs, but the gauge belongs to the
-                // run that ended: a subagent's final numbers must not land
-                // as the session's own context.
-                if envelope.subagent.is_none() {
-                    totals.context_size = *context_size;
-                    totals.context_window = *context_window;
-                }
+                totals.context_size = *context_size;
+                totals.context_window = *context_window;
             }
             AgentEvent::Error { totals: run, .. } => {
                 totals.usage += run.usage;
                 add_cost(&mut totals.cost, run.cost);
             }
-            AgentEvent::TurnComplete(turn) if envelope.subagent.is_none() => {
+            AgentEvent::TurnComplete(turn) => {
                 totals.context_size = turn.context_size.unwrap_or(totals.context_size);
                 totals.context_window = turn.context_window;
             }
@@ -279,6 +278,7 @@ mod tests {
             subsidised_list_cost: None,
             context_size: Some(context_size),
             context_window: WINDOW,
+            stop_reason: None,
         })))
     }
 
@@ -375,11 +375,12 @@ mod tests {
         assert_eq!(totals.context_size, FIRST_TURN_INPUT);
     }
 
-    /// The parent run owns the session's gauge and status. A subagent's
-    /// ending overwrites neither, least of all late: a backgrounded
-    /// subagent can finish only after the main run's `Done`.
+    /// The parent run owns the session's gauge, status and bill. A
+    /// subagent's ending changes none of them, least of all late: a
+    /// backgrounded subagent can finish only after the main run's `Done`.
+    /// Its spend is in its parent's run ending already.
     #[test]
-    fn subagent_endings_leave_the_gauge_and_status_alone() {
+    fn subagent_endings_leave_the_gauge_status_and_bill_alone() {
         const SUB_SIZE: u32 = 9_100;
         const SUB_WINDOW: u32 = 128_000;
 
@@ -390,11 +391,7 @@ mod tests {
         {
             let totals = lock(&snapshot.0);
             assert!(totals.working, "the parent run still runs");
-            assert_eq!(
-                totals.usage.input,
-                u64::from(SUB_SIZE),
-                "the subagent's bill still joins the totals"
-            );
+            assert_eq!(totals.usage.input, 0, "its parent's run bills the subagent");
             assert_eq!(totals.context_size, FIRST_TURN_INPUT);
             assert_eq!(totals.context_window, WINDOW);
         }
@@ -415,6 +412,7 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: Some(SUB_SIZE),
                 context_window: SUB_WINDOW,
+                stop_reason: None,
             },
         ))));
 

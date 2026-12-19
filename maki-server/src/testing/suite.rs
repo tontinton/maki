@@ -4,7 +4,10 @@
 //! needs, and a held response stands in for a slow model. Run the cases on
 //! tokio's paused clock, so a `deny_after` passes as soon as the host idles.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::slice;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -13,15 +16,19 @@ use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode,
-    CancelTarget, ClientInfo, Command, CommandAck, CommandKey, DoneReason, EndReason, EventStream,
-    ExcludedTools, ListFilter, LogEpoch, OpenSession, Origin, PermissionAnswer, PermissionAsk,
-    Policy, PromptInput, QuestionMode, QueueItemId, RejectCode, ResumePoint, RunCause, RunId,
-    RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionTotals,
-    SessionView, SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCall, ToolStatus,
-    UiSupport, feature,
+    CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
+    DoneReason, DropReason, EndReason, EventStream, ExcludedTools, ListFilter, LogEpoch, Mode,
+    OpenSession, Origin, PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode,
+    QueueItemId, RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi,
+    SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCall, ToolStatus, UiSupport,
+    feature,
 };
+use maki_providers::Role;
+use maki_storage::id::MakiId;
 use serde_json::json;
 
+use super::EXCLUDED_MODEL;
 use super::provider::Turn;
 use super::tools::{
     ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, NO_ANSWER, SUBAGENT_CALL,
@@ -33,6 +40,8 @@ const FIRST: &str = "k-1";
 const SECOND: &str = "k-2";
 const THIRD: &str = "k-3";
 const FOURTH: &str = "k-4";
+const FIFTH: &str = "k-5";
+const SIXTH: &str = "k-6";
 const PROMPT: &str = "do the thing";
 const DRAFT: &str = "half a thought";
 const REPLY: &str = "done";
@@ -61,6 +70,24 @@ const RACE_UNDECIDED: &str = "exactly one answer wins the race";
 const RESUME_DIVERGED: &str = "a resume folds to the view of a client that stayed";
 const STALE_EPOCH: &str = "an epoch of another host";
 const DRAFT_KEY: &str = "draft";
+const SUMMARY: &str = "what happened so far";
+const ELSEWHERE: &str = "elsewhere";
+const COMMANDS_DIR: &str = ".maki/commands";
+const REVIEW_FILE: &str = "review.md";
+const REVIEW_BODY: &str = "Review $ARGUMENTS";
+const REVIEW_NAME: &str = "project:review";
+const REVIEW_COMMAND: &str = "/project:review src";
+const REVIEWED: &str = "Review src";
+const COMPACT_NAME: &str = "compact";
+const COMPACT_COMMAND: &str = "/compact";
+const THINKING_SETTING: &str = "high";
+const BAD_THINKING: &str = "lots";
+const BAD_ID: &str = "not a session id";
+const WRITE_FAILED: &str = "the case sets up its folder";
+const NO_CONFIG: &str = "a session announces its config";
+const NOT_EXPANDED: &str = "the host expands the command before the model reads it";
+const NOT_ONE_END: &str = "each queued item ends with exactly one terminal fact";
+const SPEND_HIDDEN: &str = "a resumed session shows what it spent before from the first event";
 /// Long on the scripted model's clock, which the paused runtime skips.
 const DENY_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Small, so a subscriber that stops reading overflows in a few commands.
@@ -88,6 +115,12 @@ pub enum Case {
     DroppedStreamRebinds,
     ResumeFromEverySeq,
     SlowSubscriberResumes,
+    ProposedIdIsKept,
+    StartConfigApplies,
+    ResumeRunsWhereTheClientIs,
+    ModelPolicyIsEnforced,
+    SlashCommandsExpandOnTheHost,
+    EveryItemEndsOnce,
 }
 
 impl Case {
@@ -106,7 +139,13 @@ impl Case {
             Self::EndInputDrainsTheQueue => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::DetachIsFinal
             | Self::UnknownCommandIsUnsupported
-            | Self::SlowSubscriberResumes => Vec::new(),
+            | Self::SlowSubscriberResumes
+            | Self::ProposedIdIsKept
+            | Self::StartConfigApplies
+            | Self::ModelPolicyIsEnforced => Vec::new(),
+            Self::ResumeRunsWhereTheClientIs => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
+            Self::SlashCommandsExpandOnTheHost => vec![Turn::Text(REPLY), Turn::Text(SUMMARY)],
+            Self::EveryItemEndsOnce => vec![Turn::Stall(THINKING)],
             Self::SeveralSubscribersShareOneLog => vec![Turn::Text(REPLY)],
             Self::AnswerRaceFirstWins
             | Self::UnattendedAskWaits
@@ -136,7 +175,8 @@ impl Case {
         }
     }
 
-    /// `cwd` is where the host opens the case's session.
+    /// `cwd` is where the host opens the case's session, an empty folder the
+    /// case may write to. The host's model policy refuses [`EXCLUDED_MODEL`].
     pub async fn run(self, api: &dyn SessionApi, cwd: &Path) {
         match self {
             Self::PromptRunEndsWithTotals => prompt_run_ends_with_totals(api, cwd).await,
@@ -170,6 +210,14 @@ impl Case {
             Self::DroppedStreamRebinds => dropped_stream_rebinds(api, cwd).await,
             Self::ResumeFromEverySeq => resume_from_every_seq(api, cwd).await,
             Self::SlowSubscriberResumes => slow_subscriber_resumes(api, cwd).await,
+            Self::ProposedIdIsKept => proposed_id_is_kept(api, cwd).await,
+            Self::StartConfigApplies => start_config_applies(api, cwd).await,
+            Self::ResumeRunsWhereTheClientIs => resume_runs_where_the_client_is(api, cwd).await,
+            Self::ModelPolicyIsEnforced => model_policy_is_enforced(api, cwd).await,
+            Self::SlashCommandsExpandOnTheHost => {
+                slash_commands_expand_on_the_host(api, cwd).await;
+            }
+            Self::EveryItemEndsOnce => every_item_ends_once(api, cwd).await,
         }
     }
 }
@@ -413,6 +461,7 @@ fn subscriber(attendance: Attendance, asks: AskKinds) -> Subscriber {
         client: ClientInfo {
             name: CLIENT.into(),
             version: CLIENT.into(),
+            kind: ClientKind::Tui,
         },
     }
 }
@@ -440,12 +489,19 @@ async fn open(api: &dyn SessionApi, cwd: &Path) -> SessionId {
 }
 
 async fn opened(api: &dyn SessionApi, cwd: &Path) -> SessionInfo {
-    api.open(OpenSession::New {
+    api.open(new_session(cwd, None, StartConfig::default()))
+        .await
+        .expect(OPEN_FAILED)
+}
+
+fn new_session(cwd: &Path, id: Option<SessionId>, config: StartConfig) -> OpenSession {
+    OpenSession::New {
+        id,
         cwd: cwd.to_path_buf(),
         policy: policy(),
-    })
-    .await
-    .expect(OPEN_FAILED)
+        config,
+        mcp_servers: Vec::new(),
+    }
 }
 
 fn key(key: &str) -> CommandKey {
@@ -453,9 +509,13 @@ fn key(key: &str) -> CommandKey {
 }
 
 fn prompt() -> Command {
+    prompt_text(PROMPT)
+}
+
+fn prompt_text(text: &str) -> Command {
     Command::Prompt {
         input: PromptInput {
-            text: PROMPT.into(),
+            text: text.into(),
             images: Vec::new(),
         },
     }
@@ -582,12 +642,13 @@ async fn cancel_queued_item_then_run(api: &dyn SessionApi, cwd: &Path) {
     api.send(&watch.id, key(THIRD), cancel_item)
         .await
         .expect(SEND_FAILED);
-    watch
+    let dropped = watch
         .find(|event| match &event.event {
-            SessionEvent::Queue { items } if items.is_empty() => Some(()),
+            SessionEvent::ItemDropped { item, reason } => Some((item.clone(), reason.clone())),
             _ => None,
         })
         .await;
+    assert_eq!(dropped, (QueueItemId(SECOND.into()), DropReason::Cancelled));
 
     let cancel_run = Command::Cancel {
         target: CancelTarget::Run { run },
@@ -846,11 +907,11 @@ fn unsupported(feature: &str) -> ApiError {
     }
 }
 
-fn rejected_with(result: &Result<CommandAck, ApiError>, code: &RejectCode) -> bool {
+fn rejected_with<T>(result: &Result<T, ApiError>, code: &RejectCode) -> bool {
     matches!(result, Err(ApiError::Rejected { code: refused, .. }) if refused == code)
 }
 
-async fn needs_input(api: &dyn SessionApi, session: &SessionId) -> bool {
+async fn listed(api: &dyn SessionApi, session: &SessionId) -> SessionSummary {
     let live = ListFilter {
         cwd: None,
         live_only: true,
@@ -861,7 +922,10 @@ async fn needs_input(api: &dyn SessionApi, session: &SessionId) -> bool {
         .into_iter()
         .find(|summary| summary.id == *session)
         .expect(NOT_LISTED)
-        .needs_input
+}
+
+async fn needs_input(api: &dyn SessionApi, session: &SessionId) -> bool {
+    listed(api, session).await.needs_input
 }
 
 /// Every subscriber reads the same events under the same seqs, and
@@ -979,7 +1043,7 @@ async fn unattended_ask_waits(api: &dyn SessionApi, cwd: &Path, starter: Subscri
     assert!(needs_input(api, &session).await);
 
     let mut returning = Watch::attach(api, &session, interactive()).await;
-    assert_eq!(returning.pending(), [id.clone()]);
+    assert_eq!(returning.pending(), slice::from_ref(&id));
     assert!(!needs_input(api, &session).await);
     api.send(
         &returning.id,
@@ -1153,4 +1217,265 @@ async fn slow_subscriber_resumes(api: &dyn SessionApi, cwd: &Path) {
     assert_eq!(back.view, reader.view, "{RESUME_DIVERGED}");
 
     api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// A proposed id is the session's, and one already taken or malformed is
+/// refused. A live session lists when it last changed.
+async fn proposed_id_is_kept(api: &dyn SessionApi, cwd: &Path) {
+    let proposed = SessionId(MakiId::generate().to_string());
+    let open_as = |id: &str| new_session(cwd, Some(SessionId(id.into())), StartConfig::default());
+    let info = api.open(open_as(&proposed.0)).await.expect(OPEN_FAILED);
+    assert_eq!(info.id, proposed);
+
+    let taken = api.open(open_as(&proposed.0)).await;
+    assert!(
+        rejected_with(&taken, &RejectCode::SessionExists),
+        "{taken:?}"
+    );
+    let malformed = api.open(open_as(BAD_ID)).await;
+    assert!(
+        rejected_with(&malformed, &RejectCode::InvalidValue),
+        "{malformed:?}"
+    );
+    assert!(listed(api, &info.id).await.updated_at.is_some());
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// What a client starts the session with is its config from the first
+/// event, and plan mode gets a plan file on the host.
+async fn start_config_applies(api: &dyn SessionApi, cwd: &Path) {
+    let config = StartConfig {
+        mode: Some(Mode::Plan { path: None }),
+        thinking: Some(THINKING_SETTING.into()),
+        yolo: Some(true),
+        ..StartConfig::default()
+    };
+    let info = api
+        .open(new_session(cwd, None, config))
+        .await
+        .expect(OPEN_FAILED);
+    let watch = Watch::attach(api, &info.id, interactive()).await;
+    let config = watch.view.config.clone().expect(NO_CONFIG);
+    assert!(
+        matches!(config.mode, Mode::Plan { path: Some(_) }),
+        "{config:?}"
+    );
+    assert_eq!(config.thinking.as_deref(), Some(THINKING_SETTING));
+    assert!(config.yolo);
+
+    let unreadable = StartConfig {
+        thinking: Some(BAD_THINKING.into()),
+        ..StartConfig::default()
+    };
+    let refused = api.open(new_session(cwd, None, unreadable)).await;
+    assert!(
+        rejected_with(&refused, &RejectCode::InvalidValue),
+        "{refused:?}"
+    );
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// Like `maki -r X` from another folder: the session runs where the client
+/// is, its history still reads against where it ran, and its spend carries
+/// on from what it stored, shown from the first event.
+async fn resume_runs_where_the_client_is(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut first = Watch::attach(api, &session, interactive()).await;
+    api.send(&first.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    first.run_ended().await;
+    let spent = first.view.root.totals.clone();
+    api.close(session.clone()).await.expect(CLOSE_FAILED);
+
+    let elsewhere: PathBuf = cwd.join(ELSEWHERE);
+    fs::create_dir_all(&elsewhere).expect(WRITE_FAILED);
+    let resume = OpenSession::Resume {
+        id: session,
+        cwd: Some(elsewhere.clone()),
+        policy: policy(),
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    };
+    let info = api.open(resume).await.expect(OPEN_FAILED);
+    assert_eq!(info.cwd, elsewhere);
+    assert_eq!(info.history_cwd.as_deref(), Some(cwd));
+
+    let mut back = Watch::attach(api, &info.id, interactive()).await;
+    assert_eq!(back.view.root.totals.usage, spent.usage, "{SPEND_HIDDEN}");
+    api.send(&back.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    back.run_ended().await;
+    assert_eq!(back.view.root.totals.usage.input, 2 * spent.usage.input);
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// A model the host's policy refuses is refused as unknown, at open and as
+/// a switch.
+async fn model_policy_is_enforced(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let watch = Watch::attach(api, &session, interactive()).await;
+    let switch = Command::Config {
+        change: ConfigChange::Model {
+            model: EXCLUDED_MODEL.into(),
+        },
+    };
+    let refused = api.send(&watch.id, key(FIRST), switch).await;
+    assert!(
+        rejected_with(&refused, &RejectCode::UnknownModel),
+        "{refused:?}"
+    );
+
+    let excluded = StartConfig {
+        model: Some(EXCLUDED_MODEL.into()),
+        ..StartConfig::default()
+    };
+    let refused = api.open(new_session(cwd, None, excluded)).await;
+    assert!(
+        rejected_with(&refused, &RejectCode::UnknownModel),
+        "{refused:?}"
+    );
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// The host offers its commands, expands one a prompt leads with, and
+/// queues a `/compact` as a compaction.
+async fn slash_commands_expand_on_the_host(api: &dyn SessionApi, cwd: &Path) {
+    let commands = cwd.join(COMMANDS_DIR);
+    fs::create_dir_all(&commands).expect(WRITE_FAILED);
+    fs::write(commands.join(REVIEW_FILE), REVIEW_BODY).expect(WRITE_FAILED);
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    let offered: Vec<&str> = watch
+        .view
+        .commands
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    assert!(
+        offered.contains(&COMPACT_NAME) && offered.contains(&REVIEW_NAME),
+        "{offered:?}"
+    );
+
+    api.send(&watch.id, key(FIRST), prompt_text(REVIEW_COMMAND))
+        .await
+        .expect(SEND_FAILED);
+    let expanded = watch
+        .find(|event| match &event.event {
+            SessionEvent::MessageCommitted(committed)
+                if committed.message.role == Role::User
+                    && committed
+                        .message
+                        .first_text_content()
+                        .is_some_and(|text| text.contains(REVIEWED)) =>
+            {
+                Some(true)
+            }
+            SessionEvent::RunEnded { .. } if event.origin.is_none() => Some(false),
+            _ => None,
+        })
+        .await;
+    assert!(expanded, "{NOT_EXPANDED}");
+    watch.run_ended().await;
+
+    let ack = api
+        .send(&watch.id, key(SECOND), prompt_text(COMPACT_COMMAND))
+        .await;
+    assert_eq!(ack, Ok(queued(SECOND)));
+    let cause = watch
+        .find(|event| match &event.event {
+            SessionEvent::RunStarted { cause, .. } if event.origin.is_none() => Some(cause.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        cause,
+        RunCause::Compact {
+            item: QueueItemId(SECOND.into())
+        }
+    );
+    watch.run_ended().await;
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// Each queued item ends once: by its run's `RunEnded`, or by `ItemDropped`
+/// naming why it never ran, whichever way it left the queue.
+async fn every_item_ends_once(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    watch
+        .find(|event| matches!(event.event, SessionEvent::MessageChunk { .. }).then_some(()))
+        .await;
+    for item in [SECOND, THIRD, FOURTH] {
+        api.send(&watch.id, key(item), prompt())
+            .await
+            .expect(SEND_FAILED);
+    }
+    let remove = Command::QueueRemove {
+        item: QueueItemId(SECOND.into()),
+    };
+    api.send(&watch.id, key(FIFTH), remove)
+        .await
+        .expect(SEND_FAILED);
+    let cancel = Command::Cancel {
+        target: CancelTarget::Item {
+            item: QueueItemId(THIRD.into()),
+        },
+    };
+    api.send(&watch.id, key(SIXTH), cancel)
+        .await
+        .expect(SEND_FAILED);
+
+    api.close(session).await.expect(CLOSE_FAILED);
+    let ends = terminal_facts(watch.rest().await);
+    let expected = HashMap::from([
+        (QueueItemId(FIRST.into()), vec![None]),
+        (QueueItemId(SECOND.into()), vec![Some(DropReason::Removed)]),
+        (QueueItemId(THIRD.into()), vec![Some(DropReason::Cancelled)]),
+        (
+            QueueItemId(FOURTH.into()),
+            vec![Some(DropReason::SessionEnded)],
+        ),
+    ]);
+    assert_eq!(ends, expected, "{NOT_ONE_END}");
+}
+
+/// Per item, each fact that ended it: `None` for its run's end, the reason
+/// for a drop.
+fn terminal_facts(events: &[Sequenced]) -> HashMap<QueueItemId, Vec<Option<DropReason>>> {
+    let mut runs: HashMap<&RunId, Vec<&QueueItemId>> = HashMap::new();
+    let mut ends: HashMap<QueueItemId, Vec<Option<DropReason>>> = HashMap::new();
+    for event in events.iter().filter(|event| event.origin.is_none()) {
+        match &event.event {
+            SessionEvent::RunStarted { run, cause } => {
+                let items = match cause {
+                    RunCause::Prompt { items } => items.iter().collect(),
+                    RunCause::Compact { item } => vec![item],
+                    RunCause::Wake | RunCause::Unknown(_) => Vec::new(),
+                };
+                runs.insert(run, items);
+            }
+            SessionEvent::RunEnded { run, .. } => {
+                for item in runs.remove(run).unwrap_or_default() {
+                    ends.entry(item.clone()).or_default().push(None);
+                }
+            }
+            SessionEvent::ItemDropped { item, reason } => {
+                ends.entry(item.clone())
+                    .or_default()
+                    .push(Some(reason.clone()));
+            }
+            _ => {}
+        }
+    }
+    ends
 }

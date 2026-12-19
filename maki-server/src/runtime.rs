@@ -118,8 +118,8 @@ impl SessionRuntime {
     }
 
     /// For test fixtures that build the session by hand. Nothing reads its
-    /// events, plugins on {lua} hear only that it ended, and
-    /// [`Self::end_input`] ends the input at once.
+    /// events, plugins on {lua} hear only that it ended, and [`Self::finish`]
+    /// ends its input at once.
     pub fn fixture(handle: InteractiveHandle, lua: Option<&LuaHost>) -> Self {
         Self {
             stop: SessionStop::under(&CancelToken::none(), handle.session_id.id()).0,
@@ -197,7 +197,7 @@ impl SessionRuntime {
     /// handlers of that ending ran, so a compaction a `TurnEnd` handler
     /// requests still runs. A session whose events ended answers nothing
     /// more, which ends the wait too.
-    pub async fn end_input(&mut self) {
+    async fn end_input(&mut self) {
         let last_sent = self.handle.input_tx.last_sent();
         let answered = self
             .answered
@@ -227,7 +227,8 @@ impl SessionRuntime {
         track
     }
 
-    /// [`Self::end_input`] then [`Self::shut_down`], unless {stop} resolves
+    /// Ends the input once every run it was sent answered, then
+    /// [`Self::shut_down`], unless {stop} resolves
     /// first: then the session stops at once, waits at most [`CLOSE_GRACE`]
     /// like [`Self::close`], and plugins hear the reason {stop} gave. A
     /// keep-alive session can wait long for its background work, and a host

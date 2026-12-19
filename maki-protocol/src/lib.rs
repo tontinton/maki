@@ -25,21 +25,21 @@ pub use command::{
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
-    CompactionStage, DoneReason, EndReason, Failure, GrepFile, GrepLine, InstructionFile,
-    McpServer, McpStatus, ModelInfo, Origin, PlanEntry, PlanPriority, PlanStatus, QueueItem,
-    QueuedWork, RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, SteerKind,
-    SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolContent,
-    ToolInfo, ToolOutput, ToolPart, ToolStatus,
+    CompactionStage, DoneReason, DropReason, EndReason, Failure, GrepFile, GrepLine,
+    InstructionFile, McpServer, McpStatus, ModelInfo, Origin, PlanEntry, PlanPriority, PlanStatus,
+    QueueItem, QueuedWork, RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, SteerKind,
+    StopReason, SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall,
+    ToolContent, ToolInfo, ToolOutput, ToolPart, ToolStatus,
 };
 pub use ids::{
     AskId, BtwId, BufId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId,
     SubscriptionId, ToolCallId, WinId,
 };
 pub use session::{
-    ApiError, Attendance, BackgroundMode, ClientInfo, CommandAck, EventStream, ExcludedTools,
-    HostInfo, ListFilter, LiveState, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint,
-    SessionApi, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscriber,
-    Subscription, TokenUsage, feature,
+    ApiError, Attendance, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream,
+    ExcludedTools, HostInfo, ListFilter, LiveState, McpServerConfig, NameValue, OpenSession,
+    Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionInfo, SessionSummary,
+    SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, TokenUsage, feature,
 };
 pub use ui::{
     FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint, KeyHint,
@@ -90,10 +90,14 @@ mod tests {
     const CLIENT_NAME: &str = "maki";
     const CLIENT_VERSION: &str = "0.8.0";
     const PROMPT_TAG: &str = "prompt";
+    const COMMAND_NAME: &str = "project:review";
     const KEY: &str = "<C-n>";
     const MODE: &str = "n";
     const STYLE: &str = "keyword";
     const COMMAND: &str = "/notify";
+    const MCP_COMMAND: &str = "/usr/bin/mcp-server";
+    const URL: &str = "https://mcp.example.com";
+    const HEADER: &str = "Authorization";
     const ONE_UNKNOWN: &str = "every open enum has exactly one `unknown` variant";
 
     trait Examples: Serialize + DeserializeOwned + PartialEq + Debug + VariantNames {
@@ -290,17 +294,72 @@ mod tests {
             client: ClientInfo {
                 name: CLIENT_NAME.into(),
                 version: CLIENT_VERSION.into(),
+                kind: ClientKind::Acp,
             },
+        }
+    }
+
+    fn start_config() -> StartConfig {
+        StartConfig {
+            model: Some(MODEL.into()),
+            mode: Some(Mode::Plan { path: None }),
+            thinking: Some(THINKING.into()),
+            fast: Some(true),
+            yolo: Some(false),
+        }
+    }
+
+    fn name_value(name: &str) -> NameValue {
+        NameValue {
+            name: name.into(),
+            value: TEXT.into(),
+        }
+    }
+
+    fn http_server() -> McpServerConfig {
+        McpServerConfig::Http {
+            name: PLUGIN.into(),
+            url: URL.into(),
+            headers: vec![name_value(HEADER)],
         }
     }
 
     catalog! {
         enums {
             OpenSession as "open_session" => [
-                OpenSession::New { cwd: CWD.into(), policy: policy() },
-                OpenSession::Resume { id: session(), policy: policy() },
-                OpenSession::Fork { id: session(), at: cursor(), policy: policy() },
+                OpenSession::New {
+                    id: Some(session()),
+                    cwd: CWD.into(),
+                    policy: policy(),
+                    config: start_config(),
+                    mcp_servers: vec![http_server()],
+                },
+                OpenSession::Resume {
+                    id: session(),
+                    cwd: Some(CWD.into()),
+                    policy: policy(),
+                    config: StartConfig::default(),
+                    mcp_servers: Vec::new(),
+                },
+                OpenSession::Fork {
+                    id: session(),
+                    at: cursor(),
+                    policy: policy(),
+                    config: start_config(),
+                    mcp_servers: vec![http_server()],
+                },
             ],
+            McpServerConfig as "mcp_server_config" => [
+                McpServerConfig::Stdio {
+                    name: PLUGIN.into(),
+                    command: MCP_COMMAND.into(),
+                    args: vec![TEXT.into()],
+                    env: vec![name_value(KEY)],
+                },
+                http_server(),
+                McpServerConfig::Sse { name: PLUGIN.into(), url: URL.into(), headers: Vec::new() },
+            ],
+            ClientKind as "client_kind" => [ClientKind::Tui, ClientKind::Acp, ClientKind::Print, ClientKind::Sdk],
             CommandAck as "command_ack" => [CommandAck::Accepted, CommandAck::Queued { item: item() }],
             ApiError as "api_error" => [
                 ApiError::NotFound { session: session() },
@@ -319,6 +378,9 @@ mod tests {
                 RejectCode::ItemNotQueued,
                 RejectCode::NotMovable,
                 RejectCode::UnknownModel,
+                RejectCode::SessionExists,
+                RejectCode::InvalidValue,
+                RejectCode::CommandUsage,
             ],
             LiveState as "live_state" => [
                 LiveState::Idle,
@@ -351,6 +413,7 @@ mod tests {
                         options: vec![QuestionOption { label: TEXT.into(), description: TEXT.into() }],
                         multi_select: true,
                     }],
+                    tool_call: Some(call()),
                 },
                 Ask::Auth { provider: MODEL.into(), url: PATH.into(), code: Some(TEXT.into()) },
                 Ask::Trust { path: CWD.into(), present: vec![GATED_FILE.into()], added: Vec::new() },
@@ -529,7 +592,7 @@ mod tests {
                 ConfigChange::Workflow { on: true },
                 ConfigChange::ContextWindow { tokens: Some(100_000) },
             ],
-            Mode as "mode" => [Mode::Build, Mode::Plan { path: PATH.into() }],
+            Mode as "mode" => [Mode::Build, Mode::Plan { path: Some(PATH.into()) }],
             SessionEvent as "session_event" => [
                 SessionEvent::RunStarted { run: run(), cause: RunCause::Prompt { items: vec![item()] } },
                 SessionEvent::RunEnded {
@@ -596,9 +659,10 @@ mod tests {
                     items: vec![QueueItem {
                         id: item(),
                         by: Some(subscription()),
-                        work: QueuedWork::Prompt { input: input(), mode: Mode::Build, workflow: false },
+                        work: QueuedWork::Prompt { input: input(), mode: Mode::Build, workflow: false, command: None },
                     }],
                 },
+                SessionEvent::ItemDropped { item: item(), reason: DropReason::Cancelled },
                 SessionEvent::Usage {
                     message: message(),
                     model: MODEL.into(),
@@ -606,13 +670,14 @@ mod tests {
                     totals: totals(),
                     context_size: Some(1000),
                     context_window: 200_000,
+                    stop_reason: Some(StopReason::ToolUse),
                 },
                 SessionEvent::Notice { text: TEXT.into() },
                 SessionEvent::Plan { entries: vec![plan_entry()] },
                 SessionEvent::Config {
                     config: SessionConfig {
                         model: MODEL.into(),
-                        mode: Mode::Plan { path: PATH.into() },
+                        mode: Mode::Plan { path: Some(PATH.into()) },
                         thinking: Some(THINKING.into()),
                         fast: false,
                         yolo: true,
@@ -673,6 +738,13 @@ mod tests {
                 DoneReason::Compact,
                 DoneReason::Dropped,
             ],
+            StopReason as "stop_reason" => [StopReason::EndTurn, StopReason::ToolUse, StopReason::MaxTokens],
+            DropReason as "drop_reason" => [
+                DropReason::Cancelled,
+                DropReason::Removed,
+                DropReason::SessionEnded,
+                DropReason::Failed { message: TEXT.into() },
+            ],
             ChunkKind as "chunk_kind" => [ChunkKind::Text, ChunkKind::Thinking, ChunkKind::Progress],
             ToolContent as "tool_content" => [
                 ToolContent::Diff {
@@ -716,7 +788,12 @@ mod tests {
                 SteerKind::CompactContinued,
             ],
             QueuedWork as "queued_work" => [
-                QueuedWork::Prompt { input: input(), mode: Mode::Plan { path: PATH.into() }, workflow: true },
+                QueuedWork::Prompt {
+                    input: input(),
+                    mode: Mode::Plan { path: Some(PATH.into()) },
+                    workflow: true,
+                    command: Some(COMMAND_NAME.into()),
+                },
                 QueuedWork::Compact { instructions: Some(TEXT.into()) },
             ],
             TaskEnd as "task_end" => [TaskEnd::Finished, TaskEnd::Failed, TaskEnd::Cancelled, TaskEnd::Lost],
@@ -772,9 +849,11 @@ mod tests {
                 event: SessionEvent::ReplayComplete,
             },
             Subscriber => subscriber(),
+            StartConfig => start_config(),
             SessionInfo => SessionInfo {
                 id: session(),
                 cwd: CWD.into(),
+                history_cwd: Some(PATH.into()),
                 host: HostInfo { version: CLIENT_VERSION.into(), features: BTreeMap::from([(FEATURE.into(), 1)]) },
             },
             SubscribeRequest => SubscribeRequest {

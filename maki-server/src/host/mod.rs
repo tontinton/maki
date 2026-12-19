@@ -20,25 +20,29 @@ use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{AgentMode, SessionEndReason};
-use maki_config::UnattendedAsks;
+use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
-    ApiError, Attendance, Command, CommandAck, CommandKey, Cursor, EndReason, HostInfo, ListFilter,
-    LiveState, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId,
-    SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, feature,
+    ApiError, Attendance, Command, CommandAck, CommandKey, ConfigChange, Cursor, EndReason,
+    HostInfo, ListFilter, LiveState, McpServerConfig, Mode, OpenSession, Policy, QuestionMode,
+    RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals,
+    StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
 };
+use maki_providers::model::Model;
+use maki_providers::{TokenUsage as ProviderTokenUsage, settle_session};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::{SessionClaim, SessionError};
+use maki_storage::plans::new_plan_path;
+use maki_storage::sessions::{SessionClaim, SessionError, StoredThinking, StoredTokenUsage};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task;
 
-use self::driver::{Driver, Opening};
+use self::driver::{Carried, Driver, Opening, PendingCost};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::runtime::{RuntimeParams, SessionRuntime};
+use crate::services::commands::SessionCommands;
 use crate::services::trust;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,6 +60,14 @@ const FEATURES: &[&str] = &[
 const MS_PER_SECOND: u64 = 1000;
 const NOT_SAVED_YET: &str = "the cursor is past what the session saved so far";
 const NOT_OPEN_HERE: &str = "a fork resolves its cursor against the session open in this host";
+const SESSION_EXISTS: &str = "a session already has this id";
+const BAD_SESSION_ID: &str = "not a session id";
+const BAD_THINKING: &str = "not a thinking setting";
+const NO_PLAN_FILE: &str = "plan mode names no plan file";
+/// Turns already recorded were priced when they ran. `always_fast` is a live
+/// config value, so reading it here would reprice what was paid at standard
+/// rates. New turns still honour it.
+const RESTORED_FAST: bool = false;
 /// Long enough to ride out a reconnect or a laptop lid, short enough that
 /// a client that never comes back hands its asks on.
 const DEFAULT_REBIND_GRACE: Duration = Duration::from_secs(5 * 60);
@@ -68,23 +80,34 @@ const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
 /// What one session's log may hold on to, measured on the wire.
 const DEFAULT_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 
-/// Builds what a session runs on: model, tools, config and the rest of the
-/// process's stack. The host owns ids, claims and transcripts, and hands
-/// `resumed` and `claim` through for the setup to carry.
+/// Builds what a session runs on: model, tools, config, MCP and the rest of
+/// the process's stack. The host applies the client's `StartConfig` over
+/// what it builds.
 #[async_trait]
 pub trait SessionFactory: Send + Sync {
-    async fn setup(
-        &self,
-        cwd: &Path,
-        resumed: Resumed,
-        claim: SessionClaim,
-    ) -> Result<SessionSetup, ApiError>;
+    async fn setup(&self, request: SetupRequest) -> Result<SessionSetup, ApiError>;
+
+    /// What models the sessions may run on. The host checks an open's model
+    /// against it before `setup`, so a refused one sets nothing up, and its
+    /// sessions run under it whatever their setup says.
+    fn model_policy(&self) -> Arc<ModelPolicy>;
 
     /// What the sessions' models talk to, `None` for the providers the
     /// process registered.
     fn connector(&self) -> Option<Arc<dyn Connector>> {
         None
     }
+}
+
+/// One session to set up. The host owns ids, claims and transcripts, and
+/// hands `resumed` and `claim` through for the setup to carry.
+pub struct SetupRequest {
+    pub cwd: PathBuf,
+    pub resumed: Resumed,
+    pub claim: SessionClaim,
+    /// The client's own servers for this session, to start beside the
+    /// project's, see [`crate::services::mcp::injected`].
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 pub struct HostParams {
@@ -125,11 +148,15 @@ pub struct HostSettings {
     /// before them gets the prefix instead (decision 21).
     pub retained_events: usize,
     pub retained_bytes: usize,
+    /// `false` (`--no-commands`) offers only `/compact` and MCP prompts, no
+    /// custom commands from disk.
+    pub custom_commands: bool,
 }
 
 impl Default for HostSettings {
     fn default() -> Self {
         Self {
+            custom_commands: true,
             unattended_asks: UnattendedAsks::default(),
             rebind_grace: DEFAULT_REBIND_GRACE,
             feed_capacity: DEFAULT_FEED_CAPACITY,
@@ -220,7 +247,14 @@ impl Registration {
 #[derive(Clone)]
 struct Hosted {
     cwd: PathBuf,
+    history_cwd: Option<PathBuf>,
     requests: UnboundedSender<Request>,
+    /// Checks a `ConfigChange::Model` before the driver takes it, since
+    /// warming the catalog can take a while.
+    model_policy: Arc<ModelPolicy>,
+    /// Held by one `send` from resolving its command to the driver's ack,
+    /// so the session applies commands in the order they were sent.
+    sends: Arc<AsyncMutex<()>>,
 }
 
 impl Hosted {
@@ -240,6 +274,8 @@ enum Request {
         by: SubscriptionId,
         key: CommandKey,
         command: Command,
+        /// What a `ConfigChange::Model` names, resolved by the host.
+        model: Option<Model>,
         reply: oneshot::Sender<Result<CommandAck, ApiError>>,
     },
     Detach {
@@ -266,6 +302,75 @@ struct LiveSummary {
     title: Option<String>,
     state: LiveState,
     needs_input: bool,
+    /// Epoch milliseconds of the last event.
+    updated_at: u64,
+}
+
+/// A session to start, whatever opened it.
+struct Launch {
+    cwd: PathBuf,
+    resumed: Resumed,
+    claim: SessionClaim,
+    policy: Policy,
+    config: StartConfig,
+    mcp_servers: Vec<McpServerConfig>,
+}
+
+/// What a stored session spent before this open, as it recorded it.
+struct Restored {
+    usage: ProviderTokenUsage,
+    by_model: HashMap<String, StoredTokenUsage>,
+    model: String,
+}
+
+impl Restored {
+    fn of(stored: &StoredSession) -> Self {
+        Self {
+            usage: stored.token_usage,
+            by_model: stored.usage_by_spec().clone(),
+            model: stored.model.clone(),
+        }
+    }
+
+    /// Priced against the model the session recorded, not the one it runs
+    /// on now, which may cost ten times more or less. Only a session still
+    /// on its recorded model is priced at once. Any other waits for the
+    /// catalog, which the open does not, and stays unknown if no provider
+    /// serves its model any more.
+    fn carried(self, current: &Model) -> Carried {
+        let model = self.model.clone();
+        let usage = self.usage.into();
+        if model == current.spec() {
+            let cost = self.priced(current);
+            return Carried {
+                totals: SessionTotals {
+                    usage,
+                    cost,
+                    list_cost: cost,
+                },
+                model,
+                pricing: None,
+            };
+        }
+        let pricing: PendingCost = Box::pin(async move {
+            let recorded = Model::from_spec_or_warm_catalog(&self.model).await.ok()?;
+            self.priced(&recorded)
+        });
+        Carried {
+            totals: SessionTotals {
+                usage,
+                ..SessionTotals::default()
+            },
+            model,
+            pricing: Some(pricing),
+        }
+    }
+
+    /// Settling writes an estimate into entries that never recorded a cost,
+    /// so it settles a copy and keeps that estimate off disk.
+    fn priced(mut self, recorded: &Model) -> Option<f64> {
+        settle_session(&self.usage, &mut self.by_model, recorded, RESTORED_FAST)
+    }
 }
 
 impl LocalHost {
@@ -314,10 +419,11 @@ impl LocalHost {
             .ok_or_else(|| not_subscribed(sub))
     }
 
-    fn session_info(&self, id: SessionId, cwd: PathBuf) -> SessionInfo {
+    fn session_info(&self, id: SessionId, hosted: &Hosted) -> SessionInfo {
         SessionInfo {
             id,
-            cwd,
+            cwd: hosted.cwd.clone(),
+            history_cwd: hosted.history_cwd.clone(),
             host: self.info.clone(),
         }
     }
@@ -340,22 +446,84 @@ impl LocalHost {
         Ok((hosted.cwd, resumed, claim))
     }
 
-    async fn spawn(
-        &self,
-        cwd: PathBuf,
-        resumed: Resumed,
-        claim: SessionClaim,
-        policy: Policy,
-    ) -> Result<SessionInfo, ApiError> {
+    /// A fresh session, under the id the client proposed if it did. An id
+    /// that is live here, claimed by another process or stored is taken.
+    async fn claim_new(&self, id: Option<SessionId>) -> Result<(Resumed, SessionClaim), ApiError> {
+        let storage = self.params.storage.clone();
+        let Some(id) = id else {
+            let claim = SessionClaim::fresh(&storage);
+            return Ok((Resumed::empty(SessionRef::from(claim.id())), claim));
+        };
+        let taken = rejected(
+            RejectCode::SessionExists,
+            &format!("{SESSION_EXISTS}: {id}"),
+        );
+        let reference: SessionRef = id
+            .0
+            .parse()
+            .map_err(|_| rejected(RejectCode::InvalidValue, &format!("{BAD_SESSION_ID}: {id}")))?;
+        if self.live(&id).is_some() {
+            return Err(taken);
+        }
+        let proposed = reference.id();
+        let claim = blocking(move || {
+            let claim = SessionClaim::acquire(proposed, &storage).ok()?;
+            (!StoredSession::exists(proposed, &storage)).then_some(claim)
+        })
+        .await?
+        .ok_or(taken)?;
+        Ok((Resumed::empty(reference), claim))
+    }
+
+    async fn spawn(&self, launch: Launch) -> Result<SessionInfo, ApiError> {
+        let Launch {
+            cwd,
+            resumed,
+            claim,
+            policy,
+            config,
+            mcp_servers,
+        } = launch;
+        // Every refusal comes before the factory starts MCP servers, and
+        // before a plan file exists.
+        let thinking = config.thinking.as_deref().map(parse_thinking).transpose()?;
+        let model_policy = self.params.factory.model_policy();
+        let model = match &config.model {
+            Some(spec) => Some(resolve_model(spec, &model_policy).await?),
+            None => None,
+        };
+        let mode = runnable_mode(config.mode)?;
         let session = SessionId(resumed.id.to_string());
         let stored = resumed.session.as_ref();
         let title = stored.map(|stored| stored.title.clone());
-        let settled = stored.map_or_else(SessionTotals::default, |stored| SessionTotals {
-            usage: stored.token_usage.into(),
-            ..SessionTotals::default()
-        });
+        let history_cwd = stored
+            .map(|stored| PathBuf::from(&stored.cwd))
+            .filter(|recorded| recorded.is_absolute());
+        let restored = stored.map(Restored::of);
         let history = resumed.history.clone();
-        let mut setup = self.params.factory.setup(&cwd, resumed, claim).await?;
+        let mut setup = self
+            .params
+            .factory
+            .setup(SetupRequest {
+                cwd: cwd.clone(),
+                resumed,
+                claim,
+                mcp_servers,
+            })
+            .await?;
+        setup.model_policy = Arc::clone(&model_policy);
+        if let Some(model) = model {
+            setup.model = model;
+        }
+        if thinking.is_some() {
+            setup.defaults.thinking = thinking;
+        }
+        if let Some(fast) = config.fast {
+            setup.defaults.fast = fast;
+        }
+        let mode = with_plan_file(mode, &self.params.storage)?;
+        let start_mode = agent_mode(&mode)?;
+        let carried = restored.map(|restored| restored.carried(&setup.model));
         let project_answers = {
             let project = setup.project_config.clone();
             let cwd = cwd.clone();
@@ -367,14 +535,25 @@ impl LocalHost {
             setup.local_tools =
                 with_tool(&setup.local_tools, QUESTION_TOOL_NAME, question_tool(raise));
         }
+        let commands = SessionCommands::discover(
+            self.params.settings.custom_commands,
+            cwd.clone(),
+            setup.mcp_handle.as_ref(),
+        )
+        .await;
         let opening = Opening {
             session: session.clone(),
             cwd: cwd.clone(),
             model: setup.model.spec(),
+            mode,
             defaults: setup.defaults,
+            commands,
+            mcp: setup.mcp_handle.clone(),
+            storage: self.params.storage.clone(),
             history,
             title,
-            settled,
+            context_window: setup.model.context_window,
+            carried,
             project_answers,
             settings: self.params.settings.clone(),
             lua: self.params.lua.clone(),
@@ -386,44 +565,72 @@ impl LocalHost {
                 // The router answers for whoever attends, so the agent
                 // always gets a channel to wait on.
                 attendance: Attendance::Interactive,
-                mode: AgentMode::Build,
+                mode: start_mode.clone(),
                 lua: self.params.lua.clone(),
             },
             self.params.factory.connector(),
         )
         .await;
+        // The spawn mode only reaches plugins. A background wake runs in the
+        // agent's own mode, which only a switch sets.
+        if matches!(start_mode, AgentMode::Plan(_)) {
+            runtime.switch_mode(start_mode);
+        }
+        if let Some(on) = config.yolo {
+            runtime.permissions().set_session_yolo(Some(on));
+        }
         let (requests, inbox) = unbounded_channel();
         let registration = Registration {
             registry: Arc::downgrade(&self.registry),
             requests: requests.downgrade(),
         };
+        let hosted = Hosted {
+            cwd,
+            history_cwd,
+            requests,
+            model_policy,
+            sends: Arc::default(),
+        };
+        let info = self.session_info(session.clone(), &hosted);
         // Before the driver runs, so even one that ends at once finds its
         // entry to remove.
-        self.registry.sessions().insert(
-            session.clone(),
-            Hosted {
-                cwd: cwd.clone(),
-                requests,
-            },
-        );
+        self.registry.sessions().insert(session, hosted);
         tokio::spawn(Driver::new(opening, runtime, events, raised, inbox, registration).run());
-        Ok(self.session_info(session, cwd))
+        Ok(info)
     }
 }
 
 #[async_trait]
 impl SessionApi for LocalHost {
     async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
-        let (cwd, resumed, claim, policy) = match req {
-            OpenSession::New { cwd, policy } => {
-                let claim = SessionClaim::fresh(&self.params.storage);
-                let resumed = Resumed::empty(SessionRef::from(claim.id()));
-                (cwd, resumed, claim, policy)
+        let launch = match req {
+            OpenSession::New {
+                id,
+                cwd,
+                policy,
+                config,
+                mcp_servers,
+            } => {
+                let (resumed, claim) = self.claim_new(id).await?;
+                Launch {
+                    cwd,
+                    resumed,
+                    claim,
+                    policy,
+                    config,
+                    mcp_servers,
+                }
             }
-            OpenSession::Resume { id, policy } => {
-                // The policy of the frame it opened with holds (decision 6).
+            OpenSession::Resume {
+                id,
+                cwd,
+                policy,
+                config,
+                mcp_servers,
+            } => {
+                // The frame it opened with holds (decision 6).
                 if let Some(hosted) = self.live(&id) {
-                    return Ok(self.session_info(id, hosted.cwd));
+                    return Ok(self.session_info(id, &hosted));
                 }
                 let reference = session_ref(&id)?;
                 let storage = self.params.storage.clone();
@@ -432,16 +639,35 @@ impl SessionApi for LocalHost {
                     blocking(move || StoredSession::claim_and_load(stored, &storage))
                         .await?
                         .map_err(|e| storage_error(&id, &e))?;
-                let cwd = PathBuf::from(&session.cwd);
-                (cwd, Resumed::stored(reference, session), claim, policy)
+                Launch {
+                    cwd: cwd.unwrap_or_else(|| PathBuf::from(&session.cwd)),
+                    resumed: Resumed::stored(reference, session),
+                    claim,
+                    policy,
+                    config,
+                    mcp_servers,
+                }
             }
-            OpenSession::Fork { id, at, policy } => {
+            OpenSession::Fork {
+                id,
+                at,
+                policy,
+                config,
+                mcp_servers,
+            } => {
                 let (cwd, resumed, claim) = self.fork(&id, at).await?;
-                (cwd, resumed, claim, policy)
+                Launch {
+                    cwd,
+                    resumed,
+                    claim,
+                    policy,
+                    config,
+                    mcp_servers,
+                }
             }
             OpenSession::Unknown(raw) => return Err(unknown(None, &raw)),
         };
-        self.spawn(cwd, resumed, claim, policy).await
+        self.spawn(launch).await
     }
 
     async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
@@ -466,7 +692,7 @@ impl SessionApi for LocalHost {
                 id: id.clone(),
                 cwd: hosted.cwd.clone(),
                 title: summary.title,
-                updated_at: None,
+                updated_at: Some(summary.updated_at),
                 state: Some(summary.state),
                 needs_input: summary.needs_input,
             });
@@ -498,6 +724,10 @@ impl SessionApi for LocalHost {
         Ok(summaries)
     }
 
+    /// A model switch is checked here, against the session's model policy,
+    /// so warming the catalog holds up no other session. The session's
+    /// later commands wait for it, since commands apply in the order they
+    /// were sent.
     async fn send(
         &self,
         sub: &SubscriptionId,
@@ -506,10 +736,18 @@ impl SessionApi for LocalHost {
     ) -> Result<CommandAck, ApiError> {
         let session = self.subscription(sub)?;
         let hosted = self.hosted(&session).await?;
+        let _in_order = hosted.sends.lock().await;
+        let model = match &cmd {
+            Command::Config {
+                change: ConfigChange::Model { model },
+            } => Some(resolve_model(model, &hosted.model_policy).await?),
+            _ => None,
+        };
         request(&hosted.requests, &session, |reply| Request::Command {
             by: sub.clone(),
             key,
             command: cmd,
+            model,
             reply,
         })
         .await?
@@ -620,6 +858,48 @@ fn fork_stored(
     Ok((fork, claim))
 }
 
+/// Like `/model`: a spec the policy does not allow, or no provider serves
+/// once the catalog is warm, is refused.
+async fn resolve_model(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiError> {
+    Model::from_spec_with_policy(spec, policy)
+        .await
+        .map_err(|e| rejected(RejectCode::UnknownModel, &format!("{spec}: {e}")))
+}
+
+fn parse_thinking(setting: &str) -> Result<StoredThinking, ApiError> {
+    StoredThinking::parse_setting(setting)
+        .map_err(|e| rejected(RejectCode::InvalidValue, &format!("{BAD_THINKING}: {e}")))
+}
+
+/// Starts a fresh plan file for a plan mode the client left unnamed, since a
+/// remote client cannot name a file on the host.
+fn with_plan_file(mode: Mode, storage: &StateDir) -> Result<Mode, ApiError> {
+    match mode {
+        Mode::Plan { path: None } => {
+            let path = new_plan_path(storage).map_err(|e| internal(&e))?;
+            Ok(Mode::Plan { path: Some(path) })
+        }
+        named => Ok(named),
+    }
+}
+
+/// Refuses a mode this host cannot run, before anything is set up for it.
+fn runnable_mode(mode: Option<Mode>) -> Result<Mode, ApiError> {
+    match mode.unwrap_or(Mode::Build) {
+        Mode::Unknown(raw) => Err(unknown(Some(feature::CONFIG_MODE), &raw)),
+        mode => Ok(mode),
+    }
+}
+
+fn agent_mode(mode: &Mode) -> Result<AgentMode, ApiError> {
+    match mode {
+        Mode::Build => Ok(AgentMode::Build),
+        Mode::Plan { path: Some(path) } => Ok(AgentMode::Plan(path.clone())),
+        Mode::Plan { path: None } => Err(internal(&NO_PLAN_FILE)),
+        Mode::Unknown(raw) => Err(unknown(Some(feature::CONFIG_MODE), raw)),
+    }
+}
+
 fn with_tool(tools: &LocalTools, name: &str, tool: LocalTool) -> LocalTools {
     let mut tools = HashMap::clone(tools);
     tools.insert(name.to_owned(), tool);
@@ -690,17 +970,23 @@ fn unknown(parent: Option<&str>, raw: &Value) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use futures::StreamExt;
+    use std::iter;
+    use std::slice;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::{FutureExt, StreamExt};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, BackgroundMode, ClientInfo, ExcludedTools, PermissionAnswer,
-        PromptInput, SessionEvent, UiSupport,
+        AskAnswer, AskId, AskKinds, BackgroundMode, ClientInfo, ClientKind, ExcludedTools,
+        PermissionAnswer, PromptInput, SessionEvent, UiSupport,
     };
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::time;
 
     use super::*;
-    use crate::testing::{Case, ScriptedProvider, Turn, guarded_call, local_host};
+    use crate::testing::{
+        Case, EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn, guarded_call, local_host,
+    };
 
     const FIRST: &str = "k-1";
     const SECOND: &str = "k-2";
@@ -710,6 +996,10 @@ mod tests {
     const GUARDED_CALL: &str = "toolu_guarded";
     const NOT_ASKED: &str = "the run asks before it ends";
     const GRACE_MARGIN: Duration = Duration::from_secs(1);
+    const FUTURE_MODE: &str = "_sh.maki/from_a_newer_client";
+    const OTHER_MODEL: &str = "scripted/recorded-model";
+    const RESTORED_INPUT: u64 = 1234;
+    const OVERTAKEN: &str = "a later command applied before an earlier one resolved";
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
         local_host(
@@ -746,6 +1036,12 @@ mod tests {
     #[test_case(Case::DroppedStreamRebinds ; "dropped_stream_rebinds")]
     #[test_case(Case::ResumeFromEverySeq ; "resume_from_every_seq")]
     #[test_case(Case::SlowSubscriberResumes ; "slow_subscriber_resumes")]
+    #[test_case(Case::ProposedIdIsKept ; "proposed_id_is_kept")]
+    #[test_case(Case::StartConfigApplies ; "start_config_applies")]
+    #[test_case(Case::ResumeRunsWhereTheClientIs ; "resume_runs_where_the_client_is")]
+    #[test_case(Case::ModelPolicyIsEnforced ; "model_policy_is_enforced")]
+    #[test_case(Case::SlashCommandsExpandOnTheHost ; "slash_commands_expand_on_the_host")]
+    #[test_case(Case::EveryItemEndsOnce ; "every_item_ends_once")]
     #[tokio::test(start_paused = true)]
     async fn the_api_suite_passes_on_a_local_host(case: Case) {
         let state = TempDir::new().unwrap();
@@ -774,6 +1070,7 @@ mod tests {
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),
+                kind: ClientKind::Tui,
             },
         }
     }
@@ -802,8 +1099,11 @@ mod tests {
     async fn subscribed(host: &LocalHost, cwd: &TempDir) -> (SessionId, Subscription) {
         let info = host
             .open(OpenSession::New {
+                id: None,
                 cwd: cwd.path().to_path_buf(),
                 policy: policy(),
+                config: StartConfig::default(),
+                mcp_servers: Vec::new(),
             })
             .await
             .unwrap();
@@ -923,7 +1223,7 @@ mod tests {
 
         let registered: Vec<SubscriptionId> =
             host.registry.subscriptions().keys().cloned().collect();
-        assert_eq!(registered, [watching.id.clone()]);
+        assert_eq!(registered, slice::from_ref(&watching.id));
         host.close(session).await.unwrap();
     }
 
@@ -969,6 +1269,132 @@ mod tests {
         assert_eq!(provider.requests(), 3);
         provider.assert_append_only();
         host.close(session).await.unwrap();
+    }
+
+    /// A command sent while an earlier one of its session still resolves,
+    /// like a model switch warming the catalog, waits for it: commands apply
+    /// in the order they were sent.
+    #[tokio::test]
+    async fn a_send_waits_for_the_one_before_it() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(Vec::new(), &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        let hosted = host.live(&session).unwrap();
+        let resolving = hosted.sends.lock().await;
+
+        let draft = Command::SetDraft { text: REPLY.into() };
+        let mut later = Box::pin(host.send(&subscription.id, CommandKey(FIRST.into()), draft));
+        assert!(futures::poll!(&mut later).is_pending());
+        request(&hosted.requests, &session, |reply| Request::Summary {
+            reply,
+        })
+        .await
+        .unwrap();
+        let drafted = iter::from_fn(|| subscription.events.next().now_or_never().flatten())
+            .any(|event| matches!(event.event, SessionEvent::Draft { .. }));
+        assert!(!drafted, "{OVERTAKEN}");
+
+        drop(resolving);
+        assert_eq!(later.await, Ok(CommandAck::Accepted));
+        host.close(session).await.unwrap();
+    }
+
+    /// The open never waits on the catalog: only a session still on the
+    /// model it recorded is priced at once. Any other opens unpriced, and
+    /// its price follows if the recorded model still resolves.
+    #[test_case(true ; "on_its_own_model")]
+    #[test_case(false ; "on_another_model")]
+    fn carried_spend_is_priced_at_once_only_on_its_own_model(same: bool) {
+        let current = ScriptedProvider::model();
+        let restored = Restored {
+            usage: ProviderTokenUsage {
+                input: RESTORED_INPUT,
+                ..ProviderTokenUsage::default()
+            },
+            by_model: HashMap::new(),
+            model: if same {
+                current.spec()
+            } else {
+                OTHER_MODEL.into()
+            },
+        };
+
+        let carried = restored.carried(&current);
+
+        assert_eq!(carried.pricing.is_none(), same);
+        assert_eq!(carried.totals.usage.input, RESTORED_INPUT);
+        if !same {
+            assert_eq!(carried.totals.cost, None);
+        }
+    }
+
+    /// Counts its setups, so a test sees an open that set nothing up.
+    struct CountingFactory {
+        stack: ScriptedStack,
+        setups: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SessionFactory for CountingFactory {
+        async fn setup(&self, request: SetupRequest) -> Result<SessionSetup, ApiError> {
+            self.setups.fetch_add(1, Ordering::Relaxed);
+            self.stack.setup(request).await
+        }
+
+        fn model_policy(&self) -> Arc<ModelPolicy> {
+            self.stack.model_policy()
+        }
+
+        fn connector(&self) -> Option<Arc<dyn Connector>> {
+            self.stack.connector()
+        }
+    }
+
+    fn refused_model() -> StartConfig {
+        StartConfig {
+            model: Some(EXCLUDED_MODEL.into()),
+            mode: Some(Mode::Plan { path: None }),
+            ..StartConfig::default()
+        }
+    }
+
+    fn unknown_mode() -> StartConfig {
+        StartConfig {
+            mode: Some(Mode::Unknown(Value::String(FUTURE_MODE.into()))),
+            ..StartConfig::default()
+        }
+    }
+
+    /// A start config the host refuses fails the open before the factory
+    /// runs, so no MCP server starts and no plan file is made for it.
+    #[test_case(refused_model() ; "refused_model")]
+    #[test_case(unknown_mode() ; "unknown_mode")]
+    #[tokio::test]
+    async fn a_refused_start_config_sets_nothing_up(config: StartConfig) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let factory = Arc::new(CountingFactory {
+            stack: ScriptedStack::new(ScriptedProvider::new(Vec::new())),
+            setups: AtomicUsize::new(0),
+        });
+        let host = LocalHost::new(HostParams::new(
+            factory.clone(),
+            StateDir::from_path(state.path().to_path_buf()),
+        ));
+
+        let opened = host
+            .open(OpenSession::New {
+                id: None,
+                cwd: cwd.path().to_path_buf(),
+                policy: policy(),
+                config,
+                mcp_servers: Vec::new(),
+            })
+            .await;
+
+        assert!(opened.is_err(), "{opened:?}");
+        assert_eq!(factory.setups.load(Ordering::Relaxed), 0);
     }
 
     /// The prompt makes the session write itself to storage.

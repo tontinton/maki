@@ -13,7 +13,7 @@ use tracing::{debug, error, info, warn};
 use maki_providers::provider::Provider;
 use maki_providers::{
     ContentBlock, ContextGauge, FactSource, IMAGE_PLACEHOLDER, ImageSource, InputTransformation,
-    Message, Model, ModelTier, RequestOptions, Role, StopReason, StreamResponse,
+    Message, Model, ModelTier, RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
     accept_sent_images, forgive_refused_images, model_registry, refuse_sent_images,
 };
 use maki_storage::frame::{LiveFacts, PromptFacts};
@@ -752,17 +752,23 @@ impl<'h> Agent<'h> {
                     .note_sent(self.opts, answered.output_budget, answered.sent_at);
                 answered.response
             }
-            Err(StreamError::Cancelled { streamed }) => {
-                let streamed = streamed.trim_end();
-                if !streamed.is_empty() {
-                    let note = self.cutter().cut_reply_note();
-                    self.history.push(Message {
-                        role: Role::Assistant,
-                        content: vec![ContentBlock::Text {
-                            text: format!("{streamed}\n\n{note}"),
-                        }],
-                        ..Default::default()
-                    });
+            Err(StreamError::Cancelled { cut }) => {
+                if let Some(cut) = cut {
+                    let text = cut.streamed.text.trim_end().to_owned();
+                    // Reported before the note joins history: the turn is
+                    // what streamed, and the note is only for the model.
+                    let (message, usage) = cut.into_turn();
+                    self.emit_turn_complete(message, usage, None)?;
+                    if !text.is_empty() {
+                        let note = self.cutter().cut_reply_note();
+                        self.history.push(Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::Text {
+                                text: format!("{text}\n\n{note}"),
+                            }],
+                            ..Default::default()
+                        });
+                    }
                 }
                 return Err(AgentError::Cancelled);
             }
@@ -801,7 +807,11 @@ impl<'h> Agent<'h> {
         );
 
         // The gauge already took the provider's own count inside the stream.
-        self.emit_turn_complete(&response)?;
+        self.emit_turn_complete(
+            response.message.clone(),
+            response.usage,
+            response.stop_reason,
+        )?;
 
         if has_tools {
             let history_len_before = self.history.len();
@@ -1073,30 +1083,31 @@ impl<'h> Agent<'h> {
         }
     }
 
-    fn emit_turn_complete(&self, response: &StreamResponse) -> Result<(), AgentError> {
-        let cost = self.model.billed_cost(&response.usage, self.opts.fast);
+    fn emit_turn_complete(
+        &self,
+        message: Message,
+        usage: TokenUsage,
+        stop_reason: Option<StopReason>,
+    ) -> Result<(), AgentError> {
+        let cost = self.model.billed_cost(&usage, self.opts.fast);
         // The ledger banks the un-subsidised list price for every model, not
         // just subsidised ones, so `Done.list_cost` is a real total on a
         // metered run instead of the auto-compaction turns alone. The two
         // agree on a subsidised model, which is why the event can narrow to
         // the reference figure the UI shows beside its `$0` bill.
-        self.ledger.add(
-            response.usage,
-            cost,
-            self.model.list_cost(&response.usage, self.opts.fast),
-        );
+        self.ledger
+            .add(usage, cost, self.model.list_cost(&usage, self.opts.fast));
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
-                message: response.message.clone(),
-                usage: response.usage,
+                message,
+                usage,
                 model: self.model.id.clone(),
                 provider: Arc::clone(&self.model.provider),
                 cost,
-                subsidised_list_cost: self
-                    .model
-                    .subsidised_list_cost(&response.usage, self.opts.fast),
+                subsidised_list_cost: self.model.subsidised_list_cost(&usage, self.opts.fast),
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
+                stop_reason,
             })))
     }
 
@@ -1517,6 +1528,7 @@ mod tests {
     use crate::agent::hook::{
         CompactAnswer, CompactJob, CompactResult, SummaryInputs, SummaryMode,
     };
+    use crate::agent::streaming::Streamed;
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -1665,10 +1677,13 @@ mod tests {
         }
     }
 
-    /// Streams `delta` (if any), fires `cancel_after_delta` (if any),
-    /// then fails with `fail_status` or hangs until cancelled.
+    /// Reports `reported` as the prompt's usage (if any), streams `delta`
+    /// (if any), fires `cancel_after_delta` (if any), then fails with
+    /// `fail_status` or hangs until cancelled.
     #[derive(Default)]
     struct StubStreamProvider {
+        reported: Option<TokenUsage>,
+        thinking: Option<&'static str>,
         delta: Option<&'static str>,
         cancel_after_delta: Mutex<Option<crate::cancel::CancelTrigger>>,
         fail_status: Option<u16>,
@@ -1686,6 +1701,13 @@ mod tests {
             _: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
+                if let Some(event) = self.reported.as_ref().and_then(ProviderEvent::prompt_usage) {
+                    ptx.send(event).unwrap();
+                }
+                if let Some(text) = self.thinking {
+                    ptx.send(ProviderEvent::ThinkingDelta { text: text.into() })
+                        .unwrap();
+                }
                 if let Some(text) = self.delta {
                     ptx.send(ProviderEvent::TextDelta { text: text.into() })
                         .unwrap();
@@ -4752,6 +4774,75 @@ mod tests {
             matches!(&partial.content[0], ContentBlock::Text { text } if *text == expected),
             "kept text must carry the truncation note so the model never resumes it"
         );
+    }
+
+    const REPORTED_PROMPT: TokenUsage = TokenUsage {
+        input: 1_234,
+        output: 0,
+        cache_creation: 567,
+        cache_read: 89_012,
+        cost: None,
+    };
+
+    /// The server billed the reply it began, so the run's bill counts it
+    /// and the turn reports like any other, with no stop reason. It reports
+    /// what streamed and nothing else: the cut note is the model's alone.
+    /// The prompt is billed as the server counted it when it began, and
+    /// estimated, uncached, only where it said nothing.
+    #[test_case(None, Some("partial answer"), None ; "text")]
+    #[test_case(Some("a thought"), None, None ; "thinking_only")]
+    #[test_case(Some("a thought"), Some("partial answer"), None ; "thinking_and_text")]
+    #[test_case(None, Some("partial answer"), Some(REPORTED_PROMPT) ; "reported_prompt")]
+    #[tokio::test]
+    async fn cancel_mid_stream_bills_the_cut_turn(
+        thinking: Option<&'static str>,
+        delta: Option<&'static str>,
+        reported: Option<TokenUsage>,
+    ) {
+        const NO_CUT_TURN: &str = "a cut reply reports its turn";
+        let (trigger, cancel) = CancelToken::new();
+        let provider = StubStreamProvider {
+            thinking,
+            delta,
+            reported,
+            cancel_after_delta: Mutex::new(Some(trigger)),
+            ..Default::default()
+        };
+        let streamed = Streamed {
+            text: delta.unwrap_or_default().into(),
+            thinking: thinking.unwrap_or_default().into(),
+            ..Default::default()
+        };
+        let mut history = History::new(Vec::new());
+        let (agent, mut event_rx) = make_agent(provider, &mut history);
+        let mut agent = agent.with_cancel(cancel);
+
+        agent.run(default_input()).await.unwrap();
+        drop(agent);
+        let (mut cut, mut billed) = (None, None);
+        while let Ok(envelope) = event_rx.try_recv() {
+            match envelope.event {
+                AgentEvent::TurnComplete(turn) => cut = Some(turn),
+                AgentEvent::Done { usage, .. } => billed = Some(usage),
+                _ => {}
+            }
+        }
+        let cut = cut.expect(NO_CUT_TURN);
+        assert_eq!(cut.message, streamed.into_message());
+        assert_eq!(cut.stop_reason, None);
+        assert!(cut.usage.output > 0, "{:?}", cut.usage);
+        let prompt = TokenUsage {
+            output: 0,
+            ..cut.usage
+        };
+        match reported {
+            Some(reported) => assert_eq!(prompt, reported),
+            None => assert!(
+                prompt.input > 0 && prompt.cache_read == 0 && prompt.cache_creation == 0,
+                "{prompt:?}"
+            ),
+        }
+        assert_eq!(billed, Some(cut.usage));
     }
 
     /// The `Retry` event already made the view drop the failed attempt's

@@ -20,7 +20,12 @@ use crate::ui::UiEvent;
 #[strum(serialize_all = "snake_case")]
 pub enum Command {
     /// Queued under the command's key. The item keeps the session's mode
-    /// and workflow from when it was queued.
+    /// and workflow from when it was queued. Text led by one of the
+    /// session's `Commands`, like `/review src`, is expanded by the host when
+    /// the item runs, and a `/compact` queues as a compaction. A command
+    /// that cannot run as typed is rejected with `RejectCode::CommandUsage`.
+    /// The item ends with its run's `RunEnded`, or `ItemDropped` when it
+    /// leaves the queue without running.
     Prompt {
         input: PromptInput,
     },
@@ -93,6 +98,7 @@ pub enum Command {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptInput {
+    /// Plain text, a leading slash command included.
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
@@ -203,13 +209,15 @@ pub enum CancelTarget {
     },
     /// The work behind the item: the run holding it if one does, else the
     /// item itself leaves the queue. Nothing once it has finished, so Esc
-    /// right after Enter never stops a later run.
+    /// right after Enter never stops a later run. A queued item leaves as
+    /// `ItemDropped` with `DropReason::Cancelled`.
     Item {
         item: QueueItemId,
     },
     Btw {
         id: BtwId,
     },
+    /// The run in flight, and every queued item as `DropReason::Cancelled`.
     All,
     #[serde(skip)]
     Unknown(Value),
@@ -219,7 +227,8 @@ pub enum CancelTarget {
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ConfigChange {
-    /// `provider/model`.
+    /// `provider/model`. One the host's model policy does not allow, or that
+    /// no provider serves, is rejected with `RejectCode::UnknownModel`.
     Model {
         model: String,
     },
@@ -255,8 +264,12 @@ pub enum ConfigChange {
 #[strum(serialize_all = "snake_case")]
 pub enum Mode {
     Build,
+    /// `path` is the plan file, on the host. A client asks for plan mode
+    /// with `None` and the host starts a fresh plan file, since a remote
+    /// client cannot name one. What the host reports always names it.
     Plan {
-        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
     },
     #[serde(skip)]
     Unknown(Value),

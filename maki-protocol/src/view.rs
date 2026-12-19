@@ -224,6 +224,9 @@ impl SessionView {
             }
             SessionEvent::SessionEnded { totals, .. } => self.root.totals.clone_from(totals),
             SessionEvent::Queue { items } => self.queue.clone_from(items),
+            SessionEvent::ItemDropped { item, .. } => {
+                self.queue.retain(|queued| queued.id != *item)
+            }
             SessionEvent::Background { tasks } => self.background.clone_from(tasks),
             SessionEvent::Plan { entries } => self.plan.clone_from(entries),
             SessionEvent::Config { config } => self.config = Some(config.clone()),
@@ -372,9 +375,9 @@ mod tests {
     use crate::testing::FakeHost;
     use crate::testing::fixtures::{Fixture, load};
     use crate::{
-        AskKinds, Attendance, ClientInfo, DoneReason, EndReason, EventStream, HostInfo,
-        ResumePoint, Seq, SessionApi, SessionInfo, SubscribeRequest, Subscriber, Subscription,
-        TokenUsage, UiSupport,
+        AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, DropReason, EndReason,
+        EventStream, HostInfo, QueueItemId, QueuedWork, ResumePoint, Seq, SessionApi, SessionInfo,
+        SubscribeRequest, Subscriber, Subscription, TokenUsage, UiSupport,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -391,6 +394,8 @@ mod tests {
     const ROOT_INPUT: u64 = 1_000;
     const CHILD_INPUT: u64 = 300;
     const FINAL_INPUT: u64 = 1_500;
+    const ITEM: &str = "q-1";
+    const OTHER_ITEM: &str = "q-2";
 
     fn fold(events: &[Sequenced]) -> SessionView {
         let mut view = SessionView::default();
@@ -451,6 +456,7 @@ mod tests {
             totals,
             context_size: None,
             context_window: CONTEXT_WINDOW,
+            stop_reason: None,
         }
     }
 
@@ -509,6 +515,34 @@ mod tests {
             },
         ));
         assert_eq!(view.root.totals, spent(FINAL_INPUT));
+    }
+
+    fn queued(id: &str) -> QueueItem {
+        QueueItem {
+            id: QueueItemId(id.into()),
+            by: None,
+            work: QueuedWork::Compact { instructions: None },
+        }
+    }
+
+    #[test]
+    fn a_dropped_item_leaves_the_queue() {
+        let view = fold(&[
+            at(
+                None,
+                SessionEvent::Queue {
+                    items: vec![queued(ITEM), queued(OTHER_ITEM)],
+                },
+            ),
+            at(
+                None,
+                SessionEvent::ItemDropped {
+                    item: QueueItemId(ITEM.into()),
+                    reason: DropReason::Removed,
+                },
+            ),
+        ]);
+        assert_eq!(view.queue, [queued(OTHER_ITEM)]);
     }
 
     fn committed_id(event: &Sequenced) -> Option<&MessageId> {
@@ -605,6 +639,7 @@ mod tests {
         SessionInfo {
             id: SessionId(SESSION.into()),
             cwd: PathBuf::from(CWD),
+            history_cwd: None,
             host: HostInfo::default(),
         }
     }
@@ -619,6 +654,7 @@ mod tests {
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),
+                    kind: ClientKind::Tui,
                 },
             },
             resume,

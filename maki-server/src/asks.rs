@@ -513,7 +513,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use maki_protocol::{ClientInfo, SessionId, UiSupport};
+    use maki_protocol::{ClientInfo, ClientKind, SessionId, UiSupport};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -564,6 +564,7 @@ mod tests {
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),
+                kind: ClientKind::Tui,
             },
         }
     }

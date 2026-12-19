@@ -4,6 +4,5 @@
 pub mod commands;
 pub mod mcp;
 pub mod models;
-pub mod plan;
 pub mod question;
 pub mod trust;

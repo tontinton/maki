@@ -244,7 +244,7 @@ exit code: Some(0)
       "used": 120,
       "size": 200000,
       "cost": {
-        "amount": 0.00243,
+        "amount": 0.00285,
         "currency": "USD"
       }
     }
@@ -544,8 +544,8 @@ exit code: Some(0)
     "t": "meta",
     "title": "Rewrite notes.txt in my home",
     "token_usage": {
-      "input_tokens": 360,
-      "output_tokens": 90,
+      "input_tokens": 480,
+      "output_tokens": 94,
       "cache_creation_input_tokens": 0,
       "cache_read_input_tokens": 0
     },

@@ -1,6 +1,6 @@
-//! Slash commands. A frontend offers what the session advertises and sends a
-//! pick back as plain prompt text, so the names here are exactly what the TUI
-//! palette accepts after the `/`.
+//! Slash commands. The host advertises them as `Commands`, a frontend sends
+//! a pick back as plain prompt text, and the host expands it, so the names
+//! here are exactly what the TUI palette accepts after the `/`.
 
 use std::fmt;
 use std::iter;
@@ -22,6 +22,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tracing::warn;
 
 const COMPACT_HINT: &str = "optional guidance";
+const COMMAND_GONE: &str = "the session no longer offers the command";
 const CUSTOM_ARGS_HINT: &str = "arguments";
 
 #[derive(Debug, PartialEq)]
@@ -29,6 +30,18 @@ enum Invocation {
     Compact { instructions: Option<String> },
     Prompt { message: String },
     McpPrompt(McpPromptRef),
+}
+
+/// What a prompt's leading command makes of it in the queue.
+#[derive(Debug, PartialEq)]
+pub enum Queued {
+    /// `/compact`, with its guidance.
+    Compact(Option<String>),
+    /// Another command, by the name it was typed with. It expands in
+    /// [`SessionCommands::input`] when it runs, if it is still offered then.
+    Command(String),
+    /// Text for the model.
+    Prompt,
 }
 
 /// Which of a prompt's content rides its message.
@@ -91,13 +104,31 @@ impl SessionCommands {
         })
     }
 
+    /// How a prompt whose text is `text` queues. `Err` is the usage line of a
+    /// known command that cannot run as typed.
+    pub fn queued(&self, text: &str) -> Result<Queued, String> {
+        let snapshot = self.prompts.load_full();
+        Ok(match parse(text, &self.custom, &snapshot.prompts)? {
+            None => Queued::Prompt,
+            Some(Invocation::Compact { instructions }) => Queued::Compact(instructions),
+            Some(Invocation::Prompt { .. } | Invocation::McpPrompt(_)) => Queued::Command(
+                split(text)
+                    .map(|(name, _)| name.to_owned())
+                    .unwrap_or_default(),
+            ),
+        })
+    }
+
     /// What a prompt whose first text is `command_line` hands the session.
+    /// `command` is the name it queued as a command under, if it did.
     /// `content` reads the prompt's text and images. A compaction reads none.
-    /// `Err` is a usage message for a command that cannot run: the frontend
-    /// shows it, ends the prompt, and adds nothing to the history.
+    /// `Err` is a usage message for a command that cannot run, or one that
+    /// is no longer offered: the frontend shows it, ends the prompt, and
+    /// adds nothing to the history.
     pub fn input(
         &self,
         command_line: &str,
+        command: Option<&str>,
         content: impl FnOnce(Attached) -> (String, Vec<ImageSource>),
         mode: &AgentMode,
         defaults: SessionDefaults,
@@ -120,7 +151,10 @@ impl SessionCommands {
             SessionInput::Prompt(input)
         };
         let input = match parse(command_line, &self.custom, &snapshot.prompts)? {
-            None => prompt_input("", content(Attached::All), None),
+            None => match command {
+                Some(name) => return Err(format!("{COMMAND_GONE}: {COMMAND_PREFIX}{name}")),
+                None => prompt_input("", content(Attached::All), None),
+            },
             Some(Invocation::Compact { instructions }) => SessionInput::Compact(instructions),
             Some(Invocation::Prompt { message }) => {
                 prompt_input(&message, content(Attached::AfterCommand), None)
@@ -258,12 +292,9 @@ fn parse(
     custom: &[CustomCommand],
     prompts: &[McpPromptInfo],
 ) -> Result<Option<Invocation>, String> {
-    let Some(line) = text.trim().strip_prefix(COMMAND_PREFIX) else {
+    let Some((name, args)) = split(text) else {
         return Ok(None);
     };
-    let (name, args) = line
-        .split_once(char::is_whitespace)
-        .map_or((line, ""), |(name, args)| (name, args.trim()));
     let Some(command) = commands(custom, prompts).find(|command| command.is_named(name)) else {
         return Ok(None);
     };
@@ -279,6 +310,15 @@ fn parse(
         },
         Command::Prompt(PromptCommand::Mcp(prompt)) => Invocation::McpPrompt(prompt.resolve(args)?),
     }))
+}
+
+/// The name and trimmed arguments of a line that leads with a `/`.
+fn split(text: &str) -> Option<(&str, &str)> {
+    let line = text.trim().strip_prefix(COMMAND_PREFIX)?;
+    Some(
+        line.split_once(char::is_whitespace)
+            .map_or((line, ""), |(name, args)| (name, args.trim())),
+    )
 }
 
 #[cfg(test)]
@@ -507,6 +547,46 @@ mod tests {
             run(&format!("/{GREET}")).unwrap_err(),
             format!("{USAGE_PREFIX} /{GREET} <{NAME_ARG}>")
         );
+    }
+
+    fn session_commands(custom: Vec<CustomCommand>) -> SessionCommands {
+        SessionCommands::new(Arc::from(custom), McpSnapshotReader::empty())
+    }
+
+    fn input_of(
+        commands: &SessionCommands,
+        text: &str,
+        command: Option<&str>,
+    ) -> Result<SessionInput, String> {
+        commands.input(
+            text,
+            command,
+            |_| (text.to_owned(), Vec::new()),
+            &AgentMode::Build,
+            SessionDefaults::default(),
+            InputSource::Headless,
+        )
+    }
+
+    #[test_case("/user:fix", Queued::Command(USER_FIX.into()) ; "command_by_its_typed_name")]
+    #[test_case("/compact", Queued::Compact(None) ; "compact")]
+    #[test_case("/usr/bin is broken", Queued::Prompt ; "plain_text")]
+    fn queues_as(text: &str, expected: Queued) {
+        assert_eq!(session_commands(sample_custom()).queued(text), Ok(expected));
+    }
+
+    /// Text queued as a command whose command left before its turn fails,
+    /// rather than reaching the model as the bare command line. Text that
+    /// never was a command still goes to the model.
+    #[test_case(Some(USER_FIX), false ; "command_gone")]
+    #[test_case(None, true ; "never_a_command")]
+    fn input_once_the_command_is_gone(command: Option<&str>, runs: bool) {
+        let gone = session_commands(Vec::new());
+        let input = input_of(&gone, &format!("/{USER_FIX}"), command);
+        assert_eq!(input.is_ok(), runs);
+        if let Err(message) = input {
+            assert!(message.starts_with(COMMAND_GONE), "{message}");
+        }
     }
 
     #[test_case("/usr/bin is broken" ; "absolute_path")]

@@ -20,12 +20,12 @@ pub fn session_project_config(
         // Nobody is asked here, so policy is the only yes a cwd with no
         // stored decision can get. Recorded like any other yes so `maki trust
         // list` shows what this server trusted on the client's behalf.
-        info!(%pattern, cwd = %cwd.display(), "ACP folder trusted by trust.paths policy");
+        info!(%pattern, cwd = %cwd.display(), "folder trusted by trust.paths policy");
         decision = project::apply_answer(storage, decision, TrustAnswer::Trust);
     }
     // Nobody saw a card, so the log is the only place the restriction shows.
     for warning in decision.notices() {
-        warn!(%warning, "ACP project configuration trust warning");
+        warn!(%warning, "project configuration trust warning");
     }
     decision.project_config
 }

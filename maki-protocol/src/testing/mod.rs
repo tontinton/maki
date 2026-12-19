@@ -271,8 +271,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        AskKinds, Attendance, ClientInfo, HostInfo, PromptInput, RunCause, RunId, Subscriber,
-        UiSupport,
+        AskKinds, Attendance, ClientInfo, ClientKind, HostInfo, PromptInput, RunCause, RunId,
+        Subscriber, UiSupport,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -288,6 +288,7 @@ mod tests {
         SessionInfo {
             id: SessionId(SESSION.into()),
             cwd: PathBuf::from(CWD),
+            history_cwd: None,
             host: HostInfo::default(),
         }
     }
@@ -326,6 +327,7 @@ mod tests {
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),
+                    kind: ClientKind::Tui,
                 },
             },
             resume,

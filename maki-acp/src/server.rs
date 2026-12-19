@@ -24,7 +24,9 @@ use maki_agent::mcp::McpHandle;
 use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::session::{Resumed, StoredSession};
-use maki_agent::tools::ToolRegistry;
+use maki_agent::tools::{
+    LocalTool, LocalTools, QUESTION_TOOL_NAME, ToolAudience, ToolRegistry, local_tool,
+};
 use maki_agent::types::AgentEvent;
 use maki_agent::{
     AgentMode, CancelToken, CostTally, Envelope, HostPrompt, ImageMediaType, ImageSource,
@@ -32,12 +34,13 @@ use maki_agent::{
 };
 use maki_config::project::TrustMode;
 use maki_config::{ModelPolicy, ProjectConfig};
-use maki_protocol::{AskAnswer, Attendance, BackgroundMode, ExcludedTools, Policy, Question};
+use maki_protocol::{
+    AskAnswer, Attendance, BackgroundMode, ExcludedTools, Policy, Question, QuestionMode,
+};
 use maki_providers::model::Model;
 use maki_providers::settle_session;
 use maki_server::services::commands::{Attached, SessionCommands};
 use maki_server::services::models::{self, ModelCatalog};
-use maki_server::services::question::{QuestionAsker, QuestionLink, QuestionScope};
 use maki_server::services::{mcp, question, trust};
 use maki_server::{RuntimeEvents, RuntimeParams, SessionRuntime};
 use maki_storage::StateDir;
@@ -67,6 +70,8 @@ const RESTORED_FAST: bool = false;
 const SESSION_BUSY_CODE: i32 = -32000;
 const CWD_UNUSABLE: &str = "session cwd is not a usable folder";
 const CONNECTION_CLOSED: &str = "connection closed";
+const NO_SESSION: &str = "no session";
+const NO_ANSWER_CHANNEL: &str = "no answer channel";
 
 /// Ids come from here and are never reused, so a late answer for a closed
 /// session cannot match a request of the session that replaced it.
@@ -654,7 +659,7 @@ async fn start_session(
 ) -> SessionId {
     let pending = PendingState::default();
     let commands = SessionCommands::discover(settings.commands, cwd.clone(), mcp.as_ref()).await;
-    let (questions, local_tools) = question::tools(srv.client_elicits_form.then(|| ElicitAsker {
+    let (questions, local_tools) = question_tools(srv.client_elicits_form.then(|| ElicitAsker {
         out_tx: srv.out_tx.downgrade(),
         pending: Arc::clone(&pending),
     }));
@@ -770,9 +775,8 @@ struct ElicitLink {
     pending: PendingState,
 }
 
-impl QuestionAsker for ElicitAsker {
-    type Link = ElicitLink;
-
+impl ElicitAsker {
+    /// Holds the client for one question.
     fn link(&self) -> Result<ElicitLink, String> {
         let out_tx = self.out_tx.upgrade().ok_or(CONNECTION_CLOSED)?;
         Ok(ElicitLink {
@@ -782,25 +786,15 @@ impl QuestionAsker for ElicitAsker {
     }
 }
 
-impl QuestionLink for ElicitLink {
-    type Ticket = i64;
-
-    fn ask(&self, scope: &QuestionScope, questions: &[Question]) -> i64 {
-        let request = elicitation::form_request(
-            &scope.session.to_string(),
-            scope.tool_call.clone(),
-            questions,
-        );
+impl ElicitLink {
+    fn ask(&self, session: &SessionRef, tool_call: Option<String>, questions: &[Question]) -> i64 {
+        let request = elicitation::form_request(&session.to_string(), tool_call, questions);
         let request = AgentRequest::CreateElicitationRequest(request);
         ask_client(&self.out_tx, &self.pending, Ask::Elicitation, request)
     }
 
     fn withdraw(&self, id: i64) {
         self.pending.lock().unwrap().asks.remove(&id);
-    }
-
-    fn read_answer(&self, raw: &str, questions: &[Question]) -> AskAnswer {
-        elicitation::answer(raw, questions.len())
     }
 }
 
@@ -997,6 +991,7 @@ fn handle_prompt(
     };
     let input = match session.commands.input(
         command_line,
+        None,
         content,
         &session.current_mode,
         srv.stack.defaults,
@@ -1418,6 +1413,51 @@ fn json_str(e: &impl Display) -> Value {
 
 fn internal_error(e: &impl Display) -> AcpError {
     AcpError::internal_error().data(json_str(e))
+}
+
+/// Without an asker the tool would spin forever, so it is left out and the
+/// model asks in plain text.
+fn question_tools(asker: Option<ElicitAsker>) -> (QuestionMode, LocalTools) {
+    match asker {
+        Some(asker) => {
+            let tools = HashMap::from([(QUESTION_TOOL_NAME.to_owned(), question_tool(asker))]);
+            (QuestionMode::Ask, Arc::new(tools))
+        }
+        None => (QuestionMode::Excluded, LocalTools::default()),
+    }
+}
+
+/// Blocks the tool call until the form comes back. Serializes on the same
+/// answer channel as main-agent permissions.
+fn question_tool(asker: ElicitAsker) -> LocalTool {
+    // The audience the Lua `question` tool has: shadowing a tool must not
+    // widen who may call it.
+    local_tool(ToolAudience::MAIN, move |input, ctx| {
+        let asker = asker.clone();
+        Box::pin(async move {
+            let session = ctx.session_id.clone().ok_or(NO_SESSION)?;
+            // A batch or code_execution child runs with an empty id, and a
+            // form naming a call the user never saw is rejected or dropped.
+            let tool_call = ctx.tool_use_id.filter(|id| !id.is_empty());
+            let link = asker.link()?;
+            let questions = question::parse_questions(&input)?;
+            let rx = ctx.user_response_rx.as_ref().ok_or(NO_ANSWER_CHANNEL)?;
+
+            let mut guard = rx.lock().await;
+            let ticket = link.ask(&session, tool_call, &questions);
+            let response = ctx.cancel.race(guard.recv()).await;
+            // Withdrawn while still holding the channel, so a stale ask cannot
+            // clobber whatever ask comes next.
+            link.withdraw(ticket);
+            drop(guard);
+
+            let answer = match response {
+                Ok(Some(raw)) => elicitation::answer(&raw, questions.len()),
+                _ => AskAnswer::Dismissed,
+            };
+            Ok(question::format_answer(&questions, &answer))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1845,6 +1885,7 @@ mod tests {
             subsidised_list_cost: None,
             context_size: None,
             context_window: CONTEXT_WINDOW,
+            stop_reason: None,
         })
     }
 

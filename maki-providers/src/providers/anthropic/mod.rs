@@ -1104,15 +1104,17 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test_case(
-        r#"{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}"# ;
+        r#"{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}"#,
+        None ;
         "zeros_in_message_start"
     )]
     #[test_case(
-        r#"{"input_tokens":42,"cache_creation_input_tokens":5,"cache_read_input_tokens":8}"# ;
+        r#"{"input_tokens":42,"cache_creation_input_tokens":5,"cache_read_input_tokens":8}"#,
+        Some(ProviderEvent::PromptUsage { input: 42, cache_creation: 5, cache_read: 8 }) ;
         "same_counts_in_message_start"
     )]
     #[tokio::test]
-    async fn parse_sse_usage_in_message_delta(start_usage: &str) {
+    async fn parse_sse_usage_in_message_delta(start_usage: &str, reported: Option<ProviderEvent>) {
         let sse_data = format!(
             "event: message_start\n\
 data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{start_usage}}}}}\n\
@@ -1124,7 +1126,7 @@ event: message_stop\n\
 data: {{\"type\":\"message_stop\"}}\n"
         );
 
-        let (tx, _rx) = unbounded_channel();
+        let (tx, mut rx) = unbounded_channel();
         let resp = parse_sse(sse_body(sse_data), &tx, ThinkingDisplay::Summarized)
             .await
             .unwrap();
@@ -1139,6 +1141,7 @@ data: {{\"type\":\"message_stop\"}}\n"
                 cost: None,
             }
         );
+        assert_eq!(rx.try_recv().ok(), reported);
     }
 
     const COPILOT_NANO_AIU: u64 = 380_000;

@@ -11,7 +11,7 @@ use strum::VariantNames;
 use thiserror::Error;
 
 use crate::ask::AskKinds;
-use crate::command::{Command, Cursor};
+use crate::command::{Command, Cursor, Mode};
 use crate::event::Sequenced;
 use crate::ids::{CommandKey, LogEpoch, QueueItemId, Seq, SessionId, SubscriptionId};
 use crate::open_enum::open_enum;
@@ -62,26 +62,105 @@ pub trait SessionApi: Send + Sync {
 }
 
 /// The policy holds for the whole frame this open starts, so a client that
-/// attaches later never changes the tool set (decision 6).
+/// attaches later never changes the tool set (decision 6). The same goes for
+/// `config` and `mcp_servers`: a `Resume` of a session live in this host
+/// returns it as it runs and ignores the rest of the request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum OpenSession {
     New {
+        /// Proposed by the client, like `--session-id`. One a session
+        /// already has is rejected with `RejectCode::SessionExists`. `None`
+        /// lets the host mint one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<SessionId>,
         cwd: PathBuf,
         policy: Policy,
+        #[serde(default)]
+        config: StartConfig,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mcp_servers: Vec<McpServerConfig>,
     },
     Resume {
         id: SessionId,
+        /// Where the session runs now, like `maki -r X` from another folder.
+        /// `None` runs it where it ran last. Its earlier tool inputs still
+        /// resolve against that folder, see `SessionInfo::history_cwd`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
         policy: Policy,
+        #[serde(default)]
+        config: StartConfig,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mcp_servers: Vec<McpServerConfig>,
     },
     Fork {
         id: SessionId,
         at: Cursor,
         policy: Policy,
+        #[serde(default)]
+        config: StartConfig,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mcp_servers: Vec<McpServerConfig>,
     },
     #[serde(skip)]
     Unknown(Value),
+}
+
+/// What a session starts with, as `ConfigChange` would set it. Each `None`
+/// keeps what the host's setup picks. A value the host refuses fails the
+/// open with the code the `ConfigChange` would get.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartConfig {
+    /// `provider/model`, checked against the host's model policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    /// Spelled as `ConfigChange::Thinking` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
+    /// The session toggle, never a saved rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yolo: Option<bool>,
+}
+
+/// An MCP server the client brings to one session, as ACP `session/new`
+/// carries it. It runs beside the project's own servers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum McpServerConfig {
+    Stdio {
+        name: String,
+        command: PathBuf,
+        args: Vec<String>,
+        env: Vec<NameValue>,
+    },
+    Http {
+        name: String,
+        url: String,
+        headers: Vec<NameValue>,
+    },
+    Sse {
+        name: String,
+        url: String,
+        headers: Vec<NameValue>,
+    },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+/// An environment variable or a header. A list of them keeps order and
+/// repeats, as HTTP headers may.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NameValue {
+    pub name: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,7 +199,12 @@ pub struct Subscription {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: SessionId,
+    /// Where the session runs.
     pub cwd: PathBuf,
+    /// The folder a stored session recorded, when it is absolute. Tool
+    /// inputs of its earlier turns resolve against it, not `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_cwd: Option<PathBuf>,
     pub host: HostInfo,
 }
 
@@ -200,7 +284,8 @@ pub struct SessionSummary {
     pub id: SessionId,
     pub cwd: PathBuf,
     pub title: Option<String>,
-    /// Epoch milliseconds.
+    /// Epoch milliseconds: a live session's last event, a stored one's last
+    /// save.
     pub updated_at: Option<u64>,
     /// `None` when no host has the session open.
     pub state: Option<LiveState>,
@@ -308,8 +393,17 @@ pub enum RejectCode {
     ItemNotQueued,
     /// `Command::Background` on a call that cannot move now.
     NotMovable,
-    /// `ConfigChange::Model` named a model the host cannot run.
+    /// `ConfigChange::Model` named a model the host cannot run, or one its
+    /// model policy does not allow.
     UnknownModel,
+    /// `OpenSession::New` proposed an id a session already has.
+    SessionExists,
+    /// A value the host cannot read, like a malformed session id or a
+    /// `thinking` it cannot parse.
+    InvalidValue,
+    /// A prompt led by a slash command that cannot run as typed, like an MCP
+    /// prompt missing a required argument. `message` is its usage line.
+    CommandUsage,
     #[serde(skip)]
     Unknown(Value),
 }
@@ -338,8 +432,26 @@ pub enum Attendance {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientInfo {
+    /// The client's own, like an ACP client's `clientInfo`.
     pub name: String,
     pub version: String,
+    pub kind: ClientKind,
+}
+
+/// The maki frontend a client speaks through. Plugins read where a prompt
+/// came from by it, since `ClientInfo::name` names the client behind it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ClientKind {
+    Tui,
+    Acp,
+    /// `maki -p`.
+    Print,
+    /// The Claude Agent SDK's stream-json.
+    Sdk,
+    #[serde(skip)]
+    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -384,6 +496,8 @@ pub struct ExcludedTools(pub Vec<String>);
 
 open_enum!(
     OpenSession,
+    McpServerConfig,
+    ClientKind,
     LiveState,
     CommandAck,
     ApiError,

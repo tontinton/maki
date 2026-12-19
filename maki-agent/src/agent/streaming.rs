@@ -1,10 +1,11 @@
+use std::slice::from_ref;
 use std::time::{Duration, Instant};
 
 use maki_providers::provider::Provider;
 use maki_providers::retry::{RetryPolicy, RetryState};
 use maki_providers::{
-    ContentBlock, ContextGauge, Message, Model, Overflow, ProviderEvent, RequestOptions,
-    StreamResponse, estimate_prompt_tokens,
+    ContentBlock, ContextGauge, Message, Model, Overflow, ProviderEvent, RequestOptions, Role,
+    StreamResponse, TokenUsage, estimate_message_tokens, estimate_prompt_tokens,
 };
 use maki_storage::id::SessionRef;
 use serde_json::Value;
@@ -45,23 +46,79 @@ fn canonicalize_tool_names(message: &mut Message) {
     }
 }
 
-/// Returns the text the attempt streamed, or `None` when the server sent
-/// nothing back at all. A call announces itself only where it `runs_tools`:
-/// a fork lists the session's tools only to share its prompt cache.
+/// What an attempt streamed back before it ended, as the user saw it.
+#[derive(Debug, Default)]
+pub(crate) struct Streamed {
+    pub text: String,
+    pub thinking: String,
+    /// The prompt's counts, when the server reported them as it began.
+    pub prompt_usage: Option<TokenUsage>,
+}
+
+impl Streamed {
+    /// The reply as it streamed, unsigned: fit to report, not to send back.
+    pub fn into_message(self) -> Message {
+        let thinking = (!self.thinking.is_empty()).then(|| ContentBlock::Thinking {
+            thinking: self.thinking,
+            signature: None,
+            reasoning_id: None,
+            progress_update: false,
+        });
+        let text = (!self.text.is_empty()).then(|| ContentBlock::Text { text: self.text });
+        Message {
+            role: Role::Assistant,
+            content: thinking.into_iter().chain(text).collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// A reply cut mid-stream. The server had begun to answer, so it billed the
+/// prompt, but the cut stream never brings the provider's final count.
+#[derive(Debug)]
+pub(crate) struct CutReply {
+    estimated_prompt: u32,
+    pub streamed: Streamed,
+}
+
+impl CutReply {
+    /// The reply as it streamed, and what it was billed: the prompt as the
+    /// server counted it when it began, or failing that the estimate,
+    /// uncached, plus an estimate of what streamed back.
+    pub fn into_turn(self) -> (Message, TokenUsage) {
+        let prompt = self.streamed.prompt_usage.unwrap_or(TokenUsage {
+            input: self.estimated_prompt.into(),
+            ..TokenUsage::default()
+        });
+        let message = self.streamed.into_message();
+        let usage = TokenUsage {
+            output: estimate_message_tokens(from_ref(&message)).into(),
+            ..prompt
+        };
+        (message, usage)
+    }
+}
+
+/// Returns what the attempt streamed, or `None` when the server sent nothing
+/// back at all. A call announces itself only where it `runs_tools`: a fork
+/// lists the session's tools only to share its prompt cache.
 async fn forward_provider_events(
     mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
     runs_tools: bool,
-) -> Option<String> {
-    let mut streamed: Option<String> = None;
+) -> Option<Streamed> {
+    let mut streamed: Option<Streamed> = None;
     while let Some(pe) = prx.recv().await {
         let reply = streamed.get_or_insert_default();
         let ae = match pe {
             ProviderEvent::TextDelta { text } => {
-                reply.push_str(&text);
+                reply.text.push_str(&text);
                 AgentEvent::TextDelta { text }
             }
-            ProviderEvent::ThinkingDelta { text } => AgentEvent::ThinkingDelta { text },
+            ProviderEvent::ThinkingDelta { text } => {
+                reply.thinking.push_str(&text);
+                AgentEvent::ThinkingDelta { text }
+            }
             ProviderEvent::ProgressUpdate { text } => AgentEvent::ProgressUpdate { text },
             ProviderEvent::ToolUseStart { .. } if !runs_tools => continue,
             ProviderEvent::ToolUseStart { id, name } => AgentEvent::ToolPending {
@@ -77,6 +134,19 @@ async fn forward_provider_events(
                 total,
                 cache,
             },
+            ProviderEvent::PromptUsage {
+                input,
+                cache_creation,
+                cache_read,
+            } => {
+                reply.prompt_usage = Some(TokenUsage {
+                    input,
+                    cache_creation,
+                    cache_read,
+                    ..TokenUsage::default()
+                });
+                continue;
+            }
         };
         if event_tx.send(ae).is_err() {
             break;
@@ -85,14 +155,14 @@ async fn forward_provider_events(
     streamed
 }
 
-/// Cancelling mid-stream carries the text the user still sees on screen,
-/// so the caller can keep it in history. A cancel during the retry backoff
-/// carries nothing: the `Retry` event already made the view drop the failed
+/// Cancelling mid-stream carries what the user still sees on screen, so the
+/// caller can report and keep it. A cancel during the retry backoff carries
+/// nothing: the `Retry` event already made the view drop the failed
 /// attempt's text (`stream_reset`), and history must agree with the view.
 #[derive(Debug)]
 pub(crate) enum StreamError {
     Cancelled {
-        streamed: String,
+        cut: Option<CutReply>,
     },
     /// The server turned the body down before sending anything back. Only
     /// then can the body be the cause. An error frame after the reply began
@@ -271,9 +341,7 @@ pub(crate) async fn stream_with_retry(
     let adapted = cancel
         .race(maki_providers::adapt_images_for_model(model, messages))
         .await
-        .map_err(|_| StreamError::Cancelled {
-            streamed: String::new(),
-        })?;
+        .map_err(|_| StreamError::Cancelled { cut: None })?;
     let messages = &*adapted;
     let mut retry = RetryState::new(retry, provider.keys().map_or(1, |keys| keys.key_count()));
     loop {
@@ -314,7 +382,10 @@ pub(crate) async fn stream_with_retry(
             }
             Err(AgentError::Cancelled) => {
                 return Err(StreamError::Cancelled {
-                    streamed: streamed.unwrap_or_default(),
+                    cut: streamed.map(|streamed| CutReply {
+                        estimated_prompt: prompt,
+                        streamed,
+                    }),
                 });
             }
             Err(e) => {
@@ -451,7 +522,7 @@ mod tests {
     use std::sync::Mutex;
 
     use maki_providers::{
-        Effort, KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Role, ThinkingConfig, TokenUsage,
+        Effort, KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Role, ThinkingConfig,
     };
     use serde_json::json;
     use test_case::test_case;

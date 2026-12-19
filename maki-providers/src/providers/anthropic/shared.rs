@@ -472,6 +472,11 @@ impl EventParser {
                 if let Ok(ev) = serde_json::from_str::<MessageStartEvent>(data) {
                     if let Some(u) = ev.message.usage {
                         self.usage = TokenUsage::from(u);
+                        // Gateways that send zeros here count at the end, so
+                        // nothing is reported for them yet.
+                        if let Some(reported) = ProviderEvent::prompt_usage(&self.usage) {
+                            event_tx.send(reported)?;
+                        }
                     }
                     if let Some(t) = ev.message.input_transformations {
                         self.input_transformations = t;

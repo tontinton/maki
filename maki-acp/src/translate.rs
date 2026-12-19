@@ -907,6 +907,7 @@ mod tests {
             subsidised_list_cost: None,
             context_size,
             context_window,
+            stop_reason: None,
         }
     }
 

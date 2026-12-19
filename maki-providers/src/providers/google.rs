@@ -587,6 +587,7 @@ async fn parse_sse(
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
+    let mut prompt_reported = false;
 
     while let Some(event) = events.try_next().await? {
         let Some(data) = event.data else {
@@ -610,6 +611,12 @@ async fn parse_sse(
             usage.output = meta
                 .candidates_token_count
                 .saturating_add(meta.thoughts_token_count);
+            // Every chunk repeats the prompt count, and a turn cut by cancel
+            // bills the first one it saw instead of an estimate.
+            if !prompt_reported && let Some(reported) = ProviderEvent::prompt_usage(&usage) {
+                prompt_reported = true;
+                let _ = event_tx.send(reported);
+            }
         }
 
         let Some(candidates) = chunk.candidates else {

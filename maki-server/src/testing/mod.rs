@@ -6,24 +6,26 @@ mod provider;
 mod suite;
 mod tools;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use maki_agent::headless::{Connector, SessionSetup};
-use maki_agent::session::Resumed;
 use maki_agent::tools::{LocalTools, ToolRegistry};
 use maki_agent::{AgentConfig, CancelToken, HostPrompt, PermissionsConfig, SessionDefaults};
+use maki_config::ModelPolicy;
 use maki_config::project::{self, TrustMode};
 use maki_protocol::ApiError;
 use maki_providers::Timeouts;
 use maki_storage::StateDir;
-use maki_storage::sessions::SessionClaim;
 
 pub use provider::{ScriptedProvider, Turn};
 pub use suite::{Case, guarded_call};
 
-use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory};
+use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest};
+
+/// The one model spec the scripted policy refuses.
+pub const EXCLUDED_MODEL: &str = "scripted/excluded-model";
+const INVALID_POLICY: &str = "the scripted model policy compiles";
 
 /// A host whose sessions run on `provider` and the suite's tools, keeping
 /// their files in `storage`.
@@ -39,29 +41,35 @@ pub fn local_host(
 }
 
 /// Every session on the scripted model with default config, trusted for
-/// the session only.
+/// the session only. Its model policy refuses [`EXCLUDED_MODEL`].
 pub struct ScriptedStack {
     provider: ScriptedProvider,
     registry: Arc<ToolRegistry>,
+    model_policy: Arc<ModelPolicy>,
 }
 
 impl ScriptedStack {
     pub fn new(provider: ScriptedProvider) -> Self {
+        let policy = ModelPolicy::new(&[], &[EXCLUDED_MODEL.into()]).expect(INVALID_POLICY);
         Self {
             provider,
             registry: tools::registry(),
+            model_policy: Arc::new(policy),
         }
     }
 }
 
 #[async_trait]
 impl SessionFactory for ScriptedStack {
-    async fn setup(
-        &self,
-        cwd: &Path,
-        resumed: Resumed,
-        claim: SessionClaim,
-    ) -> Result<SessionSetup, ApiError> {
+    async fn setup(&self, request: SetupRequest) -> Result<SessionSetup, ApiError> {
+        let SetupRequest {
+            cwd,
+            resumed,
+            claim,
+            mcp_servers: _,
+        } = request;
+        let project_config =
+            project::resolve_noninteractive(&cwd, TrustMode::Session).project_config;
         Ok(SessionSetup {
             model: ScriptedProvider::model(),
             registry: Arc::clone(&self.registry),
@@ -70,18 +78,22 @@ impl SessionFactory for ScriptedStack {
             timeouts: Timeouts::default(),
             prompt_slots: Arc::default(),
             mcp_handle: None,
-            initial_wd: cwd.to_path_buf(),
+            initial_wd: cwd,
             resumed,
             claim,
             yolo: false,
             host_prompt: HostPrompt::default(),
             defaults: SessionDefaults::default(),
-            model_policy: Arc::default(),
+            model_policy: Arc::clone(&self.model_policy),
             plugin_rules: Arc::default(),
-            project_config: project::resolve_noninteractive(cwd, TrustMode::Session).project_config,
+            project_config,
             local_tools: LocalTools::default(),
             stop: CancelToken::none(),
         })
+    }
+
+    fn model_policy(&self) -> Arc<ModelPolicy> {
+        Arc::clone(&self.model_policy)
     }
 
     fn connector(&self) -> Option<Arc<dyn Connector>> {

@@ -1081,6 +1081,26 @@ pub enum ProviderEvent {
         total: u32,
         cache: u32,
     },
+    /// The prompt's counts as the server reported them when its reply began,
+    /// with the same meaning as the fields of [`TokenUsage`]. Only a provider
+    /// that counts the prompt up front sends it (Anthropic's `message_start`),
+    /// and only when the counts are real. `StreamResponse::usage` still has
+    /// the last word, but a stream that never ends has nothing else.
+    PromptUsage {
+        input: u64,
+        cache_creation: u64,
+        cache_read: u64,
+    },
+}
+
+impl ProviderEvent {
+    pub fn prompt_usage(usage: &TokenUsage) -> Option<Self> {
+        (usage.total_input() > 0).then_some(Self::PromptUsage {
+            input: usage.input,
+            cache_creation: usage.cache_creation,
+            cache_read: usage.cache_read,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display, IntoStaticStr)]

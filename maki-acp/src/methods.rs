@@ -6,7 +6,8 @@ use agent_client_protocol_schema::v1::{
     SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
 };
 use maki_agent::AgentMode;
-use maki_server::services::plan;
+use maki_storage::StateDir;
+use maki_storage::plans::new_plan_path;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -68,7 +69,10 @@ pub fn model_config_option(current: &str, specs: &[String]) -> SessionConfigOpti
 pub fn mode_id_to_agent_mode(mode_id: &str) -> Option<AgentMode> {
     match mode_id {
         MODE_BUILD => Some(AgentMode::Build),
-        MODE_PLAN => plan::plan_mode(),
+        MODE_PLAN => StateDir::resolve()
+            .ok()
+            .and_then(|storage| new_plan_path(&storage).ok())
+            .map(AgentMode::Plan),
         _ => None,
     }
 }

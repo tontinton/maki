@@ -2,8 +2,7 @@
 //! `SessionEvent`s in `Projection::agent` or is dropped there with its
 //! reason. The projection mints the host's ids through the source it was
 //! given, and reads no clock and does no I/O: what the agent never says (the
-//! queue items a run runs, a subagent's end) the host feeds in as an
-//! [`Input`] of its own.
+//! queue items a run runs) the host feeds in as an [`Input`] of its own.
 //! The transcript comes from the history's own report of each change, so it
 //! is exactly what the agent keeps.
 
@@ -46,11 +45,6 @@ pub enum Input<'a> {
     /// `RunStarted`, and ahead of an error that ended the work before its run
     /// started, so that work still gets its one run.
     Started { cause: RunCause },
-    /// A subagent's session ended, as [`subagent_end`] reads its control.
-    SubagentEnded {
-        parent_tool_call: &'a str,
-        end: SubagentEnd,
-    },
 }
 
 /// The subagent stamp of an envelope. It holds live handles, so the
@@ -62,11 +56,12 @@ pub struct Child<'a> {
     pub started_at: u64,
 }
 
-/// How a subagent's session ended, `None` while it runs. A failure after a
-/// stop or cancel is how the stop reached it, so it reads as cancelled. A
-/// close with no report reads as done.
-pub fn subagent_end(control: &SessionControl) -> Option<SubagentEnd> {
-    let ended = control.ended()?;
+/// How a subagent's session ended, read once its stream closed. A failure
+/// after a stop or cancel is how the stop reached it, so it reads as
+/// cancelled. A close with no report, or with no end written down, reads as
+/// done.
+fn subagent_end(control: &SessionControl) -> SubagentEnd {
+    let ended = control.ended().unwrap_or(ControlEnd::Closed);
     let stopped = matches!(ended, ControlEnd::Stopped(_) | ControlEnd::Cancelled);
     let (status, summary) = match control.result() {
         Some(Ok(answer)) => (SubagentStatus::Done, Some(answer)),
@@ -75,7 +70,7 @@ pub fn subagent_end(control: &SessionControl) -> Option<SubagentEnd> {
         None if ended == ControlEnd::Closed => (SubagentStatus::Done, None),
         None => (SubagentStatus::Cancelled, Some(ended.to_string())),
     };
-    Some(SubagentEnd { status, summary })
+    SubagentEnd { status, summary }
 }
 
 /// A projected event and the subagent session it belongs to. The host's log
@@ -216,6 +211,13 @@ impl<M: FnMut() -> String> Projection<M> {
             .map(|subagent| &subagent.announced.origin)
     }
 
+    /// Adds spend from before this open that was priced only now to the
+    /// root's totals, and returns them.
+    pub fn settle(&mut self, priced: &SessionTotals) -> &SessionTotals {
+        add(&mut self.root.totals, priced);
+        &self.root.totals
+    }
+
     pub fn project(&mut self, input: Input<'_>) -> Vec<Projected> {
         let mut out = Out::default();
         let session = match input {
@@ -224,28 +226,21 @@ impl<M: FnMut() -> String> Projection<M> {
                     .as_ref()
                     .map(|child| child.info)
                     .map(|info| info.parent_tool_use_id.as_str());
-                if let Some(child) = &subagent {
-                    self.enter(child, &mut out);
+                match &subagent {
+                    Some(child) => {
+                        self.enter(child, &mut out);
+                        if matches!(event, AgentEvent::StreamClosed) {
+                            self.close(child.info, &mut out);
+                        } else {
+                            self.agent(event, session, &mut out);
+                        }
+                    }
+                    None => self.agent(event, session, &mut out),
                 }
-                self.agent(event, session, &mut out);
                 session
             }
             Input::Started { cause } => {
                 self.open_run(None, cause, &mut out);
-                None
-            }
-            Input::SubagentEnded {
-                parent_tool_call,
-                end,
-            } => {
-                if let Some(subagent) = self
-                    .subagents
-                    .get_mut(parent_tool_call)
-                    .filter(|subagent| subagent.announced.ended.is_none())
-                {
-                    subagent.announced.ended = Some(end);
-                    out.push_root(subagent.event());
-                }
                 None
             }
         };
@@ -463,8 +458,34 @@ impl<M: FnMut() -> String> Projection<M> {
                 total,
                 cache,
             }),
-            // `SessionEvents::next` swallows it, so a host never reads one.
+            // The root's own `SessionEvents::next` swallows. A subagent's
+            // ends it in `Self::close`.
             AgentEvent::StreamClosed => {}
+        }
+    }
+
+    /// A subagent's stream closed after everything it said, so its end can
+    /// never overtake its last commit. A run it left open was cut, and still
+    /// gets its one `RunEnded`.
+    fn close(&mut self, info: &SubagentInfo, out: &mut Out) {
+        let key = info.parent_tool_use_id.as_str();
+        let Some(subagent) = self
+            .subagents
+            .get(key)
+            .filter(|subagent| subagent.announced.ended.is_none())
+        else {
+            return;
+        };
+        if subagent.stream.run.is_some() {
+            let cut = RunOutcome::Done {
+                reason: DoneReason::Cancelled,
+                num_turns: 0,
+            };
+            self.end_run(Some(key), cut, SessionTotals::default(), out);
+        }
+        if let Some(subagent) = self.subagents.get_mut(key) {
+            subagent.announced.ended = Some(subagent_end(&info.control));
+            out.push_root(subagent.event());
         }
     }
 
@@ -638,6 +659,7 @@ impl<M: FnMut() -> String> Projection<M> {
             subsidised_list_cost,
             context_size,
             context_window,
+            stop_reason,
         } = turn;
         let spent = SessionTotals {
             usage: usage.into(),
@@ -656,6 +678,7 @@ impl<M: FnMut() -> String> Projection<M> {
             totals: stream.totals.clone(),
             context_size,
             context_window,
+            stop_reason: stop_reason.map(Into::into),
         });
         if let Some(subagent) = session.and_then(|key| self.subagents.get_mut(key)) {
             subagent.announced.context_tokens = Some(saturate(usage.context_tokens()));
@@ -967,8 +990,8 @@ mod tests {
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
-    use maki_protocol::{Seq, Sequenced};
-    use maki_providers::{ContentBlock, TokenUsage};
+    use maki_protocol::{Seq, Sequenced, StopReason};
+    use maki_providers::{ContentBlock, StopReason as ProviderStopReason, TokenUsage};
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -1080,13 +1103,16 @@ mod tests {
                         items: vec![item()],
                     },
                 },
-                Self::ChildEnded => Input::SubagentEnded {
-                    parent_tool_call: TASK_CALL,
-                    end: SubagentEnd {
-                        status: SubagentStatus::Done,
-                        summary: Some(SUBAGENT_ANSWER.into()),
-                    },
-                },
+                Self::ChildEnded => {
+                    explorer.control.report(Ok(SUBAGENT_ANSWER.into()));
+                    Input::Agent {
+                        event: AgentEvent::StreamClosed,
+                        subagent: Some(Child {
+                            info: explorer,
+                            started_at: STARTED_AT,
+                        }),
+                    }
+                }
             }
         }
     }
@@ -1191,8 +1217,8 @@ mod tests {
         }
     }
 
-    fn turn(message: Message) -> AgentEvent {
-        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+    fn turn_event(message: Message) -> TurnCompleteEvent {
+        TurnCompleteEvent {
             message,
             usage: usage(),
             model: MODEL.into(),
@@ -1201,7 +1227,12 @@ mod tests {
             subsidised_list_cost: None,
             context_size: Some(CONTEXT_SIZE),
             context_window: CONTEXT_WINDOW,
-        }))
+            stop_reason: None,
+        }
+    }
+
+    fn turn(message: Message) -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(turn_event(message)))
     }
 
     fn done(reason: AgentDoneReason, num_turns: u32) -> AgentEvent {
@@ -1337,6 +1368,8 @@ mod tests {
     }
 
     /// A subagent's runs open with no `RunStarted`, as `run_turns` drives them.
+    /// What its relay sends up: no `ToolPending`, its run's `Done` stamped,
+    /// then its stamped close.
     fn subagent_run() -> Vec<Step> {
         let read = finished(READ_CALL, READ_TOOL, FILE_TEXT);
         let task = finished(TASK_CALL, TASK_TOOL, SUBAGENT_ANSWER);
@@ -1348,7 +1381,6 @@ mod tests {
             root(appended(calling(TASK_CALL, TASK_TOOL))),
             root(start(TASK_CALL, TASK_TOOL)),
             child(appended(Message::user(SUBAGENT_PROMPT.into()))),
-            child(pending(READ_CALL, READ_TOOL)),
             child(turn(calling(READ_CALL, READ_TOOL))),
             child(appended(calling(READ_CALL, READ_TOOL))),
             child(start(READ_CALL, READ_TOOL)),
@@ -1383,8 +1415,24 @@ mod tests {
         ]
     }
 
-    /// The history reports the cut reply and the marker before the `Done`.
+    /// The cut turn reports what streamed, then the history reports the cut
+    /// reply and the marker before the `Done`.
     fn cancel_run() -> Vec<Step> {
+        let streamed = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: THOUGHT.into(),
+                    signature: None,
+                    reasoning_id: None,
+                    progress_update: false,
+                },
+                ContentBlock::Text {
+                    text: PARTIAL.into(),
+                },
+            ],
+            ..Default::default()
+        };
         vec![
             Step::Started,
             root(appended(Message::user(PROMPT.into()))),
@@ -1392,6 +1440,7 @@ mod tests {
                 text: THOUGHT.into(),
             }),
             root(text(PARTIAL)),
+            root(turn(streamed)),
             root(appended(cut_reply())),
             root(appended(Message::synthetic(USER_CANCEL_MARKER.into()))),
             root(done(AgentDoneReason::Cancelled, 0)),
@@ -1620,6 +1669,71 @@ mod tests {
         }
         assert_eq!(last_usage_totals(&projected, Some(&origin)), turn_spent());
         assert_eq!(last_usage_totals(&projected, None), whole);
+    }
+
+    #[test]
+    fn usage_carries_the_turns_stop_reason() {
+        let stopped = TurnCompleteEvent {
+            stop_reason: Some(ProviderStopReason::ToolUse),
+            ..turn_event(calling(CALL, TOOL))
+        };
+        let stopped = AgentEvent::TurnComplete(Box::new(stopped));
+        let projected = project_all(vec![Step::Started, root(stopped)]);
+        let reported = projected
+            .iter()
+            .find_map(|projected| match &projected.event {
+                SessionEvent::Usage { stop_reason, .. } => Some(stop_reason.clone()),
+                _ => None,
+            });
+        assert_eq!(reported, Some(Some(StopReason::ToolUse)));
+    }
+
+    /// The close comes after everything the subagent said, and a run it
+    /// left open still ends once.
+    #[test]
+    fn a_subagent_closed_mid_run_ends_its_run_then_itself() {
+        let projected = project_all(vec![
+            Step::Started,
+            child(text(SUBAGENT_ANSWER)),
+            Step::ChildEnded,
+        ]);
+        let (run_end, ended) = (
+            &projected[projected.len() - 2],
+            &projected[projected.len() - 1],
+        );
+        assert_eq!(kind(&run_end.event), RUN_ENDED);
+        assert!(run_end.origin.is_some());
+        assert!(matches!(
+            &ended.event,
+            SessionEvent::Subagent { ended: Some(end), .. } if end.status == SubagentStatus::Done
+        ));
+    }
+
+    /// The relay sends a subagent's own `Done` stamped, so its run ends with
+    /// its real outcome and bill, and the close after it cuts nothing.
+    #[test]
+    fn a_subagent_run_ends_with_its_own_outcome() {
+        let projected = project_all(vec![
+            Step::Started,
+            child(text(SUBAGENT_ANSWER)),
+            child(done(AgentDoneReason::EndTurn, 2)),
+            Step::ChildEnded,
+        ]);
+        let child_ends: Vec<&RunOutcome> = projected
+            .iter()
+            .filter(|projected| projected.origin.is_some())
+            .filter_map(|projected| match &projected.event {
+                SessionEvent::RunEnded { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            child_ends,
+            [&RunOutcome::Done {
+                reason: DoneReason::EndTurn,
+                num_turns: 2,
+            }]
+        );
     }
 
     #[test]

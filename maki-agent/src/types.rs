@@ -943,9 +943,11 @@ pub enum AgentEvent {
         total: u32,
         cache: u32,
     },
-    /// End of a session's event stream. Emitted only by
+    /// End of a session's event stream. Unstamped, it is emitted only by
     /// [`EventStreamGuard::drop`] and swallowed by [`SessionEvents::next`], so
-    /// a consumer sees `None` and never this variant.
+    /// a consumer sees `None` instead. Stamped with a subagent, it is that
+    /// subagent's last event in its parent's stream, after everything it
+    /// said, so the parent's reader learns of the end in order.
     StreamClosed,
 }
 
@@ -1287,6 +1289,11 @@ pub struct TurnCompleteEvent {
     /// The model's context window, so consumers can gauge `context_size`
     /// against the ceiling without resolving the model.
     pub context_window: u32,
+    /// Why the model stopped, as the provider said. `None` for a turn cut
+    /// mid-stream, whose `usage` is an estimate since the provider's count
+    /// never arrived, or a provider that did not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
 }
 
 /// What one run spent, itself and everything it spawned.
@@ -1564,6 +1571,12 @@ impl Envelope {
     pub fn is_chat_turn(&self) -> bool {
         self.subagent.is_none() && !matches!(self.event, AgentEvent::SubagentHistory { .. })
     }
+
+    /// The marker that ends the stream it rides. A subagent's own close is
+    /// stamped and passes through.
+    pub fn closes_stream(&self) -> bool {
+        self.subagent.is_none() && matches!(self.event, AgentEvent::StreamClosed)
+    }
 }
 
 /// Every run opens with [`AgentEvent::RunStarted`], so the newest one is all
@@ -1652,7 +1665,7 @@ impl SessionEvents {
             return None;
         }
         match self.rx.recv().await {
-            Some(envelope) if !matches!(envelope.event, AgentEvent::StreamClosed) => Some(envelope),
+            Some(envelope) if !envelope.closes_stream() => Some(envelope),
             _ => {
                 self.closed = true;
                 None

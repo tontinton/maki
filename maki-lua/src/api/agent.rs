@@ -389,13 +389,8 @@ impl Upstream {
                 host: Some(host),
                 ..
             } => {
-                // What a parent would drop too: it learns of the end from
-                // the session's history, and a `StreamClosed` would end its
-                // own stream.
-                if !matches!(
-                    envelope.event,
-                    AgentEvent::Done { .. } | AgentEvent::Error { .. } | AgentEvent::StreamClosed
-                ) {
+                // An unstamped `StreamClosed` would end the chat's own stream.
+                if !envelope.closes_stream() {
                     let _ = host.send_envelope(envelope);
                 }
             }
@@ -499,13 +494,15 @@ impl Upstream {
 /// Forwards subagent events upstream, stamped with the subagent identity.
 /// Usage goes live on the tool header while the run goes on (last turn's tokens
 /// plus the run's summed cost). `Done` pings `done_tx`, which tells `prompt`
-/// that every turn of the run has passed through. A parent agent hears neither
-/// `Done` nor `Error`: it learns both from the tool result. A chat tab hears
-/// both, since nothing else would tell its task the run ended, and hears
-/// `StreamClosed` once the session is gone. The registry adds up every turn
-/// it sees, compactions and nested subagents too, each under the model that
-/// ran it. Nested relays hand their turns up here instead of billing them, and
-/// `Done` only repeats the run's total, so no turn gets paid twice.
+/// that every turn of the run has passed through. Upstream hears both `Done`
+/// and `Error` stamped, so a host ends the subagent's own run with its real
+/// outcome and bill, never the root's. A nested session's ends stay here: its
+/// events go up under this session's stamp, which is still open. Upstream
+/// hears `StreamClosed`, stamped, once the session is gone. The registry adds
+/// up every turn it sees, compactions and nested subagents too, each under the
+/// model that ran it. Nested relays hand their turns up here instead of
+/// billing them, and `Done` only repeats the run's total, so no turn gets paid
+/// twice.
 ///
 /// A ctx session switches to the chat between two events once its call moved,
 /// so none is reordered. The parent's run is still live at the switch, so the
@@ -540,7 +537,7 @@ async fn relay_session_events(
         {
             let _ = feed.send(activity);
         }
-        let to_chat = matches!(upstream, Upstream::Chat { .. });
+        let handed_up = envelope.subagent.is_some();
         match &envelope.event {
             AgentEvent::TurnComplete(turn) => {
                 add_cost(&mut cost, turn.cost);
@@ -555,13 +552,14 @@ async fn relay_session_events(
                     registry.update(id, |e| e.info.cost = cost);
                 }
             }
+            AgentEvent::Done { .. } | AgentEvent::Error { .. } | AgentEvent::StreamClosed
+                if handed_up =>
+            {
+                continue;
+            }
             AgentEvent::Done { .. } => {
                 let _ = done_tx.send(());
-                if !to_chat {
-                    continue;
-                }
             }
-            AgentEvent::Error { .. } if !to_chat => continue,
             AgentEvent::ToolOutput { .. }
             | AgentEvent::ToolPending { .. }
             | AgentEvent::SubagentHistory { .. } => continue,
@@ -571,8 +569,11 @@ async fn relay_session_events(
         upstream.send(envelope);
     }
     upstream.follow_move();
-    if matches!(upstream, Upstream::Chat { .. }) {
-        upstream.send_event(AgentEvent::StreamClosed, subagent_info.get().cloned());
+    // Last, so a host reading the parent's stream sees the end after every
+    // event of the session. Unstamped, it would end the parent's stream.
+    let info = subagent_info.get().cloned();
+    if info.is_some() || matches!(upstream, Upstream::Chat { .. }) {
+        upstream.send_event(AgentEvent::StreamClosed, info);
     }
 }
 
@@ -3096,6 +3097,7 @@ mod tests {
             subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
+            stop_reason: None,
         }))
     }
 
@@ -3266,13 +3268,13 @@ mod tests {
     }
 
     /// Dropping the guard is what ends the relay: a Lua tool context keeps a
-    /// sender alive past the run, so disconnect never comes. The forwarded
-    /// count also pins down that the close marker itself stays behind, since
-    /// passing it on would end the *parent's* stream at the first subagent.
-    /// The parent hears neither `Error` nor `Done`: both reach it through the
-    /// tool result.
+    /// sender alive past the run, so disconnect never comes. The run's ends
+    /// and the close go on stamped, the close last, so a host ends the
+    /// subagent's runs with their real outcome and learns of its end in
+    /// order. An unstamped close would end the *parent's* stream at the first
+    /// subagent.
     #[tokio::test]
-    async fn relay_to_parent_reports_each_turn_and_keeps_run_ends_behind() {
+    async fn relay_to_parent_reports_each_turn_and_run_end_stamped() {
         let (upstream, mut parent_rx) = parent_upstream();
         let (done_tx, mut done_rx) = unbounded_channel();
         let (live_tx, mut live_rx) = unbounded_channel();
@@ -3295,14 +3297,57 @@ mod tests {
         assert_eq!(done_rx.try_recv(), Ok(()));
 
         let forwarded = iter::from_fn(|| parent_rx.try_recv().ok()).collect::<Vec<_>>();
-        assert_eq!(forwarded.len(), expected_live.len());
         assert!(forwarded.iter().all(|envelope| {
-            matches!(envelope.event, AgentEvent::TurnComplete(_))
+            !envelope.closes_stream()
                 && envelope
                     .subagent
                     .as_ref()
                     .is_some_and(|info| info.parent_tool_use_id == PARENT_ID)
         }));
+        let events: Vec<AgentEvent> = forwarded
+            .into_iter()
+            .map(|envelope| envelope.event)
+            .collect();
+        assert_eq!(
+            event_names(&events),
+            [
+                "turn_complete",
+                "turn_complete",
+                "error",
+                "done",
+                "stream_closed"
+            ]
+        );
+    }
+
+    /// A nested session's events come up under this session's stamp, which
+    /// is still open, so its ends must not end this one, here or upstream.
+    #[tokio::test]
+    async fn relay_keeps_a_nested_session_ends_behind() {
+        let (upstream, mut parent_rx) = parent_upstream();
+        let (done_tx, mut done_rx) = unbounded_channel();
+        let (guard, sub_events) = event_stream();
+        let nested = subagent_info().get().cloned();
+        let [error, done] = run_end();
+        for event in [error, done, AgentEvent::StreamClosed] {
+            guard
+                .sender(RUN_ID)
+                .send_envelope(Envelope {
+                    event,
+                    subagent: nested.clone(),
+                    run_id: RUN_ID,
+                })
+                .unwrap();
+        }
+        drop(guard);
+
+        relay_session_events(sub_events, upstream, subagent_info(), done_tx, None, None).await;
+
+        assert!(done_rx.try_recv().is_err());
+        let forwarded = iter::from_fn(|| parent_rx.try_recv().ok())
+            .map(|envelope| envelope.event)
+            .collect::<Vec<_>>();
+        assert_eq!(event_names(&forwarded), ["stream_closed"]);
     }
 
     /// The parent's stream drops any run but its own, so the transcript a

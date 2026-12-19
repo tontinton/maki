@@ -172,7 +172,9 @@ impl BtwRequest {
                         let _ = btw_tx.send(BtwEvent::Error(reached_for_tool(&name))).await;
                         return false;
                     }
-                    ProviderEvent::ProgressUpdate { .. } | ProviderEvent::PromptProgress { .. } => {
+                    ProviderEvent::ProgressUpdate { .. }
+                    | ProviderEvent::PromptProgress { .. }
+                    | ProviderEvent::PromptUsage { .. } => {
                         continue;
                     }
                 };

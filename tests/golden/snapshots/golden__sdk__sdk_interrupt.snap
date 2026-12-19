@@ -119,6 +119,60 @@ exit code: Some(0)
   }
 }
 << {
+  "type": "stream_event",
+  "event": {
+    "type": "content_block_stop",
+    "index": 0
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "message_delta",
+    "delta": {
+      "stop_reason": null
+    },
+    "usage": {
+      "output_tokens": 4
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "stream_event",
+  "event": {
+    "type": "message_stop"
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "Thinking it over"
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 4,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
   "type": "control_response",
   "response": {
     "subtype": "success",
@@ -135,11 +189,11 @@ exit code: Some(0)
   "duration_ms": "[duration_ms]",
   "duration_api_ms": "[duration_api_ms]",
   "num_turns": 0,
-  "result": "",
-  "total_cost_usd": 0.0,
+  "result": "Thinking it over",
+  "total_cost_usd": 0.00042,
   "usage": {
-    "input_tokens": 0,
-    "output_tokens": 0,
+    "input_tokens": 120,
+    "output_tokens": 4,
     "cache_creation_input_tokens": 0,
     "cache_read_input_tokens": 0
   },
@@ -477,8 +531,8 @@ exit code: Some(0)
     "t": "meta",
     "title": "Think it over slowly",
     "token_usage": {
-      "input_tokens": 120,
-      "output_tokens": 30,
+      "input_tokens": 240,
+      "output_tokens": 34,
       "cache_creation_input_tokens": 0,
       "cache_read_input_tokens": 0
     },
