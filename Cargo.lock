@@ -3807,6 +3807,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 name = "maki"
 version = "0.8.0"
 dependencies = [
+ "async-trait",
  "clap",
  "color-eyre",
  "futures",

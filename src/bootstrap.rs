@@ -65,11 +65,10 @@ impl Mode {
     }
 
     /// Whether startup catches SIGINT and SIGTERM for the run. The UI reads
-    /// Ctrl-C as a key. `-p` catches them only once it has read stdin, so a
-    /// signal still ends that read, and the SDK catches its own in
-    /// `sdk_mode::run`.
+    /// Ctrl-C as a key. `-p` races its stdin read with the stop, so a signal
+    /// still ends that read.
     fn catches_signals(self) -> bool {
-        self == Self::Acp
+        self != Self::Tui
     }
 }
 

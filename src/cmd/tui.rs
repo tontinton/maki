@@ -12,11 +12,14 @@ use maki_ui::{OpenSession, RunOutcome};
 
 use crate::bootstrap::{self, Bootstrap, Mode};
 use crate::cli::Cli;
-use crate::print::{self, PrintParams};
+use crate::print;
 use crate::provider_scripts;
 use crate::resume::{self, Resolved};
-use crate::sdk_mode::{self, SdkParams};
+use crate::sdk_mode;
 use crate::setup;
+
+/// What `-p` exits with when its result is an error, as Claude Code does.
+const FAILED_RESULT_EXIT_CODE: i32 = 1;
 
 fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
     if disable {
@@ -55,77 +58,46 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
 
     // Resolved before the modes diverge, so `--print`, the SDK and the UI
     // cannot pick different sessions, different ids or a different cwd to look
-    // in, and all three report the same start to telemetry.
+    // in.
     let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
     let resolved = resume::resolve(&boot.launch.cli, &cwd_str, &boot.launch.storage)?;
-    setup::report_session_start(resolved.start_type, Some(&resolved.id));
 
     if boot.launch.cli.is_sdk_mode() {
-        run_sdk(boot, resolved).await
+        sdk_mode::run(&boot, resolved)
+            .await
+            .context("run sdk mode")?;
+        finish_headless(boot);
     } else if boot.launch.cli.print {
-        run_print(boot, resolved).await
+        let answered = print::run(&boot, resolved)
+            .await
+            .context("run print mode")?;
+        finish_headless(boot);
+        if !answered {
+            maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
+            std::process::exit(FAILED_RESULT_EXIT_CODE);
+        }
     } else {
-        run_ui(boot, resolved, &cwd_str, legacy_notice).await
+        // The headless modes report the start once their host opened the
+        // session, under the id it runs as.
+        setup::report_session_start(resolved.start_type, Some(&resolved.id));
+        run_ui(boot, resolved, &cwd_str, legacy_notice).await?;
     }
-}
-
-async fn run_sdk(boot: Bootstrap, resolved: Resolved) -> Result<()> {
-    let stack = boot.stack;
-    let lua_handle = stack.plugin_host.event_handle();
-    // Per session, not per process: plugin callbacks see the id they build for.
-    let prompt_slots = lua_handle
-        .collect_prompt_slots(Some(resolved.id.as_str()))
-        .await;
-    let (resumed, claim) = resolved.into_resumed();
-    let interrupt = sdk_mode::run(SdkParams {
-        timeouts: stack.timeouts(),
-        cli: boot.launch.cli,
-        resumed,
-        claim,
-        model: stack.model,
-        config: stack.config.agent,
-        permissions_config: stack.config.permissions,
-        prompt_slots,
-        defaults: stack.config.session_defaults,
-        model_policy: Arc::new(stack.config.provider.model_policy),
-        plugin_rules: stack.plugin_host.plugin_rules(),
-        lua_handle,
-        project_config: boot.trust.project_config,
-    })
-    .await
-    .context("run sdk mode")?;
-    boot.teardown.finish(stack.plugin_host);
-    interrupt.exit_if_caught();
     Ok(())
 }
 
-async fn run_print(boot: Bootstrap, resolved: Resolved) -> Result<()> {
-    let (cli, stack) = (boot.launch.cli, boot.stack);
-    let (resumed, claim) = resolved.into_resumed();
-    let interrupt = print::run(PrintParams {
-        timeouts: stack.timeouts(),
-        host_prompt: cli.host_prompt(),
-        background_wait: cli.background_wait(),
-        model: stack.model,
-        prompt: cli.initial_prompt,
-        image_paths: cli.images,
-        format: cli.output_format,
-        verbose: cli.verbose,
-        config: stack.config.agent,
-        permissions_config: stack.config.permissions,
-        lua_handle: stack.plugin_host.event_handle(),
-        defaults: stack.config.session_defaults,
-        model_policy: Arc::new(stack.config.provider.model_policy),
-        plugin_rules: stack.plugin_host.plugin_rules(),
-        project_config: boot.trust.project_config,
-        resumed,
-        claim,
-    })
-    .await
-    .context("run print mode")?;
-    boot.teardown.finish(stack.plugin_host);
-    interrupt.exit_if_caught();
-    Ok(())
+/// The plugin host goes once the session has ended, and a caught signal
+/// then exits as the signal would have.
+fn finish_headless(boot: Bootstrap) {
+    let Bootstrap {
+        stack,
+        teardown,
+        interrupt,
+        ..
+    } = boot;
+    teardown.finish(stack.plugin_host);
+    if let Some(interrupt) = interrupt {
+        interrupt.exit_if_caught();
+    }
 }
 
 async fn run_ui(

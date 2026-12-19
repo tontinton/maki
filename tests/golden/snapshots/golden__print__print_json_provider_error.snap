@@ -2,12 +2,12 @@
 source: tests/golden/print.rs
 expression: "sandbox.golden(&provider, run, schemas)"
 ---
-exit code: Some(0)
+exit code: Some(1)
 
 --- transcript ---
 << {
   "type": "result",
-  "subtype": "error",
+  "subtype": "error_during_execution",
   "is_error": true,
   "duration_ms": "[duration_ms]",
   "num_turns": 0,
@@ -24,7 +24,6 @@ exit code: Some(0)
 }
 
 --- stderr ---
-session: [SESSION_ID]
 
 --- provider requests ---
 #1 {

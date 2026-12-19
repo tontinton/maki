@@ -24,7 +24,6 @@ exit code: Some(0)
 }
 
 --- stderr ---
-session: [SESSION_ID]
 
 --- provider requests ---
 #1 {

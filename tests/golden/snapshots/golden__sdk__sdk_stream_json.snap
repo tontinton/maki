@@ -39,9 +39,11 @@ exit code: Some(0)
   ],
   "model": "claude-sonnet-4-5",
   "permissionMode": "default",
-  "apiKeySource": "none",
+  "apiKeySource": "ANTHROPIC_API_KEY",
   "mcp_servers": [],
-  "slash_commands": [],
+  "slash_commands": [
+    "compact"
+  ],
   "output_style": "default",
   "session_id": "[SESSION_ID]",
   "uuid": "[UUID]"
@@ -52,7 +54,13 @@ exit code: Some(0)
     "subtype": "success",
     "request_id": "req_initialize",
     "response": {
-      "commands": []
+      "commands": [
+        {
+          "name": "compact",
+          "description": "Summarize and compact conversation history (optional guidance)",
+          "argumentHint": "optional guidance"
+        }
+      ]
     }
   },
   "session_id": "[SESSION_ID]",
