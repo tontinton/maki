@@ -7,7 +7,7 @@ use maki_providers::ImageSource;
 use std::sync::Arc;
 
 use super::super::code_view::SectionFlags;
-use super::super::tool_display::{ElapsedSpan, HighlightRequest, ToolLines};
+use super::super::tool_display::{ElapsedSpan, HighlightRequest, ToolLines, moved_spinner};
 use ratatui::text::{Line, Span};
 use std::cell::Cell;
 use std::mem;
@@ -225,10 +225,18 @@ impl Segment {
         self.cached_height.set(None);
     }
 
+    /// A ticking row's spinners step with its clock in [`Self::update_elapsed`]
+    /// instead, so `span` only reaches rows without one.
     pub fn update_spinners(&mut self, span: &Span<'static>) {
         if self.gutter_spins {
             self.gutter = Some(span.clone());
         }
+        if self.elapsed.is_none() {
+            self.stamp_spinners(span);
+        }
+    }
+
+    fn stamp_spinners(&mut self, span: &Span<'static>) {
         for &(line_idx, span_idx) in &self.spinner_lines {
             if let Some(line) = self.lines.get_mut(line_idx)
                 && line.spans.len() > span_idx
@@ -249,8 +257,8 @@ impl Segment {
         Some(ELAPSED_STEP.saturating_sub(Duration::from_nanos(u64::from(since.subsec_nanos()))))
     }
 
-    /// Rewrites the elapsed time once per second. The text can change width,
-    /// so the cached height goes with it.
+    /// Rewrites the elapsed time once per second and steps the spinners with
+    /// it. The text can change width, so the cached height goes with it.
     pub fn update_elapsed(&mut self) {
         let Some(elapsed) = &mut self.elapsed else {
             return;
@@ -263,6 +271,7 @@ impl Segment {
         if let Some(header) = self.lines.first_mut() {
             elapsed.refit(header, secs);
         }
+        self.stamp_spinners(&Span::styled(moved_spinner(secs), theme::current().spinner));
         self.invalidate_height();
     }
 
@@ -514,6 +523,9 @@ mod tests {
 
     const OTHER_THEME: &str = "dracula";
     const WIDTH: u16 = 20;
+    const FAST_FRAME: &str = "*";
+    const UNSTAMPED: &str = "· ";
+    const EXPECT_CLOCK_PACE: &str = "a moved row's spinner steps only with its clock";
 
     fn seg_with_base(line_count: usize, base: Option<usize>) -> Segment {
         Segment {
@@ -713,6 +725,28 @@ mod tests {
         seg.update_with_reuse(tool_lines(dot.clone(), false), &worker);
         seg.update_spinners(&frame);
         assert_eq!(seg.gutter, Some(dot), "finished dot must not animate");
+    }
+
+    /// The row starts on a mark no spinner frame matches, so the clock's
+    /// stamp shows whatever second the real clock lands on.
+    #[test]
+    fn moved_spinners_step_with_the_clock_not_the_spinner_rate() {
+        const SPINNER: (usize, usize) = (1, 1);
+        let fast = Span::styled(FAST_FRAME, theme::current().spinner);
+        let mut seg = ticking_since(GROWN, 0);
+        seg.lines = vec![
+            Line::raw("header"),
+            Line::from(vec![Span::raw("child "), Span::raw(UNSTAMPED)]),
+        ];
+        seg.spinner_lines = vec![SPINNER];
+        let spinner_text = |seg: &Segment| seg.lines[SPINNER.0].spans[SPINNER.1].content.clone();
+
+        seg.update_spinners(&fast);
+        assert_eq!(spinner_text(&seg), UNSTAMPED, "{EXPECT_CLOCK_PACE}");
+
+        seg.update_elapsed();
+        let shown_secs = seg.elapsed.as_ref().unwrap().shown_secs;
+        assert_eq!(spinner_text(&seg), moved_spinner(shown_secs));
     }
 
     fn gutter_seg(lines: Vec<Line<'static>>) -> Segment {

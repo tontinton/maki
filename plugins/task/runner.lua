@@ -7,6 +7,8 @@
 -- owns structured output and subagent concurrency. Rust exposes primitives only
 -- (`maki.agent.session`, `maki.json.schema_validator`, `maki.async.semaphore`).
 
+local ToolView = require("maki.tool_view")
+
 local STRUCTURED_OUTPUT_NAME = "structured_output"
 local STRUCTURED_OUTPUT_DESCRIPTION = "Report your final result. Call it exactly once when your task is complete."
 local STRUCTURED_OUTPUT_ACK = "Output recorded."
@@ -23,6 +25,13 @@ local NUDGE_MISSING =
 local NUDGE_SUMMARY =
   "You finished your work but did not provide a summary. Reply with a concise summary of what you did and found."
 local ASSIGNED_MODEL_CONTEXT = "model `%s`, assigned to the %s tier: "
+-- How `:prompt()` words a stop: "stopped by user" or "stopped by parent agent".
+local HOST_STOP = "stopped by "
+local INTERRUPTED_FMT = "sub-agent interrupted: %s"
+local ERROR_FMT = "sub-agent error: %s"
+-- The reason keeps a line of its own, so the failure body can lift it out
+-- and show it last, where a batch board looks.
+local PARTIAL_LABEL = "\nPartial output:\n"
 local INVALID_INPUT_PREFIX =
   "Input does not match the required schema. Fix the errors and call structured_output again:\n"
 
@@ -249,16 +258,16 @@ function Runner.run(sess, prepared, card)
   end
 
   if err then
-    err = prepared.error_context .. err
+    -- A stop is someone's choice, not the model's fault, so it names no model.
+    local reason
+    if err:sub(1, #HOST_STOP) == HOST_STOP then
+      reason = ToolView.STOPPED_LEAD .. err:sub(#HOST_STOP + 1)
+    else
+      reason = (result and INTERRUPTED_FMT or ERROR_FMT):format(prepared.error_context .. err)
+    end
     -- A result alongside the error means the run was cut short after
     -- streaming some text, and half a transcript beats a bare error.
-    if result then
-      return {
-        llm_output = "sub-agent interrupted (" .. err .. "). Partial output:\n" .. result.text,
-        is_error = true,
-      }
-    end
-    return { llm_output = "sub-agent error: " .. err, is_error = true }
+    return { llm_output = result and reason .. PARTIAL_LABEL .. result.text or reason, is_error = true }
   end
   if capture and not capture.value then
     local msg = capture.last_errors and (STRUCTURED_INVALID_ERROR .. ":\n" .. capture.last_errors)

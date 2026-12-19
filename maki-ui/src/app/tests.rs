@@ -129,6 +129,7 @@ const STEERED_TEXT: &str = "rewritten by a plugin";
 const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
+const SONNET_ID: &str = "claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
 const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
 const THINKING_OPTIONS: &str = "thinking_options";
@@ -4874,16 +4875,17 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-/// The tab always knows its model, the row names it only when it is news.
-#[test_case(false ; "other_model_is_annotated")]
-#[test_case(true  ; "parent_model_is_not_annotated")]
-fn resolve_or_create_chat_sets_model_id_and_annotation(runs_parent_model: bool) {
+/// The tab always knows its model, the row names only what is news: the id
+/// under the parent's provider (`anthropic`), the spec under another.
+#[test_case(None, None ; "parent_model_is_not_annotated")]
+#[test_case(Some(SONNET_SPEC), Some(SONNET_ID) ; "same_provider_is_annotated_by_id")]
+#[test_case(Some(PLAIN_MODEL_SPEC), Some(PLAIN_MODEL_SPEC) ; "other_provider_is_annotated_by_spec")]
+fn resolve_or_create_chat_sets_model_id_and_annotation(
+    subagent_spec: Option<&str>,
+    expected: Option<&str>,
+) {
     let mut app = test_app();
-    let model = if runs_parent_model {
-        app.state.model.spec()
-    } else {
-        SONNET_SPEC.to_owned()
-    };
+    let model = subagent_spec.map_or_else(|| app.state.model.spec(), str::to_owned);
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -4906,7 +4908,6 @@ fn resolve_or_create_chat_sets_model_id_and_annotation(runs_parent_model: bool) 
 
     assert_eq!(app.chats.len(), 2);
     assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
-    let expected = (!runs_parent_model).then_some(model.as_str());
     assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
 }
 

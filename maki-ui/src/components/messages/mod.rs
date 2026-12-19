@@ -1059,8 +1059,8 @@ impl MessagesPanel {
             // A running tool draws a spinner. Its output arriving is data, and
             // `tick` reports that separately.
             Cadence::when(self.in_progress_count() > 0, Cadence::SPINNER),
-            // A moved row's elapsed time only changes once a second, and it
-            // may tick for hours.
+            // A moved row's elapsed time and spinners only change once a
+            // second, and it may tick for hours.
             self.elapsed_due().map_or(Cadence::IDLE, Cadence::clock),
             Cadence::when(smooth, Cadence::SMOOTH),
             Cadence::when(self.show_idle_splash(), self.idle_splash.cadence()),

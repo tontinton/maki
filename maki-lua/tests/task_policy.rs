@@ -44,6 +44,14 @@ const STRUCTURED_INVALID_ERROR: &str = "subagent result does not match output_sc
 const SUMMARY_MISSING_ERROR: &str = "subagent finished without providing a summary";
 const UNKNOWN_SUBAGENT_ERR: &str = "unknown subagent type: bogus";
 const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
+const SUB_AGENT_INTERRUPTED_PREFIX: &str = "sub-agent interrupted: ";
+const PARTIAL_LABEL: &str = "\nPartial output:\n";
+/// How `:prompt()` words the user's stop.
+const STOPPED_BY_USER_ERR: &str = "stopped by user";
+/// `ToolView.STOPPED_LEAD` and who stopped it.
+const STOPPED_REPLY: &str = "sub-agent stopped by user";
+/// Mirrors the task plugin's `RESUME_LEAD`.
+const RESUME_LEAD: &str = "After the problem clears, call task with ";
 
 const TASK_TOOL: &str = "task";
 const CONTINUE_PROMPT: &str = "Continue the original task from where you stopped.";
@@ -63,6 +71,8 @@ const SUMMARY_NUDGE_FRAGMENT: &str = "concise summary";
 const PROMPT_ERR_MSG: &str = "model exploded";
 const RAISE_MSG: &str = "stub prompt kaboom";
 const PARTIAL_TEXT: &str = "half a transcript";
+/// Past the plugin's `DEFAULT_MAX_LINE_BYTES` of 500.
+const LONG_LINE_BYTES: usize = 600;
 const CANCELLED_ERR: &str = "cancelled";
 const SESSION_OPEN_ERR: &str = "session admission failed";
 const ASSIGNED_TIER: &str = "weak";
@@ -90,6 +100,8 @@ const SCENARIO_NEVER_STRUCTURED: &str = "never_structured";
 const SCENARIO_INVALID_ONLY: &str = "invalid_only";
 const SCENARIO_PROMPT_ERROR: &str = "prompt_error";
 const SCENARIO_PARTIAL_ERROR: &str = "partial_error";
+const SCENARIO_STOPPED: &str = "stopped";
+const SCENARIO_LONG_PARTIAL: &str = "long_partial";
 const SCENARIO_RAISE: &str = "raise";
 const SCENARIO_NO_SUMMARY: &str = "no_summary";
 const SCENARIO_NO_SUMMARY_THEN_RECOVER: &str = "no_summary_then_recover";
@@ -209,6 +221,14 @@ behaviors.partial_error = function(sess, msg)
   return { text = "@PARTIAL_TEXT@" }, "@CANCELLED_ERR@"
 end
 
+behaviors.stopped = function(sess, msg)
+  return { text = "@PARTIAL_TEXT@" }, "@STOPPED_ERR@"
+end
+
+behaviors.long_partial = function(sess, msg)
+  return { text = string.rep("x", @LONG_LINE_BYTES@) }, "@CANCELLED_ERR@"
+end
+
 behaviors.no_summary = function(sess, msg)
   return { text = "" }
 end
@@ -244,6 +264,7 @@ maki.agent.session = function(ctx, opts)
   local sess = { opts = opts }
   sessions[opts.name] = sess
   function sess:id() return opts.name end
+  function sess:checkpoint() return {} end
   function sess:prompt(msg)
     recorder.prompts[#recorder.prompts + 1] = msg
     return behaviors[opts.name](self, msg)
@@ -380,6 +401,8 @@ fn try_load_task_host_with_opts(
         .replace("@RAISE_MSG@", RAISE_MSG)
         .replace("@PARTIAL_TEXT@", PARTIAL_TEXT)
         .replace("@CANCELLED_ERR@", CANCELLED_ERR)
+        .replace("@STOPPED_ERR@", STOPPED_BY_USER_ERR)
+        .replace("@LONG_LINE_BYTES@", &LONG_LINE_BYTES.to_string())
         .replace("@SESSION_ERROR_SCENARIO@", SCENARIO_SESSION_ERROR)
         .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
         .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR);
@@ -688,19 +711,26 @@ fn invalid_only_errors_with_bounded_schema_errors() {
     );
 }
 
-#[test]
-fn prompt_error_maps_to_sub_agent_error() {
+/// The reason has the first line to itself, so a batch board can show it
+/// alone. When the prompt also hands back what the subagent managed to say,
+/// half a transcript is worth more to the model than a bare error.
+#[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}") ; "error")]
+#[test_case::test_case(SCENARIO_PARTIAL_ERROR, format!("{SUB_AGENT_INTERRUPTED_PREFIX}{CANCELLED_ERR}{PARTIAL_LABEL}{PARTIAL_TEXT}") ; "interrupted")]
+#[test_case::test_case(SCENARIO_STOPPED, format!("{STOPPED_REPLY}{PARTIAL_LABEL}{PARTIAL_TEXT}") ; "stopped")]
+fn a_failed_prompt_leads_with_its_reason(scenario: &str, expected: String) {
     let (reg, _host) = load_task_host();
-    let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PROMPT_ERROR, None)).unwrap_err();
-    assert_eq!(err, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}"));
+    let err = exec_tool(&reg, TASK_TOOL, task_input(scenario, None)).unwrap_err();
+    assert_eq!(err, expected);
     let snap = probe(&reg);
     assert_eq!(snap["closed"], json!(1));
 }
 
 /// The stub reports every requested tier as assigned, so both the session
 /// open and the prompt failure must name the assignment that picked the model.
+/// A stop names none, since the model did nothing wrong.
 #[test_case::test_case(SCENARIO_SESSION_ERROR, format!("{ASSIGNED_MODEL_CONTEXT}{SESSION_OPEN_ERR}") ; "session_open")]
 #[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{ASSIGNED_MODEL_CONTEXT}{PROMPT_ERR_MSG}") ; "prompt")]
+#[test_case::test_case(SCENARIO_STOPPED, format!("{STOPPED_REPLY}{PARTIAL_LABEL}{PARTIAL_TEXT}") ; "a_stop_is_no_fault_of_the_model")]
 fn assigned_tier_failure_names_the_assignment(scenario: &str, expected: String) {
     let (reg, _host) = load_task_host();
     let mut input = task_input(scenario, None);
@@ -709,17 +739,50 @@ fn assigned_tier_failure_names_the_assignment(scenario: &str, expected: String) 
     assert_eq!(err, expected);
 }
 
-/// Esc during a sub-agent run: the prompt hands back both an error and
-/// whatever the sub-agent managed to say, and half a transcript is worth
-/// more to the model than a bare "cancelled".
-#[test]
-fn interrupted_prompt_reports_the_partial_transcript() {
+/// The bodies a call handed its row, as text.
+fn bodies_of(events: &mut UnboundedReceiver<Envelope>, call_id: &str) -> Vec<String> {
+    iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::ToolSnapshot { id, snapshot, .. } if id == call_id => Some(snapshot.text()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A failure and a stop both leave a checkpoint and tell the model how to
+/// resume it ahead of the reason. The row shows why, and never the hint. It
+/// must show the reply's whole last line, or the host would write it all
+/// again below.
+#[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}") ; "a_failure")]
+#[test_case::test_case(SCENARIO_STOPPED, STOPPED_REPLY.to_owned() ; "a_stop")]
+#[test_case::test_case(SCENARIO_LONG_PARTIAL, format!("{SUB_AGENT_INTERRUPTED_PREFIX}{CANCELLED_ERR}") ; "a_last_line_past_the_line_cap")]
+fn a_failure_or_stop_offers_the_model_a_resume(scenario: &str, reason: String) {
     let (reg, _host) = load_task_host();
-    let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PARTIAL_ERROR, None)).unwrap_err();
-    assert_eq!(
-        err,
-        format!("sub-agent interrupted ({CANCELLED_ERR}). Partial output:\n{PARTIAL_TEXT}")
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let (ctx, mut events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    let (reply, failed) = done_text(&exec(&reg, TASK_TOOL, task_input(scenario, None), &ctx));
+    assert!(failed && reply.starts_with(RESUME_LEAD), "{reply}");
+    let bodies = bodies_of(&mut events, FIRST_CALL_ID);
+    let [body] = bodies.as_slice() else {
+        panic!("one body per finished task: {bodies:?}");
+    };
+    assert!(body.ends_with(&reason), "{body}");
+    assert!(
+        body.contains(reply.lines().next_back().unwrap_or_default()),
+        "{body}"
     );
+    assert!(!body.contains(RESUME_LEAD), "{body}");
+
+    let (resumed, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    let (again, _) = done_text(&exec(
+        &reg,
+        TASK_TOOL,
+        json!({ "resume": scenario, "description": "resume", "prompt": CONTINUE_PROMPT }),
+        &resumed,
+    ));
+    assert!(!again.contains(NO_CHECKPOINT), "{again}");
+    assert_eq!(probe(&reg)["prompts"][1], json!(CONTINUE_PROMPT));
 }
 
 #[test]
@@ -1079,7 +1142,12 @@ fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
     parked.wait_started();
     parked.release.send(()).unwrap();
     assert_eq!(reply_text(call.finish()), LIVE_ANSWER);
-    assert!(card.is_empty(), "the reply takes the row back");
+    assert_eq!(
+        card_lines(&card).first().map(|(text, _)| text.clone()),
+        Some(format!("{FINISHED_MARK}{call_row}")),
+        "the card stays until the reply's body takes the row"
+    );
+    assert_eq!(card.take().head, 0, "a finished card holds no head");
 }
 
 /// One turn of the scripted subagent model.
@@ -1220,12 +1288,14 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
     assert!(reused.is_error && reused.output.as_text().contains(NO_CHECKPOINT));
 }
 
-/// The host writes a failed call's error under its row, so a failed task must
-/// hand over no body, or the row would show the error twice.
-#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], false, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
-#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], true, None ; "a_fault_keeps_the_card")]
-#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], false, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
-fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, body: Option<&str>) {
+/// A finished task hands its row one body, and the card keeps its last frame
+/// until that body takes the row. An answer's body is the answer alone, and a
+/// failure's keeps the card's last frame on top of why it failed, without the
+/// resume hint that only the model reads.
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], true, LIVE_ANSWER ; "an_answer_takes_the_row")]
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], true, FAULT_MSG ; "a_fault_keeps_the_card")]
+#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], false, FAULT_MSG ; "a_fault_before_any_frame_leaves_the_card_empty")]
+fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, verdict: &str) {
     let (reg, _host) = load_live_host();
     let chat = Chat::live();
     let (_run, run) = CancelToken::new();
@@ -1233,21 +1303,8 @@ fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, bod
 
     let card = wait_live_buf(&mut call.events, LIVE_CALL_ID);
     let (reply, failed) = done_text(&call.finish());
-    assert_eq!(failed, body.is_none(), "{reply}");
-    assert!(reply.contains(body.unwrap_or(FAULT_MSG)), "{reply}");
-
-    let bodies: Vec<String> = iter::from_fn(|| call.events.try_recv().ok())
-        .filter_map(|envelope| match envelope.event {
-            AgentEvent::ToolSnapshot { id, snapshot, .. } if id == LIVE_CALL_ID => {
-                Some(snapshot.text())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(bodies.len(), usize::from(body.is_some()), "{bodies:?}");
-    if let Some(answer) = body {
-        assert!(bodies[0].contains(answer), "{bodies:?}");
-    }
+    assert_eq!(failed, verdict == FAULT_MSG, "{reply}");
+    assert!(reply.contains(verdict), "{reply}");
 
     let shown = card_lines(&card);
     let kept_call = card_kept.then(|| format!("{FINISHED_MARK}{PEEK_ROW_PREFIX}{DRAWN_HEAD}"));
@@ -1256,4 +1313,16 @@ fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, bod
         kept_call,
         "{shown:?}"
     );
+
+    let bodies = bodies_of(&mut call.events, LIVE_CALL_ID);
+    let [body] = bodies.as_slice() else {
+        panic!("one body per finished task: {bodies:?}");
+    };
+    assert!(
+        body.contains(verdict) && !body.contains(RESUME_LEAD),
+        "{body}"
+    );
+    if let Some(kept_call) = kept_call {
+        assert_eq!(body.starts_with(&kept_call), failed, "{body}");
+    }
 }

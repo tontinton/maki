@@ -1165,9 +1165,9 @@ async fn session(
     // the same thing as a live annotation.
     let spec = model.spec();
     if let Some(sink) = &agent_ctx.live_sink
-        && spec != agent_ctx.model.spec()
+        && let Some(label) = agent_ctx.model.subagent_label(&spec)
     {
-        let _ = sink.send(ToolLive::Annotation(spec));
+        let _ = sink.send(ToolLive::Annotation(label.to_owned()));
     }
 
     let mut tools_json = match tools_val {
@@ -2019,14 +2019,18 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 ///
 /// With `view`, maki draws a live card of the run into that buffer, in the
 /// same marks as the chat's own tool rows: the latest tool calls, and while no
-/// call runs, what the subagent does instead (thinking, a retry, or the first
-/// line of the text it writes). A step that runs 10 seconds or more shows how
-/// long it has run. Show the card on the tool call's row with
+/// call runs, what the subagent does instead. The card shows `thinking` from
+/// the moment the run starts. Once there are calls, thinking trails the newest
+/// call's row (`· thinking`), and a retry or the first line of the text it
+/// writes takes a line of its own. A step that runs 10 seconds or more shows
+/// how long it has run. Each line is cut to 72 columns, so it fits one row
+/// even inside a batch. Show the card on the tool call's row with
 /// `ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
 /// so the row stays empty until the card has something to show. Pass the same
-/// buffer to the next prompt to keep its calls. A successful run empties the
-/// buffer, so the tool's reply can use the row. A failed or cancelled run
-/// leaves its last frame there.
+/// buffer to the next prompt to keep its calls. Every run leaves its last
+/// frame in the buffer, a failed or cancelled one with its unfinished calls
+/// marked cancelled. So return the answer as the tool reply's `body`: it
+/// takes the row over from the card in one step.
 ///
 /// @param message string User message to send.
 /// @param opts table? Optional fields:
@@ -3748,7 +3752,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prompt_paints_its_card_then_hands_the_row_back() {
+    async fn a_prompt_paints_its_card_and_leaves_it_for_the_reply() {
         let lua = Lua::new();
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
         let (mut streamed, replies) = hanging_provider(&mut ctx);
@@ -3764,7 +3768,12 @@ mod tests {
 
         assert_eq!(error, None);
         assert_eq!(text.as_deref(), Some(FIRST_REPLY));
-        assert!(buf.is_empty(), "the reply takes the row back");
+        assert_eq!(
+            shown(&buf),
+            [card_text(1)],
+            "the card stays until the reply's body takes the row"
+        );
+        assert_eq!(buf.take().head, 0, "a finished card holds no head");
     }
 
     /// Dropping a prompt mid-run is how a cancelled task ends, and the drop may
