@@ -280,6 +280,8 @@ mod tests {
             subsidised_list_cost: None,
             context_size: Some(context_size),
             context_window: WINDOW,
+            duration_ms: 0,
+            ttft_ms: None,
         })))
     }
 
@@ -416,6 +418,8 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: Some(SUB_SIZE),
                 context_window: SUB_WINDOW,
+                duration_ms: 0,
+                ttft_ms: None,
             },
         ))));
 

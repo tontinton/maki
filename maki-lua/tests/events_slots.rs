@@ -28,7 +28,7 @@ use maki_lua::{
     PluginPermissions, SessionEndReason, UiAction,
 };
 use maki_providers::{
-    CompactionMark, ContentBlock, ImageMediaType, ImageSource, Message, Role,
+    CompactionMark, ContentBlock, ImageMediaType, ImageSource, Message, Role, TokenUsage,
     estimate_message_tokens,
 };
 use maki_storage::id::MakiId;
@@ -266,6 +266,9 @@ fn fire_reply(host: &PluginHost, reply: &Message) {
         None,
         HostEvent::TurnComplete {
             message: reply,
+            usage: &TokenUsage::default(),
+            duration_ms: 0,
+            ttft_ms: None,
             context_size: None,
             context_window: 0,
             id: None,

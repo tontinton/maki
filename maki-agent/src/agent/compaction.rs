@@ -1318,6 +1318,8 @@ fn finish_compact(
     let Answered {
         mut response,
         squeezed,
+        duration_ms,
+        ttft_ms,
         ..
     } = answered;
     let called_tools = response.message.has_tool_calls();
@@ -1362,6 +1364,8 @@ fn finish_compact(
         subsidised_list_cost: model.subsidised_list_cost(&response.usage, opts.fast),
         context_size: Some(context_size),
         context_window: hooks.model.context_window,
+        duration_ms,
+        ttft_ms,
     })));
     // Swapping the history for a summary the model never finished would
     // throw the session away for nothing.

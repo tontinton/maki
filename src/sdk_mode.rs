@@ -1990,6 +1990,8 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                duration_ms: 0,
+                ttft_ms: None,
             })),
             ending,
         ] {
@@ -2485,6 +2487,8 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                duration_ms: 0,
+                ttft_ms: None,
             })),
         ))
         .unwrap();

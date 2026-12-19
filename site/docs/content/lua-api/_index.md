@@ -952,6 +952,11 @@ name the session now running or focused. What each event adds:
   request fires it as well, with the summary as `data.message`. Nothing
   marks it as a summary, and it fires even when the summary comes back
   empty and no `"CompactionDone"` follows. For cost, read `"TurnEnd"`.
+  `data.usage` has the same four token fields as `"TurnEnd"`, for this
+  response only. `data.duration_ms` is how long the request behind it took,
+  without failed attempts or the waits between them. `data.ttft_ms` counts
+  from the same start to the first output, and is absent when nothing was
+  streamed. Tokens per second is `output_tokens / (duration_ms - ttft_ms)`.
 - `"AutoCompacting"`: `data.context_size` and `data.context_window` at
   trigger time.
 - `"CompactionDone"`: `data.context_size_before`,
