@@ -4,9 +4,26 @@ local ToolView = require("maki.tool_view")
 local DESCRIPTION = [[Write content to a file, replacing existing content.
 
 - Creates parent directories if needed.
+- Overwriting a file that ends with a newline keeps one when `content` omits it.
 - Always read the file first before writing.
 - NEVER create files unless absolutely necessary - prefer editing existing files.
 - NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.]]
+
+-- `read` never shows the trailing newline, so the model drops it from
+-- `content` more often than not. An overwrite keeps the state a file came
+-- with; an append writes the file's tail verbatim, so it keeps whatever
+-- the appended text ends with. A caller that holds the file's real bytes,
+-- like the Python sandbox, sends `exact` and gets them unchanged.
+local function preserve_trailing_newline(path, content)
+  if content == "" then
+    return content
+  end
+  local tail = maki.fs.read_bytes(path, { offset = -1 })
+  if tail and buffer.len(tail) > 0 and buffer.tostring(tail) == "\n" and content:sub(-1) ~= "\n" then
+    return content .. "\n"
+  end
+  return content
+end
 
 local function write_view_opts(ctx)
   local tol = ctx:tool_output_lines()
@@ -51,6 +68,10 @@ maki.api.register_tool({
         type = "boolean",
         description = "Add content to the end of the file instead of replacing it",
       },
+      exact = {
+        type = "boolean",
+        description = "Write `content` byte-for-byte, skipping the trailing-newline preservation. Callers that hold the file's real bytes set this, like the Python sandbox's `open()`.",
+      },
     },
   },
 
@@ -86,6 +107,10 @@ maki.api.register_tool({
       if mkdir_err then
         return { llm_output = "write error: " .. mkdir_err, is_error = true }
       end
+    end
+
+    if not input.append and not input.exact then
+      content = preserve_trailing_newline(path, content)
     end
 
     local write = input.append and maki.fs.append or maki.fs.write

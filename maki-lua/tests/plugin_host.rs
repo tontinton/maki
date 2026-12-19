@@ -6227,6 +6227,39 @@ fn write_tool_append_reports_appended_bytes_and_file_size() {
     );
 }
 
+/// `read` never shows the trailing newline, so an overwrite whose `content`
+/// omits one must not drop it from a file that ended with it. An append is
+/// the file's tail verbatim, so it adds nothing. `exact` is a caller holding
+/// the file's real bytes, like the Python sandbox: the content lands as is.
+#[test_case::test_case("alpha\n", "beta", "beta\n", false, false ; "overwrite_keeps_a_trailing_newline")]
+#[test_case::test_case("alpha", "beta", "beta", false, false ; "overwrite_adds_no_newline_without_one")]
+#[test_case::test_case("alpha\n", "beta", "alpha\nbeta", true, false ; "append_stays_verbatim")]
+#[test_case::test_case("", "beta", "beta", false, false ; "a_new_file_stays_verbatim")]
+#[test_case::test_case("alpha\n", "beta", "beta", false, true ; "exact_skips_the_preservation")]
+fn write_tool_preserves_a_trailing_newline(
+    existing: &str,
+    content: &str,
+    expected: &str,
+    append: bool,
+    exact: bool,
+) {
+    let (reg, _host) = builtins_host();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("notes.txt");
+    if !existing.is_empty() {
+        std::fs::write(&path, existing).unwrap();
+    }
+
+    exec_tool(
+        &reg,
+        "write",
+        serde_json::json!({"path": path, "content": content, "append": append, "exact": exact}),
+    )
+    .unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+}
+
 /// The paths are not `.md`: compiling the markdown syntax costs seconds of
 /// CPU in a debug build, which a loaded CI runner stretches past the 30s
 /// restore barrier, and the assertions only read plain text.
