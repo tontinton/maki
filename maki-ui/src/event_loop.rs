@@ -76,6 +76,7 @@ use crate::app::{
     turn_response,
 };
 use crate::appearance::{self, Background};
+use crate::backend::Tui;
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
@@ -652,7 +653,7 @@ async fn provider_quota_for_slug(
 }
 
 pub(crate) struct EventLoop<'t> {
-    terminal: &'t mut ratatui::DefaultTerminal,
+    terminal: &'t mut Tui,
     sessions: Vec<SessionRuntime>,
     focused: usize,
     /// The `(session, task)` pair whose transcript was on screen last frame.
@@ -948,10 +949,7 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
 }
 
 impl<'t> EventLoop<'t> {
-    pub(crate) async fn new(
-        terminal: &'t mut ratatui::DefaultTerminal,
-        params: EventLoopParams,
-    ) -> Result<Self> {
+    pub(crate) async fn new(terminal: &'t mut Tui, params: EventLoopParams) -> Result<Self> {
         let EventLoopParams {
             mut model,
             needs_login,
