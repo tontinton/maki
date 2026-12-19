@@ -1183,10 +1183,11 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{File, OpenOptions};
     #[cfg(unix)]
-    use std::io::Write;
-    use std::io::{Seek, SeekFrom};
+    use std::fs::File;
+    use std::fs::OpenOptions;
+    #[cfg(unix)]
+    use std::io::{Seek, SeekFrom, Write};
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime};
 
@@ -1202,6 +1203,7 @@ mod tests {
     const BINARY_CONTENT: &[u8] = b"\0\xff\x80\r\n";
     const REPLACEMENT_CONTENT: &str = "replacement";
     const FS_WRITE_PERMISSION: &str = "fs_write";
+    #[cfg(unix)]
     const READ_LIMIT_ERROR: &str = "file exceeds the 67108864-byte read limit";
     const TEST_PLUGIN: &str = "test";
 
