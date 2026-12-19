@@ -268,7 +268,7 @@ async fn read(
 }
 
 /// The focused tab, or under a headless driver the one session it runs.
-async fn focused_session(
+pub(crate) async fn focused_session(
     lua: &Lua,
     tx: Option<&UnboundedSender<UiAction>>,
 ) -> Result<String, String> {

@@ -1722,7 +1722,7 @@ through optional callbacks while the tool runs.
 
 **Parameters:**
 
-- `{ctx}` (`LuaCtx`) Agent context.
+- `{ctx}` (`LuaCtx|table`) Agent context, or a direct command's session for the bundled skill.
 - `{name}` (`string`) Tool name, e.g. `"bash"`, `"read"`.
 - `{input}` (`table|any`) Tool input (JSON-serializable). Must match the tool's `input_schema`.
 - `{opts?}` (`table?`) Optional fields:
