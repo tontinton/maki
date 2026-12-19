@@ -139,6 +139,33 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `web` | 3 | webfetch, websearch |
 | `other` | 3 | Every other tool, MCP tools included |
 
+### `ui.status_bar_hide`
+
+List of built-in segments to omit from the right side of the bottom status bar. Defaults to an empty list, so every segment shows. Setting this in a project `init.lua` replaces the global list, and `{}` clears it.
+
+```lua
+maki.setup({
+    ui = {
+        status_bar_hide = { "subsidy", "global_cost" },
+    },
+})
+```
+
+Left-side indicators (spinner, mode, chat name, retry banner, flashes, and errors) always stay on the left. Safety badges (`[restricted]` and `[yolo]`) always appear when active and cannot be hidden.
+
+| Segment | Description |
+|---------|-------------|
+| `cwd` | Working directory and Git branch, truncated from the left when space is tight |
+| `model` | Active model ID (or model picker preview) |
+| `thinking` | Thinking effort badge when thinking is enabled |
+| `fast` | `[fast]` badge when fast mode is on |
+| `workflow` | `[workflow]` badge when workflow mode is on |
+| `plugins` | Segments registered by plugins via `maki.ui.status_segment` |
+| `context` | Context usage and window size, e.g. `12k/200k (6%)` |
+| `cost` | Focused chat cost, e.g. `$0.250` |
+| `subsidy` | List-price comparison and subscription label on subsidised models, e.g. `(~$0.250 Max)` |
+| `global_cost` | Whole-session cost when subagents are present, e.g. `Σ$1.500` |
+
 ### `agent`
 
 | Field | Type | Default | Min | Description |

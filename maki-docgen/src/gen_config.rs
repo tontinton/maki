@@ -4,7 +4,8 @@ use std::sync::Arc;
 use maki_agent::tools::ToolRegistry;
 use maki_config::{
     AgentConfig, ConfigField, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, NetConfig,
-    ProviderConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig,
+    ProviderConfig, StatusBarSegment, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
+    ToolOutputLines, UiConfig,
 };
 use maki_lua::{PluginHost, PluginOptionSpecs};
 
@@ -323,6 +324,44 @@ fn write_telemetry_section(out: &mut String) {
     .unwrap();
 }
 
+fn write_status_bar_section(out: &mut String) {
+    writeln!(out, "### `ui.status_bar_hide`\n").unwrap();
+    writeln!(
+        out,
+        "List of built-in segments to omit from the right side of the bottom \
+         status bar. Defaults to an empty list, so every segment shows. Setting \
+         this in a project `init.lua` replaces the global list, and `{{}}` \
+         clears it.\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\
+```lua
+maki.setup({{
+    ui = {{
+        status_bar_hide = {{ \"subsidy\", \"global_cost\" }},
+    }},
+}})
+```
+"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "Left-side indicators (spinner, mode, chat name, retry banner, flashes, \
+         and errors) always stay on the left. Safety badges (`[restricted]` and \
+         `[yolo]`) always appear when active and cannot be hidden.\n"
+    )
+    .unwrap();
+    writeln!(out, "| Segment | Description |").unwrap();
+    writeln!(out, "|---------|-------------|").unwrap();
+    for segment in StatusBarSegment::ALL {
+        writeln!(out, "| `{}` | {} |", segment.name(), segment.describes()).unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
 fn write_tool_output_section(out: &mut String) {
     writeln!(out, "### `ui.tool_output_lines`\n").unwrap();
     writeln!(
@@ -440,6 +479,7 @@ All fields are optional. Typos in field names cause an error right away.
     write_section(&mut out, "[ui]", UiConfig::FIELDS);
     write_theme_section(&mut out);
     write_tool_output_section(&mut out);
+    write_status_bar_section(&mut out);
     write_section(&mut out, "[agent]", AgentConfig::FIELDS);
     write_section(&mut out, "[provider]", ProviderConfig::FIELDS);
     write_section(&mut out, "[storage]", StorageConfig::FIELDS);

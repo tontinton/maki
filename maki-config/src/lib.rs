@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU16;
@@ -24,6 +24,7 @@ const ENV_FILE: &str = ".env";
 const OLD_MCP_PREFIX: &str = "mcp:";
 pub const UNTRUSTED_PROJECT_WRITE: &str =
     "folder is not trusted, so nothing was saved to .maki/permissions.toml";
+const DUPLICATE_STATUS_BAR_SEGMENT: &str = "duplicate status bar segment";
 
 /// Held across `append_permission_rule`'s read-modify-write, so always-answers
 /// from any session or tab of this process land one after another instead of
@@ -746,7 +747,82 @@ pub struct UiFileConfig {
     pub clock_format: Option<ClockFormat>,
     #[merge(nested_option)]
     pub tool_output_lines: Option<ToolOutputLinesFile>,
+    #[serde(default, deserialize_with = "deserialize_status_bar_hide")]
+    pub status_bar_hide: Option<HashSet<StatusBarSegment>>,
     pub max_input_lines: Option<u32>,
+}
+
+/// Right-side bottom status bar segments that `ui.status_bar_hide` can omit.
+/// Safety badges (`[restricted]`, `[yolo]`) stay out so they always show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, VariantArray)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusBarSegment {
+    Cwd,
+    Model,
+    Thinking,
+    Fast,
+    Workflow,
+    Plugins,
+    Context,
+    Cost,
+    Subsidy,
+    GlobalCost,
+}
+
+impl StatusBarSegment {
+    pub const ALL: &'static [Self] = <Self as VariantArray>::VARIANTS;
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cwd => "cwd",
+            Self::Model => "model",
+            Self::Thinking => "thinking",
+            Self::Fast => "fast",
+            Self::Workflow => "workflow",
+            Self::Plugins => "plugins",
+            Self::Context => "context",
+            Self::Cost => "cost",
+            Self::Subsidy => "subsidy",
+            Self::GlobalCost => "global_cost",
+        }
+    }
+
+    pub const fn describes(self) -> &'static str {
+        match self {
+            Self::Cwd => {
+                "Working directory and Git branch, truncated from the left when space is tight"
+            }
+            Self::Model => "Active model ID (or model picker preview)",
+            Self::Thinking => "Thinking effort badge when thinking is enabled",
+            Self::Fast => "`[fast]` badge when fast mode is on",
+            Self::Workflow => "`[workflow]` badge when workflow mode is on",
+            Self::Plugins => "Segments registered by plugins via `maki.ui.status_segment`",
+            Self::Context => "Context usage and window size, e.g. `12k/200k (6%)`",
+            Self::Cost => "Focused chat cost, e.g. `$0.250`",
+            Self::Subsidy => {
+                "List-price comparison and subscription label on subsidised models, e.g. `(~$0.250 Max)`"
+            }
+            Self::GlobalCost => "Whole-session cost when subagents are present, e.g. `Σ$1.500`",
+        }
+    }
+}
+
+fn deserialize_status_bar_hide<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HashSet<StatusBarSegment>>, D::Error> {
+    let Some(list) = Option::<Vec<StatusBarSegment>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut hidden = HashSet::with_capacity(list.len());
+    for segment in list {
+        if !hidden.insert(segment) {
+            return Err(D::Error::custom(format!(
+                "{DUPLICATE_STATUS_BAR_SEGMENT}: {}",
+                segment.name()
+            )));
+        }
+    }
+    Ok(Some(hidden))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1345,6 +1421,9 @@ pub struct UiConfig {
 
     #[config(skip, default = "ToolOutputLines::default()")]
     pub tool_output_lines: ToolOutputLines,
+
+    #[config(skip, default = "HashSet::new()")]
+    pub status_bar_hide: HashSet<StatusBarSegment>,
 }
 
 impl UiConfig {
@@ -1371,6 +1450,7 @@ impl UiConfig {
             clock_format: f.clock_format.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
+            status_bar_hide: f.status_bar_hide.unwrap_or_default(),
         }
     }
 }
@@ -2996,6 +3076,7 @@ mod tests {
     const EXAMPLE_HOST: &str = "example.com";
     const PINNED_PORT: u16 = 7777;
     const OTHER_PORT: u16 = 8443;
+    const UNKNOWN_VARIANT_ERR: &str = "unknown variant";
 
     /// `--trust`, the grant that reads and writes no state directory.
     fn session_trusted(root: &Path) -> ProjectConfig {
@@ -5017,5 +5098,68 @@ mod tests {
             expand_env("Bearer ${MAKI_TEST_HDR_EMPTY_71535}"),
             Err("MAKI_TEST_HDR_EMPTY_71535".to_string())
         );
+    }
+
+    #[test_case(&[], &[]                                                                     ; "empty_hides_nothing")]
+    #[test_case(&["subsidy", "global_cost"], &[StatusBarSegment::Subsidy, StatusBarSegment::GlobalCost] ; "hides_named_segments")]
+    fn status_bar_hide_deserializes(names: &[&str], expected: &[StatusBarSegment]) {
+        let raw: RawConfig = serde_json::from_value(serde_json::json!({
+            "ui": { "status_bar_hide": names }
+        }))
+        .unwrap();
+        let config = raw.into_config(&[]).unwrap();
+        assert_eq!(
+            config.ui.status_bar_hide,
+            expected.iter().copied().collect::<HashSet<_>>()
+        );
+    }
+
+    #[test_case(&["not_a_segment"], UNKNOWN_VARIANT_ERR          ; "unknown_segment")]
+    #[test_case(&["yolo"],          UNKNOWN_VARIANT_ERR          ; "yolo_cannot_be_hidden")]
+    #[test_case(&["restricted"],    UNKNOWN_VARIANT_ERR          ; "restricted_cannot_be_hidden")]
+    #[test_case(&["cost", "cost"],  DUPLICATE_STATUS_BAR_SEGMENT ; "duplicate_segment")]
+    fn status_bar_hide_rejects_invalid_entries(names: &[&str], expected_msg: &str) {
+        let err = serde_json::from_value::<RawConfig>(serde_json::json!({
+            "ui": { "status_bar_hide": names }
+        }))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(expected_msg),
+            "expected {expected_msg:?} in {err}"
+        );
+    }
+
+    #[test]
+    fn status_bar_hide_project_list_replaces_global_and_empty_clears() {
+        let mut base = RawConfig {
+            ui: UiFileConfig {
+                status_bar_hide: Some(HashSet::from([
+                    StatusBarSegment::Subsidy,
+                    StatusBarSegment::GlobalCost,
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        base.merge(RawConfig::default());
+        assert_eq!(base.ui.status_bar_hide.as_ref().map(HashSet::len), Some(2));
+
+        base.merge(RawConfig {
+            ui: UiFileConfig {
+                status_bar_hide: Some(HashSet::new()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let config = base.into_config(&[]).unwrap();
+        assert!(config.ui.status_bar_hide.is_empty());
+    }
+
+    #[test]
+    fn status_bar_segment_names_match_serde_serialization() {
+        for &segment in StatusBarSegment::ALL {
+            let serialized = serde_json::to_value(segment).unwrap();
+            assert_eq!(serialized, JsonValue::String(segment.name().into()));
+        }
     }
 }
