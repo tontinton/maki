@@ -23,6 +23,7 @@ use maki_protocol::{
     Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::LOG_FORMAT_VERSION;
+use maki_server::HostSettings;
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -43,13 +44,13 @@ use crate::native::{
 };
 
 const PEER: &str = "the maki host";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The first redial is at once, the next after this, doubling up to
 /// [`RECONNECT_MAX`].
 const RECONNECT_FIRST: Duration = Duration::from_millis(100);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
-/// About a minute of tries before the host counts as gone.
-const RECONNECT_ATTEMPTS: u32 = 16;
-/// For the dial, `initialize` and `maki/info` together.
+/// For the dial, `initialize` and `maki/info` together, unless the
+/// [`Dialer`] sets its own.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REBIND_TIMEOUT: Duration = Duration::from_secs(10);
 const UNREADABLE: &str = "unreadable answer";
@@ -66,6 +67,12 @@ pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 #[async_trait]
 pub trait Dialer: Send + Sync + 'static {
     async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)>;
+
+    /// How long the dial, `initialize` and `maki/info` may take together.
+    /// A dial that waits on a person, like an ssh login, needs longer.
+    fn handshake_timeout(&self) -> Duration {
+        HANDSHAKE_TIMEOUT
+    }
 }
 
 pub struct RemoteHost {
@@ -355,7 +362,7 @@ impl Shared {
     }
 
     async fn handshake(self: &Arc<Self>, dialer: &dyn Dialer) -> Result<Connection, Unreached> {
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let deadline = Instant::now() + dialer.handshake_timeout();
         let (reader, writer) = timeout_at(deadline, dialer.dial())
             .await
             .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)))
@@ -586,7 +593,8 @@ impl Shared {
 }
 
 /// Dials again each time the connection is lost, until the host stays out
-/// of reach or refuses the native wire.
+/// of reach for as long as it keeps a dropped subscription, or refuses the
+/// native wire.
 async fn redial(shared: Arc<Shared>, dialer: Arc<dyn Dialer>, mut conn: Connection) {
     loop {
         conn.closed().await;
@@ -608,14 +616,17 @@ async fn redial(shared: Arc<Shared>, dialer: Arc<dyn Dialer>, mut conn: Connecti
     }
 }
 
+/// Past the host's rebind grace its subscriptions are gone, so a later
+/// connection could not take the streams back.
 async fn reconnect(shared: &Arc<Shared>, dialer: &dyn Dialer) -> Result<Connection, ApiError> {
+    let give_up = Instant::now() + HostSettings::default().rebind_grace;
     let mut delay = RECONNECT_FIRST;
     let mut attempt = 1;
     loop {
         match shared.handshake(dialer).await {
             Ok(conn) => return Ok(conn),
             Err(Unreached::Refused(e)) => return Err(e),
-            Err(Unreached::Lost(e)) if attempt >= RECONNECT_ATTEMPTS => return Err(e),
+            Err(Unreached::Lost(e)) if Instant::now() >= give_up => return Err(e),
             Err(Unreached::Lost(e)) => {
                 debug!(attempt, error = %e, "could not reach the host again")
             }
@@ -640,8 +651,12 @@ async fn introduce(conn: &Connection) -> Result<HostInfo, Unreached> {
         .map_err(Unreached::Lost)?;
     if info.message_format > LOG_FORMAT_VERSION {
         let found = info.message_format;
+        let theirs = match info.version.as_str() {
+            "" => String::new(),
+            version => format!(" (maki {version})"),
+        };
         let message = format!(
-            "{PEER} {NEWER_MESSAGES} ({found}), this maki reads up to {LOG_FORMAT_VERSION}, {UPGRADE}"
+            "{PEER}{theirs} {NEWER_MESSAGES} ({found}), this maki {VERSION} reads up to {LOG_FORMAT_VERSION}, {UPGRADE}"
         );
         return Err(Unreached::Refused(ApiError::Incompatible { message }));
     }
@@ -981,13 +996,37 @@ impl Drop for FeedGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use futures::FutureExt;
+    use maki_server::testing::scripted_host;
+    use tempfile::TempDir;
 
     use super::*;
-    use crate::testing::connect;
+    use crate::testing::{NO_LATENCY, Pipes, connect};
 
     const HANDED_OUT: &str = "a call got a connection that closed";
     const NOT_HANDED: &str = "a call never got the new connection";
+    const NOT_CONNECTED: &str = "the host is reached";
+    const GAVE_UP_EARLY: &str = "gave up while the host still kept the subscriptions";
+    const NEVER_GAVE_UP: &str = "kept dialing once the host let the subscriptions go";
+    const FEED_CAPACITY: usize = 64;
+
+    /// Reaches the host until it is lost, then never again.
+    struct Vanishing {
+        pipes: Arc<Pipes>,
+        lost: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Dialer for Vanishing {
+        async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+            if self.lost.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            self.pipes.dial().await
+        }
+    }
 
     fn idle(_: &Connection) -> Demux {
         Demux {
@@ -1016,5 +1055,29 @@ mod tests {
         shared.link.send_replace(Link::Up(next));
         let handed = waiting.await.expect(NOT_HANDED);
         assert!(!handed.is_closed(), "{HANDED_OUT}");
+    }
+
+    /// A host keeps a dropped subscription for its rebind grace, so the
+    /// redial lasts that long, and no longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_host_is_dialed_until_its_rebind_grace_runs_out() {
+        let cwd = TempDir::new().unwrap();
+        let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
+        let dialer = Arc::new(Vanishing {
+            pipes: Pipes::new(host, cwd.path(), NO_LATENCY),
+            lost: AtomicBool::new(false),
+        });
+        let remote = RemoteHost::connect(dialer.clone(), FEED_CAPACITY)
+            .await
+            .expect(NOT_CONNECTED);
+
+        dialer.lost.store(true, Ordering::Release);
+        dialer.pipes.cut();
+
+        let grace = HostSettings::default().rebind_grace;
+        let early = timeout(grace - RECONNECT_MAX, remote.gone()).await;
+        assert!(early.is_err(), "{GAVE_UP_EARLY}");
+        let late = timeout(RECONNECT_MAX * 3, remote.gone()).await;
+        assert!(late.is_ok(), "{NEVER_GAVE_UP}");
     }
 }

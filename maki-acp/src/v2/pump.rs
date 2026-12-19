@@ -570,7 +570,7 @@ impl Pump {
                 return;
             }
             state.live = None;
-            state.fail_held(&api_error(error));
+            state.fail_held(&api_error(error, &host.info()));
         }
         if let Err(e) = host.detach(&self.params.subscription).await {
             debug!(error = %e, "the lost subscription was gone already");

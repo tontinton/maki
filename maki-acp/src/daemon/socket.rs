@@ -53,6 +53,10 @@ pub enum SocketError {
     ForeignPeer { peer: u32, own: u32 },
     #[error("maki serve already runs on {0}")]
     InUse(PathBuf),
+    #[error(
+        "a maki serve holds the lock of {0} but does not answer there, so no other can start. Stop that process, or wait until it exits"
+    )]
+    LockHeld(PathBuf),
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,

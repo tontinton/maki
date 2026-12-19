@@ -34,8 +34,9 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--max-turns`, `--max-budget-usd` | error | yes | yes |
 | `--permission-mode` | error | error | yes |
 | `--include-partial-messages` | no | no | yes |
+| `--remote` | error | yes | yes |
 
-`no` means the flag is ignored. `error` means Maki exits before the run starts. Subcommands reject `--image`, `--max-turns`, `--max-budget-usd`, `--permission-mode` and the system prompt flags, except that [`maki acp`](#maki-acp) and [`maki prompt`](#maki-prompt) take the system prompt flags.
+`no` means the flag is ignored. `error` means Maki exits before the run starts. Subcommands reject `--image`, `--max-turns`, `--max-budget-usd`, `--permission-mode`, `--remote` and the system prompt flags, except that [`maki acp`](#maki-acp) and [`maki prompt`](#maki-prompt) take the system prompt flags.
 
 ### Shared flags (detail)
 
@@ -66,6 +67,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
+| `--remote <TARGET>` | Run `--print` or SDK mode in a [`maki serve`](/docs/remote/) daemon: `host[:/folder]` over ssh, or `unix:<socket>`. Flags that only shape this machine's stack, like `--max-turns` and `--system-prompt`, are refused with it. See [Remote Sessions](/docs/remote/#run-headless-on-a-host) |
 
 Pass the system prompt flags again when you resume a session. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
 
@@ -210,7 +212,34 @@ maki --no-jit acp
 maki --append-system-prompt "..." acp
 ```
 
-Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand flags are only `-m` / `--model` and `--yolo`. Global flags like `--no-jit` must come before the subcommand.
+Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand flags are only `-m` / `--model`, `--yolo` and `--attach`. Global flags like `--no-jit` must come before the subcommand.
+
+`maki acp --attach` runs the editor's sessions in this machine's [`maki serve`](/docs/remote/#editors), started if need be, so they outlive the editor. It refuses `-m` and `--yolo`.
+
+### `maki serve`
+
+```bash
+maki serve                      # start the daemon in the background
+maki serve --foreground         # run it here, for a service manager
+maki serve status
+maki serve stop [--drain]
+maki serve restart [--drain]
+```
+
+Keeps sessions running with no client attached, one worker per project folder. Clients start it when it is not running. `--drain` lets every run finish first. See [Remote Sessions](/docs/remote/#start-the-daemon), and [Configuration](/docs/configuration/#serve) for the socket and the idle timeout.
+
+### `maki attach`
+
+```bash
+maki attach                     # sessions of this machine's daemon
+maki attach devbox              # every session of the daemon on devbox, over ssh
+maki attach devbox:/srv/app     # the sessions of one folder there
+maki attach unix:/path/to/sock  # the daemon behind that socket
+maki attach --json
+maki attach --stdio             # the bridge --remote runs over ssh
+```
+
+Lists live and stored sessions, newest first, marked as in `maki session list`, `[needs input]` included. `--stdio` carries the session API between stdio and this machine's daemon, starting it if need be, and prints nothing else. `ssh host maki attach --stdio` is what `--remote host` runs. See [Remote Sessions](/docs/remote/#list-sessions).
 
 ### `maki index`
 

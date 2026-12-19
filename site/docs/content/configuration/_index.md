@@ -68,7 +68,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `always_workflow` | bool | `false` | Start every session with workflow mode (task callable inside code_execution) |
 | `always_thinking` | bool \| string | `none` | Pin the thinking level of every new session: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Unset, new sessions start at the last `/thinking` level |
 | `context_window` | u32 | `none` | Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size) |
-| `unattended_asks` | string \| table | `wait` | What a session does with a permission prompt or question that no attached client can answer. `"wait"` keeps it open until a client that can answer attaches. `{ deny_after = "10m" }` denies it after that long, at most `168h`. `maki -p` always denies at once. The bundled [`ask_notify`](/docs/configuration/#plugins-ask-notify) plugin can notify you while it waits |
+| `unattended_asks` | string \| table | `wait` | What a session does with a permission prompt or question that no attached client can answer. `"wait"` keeps it open until a client that can answer attaches. `{ deny_after = "10m" }` denies it after that long, at most `168h`. `maki -p` denies at once, with or without `--remote`. The bundled [`ask_notify`](/docs/configuration/#plugins-ask-notify) plugin can notify you while it waits |
 
 ### `ui`
 
@@ -225,7 +225,7 @@ maki.setup({
 })
 ```
 
-`socket` is an absolute path, `~/` allowed. Unset, it is `$XDG_RUNTIME_DIR/maki/serve.sock`. Maki never falls back to a shared directory like `/tmp`, so where `XDG_RUNTIME_DIR` is unset, as on macOS, `maki serve` needs this. The directory must be yours and closed to everyone else (mode `700`), and Maki creates it that way if it is missing. `idle_timeout` is a duration like `"30m"` or `"8h"`. Once the daemon has had no client and no session for that long, it stops. Unset, it runs until `maki serve stop`. While it runs, the daemon holds a lock file beside the socket, `serve.sock.lock` for `serve.sock`. The daemon, `maki serve status|stop|restart` and `maki session list` run only the global `init.lua` to read this, with no plugins and with `--no-plugins` too, so they always agree on the socket.
+`socket` is an absolute path, `~/` allowed. Unset, it is `$XDG_RUNTIME_DIR/maki/serve.sock`. Maki never falls back to a shared directory like `/tmp`, so where `XDG_RUNTIME_DIR` is unset, as on macOS, `maki serve` needs this. The directory must be yours and closed to everyone else (mode `700`), and Maki creates it that way if it is missing. `idle_timeout` is a duration like `"30m"` or `"8h"`. Once the daemon has had no client and no session for that long, it stops. Unset, it runs until `maki serve stop`. While it runs, the daemon holds a lock file beside the socket, `serve.sock.lock` for `serve.sock`. The daemon, `maki serve status|stop|restart`, `maki session list` and every client of the daemon (`maki attach`, `--remote` and `maki acp --attach`) run only the global `init.lua` to read this, with no plugins and with `--no-plugins` too, so they always agree on the socket. A client starts the daemon on this socket when none runs. See [Remote Sessions](/docs/remote/).
 
 ### `instructions`
 

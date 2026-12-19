@@ -1,4 +1,6 @@
 mod acp;
+#[cfg(unix)]
+mod attach;
 mod migrate;
 #[cfg(unix)]
 mod serve;
@@ -21,18 +23,22 @@ use crate::cli::{
     AuthAction, Cli, Command, McpAction, MigrateAction, ServeAction, SessionAction, TrustAction,
 };
 use crate::project_trust;
+use crate::remote::Target;
 use crate::update;
 
 const CWD_GONE_MSG: &str =
     "the current directory no longer exists. cd somewhere else and try again";
 #[cfg(not(unix))]
 const SERVE_UNIX_ONLY: &str = "maki serve runs on unix only";
+#[cfg(not(unix))]
+const REMOTE_UNIX_ONLY: &str = "maki serve and its clients run on unix only";
 #[cfg(unix)]
 const DAEMON_UNREACHABLE: &str = "warning: cannot ask maki serve which sessions it runs";
 
 pub async fn dispatch(mut cli: Cli) -> Result<()> {
     env::current_dir().context(CWD_GONE_MSG)?;
     cli.check_run_path_flags()?;
+    cli.check_remote_flags()?;
     // First, so anything moved out of `~/.maki` lands before this start writes
     // a file of its own. `migrate xdg` is the same move asked for by hand.
     let legacy_notice = match cli.command {
@@ -107,11 +113,19 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             yolo,
             login_site,
             ask_trust,
+            attach,
         }) => {
             // ACP reads its own `--model` and `--yolo`, never the top-level ones.
             cli.model = model;
             cli.yolo = yolo;
-            acp::run(cli, login_site.into(), ask_trust).await?;
+            acp::run(cli, login_site.into(), ask_trust, attach).await?;
+        }
+        Some(Command::Attach {
+            target,
+            stdio,
+            json,
+        }) => {
+            attach(target, stdio, json, &cli).await?;
         }
         Some(Command::Serve { action, foreground }) => {
             serve(action, foreground, &cli).await?;
@@ -163,6 +177,16 @@ async fn serve(action: Option<ServeAction>, foreground: bool, cli: &Cli) -> Resu
 #[cfg(not(unix))]
 async fn serve(_action: Option<ServeAction>, _foreground: bool, _cli: &Cli) -> Result<()> {
     bail!(SERVE_UNIX_ONLY)
+}
+
+#[cfg(unix)]
+async fn attach(target: Option<Target>, stdio: bool, json: bool, cli: &Cli) -> Result<()> {
+    attach::run(target, stdio, json, cli.no_jit).await
+}
+
+#[cfg(not(unix))]
+async fn attach(_target: Option<Target>, _stdio: bool, _json: bool, _cli: &Cli) -> Result<()> {
+    bail!(REMOTE_UNIX_ONLY)
 }
 
 /// What `maki serve` says of the sessions it runs, for `maki session list`.

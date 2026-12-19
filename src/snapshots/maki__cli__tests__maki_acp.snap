@@ -13,5 +13,8 @@ Options:
       --yolo
           Skip all permission prompts
 
+      --attach
+          Serve the editor from this machine's `maki serve`, starting it if need be, so sessions outlive the editor. Each session runs on its folder's config there
+
   -h, --help
           Print help

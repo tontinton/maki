@@ -12,8 +12,8 @@ use std::sync::{Mutex, Weak};
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId as AcpSessionId};
 use futures::future::join_all;
 use maki_protocol::{
-    ApiError, BackgroundMode, ExcludedTools, Policy, QuestionMode, RejectCode, SessionApi,
-    SubscriptionId,
+    ApiError, BackgroundMode, ExcludedTools, HostInfo, Policy, QuestionMode, RejectCode,
+    SessionApi, SubscriptionId,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -227,8 +227,9 @@ pub(crate) fn policy(background: bool, questions: bool) -> Policy {
     }
 }
 
-/// The same codes and data in ACP v1 and v2.
-pub(crate) fn api_error(error: &ApiError) -> RpcError {
+/// The same codes and data in ACP v1 and v2. A feature `host` lacks names
+/// its version, so the editor shows which maki to upgrade.
+pub(crate) fn api_error(error: &ApiError, host: &HostInfo) -> RpcError {
     match error {
         // A session another maki holds is no internal error, nothing broke
         // here, and no `not found`, which would send the client looking for
@@ -250,7 +251,7 @@ pub(crate) fn api_error(error: &ApiError) -> RpcError {
                 | RejectCode::NotRunning,
             message,
         } => invalid_params(message),
-        _ => rpc_error(AcpError::internal_error().data(Value::String(error.to_string()))),
+        _ => rpc_error(AcpError::internal_error().data(Value::String(error.describe(host)))),
     }
 }
 

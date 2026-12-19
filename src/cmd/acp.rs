@@ -2,6 +2,8 @@ use std::env;
 use std::sync::Arc;
 
 use color_eyre::Result;
+#[cfg(not(unix))]
+use color_eyre::eyre::bail;
 
 use maki_acp::{AcpParams, RELAYED_ENV};
 use maki_agent::CancelToken;
@@ -18,8 +20,12 @@ use crate::cli::Cli;
 /// ssh, which the provider's login tells by itself, and a daemon's worker
 /// serves remote clients. `ask_trust` is set by the daemon, which restarts
 /// the worker once an answer changed the folder's trust, and reads the
-/// trust it started with from its `HostInfo`.
-pub async fn run(cli: Cli, login_site: LoginSite, ask_trust: bool) -> Result<()> {
+/// trust it started with from its `HostInfo`. `attach` serves the client
+/// from this machine's `maki serve` instead, with no stack of its own.
+pub async fn run(cli: Cli, login_site: LoginSite, ask_trust: bool, attach: bool) -> Result<()> {
+    if attach {
+        return attached(cli).await;
+    }
     // Taken before any `.env` loads, so a child for another folder never sees this one's.
     let child_env = env::vars_os().collect();
     let relay = env::var_os(RELAYED_ENV).is_none();
@@ -61,4 +67,14 @@ pub async fn run(cli: Cli, login_site: LoginSite, ask_trust: bool) -> Result<()>
     teardown.finish(stack.plugin_host);
     interrupt.exit_if_caught();
     Ok(())
+}
+
+#[cfg(unix)]
+async fn attached(cli: Cli) -> Result<()> {
+    super::attach::acp(cli).await
+}
+
+#[cfg(not(unix))]
+async fn attached(_cli: Cli) -> Result<()> {
+    bail!(super::REMOTE_UNIX_ONLY)
 }

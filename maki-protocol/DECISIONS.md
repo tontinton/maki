@@ -1044,3 +1044,66 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   session is `Running` or `RequiresAction` and no held work waits for its new worker,
   so an unanswered trust ask never holds it. `serve.idle_timeout` stops a daemon that
   had no client, no session in a worker and no held work for that long.
+
+## 28. Reaching the daemon
+
+**Decision.** Every client of `maki serve` is a `RemoteHost` on one of two transports:
+this user's socket, or ssh running `maki attach --stdio` on the host, a byte bridge to
+that host's socket. `--remote <host>[:<folder>]|unix:<socket>` runs `-p` and the SDK on
+it, `maki acp --attach` serves an editor from this machine's daemon, and `maki attach`
+lists the daemon's sessions. A client builds no local stack.
+
+**Why.** ssh already authenticates, encrypts and reaches hosts behind NAT, so the daemon
+never opens a network port, and the socket's checks (decision 27) stay the only way in.
+The native wire (decision 26) already redials and rebinds, so the transport only has to
+carry bytes.
+
+**Consequences.**
+- **Starting.** A client of this machine's daemon starts it when none runs, with the env
+  the client started with. `unix:<socket>` never starts a daemon: whoever chose that
+  socket runs it. Two starts that race both spawn a daemon. A daemon that finds the lock
+  held waits until the holder answers on the socket, then exits with code 75, and the
+  client that spawned it connects to the holder. Code 75 means only that another daemon
+  serves. A holder that never answers within the wait, like one that hangs while
+  stopping, makes the new daemon exit with code 69 and an error naming the lock, which
+  its start reports at once. A stopping daemon still holds the lock, so a restart waits
+  for it rather than failing.
+- **The log.** A start moves the last `serve.log` to `serve.log.1` before its daemon
+  writes, so the log tail a failed start shows is its own. A start that lost a race
+  moves the winner's log aside rather than wiping it.
+- **What travels.** A session starts from its open request alone (decision 24), so a
+  remote run sends `-m` and `--yolo` in `StartConfig`, and its session flags, policy and
+  prompt as a local one does. Flags only a local stack reads (`--system-prompt`,
+  `--append-system-prompt`, `--max-turns`, `--max-budget-usd`, the tool lists,
+  `--no-commands`, `--trust`, `--no-plugins`) are refused rather than dropped.
+- **A dropped link** leaves the run in the daemon. The headless client sends a command a
+  drop cut off again under the same key (decision 15), up to 3 sends in all, and its
+  stream rebinds from its resume point. `RemoteHost` dials again until the host's rebind
+  grace would have run out, since past it no subscription is left to take back. A
+  stream that ends without `SessionEnded` gives `-p` and the SDK an error result naming
+  the session and `-r <id> --remote <target>`, and exit code 1, since the run may still
+  go on there.
+- **Stopping.** A stop of the client cancels the run on the host, as a stop does to a
+  local one. ssh runs with SIGINT ignored, so Ctrl+C at the terminal leaves the link up
+  to carry the `Cancel All`. The client waits 10s for the host to take it, then says on
+  stderr that the run may still be going there, naming the session, and exits.
+- **Asks.** A host follows its own `unattended_asks`, which may wait for a client that
+  never comes. So on a remote host `-p` attends as `Interactive` and denies each
+  permission ask itself, unless `--yolo`, and denies at once as it does locally. A trust
+  ask holds every command and no print run can answer it, so `-p` ends at once with an
+  error naming the folder.
+- **ssh.** ssh keeps the terminal, so a password, second factor or key touch reaches the
+  user. Its dial gets a handshake deadline of its own, 10 minutes, long enough for that
+  and for the host's daemon to start cold. A socket keeps the short one. ssh runs with
+  `-a -x -o ClearAllForwardings=yes`, so no agent, X11 or port forwarding reaches the
+  daemon or the workers it spawns.
+- **Editors.** `maki acp --attach` takes the folders the editor sends as they are, so it
+  only reaches this machine's daemon. A project on another machine runs its agent there,
+  as Zed's remote projects do. A login before any session names the folder the process
+  started in (`LoginRequest::cwd`) only while a session runs there. Otherwise it names
+  none, and the daemon picks the one folder that offers the provider, so a sign-in never
+  starts a worker in whatever folder the editor started in.
+- **Versions.** A refusal at `initialize` names the maki version of both sides and which
+  one to upgrade. A client shows `ApiError::Unsupported` as "`<feature>` is not
+  supported by host v`<version>`" (`ApiError::describe`), keeping the error itself
+  structured. ACP errors use it too, so an editor sees the host's version.

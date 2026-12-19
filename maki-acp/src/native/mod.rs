@@ -33,6 +33,8 @@ const FIRST_SESSION_API_VERSION: u64 = 1;
 const ACP_VERSION: u64 = 2;
 pub(crate) const PROTOCOL_VERSION: &str = "protocolVersion";
 const INFO_FIELD: &str = "info";
+/// Where ACP v1 names the agent, which an older maki answers with.
+const AGENT_INFO_FIELD: &str = "agentInfo";
 const CAPABILITIES_FIELD: &str = "capabilities";
 const META_FIELD: &str = "_meta";
 const NAME_FIELD: &str = "name";
@@ -43,6 +45,7 @@ const NOT_NATIVE: &str =
     "not maki's session API (`sh.maki/session_api`): it is no maki host, or an older one";
 const NO_VERSION: &str = "no protocol version";
 pub(crate) const UPGRADE: &str = "upgrade this maki to reach it";
+const UPGRADE_HOST: &str = "upgrade maki on the host";
 const SESSION_API: &str = "session api";
 
 pub(crate) const INFO: &str = "maki/info";
@@ -191,13 +194,24 @@ fn initialize_at(session_api: u64) -> Value {
 
 /// Takes only the version this build speaks. A host that serves ACP
 /// instead, or another session api version, is refused under what it
-/// offered.
+/// offered, naming the maki version of both sides, so a person knows
+/// which one to upgrade.
 pub(crate) fn check_initialized(answer: &Value, peer: &str) -> Result<(), ApiError> {
+    let theirs = answer
+        .get(INFO_FIELD)
+        .or_else(|| answer.get(AGENT_INFO_FIELD))
+        .and_then(|info| info.get(VERSION_FIELD))
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |version| format!(" (maki {version})"));
     let message = match session_api(answer) {
         Some(SESSION_API_VERSION) => return Ok(()),
         Some(version) => {
+            let upgrade = match version > SESSION_API_VERSION {
+                true => UPGRADE,
+                false => UPGRADE_HOST,
+            };
             format!(
-                "{peer} speaks {SESSION_API} v{version}, this maki v{SESSION_API_VERSION}, {UPGRADE}"
+                "{peer} speaks {SESSION_API} v{version}{theirs}, this maki {VERSION} speaks v{SESSION_API_VERSION}, {upgrade}"
             )
         }
         None => {
@@ -208,7 +222,7 @@ pub(crate) fn check_initialized(answer: &Value, peer: &str) -> Result<(), ApiErr
                     || NO_VERSION.to_owned(),
                     |version| format!("ACP v{version}"),
                 );
-            format!("{peer} offered {offered}, {NOT_NATIVE}")
+            format!("{peer} offered {offered}{theirs} to this maki {VERSION}, {NOT_NATIVE}")
         }
     };
     Err(ApiError::Incompatible { message })
@@ -259,6 +273,7 @@ mod tests {
     const V1_OFFERED: &str = "offered ACP v1";
     const V2_OFFERED: &str = "offered ACP v2";
     const NEWER_SESSION_API: &str = "the host speaks session api";
+    const HOST_VERSION: &str = "9.9.9";
 
     #[test_case(ApiError::Rejected { code: RejectCode::KeyReused, message: MESSAGE.into() } ; "rejected")]
     #[test_case(ApiError::Rejected { code: RejectCode::Unknown(json!(FUTURE_CODE)), message: MESSAGE.into() } ; "unknown_reject_code")]
@@ -315,6 +330,22 @@ mod tests {
             panic!("{answer} was taken for the native wire");
         };
         assert!(message.contains(named), "{message}");
+    }
+
+    /// Which maki to upgrade is the first thing a person needs.
+    #[test_case(json!({ PROTOCOL_VERSION: 1, AGENT_INFO_FIELD: { VERSION_FIELD: HOST_VERSION } }) ; "an_older_maki_on_acp")]
+    #[test_case(json!({
+        PROTOCOL_VERSION: ACP_VERSION,
+        INFO_FIELD: { NAME_FIELD: AGENT_NAME, VERSION_FIELD: HOST_VERSION },
+        CAPABILITIES_FIELD: { META_FIELD: { CAPABILITY: SESSION_API_VERSION + 1 } },
+    }) ; "a_newer_session_api")]
+    fn a_refused_host_names_both_versions(answer: Value) {
+        let Err(ApiError::Incompatible { message }) = check_initialized(&answer, PEER) else {
+            panic!("{answer} was taken for the native wire");
+        };
+        for named in [HOST_VERSION, VERSION] {
+            assert!(message.contains(named), "{message}");
+        }
     }
 
     #[test_case(SESSION_API_VERSION ; "the_same")]

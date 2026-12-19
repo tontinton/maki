@@ -129,7 +129,10 @@ impl Owner for Local {
                 cwd: request.cwd.map(|cwd| cwd.0),
                 live_only: false,
             };
-            let summaries = host.list(filter).await.map_err(|e| api_error(&e))?;
+            let summaries = host
+                .list(filter)
+                .await
+                .map_err(|e| api_error(&e, &host.info()))?;
             summaries
                 .into_iter()
                 .map(translate::listed)

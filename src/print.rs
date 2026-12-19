@@ -13,20 +13,23 @@ use color_eyre::eyre::{Context, eyre};
 use maki_agent::CancelToken;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
-    Attendance, ClientKind, Command, DoneReason, Encoder, Image, PromptInput, SessionEvent,
-    SessionId, SessionTotals, SessionView, StartConfig,
+    Ask, AskAnswer, AskId, Attendance, ClientKind, Command, DoneReason, Encoder, Image,
+    PermissionAnswer, PromptInput, SessionEvent, SessionId, SessionTotals, SessionView,
+    StartConfig,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, stdin};
+use tracing::warn;
 
-use crate::bootstrap::Bootstrap;
 use crate::claude_stream::{
-    ClaudeStream, Frontend, HeadlessSession, INIT_SUBTYPE, Output, RESULT_ERROR_DURING_EXECUTION,
-    RESULT_SUCCESS, RunResult, WireUsage, current_model, maki_tool_name, stop_token, system,
+    ClaudeStream, Frontend, Headless, HeadlessSession, Host, INIT_SUBTYPE, Output,
+    RESULT_ERROR_DURING_EXECUTION, RESULT_SUCCESS, RunResult, WireUsage, current_model,
+    maki_tool_name, system,
 };
 
 const CLIENT: &str = "maki-print";
 const SESSION_LINE_PREFIX: &str = "session: ";
+const UNTRUSTED_HOST_FOLDER: &str = "the host has not trusted this folder, which no `-p` run can answer: run `maki trust add` there first";
 
 // Fails fast: silently dropping an image the caller explicitly attached
 // would be worse than erroring.
@@ -105,21 +108,27 @@ impl Verbose {
 
 /// `false` when the result is an error, which the process exits with, as
 /// Claude Code does.
-pub async fn run(boot: &Bootstrap) -> Result<bool> {
-    let cli = &boot.launch.cli;
-    let Some(prompt) = read_prompt(cli.initial_prompt.clone(), &stop_token(boot)).await? else {
+pub async fn run(run: &Headless<'_>) -> Result<bool> {
+    let cli = run.cli;
+    let Some(prompt) = read_prompt(cli.initial_prompt.clone(), &run.stop).await? else {
         return Ok(true);
     };
     let images = load_images(&cli.images)?;
+    // A remote host follows its own `unattended_asks`, which may wait for a
+    // client that never comes, so this one takes each ask and denies it.
+    let denies_asks = matches!(run.host, Host::Remote(_)) && !cli.yolo;
     let frontend = Frontend {
         name: CLIENT,
         kind: ClientKind::Print,
-        attendance: Attendance::Unattended,
+        attendance: match denies_asks {
+            true => Attendance::Interactive,
+            false => Attendance::Unattended,
+        },
         config: StartConfig::default(),
         // Nothing can attach to this process to answer one later.
-        unattended_asks: UnattendedAsks::DenyAfter(Duration::ZERO),
+        unattended_asks: Some(UnattendedAsks::DenyAfter(Duration::ZERO)),
     };
-    let mut session = HeadlessSession::open_local(boot, frontend).await?;
+    let mut session = HeadlessSession::start(run, frontend).await?;
     let id = session.id().clone();
     let mut verbose = match cli.output_format {
         OutputFormat::StreamJson => Some(Verbose::StreamJson),
@@ -127,7 +136,7 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
         _ => None,
     };
     match (&mut verbose, &cli.output_format) {
-        (Some(verbose), _) => verbose.emit(init(session.view(), &boot.launch.cwd, &id)),
+        (Some(verbose), _) => verbose.emit(init(session.view(), run.cwd, &id)),
         // Text mode never says which session it wrote, and a later `-r`
         // needs it. On stderr so a pipe reading the answer is unaffected.
         (None, OutputFormat::Text) => eprintln!("{SESSION_LINE_PREFIX}{id}"),
@@ -147,6 +156,25 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let mut summary = Summary::default();
     let mut spent = SessionTotals::default();
     while let Some(event) = session.next().await {
+        // A trust ask holds every command until someone answers, and a print
+        // run never can, so it ends now rather than wait forever.
+        if let SessionEvent::Ask {
+            ask: Ask::Trust { path, .. },
+            ..
+        } = &event.event
+        {
+            let message = format!("{UNTRUSTED_HOST_FOLDER} ({})", path.display());
+            summary.fold(RunResult::unrun(Vec::new(), message, None));
+            break;
+        }
+        if denies_asks
+            && let SessionEvent::Ask {
+                id,
+                ask: Ask::Permission(_),
+            } = &event.event
+        {
+            deny(&mut session, id.clone()).await;
+        }
         stream.on_event(session.view(), &event);
         for output in stream.drain() {
             match output {
@@ -164,6 +192,9 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
         if let SessionEvent::SessionEnded { totals, .. } = &event.event {
             spent = session.spent(totals);
         }
+    }
+    if let Some(message) = session.cut_off(cli) {
+        summary.fold(RunResult::unrun(Vec::new(), message, None));
     }
 
     let subtype = summary.subtype.unwrap_or(RESULT_ERROR_DURING_EXECUTION);
@@ -194,6 +225,15 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
         }
     }
     Ok(!is_error)
+}
+
+async fn deny(session: &mut HeadlessSession, ask: AskId) {
+    let answer = AskAnswer::Permission {
+        answer: PermissionAnswer::Deny,
+    };
+    if let Err(error) = session.send(Command::Answer { ask, answer }).await {
+        warn!(%error, "the session took no permission answer");
+    }
 }
 
 /// Raced with the stop, so a signal still ends a stdin read. `None` once
@@ -261,14 +301,33 @@ fn line(output: Output, id: &SessionId) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use clap::Parser;
+    use maki_acp::RemoteHost;
+    use maki_acp::testing::{NO_LATENCY, Pipes};
+    use maki_server::HostSettings;
+    use maki_server::testing::{Turn, guarded_call, scripted_host};
+    use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::time::timeout;
 
     use super::*;
+    use crate::cli::Cli;
 
     const FIRST_ANSWER: &str = "started the build";
     const WOKEN_ANSWER: &str = "the build passed";
     const ERROR_MESSAGE: &str = "provider error";
     const RUN_TURNS: u32 = 2;
+    const PROMPT: &str = "fix the build";
+    const REPLY: &str = "fixed";
+    const GUARDED_CALL: &str = "toolu_guarded";
+    const FEED_CAPACITY: usize = 64;
+    /// Far longer than the run takes, so only an ask left waiting reaches it.
+    const RUN_LIMIT: Duration = Duration::from_secs(60 * 60);
+    const NOT_CONNECTED: &str = "the remote host connects";
+    const ASK_LEFT_WAITING: &str = "the run waited on its permission ask";
+    const RUN_FAILED: &str = "the run ends";
 
     fn run(subtype: &'static str, result: &str, stop_reason: Option<DoneReason>) -> RunResult {
         RunResult {
@@ -308,5 +367,30 @@ mod tests {
         assert_eq!(summary.result, ERROR_MESSAGE);
         assert_eq!(summary.subtype, Some(RESULT_ERROR_DURING_EXECUTION));
         assert_eq!(summary.stop_reason, None);
+    }
+
+    /// A host waits on an ask no attached client answers by default, so a
+    /// `-p --remote` run that left its ask to the host would never end.
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_run_denies_its_permission_asks_itself() {
+        let cwd = TempDir::new().unwrap();
+        let script = vec![guarded_call(GUARDED_CALL), Turn::Text(REPLY)];
+        let (host, _state) = scripted_host(script, HostSettings::default());
+        let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
+        let remote = RemoteHost::connect(pipes, FEED_CAPACITY)
+            .await
+            .expect(NOT_CONNECTED);
+        let cli = Cli::parse_from(["maki", "-p", PROMPT]);
+        let headless = Headless {
+            cli: &cli,
+            cwd: cwd.path(),
+            stop: CancelToken::none(),
+            host: Host::Remote(Arc::new(remote)),
+        };
+
+        timeout(RUN_LIMIT, super::run(&headless))
+            .await
+            .expect(ASK_LEFT_WAITING)
+            .expect(RUN_FAILED);
     }
 }

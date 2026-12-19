@@ -1,0 +1,138 @@
+//! Where `--remote` and `maki attach` reach a `maki serve`: over ssh, which
+//! runs `maki attach --stdio` on the host, or on a unix socket of this
+//! machine.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use thiserror::Error;
+
+const SOCKET_PREFIX: &str = "unix:";
+const FOLDER_SEPARATOR: char = ':';
+
+/// A `maki serve` to reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// `host[:folder]`. `host` is anything `ssh` takes as a destination, like
+    /// `me@box` or a `Host` alias of `~/.ssh/config`. `folder` is where the
+    /// session works on the host, else the folder it runs in here.
+    Ssh {
+        host: String,
+        folder: Option<PathBuf>,
+    },
+    /// `unix:<socket>`: a daemon of this user on this machine.
+    Socket(PathBuf),
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum TargetError {
+    #[error("name a host, like `box` or `box:/home/me/app`")]
+    NoHost,
+    #[error(
+        "the folder after `{0}:` must be an absolute path on the host, like `{0}:/home/me/app`"
+    )]
+    RelativeFolder(String),
+    #[error(
+        "`unix:` takes the absolute path of a socket, like `unix:/run/user/1000/maki/serve.sock`"
+    )]
+    RelativeSocket,
+}
+
+impl Target {
+    /// The folder the session works in on the host: the one named, else
+    /// `here`, which a host of this machine shares.
+    pub fn folder(&self, here: &Path) -> PathBuf {
+        match self {
+            Self::Ssh {
+                folder: Some(folder),
+                ..
+            } => folder.clone(),
+            Self::Ssh { folder: None, .. } | Self::Socket(_) => here.to_path_buf(),
+        }
+    }
+}
+
+impl FromStr for Target {
+    type Err = TargetError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if let Some(socket) = raw.strip_prefix(SOCKET_PREFIX) {
+            let socket = PathBuf::from(socket);
+            return match socket.is_absolute() {
+                true => Ok(Self::Socket(socket)),
+                false => Err(TargetError::RelativeSocket),
+            };
+        }
+        let (host, folder) = match raw.split_once(FOLDER_SEPARATOR) {
+            Some((host, folder)) => (host, Some(folder).filter(|folder| !folder.is_empty())),
+            None => (raw, None),
+        };
+        if host.is_empty() {
+            return Err(TargetError::NoHost);
+        }
+        let folder = folder.map(PathBuf::from);
+        if folder.as_ref().is_some_and(|folder| !folder.is_absolute()) {
+            return Err(TargetError::RelativeFolder(host.to_owned()));
+        }
+        Ok(Self::Ssh {
+            host: host.to_owned(),
+            folder,
+        })
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ssh { host, folder: None } => f.write_str(host),
+            Self::Ssh {
+                host,
+                folder: Some(folder),
+            } => write!(f, "{host}{FOLDER_SEPARATOR}{}", folder.display()),
+            Self::Socket(socket) => write!(f, "{SOCKET_PREFIX}{}", socket.display()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const HERE: &str = "/home/me/here";
+
+    fn ssh(host: &str, folder: Option<&str>) -> Target {
+        Target::Ssh {
+            host: host.into(),
+            folder: folder.map(PathBuf::from),
+        }
+    }
+
+    #[test_case("box", ssh("box", None) ; "a_host")]
+    #[test_case("me@box", ssh("me@box", None) ; "a_user_at_a_host")]
+    #[test_case("box:", ssh("box", None) ; "an_empty_folder")]
+    #[test_case("box:/srv/app", ssh("box", Some("/srv/app")) ; "a_host_and_folder")]
+    #[test_case("unix:/run/maki/serve.sock", Target::Socket("/run/maki/serve.sock".into()) ; "a_socket")]
+    fn a_target_parses_and_prints_back(raw: &str, expected: Target) {
+        let target: Target = raw.parse().unwrap();
+        assert_eq!(target, expected);
+        assert_eq!(target.to_string().parse::<Target>().unwrap(), expected);
+    }
+
+    #[test_case("", TargetError::NoHost ; "nothing")]
+    #[test_case(":/srv/app", TargetError::NoHost ; "no_host")]
+    #[test_case("box:app", TargetError::RelativeFolder("box".into()) ; "a_relative_folder")]
+    #[test_case("unix:serve.sock", TargetError::RelativeSocket ; "a_relative_socket")]
+    fn a_bad_target_says_what_to_write(raw: &str, expected: TargetError) {
+        assert_eq!(raw.parse::<Target>(), Err(expected));
+    }
+
+    #[test_case(ssh("box", Some("/srv/app")), "/srv/app" ; "the_named_folder")]
+    #[test_case(ssh("box", None), HERE ; "this_folder_without_one")]
+    #[test_case(Target::Socket("/run/maki/serve.sock".into()), HERE ; "this_folder_on_this_machine")]
+    fn the_session_works_in(target: Target, expected: &str) {
+        assert_eq!(target.folder(Path::new(HERE)), Path::new(expected));
+    }
+}

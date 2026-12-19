@@ -47,8 +47,11 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+maki-acp = { workspace = true, features = ["testing"] }
+maki-server = { workspace = true, features = ["testing"] }
 regex = { workspace = true }
 test-case = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [workspace]
 members = [

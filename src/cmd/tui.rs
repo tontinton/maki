@@ -1,11 +1,14 @@
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
+use std::process;
 use std::sync::Arc;
 use std::time::Instant;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
+#[cfg(not(unix))]
+use color_eyre::eyre::bail;
 
 use maki_agent::command::{self, CustomCommand};
 use maki_agent::mcp;
@@ -13,10 +16,13 @@ use maki_agent::permissions::PermissionManager;
 use maki_server::{AttachedStack, AttachingHost, HostParams};
 use maki_ui::{OpenSession, RunOutcome};
 
+use crate::TELEMETRY_SHUTDOWN_TIMEOUT;
 use crate::bootstrap::{self, Bootstrap, Mode};
+use crate::claude_stream::Headless;
 use crate::cli::Cli;
 use crate::print;
 use crate::provider_scripts;
+use crate::remote::Target;
 use crate::resume::{self, Resolved};
 use crate::sdk_mode;
 use crate::setup;
@@ -56,6 +62,11 @@ fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<String>> {
 }
 
 pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
+    if let Some(target) = cli.remote.clone() {
+        let answered = remote(cli, target).await?;
+        exit_unless_answered(answered);
+        return Ok(());
+    }
     let mode = if cli.print { Mode::Print } else { Mode::Tui };
     let boot = Bootstrap::start(cli, mode).await?;
 
@@ -63,15 +74,17 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
     // run on, with the same meaning (`resume::open`), and report the start
     // once it opened the session, under the id it runs as.
     if boot.launch.cli.is_sdk_mode() {
-        sdk_mode::run(&boot).await.context("run sdk mode")?;
+        let answered = sdk_mode::run(&Headless::local(&boot))
+            .await
+            .context("run sdk mode")?;
         finish_headless(boot);
+        exit_unless_answered(answered);
     } else if boot.launch.cli.print {
-        let answered = print::run(&boot).await.context("run print mode")?;
+        let answered = print::run(&Headless::local(&boot))
+            .await
+            .context("run print mode")?;
         finish_headless(boot);
-        if !answered {
-            maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
-            std::process::exit(FAILED_RESULT_EXIT_CODE);
-        }
+        exit_unless_answered(answered);
     } else {
         let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
         let resolved = resume::resolve(&boot.launch.cli, &cwd_str, &boot.launch.storage)?;
@@ -79,6 +92,27 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
         run_ui(boot, resolved, &cwd_str, legacy_notice).await?;
     }
     Ok(())
+}
+
+/// `-p` exits with an error result as Claude Code does, and so does the SDK
+/// on a stream cut off before its session ended.
+fn exit_unless_answered(answered: bool) {
+    if !answered {
+        maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
+        process::exit(FAILED_RESULT_EXIT_CODE);
+    }
+}
+
+/// `-p` and the SDK on a `maki serve` elsewhere. No local stack is built:
+/// the host runs the session on its own config.
+#[cfg(unix)]
+async fn remote(cli: Cli, target: Target) -> Result<bool> {
+    super::attach::headless(cli, target).await
+}
+
+#[cfg(not(unix))]
+async fn remote(_cli: Cli, _target: Target) -> Result<bool> {
+    bail!(super::REMOTE_UNIX_ONLY)
 }
 
 /// The plugin host goes once the session has ended, and a caught signal
@@ -212,8 +246,8 @@ async fn run_ui(
                 }
                 teardown.finish(stack.plugin_host);
                 if code != 0 {
-                    maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
-                    std::process::exit(code);
+                    maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
+                    process::exit(code);
                 }
                 return Ok(());
             }

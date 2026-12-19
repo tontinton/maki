@@ -21,9 +21,10 @@ pub use router::RELAYED_ENV;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use maki_agent::CancelToken;
-use maki_protocol::LoginSite;
+use maki_protocol::{LoginSite, SessionApi};
 use maki_server::HostParams;
 
 pub struct AcpParams {
@@ -53,6 +54,23 @@ pub struct AcpParams {
     pub stop: CancelToken,
 }
 
+/// `maki acp --attach`.
+pub struct AttachParams {
+    /// Where every session runs, like `maki serve` through a [`RemoteHost`].
+    pub host: Arc<dyn SessionApi>,
+    /// The folder the editor started this process in. A login before any
+    /// session signs in with this folder's plugins.
+    pub launch_dir: PathBuf,
+    /// `false` keeps every tool call blocking.
+    pub background: bool,
+    /// Ends the client's input, as a closed stdin does.
+    pub stop: CancelToken,
+}
+
 pub async fn run(params: AcpParams) -> color_eyre::Result<()> {
     server::serve(params).await
+}
+
+pub async fn attach(params: AttachParams) -> color_eyre::Result<()> {
+    server::attach(params).await
 }

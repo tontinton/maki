@@ -26,10 +26,9 @@ use tokio::io::{AsyncWriteExt, stdout};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::warn;
 
-use crate::bootstrap::Bootstrap;
 use crate::claude_stream::{
-    ClaudeStream, Frontend, HeadlessSession, INIT_SUBTYPE, MODEL_SPEC_SEPARATOR, Output, RunResult,
-    WireUsage, add, claude_tool_name, model_id, since, stop_token, system, wire_uuid,
+    ClaudeStream, Frontend, Headless, HeadlessSession, INIT_SUBTYPE, MODEL_SPEC_SEPARATOR, Output,
+    RunResult, WireUsage, add, claude_tool_name, model_id, since, system, wire_uuid,
 };
 
 const CLIENT: &str = "maki-sdk";
@@ -212,8 +211,10 @@ struct Sdk {
     input_open: bool,
 }
 
-pub async fn run(boot: &Bootstrap) -> Result<()> {
-    let cli = &boot.launch.cli;
+/// `false` when the stream ended before the session did, which the process
+/// exits with.
+pub async fn run(run: &Headless<'_>) -> Result<bool> {
+    let cli = run.cli;
     cli.warn_ignored_flags();
     let mode = PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo);
     let frontend = Frontend {
@@ -224,9 +225,9 @@ pub async fn run(boot: &Bootstrap) -> Result<()> {
             mode: Some(mode.mode()),
             ..StartConfig::default()
         },
-        unattended_asks: boot.stack.config.unattended_asks,
+        unattended_asks: None,
     };
-    let session = HeadlessSession::open_local(boot, frontend).await?;
+    let session = HeadlessSession::start(run, frontend).await?;
     let startup_model = session
         .view()
         .config
@@ -239,7 +240,7 @@ pub async fn run(boot: &Bootstrap) -> Result<()> {
         session_id: session.id().clone(),
         lines,
     };
-    writer.emit(init(session.view(), &boot.launch.cwd, &startup_model, mode))?;
+    writer.emit(init(session.view(), run.cwd, &startup_model, mode))?;
     let mut sdk = Sdk {
         session,
         writer,
@@ -254,7 +255,7 @@ pub async fn run(boot: &Bootstrap) -> Result<()> {
         input_open: true,
     };
 
-    let stop = stop_token(boot);
+    let stop = run.stop.clone();
     loop {
         tokio::select! {
             // Raced with the stop, so a signal does not wait for the next line.
@@ -269,9 +270,13 @@ pub async fn run(boot: &Bootstrap) -> Result<()> {
             },
         }
     }
+    let cut_off = sdk.session.cut_off(cli);
+    if let Some(message) = &cut_off {
+        sdk.emit_result(RunResult::unrun(Vec::new(), message.clone(), None))?;
+    }
     drop(sdk);
     let _ = writer_task.await;
-    Ok(())
+    Ok(cut_off.is_none())
 }
 
 fn init(view: &SessionView, cwd: &Path, model: &str, mode: PermissionMode) -> Value {
@@ -387,7 +392,7 @@ impl Sdk {
                 code: RejectCode::UnknownModel,
                 ..
             }) => Err(DISALLOWED_MODEL.into()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.describe(&self.session.host_info())),
         }
     }
 
@@ -442,7 +447,7 @@ impl Sdk {
             self.session
                 .attend(mode.attendance(), true)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.describe(&self.session.host_info()))?;
         }
         self.mode = mode;
         Ok(json!({}))

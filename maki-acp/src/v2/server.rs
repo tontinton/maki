@@ -50,7 +50,7 @@ use crate::v2::codec::{
     self, Abilities, EPOCH_KEY, Encoder, MODE_CONFIG, Peer, SEQ_REPLAY, Wire, YOLO_CONFIG,
 };
 use crate::v2::extensions::{self, Call, Paste};
-use crate::v2::login::{AUTH_LOGIN, AUTH_LOGOUT, Logins};
+use crate::v2::login::{AUTH_LOGIN, AUTH_LOGOUT, LoginFolder, Logins};
 use crate::v2::pump::{self, Prompted, PumpParams, Shared};
 use crate::v2::{Client, Local, translate};
 
@@ -168,6 +168,9 @@ impl Replay {
 /// `initialize` asks for v2.
 pub(crate) struct Frontend {
     host: Arc<dyn SessionApi>,
+    /// The folder this process started in, which an editor's login before
+    /// any session signs in with.
+    launch_dir: PathBuf,
     home: Option<PathBuf>,
     /// `false` keeps every tool call blocking.
     background: bool,
@@ -180,12 +183,14 @@ pub(crate) struct Frontend {
 impl Frontend {
     pub(crate) fn new(
         host: Arc<dyn SessionApi>,
+        launch_dir: PathBuf,
         home: Option<PathBuf>,
         background: bool,
         site: LoginSite,
     ) -> Self {
         Self {
             host,
+            launch_dir,
             home,
             background,
             site,
@@ -198,7 +203,6 @@ impl Frontend {
         &self,
         router: Router,
         inbox: UnboundedSender<Incoming>,
-        launch_dir: PathBuf,
         relay_enabled: bool,
     ) -> Front<Local, Sessions> {
         let local = Local {
@@ -210,7 +214,7 @@ impl Frontend {
             router,
             inbox,
             held: Arc::clone(&self.sessions),
-            launch_dir,
+            launch_dir: self.launch_dir.clone(),
             relay_enabled,
             methods: &METHODS,
         }
@@ -379,7 +383,7 @@ impl Server {
             .host
             .open(open)
             .await
-            .map_err(|e| api_error(&e))?;
+            .map_err(|e| api_error(&e, &self.frontend.host.info()))?;
         session_started(start, Some(info.id.0.as_str()));
         Ok(info)
     }
@@ -523,7 +527,7 @@ impl Server {
                     let _ = pump.await;
                 }
                 self.abandon(rebind.as_ref(), &state).await;
-                return Err(api_error(&e));
+                return Err(api_error(&e, &self.frontend.host.info()));
             }
         };
         // The subscription it served by is taken over, so its stream ended.
@@ -570,7 +574,7 @@ impl Server {
             let ended = ApiError::Ended {
                 session: info.id.clone(),
             };
-            return Err(api_error(&ended));
+            return Err(api_error(&ended, &self.frontend.host.info()));
         };
         for update in &held_back {
             pump::send(&self.conn, update);
@@ -688,7 +692,7 @@ impl Server {
                 // already.
                 Ok(_) => (false, state.insert_live(&item)),
                 Err(e) => {
-                    state.refuse(&item, &api_error(&e));
+                    state.refuse(&item, &api_error(&e, &self.frontend.host.info()));
                     (false, None)
                 }
             }
@@ -817,7 +821,7 @@ impl Server {
             .send(&subscription, command_key(), cancel)
             .await
             .map(drop)
-            .map_err(|e| api_error(&e))
+            .map_err(|e| api_error(&e, &self.frontend.host.info()))
     }
 
     /// The host checks the value itself, like a model against its policy.
@@ -837,7 +841,7 @@ impl Server {
             .host
             .send(&subscription, command_key(), command)
             .await
-            .map_err(|e| api_error(&e))?;
+            .map_err(|e| api_error(&e, &self.frontend.host.info()))?;
         let state = lock(&shared);
         let mut config = state.view.config.clone().ok_or_else(|| not_found(&sid.0))?;
         match change {
@@ -864,22 +868,26 @@ impl Server {
 
     fn login(&mut self, params: Value, responder: Responder) {
         let opens_pages = self.opens_pages();
-        let cwd = self.login_folder();
+        let folder = self.login_folder();
         self.signing_in.retain(|login| !login.is_finished());
-        if let Some(login) = self.logins.login(params, opens_pages, cwd, responder) {
+        if let Some(login) = self.logins.login(params, opens_pages, folder, responder) {
             self.signing_in.push(login);
         }
     }
 
     /// ACP's `auth/login` names no session, so a login is for the folder
-    /// every session of this connection runs in, when they share one. A
-    /// host that loads each folder's plugins apart then signs in with that
-    /// folder's.
-    fn login_folder(&self) -> Option<PathBuf> {
+    /// every session of this connection runs in, when they share one. An
+    /// editor signs in before it opens any, so with none it may be the
+    /// folder this process started in. A host that loads each folder's
+    /// plugins apart, like `maki serve` under `maki acp --attach`, then
+    /// signs in with that folder's.
+    fn login_folder(&self) -> LoginFolder {
         let sessions = self.sessions();
         let mut folders = sessions.values().map(|session| &session.cwd);
-        let first = folders.next()?;
-        folders.all(|cwd| cwd == first).then(|| first.clone())
+        let Some(first) = folders.next() else {
+            return LoginFolder::Launch(self.frontend.launch_dir.clone());
+        };
+        LoginFolder::Shared(folders.all(|cwd| cwd == first).then(|| first.clone()))
     }
 
     /// Only the extensions this client was offered, see [`extensions`].
@@ -975,7 +983,7 @@ impl Server {
             .host
             .send(&subscription, command_key(), command)
             .await
-            .map_err(|e| api_error(&e))
+            .map_err(|e| api_error(&e, &self.frontend.host.info()))
     }
 
     /// The client is done with the session for good, which ends its work.
@@ -1022,7 +1030,7 @@ impl Server {
                 session.end(deleted.is_err()).await;
             }
             let answer = deleted
-                .map_err(|e| api_error(&e))
+                .map_err(|e| api_error(&e, &host.info()))
                 .and_then(|()| encode(DeleteSessionResponse::new()));
             responder.respond(answer);
         });
@@ -1194,6 +1202,7 @@ mod tests {
     const SERVE_FAILED: &str = "serving ends cleanly at the end of input";
     const NO_ANSWER: &str = "the transcript ends with the answer";
     const HOST_GONE: &str = "the test holds the agent's host up";
+    const NOT_OPENED_ELSEWHERE: &str = "another client opens a session in the launch folder";
     const NO_CURSOR: &str = "a reply is announced with a cursor after it";
     const REFUSED: &str = "the test host takes no subscriber back";
     /// The suite's tool that works until it is stopped, and with
@@ -1238,6 +1247,8 @@ mod tests {
         refusing: AtomicBool,
         /// Each provider the client signed out of.
         logouts: Mutex<Vec<String>>,
+        /// Each login the client started.
+        logins: Mutex<Vec<LoginRequest>>,
     }
 
     impl Links {
@@ -1306,6 +1317,7 @@ mod tests {
         }
 
         async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
+            lock(&self.logins).push(req.clone());
             self.host.login(req, site).await
         }
 
@@ -1359,6 +1371,7 @@ mod tests {
                 cuts: watch::channel(0).0,
                 refusing: AtomicBool::new(false),
                 logouts: Mutex::default(),
+                logins: Mutex::default(),
             });
             let (catalog, _) = watch::channel(ModelCatalog::default());
             let weak = Arc::downgrade(&links);
@@ -2137,6 +2150,40 @@ mod tests {
         if failure.is_some() {
             assert_eq!(ended["error"]["data"], WRONG_PASTE);
         }
+        agent.finish().await;
+    }
+
+    /// An editor signs in before it opens a session. The login names the
+    /// folder this process started in only while a session runs there, so
+    /// `maki serve` never starts a worker in a folder nobody works in.
+    #[test_case(true ; "a_session_there_names_it")]
+    #[test_case(false ; "an_idle_launch_folder_is_left_to_the_host")]
+    #[tokio::test]
+    async fn a_login_before_any_session_names_a_busy_launch_folder(busy: bool) {
+        let (mut agent, _) =
+            Agent::start_with(Vec::new(), opens_pages(true), LoginSite::Remote).await;
+        let links = agent.links.upgrade().expect(HOST_GONE);
+        if busy {
+            let elsewhere = OpenSession::New {
+                id: None,
+                cwd: agent.cwd.path().to_path_buf(),
+                policy: front::policy(false, false),
+                config: StartConfig::default(),
+                mcp_servers: Vec::new(),
+            };
+            links.open(elsewhere).await.expect(NOT_OPENED_ELSEWHERE);
+        }
+
+        let (login, _) = sign_in(&mut agent, DECLINE).await;
+        agent.through_answer(login).await;
+
+        let folders: Vec<Option<PathBuf>> = lock(&links.logins)
+            .iter()
+            .map(|request| request.cwd.clone())
+            .collect();
+        let named = busy.then(|| agent.cwd.path().to_path_buf());
+        assert_eq!(folders, [named]);
+        drop(links);
         agent.finish().await;
     }
 

@@ -13,6 +13,7 @@ use maki_config::AgentConfig;
 use maki_protocol::LoginSite;
 
 use crate::print::OutputFormat;
+use crate::remote::Target;
 
 const DEFAULT_BACKGROUND_TIMEOUT_SECS: u64 = 600;
 /// A week. The deadline is an `Instant`, which panics on overflow.
@@ -61,6 +62,12 @@ pub struct UnsupportedFlag {
     flag: &'static str,
     path: RunPath,
     supported: String,
+}
+
+#[derive(Debug, Error)]
+#[error("--{flag} does not reach a remote host, whose own config runs the session")]
+pub struct LocalOnlyFlag {
+    flag: &'static str,
 }
 
 #[derive(Clone, ValueEnum, Default)]
@@ -213,6 +220,11 @@ pub struct Cli {
     #[arg(long)]
     pub include_partial_messages: bool,
 
+    /// Run --print or SDK mode on a `maki serve` elsewhere: `host[:folder]`
+    /// over ssh, or `unix:<socket>`. The run goes on there if the link drops
+    #[arg(long, value_name = "TARGET")]
+    pub remote: Option<Target>,
+
     /// How long --print, SDK mode and --exit-on-done stay up for background
     /// tasks once their input ends. Each result that comes back in time wakes
     /// the model for another turn. Tasks still running after this are stopped.
@@ -347,9 +359,14 @@ impl Cli {
     /// `--verbose` stay out, because Claude Code wrappers pass them on every
     /// path. `every_visible_flag_is_placed` makes each new flag pick a side,
     /// and the matrix in `site/docs/content/cli/_index.md` is a copy by hand.
-    fn scoped_flags(&self) -> [ScopedFlag; 6] {
+    fn scoped_flags(&self) -> [ScopedFlag; 7] {
         let host_prompt = self.host_prompt();
         [
+            ScopedFlag {
+                name: "remote",
+                set: self.remote.is_some(),
+                paths: &[RunPath::Print, RunPath::Sdk],
+            },
             ScopedFlag {
                 name: "system-prompt",
                 set: host_prompt.replaces(),
@@ -404,6 +421,32 @@ impl Cli {
                 .collect::<Vec<_>>()
                 .join(", "),
         })
+    }
+
+    /// `--remote` and `maki acp --attach` run sessions on the host's own
+    /// config, so a flag that only shapes this process's stack is refused
+    /// rather than dropped.
+    pub fn check_remote_flags(&self) -> Result<(), LocalOnlyFlag> {
+        let attached = matches!(self.command, Some(Command::Acp { attach: true, .. }));
+        if self.remote.is_none() && !attached {
+            return Ok(());
+        }
+        let host_prompt = self.host_prompt();
+        let local = [
+            ("system-prompt", host_prompt.replaces()),
+            ("append-system-prompt", host_prompt.appends()),
+            ("max-turns", self.max_turns.is_some()),
+            ("max-budget-usd", self.max_budget_usd.is_some()),
+            ("allowed-tools", !self.allowed_tools.is_empty()),
+            ("disallowed-tools", !self.disallowed_tools.is_empty()),
+            ("no-commands", self.no_commands),
+            ("trust", self.trust),
+            ("no-plugins", self.no_plugins),
+        ];
+        match local.into_iter().find(|(_, set)| *set) {
+            Some((flag, _)) => Err(LocalOnlyFlag { flag }),
+            None => Ok(()),
+        }
     }
 
     /// `None` when background tasks are off. `-p` promises one answer. An SDK
@@ -478,6 +521,26 @@ pub enum Command {
         /// answered for, as `maki serve`'s workers do
         #[arg(long, hide = true)]
         ask_trust: bool,
+        /// Serve the editor from this machine's `maki serve`, starting it if
+        /// need be, so sessions outlive the editor. Each session runs on its
+        /// folder's config there
+        #[arg(long, conflicts_with_all = ["model", "yolo", "ask_trust"])]
+        attach: bool,
+    },
+    /// List the live and stored sessions of a `maki serve`, here or on
+    /// another machine
+    Attach {
+        /// `host[:folder]` over ssh, or `unix:<socket>`. Omit it for this
+        /// machine's daemon, which starts if it is not running
+        #[arg(value_name = "TARGET", conflicts_with = "stdio")]
+        target: Option<Target>,
+        /// Carry the session api between stdio and this machine's daemon,
+        /// starting it if need be. `--remote` runs this over ssh
+        #[arg(long)]
+        stdio: bool,
+        /// Print the sessions as one JSON array
+        #[arg(long, conflicts_with = "stdio")]
+        json: bool,
     },
     /// Keep sessions running in a background daemon that maki clients attach to
     Serve {
@@ -650,6 +713,8 @@ fn normalize_tool_name(name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use clap::{ArgAction, Command as ClapCommand, CommandFactory};
     #[cfg(unix)]
     use maki_acp::daemon::WORKER_ARGS;
@@ -735,7 +800,7 @@ mod tests {
     #[test_case(&["--fork-session", "-r", SESSION_ID], true ; "a fork of a named session")]
     #[test_case(&["-c", "--session-id", SESSION_ID], true ; "a redirected continue")]
     fn session_flag_combinations(args: &[&str], accepted: bool) {
-        let argv = std::iter::once("maki").chain(args.iter().copied());
+        let argv = iter::once("maki").chain(args.iter().copied());
 
         assert_eq!(Cli::try_parse_from(argv).is_ok(), accepted);
     }
@@ -748,7 +813,7 @@ mod tests {
     #[test_case(&["-p", "--background-timeout", "30"], Some(30) ; "print_set")]
     #[test_case(&["--background-timeout", "0", "acp"], None ; "zero_turns_acp_off")]
     fn background_timeout_flag(args: &[&str], expected_secs: Option<u64>) {
-        let argv = std::iter::once("maki").chain(args.iter().copied());
+        let argv = iter::once("maki").chain(args.iter().copied());
 
         let cli = Cli::try_parse_from(argv).unwrap();
 
@@ -810,7 +875,7 @@ mod tests {
     }
 
     fn parse(args: &[&str]) -> Cli {
-        Cli::try_parse_from(std::iter::once("maki").chain(args.iter().copied())).unwrap()
+        Cli::try_parse_from(iter::once("maki").chain(args.iter().copied())).unwrap()
     }
 
     #[test_case(&["--append-system-prompt", APPEND], None ; "tui_append")]
@@ -829,10 +894,40 @@ mod tests {
     #[test_case(&["--max-turns", "3"], Some("max-turns") ; "tui_max_turns")]
     #[test_case(&["-p", "--permission-mode", "plan"], Some("permission-mode") ; "print_permission_mode")]
     #[test_case(&["--image", "a.png"], Some("image") ; "tui_image")]
+    #[test_case(&["-p", "--remote", "box"], None ; "print_remote")]
+    #[test_case(&["-p", "--input-format", "stream-json", "--remote", "box"], None ; "sdk_remote")]
+    #[test_case(&["--remote", "box"], Some("remote") ; "tui_remote")]
+    #[test_case(&["--remote", "box", "acp"], Some("remote") ; "acp_remote")]
     fn run_path_flag_check(args: &[&str], rejected: Option<&'static str>) {
         let checked = parse(args).check_run_path_flags();
 
         assert_eq!(checked.err().map(|e| e.flag), rejected);
+    }
+
+    #[test_case(&["-p", "--remote", "box", "--max-turns", "3"], Some("max-turns") ; "remote_max_turns")]
+    #[test_case(&["-p", "--remote", "box", "--append-system-prompt", APPEND], Some("append-system-prompt") ; "remote_append")]
+    #[test_case(&["-p", "--remote", "box", "--yolo", "-m", "a/b", "-c"], None ; "remote_session_flags")]
+    #[test_case(&["--trust", "acp", "--attach"], Some("trust") ; "attached_trust")]
+    #[test_case(&["acp", "--attach"], None ; "attached")]
+    #[test_case(&["-p", "--remote", "box", "--no-plugins"], Some("no-plugins") ; "remote_no_plugins")]
+    #[test_case(&["--no-plugins", "acp", "--attach"], Some("no-plugins") ; "attached_no_plugins")]
+    #[test_case(&["-p", "--max-turns", "3"], None ; "local_max_turns")]
+    fn a_flag_only_this_process_reads_is_refused_for_a_remote_host(
+        args: &[&str],
+        rejected: Option<&'static str>,
+    ) {
+        let checked = parse(args).check_remote_flags();
+
+        assert_eq!(checked.err().map(|e| e.flag), rejected);
+    }
+
+    #[test_case(&["acp", "--attach", "-m", "a/b"] ; "a_model")]
+    #[test_case(&["acp", "--attach", "--yolo"] ; "yolo")]
+    #[test_case(&["attach", "box", "--stdio"] ; "a_target_over_stdio")]
+    fn an_attach_flag_that_would_go_nowhere_is_refused(args: &[&str]) {
+        let argv = iter::once("maki").chain(args.iter().copied());
+
+        assert!(Cli::try_parse_from(argv).is_err());
     }
 
     #[test]

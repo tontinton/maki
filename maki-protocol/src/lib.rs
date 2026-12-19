@@ -38,9 +38,9 @@ pub use ids::{
 pub use session::{
     ApiError, Attendance, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream,
     ExcludedTools, HostInfo, ListFilter, LiveState, LoginFlow, LoginPage, LoginProvider,
-    LoginRequest, LoginSite, McpServerConfig, NameValue, OpenSession, Policy, QuestionMode,
-    RejectCode, ResumePoint, SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, TokenUsage, feature,
+    LoginRequest, LoginSite, McpServerConfig, NOT_SUPPORTED_BY_HOST, NameValue, OpenSession,
+    Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionInfo, SessionSummary,
+    SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, TokenUsage, feature,
 };
 pub use ui::{
     FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint, KeyHint,
@@ -1383,6 +1383,26 @@ mod tests {
                 feature: FUTURE_TAG.into()
             })
         );
+    }
+
+    /// A person learns which side lacks the feature. A host that never said
+    /// its version gets the plain refusal.
+    #[test_case(CLIENT_VERSION, true ; "a_host_that_named_its_version")]
+    #[test_case("", false ; "a_host_of_no_version")]
+    fn a_missing_feature_names_the_host_version(version: &str, named: bool) {
+        let host = HostInfo {
+            version: version.into(),
+            ..HostInfo::default()
+        };
+        let missing = ApiError::Unsupported {
+            feature: FEATURE.into(),
+        };
+
+        let told = missing.describe(&host);
+
+        let expected = format!("{FEATURE} {NOT_SUPPORTED_BY_HOST} v{CLIENT_VERSION}");
+        assert_eq!(told == expected, named, "{told}");
+        assert!(told.contains(FEATURE), "{told}");
     }
 
     #[test]

@@ -10,21 +10,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures::StreamExt;
 use futures::future::join;
+use maki_agent::{CancelToken, CancelTrigger};
 use maki_config::project::{self, TrustQuestion};
 use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
     Command, CommandAck, CommandKey, EventStream, ExcludedTools, HostInfo, ListFilter, LiveState,
-    LogEpoch, LoginSite, McpServerConfig, Mode, NameValue, OpenSession, Policy, PromptInput,
-    QuestionMode, QueueItem, QueueItemId, QueuedWork, RejectCode, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
-    Subscription, SubscriptionId, TrustAnswer, UiSupport,
+    LogEpoch, LoginSite, McpServerConfig, Mode, NameValue, OpenSession, PermissionAnswer, Policy,
+    PromptInput, QuestionMode, QueueItem, QueueItemId, QueuedWork, RejectCode, Seq, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest,
+    Subscriber, Subscription, SubscriptionId, TrustAnswer, UiSupport,
 };
 use maki_providers::Role;
 use maki_server::HostSettings;
 use maki_server::services::models::ModelCatalog;
-use maki_server::testing::{self, ScriptedProvider, Turn};
+use maki_server::testing::{self, ScriptedProvider, Turn, guarded_call};
 use maki_storage::StateDir;
 use maki_storage::trusted_folders::CanonicalFolder;
 use serde::Serialize;
@@ -36,13 +38,14 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Supervisor, VERSION, WORKER_ARGS, worker_command};
+use super::{Supervisor, VERSION, WORKER_ARGS, bridge, run, socket, worker_command};
 use crate::connection::{ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, PARAMS, lock};
 use crate::front::INITIALIZE;
 use crate::native::{
     self, DETACH, END, EVENT, Event, INFO, OPEN, SEND, SUBSCRIBE, SendParams, Subscribe,
     Subscribed, Tagged, rpc_error,
 };
+use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
 use crate::router::{ChildIo, RELAYED_ENV, RELAYED_VALUE, Spawner};
 use crate::server::{Service, serve_on};
 use crate::testing::{PIPE_CAPACITY, RawPeer, notification, pipe};
@@ -106,6 +109,18 @@ const NOT_CARRIED: &str = "the held prompt did not reach the next worker under i
 const NOT_BUSY: &str = "held work did not keep the daemon busy";
 const NOT_HUNG_UP: &str = "the let go worker's input did not end";
 const REVIVED_TWICE: &str = "the session was opened again in the worker that revives it";
+const GUARDED_CALL: &str = "toolu_guarded";
+const SOCKET_DIR: &str = "maki";
+const SOCKET_FILE: &str = "serve.sock";
+const LISTENS: &str = "the daemon binds its socket";
+const NOT_BRIDGED: &str = "the bridge reaches the daemon";
+const NOT_ATTACHED: &str = "the client reaches the daemon through the bridge";
+const NOT_SENT: &str = "the command is taken";
+const NOT_LISTED: &str = "the daemon lists its sessions";
+const NOT_LIVE: &str = "the session the first client left is not listed live";
+const RUN_NOT_KEPT: &str = "the run did not stay in the worker that started it";
+const NO_ASK: &str = "the stream ended before the run asked";
+const LOST_OR_REPEATED: &str = "an event was lost or repeated across the dropped link";
 
 /// Starts a real host behind `maki acp` for each folder, over pipes a test
 /// can cut like a crash.
@@ -113,6 +128,8 @@ struct Workers {
     storage: StateDir,
     /// Each started worker's model, oldest first.
     models: Mutex<Vec<ScriptedProvider>>,
+    /// What each worker's model answers.
+    script: fn() -> Vec<Turn>,
     /// Whether a worker asks for its folder's trust, as under `maki serve`.
     ask_trust: bool,
     links: Mutex<HashMap<PathBuf, AbortOnDropHandle<()>>>,
@@ -120,9 +137,14 @@ struct Workers {
 
 impl Workers {
     fn new(storage: StateDir, ask_trust: bool) -> Arc<Self> {
+        Self::answering(storage, ask_trust, reply)
+    }
+
+    fn answering(storage: StateDir, ask_trust: bool, script: fn() -> Vec<Turn>) -> Arc<Self> {
         Arc::new(Self {
             storage,
             models: Mutex::default(),
+            script,
             ask_trust,
             links: Mutex::default(),
         })
@@ -134,7 +156,7 @@ impl Workers {
     }
 
     fn spawn(&self, folder: &Path) -> ChildIo {
-        let model = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
+        let model = ScriptedProvider::new((self.script)());
         lock(&self.models).push(model.clone());
         let storage = self.storage.clone();
         let host = Arc::new(match self.ask_trust {
@@ -185,6 +207,129 @@ fn scripted_workers() -> (Spawner, UnboundedReceiver<(PathBuf, RawPeer)>) {
         })
     });
     (spawner, workers)
+}
+
+fn reply() -> Vec<Turn> {
+    vec![Turn::Text(REPLY)]
+}
+
+fn guarded_then_reply() -> Vec<Turn> {
+    vec![guarded_call(GUARDED_CALL), Turn::Text(REPLY)]
+}
+
+/// `ssh host maki attach --stdio` with a pipe for ssh: each dial runs the
+/// bridge to the daemon's socket, and [`Bridged::cut`] drops every link
+/// as a lost network does.
+struct Bridged {
+    socket: PathBuf,
+    links: Mutex<Vec<AbortOnDropHandle<()>>>,
+}
+
+impl Bridged {
+    fn new(socket: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            socket: socket.to_path_buf(),
+            links: Mutex::default(),
+        })
+    }
+
+    fn cut(&self) {
+        lock(&self.links).clear();
+    }
+}
+
+#[async_trait]
+impl Dialer for Bridged {
+    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+        let (client, far) = duplex(PIPE_CAPACITY);
+        let socket = self.socket.clone();
+        let link = tokio::spawn(async move { bridge(&socket, far).await.expect(NOT_BRIDGED) });
+        lock(&self.links).push(AbortOnDropHandle::new(link));
+        let (reader, writer) = split(client);
+        Ok((Box::new(reader), Box::new(writer)))
+    }
+}
+
+/// The daemon on a socket under `dir`, its workers from `workers`, until
+/// the trigger is dropped.
+async fn daemon(dir: &Path, workers: &Arc<Workers>, state: &TempDir) -> (PathBuf, CancelTrigger) {
+    let socket = dir.join(SOCKET_DIR).join(SOCKET_FILE);
+    let bound = socket::listen(&socket).await.expect(LISTENS);
+    let supervisor = Supervisor::new(workers.spawner(), storage(state), FEED_CAPACITY);
+    let (trigger, stop) = CancelToken::new();
+    tokio::spawn(run(bound, supervisor, socket.clone(), None, stop));
+    (socket, trigger)
+}
+
+async fn attach(bridged: &Arc<Bridged>) -> RemoteHost {
+    let dialer: Arc<dyn Dialer> = bridged.clone();
+    RemoteHost::connect(dialer, FEED_CAPACITY)
+        .await
+        .expect(NOT_ATTACHED)
+}
+
+/// Asks for permission prompts, which the client answers.
+fn answering_request(session: &SessionId) -> SubscribeRequest {
+    let mut request = subscribe_request(session);
+    request.subscriber.asks.permission = true;
+    request
+}
+
+/// The catch-up, `ReplayComplete` last.
+async fn catch_up(events: &mut EventStream) -> Vec<Sequenced> {
+    let mut caught = Vec::new();
+    while let Some(event) = events.next().await {
+        let complete = matches!(event.event, SessionEvent::ReplayComplete);
+        caught.push(event);
+        if complete {
+            return caught;
+        }
+    }
+    panic!("{NOT_CAUGHT_UP}");
+}
+
+/// Every event up to the root run's end, which comes last.
+async fn through_run_end(events: &mut EventStream) -> Vec<Sequenced> {
+    let mut seen = Vec::new();
+    while let Some(event) = events.next().await {
+        let ended = event.origin.is_none() && matches!(event.event, SessionEvent::RunEnded { .. });
+        seen.push(event);
+        if ended {
+            return seen;
+        }
+    }
+    panic!("{NO_RUN}");
+}
+
+/// The permission ask the run waits on.
+async fn asked(events: &mut EventStream) -> (AskId, Vec<Sequenced>) {
+    let mut seen = Vec::new();
+    while let Some(event) = events.next().await {
+        if let SessionEvent::Ask { id, .. } = &event.event {
+            let id = id.clone();
+            seen.push(event);
+            return (id, seen);
+        }
+        seen.push(event);
+    }
+    panic!("{NO_ASK}");
+}
+
+/// A lost link fails the calls on it, and the client sends again under the
+/// same key, which the daemon acts on once. The next try waits for the
+/// redial, so this never spins.
+async fn resend(
+    api: &dyn SessionApi,
+    subscription: &SubscriptionId,
+    key: CommandKey,
+    command: Command,
+) -> Result<CommandAck, ApiError> {
+    loop {
+        match api.send(subscription, key.clone(), command.clone()).await {
+            Err(ApiError::Transport { .. }) => {}
+            sent => return sent,
+        }
+    }
 }
 
 fn storage(state: &TempDir) -> StateDir {
@@ -590,6 +735,109 @@ async fn clients_attach_detach_and_reattach_to_a_session_of_one_worker() {
     caught_up(&mut again.events).await;
     assert_eq!(lock(&workers.models).len(), 1);
     assert_eq!(supervisor.workers()[0].sessions, 1);
+}
+
+/// `ssh host maki attach --stdio` end to end, ssh a pipe: a client runs a
+/// prompt through the bridge and the socket, detaches and leaves, and the
+/// next client finds the session live, with the run in its catch-up.
+#[tokio::test]
+async fn a_client_attaches_through_the_bridge_detaches_and_another_reattaches() {
+    let state = TempDir::new().unwrap();
+    let (folder, runtime) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let workers = Workers::new(storage(&state), false);
+    let (socket, _stop) = daemon(runtime.path(), &workers, &state).await;
+    let bridged = Bridged::new(&socket);
+
+    let first = attach(&bridged).await;
+    let session = first
+        .open(new_session(folder.path()))
+        .await
+        .expect(OPEN_FAILED)
+        .id;
+    let mut watched = first
+        .subscribe(subscribe_request(&session))
+        .await
+        .expect(SUBSCRIBE_FAILED);
+    caught_up(&mut watched.events).await;
+    first
+        .send(&watched.id, CommandKey(KEY.into()), prompt())
+        .await
+        .expect(NOT_SENT);
+    through_run_end(&mut watched.events).await;
+    first.detach(&watched.id).await.expect(DETACH_FAILED);
+    drop(watched);
+    drop(first);
+
+    let second = attach(&bridged).await;
+    let live = ListFilter {
+        live_only: true,
+        ..ListFilter::default()
+    };
+    let listed = second.list(live).await.expect(NOT_LISTED);
+    let ids: Vec<&SessionId> = listed.iter().map(|summary| &summary.id).collect();
+    assert_eq!(ids, [&session], "{NOT_LIVE}");
+    let mut again = second
+        .subscribe(subscribe_request(&session))
+        .await
+        .expect(SUBSCRIBE_FAILED);
+    let caught = catch_up(&mut again.events).await;
+    let ran = caught
+        .iter()
+        .any(|event| matches!(event.event, SessionEvent::RunEnded { .. }));
+    assert!(ran, "{RUN_NOT_KEPT}");
+    assert_eq!(lock(&workers.models).len(), 1);
+}
+
+/// The ssh link drops while the run waits on its ask. The run stays in
+/// its worker, the client dials through a new bridge, takes its stream
+/// back from where it was and answers, and reads every later event once.
+#[tokio::test]
+async fn a_dropped_link_leaves_the_run_going_and_the_client_replays_it() {
+    let state = TempDir::new().unwrap();
+    let (folder, runtime) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let workers = Workers::answering(storage(&state), false, guarded_then_reply);
+    let (socket, _stop) = daemon(runtime.path(), &workers, &state).await;
+    let bridged = Bridged::new(&socket);
+    let client = attach(&bridged).await;
+    let session = client
+        .open(new_session(folder.path()))
+        .await
+        .expect(OPEN_FAILED)
+        .id;
+    let mut watched = client
+        .subscribe(answering_request(&session))
+        .await
+        .expect(SUBSCRIBE_FAILED);
+    caught_up(&mut watched.events).await;
+    client
+        .send(&watched.id, CommandKey(KEY.into()), prompt())
+        .await
+        .expect(NOT_SENT);
+    let (ask, mut seen) = asked(&mut watched.events).await;
+
+    bridged.cut();
+    let allow = Command::Answer {
+        ask,
+        answer: AskAnswer::Permission {
+            answer: PermissionAnswer::AllowOnce,
+        },
+    };
+    resend(&client, &watched.id, CommandKey(ANSWER_KEY.into()), allow)
+        .await
+        .expect(NOT_SENT);
+    seen.extend(through_run_end(&mut watched.events).await);
+
+    // A `Ui` delivery is never logged and shares the seq before it.
+    let seqs: Vec<u64> = seen
+        .iter()
+        .filter(|event| !matches!(event.event, SessionEvent::Ui { .. }))
+        .map(|event| event.seq.0)
+        .collect();
+    assert!(
+        seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "{LOST_OR_REPEATED}: {seqs:?}"
+    );
+    assert_eq!(lock(&workers.models).len(), 1, "{RUN_NOT_KEPT}");
 }
 
 #[tokio::test]

@@ -291,9 +291,12 @@ fn write_serve_section(out: &mut String) {
          the daemon has had no client and no session for that long, it stops. \
          Unset, it runs until `maki serve stop`. While it runs, the daemon \
          holds a lock file beside the socket, `serve.sock.lock` for `serve.sock`. \
-         The daemon, `maki serve status|stop|restart` and `maki session list` \
-         run only the global `init.lua` to read this, with no plugins and with \
-         `--no-plugins` too, so they always agree on the socket.\n"
+         The daemon, `maki serve status|stop|restart`, `maki session list` and \
+         every client of the daemon (`maki attach`, `--remote` and `maki acp \
+         --attach`) run only the global `init.lua` to read this, with no \
+         plugins and with `--no-plugins` too, so they always agree on the \
+         socket. A client starts the daemon on this socket when none runs. \
+         See [Remote Sessions](/docs/remote/).\n"
     )
     .unwrap();
 }

@@ -6,6 +6,7 @@ mod interrupt;
 mod print;
 mod project_trust;
 mod provider_scripts;
+mod remote;
 mod resume;
 mod sdk_mode;
 mod setup;

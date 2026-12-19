@@ -12,8 +12,8 @@ use color_eyre::eyre::{Report, bail, eyre};
 use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
-    ApiError, ListFilter, OpenSession as HostOpen, Policy, RejectCode, SessionApi, SessionId,
-    SessionInfo, StartConfig,
+    ApiError, HostInfo, ListFilter, OpenSession as HostOpen, Policy, RejectCode, SessionApi,
+    SessionId, SessionInfo, StartConfig,
 };
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
@@ -315,7 +315,7 @@ pub async fn open(
         let info = host
             .open(request)
             .await
-            .map_err(|e| refused(e, target.as_ref(), cli.fork_session))?;
+            .map_err(|e| refused(e, &host.info(), target.as_ref(), cli.fork_session))?;
         Ok(Opened {
             info,
             start_type: START_FRESH,
@@ -357,7 +357,9 @@ pub async fn open(
             warn!(error = %e, "{LATEST_UNREADABLE}");
             return open_new().await;
         }
-        Err(e) => return Err(refused(e, target.as_ref(), cli.fork_session)),
+        Err(e) => {
+            return Err(refused(e, &host.info(), target.as_ref(), cli.fork_session));
+        }
     };
     if let Some(target) = target.filter(|_| !in_place)
         && info.id.0.parse::<MakiId>().ok() != Some(target.id())
@@ -399,7 +401,7 @@ fn host_id(reference: SessionRef) -> SessionId {
     SessionId(reference.to_string())
 }
 
-fn refused(error: ApiError, target: Option<&SessionRef>, forking: bool) -> Report {
+fn refused(error: ApiError, host: &HostInfo, target: Option<&SessionRef>, forking: bool) -> Report {
     match error {
         ApiError::Rejected {
             code: RejectCode::SessionExists,
@@ -418,6 +420,7 @@ fn refused(error: ApiError, target: Option<&SessionRef>, forking: bool) -> Repor
             code: RejectCode::InvalidValue | RejectCode::UnknownModel,
             message,
         } => eyre!(message),
+        ApiError::Unsupported { .. } => eyre!(error.describe(host)),
         error => Report::new(error),
     }
 }

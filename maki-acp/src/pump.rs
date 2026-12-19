@@ -59,11 +59,20 @@ pub(crate) struct PumpParams {
 impl PumpParams {
     /// Empty only for a session that never opened, as the host publishes
     /// the config at open.
+    /// The process's catalog, then what the session's host offers besides,
+    /// which is all a host in another process offers, as under `maki acp
+    /// --attach`.
     pub(crate) fn model_options(&self) -> Vec<SessionConfigOption> {
+        let mut specs = self.models.borrow().specs().to_vec();
+        for model in &self.view.models {
+            if !specs.contains(&model.spec) {
+                specs.push(model.spec.clone());
+            }
+        }
         self.view
             .config
             .iter()
-            .map(|config| methods::model_config_option(&config.model, self.models.borrow().specs()))
+            .map(|config| methods::model_config_option(&config.model, &specs))
             .collect()
     }
 }
@@ -153,6 +162,7 @@ impl Pump {
                 return ControlFlow::Break(());
             }
             _ if origin.is_some() => {}
+            SessionEvent::Models { .. } => self.announce_models(),
             SessionEvent::RunEnded { run, outcome, .. } => self.run_ended(&run, &outcome),
             SessionEvent::ItemDropped { item, reason } => self.item_dropped(&item, &reason),
             _ if self.in_unasked_compaction() => {}

@@ -19,6 +19,8 @@ use crate::ids::{CommandKey, LogEpoch, QueueItemId, Seq, SessionId, Subscription
 use crate::open_enum::open_enum;
 use crate::ui::UiSupport;
 
+pub const NOT_SUPPORTED_BY_HOST: &str = "is not supported by host";
+
 /// The logged events, with the plugin UI meant for this subscriber
 /// (`SessionEvent::Ui`) between them in the order the host made it. Ends
 /// after `SessionEnded`, on `detach`, or when a rebind takes the
@@ -510,6 +512,19 @@ pub enum ApiError {
     #[error("host error: {0}")]
     #[serde(skip)]
     Unknown(Value),
+}
+
+impl ApiError {
+    /// What a client of `host` shows a person. A feature the host lacks
+    /// names the host's version, so it is clear which maki to upgrade.
+    pub fn describe(&self, host: &HostInfo) -> String {
+        match self {
+            Self::Unsupported { feature } if !host.version.is_empty() => {
+                format!("{feature} {NOT_SUPPORTED_BY_HOST} v{}", host.version)
+            }
+            error => error.to_string(),
+        }
+    }
 }
 
 /// Why the host refused a well-formed command. `message` says it for people.

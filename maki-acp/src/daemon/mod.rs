@@ -35,11 +35,12 @@ use maki_protocol::{ApiError, LoginSite, SessionApi};
 use maki_storage::StateDir;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::time::{interval, sleep};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::connection::{Connection, Handler, Notification, Request, RpcError};
 use crate::front::{INITIALIZE, parse};
@@ -47,6 +48,7 @@ use crate::native;
 use crate::pump::encode;
 use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
 use crate::router::{LOGIN_SITE_FLAG, REMOTE_SITE, Spawner, child_command, spawn};
+use socket::Bound;
 
 /// The `maki acp` flag that has a worker's sessions ask their client
 /// whether to trust the folder (decision 10).
@@ -60,8 +62,7 @@ const CLIENT_PEER: &str = "a maki serve client";
 const DAEMON_PEER: &str = "maki serve";
 const STOPPING: &str = "maki serve is stopping";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const NOT_A_MAKI_CLIENT: &str =
-    "maki serve only takes maki clients on its session api. For an ACP client, run `maki acp`";
+const NOT_A_MAKI_CLIENT: &str = "maki serve only takes maki clients on its session api. For an ACP client, run `maki acp --attach`";
 /// How often a draining daemon looks for runs still going.
 const DRAIN_POLL: Duration = Duration::from_secs(1);
 /// How often an idle daemon checks whether its idle timeout ran out.
@@ -69,6 +70,10 @@ const IDLE_POLL: Duration = Duration::from_secs(10);
 /// How long accepting rests after it failed, like on running out of file
 /// descriptors, so the loop does not spin while workers let theirs go.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+/// How long a starting daemon waits for the lock of one that is stopping.
+/// As long as a start waits for it to listen.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+const LOCK_POLL: Duration = Duration::from_millis(100);
 /// A worker leads a group of its own: `setpgid(0, 0)`.
 const OWN_PROCESS_GROUP: i32 = 0;
 
@@ -121,6 +126,8 @@ struct Daemon {
 
 /// Serves until stopped, idle for `idle_timeout`, or asked to stop. Every
 /// worker closes its sessions before this returns, which saves them.
+/// `SocketError::InUse` means another daemon serves the socket, and
+/// `SocketError::LockHeld` one holds its lock but never served.
 pub async fn serve(params: DaemonParams) -> color_eyre::Result<()> {
     let DaemonParams {
         socket,
@@ -131,12 +138,47 @@ pub async fn serve(params: DaemonParams) -> color_eyre::Result<()> {
         feed_capacity,
         stop,
     } = params;
-    let bound = socket::listen(&socket).await?;
+    let bound = bind(&socket).await?;
     let supervisor = Supervisor::new(
         worker_spawner(executable, worker_env),
         storage,
         feed_capacity,
     );
+    run(bound, supervisor, socket, idle_timeout, stop).await;
+    Ok(())
+}
+
+/// Binds `socket` once no other daemon holds its lock. One that serves
+/// there is `InUse` at once: two starts that race both spawn a daemon, and
+/// the lock leaves one to serve while the other learns it does. One that
+/// holds the lock and serves nothing is about to listen, or is stopping
+/// like across `maki serve restart`, so this waits for it. It is
+/// `LockHeld` if it never serves, since nothing serves for a start to use.
+async fn bind(socket: &Path) -> Result<Bound, SocketError> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match socket::listen(socket).await {
+            Err(SocketError::InUse(path)) => {
+                if socket::connect(socket).await.is_ok() {
+                    return Err(SocketError::InUse(path));
+                }
+                if Instant::now() >= deadline {
+                    return Err(SocketError::LockHeld(path));
+                }
+                sleep(LOCK_POLL).await;
+            }
+            bound => return bound,
+        }
+    }
+}
+
+async fn run(
+    bound: Bound,
+    supervisor: Supervisor,
+    socket: PathBuf,
+    idle_timeout: Option<Duration>,
+    stop: CancelToken,
+) {
     let daemon = Arc::new(Daemon {
         supervisor: Arc::new(supervisor),
         socket: socket.clone(),
@@ -171,7 +213,6 @@ pub async fn serve(params: DaemonParams) -> color_eyre::Result<()> {
     daemon.supervisor.shutdown().await;
     drop(bound);
     info!("maki serve stopped");
-    Ok(())
 }
 
 impl Daemon {
@@ -340,6 +381,23 @@ impl Dialer for SocketDialer {
         let (reader, writer) = stream.into_split();
         Ok((Box::new(reader), Box::new(writer)))
     }
+}
+
+/// `maki attach --stdio`: carries one client's bytes between `client` and
+/// the daemon behind `socket`, after the checks every client makes. Ends
+/// once both directions did, so the daemon reads the end of the client's
+/// input and the client gets every answer it was owed. A side that went
+/// away, like a dropped ssh link, is no failure: the daemon keeps the
+/// client's runs and lets it rebind.
+pub async fn bridge(
+    socket: &Path,
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
+) -> color_eyre::Result<()> {
+    let mut daemon = socket::connect(socket).await?;
+    if let Err(error) = copy_bidirectional(&mut client, &mut daemon).await {
+        debug!(%error, "a side of the bridge went away");
+    }
+    Ok(())
 }
 
 /// The daemon as a `SessionApi`, or `None` when none runs there.

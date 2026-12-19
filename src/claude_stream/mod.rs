@@ -23,7 +23,7 @@ use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Role};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-pub use self::host::{Frontend, HeadlessSession, stop_token};
+pub use self::host::{Frontend, Headless, HeadlessSession, Host};
 use self::synth::StreamSynth;
 use self::tasks::{Announced, SubagentTasks, TaskMessage};
 
@@ -208,8 +208,13 @@ impl RunResult {
         self.subtype != RESULT_SUCCESS
     }
 
-    /// A prompt that never ran, or failed before it could.
-    fn unrun(items: Vec<QueueItemId>, message: String, stop_reason: Option<DoneReason>) -> Self {
+    /// A prompt that never ran, or failed before it could, or a run whose
+    /// end this process never heard of.
+    pub fn unrun(
+        items: Vec<QueueItemId>,
+        message: String,
+        stop_reason: Option<DoneReason>,
+    ) -> Self {
         Self {
             subtype: RESULT_ERROR_DURING_EXECUTION,
             result: message,

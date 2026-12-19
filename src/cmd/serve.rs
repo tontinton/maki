@@ -4,9 +4,10 @@
 use std::env;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ const FOREGROUND_FLAG: &str = "--foreground";
 /// reads no project's config.
 const ROOT: &str = "/";
 const LOG_FILE: &str = "serve.log";
+const PREVIOUS_LOG_FILE: &str = "serve.log.1";
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const START_POLL: Duration = Duration::from_millis(100);
 const LOG_TAIL_LINES: usize = 20;
@@ -47,6 +49,13 @@ const EXITED: &str = "maki serve exited while starting";
 const NOT_STARTED: &str = "maki serve did not start listening within";
 const DRAINING: &str = "waiting for every run to finish";
 const STOPPED: &str = "maki serve stopped";
+/// What a daemon exits with when another serves its socket already, and
+/// only then. A start that lost a race to another reads it as that one
+/// serving.
+const SERVING_ELSEWHERE_EXIT_CODE: i32 = 75;
+/// What a daemon exits with when another held the lock past the wait and
+/// never served, so its start fails at once rather than wait for nothing.
+const LOCK_HELD_EXIT_CODE: i32 = 69;
 const NO_PID: &str = "-";
 const TRUSTED: &str = "trusted";
 const RESTRICTED: &str = "restricted";
@@ -56,10 +65,10 @@ const DRAINING_STATE: &str = ", draining";
 /// What the daemon and its clients read of the config: the global init.lua
 /// alone. A project's files, its `.env` and every plugin stay out, so no
 /// folder decides where clients connect or what the daemon's env holds.
-struct ServeSettings {
-    serve: ServeConfig,
-    storage: StorageConfig,
-    telemetry: TelemetryConfig,
+pub(super) struct ServeSettings {
+    pub(super) serve: ServeConfig,
+    pub(super) storage: StorageConfig,
+    pub(super) telemetry: TelemetryConfig,
 }
 
 pub async fn run(action: Option<ServeAction>, foreground: bool, no_jit: bool) -> Result<()> {
@@ -117,7 +126,7 @@ pub async fn live_sessions(no_jit: bool, global: bool) -> Result<LiveSessions> {
 /// opens no provider registration and is gone before this returns. Read
 /// whatever flags a process ran with, `--no-plugins` included, so the
 /// daemon and every client agree on the socket.
-async fn serve_config(no_jit: bool) -> Result<ServeSettings> {
+pub(super) async fn serve_config(no_jit: bool) -> Result<ServeSettings> {
     let host = PluginHost::start(Arc::new(ToolRegistry::new()), Interaction::None, !no_jit)
         .context("initialize lua")?;
     let mut warnings = Vec::new();
@@ -151,7 +160,7 @@ async fn run_here(launch_env: Vec<(OsString, OsString)>, no_jit: bool) -> Result
     let socket = daemon::socket_path(settings.serve.socket.as_deref())?;
     let storage = StateDir::resolve().context("resolve state directory")?;
     let interrupt = Interrupt::install();
-    daemon::serve(DaemonParams {
+    let served = daemon::serve(DaemonParams {
         socket,
         storage,
         executable,
@@ -160,23 +169,54 @@ async fn run_here(launch_env: Vec<(OsString, OsString)>, no_jit: bool) -> Result
         feed_capacity: HostSettings::default().feed_capacity,
         stop: interrupt.stop(),
     })
-    .await?;
+    .await;
+    if let Err(e) = &served {
+        let code = match e.downcast_ref::<SocketError>() {
+            Some(SocketError::InUse(_)) => Some(SERVING_ELSEWHERE_EXIT_CODE),
+            Some(SocketError::LockHeld(_)) => Some(LOCK_HELD_EXIT_CODE),
+            _ => None,
+        };
+        if let Some(code) = code {
+            eprintln!("{e}");
+            maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
+            process::exit(code);
+        }
+    }
+    served?;
     interrupt.exit_if_caught();
     Ok(())
 }
 
-/// Starts the daemon with a fixed command line in the background, and
-/// waits until it listens. Its stderr goes to a log, whose tail explains a
-/// start that failed.
 async fn start(socket: &Path, launch_env: &[(OsString, OsString)]) -> Result<()> {
-    if running(socket).await? {
-        println!("{ALREADY_RUNNING} {}", socket.display());
-        return Ok(());
+    match ensure_running(socket, launch_env).await? {
+        true => println!("{LISTENING} {}", socket.display()),
+        false => println!("{ALREADY_RUNNING} {}", socket.display()),
     }
-    let log = paths::logs_dir()
-        .context("find the logs directory")?
-        .join(LOG_FILE);
-    let output = File::create(&log).with_context(|| format!("create {}", log.display()))?;
+    Ok(())
+}
+
+/// Starts the daemon with a fixed command line in the background unless one
+/// serves `socket`, and waits until it listens. `false` when one served
+/// already. Prints nothing, since `maki attach --stdio` has the wire on
+/// stdout. Its stderr goes to a log, whose tail explains a start that
+/// failed. Two starts that race both spawn a daemon, and the lock beside
+/// the socket leaves one to serve: the other exits saying so, and its start
+/// waits for the one that serves.
+pub(super) async fn ensure_running(
+    socket: &Path,
+    launch_env: &[(OsString, OsString)],
+) -> Result<bool> {
+    if running(socket).await? {
+        return Ok(false);
+    }
+    let log = rotate_log(&paths::logs_dir().context("find the logs directory")?);
+    // Appended to, so a daemon that loses the race never wipes the log of
+    // the one that serves.
+    let output = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .with_context(|| format!("open {}", log.display()))?;
     let executable = env::current_exe().context(NO_EXECUTABLE)?;
     let mut child = daemon_command(&executable, launch_env)
         .stderr(output)
@@ -185,10 +225,11 @@ async fn start(socket: &Path, launch_env: &[(OsString, OsString)]) -> Result<()>
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
         if running(socket).await? {
-            println!("{LISTENING} {}", socket.display());
-            return Ok(());
+            return Ok(true);
         }
-        if let Some(status) = child.try_wait().context("wait for maki serve")? {
+        if let Some(status) = child.try_wait().context("wait for maki serve")?
+            && status.code() != Some(SERVING_ELSEWHERE_EXIT_CODE)
+        {
             bail!("{EXITED} ({status}):\n{}", log_tail(&log));
         }
         sleep(START_POLL).await;
@@ -198,6 +239,18 @@ async fn start(socket: &Path, launch_env: &[(OsString, OsString)]) -> Result<()>
         START_TIMEOUT.as_secs(),
         log.display()
     )
+}
+
+/// Moves the last start's log aside, so a failed start's tail is its own.
+/// A start that lost a race moves the winner's log aside, never wipes it.
+fn rotate_log(logs: &Path) -> PathBuf {
+    let log = logs.join(LOG_FILE);
+    if let Err(error) = fs::rename(&log, logs.join(PREVIOUS_LOG_FILE))
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        debug!(%error, "the last maki serve log stays in place");
+    }
+    log
 }
 
 /// Exactly `launch_env`, never this process's env as it is now.
@@ -294,6 +347,9 @@ mod tests {
     const EXECUTABLE: &str = "/opt/maki/bin/maki";
     const NOT_TRUSTED: &str = "the project must be trusted, or no config load reads its .env";
     const LEAKED: &str = "a project's .env reached the daemon";
+    const LAST_START: &str = "the last start";
+    const OLDER_START: &str = "an older start";
+    const STALE_LOG: &str = "a new start's log holds an older start's text";
 
     /// From a trusted project, whose `.env` a full config load would set,
     /// the daemon and its workers still get the env `maki serve` started
@@ -321,5 +377,18 @@ mod tests {
             daemon.get_envs().all(|(key, _)| key != PROJECT_VAR),
             "{LEAKED}"
         );
+    }
+
+    #[test]
+    fn a_start_keeps_one_previous_log() {
+        let logs = TempDir::new().unwrap();
+        let previous = logs.path().join(PREVIOUS_LOG_FILE);
+        fs::write(logs.path().join(LOG_FILE), LAST_START).unwrap();
+        fs::write(&previous, OLDER_START).unwrap();
+
+        let log = rotate_log(logs.path());
+
+        assert!(!log.exists(), "{STALE_LOG}");
+        assert_eq!(fs::read_to_string(previous).unwrap(), LAST_START);
     }
 }

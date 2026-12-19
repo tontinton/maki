@@ -103,7 +103,7 @@ A command that cannot run as typed, such as an MCP prompt missing a required arg
 
 ## Permission Prompts
 
-`-p` has nobody to ask, so a call that would prompt is denied. Give it [allow rules](/docs/permissions/) or `--yolo`.
+`-p` has nobody to ask, so a call that would prompt is denied at once, with or without `--remote`. Give it [allow rules](/docs/permissions/) or `--yolo`.
 
 In SDK mode a prompt goes to the client as a `can_use_tool` control request. Once stdin closes, Maki denies the open requests and every later prompt. With `--permission-mode bypassPermissions`, Maki allows each call once without asking the client. It saves no rule and does not turn on yolo, so leaving the mode brings the prompts back.
 
@@ -178,6 +178,16 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 The exit code is 130 after SIGINT and 143 after SIGTERM, as a shell reports a process the signal killed. A second signal exits at once, without stopping the work.
 
 In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each still gets an `error_during_execution` result, except one that joined a run, which shares that run's result.
+
+## Running on Another Machine
+
+`--remote` runs `--print` or SDK mode in a [`maki serve`](/docs/remote/) daemon, on this machine or over ssh, with the same output:
+
+```bash
+maki -p --remote devbox:/srv/app "run the tests and fix what fails"
+```
+
+The run goes on in the daemon when the link drops, and the client catches up once it is back. The host's config runs the session, so flags like `--max-turns` and `--system-prompt` are refused. See [Remote Sessions](/docs/remote/#run-headless-on-a-host).
 
 ## Claude Code Compatibility
 

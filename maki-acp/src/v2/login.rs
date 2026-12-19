@@ -17,7 +17,7 @@ use agent_client_protocol_schema::v2::{
 };
 use futures::channel::mpsc::UnboundedSender;
 use maki_protocol::{
-    ApiError, HostInfo, LoginFlow, LoginRequest, LoginSite, RejectCode, SessionApi,
+    ApiError, HostInfo, ListFilter, LoginFlow, LoginRequest, LoginSite, RejectCode, SessionApi,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -87,6 +87,15 @@ impl Drop for OpenPage {
     }
 }
 
+/// The folder whose plugins sign in, as the connection's sessions name it.
+pub(super) enum LoginFolder {
+    /// The one every session of the connection runs in, `None` when they
+    /// run in several.
+    Shared(Option<PathBuf>),
+    /// No session yet: the folder this process started in.
+    Launch(PathBuf),
+}
+
 /// What every login of one connection shares.
 #[derive(Clone)]
 pub(super) struct Logins {
@@ -113,13 +122,12 @@ impl Logins {
 
     /// Runs one `auth/login` off the dispatch loop, which a login may hold
     /// for minutes. A `$/cancel_request`, or the connection's end, gives it
-    /// up. `None` when it was answered at once. `cwd` is the folder whose
-    /// plugins sign in, when the connection's sessions name one.
+    /// up. `None` when it was answered at once.
     pub(super) fn login(
         &self,
         params: Value,
         opens_pages: bool,
-        cwd: Option<PathBuf>,
+        folder: LoginFolder,
         responder: Responder,
     ) -> Option<AbortOnDropHandle<()>> {
         let (provider, scope) = match self.request(params, opens_pages, &responder) {
@@ -137,7 +145,7 @@ impl Logins {
         Some(AbortOnDropHandle::new(tokio::spawn(async move {
             let answer = tokio::select! {
                 Ok(()) = cancelled => return,
-                answer = logins.sign_in(provider, cwd, scope) => answer,
+                answer = logins.sign_in(provider, folder, scope) => answer,
             };
             responder.respond(answer);
         })))
@@ -175,21 +183,40 @@ impl Logins {
     async fn sign_in(
         &self,
         provider: String,
-        cwd: Option<PathBuf>,
+        folder: LoginFolder,
         scope: RequestId,
     ) -> Result<Value, RpcError> {
         let request = LoginRequest {
             provider: provider.clone(),
-            cwd,
+            cwd: self.folder(folder).await,
         };
         let flow = self
             .host
             .login(request, self.site)
             .await
-            .map_err(|e| login_error(&e))?;
+            .map_err(|e| login_error(&e, &self.host.info()))?;
         self.see_through(flow, &provider, scope).await?;
         lock(&self.signed_in).insert(provider);
         encode(LoginAuthResponse::new())
+    }
+
+    /// The launch folder only while a session runs there. Naming it would
+    /// otherwise make `maki serve` start a worker in whatever folder the
+    /// editor started in, and refuse a provider that worker lacks. With
+    /// `None` the host picks the one folder that offers the provider.
+    async fn folder(&self, folder: LoginFolder) -> Option<PathBuf> {
+        let launch = match folder {
+            LoginFolder::Shared(cwd) => return cwd,
+            LoginFolder::Launch(launch) => launch,
+        };
+        let filter = ListFilter {
+            cwd: Some(launch.clone()),
+            live_only: true,
+        };
+        let listed = self.host.list(filter).await;
+        listed
+            .is_ok_and(|sessions| !sessions.is_empty())
+            .then_some(launch)
     }
 
     /// A page the client declines gives the login up. One the user got
@@ -206,7 +233,7 @@ impl Logins {
             mut done,
         } = flow;
         let Some(page) = page else {
-            return done.await.map_err(|e| login_error(&e));
+            return done.await.map_err(|e| login_error(&e, &self.host.info()));
         };
         let elicitation = command_key().0;
         let _open = page.paste.then(|| self.pages.open(&elicitation, paste));
@@ -230,7 +257,7 @@ impl Logins {
         };
         let complete = CompleteElicitationNotification::new(elicitation);
         self.conn.notify(ELICITATION_COMPLETE, encode(complete)?);
-        ended.map_err(|e| login_error(&e))
+        ended.map_err(|e| login_error(&e, &self.host.info()))
     }
 
     /// v2 names no provider to sign out of, so a maki client names one in
@@ -256,7 +283,7 @@ impl Logins {
             self.host
                 .logout(&provider)
                 .await
-                .map_err(|e| api_error(&e))?;
+                .map_err(|e| api_error(&e, &self.host.info()))?;
             lock(&self.signed_in).remove(&provider);
         }
         encode(LogoutAuthResponse::new())
@@ -265,7 +292,7 @@ impl Logins {
 
 /// A login the provider refused leaves the client signed out, which ACP
 /// says as auth required.
-fn login_error(error: &ApiError) -> RpcError {
+fn login_error(error: &ApiError, host: &HostInfo) -> RpcError {
     match error {
         ApiError::Rejected {
             code: RejectCode::LoginFailed,
@@ -275,6 +302,6 @@ fn login_error(error: &ApiError) -> RpcError {
             code: RejectCode::LoginInProgress,
             message,
         } => invalid_params(message),
-        other => api_error(other),
+        other => api_error(other, host),
     }
 }

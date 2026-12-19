@@ -1,0 +1,21 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+List the live and stored sessions of a `maki serve`, here or on another machine
+
+Usage: maki attach [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]
+          `host[:folder]` over ssh, or `unix:<socket>`. Omit it for this machine's daemon, which starts if it is not running
+
+Options:
+      --stdio
+          Carry the session api between stdio and this machine's daemon, starting it if need be. `--remote` runs this over ssh
+
+      --json
+          Print the sessions as one JSON array
+
+  -h, --help
+          Print help

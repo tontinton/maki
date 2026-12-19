@@ -41,7 +41,7 @@ maki acp --yolo
 maki --no-jit acp
 ```
 
-`maki acp` takes only `-m` / `--model` and `--yolo`. Global flags go before the subcommand: `maki --no-jit acp`, not `maki acp --no-jit`. `--allowed-tools` and `--disallowed-tools` apply to every session: `maki --allowed-tools read,grep acp`.
+`maki acp` takes only `-m` / `--model`, `--yolo` and `--attach`. Global flags go before the subcommand: `maki --no-jit acp`, not `maki acp --no-jit`. `--allowed-tools` and `--disallowed-tools` apply to every session: `maki --allowed-tools read,grep acp`. With `--attach` the daemon's config runs each session, so `--allowed-tools`, `--disallowed-tools` and `--no-plugins` are refused.
 
 ## What works
 
@@ -82,6 +82,10 @@ Children get the same flags and log to the same stderr. They start without the v
 - A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends the editor no text. Its cost counts toward the session, and a failure shows as a notice. `session/cancel` ends it, and a prompt sent meanwhile waits for it.
 
 Each session starts its own [MCP](/docs/mcp/) servers: the ones configured for its cwd, plus any the editor sends. Two threads in the same project run two copies of each server.
+
+### Sessions that outlive the editor
+
+`maki acp --attach` runs every session in this machine's [`maki serve`](/docs/remote/) daemon and starts it if it is not running. Threads keep running when the editor quits, and other Maki clients can follow them. Use `"args": ["acp", "--attach"]` in the Zed setup above. It takes neither `-m` nor `--yolo`, and each folder's sessions run on that folder's config in the daemon. See [Remote Sessions](/docs/remote/#editors).
 
 ## Commands
 

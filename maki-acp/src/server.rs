@@ -34,7 +34,7 @@ use maki_protocol::{
 };
 use maki_server::LocalHost;
 use maki_server::services::models::{self, ModelCatalog};
-use maki_storage::stdin;
+use maki_storage::{paths, stdin};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, stdout};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -52,7 +52,7 @@ use crate::front::{
 use crate::pump::{self, PendingPrompt, PumpParams, SharedPrompt, command_key, encode, rpc_error};
 use crate::router::{Owner, Protocol, Router};
 use crate::v2::{self, Negotiated};
-use crate::{AcpParams, methods, native, translate};
+use crate::{AcpParams, AttachParams, methods, native, translate};
 
 const CLIENT_PEER: &str = "the ACP client";
 const PROMPT_RUNNING: &str = "a prompt is already running";
@@ -145,7 +145,10 @@ impl Owner for Local {
                 cwd: request?.cwd,
                 live_only: false,
             };
-            let summaries = host.list(filter).await.map_err(|e| api_error(&e))?;
+            let summaries = host
+                .list(filter)
+                .await
+                .map_err(|e| api_error(&e, &host.info()))?;
             summaries
                 .into_iter()
                 .map(translate::listed)
@@ -205,10 +208,45 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         child_env,
         relay,
         background,
-        home: maki_storage::paths::home(),
+        home: paths::home(),
         login_site,
     };
     serve_on(service, client_input(stop), stdout()).await
+}
+
+/// `maki acp --attach`: the client served from a host in another process,
+/// like `maki serve`, which runs each folder's sessions itself.
+pub async fn attach(params: AttachParams) -> color_eyre::Result<()> {
+    let AttachParams {
+        host,
+        launch_dir,
+        background,
+        stop,
+    } = params;
+    let service = attached(host, launch_dir, background, paths::home());
+    serve_on(service, client_input(stop), stdout()).await
+}
+
+/// Nothing is relayed, since the host puts each folder's sessions in that
+/// folder's process. The models each session offers come from its host.
+/// The host's transport decides where a login reaches the user (decision
+/// 9), so the site here goes no further.
+pub(crate) fn attached(
+    host: Arc<dyn SessionApi>,
+    launch_dir: PathBuf,
+    background: bool,
+    home: Option<PathBuf>,
+) -> Service {
+    Service {
+        host,
+        catalog: Arc::new(watch::channel(ModelCatalog::default()).0),
+        launch_dir,
+        child_env: Vec::new(),
+        relay: false,
+        background,
+        home,
+        login_site: LoginSite::Remote,
+    }
 }
 
 /// Returns once the client's input ended, every session wound down, and
@@ -233,7 +271,13 @@ pub(crate) async fn serve_on(
         None,
     )));
     let sessions = Sessions::default();
-    let v2 = v2::Frontend::new(Arc::clone(&host), home.clone(), background, login_site);
+    let v2 = v2::Frontend::new(
+        Arc::clone(&host),
+        launch_dir.clone(),
+        home.clone(),
+        background,
+        login_site,
+    );
     let (inbox, incoming) = unbounded_channel();
     let (v2_inbox, v2_incoming) = unbounded_channel();
     let mut built = None;
@@ -252,11 +296,11 @@ pub(crate) async fn serve_on(
             router: v1_router,
             inbox,
             held: Arc::clone(&sessions),
-            launch_dir: launch_dir.clone(),
+            launch_dir,
             relay_enabled: relay,
             methods: &METHODS,
         };
-        let v2_front = v2.front(v2_router, v2_inbox, launch_dir, relay);
+        let v2_front = v2.front(v2_router, v2_inbox, relay);
         ByPeer::new(native_front, Negotiated::new(v1_front, v2_front))
     });
     let (v1_router, v2_router, native_writer) = built.ok_or_else(|| eyre!(NO_ROUTER))?;
@@ -393,7 +437,11 @@ impl Server {
             config: StartConfig::default(),
             mcp_servers: translate::mcp_servers(&request.mcp_servers),
         };
-        let info = self.host.open(open).await.map_err(|e| api_error(&e))?;
+        let info = self
+            .host
+            .open(open)
+            .await
+            .map_err(|e| api_error(&e, &self.host.info()))?;
         session_started(START_FRESH, Some(info.id.0.as_str()));
         let opened = self.attach(&info, None).await?;
         let answer = methods::new_session_response(&info.id.0, current_mode(&opened.params.view))
@@ -418,7 +466,11 @@ impl Server {
             config: StartConfig::default(),
             mcp_servers: translate::mcp_servers(&request.mcp_servers),
         };
-        let info = self.host.open(open).await.map_err(|e| api_error(&e))?;
+        let info = self
+            .host
+            .open(open)
+            .await
+            .map_err(|e| api_error(&e, &self.host.info()))?;
         session_started(START_RESUME, Some(info.id.0.as_str()));
         let mut opened = self.attach(&info, rebind).await?;
         // The rebind ended the stream of the pump it replaces, which still
@@ -465,7 +517,7 @@ impl Server {
             .host
             .subscribe(request)
             .await
-            .map_err(|e| api_error(&e))?;
+            .map_err(|e| api_error(&e, &self.host.info()))?;
         let mut view = SessionView::default();
         while let Some(event) = events.next().await {
             view.apply(&event);
@@ -552,7 +604,9 @@ impl Server {
                 code: RejectCode::CommandUsage,
                 message,
             } => pump::refuse(&self.conn, &sid, pending, &message),
-            e => pending.responder.respond(Err(api_error(&e))),
+            e => pending
+                .responder
+                .respond(Err(api_error(&e, &self.host.info()))),
         }
     }
 
@@ -621,7 +675,7 @@ impl Server {
             .send(&subscription, command_key(), Command::Config { change })
             .await
             .map(drop)
-            .map_err(|e| api_error(&e))
+            .map_err(|e| api_error(&e, &self.host.info()))
     }
 
     /// The client is done with the session for good. An id we do not run is
@@ -672,18 +726,19 @@ fn carried_spend(view: &SessionView) -> Option<SessionUpdate> {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::PromptInput;
+    use maki_protocol::{AskAnswer, PermissionAnswer, PromptInput};
     use maki_server::HostSettings;
-    use maki_server::testing::{self, EXCLUDED_MODEL, ScriptedProvider, Turn, guarded_call};
+    use maki_server::testing::{self, EXCLUDED_MODEL, ScriptedProvider, Turn, Watch, guarded_call};
     use maki_storage::StateDir;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
-    use crate::connection::{ID, METHOD};
+    use crate::connection::{CANCEL_REQUEST, ID, METHOD};
     use crate::front::{INITIALIZE, SESSION_CANCEL};
-    use crate::testing::{RawPeer, notification, pipe, request};
+    use crate::remote_host::{Dialer, RemoteHost};
+    use crate::testing::{NO_LATENCY, Pipes, RawPeer, cancel_request, notification, pipe, request};
 
     const INITIALIZE_ID: u64 = 0;
     const NEW_ID: u64 = 1;
@@ -726,6 +781,9 @@ mod tests {
     const SERVE_FAILED: &str = "serving ends cleanly at the end of input";
     const NO_ANSWER: &str = "the transcript ends with the answer";
     const HOST_GONE: &str = "the test holds the agent's host up";
+    const NOT_ATTACHED: &str = "the attached agent reaches its host";
+    const NO_ASK: &str = "the other client sees the ask the session waits on";
+    const NOT_ANSWERED: &str = "the other client's answer is taken";
 
     /// `maki acp` over a pipe, on a host whose model follows a script, and
     /// a client that initialized it.
@@ -740,34 +798,30 @@ mod tests {
     impl Agent {
         async fn start(script: Vec<Turn>) -> Self {
             let mut agent = Self::spawn(script);
-            let initialize = json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {}});
-            let seen = agent.call(INITIALIZE_ID, INITIALIZE, initialize).await;
-            assert_eq!(
-                answer(&seen).pointer(RESULT_VERSION),
-                Some(&json!(PROTOCOL_VERSION))
-            );
+            agent.initialize().await;
+            agent
+        }
+
+        /// As `maki acp --attach` serves an editor: every session runs on
+        /// a host in another process, reached over the native wire.
+        async fn start_attached(script: Vec<Turn>) -> Self {
+            let (host, cwd, state) = scripted(script);
+            let pipes: Arc<dyn Dialer> = Pipes::new(host.clone(), cwd.path(), NO_LATENCY);
+            let remote = RemoteHost::connect(pipes, HostSettings::default().feed_capacity)
+                .await
+                .expect(NOT_ATTACHED);
+            let service = attached(Arc::new(remote), cwd.path().to_path_buf(), false, None);
+            let mut agent = Self::serve(service, &host, cwd, state);
+            agent.initialize().await;
             agent
         }
 
         /// Serving, with no `initialize` sent yet.
         fn spawn(script: Vec<Turn>) -> Self {
-            let state = TempDir::new().unwrap();
-            let cwd = TempDir::new().unwrap();
-            // Custom commands come off the user's own disk.
-            let settings = HostSettings {
-                custom_commands: false,
-                ..HostSettings::default()
-            };
-            let storage = StateDir::from_path(state.path().to_path_buf());
-            let host = Arc::new(testing::local_host(
-                ScriptedProvider::new(script),
-                storage,
-                settings,
-            ));
+            let (host, cwd, state) = scripted(script);
             let (catalog, _) = watch::channel(ModelCatalog::default());
-            let weak = Arc::downgrade(&host);
             let service = Service {
-                host,
+                host: host.clone(),
                 catalog: Arc::new(catalog),
                 launch_dir: cwd.path().to_path_buf(),
                 child_env: Vec::new(),
@@ -776,14 +830,27 @@ mod tests {
                 home: None,
                 login_site: LoginSite::Local,
             };
+            Self::serve(service, &host, cwd, state)
+        }
+
+        fn serve(service: Service, host: &Arc<LocalHost>, cwd: TempDir, state: TempDir) -> Self {
             let (reader, writer, peer) = pipe();
             Self {
                 peer,
-                host: weak,
+                host: Arc::downgrade(host),
                 served: tokio::spawn(serve_on(service, reader, writer)),
                 cwd,
                 _state: state,
             }
+        }
+
+        async fn initialize(&mut self) {
+            let initialize = json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {}});
+            let seen = self.call(INITIALIZE_ID, INITIALIZE, initialize).await;
+            assert_eq!(
+                answer(&seen).pointer(RESULT_VERSION),
+                Some(&json!(PROTOCOL_VERSION))
+            );
         }
 
         /// What the agent sent up to its answer to `id`, which comes last.
@@ -845,6 +912,33 @@ mod tests {
             }
         }
 
+        /// Another client of the same host answers the ask the session
+        /// waits on before this one does.
+        async fn answer_elsewhere(&self, session: &Value) {
+            let host = self.host.upgrade().expect(HOST_GONE);
+            let session = HostSessionId(session.as_str().unwrap().into());
+            let mut subscriber = translate::subscriber(&ClientCapabilities::default(), None);
+            subscriber.asks.permission = true;
+            let other = Watch::attach(&*host, &session, subscriber).await;
+            let ask = other.view.asks.first().expect(NO_ASK).id.clone();
+            let answer = AskAnswer::Permission {
+                answer: PermissionAnswer::AllowOnce,
+            };
+            host.send(&other.id, command_key(), Command::Answer { ask, answer })
+                .await
+                .expect(NOT_ANSWERED);
+        }
+
+        /// What reached the client up to `method`, which comes last.
+        async fn through_method(&mut self, method: &str) -> Value {
+            loop {
+                let message = self.peer.recv().await;
+                if message[METHOD] == method {
+                    return message;
+                }
+            }
+        }
+
         /// Another client of the same host starts a run that only a cancel
         /// ends. Its subscription stays attached while the test holds it.
         async fn run_for_another_client(&self, session: &Value) -> Subscription {
@@ -873,6 +967,22 @@ mod tests {
             while !self.peer.ended().await {}
             self.served.await.unwrap().expect(SERVE_FAILED);
         }
+    }
+
+    /// A host whose model follows `script`, the folder its sessions work
+    /// in, and the one it keeps them in.
+    fn scripted(script: Vec<Turn>) -> (Arc<LocalHost>, TempDir, TempDir) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        // Custom commands come off the user's own disk.
+        let settings = HostSettings {
+            custom_commands: false,
+            ..HostSettings::default()
+        };
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let provider = ScriptedProvider::new(script);
+        let host = Arc::new(testing::local_host(provider, storage, settings));
+        (host, cwd, state)
     }
 
     fn answer(seen: &[Value]) -> &Value {
@@ -972,6 +1082,28 @@ mod tests {
             .iter()
             .any(|message| message.pointer(UPDATE_STATUS) == Some(&json!(COMPLETED)));
         assert!(completed);
+        assert_eq!(stop_reason(&seen), Some(&json!(END_TURN)));
+        agent.finish().await;
+    }
+
+    /// `maki acp --attach`: a v1 editor on a host in another process, as
+    /// it reaches `maki serve`. Another client answers first, and v1 has
+    /// no other way to hear that than the request being withdrawn.
+    #[tokio::test]
+    async fn an_attached_v1_client_has_an_ask_answered_elsewhere_withdrawn() {
+        let script = vec![guarded_call(GUARDED_CALL), Turn::Text(REPLY)];
+        let mut agent = Agent::start_attached(script).await;
+        let session = agent.open().await;
+        agent.send_prompt(PROMPT_ID, &session).await;
+        let asked = agent.next_request().await;
+        assert_eq!(asked[METHOD], REQUEST_PERMISSION);
+
+        agent.answer_elsewhere(&session).await;
+
+        let withdrawn = agent.through_method(CANCEL_REQUEST).await;
+        assert_eq!(withdrawn, cancel_request(asked[ID].clone()));
+        let seen = agent.through_answer(PROMPT_ID).await;
+        assert_eq!(chunks(&seen), [(&json!(AGENT_CHUNK), &json!(REPLY))]);
         assert_eq!(stop_reason(&seen), Some(&json!(END_TURN)));
         agent.finish().await;
     }
