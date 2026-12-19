@@ -5,14 +5,12 @@ use agent_client_protocol_schema::v1::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
 };
-use maki_agent::AgentMode;
-use maki_storage::StateDir;
-use maki_storage::plans::new_plan_path;
+use maki_protocol::Mode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const MODE_BUILD: &str = "build";
-const MODE_PLAN: &str = "plan";
+pub(crate) const MODE_BUILD: &str = "build";
+pub(crate) const MODE_PLAN: &str = "plan";
 
 pub const MODEL_CONFIG_ID: &str = "model";
 
@@ -43,12 +41,20 @@ pub fn mode_state(current: &str) -> SessionModeState {
     )
 }
 
-pub fn new_session_response(session_id: &str) -> NewSessionResponse {
-    NewSessionResponse::new(session_id.to_string()).modes(mode_state(MODE_BUILD))
+pub fn new_session_response(session_id: &str, mode_id: &str) -> NewSessionResponse {
+    NewSessionResponse::new(session_id.to_string()).modes(mode_state(mode_id))
 }
 
-pub fn load_session_response() -> LoadSessionResponse {
-    LoadSessionResponse::new().modes(mode_state(MODE_BUILD))
+pub fn load_session_response(mode_id: &str) -> LoadSessionResponse {
+    LoadSessionResponse::new().modes(mode_state(mode_id))
+}
+
+/// `None` reads as build, the mode a session starts in.
+pub fn mode_id(mode: Option<&Mode>) -> &'static str {
+    match mode {
+        Some(Mode::Plan { .. }) => MODE_PLAN,
+        _ => MODE_BUILD,
+    }
 }
 
 pub fn model_config_option(current: &str, specs: &[String]) -> SessionConfigOption {
@@ -66,13 +72,12 @@ pub fn model_config_option(current: &str, specs: &[String]) -> SessionConfigOpti
         .category(SessionConfigOptionCategory::Model)
 }
 
-pub fn mode_id_to_agent_mode(mode_id: &str) -> Option<AgentMode> {
+/// Plan mode names no file, so the host starts a fresh one. `None` for a
+/// mode we do not offer.
+pub fn mode(mode_id: &str) -> Option<Mode> {
     match mode_id {
-        MODE_BUILD => Some(AgentMode::Build),
-        MODE_PLAN => StateDir::resolve()
-            .ok()
-            .and_then(|storage| new_plan_path(&storage).ok())
-            .map(AgentMode::Plan),
+        MODE_BUILD => Some(Mode::Build),
+        MODE_PLAN => Some(Mode::Plan { path: None }),
         _ => None,
     }
 }

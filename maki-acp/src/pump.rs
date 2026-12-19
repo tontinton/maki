@@ -1,0 +1,629 @@
+//! One session's events, folded through [`SessionView`] and told to the
+//! client as ACP v1: `session/update`s, the asks put to it, and the answer
+//! to its `session/prompt`.
+
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+
+use agent_client_protocol_schema::v1::{
+    AgentRequest, ConfigOptionUpdate, Error as AcpError, PromptResponse, RequestPermissionRequest,
+    SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason, ToolCallId,
+    ToolCallUpdate, ToolCallUpdateFields,
+};
+use futures::StreamExt;
+use maki_protocol::{
+    Ask, AskAnswer, AskId, ChunkKind, Command, CommandKey, DropReason, EventStream, Failure,
+    PermissionAsk, QueueItemId, RunCause, RunId, RunOutcome, Sequenced, SessionApi, SessionEvent,
+    SessionView, SubscriptionId, ToolStatus,
+};
+use maki_server::services::models::ModelCatalog;
+use maki_storage::id::MakiId;
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::watch;
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{debug, warn};
+
+use crate::connection::{Connection, Responder, RpcError, lock};
+use crate::{commands, elicitation, methods, permissions, translate};
+
+const SESSION_UPDATE: &str = "session/update";
+
+pub(crate) type SharedPrompt = Arc<Mutex<Option<PendingPrompt>>>;
+
+/// The client's outstanding `session/prompt`, answered by its item's one
+/// terminal fact: the end of the run that took it, so a background wake
+/// never answers it, or its drop from the queue.
+pub(crate) struct PendingPrompt {
+    pub(crate) item: QueueItemId,
+    pub(crate) responder: Responder,
+}
+
+pub(crate) struct PumpParams {
+    pub(crate) session: SessionId,
+    pub(crate) subscription: SubscriptionId,
+    pub(crate) conn: Connection,
+    /// Weak, so a pump draining its session at shutdown never keeps the
+    /// host, and with it the session, up.
+    pub(crate) host: Weak<dyn SessionApi>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) home: Option<PathBuf>,
+    /// Folded through the catch-up, which the pump does not tell again.
+    pub(crate) view: SessionView,
+    pub(crate) prompt: SharedPrompt,
+    pub(crate) models: watch::Receiver<ModelCatalog>,
+}
+
+impl PumpParams {
+    /// Empty only for a session that never opened, as the host publishes
+    /// the config at open.
+    pub(crate) fn model_options(&self) -> Vec<SessionConfigOption> {
+        self.view
+            .config
+            .iter()
+            .map(|config| methods::model_config_option(&config.model, self.models.borrow().specs()))
+            .collect()
+    }
+}
+
+struct Pump {
+    params: PumpParams,
+    /// Each ask put to the client, until the host says it is resolved.
+    /// Dropping one cancels its request.
+    asks: HashMap<AskId, AbortOnDropHandle<()>>,
+}
+
+/// How the client's answer to an ask reads.
+enum Reading {
+    Permission,
+    Question { count: usize },
+}
+
+impl Reading {
+    fn answer(self, result: Result<Value, RpcError>) -> AskAnswer {
+        match self {
+            Self::Permission => permissions::answer(result.ok()),
+            Self::Question { count } => elicitation::answer(result.ok(), count),
+        }
+    }
+}
+
+pub(crate) fn spawn(params: PumpParams, events: EventStream) -> AbortOnDropHandle<()> {
+    let pump = Pump {
+        params,
+        asks: HashMap::new(),
+    };
+    AbortOnDropHandle::new(tokio::spawn(pump.run(events)))
+}
+
+impl Pump {
+    /// Ends after `SessionEnded`, or when the host ends the stream. Starts
+    /// with what the catch-up folded that the client still needs: the
+    /// commands, which it drops for a session it does not know yet, and the
+    /// asks waiting on it.
+    async fn run(mut self, mut events: EventStream) {
+        self.notify(commands::available_commands(
+            self.params.view.commands.clone(),
+        ));
+        for pending in self.params.view.asks.clone() {
+            self.forward(pending.id, &pending.ask);
+        }
+        let mut catalog_open = true;
+        loop {
+            tokio::select! {
+                event = events.next() => {
+                    let Some(event) = event else {
+                        break;
+                    };
+                    if self.on_event(event).is_break() {
+                        break;
+                    }
+                }
+                changed = self.params.models.changed(), if catalog_open => match changed {
+                    Ok(()) => self.announce_models(),
+                    Err(_) => catalog_open = false,
+                },
+            }
+        }
+    }
+
+    /// A subagent's content stays out of the client's transcript. Only its
+    /// asks reach it, on the `task` call the client can see.
+    fn on_event(&mut self, sequenced: Sequenced) -> ControlFlow<()> {
+        let before = self.root_call_status(&sequenced);
+        self.params.view.apply(&sequenced);
+        let Sequenced { origin, event, .. } = sequenced;
+        match event {
+            SessionEvent::Ask { id, ask } => self.forward(id, &ask),
+            SessionEvent::AskResolved { id, .. } => {
+                self.asks.remove(&id);
+            }
+            SessionEvent::Commands { commands } => {
+                self.notify(commands::available_commands(commands));
+            }
+            SessionEvent::SessionEnded { failure, .. } => {
+                self.session_ended(failure.as_ref());
+                return ControlFlow::Break(());
+            }
+            _ if origin.is_some() => {}
+            SessionEvent::RunEnded { run, outcome, .. } => self.run_ended(&run, &outcome),
+            SessionEvent::ItemDropped { item, reason } => self.item_dropped(&item, &reason),
+            _ if self.in_unasked_compaction() => {}
+            event => {
+                if let Some(update) = self.update(event, before.as_ref()) {
+                    self.notify(update);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The status the client last heard for the root call `sequenced`
+    /// upserts, before the view takes the new one.
+    fn root_call_status(&self, sequenced: &Sequenced) -> Option<ToolStatus> {
+        let SessionEvent::ToolCall { call } = &sequenced.event else {
+            return None;
+        };
+        if sequenced.origin.is_some() {
+            return None;
+        }
+        let state = self.params.view.root.calls.get(&call.id)?;
+        Some(state.call.status.clone())
+    }
+
+    /// A compaction no prompt of this client's asked for, like a plugin's.
+    /// Only its bill and its failure show.
+    fn in_unasked_compaction(&self) -> bool {
+        self.params.view.root.runs.last().is_some_and(|record| {
+            record.ended.is_none()
+                && record.by.is_none()
+                && matches!(record.cause, RunCause::Compact { .. })
+        })
+    }
+
+    fn update(&self, event: SessionEvent, before: Option<&ToolStatus>) -> Option<SessionUpdate> {
+        let PumpParams { cwd, home, .. } = &self.params;
+        match event {
+            SessionEvent::MessageChunk { kind, delta, .. } => match kind {
+                ChunkKind::Text | ChunkKind::Progress => Some(translate::text_delta(&delta)),
+                ChunkKind::Thinking => Some(translate::thinking_delta(&delta)),
+                ChunkKind::Unknown(_) => None,
+            },
+            SessionEvent::ToolCall { call } => {
+                translate::tool_call(&call, before, cwd, home.as_deref())
+            }
+            SessionEvent::Usage {
+                turn,
+                totals,
+                context_size,
+                context_window,
+                ..
+            } => Some(translate::usage_update(
+                &turn.usage,
+                context_size,
+                context_window,
+                totals.cost,
+            )),
+            SessionEvent::Observation { text, .. } => Some(notice(&text)),
+            // A `ToolBody` is a plugin's rendering of its call for the TUI,
+            // which v1 never showed.
+            _ => None,
+        }
+    }
+
+    /// A failure that answers no prompt shows as a card, the only place it
+    /// can.
+    fn run_ended(&self, run: &RunId, outcome: &RunOutcome) {
+        let answered = self
+            .params
+            .view
+            .root
+            .runs
+            .iter()
+            .rev()
+            .find(|record| record.run == *run)
+            .and_then(|record| {
+                lock(&self.params.prompt).take_if(|prompt| runs_item(&record.cause, &prompt.item))
+            });
+        match (answered, outcome) {
+            (Some(prompt), outcome) => prompt.responder.respond(prompt_answer(outcome)),
+            (None, RunOutcome::Error { message, .. }) => self.notify(notice(message)),
+            (None, _) => {}
+        }
+    }
+
+    /// An item that never ran, like one a cancel dropped from the queue.
+    fn item_dropped(&self, item: &QueueItemId, reason: &DropReason) {
+        let Some(prompt) = lock(&self.params.prompt).take_if(|prompt| prompt.item == *item) else {
+            return;
+        };
+        match reason {
+            DropReason::Failed { message } => {
+                refuse(&self.params.conn, &self.params.session, prompt, message);
+            }
+            _ => prompt.responder.respond(cancelled()),
+        }
+    }
+
+    /// The end answers the prompt still waiting. A failure no prompt takes
+    /// shows as a card.
+    fn session_ended(&self, failure: Option<&Failure>) {
+        let prompt = lock(&self.params.prompt).take();
+        match (prompt, failure) {
+            (Some(prompt), Some(failure)) => {
+                let error = prompt_error(&failure.message, failure.auth);
+                prompt.responder.respond(Err(error));
+            }
+            (Some(prompt), None) => prompt.responder.respond(cancelled()),
+            (None, Some(failure)) => self.notify(notice(&failure.message)),
+            (None, None) => {}
+        }
+    }
+
+    /// Only the kinds this client advertised are routed here.
+    fn forward(&mut self, id: AskId, ask: &Ask) {
+        let (request, reading) = match ask {
+            Ask::Permission(permission) => (
+                AgentRequest::RequestPermissionRequest(self.permission_request(permission)),
+                Reading::Permission,
+            ),
+            Ask::Question {
+                questions,
+                tool_call,
+            } => (
+                AgentRequest::CreateElicitationRequest(elicitation::form_request(
+                    &self.params.session.0,
+                    tool_call.as_ref().map(|call| call.0.clone()),
+                    questions,
+                )),
+                Reading::Question {
+                    count: questions.len(),
+                },
+            ),
+            other => {
+                warn!(ask = %id, ?other, "an ask of a kind this client never advertised");
+                return;
+            }
+        };
+        let Ok(params) = serde_json::to_value(&request) else {
+            return;
+        };
+        let response = self.params.conn.request(request.method(), params);
+        let host = Weak::clone(&self.params.host);
+        let subscription = self.params.subscription.clone();
+        let answered = id.clone();
+        let answering = tokio::spawn(async move {
+            let answer = reading.answer(response.await);
+            let Some(host) = host.upgrade() else {
+                return;
+            };
+            let command = Command::Answer {
+                ask: answered,
+                answer,
+            };
+            if let Err(e) = host.send(&subscription, command_key(), command).await {
+                debug!(error = %e, "the host took no answer");
+            }
+        });
+        self.asks.insert(id, AbortOnDropHandle::new(answering));
+    }
+
+    /// A child's own tool call never reached the client, so its permission
+    /// rides on the `task` call the client can see, titled with the
+    /// subagent's name, and carries nothing of the child's call.
+    fn permission_request(&self, ask: &PermissionAsk) -> RequestPermissionRequest {
+        let PumpParams {
+            session,
+            cwd,
+            home,
+            view,
+            ..
+        } = &self.params;
+        let scope = format!("{}: {}", ask.tool, ask.scopes.join(", "));
+        // A plugin escalated this call, and its reason is what the user most
+        // needs to read.
+        let scope = match &ask.reason {
+            Some(reason) => format!("{reason} ({scope})"),
+            None => scope,
+        };
+        let update = match &ask.origin {
+            Some(origin) => {
+                let name = view
+                    .subagents
+                    .get(&origin.child)
+                    .map_or("", |subagent| subagent.name.as_str());
+                ToolCallUpdate::new(
+                    ToolCallId::from(origin.parent_tool_call.0.clone()),
+                    ToolCallUpdateFields::new().title(format!("{name}: {scope}")),
+                )
+            }
+            None => translate::permission_update(ask, scope, cwd, home.as_deref()),
+        };
+        RequestPermissionRequest::new(
+            session.clone(),
+            update,
+            permissions::permission_options(&ask.project_answers),
+        )
+    }
+
+    fn announce_models(&self) {
+        let options = self.params.model_options();
+        if !options.is_empty() {
+            self.notify(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                options,
+            )));
+        }
+    }
+
+    fn notify(&self, update: SessionUpdate) {
+        session_update(&self.params.conn, &self.params.session, update);
+    }
+}
+
+pub(crate) fn session_update(conn: &Connection, session: &SessionId, update: SessionUpdate) {
+    if let Ok(params) = serde_json::to_value(SessionNotification::new(session.clone(), update)) {
+        conn.notify(SESSION_UPDATE, params);
+    }
+}
+
+/// A prompt the host could not run as typed, like a slash command missing
+/// an argument: the client reads why, and the prompt ends like a turn that
+/// added nothing.
+pub(crate) fn refuse(conn: &Connection, session: &SessionId, prompt: PendingPrompt, why: &str) {
+    session_update(conn, session, translate::text_delta(why));
+    prompt
+        .responder
+        .respond(encode(PromptResponse::new(StopReason::EndTurn)));
+}
+
+pub(crate) fn cancelled() -> Result<Value, RpcError> {
+    encode(PromptResponse::new(StopReason::Cancelled))
+}
+
+/// Keys are never reused, so a resend can only be a retry of this command.
+pub(crate) fn command_key() -> CommandKey {
+    CommandKey(MakiId::generate().to_string())
+}
+
+pub(crate) fn encode(value: impl Serialize) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+pub(crate) fn rpc_error(error: AcpError) -> RpcError {
+    RpcError {
+        code: error.code.into(),
+        message: error.message,
+        data: error.data,
+    }
+}
+
+/// Clients show `message`, not `data`, so a failure other than auth puts
+/// its own message there.
+fn prompt_error(message: &str, auth: bool) -> RpcError {
+    let mut error = if auth {
+        AcpError::auth_required()
+    } else {
+        AcpError::internal_error()
+    };
+    if !auth {
+        error.message = message.to_owned();
+    }
+    rpc_error(error.data(Value::String(message.to_owned())))
+}
+
+fn prompt_answer(outcome: &RunOutcome) -> Result<Value, RpcError> {
+    let reason = match outcome {
+        RunOutcome::Done { reason, .. } => translate::stop_reason(reason),
+        RunOutcome::Error { message, auth } => return Err(prompt_error(message, *auth)),
+        RunOutcome::Unknown(_) => StopReason::EndTurn,
+    };
+    encode(PromptResponse::new(reason))
+}
+
+/// Whether a run of `cause` took `item`.
+fn runs_item(cause: &RunCause, item: &QueueItemId) -> bool {
+    match cause {
+        RunCause::Prompt { items } => items.contains(item),
+        RunCause::Compact { item: compacted } => compacted == item,
+        RunCause::Wake | RunCause::Unknown(_) => false,
+    }
+}
+
+fn notice(line: &str) -> SessionUpdate {
+    translate::notice(&MakiId::generate().to_string(), line)
+}
+
+#[cfg(test)]
+mod tests {
+    use maki_protocol::{DoneReason, EndReason, Seq, SessionTotals};
+    use maki_server::LocalHost;
+    use serde_json::json;
+    use test_case::test_case;
+    use tokio::io::{duplex, split};
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+    use super::*;
+    use crate::connection::{Handler, Request, ResponseFuture};
+
+    const PIPE_CAPACITY: usize = 64 * 1024;
+    const PEER: &str = "peer";
+    const PROMPT_METHOD: &str = "session/prompt";
+    const SESSION: &str = "s-1";
+    const SUBSCRIPTION: &str = "sub-1";
+    const OURS: &str = "q-ours";
+    const PLUGIN_ITEM: &str = "q-plugin";
+    const WAKE_RUN: &str = "r-wake";
+    const OUR_RUN: &str = "r-ours";
+    const FAILURE: &str = "provider down";
+    const STOP_REASON: &str = "/stopReason";
+    const STILL_WAITING: &str = "a run that did not take the item leaves its prompt waiting";
+    const OTHER_DROPPED: &str = "another item's drop leaves the prompt waiting";
+    const END_TURN: &str = "end_turn";
+    const CANCELLED: &str = "cancelled";
+
+    struct Capture(UnboundedSender<Request>);
+
+    impl Handler for Capture {
+        fn request(&self, request: Request) -> Option<Request> {
+            let _ = self.0.send(request);
+            None
+        }
+    }
+
+    struct Silent;
+
+    impl Handler for Silent {}
+
+    /// A pump holding a real `session/prompt` of a client on the other end of
+    /// a pipe, and that client's wait for the answer.
+    async fn prompted() -> (Pump, ResponseWait) {
+        let (agent_io, client_io) = duplex(PIPE_CAPACITY);
+        let (agent_read, agent_write) = split(agent_io);
+        let (client_read, client_write) = split(client_io);
+        let (requests_tx, mut requests) = unbounded_channel();
+        let agent = Connection::new(PEER, agent_read, agent_write, |_| Capture(requests_tx));
+        let client = Connection::new(PEER, client_read, client_write, |_| Silent);
+        let answer = client.request(PROMPT_METHOD, Value::Null);
+        let request = requests.recv().await.unwrap();
+        let (_, models) = watch::channel(ModelCatalog::default());
+        let host: Weak<dyn SessionApi> = Weak::<LocalHost>::new();
+        let prompt = PendingPrompt {
+            item: QueueItemId(OURS.into()),
+            responder: request.responder,
+        };
+        let pump = Pump {
+            params: PumpParams {
+                session: SessionId::from(SESSION),
+                subscription: SubscriptionId(SUBSCRIPTION.into()),
+                conn: agent,
+                host,
+                cwd: PathBuf::new(),
+                home: None,
+                view: SessionView::default(),
+                prompt: Arc::new(Mutex::new(Some(prompt))),
+                models,
+            },
+            asks: HashMap::new(),
+        };
+        (
+            pump,
+            ResponseWait {
+                answer,
+                _client: client,
+            },
+        )
+    }
+
+    struct ResponseWait {
+        answer: ResponseFuture,
+        _client: Connection,
+    }
+
+    fn at(event: SessionEvent) -> Sequenced {
+        Sequenced {
+            seq: Seq(0),
+            origin: None,
+            by: None,
+            event,
+        }
+    }
+
+    fn run(pump: &mut Pump, id: &str, cause: RunCause, outcome: RunOutcome) {
+        let run = RunId(id.into());
+        let started = SessionEvent::RunStarted {
+            run: run.clone(),
+            cause,
+        };
+        let ended = SessionEvent::RunEnded {
+            run,
+            outcome,
+            totals: SessionTotals::default(),
+        };
+        for event in [started, ended] {
+            assert!(pump.on_event(at(event)).is_continue());
+        }
+    }
+
+    fn done() -> RunOutcome {
+        RunOutcome::Done {
+            reason: DoneReason::EndTurn,
+            num_turns: 1,
+        }
+    }
+
+    fn ours() -> RunCause {
+        RunCause::Prompt {
+            items: vec![QueueItemId(OURS.into())],
+        }
+    }
+
+    fn waiting(pump: &Pump) -> bool {
+        lock(&pump.params.prompt).is_some()
+    }
+
+    #[test_case(RunCause::Wake ; "background_wake")]
+    #[test_case(RunCause::Compact { item: QueueItemId(PLUGIN_ITEM.into()) } ; "plugin_compaction")]
+    #[test_case(RunCause::Prompt { items: Vec::new() } ; "run_of_no_item")]
+    #[tokio::test]
+    async fn only_the_run_that_took_the_item_answers_the_prompt(other: RunCause) {
+        let (mut pump, wait) = prompted().await;
+
+        run(&mut pump, WAKE_RUN, other, done());
+        assert!(waiting(&pump), "{STILL_WAITING}");
+        run(&mut pump, OUR_RUN, ours(), done());
+
+        assert!(!waiting(&pump));
+        let answer = wait.answer.await.unwrap();
+        assert_eq!(answer.pointer(STOP_REASON), Some(&json!(END_TURN)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_answers_its_prompt_with_the_failure() {
+        let (mut pump, wait) = prompted().await;
+        let failed = RunOutcome::Error {
+            message: FAILURE.into(),
+            auth: false,
+        };
+
+        run(&mut pump, OUR_RUN, ours(), failed);
+
+        let error = wait.answer.await.unwrap_err();
+        assert_eq!(error.message, FAILURE);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ends_cancels_its_prompt() {
+        let (mut pump, wait) = prompted().await;
+        let ended = SessionEvent::SessionEnded {
+            reason: EndReason::Closed,
+            failure: None,
+            totals: SessionTotals::default(),
+        };
+
+        assert!(pump.on_event(at(ended)).is_break());
+
+        let answer = wait.answer.await.unwrap();
+        assert_eq!(answer.pointer(STOP_REASON), Some(&json!(CANCELLED)));
+    }
+
+    #[test_case(DropReason::Cancelled, CANCELLED ; "cancelled")]
+    #[test_case(DropReason::SessionEnded, CANCELLED ; "session_ended")]
+    #[test_case(DropReason::Failed { message: FAILURE.into() }, END_TURN ; "failed")]
+    #[tokio::test]
+    async fn a_dropped_item_answers_its_prompt(reason: DropReason, stop_reason: &str) {
+        let (mut pump, wait) = prompted().await;
+        let dropped = |item: &str| SessionEvent::ItemDropped {
+            item: QueueItemId(item.into()),
+            reason: reason.clone(),
+        };
+
+        assert!(pump.on_event(at(dropped(PLUGIN_ITEM))).is_continue());
+        assert!(waiting(&pump), "{OTHER_DROPPED}");
+        assert!(pump.on_event(at(dropped(OURS))).is_continue());
+
+        let answer = wait.answer.await.unwrap();
+        assert_eq!(answer.pointer(STOP_REASON), Some(&json!(stop_reason)));
+    }
+}

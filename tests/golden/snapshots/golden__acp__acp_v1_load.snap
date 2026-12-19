@@ -153,7 +153,23 @@ exit code: Some(0)
       "sessionUpdate": "agent_message_chunk",
       "content": {
         "type": "text",
-        "text": "Thinking it over\n\n[Response cut off by user cancel]"
+        "text": "Thinking it over"
+      }
+    }
+  }
+}
+<< {
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "[SESSION_ID]",
+    "update": {
+      "sessionUpdate": "usage_update",
+      "used": 120,
+      "size": 200000,
+      "cost": {
+        "amount": 0.00204,
+        "currency": "USD"
       }
     }
   }

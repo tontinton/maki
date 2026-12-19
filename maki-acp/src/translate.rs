@@ -1,21 +1,33 @@
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::{
-    Content, ContentBlock, ContentChunk, Cost, Diff, ImageContent, SessionUpdate, StopReason,
-    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+    ClientCapabilities, Content, ContentBlock, ContentChunk, Cost, Diff, EmbeddedResourceResource,
+    EnvVariable, HttpHeader, ImageContent, Implementation, McpServer, SessionInfo as ListedSession,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use maki_agent::tools::ToolRegistry;
-use maki_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
-use maki_agent::{DisplayItem, DoneReason, display_order};
+use maki_agent::{Cutter, DisplayItem, display_order};
+use maki_protocol::{
+    AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, FileContext, Image,
+    ImageMediaType as PromptMediaType, McpServerConfig, NameValue, PermissionAsk, PromptInput,
+    SessionSummary, Subscriber, TokenUsage, ToolCall as HostToolCall, ToolContent, ToolStatus,
+    UiSupport,
+};
 use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
-use tokio::fs;
+use serde_json::Value;
+
+use crate::elicitation;
 
 const MIN_FENCE_LEN: usize = 3;
+/// What a client that never said its name is listed as.
+const UNNAMED_CLIENT: &str = "acp";
 const WRITE_TOOL: &str = "write";
-/// One task pumps every session update, so reading a giant file to render a
-/// diff nobody can read would stall the whole stream.
-const MAX_DIFF_OLD_TEXT_BYTES: u64 = 256 * 1024;
+const CONTENT_FIELD: &str = "content";
+const APPEND_FIELD: &str = "append";
+/// What separates a cut-off reply from the note history adds after it.
+const CUT_NOTE_SEPARATOR: &str = "\n\n";
+const CUTTERS: [Cutter; 2] = [Cutter::User, Cutter::Parent];
 /// Model pricing is quoted in US dollars, so that is the reported currency.
 const CURRENCY: &str = "USD";
 const NOTICE_ID_PREFIX: &str = "notice-";
@@ -108,22 +120,45 @@ pub fn tool_pending(id: &str, name: &str) -> SessionUpdate {
     )
 }
 
-pub fn tool_start(event: &ToolStartEvent, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
-    let mut fields = ToolCallUpdateFields::new()
-        .status(ToolCallStatus::InProgress)
-        .title(event.summary.clone());
+/// A call's update as its status moves: announced, started, then ended.
+/// `before` is the status the client last heard, `None` for a call it never
+/// heard of. Anything else about a call is not something v1 says.
+pub fn tool_call(
+    call: &HostToolCall,
+    before: Option<&ToolStatus>,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Option<SessionUpdate> {
+    let was_open =
+        before.is_none_or(|status| matches!(status, ToolStatus::Pending | ToolStatus::Running));
+    match (&call.status, before) {
+        (ToolStatus::Pending, None) => Some(tool_pending(&call.id.0, &call.tool)),
+        (ToolStatus::Running, None | Some(ToolStatus::Pending)) => {
+            Some(tool_start(call, cwd, home))
+        }
+        (ToolStatus::Done | ToolStatus::Error | ToolStatus::Cancelled, _) if was_open => {
+            Some(tool_done(call, cwd, home))
+        }
+        _ => None,
+    }
+}
 
-    if let Some(raw) = &event.raw_input {
+fn tool_start(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
+    let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
+    if let Some(summary) = &call.summary {
+        fields = fields.title(summary.clone());
+    }
+    if let Some(raw) = &call.raw_input {
         fields = fields.raw_input(raw.clone());
     }
 
-    let locations = tool_locations(&event.tool, event.raw_input.as_ref(), cwd, home);
+    let locations = tool_locations(&call.tool, call.raw_input.as_ref(), cwd, home);
     if !locations.is_empty() {
         fields = fields.locations(locations);
     }
 
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(event.id.clone()),
+        ToolCallId::from(call.id.0.clone()),
         fields,
     ))
 }
@@ -131,66 +166,53 @@ pub fn tool_start(event: &ToolStartEvent, cwd: &Path, home: Option<&Path>) -> Se
 /// Zed merges a permission request into the `tool_call_update` we sent a
 /// moment earlier, so it already shows the file. JetBrains renders the request
 /// on its own, which is why we repeat the context here. Without a raw input
-/// (nothing was cached for this call) the dialog stays what it always was: a
+/// (the host never saw the call start) the dialog stays what it always was: a
 /// title built from the permission scopes.
-pub async fn permission_update(
-    id: String,
+pub fn permission_update(
+    ask: &PermissionAsk,
     title: String,
-    tool: &str,
-    raw_input: Option<&serde_json::Value>,
     cwd: &Path,
     home: Option<&Path>,
 ) -> ToolCallUpdate {
     let mut fields = ToolCallUpdateFields::new().title(title);
+    let raw_input = &ask.raw_input;
 
-    if let Some(raw_input) = raw_input {
-        fields = fields.kind(tool_kind(tool)).raw_input(raw_input.clone());
+    if !raw_input.is_null() {
+        fields = fields
+            .kind(tool_kind(&ask.tool))
+            .raw_input(raw_input.clone());
 
-        let locations = tool_locations(tool, Some(raw_input), cwd, home);
+        let locations = tool_locations(&ask.tool, Some(raw_input), cwd, home);
         if !locations.is_empty() {
             fields = fields.locations(locations);
         }
 
-        if let Some(diff) = write_diff(tool, raw_input, cwd, home).await {
+        if let Some(diff) = proposed_diff(&ask.tool, raw_input, ask.file_context.as_ref()) {
             fields = fields.content(vec![ToolCallContent::Diff(diff)]);
         }
     }
 
-    ToolCallUpdate::new(ToolCallId::from(id), fields)
+    ToolCallUpdate::new(ToolCallId::from(ask.tool_call.0.clone()), fields)
 }
 
-/// `write` replaces the whole file, so its input is the new text and disk still
-/// holds the old one: the write lock is only taken once permission is granted.
-/// With `append` the input is only the tail, so the new text is old plus tail,
-/// or the user would approve what looks like wiping the file.
-/// `edit` gets no diff on purpose, applying its old_string/new_string here
-/// would be a second copy of the plugin's logic, free to drift.
-async fn write_diff(
-    tool: &str,
-    raw_input: &serde_json::Value,
-    cwd: &Path,
-    home: Option<&Path>,
-) -> Option<Diff> {
+/// `write` replaces the whole file, so its input is the new text, and the
+/// host read the old one before the tool took its write lock. With `append`
+/// the input is only the tail, so the new text is old plus tail, or the user
+/// would approve what looks like wiping the file. `edit` gets no diff on
+/// purpose, applying its old_string/new_string here would be a second copy of
+/// the plugin's logic, free to drift.
+fn proposed_diff(tool: &str, raw_input: &Value, file: Option<&FileContext>) -> Option<Diff> {
     if tool != WRITE_TOOL {
         return None;
     }
-    let content = raw_input.get("content")?.as_str()?;
-    let append = raw_input.get("append").and_then(serde_json::Value::as_bool) == Some(true);
-    let path = resolve_path(input_path(raw_input)?, cwd, home)?;
-
-    let old_text = match fs::metadata(&path).await {
-        // The model picks this path, and a FIFO reports a length of zero, walks
-        // past the cap and then blocks the read until someone writes to it,
-        // which would freeze every update this session still has to send.
-        Ok(meta) if meta.len() > MAX_DIFF_OLD_TEXT_BYTES || !meta.is_file() => return None,
-        Ok(_) => fs::read_to_string(&path).await.ok(),
-        Err(_) => None,
-    };
-    let new_text = match (&old_text, append) {
+    let content = raw_input.get(CONTENT_FIELD)?.as_str()?;
+    let file = file?;
+    let append = raw_input.get(APPEND_FIELD).and_then(Value::as_bool) == Some(true);
+    let new_text = match (&file.old_text, append) {
         (Some(old), true) => format!("{old}{content}"),
-        _ => content.to_string(),
+        _ => content.to_owned(),
     };
-    Some(Diff::new(path, new_text).old_text(old_text))
+    Some(Diff::new(file.path.clone(), new_text).old_text(file.old_text.clone()))
 }
 
 /// File locations the tool call touches, per ACP "Following the Agent". The
@@ -227,7 +249,7 @@ fn input_path(raw_input: &serde_json::Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// `~`, `~/x`, and relative paths become absolute; other `~` spellings
+/// `~`, `~/x`, and relative paths become absolute. Other `~` spellings
 /// (`~user`) have no expansion. ACP clients require absolute paths in
 /// locations, so anything unresolvable yields None instead of a bogus path.
 fn resolve_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
@@ -284,109 +306,112 @@ fn location(path: PathBuf, line: Option<u32>) -> ToolCallLocation {
 /// reported that path at start, sometimes with a line, and an update replaces
 /// locations instead of merging them, so re-reporting would drop the line the
 /// client is following. Paths are already absolute (the plugins abspath them),
-/// so resolve_path is a no-op here; it only guards against a relative slip.
-fn done_locations(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Vec<ToolCallLocation> {
-    if event.is_error || FILE_TOOLS.contains(&&*event.tool) {
+/// so resolve_path only guards against a relative slip.
+fn done_locations(
+    call: &HostToolCall,
+    failed: bool,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Vec<ToolCallLocation> {
+    if failed || FILE_TOOLS.contains(&call.tool.as_str()) {
         return Vec::new();
     }
-    let Some(path) = event.written_path() else {
-        return Vec::new();
-    };
-    let Some(resolved) = resolve_path(path, cwd, home) else {
-        return Vec::new();
-    };
-    vec![location(resolved, None)]
+    call.written_path
+        .as_deref()
+        .and_then(Path::to_str)
+        .and_then(|path| resolve_path(path, cwd, home))
+        .map(|resolved| vec![location(resolved, None)])
+        .unwrap_or_default()
 }
 
-pub fn tool_output(id: &str, content: &str) -> SessionUpdate {
-    let fields = ToolCallUpdateFields::new().content(vec![ToolCallContent::Content(Content::new(
-        ContentBlock::Text(TextContent::new(fenced(content))),
-    ))]);
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(id.to_string()),
-        fields,
-    ))
-}
-
-pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
-    let status = if event.is_error {
+fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
+    let failed = !matches!(call.status, ToolStatus::Done);
+    let status = if failed {
         ToolCallStatus::Failed
     } else {
         ToolCallStatus::Completed
     };
+    let text = call
+        .output
+        .as_ref()
+        .map_or("", |output| output.text.as_str());
 
-    let content = match event.output.as_ref() {
-        ToolOutput::Diff {
+    let content = match call
+        .output
+        .as_ref()
+        .and_then(|output| output.content.as_ref())
+    {
+        Some(ToolContent::Diff {
             path,
-            before,
-            after,
+            old_text,
+            new_text,
             ..
-        } => {
-            let diff = if before.is_empty() {
-                Diff::new(path.as_str(), after.clone())
-            } else {
-                Diff::new(path.as_str(), after.clone()).old_text(before.clone())
-            };
+        }) => {
+            let old_text = old_text.clone().filter(|old| !old.is_empty());
+            let diff = Diff::new(path.clone(), new_text.clone()).old_text(old_text);
             vec![ToolCallContent::Diff(diff)]
         }
-        _ => {
-            let text = event.output.as_text();
-            if text.is_empty() {
-                vec![]
-            } else {
-                vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
-                    TextContent::new(fenced(&text)),
-                )))]
-            }
-        }
+        _ if text.is_empty() => Vec::new(),
+        _ => vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
+            TextContent::new(fenced(text)),
+        )))],
     };
 
-    let raw_text = event.output.as_text();
     let mut fields = ToolCallUpdateFields::new().status(status).content(content);
-    if !raw_text.is_empty() {
-        fields = fields.raw_output(serde_json::Value::String(raw_text));
+    if !text.is_empty() {
+        fields = fields.raw_output(Value::String(text.to_owned()));
     }
 
-    let locations = done_locations(event, cwd, home);
+    let locations = done_locations(call, failed, cwd, home);
     if !locations.is_empty() {
         fields = fields.locations(locations);
     }
 
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(event.id.clone()),
+        ToolCallId::from(call.id.0.clone()),
         fields,
     ))
 }
 
-pub fn map_done_reason(reason: DoneReason) -> StopReason {
+pub fn stop_reason(reason: &DoneReason) -> StopReason {
     match reason {
         DoneReason::EndTurn => StopReason::EndTurn,
         DoneReason::MaxTokens => StopReason::MaxTokens,
         DoneReason::MaxTurns => StopReason::MaxTurnRequests,
-        // ACP has no budget stop; like a turn cap, a limit the caller set ran out.
+        // ACP has no budget stop. Like a turn cap, a limit the caller set ran out.
         DoneReason::MaxBudget => StopReason::MaxTurnRequests,
         DoneReason::Cancelled => StopReason::Cancelled,
-        // Manual `/compact` isn't a turn boundary; ACP has no dedicated
-        // stop reason for housekeeping, so surface it as EndTurn.
+        // ACP has no stop reason for housekeeping like `/compact`.
         DoneReason::Compact => StopReason::EndTurn,
         // The prompt never reached the model and stays out of the next one,
         // which is what ACP means by a refusal.
         DoneReason::Dropped => StopReason::Refusal,
+        DoneReason::Unknown(_) => StopReason::EndTurn,
     }
 }
 
 /// Per ACP "Session Usage Updates": the current context gauge plus the
-/// session's cumulative cost. Each turn's event only carries its own turn's
-/// share, so the caller tracks the running total across turns.
-pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> SessionUpdate {
-    let used = event
-        .context_size
-        .map_or_else(|| event.usage.context_tokens(), u64::from);
-    let mut update = UsageUpdate::new(used, u64::from(event.context_window));
-    if let Some(cost) = cost_total {
+/// session's cumulative cost, which the host's totals already are.
+pub fn usage_update(
+    turn: &TokenUsage,
+    context_size: Option<u32>,
+    context_window: u32,
+    cost: Option<f64>,
+) -> SessionUpdate {
+    let used = context_size.map_or_else(|| context_tokens(turn), u64::from);
+    let mut update = UsageUpdate::new(used, u64::from(context_window));
+    if let Some(cost) = cost {
         update = update.cost(Cost::new(cost, CURRENCY));
     }
     SessionUpdate::UsageUpdate(update)
+}
+
+fn context_tokens(usage: &TokenUsage) -> u64 {
+    usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_creation)
+        .saturating_add(usage.output)
 }
 
 /// A replayed card is named by its observation's place in history, which
@@ -445,7 +470,7 @@ fn replay_assistant(
 ) {
     for block in &msg.content {
         match block {
-            MsgBlock::Text { text } => updates.push(text_delta(text)),
+            MsgBlock::Text { text } => updates.push(text_delta(as_streamed(text))),
             MsgBlock::Thinking {
                 thinking,
                 progress_update: true,
@@ -460,6 +485,18 @@ fn replay_assistant(
             _ => {}
         }
     }
+}
+
+/// The reply as the user saw it stream. The note telling the model its reply
+/// was cut short stays in history for the model and out of the replay.
+fn as_streamed(text: &str) -> &str {
+    CUTTERS
+        .into_iter()
+        .find_map(|cutter| {
+            text.strip_suffix(cutter.cut_reply_note())?
+                .strip_suffix(CUT_NOTE_SEPARATOR)
+        })
+        .unwrap_or(text)
 }
 
 fn replay_tool_call(
@@ -504,14 +541,145 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
     }
 }
 
+/// Permissions always, forms when the client renders them. The rest of the
+/// kinds v1 has no way to put.
+pub fn subscriber(capabilities: &ClientCapabilities, info: Option<&Implementation>) -> Subscriber {
+    Subscriber {
+        attendance: Attendance::Interactive,
+        asks: AskKinds {
+            permission: true,
+            question: elicitation::supports_form(capabilities),
+            ..AskKinds::default()
+        },
+        ui: UiSupport::default(),
+        client: info.map_or_else(
+            || ClientInfo {
+                name: UNNAMED_CLIENT.into(),
+                version: String::new(),
+                kind: ClientKind::Acp,
+            },
+            |info| ClientInfo {
+                name: info.name.clone(),
+                version: info.version.clone(),
+                kind: ClientKind::Acp,
+            },
+        ),
+    }
+}
+
+/// The prompt's text as typed, a leading slash command included, which the
+/// host expands: every text, resource and link block in order, one per line.
+pub fn prompt_input(blocks: &[ContentBlock]) -> PromptInput {
+    let mut text = String::new();
+    let mut images = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text(TextContent { text: part, .. }) => append(&mut text, part),
+            ContentBlock::Image(ImageContent {
+                data, mime_type, ..
+            }) => images.push(Image {
+                media_type: image_media_type(mime_type),
+                data: data.clone(),
+            }),
+            ContentBlock::Resource(res) => {
+                if let EmbeddedResourceResource::TextResourceContents(trc) = &res.resource {
+                    append(&mut text, &format!("--- {} ---\n{}", trc.uri, trc.text));
+                }
+            }
+            ContentBlock::ResourceLink(rl) => append(&mut text, &format!("[Resource: {}]", rl.uri)),
+            _ => {}
+        }
+    }
+    PromptInput { text, images }
+}
+
+fn append(text: &mut String, part: &str) {
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(part);
+}
+
+fn image_media_type(mime: &str) -> PromptMediaType {
+    match mime {
+        "image/png" => PromptMediaType::Png,
+        "image/gif" => PromptMediaType::Gif,
+        "image/webp" => PromptMediaType::Webp,
+        _ => PromptMediaType::Jpeg,
+    }
+}
+
+/// The servers the client brings on `session/new` and `session/load`, as
+/// plain data. The host drops a transport it cannot speak.
+pub fn mcp_servers(servers: &[McpServer]) -> Vec<McpServerConfig> {
+    servers
+        .iter()
+        .map(|server| match server {
+            McpServer::Http(http) => McpServerConfig::Http {
+                name: http.name.clone(),
+                url: http.url.clone(),
+                headers: headers(&http.headers),
+            },
+            McpServer::Sse(sse) => McpServerConfig::Sse {
+                name: sse.name.clone(),
+                url: sse.url.clone(),
+                headers: headers(&sse.headers),
+            },
+            McpServer::Stdio(stdio) => McpServerConfig::Stdio {
+                name: stdio.name.clone(),
+                command: stdio.command.clone(),
+                args: stdio.args.clone(),
+                env: stdio.env.iter().map(env_variable).collect(),
+            },
+            other => McpServerConfig::Unknown(serde_json::to_value(other).unwrap_or_default()),
+        })
+        .collect()
+}
+
+fn headers(headers: &[HttpHeader]) -> Vec<NameValue> {
+    headers
+        .iter()
+        .map(|header| NameValue {
+            name: header.name.clone(),
+            value: header.value.clone(),
+        })
+        .collect()
+}
+
+fn env_variable(variable: &EnvVariable) -> NameValue {
+    NameValue {
+        name: variable.name.clone(),
+        value: variable.value.clone(),
+    }
+}
+
+pub fn listed(summary: SessionSummary) -> ListedSession {
+    ListedSession::new(summary.id.0, summary.cwd)
+        .title(summary.title)
+        .updated_at(summary.updated_at.and_then(iso_from_epoch_ms))
+}
+
+/// ACP requires an ISO 8601 string. The store writes 0 when a transcript's
+/// tail meta could not be read, meaning "unknown", which must not be
+/// rendered as 1970-01-01.
+fn iso_from_epoch_ms(ms: u64) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    let ms = i64::try_from(ms).ok()?;
+    jiff::Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|t| t.to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
+    use maki_protocol::{ProjectAnswers, ToolCallId as HostToolCallId, ToolOutput};
     use maki_providers::ImageSource;
     use serde_json::json;
-    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -519,12 +687,16 @@ mod tests {
     const CWD: &str = "/home/user/project";
     const HOME: &str = "/home/user";
     const EDIT_TOOL: &str = "edit";
+    const CALL_ID: &str = "t-1";
     const PERMISSION_ID: &str = "tu-perm";
     const PERMISSION_TITLE: &str = "write: src/main.rs";
     const REL_PATH: &str = "src/main.rs";
     const ABS_PATH: &str = "/home/user/project/src/main.rs";
+    const STREAMED: &str = "Thinking it over";
     const OLD_TEXT: &str = "fn main() {}\n";
     const NEW_TEXT: &str = "fn main() { run() }\n";
+    const APPENDED_TEXT: &str = "fn main() {}\nfn main() { run() }\n";
+    const CONTEXT_WINDOW: u32 = 200_000;
     const MONITOR_NOTE: &str = "[monitor] build failed";
     const NOTICE_LINE: &str = "Background agent finished: find auth";
     const PROMPT: &str = "what changed";
@@ -543,8 +715,8 @@ mod tests {
     #[test_case(DoneReason::MaxTurns, StopReason::MaxTurnRequests ; "max_turns_maps_to_max_turn_requests")]
     #[test_case(DoneReason::MaxBudget, StopReason::MaxTurnRequests ; "max_budget_maps_to_max_turn_requests")]
     #[test_case(DoneReason::Dropped, StopReason::Refusal ; "dropped_maps_to_refusal")]
-    fn map_done_reason_renames(reason: DoneReason, expected: StopReason) {
-        assert_eq!(map_done_reason(reason), expected);
+    fn stop_reason_renames(reason: DoneReason, expected: StopReason) {
+        assert_eq!(stop_reason(&reason), expected);
     }
 
     fn assistant(content: Vec<MsgBlock>) -> Message {
@@ -576,6 +748,16 @@ mod tests {
         assert_eq!(json.len(), 1);
         assert_eq!(json[0]["sessionUpdate"], expected);
         assert_eq!(json[0]["content"]["text"], "hmm");
+    }
+
+    /// The user watched the text stream and never saw the note history keeps
+    /// for the model.
+    #[test_case(Cutter::User ; "user")]
+    #[test_case(Cutter::Parent ; "parent")]
+    fn replay_shows_a_cut_reply_as_it_streamed(cutter: Cutter) {
+        let text = format!("{STREAMED}{CUT_NOTE_SEPARATOR}{}", cutter.cut_reply_note());
+        let json = updates_json(&[assistant(vec![MsgBlock::Text { text }])]);
+        assert_eq!(json, [serde_json::to_value(text_delta(STREAMED)).unwrap()]);
     }
 
     #[test]
@@ -682,10 +864,7 @@ mod tests {
     fn replay_user_image_keeps_mime_type() {
         let msg = Message::user_with_images(
             String::new(),
-            vec![ImageSource::new(
-                ImageMediaType::Png,
-                std::sync::Arc::from("b64data"),
-            )],
+            vec![ImageSource::new(ImageMediaType::Png, Arc::from("b64data"))],
         );
         let json = updates_json(&[msg]);
         assert_eq!(json.len(), 1);
@@ -715,30 +894,30 @@ mod tests {
         assert_eq!(tool_kind(name), expected);
     }
 
-    fn start_event(tool: &str, raw_input: Option<serde_json::Value>) -> ToolStartEvent {
-        ToolStartEvent {
-            id: "t-1".into(),
-            tool: Arc::from(tool),
-            summary: String::new(),
-            render_header: None,
-            annotation: None,
-            input: None,
+    fn call(tool: &str, status: ToolStatus, raw_input: Option<Value>) -> HostToolCall {
+        HostToolCall {
+            id: HostToolCallId(CALL_ID.into()),
+            tool: tool.into(),
+            status,
+            summary: None,
             raw_input,
+            annotation: None,
+            allowed_by: None,
+            written_path: None,
+            backgrounded: false,
+            parts: Vec::new(),
             output: None,
         }
     }
 
-    fn start_locations(
-        tool: &str,
-        raw_input: Option<serde_json::Value>,
-    ) -> Option<serde_json::Value> {
-        let update = tool_start(
-            &start_event(tool, raw_input),
-            Path::new(CWD),
-            Some(Path::new(HOME)),
-        );
-        serde_json::to_value(update)
-            .unwrap()
+    fn update_json(call: &HostToolCall, before: Option<&ToolStatus>) -> Option<Value> {
+        tool_call(call, before, Path::new(CWD), Some(Path::new(HOME)))
+            .map(|update| serde_json::to_value(update).unwrap())
+    }
+
+    fn start_locations(tool: &str, raw_input: Option<Value>) -> Option<Value> {
+        let started = call(tool, ToolStatus::Running, raw_input);
+        update_json(&started, Some(&ToolStatus::Pending))?
             .get("locations")
             .cloned()
     }
@@ -773,90 +952,39 @@ mod tests {
         assert_eq!(start_locations(tool, input), expected);
     }
 
-    #[test]
-    fn tool_start_with_no_raw_input_has_no_locations_field() {
-        let update = tool_start(
-            &start_event("read", None),
-            Path::new(CWD),
-            Some(Path::new(HOME)),
-        );
-        let json = serde_json::to_value(update).unwrap();
-        assert!(
-            json.get("locations").is_none(),
-            "empty locations must be omitted: {json}"
-        );
-    }
-
-    fn done_event(
-        tool: &str,
-        output: ToolOutput,
-        is_error: bool,
-        written: Option<&str>,
-    ) -> ToolDoneEvent {
-        ToolDoneEvent {
-            call: None,
-            id: "t-1".into(),
-            tool: Arc::from(tool),
-            output: Arc::new(output),
-            is_error,
-            annotation: None,
-            written_path: written.map(str::to_owned),
-            backgrounded: false,
+    fn done_call(tool: &str, text: &str, failed: bool, written: Option<&str>) -> HostToolCall {
+        let status = if failed {
+            ToolStatus::Error
+        } else {
+            ToolStatus::Done
+        };
+        HostToolCall {
+            written_path: written.map(PathBuf::from),
+            output: Some(ToolOutput {
+                text: text.into(),
+                content: None,
+            }),
+            ..call(tool, status, None)
         }
     }
 
-    fn done_locations_of(event: &ToolDoneEvent) -> Option<serde_json::Value> {
-        let update = tool_done(event, Path::new(CWD), Some(Path::new(HOME)));
-        serde_json::to_value(update)
-            .unwrap()
-            .get("locations")
-            .cloned()
-    }
-
-    #[test]
-    fn done_written_path_reports_location_without_line() {
-        let event = done_event(
-            "memory",
-            ToolOutput::Plain("wrote 3 bytes".into()),
-            false,
-            Some("/home/user/project/a.rs"),
-        );
-        assert_eq!(
-            done_locations_of(&event),
-            Some(json!([{"path": "/home/user/project/a.rs"}]))
-        );
-    }
-
-    /// A file tool's start event already reported the path, with the line the
-    /// client is following. Re-reporting it here would replace that line.
-    #[test_case("edit_lines" ; "edit_lines_keeps_start_line")]
-    #[test_case("insert_lines" ; "insert_lines_keeps_start_line")]
-    #[test_case("write" ; "write_keeps_start_location")]
-    fn done_file_tool_omits_written_path_location(tool: &str) {
-        let event = done_event(
-            tool,
-            ToolOutput::Plain("wrote 3 bytes".into()),
-            false,
-            Some("/home/user/project/a.rs"),
-        );
-        assert_eq!(done_locations_of(&event), None);
-    }
-
-    #[test]
-    fn done_error_suppresses_written_path_location() {
-        let event = done_event(
-            "memory",
-            ToolOutput::Plain("write error: permission denied".into()),
-            true,
-            Some("/home/user/project/a.rs"),
-        );
-        assert_eq!(done_locations_of(&event), None);
-    }
-
-    #[test]
-    fn done_without_file_output_has_no_locations() {
-        let event = done_event("memory", ToolOutput::Plain("done".into()), false, None);
-        assert_eq!(done_locations_of(&event), None);
+    /// A file tool's start already reported the path, with the line the
+    /// client is following. Reporting it again here would replace that line.
+    #[test_case("memory", false, Some(ABS_PATH), Some(json!([{"path": ABS_PATH}])) ; "written_path_without_line")]
+    #[test_case("edit_lines", false, Some(ABS_PATH), None ; "edit_lines_keeps_start_line")]
+    #[test_case("insert_lines", false, Some(ABS_PATH), None ; "insert_lines_keeps_start_line")]
+    #[test_case(WRITE_TOOL, false, Some(ABS_PATH), None ; "write_keeps_start_location")]
+    #[test_case("memory", true, Some(ABS_PATH), None ; "failed_call_reports_nothing")]
+    #[test_case("memory", false, None, None ; "nothing_written")]
+    fn done_locations_follow_what_was_written(
+        tool: &str,
+        failed: bool,
+        written: Option<&str>,
+        expected: Option<Value>,
+    ) {
+        let done = done_call(tool, REPLY, failed, written);
+        let json = update_json(&done, Some(&ToolStatus::Running)).unwrap();
+        assert_eq!(json.get("locations").cloned(), expected);
     }
 
     #[test]
@@ -887,92 +1015,90 @@ mod tests {
         assert!(json[0].get("locations").is_none(), "{:?}", json[0]);
     }
 
-    fn turn_event(
-        context_size: Option<u32>,
-        context_window: u32,
-        cost: Option<f64>,
-    ) -> TurnCompleteEvent {
-        TurnCompleteEvent {
-            message: Message::default(),
-            usage: maki_providers::TokenUsage {
-                input: 1_000,
-                output: 200,
-                cache_creation: 0,
-                cache_read: 50_000,
-                ..Default::default()
-            },
-            model: "test-model".into(),
-            provider: Default::default(),
-            cost,
-            subsidised_list_cost: None,
-            context_size,
-            context_window,
-            stop_reason: None,
+    fn turn() -> TokenUsage {
+        TokenUsage {
+            input: 1_000,
+            output: 200,
+            cache_creation: 0,
+            cache_read: 50_000,
         }
     }
 
-    #[test]
-    fn usage_update_reports_gauge_and_cumulative_cost() {
-        let event = turn_event(Some(60_000), 200_000, Some(0.05));
-        let json = serde_json::to_value(usage_update(&event, Some(0.125))).unwrap();
+    /// With no measured context, the turn's own tokens are the best guess.
+    #[test_case(Some(60_000), Some(0.125), 60_000 ; "measured_context_and_cost")]
+    #[test_case(Some(60_000), None, 60_000 ; "unknown_cost_is_left_out")]
+    #[test_case(None, None, 51_200 ; "turn_tokens_without_a_measure")]
+    fn usage_update_reports_the_gauge_and_total_cost(
+        context_size: Option<u32>,
+        cost: Option<f64>,
+        used: u64,
+    ) {
+        let json = serde_json::to_value(usage_update(&turn(), context_size, CONTEXT_WINDOW, cost))
+            .unwrap();
         assert_eq!(json["sessionUpdate"], "usage_update");
-        assert_eq!(json["used"], 60_000);
-        assert_eq!(json["size"], 200_000);
-        assert_eq!(json["cost"]["amount"], 0.125);
-        assert_eq!(json["cost"]["currency"], CURRENCY);
+        assert_eq!(json["used"], used);
+        assert_eq!(json["size"], CONTEXT_WINDOW);
+        match cost {
+            Some(cost) => {
+                assert_eq!(json["cost"]["amount"], cost);
+                assert_eq!(json["cost"]["currency"], CURRENCY);
+            }
+            None => assert!(json.get("cost").is_none(), "{json}"),
+        }
     }
 
-    #[test]
-    fn usage_update_without_cost_omits_cost() {
-        let event = turn_event(Some(60_000), 200_000, None);
-        let json = serde_json::to_value(usage_update(&event, None)).unwrap();
-        assert_eq!(json["used"], 60_000);
-        assert_eq!(json["size"], 200_000);
-        assert!(json.get("cost").is_none(), "{json}");
+    /// The client hears each step once, whatever else the call's upserts
+    /// change.
+    #[test_case(ToolStatus::Pending, None, Some("tool_call") ; "announced")]
+    #[test_case(ToolStatus::Running, Some(ToolStatus::Pending), Some("tool_call_update") ; "started")]
+    #[test_case(ToolStatus::Running, Some(ToolStatus::Running), None ; "parts_of_a_running_call")]
+    #[test_case(ToolStatus::Done, Some(ToolStatus::Running), Some("tool_call_update") ; "ended")]
+    #[test_case(ToolStatus::Done, Some(ToolStatus::Done), None ; "a_moved_call_reporting_again")]
+    #[test_case(ToolStatus::Done, Some(ToolStatus::Error), None ; "a_call_its_run_already_failed")]
+    fn a_call_is_told_as_its_status_moves(
+        status: ToolStatus,
+        before: Option<ToolStatus>,
+        expected: Option<&str>,
+    ) {
+        let json = update_json(&call(WRITE_TOOL, status, None), before.as_ref());
+        assert_eq!(
+            json.as_ref()
+                .and_then(|json| json["sessionUpdate"].as_str()),
+            expected
+        );
     }
 
-    #[test]
-    fn usage_update_falls_back_to_usage_when_context_size_missing() {
-        let event = turn_event(None, 200_000, None);
-        let json = serde_json::to_value(usage_update(&event, None)).unwrap();
-        assert_eq!(json["used"], 51_200);
-    }
-
-    async fn permission_json(
-        tool: &str,
-        raw_input: Option<&serde_json::Value>,
-        cwd: &Path,
-    ) -> serde_json::Value {
-        let update = permission_update(
-            PERMISSION_ID.to_string(),
-            PERMISSION_TITLE.to_string(),
-            tool,
+    fn permission(tool: &str, raw_input: Value, file: Option<FileContext>) -> Value {
+        let ask = PermissionAsk {
+            tool_call: HostToolCallId(PERMISSION_ID.into()),
+            tool: tool.into(),
             raw_input,
-            cwd,
+            scopes: Vec::new(),
+            reason: None,
+            origin: None,
+            file_context: file,
+            project_answers: ProjectAnswers::Saved,
+        };
+        let update = permission_update(
+            &ask,
+            PERMISSION_TITLE.into(),
+            Path::new(CWD),
             Some(Path::new(HOME)),
-        )
-        .await;
+        );
         serde_json::to_value(update).unwrap()
     }
 
-    async fn write_permission_json(dir: &Path) -> serde_json::Value {
-        permission_json(
-            WRITE_TOOL,
-            Some(&json!({"path": REL_PATH, "content": NEW_TEXT})),
-            dir,
-        )
-        .await
+    fn on_disk(old_text: Option<&str>) -> Option<FileContext> {
+        Some(FileContext {
+            path: PathBuf::from(ABS_PATH),
+            old_text: old_text.map(str::to_owned),
+        })
     }
 
     #[test_case(WRITE_TOOL, json!({"path": REL_PATH, "content": NEW_TEXT}), true ; "write_input_gets_a_diff")]
     #[test_case(EDIT_TOOL, json!({"path": REL_PATH, "old_string": "a", "new_string": "b"}), false ; "edit_input_has_no_diff")]
-    #[tokio::test]
-    async fn permission_update_carries_file_context(
-        tool: &str,
-        raw_input: serde_json::Value,
-        has_diff: bool,
-    ) {
-        let json = permission_json(tool, Some(&raw_input), Path::new(CWD)).await;
+    fn permission_update_carries_file_context(tool: &str, raw_input: Value, has_diff: bool) {
+        let json = permission(tool, raw_input.clone(), on_disk(Some(OLD_TEXT)));
         assert_eq!(json["toolCallId"], PERMISSION_ID);
         assert_eq!(json["title"], PERMISSION_TITLE);
         assert_eq!(json["rawInput"], raw_input);
@@ -983,78 +1109,133 @@ mod tests {
         assert!(!json["kind"].is_null(), "{json}");
     }
 
-    /// The old text is read at permission time and is still the pre-write
-    /// version, because the write lock is taken after the permission gate.
-    #[test_case(None, None ; "a_new_file_has_no_old_text")]
-    #[test_case(Some(OLD_TEXT.to_string()), Some(OLD_TEXT) ; "an_existing_file_diffs_against_disk")]
-    #[tokio::test]
-    async fn write_permission_diffs_against_the_file_on_disk(
-        on_disk: Option<String>,
-        expected_old: Option<&str>,
+    /// An append's input is only the tail, so the new text is the old one
+    /// plus the tail.
+    #[test_case(None, false, NEW_TEXT ; "a_new_file_has_no_old_text")]
+    #[test_case(Some(OLD_TEXT), false, NEW_TEXT ; "a_write_replaces_what_the_host_read")]
+    #[test_case(Some(OLD_TEXT), true, APPENDED_TEXT ; "an_append_adds_the_tail")]
+    fn write_permission_diffs_against_the_file_context(
+        old_text: Option<&str>,
+        append: bool,
+        new_text: &str,
     ) {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(REL_PATH);
-        if let Some(contents) = on_disk {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, contents).unwrap();
-        }
-
-        let json = write_permission_json(dir.path()).await;
-        assert_eq!(json["content"][0]["type"], "diff");
-        assert_eq!(json["content"][0]["path"], path.to_str().unwrap());
-        assert_eq!(json["content"][0]["newText"], NEW_TEXT);
-        assert_eq!(json["content"][0]["oldText"], json!(expected_old));
+        let input = json!({"path": REL_PATH, "content": NEW_TEXT, "append": append});
+        let json = permission(WRITE_TOOL, input, on_disk(old_text));
+        let diff = &json["content"][0];
+        assert_eq!(diff["type"], "diff");
+        assert_eq!(diff["path"], ABS_PATH);
+        assert_eq!(diff["oldText"], json!(old_text));
+        assert_eq!(diff["newText"], new_text);
     }
 
-    #[tokio::test]
-    async fn append_permission_diffs_old_text_plus_the_tail() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(REL_PATH);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, OLD_TEXT).unwrap();
-
-        let input = json!({"path": REL_PATH, "content": NEW_TEXT, "append": true});
-        let json = permission_json(WRITE_TOOL, Some(&input), dir.path()).await;
-        assert_eq!(json["content"][0]["oldText"], OLD_TEXT);
-        assert_eq!(
-            json["content"][0]["newText"],
-            format!("{OLD_TEXT}{NEW_TEXT}")
-        );
-    }
-
-    #[tokio::test]
-    async fn write_permission_skips_the_diff_for_an_oversized_file() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(REL_PATH);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "x".repeat(MAX_DIFF_OLD_TEXT_BYTES as usize + 1)).unwrap();
-
-        let json = write_permission_json(dir.path()).await;
+    /// The host gives no file context for a file it could not read whole,
+    /// like an oversized one or a FIFO, and that is never a new file.
+    #[test]
+    fn write_permission_without_file_context_has_no_diff() {
+        let input = json!({"path": REL_PATH, "content": NEW_TEXT});
+        let json = permission(WRITE_TOOL, input, None);
         assert!(json["content"].is_null(), "{json}");
         assert_eq!(json["rawInput"]["content"], NEW_TEXT);
     }
 
-    /// A FIFO reads as empty metadata and then blocks until someone writes to
-    /// it, and no test can create one on Windows, so a directory stands in for
-    /// everything that is not a regular file.
-    #[tokio::test]
-    async fn write_permission_skips_the_diff_for_a_path_that_is_not_a_regular_file() {
-        let dir = TempDir::new().unwrap();
-        fs::create_dir_all(dir.path().join(REL_PATH)).unwrap();
-
-        let json = write_permission_json(dir.path()).await;
-        assert!(json["content"].is_null(), "{json}");
-    }
-
-    /// A cache miss must not regress the dialog: it keeps the scope title it
-    /// has always had.
-    #[tokio::test]
-    async fn permission_update_without_cached_input_is_title_only() {
-        let json = permission_json(WRITE_TOOL, None, Path::new(CWD)).await;
+    /// A call the host never saw start must not regress the dialog: it keeps
+    /// the scope title it has always had.
+    #[test]
+    fn permission_update_without_raw_input_is_title_only() {
+        let json = permission(WRITE_TOOL, Value::Null, None);
         assert_eq!(json["toolCallId"], PERMISSION_ID);
         assert_eq!(json["title"], PERMISSION_TITLE);
         for field in ["kind", "locations", "rawInput", "content"] {
             assert!(json[field].is_null(), "{field} must stay unset: {json}");
         }
+    }
+
+    #[test_case(0, None ; "unknown_sentinel_is_no_timestamp")]
+    #[test_case(1_700_000_000_000, Some("2023-11-14T22:13:20Z") ; "epoch_millis_to_utc")]
+    #[test_case(u64::MAX, None ; "out_of_range_drops_the_timestamp")]
+    fn iso_from_epoch_ms_converts(ms: u64, expected: Option<&str>) {
+        assert_eq!(iso_from_epoch_ms(ms).as_deref(), expected);
+    }
+
+    #[test]
+    fn client_mcp_servers_become_plain_data() {
+        let servers: Vec<McpServer> = serde_json::from_value(json!([
+            {
+                "type": "http",
+                "name": "kan.dev/mcp",
+                "url": "http://127.0.0.1:41012",
+                "headers": [{ "name": "Authorization", "value": "Bearer abc" }]
+            },
+            {
+                "name": "local",
+                "command": "/usr/bin/mcp",
+                "args": ["--stdio"],
+                "env": [{ "name": "TOKEN", "value": "t" }]
+            },
+            {
+                "type": "sse",
+                "name": "legacy",
+                "url": "http://127.0.0.1:41013",
+                "headers": []
+            }
+        ]))
+        .unwrap();
+        let pair = |name: &str, value: &str| NameValue {
+            name: name.into(),
+            value: value.into(),
+        };
+
+        assert_eq!(
+            mcp_servers(&servers),
+            [
+                McpServerConfig::Http {
+                    name: "kan.dev/mcp".into(),
+                    url: "http://127.0.0.1:41012".into(),
+                    headers: vec![pair("Authorization", "Bearer abc")],
+                },
+                McpServerConfig::Stdio {
+                    name: "local".into(),
+                    command: PathBuf::from("/usr/bin/mcp"),
+                    args: vec!["--stdio".into()],
+                    env: vec![pair("TOKEN", "t")],
+                },
+                McpServerConfig::Sse {
+                    name: "legacy".into(),
+                    url: "http://127.0.0.1:41013".into(),
+                    headers: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn prompt_keeps_a_leading_command_as_typed() {
+        let blocks: Vec<ContentBlock> = serde_json::from_value(json!([
+            { "type": "text", "text": "/review src" },
+            { "type": "resource_link", "name": "lib", "uri": "file:///src/lib.rs" },
+            { "type": "image", "data": "aGk=", "mimeType": "image/png" }
+        ]))
+        .unwrap();
+
+        let input = prompt_input(&blocks);
+
+        assert_eq!(input.text, "/review src\n[Resource: file:///src/lib.rs]");
+        assert_eq!(
+            input.images,
+            [Image {
+                media_type: PromptMediaType::Png,
+                data: "aGk=".into(),
+            }]
+        );
+    }
+
+    #[test_case(json!({ "elicitation": { "form": {} } }), true ; "form_client_answers_questions")]
+    #[test_case(json!({}), false ; "other_clients_get_no_question_tool")]
+    fn questions_follow_the_form_capability(capabilities: Value, form: bool) {
+        let capabilities: ClientCapabilities = serde_json::from_value(capabilities).unwrap();
+        let subscriber = subscriber(&capabilities, None);
+        assert_eq!(subscriber.client.kind, ClientKind::Acp);
+        assert!(subscriber.asks.permission);
+        assert_eq!(subscriber.asks.question, form);
     }
 }

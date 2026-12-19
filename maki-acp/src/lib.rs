@@ -1,8 +1,10 @@
 pub mod commands;
 pub mod connection;
 pub mod elicitation;
+mod factory;
 pub mod methods;
 pub mod permissions;
+mod pump;
 pub mod router;
 pub mod server;
 pub mod translate;
@@ -20,7 +22,7 @@ use maki_config::project::TrustMode;
 use maki_config::{ModelPolicy, SessionDefaults, TrustConfig};
 use maki_providers::Timeouts;
 use maki_providers::model::Model;
-use maki_server::LuaHost;
+use maki_server::{HostSettings, LuaHost};
 use maki_storage::StateDir;
 
 /// What the launch folder's plugin host, `init.lua` and model give every
@@ -66,9 +68,9 @@ pub struct AcpParams {
     /// lived, so it never waits for them: closing the session stops them.
     pub background: bool,
     pub host_prompt: HostPrompt,
-    /// `false` (`--no-commands`) skips custom command discovery, so only
-    /// `/compact` and MCP prompts are advertised.
-    pub commands: bool,
+    /// How the host treats its sessions: `unattended_asks` from config, and
+    /// `--no-commands` as `custom_commands`.
+    pub settings: HostSettings,
     /// Firing it shuts the server down as end of input does, without waiting
     /// for the client to close stdin.
     pub stop: CancelToken,

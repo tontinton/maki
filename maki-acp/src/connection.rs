@@ -226,6 +226,10 @@ struct Inner {
     inbound: Mutex<HashMap<Arc<str>, Inbound>>,
     closing: CancellationToken,
     closed: CancellationToken,
+    /// Cancelled once the writer is done: everything queued before
+    /// [`Connection::close`] is written and the output shut, or the peer
+    /// stopped reading.
+    flushed: CancellationToken,
 }
 
 impl Inner {
@@ -257,7 +261,7 @@ impl Inner {
     }
 
     fn settle(&self, id: &Value, answer: Result<Value, RpcError>) {
-        let reply = match (&mut *lock(&self.outgoing), id.as_i64()) {
+        let reply = match (&mut *lock(&self.outgoing), outgoing_id(id)) {
             (Outgoing::Open(pending), Some(id)) => pending.remove(&id),
             _ => None,
         };
@@ -396,10 +400,16 @@ impl Connection {
                 inbound: Mutex::default(),
                 closing: CancellationToken::new(),
                 closed: CancellationToken::new(),
+                flushed: CancellationToken::new(),
             }),
         };
         let handler = handler(&conn);
-        tokio::spawn(write_lines(writer, lines, conn.inner.closing.clone()));
+        tokio::spawn(write_lines(
+            writer,
+            lines,
+            conn.inner.closing.clone(),
+            conn.inner.flushed.clone(),
+        ));
         tokio::spawn(read_lines(Arc::clone(&conn.inner), reader, handler, exit));
         conn
     }
@@ -461,6 +471,13 @@ impl Connection {
     /// of input.
     pub fn close(&self) {
         self.inner.closing.cancel();
+    }
+
+    /// [`Connection::close`], then waits until the output is written and shut,
+    /// so a process may exit without losing its last lines.
+    pub async fn close_and_flush(&self) {
+        self.close();
+        self.inner.flushed.cancelled().await;
     }
 
     /// Resolves once the peer's output ended and every pending request failed.
@@ -677,6 +694,16 @@ impl<'de> Visitor<'de> for &mut Head {
 
 /// Lines queued before [`Connection::close`] are still written.
 async fn write_lines(
+    writer: impl AsyncWrite + Unpin,
+    lines: UnboundedReceiver<String>,
+    closing: CancellationToken,
+    flushed: CancellationToken,
+) {
+    drain_lines(writer, lines, closing).await;
+    flushed.cancel();
+}
+
+async fn drain_lines(
     mut writer: impl AsyncWrite + Unpin,
     mut lines: UnboundedReceiver<String>,
     closing: CancellationToken,
@@ -703,15 +730,24 @@ async fn write_line(writer: &mut (impl AsyncWrite + Unpin), line: &str) -> io::R
     writer.flush().await
 }
 
+/// Keys in the order JSON-RPC lists them, which peers that keep key order
+/// show as written.
 fn message(id: Option<Value>, method: &str, params: Value) -> Value {
-    let mut message = json!({ JSONRPC: JSONRPC_VERSION, METHOD: method });
+    let mut message = Map::new();
+    message.insert(JSONRPC.into(), JSONRPC_VERSION.into());
     if let Some(id) = id {
-        message[ID] = id;
+        message.insert(ID.into(), id);
     }
+    message.insert(METHOD.into(), method.into());
     if !params.is_null() {
-        message[PARAMS] = params;
+        message.insert(PARAMS.into(), params);
     }
-    message
+    Value::Object(message)
+}
+
+/// Our ids are numbers, but some peers echo them back as strings.
+fn outgoing_id(id: &Value) -> Option<i64> {
+    id.as_i64().or_else(|| id.as_str()?.parse().ok())
 }
 
 fn response(id: Value, result: Result<Value, RpcError>) -> Value {
@@ -772,15 +808,21 @@ pub(crate) mod test_support {
     }
 
     pub fn connect<H: Handler>(handler: impl FnOnce(&Connection) -> H) -> (Connection, RawPeer) {
+        let (reader, writer, peer) = pipe();
+        let conn = Connection::new(PEER, reader, writer, handler);
+        (conn, peer)
+    }
+
+    /// The near end's halves, and a peer on the far end.
+    pub fn pipe() -> (ReadHalf<DuplexStream>, WriteHalf<DuplexStream>, RawPeer) {
         let (ours, theirs) = duplex(PIPE_CAPACITY);
         let (reader, writer) = split(ours);
-        let conn = Connection::new(PEER, reader, writer, handler);
-        let (reader, writer) = split(theirs);
+        let (peer_reader, peer_writer) = split(theirs);
         let peer = RawPeer {
-            lines: BufReader::new(reader).lines(),
-            writer,
+            lines: BufReader::new(peer_reader).lines(),
+            writer: peer_writer,
         };
-        (conn, peer)
+        (reader, writer, peer)
     }
 
     pub fn request(id: Value, method: &str, params: Value) -> Value {
@@ -805,9 +847,9 @@ mod tests {
 
     use super::test_support::{PEER, RawPeer, cancel_request, connect, notification, request};
     use super::{
-        CLOSED_OUTPUT, Connection, Handler, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION,
-        MALFORMED_ERROR, MAX_LINE_BYTES, METHOD_NOT_FOUND, Notification, PARSE_ERROR,
-        REQUEST_CANCELLED, Request, RpcError,
+        CLOSED_OUTPUT, Connection, Handler, ID, INVALID_PARAMS, INVALID_REQUEST, JSONRPC,
+        JSONRPC_VERSION, MALFORMED_ERROR, MAX_LINE_BYTES, METHOD, METHOD_NOT_FOUND, Notification,
+        PARAMS, PARSE_ERROR, REQUEST_CANCELLED, Request, RpcError,
     };
 
     const ECHO: &str = "test/echo";
@@ -824,6 +866,7 @@ mod tests {
     const NOT_A_REQUEST: &str = "the handler expected a request";
     const NOT_A_NOTIFICATION: &str = "the handler expected a notification";
     const STILL_WRITING: &str = "the output ends once every handle is gone";
+    const NOT_SHUT: &str = "a flushed output is shut";
 
     enum Seen {
         Request(Request),
@@ -914,6 +957,47 @@ mod tests {
         peer.send(&reply).await;
 
         assert_eq!(pending.await, expected);
+    }
+
+    #[tokio::test]
+    async fn request_keys_follow_json_rpc_order() {
+        let (conn, mut peer, _seen) = recorded();
+        let _pending = conn.request(ECHO, json!({}));
+
+        let sent = peer.recv().await;
+        let keys: Vec<&str> = sent
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, [JSONRPC, ID, METHOD, PARAMS]);
+    }
+
+    #[test_case(false ; "numeric_echo")]
+    #[test_case(true ; "string_echo")]
+    #[tokio::test]
+    async fn an_echo_of_our_id_answers_its_request(as_string: bool) {
+        let (conn, mut peer, _seen) = recorded();
+        let pending = conn.request(ECHO, json!({}));
+
+        let id = peer.recv().await["id"].clone();
+        let id = if as_string { json!(id.to_string()) } else { id };
+        peer.send(&json!({"jsonrpc": JSONRPC_VERSION, "id": id, "result": {}}))
+            .await;
+
+        assert_eq!(pending.await, Ok(json!({})));
+    }
+
+    #[tokio::test]
+    async fn close_and_flush_returns_once_queued_lines_are_written() {
+        let (conn, mut peer, _seen) = recorded();
+        conn.notify(PROGRESS, json!({}));
+
+        conn.close_and_flush().await;
+
+        assert_eq!(peer.recv().await, notification(PROGRESS, json!({})));
+        assert!(peer.ended().await, "{NOT_SHUT}");
     }
 
     #[test_case(json!(PEER_ID) ; "numeric_id")]

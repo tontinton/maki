@@ -84,6 +84,8 @@ pub(super) struct Carried {
     pub(super) totals: SessionTotals,
     /// `provider/model` it recorded, which prices it.
     pub(super) model: String,
+    /// The context it last filled, so a client shows it before the next turn.
+    pub(super) context_size: Option<u32>,
     pub(super) pricing: Option<PendingCost>,
 }
 
@@ -260,6 +262,7 @@ impl Driver {
             Some(Carried {
                 totals,
                 model,
+                context_size,
                 pricing,
             }) => {
                 // Spent before, so it rides a `Usage` whose turn spent
@@ -272,7 +275,7 @@ impl Driver {
                         model: model.clone(),
                         turn: SessionTotals::default(),
                         totals: totals.clone(),
-                        context_size: None,
+                        context_size,
                         context_window,
                         stop_reason: None,
                     },

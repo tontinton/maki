@@ -174,7 +174,7 @@ exit code: Some(0)
 }
 << {
   "jsonrpc": "2.0",
-  "id": 1000,
+  "id": 0,
   "method": "session/request_permission",
   "params": {
     "sessionId": "[SESSION_ID]",
@@ -226,7 +226,7 @@ exit code: Some(0)
 }
 >> {
   "jsonrpc": "2.0",
-  "id": 1000,
+  "id": 0,
   "result": {
     "outcome": {
       "outcome": "selected",

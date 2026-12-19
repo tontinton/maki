@@ -321,6 +321,7 @@ struct Restored {
     usage: ProviderTokenUsage,
     by_model: HashMap<String, StoredTokenUsage>,
     model: String,
+    context_size: Option<u32>,
 }
 
 impl Restored {
@@ -329,6 +330,8 @@ impl Restored {
             usage: stored.token_usage,
             by_model: stored.usage_by_spec().clone(),
             model: stored.model.clone(),
+            // A session that never measured its context stores 0.
+            context_size: Some(stored.meta.context_size).filter(|&size| size > 0),
         }
     }
 
@@ -340,6 +343,7 @@ impl Restored {
     fn carried(self, current: &Model) -> Carried {
         let model = self.model.clone();
         let usage = self.usage.into();
+        let context_size = self.context_size;
         if model == current.spec() {
             let cost = self.priced(current);
             return Carried {
@@ -349,6 +353,7 @@ impl Restored {
                     list_cost: cost,
                 },
                 model,
+                context_size,
                 pricing: None,
             };
         }
@@ -362,6 +367,7 @@ impl Restored {
                 ..SessionTotals::default()
             },
             model,
+            context_size,
             pricing: Some(pricing),
         }
     }
@@ -1318,6 +1324,7 @@ mod tests {
             } else {
                 OTHER_MODEL.into()
             },
+            context_size: None,
         };
 
         let carried = restored.carried(&current);

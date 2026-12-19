@@ -4,7 +4,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 
 use maki_acp::{AcpParams, ProjectStack, RELAYED_ENV};
-use maki_server::LuaHost;
+use maki_server::{HostSettings, LuaHost};
 
 use crate::bootstrap::{Bootstrap, Mode};
 use crate::cli::Cli;
@@ -24,6 +24,11 @@ pub async fn run(cli: Cli, yolo: bool) -> Result<()> {
     let launch_dir = launch.cwd.canonicalize().unwrap_or(launch.cwd);
     let lua_handle = stack.plugin_host.event_handle();
     let prompt_slots = lua_handle.collect_prompt_slots(None).await;
+    let settings = HostSettings {
+        unattended_asks: stack.config.unattended_asks,
+        custom_commands: !launch.cli.no_commands,
+        ..HostSettings::default()
+    };
     maki_acp::run(AcpParams {
         stack: ProjectStack {
             timeouts: stack.timeouts(),
@@ -43,7 +48,7 @@ pub async fn run(cli: Cli, yolo: bool) -> Result<()> {
         trust_mode: launch.trust_mode,
         background: launch.cli.background_wait().is_some(),
         host_prompt: launch.cli.host_prompt(),
-        commands: !launch.cli.no_commands,
+        settings,
         storage: launch.storage,
         stop: interrupt.stop(),
     })

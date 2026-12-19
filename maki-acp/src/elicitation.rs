@@ -85,14 +85,12 @@ fn answer_values(value: Option<ElicitationContentValue>) -> Vec<String> {
 }
 
 /// Reads the client's `elicitation/create` result for `count` questions.
-/// Anything but an accept dismisses the form.
-pub fn answer(raw_result: &str, count: usize) -> AskAnswer {
-    let Ok(response) = serde_json::from_str::<Value>(raw_result) else {
+/// Anything but an accept dismisses the form, and so does an error response,
+/// which has no result.
+pub fn answer(result: Option<Value>, count: usize) -> AskAnswer {
+    let Some(response) = result.filter(|response| response["action"] == ACCEPT_ACTION) else {
         return AskAnswer::Dismissed;
     };
-    if response["action"] != ACCEPT_ACTION {
-        return AskAnswer::Dismissed;
-    }
     // Values parse per key: nothing in the schema is `required`, so clients
     // may null out skipped fields, and one unreadable value should cost one
     // answer, not the whole form.
@@ -184,16 +182,16 @@ mod tests {
     #[test_case(serde_json::json!({ "q1": "axum", "q2": null }), picked(&[&["axum"], &[], &[]]) ; "nulled_out_field_costs_one_answer_not_the_form")]
     #[test_case(serde_json::json!({ "q1": "", "q2": 3, "q3": true }), picked(&[&[], &["3"], &["true"]]) ; "empty_text_is_no_answer_and_scalars_are_text")]
     fn accepted_form_is_answered(content: Value, expected: AskAnswer) {
-        let raw = serde_json::json!({ "action": "accept", "content": content }).to_string();
-        assert_eq!(answer(&raw, QUESTION_COUNT), expected);
+        let result = serde_json::json!({ "action": "accept", "content": content });
+        assert_eq!(answer(Some(result), QUESTION_COUNT), expected);
     }
 
-    #[test_case(r#"{"action":"decline"}"# ; "decline")]
-    #[test_case(r#"{"action":"cancel"}"# ; "cancel")]
-    #[test_case("not json" ; "unparsable")]
-    #[test_case("null" ; "jsonrpc_error_forwarded_as_null")]
-    fn non_accept_is_dismissed(raw: &str) {
-        assert_eq!(answer(raw, QUESTION_COUNT), AskAnswer::Dismissed);
+    #[test_case(Some(serde_json::json!({ "action": "decline" })) ; "decline")]
+    #[test_case(Some(serde_json::json!({ "action": "cancel" })) ; "cancel")]
+    #[test_case(Some(Value::Null) ; "null_result")]
+    #[test_case(None ; "error_response")]
+    fn non_accept_is_dismissed(result: Option<Value>) {
+        assert_eq!(answer(result, QUESTION_COUNT), AskAnswer::Dismissed);
     }
 
     #[test]

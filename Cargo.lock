@@ -3842,13 +3842,13 @@ name = "maki-acp"
 version = "0.8.0"
 dependencies = [
  "agent-client-protocol-schema",
+ "async-trait",
  "color-eyre",
  "futures",
  "insta",
  "jiff 1.1.0",
  "maki-agent",
  "maki-config",
- "maki-lua",
  "maki-otel",
  "maki-protocol",
  "maki-providers",

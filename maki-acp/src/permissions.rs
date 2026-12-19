@@ -1,7 +1,9 @@
 use agent_client_protocol_schema::v1::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
+    RequestPermissionResponse,
 };
-use maki_agent::permissions::PermissionAnswer;
+use maki_protocol::{AskAnswer, PermissionAnswer, ProjectAnswers};
+use serde_json::Value;
 
 const ALLOW_ONCE_ID: &str = "allow_once";
 const ALLOW_ALWAYS_ID: &str = "allow_always";
@@ -14,8 +16,8 @@ const REJECT_SESSION_LABEL: &str = "Reject for this session";
 /// long the answer lives. In an untrusted folder Maki keeps the rule in memory
 /// rather than writing `.maki/permissions.toml` into a checkout nobody trusted,
 /// and the option label is the only place an ACP client can be told.
-pub fn permission_options(project_trusted: bool) -> Vec<PermissionOption> {
-    let reject_always = if project_trusted {
+pub fn permission_options(project_answers: &ProjectAnswers) -> Vec<PermissionOption> {
+    let reject_always = if matches!(project_answers, ProjectAnswers::Saved) {
         REJECT_ALWAYS_LABEL
     } else {
         REJECT_SESSION_LABEL
@@ -42,6 +44,17 @@ pub fn permission_options(project_trusted: bool) -> Vec<PermissionOption> {
             PermissionOptionKind::RejectAlways,
         ),
     ]
+}
+
+/// A response we cannot read, or none at all, still has to answer the agent,
+/// or the tool waits on a permission that will never come.
+pub fn answer(result: Option<Value>) -> AskAnswer {
+    let answer = result
+        .and_then(|result| serde_json::from_value::<RequestPermissionResponse>(result).ok())
+        .map_or(PermissionAnswer::Deny, |response| {
+            outcome_to_answer(&response.outcome)
+        });
+    AskAnswer::Permission { answer }
 }
 
 /// ACP clients show fixed option kinds, so these four ids are everything an ACP
@@ -71,10 +84,12 @@ mod tests {
     use agent_client_protocol_schema::v1::SelectedPermissionOutcome;
     use test_case::test_case;
 
+    use serde_json::json;
+
     use super::{
-        ALLOW_ALWAYS_ID, ALLOW_ONCE_ID, PermissionAnswer, REJECT_ALWAYS_ID, REJECT_ALWAYS_LABEL,
-        REJECT_ONCE_ID, REJECT_SESSION_LABEL, RequestPermissionOutcome, outcome_to_answer,
-        permission_options,
+        ALLOW_ALWAYS_ID, ALLOW_ONCE_ID, AskAnswer, PermissionAnswer, ProjectAnswers,
+        REJECT_ALWAYS_ID, REJECT_ALWAYS_LABEL, REJECT_ONCE_ID, REJECT_SESSION_LABEL,
+        RequestPermissionOutcome, Value, answer, outcome_to_answer, permission_options,
     };
 
     /// An ACP client cannot be told about folder trust, so the always-answers
@@ -85,7 +100,7 @@ mod tests {
     #[test_case(REJECT_ALWAYS_ID, PermissionAnswer::DenyAlwaysProject ; "reject_always_follows_folder_trust")]
     fn every_offered_option_maps_to_an_answer(id: &str, expected: PermissionAnswer) {
         assert!(
-            permission_options(true)
+            permission_options(&ProjectAnswers::Saved)
                 .iter()
                 .any(|option| option.option_id.0.as_ref() == id),
             "option {id} is not offered"
@@ -97,15 +112,24 @@ mod tests {
 
     /// Nothing is saved into an untrusted folder, so a client that reads
     /// "Reject always" there would be told something untrue.
-    #[test_case(true, REJECT_ALWAYS_LABEL ; "trusted_folder_saves_the_rule")]
-    #[test_case(false, REJECT_SESSION_LABEL ; "untrusted_folder_keeps_it_in_memory")]
-    fn the_reject_label_says_how_long_the_answer_lives(project_trusted: bool, expected: &str) {
-        let options = permission_options(project_trusted);
+    #[test_case(ProjectAnswers::Saved, REJECT_ALWAYS_LABEL ; "trusted_folder_saves_the_rule")]
+    #[test_case(ProjectAnswers::SessionUntilTrusted, REJECT_SESSION_LABEL ; "untrusted_folder_keeps_it_in_memory")]
+    #[test_case(ProjectAnswers::SessionOnly, REJECT_SESSION_LABEL ; "folder_never_trusted_keeps_it_in_memory")]
+    fn the_reject_label_says_how_long_the_answer_lives(answers: ProjectAnswers, expected: &str) {
+        let options = permission_options(&answers);
         let reject = options
             .iter()
             .find(|option| option.option_id.0.as_ref() == REJECT_ALWAYS_ID)
             .expect("reject always is offered");
 
         assert_eq!(reject.name, expected);
+    }
+
+    #[test_case(Some(json!({"outcome": {"outcome": "selected", "optionId": ALLOW_ONCE_ID}})), PermissionAnswer::AllowOnce ; "selected_option")]
+    #[test_case(Some(json!({"outcome": {"outcome": "cancelled"}})), PermissionAnswer::Deny ; "cancelled_denies")]
+    #[test_case(Some(json!({"unexpected": true})), PermissionAnswer::Deny ; "unreadable_denies")]
+    #[test_case(None, PermissionAnswer::Deny ; "error_response_denies")]
+    fn every_response_answers_the_agent(result: Option<Value>, expected: PermissionAnswer) {
+        assert_eq!(answer(result), AskAnswer::Permission { answer: expected });
     }
 }
