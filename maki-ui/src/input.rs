@@ -25,6 +25,12 @@ impl InputReader {
         })
     }
 
+    /// A reader that watches no tty, for a host with no terminal to watch. The
+    /// event loop's tests build one this way, where stdin is a pipe.
+    pub(crate) fn detached() -> Self {
+        Self { stream: None }
+    }
+
     /// The next event, or `None` once terminal input ends or fails. Never
     /// ready while paused.
     pub(crate) async fn next(&mut self) -> Option<Event> {

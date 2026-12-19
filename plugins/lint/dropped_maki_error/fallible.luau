@@ -64,6 +64,7 @@ return {
   ["maki.session.messages"] = true,
   ["maki.session.new"] = true,
   ["maki.session.notify"] = true,
+  ["maki.session.preview"] = true,
   ["maki.session.prompt"] = true,
   ["maki.session.read"] = true,
   ["maki.session.request_compact"] = true,

@@ -79,6 +79,14 @@ impl OpenSession {
         Ok(Self { session, claim })
     }
 
+    /// A session read for display only, the picker preview's. It carries a
+    /// claim that holds no lock, so previewing neither blocks on, nor is
+    /// blocked by, a writer another maki holds the session with.
+    pub fn read_only(session: AppSession, storage: &StateDir) -> Self {
+        let claim = SessionClaim::read_only(session.id, storage);
+        Self { session, claim }
+    }
+
     /// [`Self::load`] with a busy claim waited out on the tokio timer. The
     /// parse is CPU work, so it still goes to the blocking pool.
     pub(crate) async fn load_async(id: MakiId, storage: StateDir) -> Result<Self, SessionError> {

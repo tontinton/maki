@@ -920,6 +920,24 @@ async fn focus(
     roundtrip(lua, tx, SessionRequest::Focus { id }).await
 }
 
+/// Renders the session with {id} behind the open picker without opening a
+/// tab. A live session focuses at once; a stored one is read off the loop and
+/// drawn read-only, so nothing is claimed and no agent spawns until a caller
+/// commits with `focus`. The sessions picker calls this as the cursor moves.
+///
+/// @param id string Session id, as returned by `list()` or `live()`.
+/// @return (boolean|nil, string|nil) true on success, or nil and an error.
+/// @example
+/// local _, err = maki.session.preview(id)
+#[lua_fn]
+async fn preview(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    id: String,
+) -> LuaResult<Pair<Value>> {
+    roundtrip(lua, tx, SessionRequest::Preview { id }).await
+}
+
 /// Deletes a session and its stored history, cancelling it first if it
 /// is running. The focused session cannot be deleted.
 ///
@@ -1368,7 +1386,7 @@ lua_table! {
     ),
     DOCS [
         list(tx), live(tx), current(tx), read(tx), export(perms, tx), messages(perms, tx),
-        windows(perms, tx), subagents(perms, tx), focus(tx), delete(perms, tx),
+        windows(perms, tx), subagents(perms, tx), focus(tx), preview(tx), delete(perms, tx),
         new(perms, tx, grants), prompt(perms, tx), notify(perms, grants), set_mode(perms, tx),
         request_compact(perms), set_title(perms, tx), data_dir(plugin, tx),
     ]
@@ -2876,6 +2894,23 @@ mod tests {
         );
     }
 
+    /// The picker previews the row the cursor lands on as it moves, so the
+    /// background shows it before Enter commits to a tab.
+    #[test]
+    fn navigating_previews_the_row_before_committing() {
+        let lua = sessions_lua(&[DOWN, ENTER]);
+        lua.load("open_sessions()").exec().unwrap();
+
+        let globals = lua.globals();
+        assert_eq!(
+            globals
+                .get::<Option<String>>("previewed")
+                .unwrap()
+                .as_deref(),
+            Some(MIDDLE_SESSION)
+        );
+    }
+
     /// Runs `plugins/sessions/init.lua` against a fake `maki` whose live
     /// sessions are `RECENCY_ORDER`, and presses {keys}. The fake records the
     /// last `maki.session` focus, new or delete as `called` and the session it
@@ -2899,12 +2934,20 @@ mod tests {
             local session = {
                 live = function() return sessions end,
                 list = function() return {} end,
+                current = function() return session_ids[1], nil end,
             }
             for _, name in ipairs({'focus', 'new', 'delete'}) do
                 session[name] = function(arg)
                     called, called_id = name, type(arg) == 'string' and arg or nil
                     return true
                 end
+            end
+            -- Preview is tracked apart from the focus/new/delete trio: the
+            -- picker fires it as the cursor moves, so it must not overwrite
+            -- the committed action a test asserts on.
+            session.preview = function(id)
+                previewed = id
+                return true
             end
             maki = {
                 session = session,

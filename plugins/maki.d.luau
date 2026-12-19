@@ -161,6 +161,7 @@ declare maki: {
     windows: @checked (opts: any) -> (any, string?),
     subagents: @checked (opts: any) -> (any, string?),
     focus: @checked (id: string) -> (boolean?, string?),
+    preview: @checked (id: string) -> (boolean?, string?),
     delete: @checked (id: string) -> (boolean?, string?),
     new: @checked (opts: any) -> (string?, string?),
     prompt: @checked (text: string, opts: any) -> (string?, string?),

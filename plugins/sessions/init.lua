@@ -155,6 +155,18 @@ local function dispw(s)
   return utf8.len(s) or #s
 end
 
+-- Previews the highlighted row behind the float, so the background shows the
+-- session the cursor is on. Guarded on the row changing, so a redraw or an age
+-- tick never re-loads the row the cursor has not moved off.
+local function preview_selected()
+  local idx = sel_index()
+  local s = idx and board.items[idx]
+  if s and board.last_preview ~= s.id then
+    board.last_preview = s.id
+    maki.session.preview(s.id)
+  end
+end
+
 local function render()
   local lines = {}
   local inner = board.width - 4
@@ -201,6 +213,7 @@ local function render()
   end
   board.buf:set_lines(lines)
   board.win:set_cursor(cursor_line)
+  preview_selected()
 end
 
 -- Rebuilds the list from live runtimes and the stored snapshot, then
@@ -264,10 +277,16 @@ local function refresh()
   render()
 end
 
-local function close()
+local function close(restore)
   if board then
+    local origin = board.origin
     board.win:close()
     board = nil
+    -- Cancelling puts the session the picker opened from back in front, so a
+    -- preview that moved focus onto a live row does not strand the user there.
+    if restore and origin then
+      maki.session.preview(origin)
+    end
   end
 end
 
@@ -409,7 +428,7 @@ end
 
 local function handle_key(key)
   if key == "<C-c>" then
-    close()
+    close(true)
   elseif board.rename then
     handle_rename_key(key)
   elseif key == "<Esc>" then
@@ -421,7 +440,7 @@ local function handle_key(key)
       filter_changed()
       render()
     else
-      close()
+      close(true)
     end
   elseif key == "<CR>" then
     open_selected()
@@ -456,7 +475,11 @@ local function open_picker(filter)
     border = "rounded",
     focus = true,
     footer = FILTER_KEYS,
+    -- The host runs this float on the event loop, so previewing switches the
+    -- session behind it without destroying the list.
+    sticky = true,
   })
+  local _, origin = maki.session.current()
   board = {
     win = win,
     buf = buf,
@@ -473,6 +496,8 @@ local function open_picker(filter)
     sel_id = nil,
     frame = 0,
     loading = true,
+    origin = origin,
+    last_preview = nil,
   }
   if filter then
     board.input:insert_text(filter)

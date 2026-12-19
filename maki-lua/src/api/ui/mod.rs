@@ -1347,6 +1347,7 @@ fn parse_claimed_keys(opts: &Table, focus: bool) -> LuaResult<Vec<Key>> {
 ///   - needs_input (boolean): whether the window means the session needs user input. Default false.
 ///   - stack (boolean): offset the window past the other stacked windows sharing its anchor, in open order, with a one row gap. Closing one moves the rest up. Floating windows only. Default false.
 ///   - session (string): id of the session that owns the window, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: the session of the running tool call, else the focused tab's. A `maki.async.run` task keeps the tool call's session, a `maki.async.spawn` task does not.
+///   - sticky (boolean): the event loop hosts the window instead of the session's tab, so it stays up across a session switch. A picker previews other sessions behind it without the switch destroying the list. Default false.
 /// @return (Win) Window handle.
 /// @example
 /// local buf = maki.ui.buf()
@@ -1389,6 +1390,9 @@ fn open_win(
     let visible = opts.opt_bool("visible").unwrap_or(true);
     let needs_input = opts.opt_bool("needs_input").unwrap_or(false);
     let stack = opts.opt_bool("stack").unwrap_or(false);
+    // The event loop hosts the float instead of the session's tab, so a picker
+    // stays up across a session switch while it previews rows behind it.
+    let sticky = opts.opt_bool("sticky").unwrap_or(false);
 
     let config = FloatConfig {
         width,
@@ -1445,6 +1449,7 @@ fn open_win(
             buf: buf_handle.buf.clone(),
             config,
             focus,
+            loop_owned: sticky,
             event_tx,
             cmd_rx,
         },
