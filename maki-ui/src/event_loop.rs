@@ -1153,7 +1153,10 @@ impl<'t> EventLoop<'t> {
         let result = loop {
             dirty |= self.tick();
             match self.drain_channels().await {
-                Ok(d) => dirty |= d,
+                Ok((d, input)) => {
+                    dirty |= d;
+                    input_owed |= input;
+                }
                 Err(e) => break Err(e),
             }
             self.checkpoint_all();
@@ -1362,12 +1365,16 @@ impl<'t> EventLoop<'t> {
         self.sessions[idx].app.update(Msg::Agent(envelope));
     }
 
-    async fn drain_channels(&mut self) -> Result<Dirty> {
+    /// Also reports whether a keypress was handled, so its frame skips the
+    /// `FRAME_BUDGET` wait like one the loop woke for.
+    async fn drain_channels(&mut self) -> Result<(Dirty, bool)> {
         let mut dirty = Dirty::NO;
+        let mut input = false;
         // Leftovers beyond the budget are picked up right after the next draw.
         for _ in 0..DRAIN_BUDGET {
             match self.pending_wake().await {
                 Some(wake) => {
+                    input |= matches!(wake, Wake::Input(_));
                     self.handle_wake(wake)?;
                     dirty = Dirty::YES;
                 }
@@ -1409,7 +1416,7 @@ impl<'t> EventLoop<'t> {
                 runtime.id()
             ));
         }
-        Ok(dirty)
+        Ok((dirty, input))
     }
 
     fn handle_ui_action(&mut self, action: UiAction) {
