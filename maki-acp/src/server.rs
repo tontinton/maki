@@ -32,8 +32,8 @@ use maki_protocol::{
     SessionEvent, SessionId as HostSessionId, SessionInfo, SessionView, StartConfig,
     SubscribeRequest, Subscriber, Subscription, SubscriptionId, TokenUsage,
 };
+use maki_server::LocalHost;
 use maki_server::services::models::{self, ModelCatalog};
-use maki_server::{HostParams, LocalHost};
 use maki_storage::stdin;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -48,7 +48,6 @@ use tracing::{debug, info, warn};
 use crate::connection::{
     Connection, Handler, INVALID_PARAMS, Notification, Request, Responder, RpcError, lock,
 };
-use crate::factory::Stack;
 use crate::pump::{self, PendingPrompt, PumpParams, SharedPrompt, command_key, encode, rpc_error};
 use crate::router::{ClientHandler, Owner, Protocol, Router};
 use crate::{AcpParams, methods, translate};
@@ -253,34 +252,19 @@ struct Server {
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     let AcpParams {
-        stack,
+        host,
         launch_dir,
         child_env,
         relay,
-        trust_mode,
-        storage,
         background,
-        host_prompt,
-        settings,
         stop,
     } = params;
-    let (catalog, _) = watch::channel(ModelCatalog::offline(&stack.model_policy));
+    let model_policy = host.factory.model_policy();
+    let (catalog, _) = watch::channel(ModelCatalog::offline(&model_policy));
     let catalog = Arc::new(catalog);
-    discover_models(Arc::clone(&stack.model_policy), Arc::downgrade(&catalog));
-    let lua = stack.lua.clone();
-    let factory = Stack {
-        project: stack,
-        storage: storage.clone(),
-        trust_mode,
-        host_prompt,
-    };
-    let host = LocalHost::new(HostParams {
-        lua,
-        settings,
-        ..HostParams::new(Arc::new(factory), storage)
-    });
+    discover_models(model_policy, Arc::downgrade(&catalog));
     let service = Service {
-        host: Arc::new(host),
+        host: Arc::new(LocalHost::new(host)),
         catalog,
         launch_dir,
         child_env,

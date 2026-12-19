@@ -12,17 +12,17 @@ use std::time::Duration;
 use maki_agent::headless::{
     self, AttachedHandle, AttachedParams, BackgroundMode as AgentBackground, Canceller, Connector,
     InteractiveHandle, InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop,
+    no_prompt_slots,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::SessionTrack;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentMode, CancelToken, CancelTrigger, Envelope, InputId, RunLedger, RunTracker,
-    SessionEndReason, SessionEvents,
+    AgentMode, CancelTrigger, Envelope, InputId, RunLedger, RunTracker, SessionEndReason,
+    SessionEvents,
 };
-use maki_protocol::{Attendance, BackgroundMode, Policy, QuestionMode};
+use maki_protocol::{BackgroundMode, Policy, QuestionMode};
 use maki_providers::model::Model;
-use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -35,22 +35,24 @@ use crate::lua::{LuaHost, LuaSession};
 /// aborted. Some awaits ignore the stop, see [`headless::await_stopped`].
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
-pub struct RuntimeParams {
-    pub setup: SessionSetup,
-    pub policy: Policy,
-    /// How the asks of this session's runs are answered. One driver opens
-    /// and prompts the session, so its attendance is the session's.
-    pub attendance: Attendance,
+pub(crate) struct RuntimeParams {
+    pub(crate) setup: SessionSetup,
+    pub(crate) policy: Policy,
     /// The mode the session opens in, which plugins read until a switch.
-    pub mode: AgentMode,
-    /// `None` runs the session without plugins hearing of it.
-    pub lua: Option<LuaHost>,
+    pub(crate) mode: AgentMode,
+    /// `None` runs the session without plugins hearing of it, and its runs
+    /// without prompt slots.
+    pub(crate) lua: Option<LuaHost>,
+    /// What the session's models talk to, `None` for the providers the
+    /// process registered.
+    pub(crate) connector: Option<Arc<dyn Connector>>,
 }
 
-/// The shim the print, SDK and ACP frontends drive the session through until
-/// WP7 and WP8 move them onto commands. It forwards only what they use, so
-/// none of them can go around what the runtime owns.
-pub struct SessionRuntime {
+/// A hosted session's agent, as the host's driver runs it. Every
+/// permission ask waits on [`Self::answer_tx`], which the driver's ask router
+/// answers by the policy of whoever attends. It offers only what the driver
+/// uses, so nothing goes around what the runtime owns.
+pub(crate) struct SessionRuntime {
     handle: InteractiveHandle,
     /// Stops the session on close. The stop the frontend handed in
     /// [`SessionSetup::stop`] still stops it too.
@@ -65,25 +67,16 @@ pub struct SessionRuntime {
 
 /// The session's events, each passed on after the plugins heard of it.
 /// Dropping this does not stop the session.
-pub struct RuntimeEvents(UnboundedReceiver<Envelope>);
+pub(crate) struct RuntimeEvents(UnboundedReceiver<Envelope>);
 
 impl SessionRuntime {
-    pub async fn spawn(params: RuntimeParams) -> (Self, RuntimeEvents) {
-        Self::spawn_with(params, None).await
-    }
-
-    /// [`Self::spawn`], with the session's models talking to what
-    /// {connector} hands out.
-    pub async fn spawn_with(
-        params: RuntimeParams,
-        connector: Option<Arc<dyn Connector>>,
-    ) -> (Self, RuntimeEvents) {
+    pub(crate) async fn spawn(params: RuntimeParams) -> (Self, RuntimeEvents) {
         let RuntimeParams {
             mut setup,
             policy,
-            attendance,
             mode,
             lua,
+            connector,
         } = params;
         // Before the session starts, so the snapshot is installed ahead of
         // every event it folds.
@@ -99,7 +92,9 @@ impl SessionRuntime {
         setup.stop = token;
         let (handle, events) = headless::spawn_interactive(InteractiveParams {
             excluded_tools: excluded_tools(&policy),
-            unattended: matches!(attendance, Attendance::Unattended | Attendance::Unknown(_)),
+            prompt_slots: lua
+                .as_ref()
+                .map_or_else(no_prompt_slots, LuaSession::prompt_slots),
             background: agent_background(&policy.background),
             setup,
             connector,
@@ -118,76 +113,47 @@ impl SessionRuntime {
         )
     }
 
-    /// For test fixtures that build the session by hand. Nothing reads its
-    /// events, plugins on {lua} hear only that it ended, and [`Self::finish`]
-    /// ends its input at once.
-    pub fn fixture(handle: InteractiveHandle, lua: Option<&LuaHost>) -> Self {
-        Self {
-            stop: SessionStop::under(&CancelToken::none(), handle.session_id.id()).0,
-            answered: watch::channel(0).1,
-            reader: tokio::spawn(async {}),
-            lua: lua.map(|host| {
-                host.open(
-                    handle.session_id.clone(),
-                    String::new(),
-                    String::new(),
-                    &AgentMode::Build,
-                )
-            }),
-            handle,
-        }
-    }
-
-    pub fn session_id(&self) -> &SessionRef {
-        &self.handle.session_id
-    }
-
-    pub fn tool_names(&self) -> &[String] {
+    pub(crate) fn tool_names(&self) -> &[String] {
         &self.handle.tool_names
     }
 
     /// What the session spends in this process. Final once it ended.
-    pub fn spend(&self) -> &Arc<RunLedger> {
+    pub(crate) fn spend(&self) -> &Arc<RunLedger> {
         &self.handle.spend
     }
 
-    pub fn permissions(&self) -> &Arc<PermissionManager> {
+    pub(crate) fn permissions(&self) -> &Arc<PermissionManager> {
         &self.handle.permissions
     }
 
     /// Where permission answers of the main agent go.
-    pub fn answer_tx(&self) -> &UnboundedSender<String> {
+    pub(crate) fn answer_tx(&self) -> &UnboundedSender<String> {
         &self.handle.answer_tx
     }
 
     /// The id the run that answers the input names in its `RunOrigin`.
-    pub fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
+    pub(crate) fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
         self.handle.input_tx.send(input)
     }
 
-    /// See [`headless::Canceller::cancel`].
-    pub fn cancel(&self) {
-        self.handle.canceller.cancel();
-    }
-
-    /// Cancels like [`Self::cancel`], for a host that still cancels runs
-    /// after it handed the runtime to [`Self::finish`].
-    pub fn canceller(&self) -> Canceller {
+    /// See [`headless::Canceller::cancel`]. Outlives the runtime, so a host
+    /// still cancels runs after it handed the runtime to [`Self::finish`].
+    pub(crate) fn canceller(&self) -> Canceller {
         self.handle.canceller.clone()
     }
 
     /// Whether the run of every input sent so far has ended.
-    pub fn idle(&self) -> bool {
+    pub(crate) fn idle(&self) -> bool {
         *self.answered.borrow() >= self.handle.input_tx.last_sent()
     }
 
     /// Takes effect at the next run.
-    pub fn switch_model(&self, model: Model) -> Result<(), SessionClosed> {
+    pub(crate) fn switch_model(&self, model: Model) -> Result<(), SessionClosed> {
         self.handle.model_tx.send(model).map_err(|_| SessionClosed)
     }
 
     /// Plugins read the mode switched to as well.
-    pub fn switch_mode(&self, mode: AgentMode) {
+    pub(crate) fn switch_mode(&self, mode: AgentMode) {
         if let Some(lua) = &self.lua {
             lua.switch_mode(&mode);
         }
@@ -211,30 +177,15 @@ impl SessionRuntime {
         self.handle.input_tx.end();
     }
 
-    /// Waits for a session whose input ended to end, never bounded: one with
-    /// work left would drop prompts already queued. Drop the track once
-    /// nothing spends any more: that writes the full bill.
-    pub async fn shut_down(self, reason: SessionEndReason) -> Option<SessionTrack> {
-        let Self {
-            handle: InteractiveHandle { task, .. },
-            stop,
-            reader,
-            lua,
-            ..
-        } = self;
-        let track = headless::await_shutdown(task).await;
-        drop(stop);
-        hear_out(reader, lua, reason).await;
-        track
-    }
-
-    /// Ends the input once every run it was sent answered, then
-    /// [`Self::shut_down`], unless {stop} resolves
-    /// first: then the session stops at once, waits at most [`CLOSE_GRACE`]
-    /// like [`Self::close`], and plugins hear the reason {stop} gave. A
-    /// keep-alive session can wait long for its background work, and a host
-    /// still has to be able to close it meanwhile.
-    pub async fn finish(
+    /// Ends the input once every run it was sent answered, then waits for
+    /// the session to end, never bounded: one with work left would drop
+    /// prompts already queued. Unless {stop} resolves first: then the
+    /// session stops at once, waits at most [`CLOSE_GRACE`], and plugins hear
+    /// the reason {stop} gave. A keep-alive session can wait long for its
+    /// background work, and a host still has to be able to close it
+    /// meanwhile. Drop the track once nothing spends any more: that writes
+    /// the full bill.
+    pub(crate) async fn finish(
         mut self,
         stop: impl Future<Output = SessionEndReason>,
     ) -> Option<SessionTrack> {
@@ -277,28 +228,6 @@ impl SessionRuntime {
         drop(shutdown);
         hear_out(reader, lua, reason).await;
         track
-    }
-
-    /// Stops the session at once, then waits for its run to wind down, at
-    /// most [`CLOSE_GRACE`]. Stopped here rather than when the future is
-    /// first polled, so a caller can answer its client before it waits.
-    pub fn close(
-        self,
-        reason: SessionEndReason,
-    ) -> impl Future<Output = Option<SessionTrack>> + Send + use<> {
-        let Self {
-            handle: InteractiveHandle { task, .. },
-            stop,
-            reader,
-            lua,
-            ..
-        } = self;
-        stop.stop();
-        async move {
-            let track = headless::await_stopped(task, CLOSE_GRACE).await;
-            hear_out(reader, lua, reason).await;
-            track
-        }
     }
 }
 
@@ -350,8 +279,7 @@ impl AttachedRuntime {
     }
 
     /// Stops the session, then waits for its run to wind down, never
-    /// bounded, like [`SessionRuntime::shut_down`]. A panic in the session
-    /// carries on here.
+    /// bounded. A panic in the session carries on here.
     pub async fn shut_down(self) {
         let Self {
             handle: AttachedHandle { task, .. },
@@ -429,15 +357,8 @@ impl Reader {
 
 impl RuntimeEvents {
     /// `None` once the session ended. Cancel-safe.
-    pub async fn next(&mut self) -> Option<Envelope> {
+    pub(crate) async fn next(&mut self) -> Option<Envelope> {
         self.0.recv().await
-    }
-}
-
-/// For test fixtures that feed a bare stream. No plugin hears of it.
-impl From<SessionEvents> for RuntimeEvents {
-    fn from(events: SessionEvents) -> Self {
-        Reader::spawn(events, None).2
     }
 }
 
@@ -478,8 +399,9 @@ mod tests {
     use maki_agent::tools::test_support::stub_ctx;
     use maki_agent::tools::{LocalTools, ToolRegistry};
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentInput, BackgroundNotice, DoneReason, HostPrompt, InputSource,
-        PermissionsConfig, RunOrigin, SessionMailbox, TaskEnd, ToolOutput, event_stream,
+        AgentConfig, AgentEvent, AgentInput, BackgroundNotice, CancelToken, DoneReason, HostPrompt,
+        InputSource, PermissionsConfig, RunOrigin, SessionMailbox, TaskEnd, ToolOutput,
+        event_stream,
     };
     use maki_config::SessionDefaults;
     use maki_config::project::{self, TrustMode};
@@ -495,7 +417,7 @@ mod tests {
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ModelInfo, Timeouts, TokenUsage};
     use maki_storage::StateDir;
-    use maki_storage::id::MakiId;
+    use maki_storage::id::{MakiId, SessionRef};
     use maki_storage::sessions::SessionClaim;
     use serde_json::json;
     use tempfile::TempDir;
@@ -523,6 +445,7 @@ mod tests {
     const ANSWERED_INPUT: InputId = 3;
     const LISTENER_PLUGIN: &str = "listener";
     const READ_LOG_TOOL: &str = "read_log";
+    const READ_ASKED_TOOL: &str = "read_asked";
     const LISTENER: &str = r#"
 local log = {}
 maki.api.create_autocmd("TurnStart", { callback = function()
@@ -542,6 +465,21 @@ maki.api.register_tool({
   schema = { type = "object", properties = {}, additionalProperties = false },
   audiences = { "main" },
   handler = function() return table.concat(log, ";") end,
+})
+local asked = {}
+maki.api.register_prompt_hint({
+  slot = "tool_usage",
+  content = function(ctx)
+    asked[#asked + 1] = tostring(ctx and ctx.session_id)
+    return "probe"
+  end,
+})
+maki.api.register_tool({
+  name = "read_asked",
+  description = "probe",
+  schema = { type = "object", properties = {}, additionalProperties = false },
+  audiences = { "main" },
+  handler = function() return table.concat(asked, ";") end,
 })
 "#;
     const WAKES_AFTER_INPUT_END: &str =
@@ -617,13 +555,7 @@ maki.api.register_tool({
         }
     }
 
-    fn params(
-        tmp: &TempDir,
-        model: Model,
-        policy: Policy,
-        attendance: Attendance,
-        lua: Option<LuaHost>,
-    ) -> RuntimeParams {
+    fn params(tmp: &TempDir, model: Model, policy: Policy, lua: Option<LuaHost>) -> RuntimeParams {
         let id = MakiId::generate();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         RuntimeParams {
@@ -636,7 +568,6 @@ maki.api.register_tool({
                 },
                 permissions_config: PermissionsConfig::default(),
                 timeouts: Timeouts::default(),
-                prompt_slots: Arc::default(),
                 mcp_handle: None,
                 initial_wd: tmp.path().to_path_buf(),
                 resumed: Resumed::empty(SessionRef::from(id)),
@@ -652,9 +583,9 @@ maki.api.register_tool({
                 stop: CancelToken::none(),
             },
             policy,
-            attendance,
             mode: AgentMode::Build,
             lua,
+            connector: None,
         }
     }
 
@@ -681,8 +612,8 @@ maki.api.register_tool({
         )
     }
 
-    fn tracking_a_task(session: &SessionRuntime) -> SessionMailbox {
-        let mailbox = SessionMailbox::open(session.session_id().id()).unwrap();
+    fn tracking_a_task(session: MakiId) -> SessionMailbox {
+        let mailbox = SessionMailbox::open(session).unwrap();
         mailbox.track(TASK_ID);
         mailbox
     }
@@ -752,16 +683,14 @@ maki.api.register_tool({
         }
     }
 
-    async fn read_log(registry: &ToolRegistry) -> String {
-        let entry = registry
-            .get(READ_LOG_TOOL)
-            .expect("the listener registers it");
+    async fn read_probe(registry: &ToolRegistry, tool: &str) -> String {
+        let entry = registry.get(tool).expect("the listener registers it");
         let call = entry.tool.parse(&json!({})).expect("takes no input");
         let output = call
             .execute(&stub_ctx(&AgentMode::Build))
             .await
             .output
-            .unwrap_or_else(|e| panic!("{READ_LOG_TOOL} failed: {e}"));
+            .unwrap_or_else(|e| panic!("{tool} failed: {e}"));
         match output {
             ToolOutput::Plain(out) => out.text,
             other => panic!("unexpected output: {other:?}"),
@@ -782,25 +711,17 @@ maki.api.register_tool({
     /// only because the handler runs on that session's behalf. ACP closes
     /// while the run waits on its provider, and the run's `TurnEnd` still
     /// comes before `SessionEnd`.
-    #[test_case(
-        BackgroundMode::Blocking, QuestionMode::Excluded, Attendance::Unattended, Ending::EndInput ;
-        "print"
-    )]
+    #[test_case(BackgroundMode::Blocking, QuestionMode::Excluded, Ending::EndInput ; "print")]
     #[test_case(
         BackgroundMode::KeepAlive { wait_ms: LONG_WAIT_MS },
         QuestionMode::Excluded,
-        Attendance::Interactive,
         Ending::EndInput ;
         "sdk"
     )]
-    #[test_case(
-        BackgroundMode::Detached, QuestionMode::Ask, Attendance::Interactive, Ending::Close ;
-        "acp"
-    )]
+    #[test_case(BackgroundMode::Detached, QuestionMode::Ask, Ending::Close ; "acp")]
     fn plugins_hear_a_session_alike_under_every_frontend(
         background: BackgroundMode,
         questions: QuestionMode,
-        attendance: Attendance,
         ending: Ending,
     ) {
         let (host, model, reason): (fn(EventHandle) -> LuaHost, _, _) = match ending {
@@ -820,23 +741,22 @@ maki.api.register_tool({
 
         let log = runtime().block_on(async {
             let policy = policy(background, questions);
-            let (mut session, mut events) =
-                SessionRuntime::spawn(params(&tmp, model, policy, attendance, Some(lua))).await;
+            let (session, mut events) =
+                SessionRuntime::spawn(params(&tmp, model, policy, Some(lua))).await;
             session.send(prompt()).unwrap();
             let track = match ending {
                 Ending::EndInput => {
                     // Nobody reads them. The runtime hears them out on its own.
                     drop(events);
-                    session.end_input().await;
-                    session.shut_down(reason).await
+                    session.finish(pending()).await
                 }
                 Ending::Close => {
                     run_started(&mut events).await;
-                    session.close(reason).await
+                    session.finish(ready(reason)).await
                 }
             };
             drop(track);
-            read_log(&registry).await
+            read_probe(&registry, READ_LOG_TOOL).await
         });
 
         assert_eq!(log, format!("{};SessionEnd:{reason}", own_turn()));
@@ -854,24 +774,16 @@ maki.api.register_tool({
         let log = runtime().block_on(async {
             let open = || {
                 let policy = policy(BackgroundMode::Detached, QuestionMode::Ask);
-                SessionRuntime::spawn(params(
-                    &tmp,
-                    scripted(),
-                    policy,
-                    Attendance::Interactive,
-                    Some(lua.clone()),
-                ))
+                SessionRuntime::spawn(params(&tmp, scripted(), policy, Some(lua.clone())))
             };
-            let ((mut first, _first_events), (mut second, _second_events)) =
-                tokio::join!(open(), open());
+            let ((first, _first_events), (second, _second_events)) = tokio::join!(open(), open());
             first.send(prompt()).unwrap();
             second.send(prompt()).unwrap();
-            tokio::join!(first.end_input(), second.end_input());
             drop(tokio::join!(
-                first.shut_down(SessionEndReason::Completed),
-                second.shut_down(SessionEndReason::Completed)
+                first.finish(pending()),
+                second.finish(pending())
             ));
-            read_log(&registry).await
+            read_probe(&registry, READ_LOG_TOOL).await
         });
 
         let turn_ends: Vec<_> = log
@@ -882,18 +794,38 @@ maki.api.register_tool({
         assert_eq!(turn_ends, [own.as_str(), own.as_str()], "{log}");
     }
 
+    /// As in the TUI, each run asks plugins for its prompt slots anew, on
+    /// behalf of its own session.
+    #[test]
+    fn every_run_asks_plugins_for_its_own_slots() {
+        let Listening {
+            _plugins,
+            registry,
+            lua,
+        } = listening(LuaHost::shared);
+        let tmp = TempDir::new().unwrap();
+        let policy = policy(BackgroundMode::Blocking, QuestionMode::Excluded);
+        let params = params(&tmp, scripted(), policy, Some(lua));
+        let id = params.setup.resumed.id.as_str().to_owned();
+
+        let asked = runtime().block_on(async {
+            let (session, _events) = SessionRuntime::spawn(params).await;
+            session.send(prompt()).unwrap();
+            session.send(prompt()).unwrap();
+            drop(session.finish(pending()).await);
+            read_probe(&registry, READ_ASKED_TOOL).await
+        });
+
+        assert_eq!(asked, [id.as_str(), id.as_str()].join(";"));
+    }
+
     #[tokio::test]
     async fn a_keep_alive_policy_wakes_a_turn_once_the_input_ended() {
         let tmp = TempDir::new().unwrap();
-        let (mut session, events) = SessionRuntime::spawn(params(
-            &tmp,
-            scripted(),
-            keep_alive(),
-            Attendance::Unattended,
-            None,
-        ))
-        .await;
-        let mailbox = tracking_a_task(&session);
+        let params = params(&tmp, scripted(), keep_alive(), None);
+        let id = params.setup.resumed.id.id();
+        let (mut session, events) = SessionRuntime::spawn(params).await;
+        let mailbox = tracking_a_task(id);
         session.send(prompt()).unwrap();
 
         let ending = async {
@@ -924,21 +856,16 @@ maki.api.register_tool({
         let tmp = TempDir::new().unwrap();
 
         let log = runtime().block_on(async {
-            let (mut session, events) = SessionRuntime::spawn(params(
-                &tmp,
-                scripted(),
-                keep_alive(),
-                Attendance::Unattended,
-                Some(lua),
-            ))
-            .await;
-            let mailbox = tracking_a_task(&session);
+            let params = params(&tmp, scripted(), keep_alive(), Some(lua));
+            let id = params.setup.resumed.id.id();
+            let (mut session, events) = SessionRuntime::spawn(params).await;
+            let mailbox = tracking_a_task(id);
             session.send(prompt()).unwrap();
             drop(events);
             session.end_input().await;
             wake(&mailbox);
-            drop(session.shut_down(SessionEndReason::Completed).await);
-            read_log(&registry).await
+            drop(session.finish(pending()).await);
+            read_probe(&registry, READ_LOG_TOOL).await
         });
 
         let turn = own_turn();

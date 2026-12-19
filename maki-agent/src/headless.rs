@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::future::{self, Future};
 use std::iter;
 use std::mem;
 use std::panic;
@@ -506,8 +506,8 @@ pub struct SessionEnd {
 
 pub type SessionTask = AbortOnDropHandle<SessionEnd>;
 
-/// Read once at startup. A headless host has no `/cd` and its slots come from
-/// the caller, so nothing here changes mid-session.
+/// What a run's system prompt and tools are rendered from.
+#[derive(Clone)]
 struct ContextSpec {
     vars: template::Vars,
     instructions: String,
@@ -591,7 +591,6 @@ pub struct SessionSetup {
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
-    pub prompt_slots: Arc<ResolvedPrompts>,
     pub mcp_handle: Option<McpHandle>,
     pub initial_wd: PathBuf,
     pub resumed: Resumed,
@@ -620,9 +619,9 @@ pub struct InteractiveParams {
     pub setup: SessionSetup,
     /// Tool keys, spelled as in config, left out of the session's tool set.
     pub excluded_tools: Vec<String>,
-    /// Nobody answers permission prompts, so they are denied at once instead
-    /// of waiting forever.
-    pub unattended: bool,
+    /// Asked before every run, so plugins answer for the session as it is
+    /// then.
+    pub prompt_slots: PromptSlots,
     /// While input is open, results ride the next prompt. Only
     /// [`BackgroundMode::KeepAlive`] wakes the model on its own, and only once
     /// the input has ended.
@@ -896,7 +895,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let InteractiveParams {
         setup: params,
         excluded_tools,
-        unattended,
+        prompt_slots,
         background,
         connector,
     } = params;
@@ -910,7 +909,8 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         ..ContextSpec::new(
             vars,
             &instructions,
-            Arc::clone(&params.prompt_slots),
+            // Only the tools are read off the first render, and no slot names one.
+            Arc::default(),
             params.config.clone(),
             Arc::clone(&params.registry),
             excluded_tools,
@@ -918,7 +918,6 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         )
     };
     let initial = spec.render(&params.model, params.defaults.workflow).await;
-    let context = spec.builder();
 
     let mcp = params
         .mcp_handle
@@ -1025,15 +1024,14 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             })),
             keeper: Keeper::Stored(Box::new(track)),
             context: Context::Fixed {
-                builder: context,
-                slots: params.prompt_slots,
+                spec: Box::new(spec),
+                slots: prompt_slots,
                 instructions,
             },
             seed,
             mailbox,
             mcp,
             answers: Arc::new(Mutex::new(answer_rx)),
-            attended: !unattended,
             reauth: false,
             interrupts: None,
             subagent_cancels: None,
@@ -1069,6 +1067,13 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
 
 /// Plugins' prompt slots, asked anew before every run.
 pub type PromptSlots = Arc<dyn Fn() -> BoxFuture<'static, ResolvedPrompts> + Send + Sync>;
+
+/// For a session no plugin hears of.
+pub fn no_prompt_slots() -> PromptSlots {
+    Arc::new(|| -> BoxFuture<'static, ResolvedPrompts> {
+        Box::pin(future::ready(ResolvedPrompts::default()))
+    })
+}
 
 /// A session its frontend still keeps: the frontend renders and saves the
 /// transcript, picks the model, reads the mailbox, and queues every run
@@ -1169,7 +1174,6 @@ pub fn spawn_attached(params: AttachedParams) -> AttachedHandle {
             mailbox,
             mcp: seed.mcp.clone(),
             answers: Arc::new(Mutex::new(answer_rx)),
-            attended: true,
             reauth: true,
             interrupts: Some(interrupts),
             subagent_cancels: Some(subagent_cancels),
@@ -1412,11 +1416,11 @@ impl KeptTurn<'_> {
 
 /// What each run's system prompt and tools are built from.
 enum Context {
-    /// Read once at startup: a headless host has no `/cd`, and its slots
-    /// come from the caller.
+    /// A headless host has no `/cd`, so everything but the slots is read
+    /// once at startup.
     Fixed {
-        builder: RunContextBuilder,
-        slots: Arc<ResolvedPrompts>,
+        spec: Box<ContextSpec>,
+        slots: PromptSlots,
         instructions: agent::Instructions,
     },
     Live(Box<LiveContext>),
@@ -1431,7 +1435,14 @@ impl Context {
         seed: Option<&AgentSeed>,
     ) -> (RunContextBuilder, Arc<ResolvedPrompts>) {
         match self {
-            Self::Fixed { builder, slots, .. } => (Arc::clone(builder), Arc::clone(slots)),
+            Self::Fixed { spec, slots, .. } => {
+                let slots = Arc::new(slots().await);
+                let spec = ContextSpec {
+                    slots: Arc::clone(&slots),
+                    ..(**spec).clone()
+                };
+                (spec.builder(), slots)
+            }
             Self::Live(live) => live.current(seed).await,
         }
     }
@@ -1510,9 +1521,6 @@ struct Driver {
     mailbox: SessionMailbox,
     mcp: Option<McpSession>,
     answers: Arc<Mutex<UnboundedReceiver<String>>>,
-    /// Nobody answers an unattended session's permission prompts, so they
-    /// are denied at once instead of waiting forever.
-    attended: bool,
     /// See [`Agent::with_reauth`].
     reauth: bool,
     interrupts: Option<Arc<dyn InterruptSource>>,
@@ -1642,10 +1650,8 @@ impl Driver {
         .with_registry(Arc::clone(&self.registry))
         .with_local_tools(Arc::clone(&self.local_tools))
         .with_mcp(self.mcp.clone())
-        .with_reauth(self.reauth);
-        if self.attended {
-            agent = agent.with_user_response_rx(Arc::clone(&self.answers));
-        }
+        .with_reauth(self.reauth)
+        .with_user_response_rx(Arc::clone(&self.answers));
         if let Some(interrupts) = &self.interrupts {
             agent = agent.with_interrupt_source(Arc::clone(interrupts));
         }
@@ -2249,7 +2255,6 @@ mod tests {
                 },
                 permissions_config: PermissionsConfig::default(),
                 timeouts: Timeouts::default(),
-                prompt_slots: Arc::default(),
                 mcp_handle: None,
                 initial_wd: tmp.path().to_path_buf(),
                 resumed,
@@ -2265,7 +2270,7 @@ mod tests {
                 stop: CancelToken::none(),
             },
             excluded_tools: Vec::new(),
-            unattended: true,
+            prompt_slots: no_prompt_slots(),
             background,
             connector: None,
         })

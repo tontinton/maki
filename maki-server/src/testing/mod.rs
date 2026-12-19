@@ -76,7 +76,6 @@ impl SessionFactory for ScriptedStack {
             config: AgentConfig::default(),
             permissions_config: PermissionsConfig::default(),
             timeouts: Timeouts::default(),
-            prompt_slots: Arc::default(),
             mcp_handle: None,
             initial_wd: cwd,
             resumed,

@@ -89,9 +89,10 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             update::rollback().map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
         }
         Some(Command::Acp { model, yolo }) => {
-            // ACP reads its own `--model`, never the top-level one.
+            // ACP reads its own `--model` and `--yolo`, never the top-level ones.
             cli.model = model;
-            acp::run(cli, yolo).await?;
+            cli.yolo = yolo;
+            acp::run(cli).await?;
         }
         Some(Command::Migrate { action }) => match action {
             MigrateAction::Xdg => migrate::xdg()?,

@@ -8,34 +8,49 @@ use maki_config::{MAX_SERVER_NAME_LEN, ProjectConfig};
 use maki_protocol::{McpServerConfig, NameValue};
 use tracing::warn;
 
-/// MCP is per session: the frontend picks the cwd and may inject its own
-/// servers, named as its client likes. Returns as soon as the config is read,
-/// the first prompt waits for the tools.
+const MCP_CONFIG_ERROR: &str = "MCP config error";
+
+/// When [`start`] returns, and who hears of a broken config.
+#[derive(Debug, Clone, Copy)]
+pub enum McpStartup {
+    /// As soon as the config is read: the first prompt waits for the tools.
+    Background,
+    /// Once every server is ready, so the tools a session advertises at open
+    /// name theirs too (the SDK's `init` message lists them). Config errors
+    /// go to stderr as well, the one place a headless run shows them.
+    Ready,
+}
+
+/// MCP is per session: the frontend picks the cwd and may bring its own
+/// servers, named as its client likes.
 pub async fn start(
     cwd: &Path,
-    injected: Vec<(String, RawTransport)>,
+    servers: &[McpServerConfig],
     project_config: ProjectConfig,
+    startup: McpStartup,
 ) -> Option<McpHandle> {
-    let injected = injected
-        .into_iter()
-        .map(|(name, transport)| (server_name(&name), transport))
-        .collect();
-    let (handle, errors) = mcp::start_with_extra(cwd, project_config, injected).await;
+    let (handle, errors) = mcp::start_with_extra(cwd, project_config, injected(servers)).await;
     if !errors.is_empty() {
         warn!(%errors, "MCP config errors");
+        if matches!(startup, McpStartup::Ready) {
+            eprintln!("{MCP_CONFIG_ERROR}: {errors}");
+        }
+    }
+    if let (McpStartup::Ready, Some(handle)) = (startup, &handle) {
+        handle.ready().await;
     }
     handle
 }
 
-/// The servers a client brings, as [`start`] takes them, under the names it
-/// gave them. A transport maki cannot speak is dropped like a broken
+/// The servers a client brings, under the names it gave them, made valid
+/// `mcp.toml` names. A transport maki cannot speak is dropped like a broken
 /// `mcp.toml` entry: losing one server beats losing the session.
-pub fn injected(servers: &[McpServerConfig]) -> Vec<(String, RawTransport)> {
+fn injected(servers: &[McpServerConfig]) -> Vec<(String, RawTransport)> {
     servers
         .iter()
         .filter_map(|server| match server {
             McpServerConfig::Http { name, url, headers } => Some((
-                name.clone(),
+                server_name(name),
                 RawTransport::Http(RawHttpFields {
                     url: url.clone(),
                     headers: pairs(headers),
@@ -49,7 +64,7 @@ pub fn injected(servers: &[McpServerConfig]) -> Vec<(String, RawTransport)> {
                 args,
                 env,
             } => Some((
-                name.clone(),
+                server_name(name),
                 RawTransport::Stdio(RawStdioFields {
                     command: iter::once(command.to_string_lossy().into_owned())
                         .chain(args.iter().cloned())

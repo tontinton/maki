@@ -22,10 +22,10 @@ use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{AgentMode, SessionEndReason};
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
-    ApiError, Attendance, Command, CommandAck, CommandKey, ConfigChange, Cursor, EndReason,
-    HostInfo, ListFilter, LiveState, McpServerConfig, Mode, OpenSession, Policy, QuestionMode,
-    RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals,
-    StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
+    ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, EndReason, HostInfo,
+    ListFilter, LiveState, McpServerConfig, Mode, OpenSession, Policy, QuestionMode, RejectCode,
+    ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{TokenUsage as ProviderTokenUsage, settle_session};
@@ -106,7 +106,7 @@ pub struct SetupRequest {
     pub resumed: Resumed,
     pub claim: SessionClaim,
     /// The client's own servers for this session, to start beside the
-    /// project's, see [`crate::services::mcp::injected`].
+    /// project's, see [`crate::services::mcp::start`].
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
@@ -564,18 +564,13 @@ impl LocalHost {
             settings: self.params.settings.clone(),
             lua: self.params.lua.clone(),
         };
-        let (runtime, events) = SessionRuntime::spawn_with(
-            RuntimeParams {
-                setup,
-                policy,
-                // The router answers for whoever attends, so the agent
-                // always gets a channel to wait on.
-                attendance: Attendance::Interactive,
-                mode: start_mode.clone(),
-                lua: self.params.lua.clone(),
-            },
-            self.params.factory.connector(),
-        )
+        let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
+            setup,
+            policy,
+            mode: start_mode.clone(),
+            lua: self.params.lua.clone(),
+            connector: self.params.factory.connector(),
+        })
         .await;
         // The spawn mode only reaches plugins. A background wake runs in the
         // agent's own mode, which only a switch sets.
@@ -982,8 +977,8 @@ mod tests {
 
     use futures::{FutureExt, StreamExt};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, BackgroundMode, ClientInfo, ClientKind, ExcludedTools,
-        PermissionAnswer, PromptInput, SessionEvent, UiSupport,
+        AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
+        ExcludedTools, PermissionAnswer, PromptInput, SessionEvent, UiSupport,
     };
     use tempfile::TempDir;
     use test_case::test_case;

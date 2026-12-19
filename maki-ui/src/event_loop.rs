@@ -443,7 +443,8 @@ fn parse_mode(mode: &str) -> Result<Mode, String> {
     }
 }
 
-struct SessionRuntime {
+/// One tab: a session's UI state and the agent that runs it.
+struct SessionTab {
     app: App,
     handles: AgentHandles,
     shell_tx: UnboundedSender<ShellEvent>,
@@ -462,7 +463,7 @@ struct SessionRuntime {
     base: Arc<ModelSlot>,
 }
 
-impl SessionRuntime {
+impl SessionTab {
     fn id(&self) -> MakiId {
         self.app.state.session.id
     }
@@ -518,7 +519,7 @@ struct SpawnCtx {
 }
 
 impl SpawnCtx {
-    fn spawn_runtime(&self, open: OpenSession, slot: Arc<ModelSlot>) -> SessionRuntime {
+    fn spawn_runtime(&self, open: OpenSession, slot: Arc<ModelSlot>) -> SessionTab {
         let session = &open.session;
         let resumed = !session.messages().is_empty();
         let permissions = Arc::new(self.permissions.fork());
@@ -576,7 +577,7 @@ impl SpawnCtx {
         }
         let (shell_tx, shell_rx) = unbounded_channel::<ShellEvent>();
         let last_title = app.state.session.title.clone();
-        SessionRuntime {
+        SessionTab {
             app,
             handles,
             shell_tx,
@@ -654,7 +655,7 @@ async fn provider_quota_for_slug(
 
 pub(crate) struct EventLoop<'t> {
     terminal: &'t mut ratatui::DefaultTerminal,
-    sessions: Vec<SessionRuntime>,
+    sessions: Vec<SessionTab>,
     focused: usize,
     /// The `(session, task)` pair whose transcript was on screen last frame.
     last_focus: Option<(MakiId, Arc<str>)>,
@@ -874,7 +875,7 @@ async fn answered<T>(task: &mut Option<AbortOnDropHandle<T>>) -> Option<T> {
 }
 
 /// The first agent envelope or shell event from any session.
-async fn session_wake(sessions: &mut [SessionRuntime]) -> Wake {
+async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
     let waits: Vec<LocalBoxFuture<'_, Wake>> = sessions
         .iter_mut()
         .enumerate()
@@ -1053,7 +1054,7 @@ impl<'t> EventLoop<'t> {
             host_prompt: Arc::new(host_prompt),
         };
 
-        let mut runtimes: Vec<SessionRuntime> = sessions
+        let mut runtimes: Vec<SessionTab> = sessions
             .into_iter()
             .map(|open| {
                 let (slot, reason) = slots.get_or_fallback(&open.session.model);
@@ -2134,7 +2135,7 @@ impl<'t> EventLoop<'t> {
     /// The single place that removes a runtime: keeps `focused` pointing at
     /// the same session afterwards. The focused runtime itself is never
     /// removable, so `sessions` stays non-empty.
-    fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
+    fn remove_runtime(&mut self, idx: usize) -> SessionTab {
         debug_assert_ne!(idx, self.focused);
         let rt = self.sessions.remove(idx);
         if idx < self.focused {
@@ -2158,7 +2159,7 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn push_runtime(&mut self, rt: SessionRuntime) -> usize {
+    fn push_runtime(&mut self, rt: SessionTab) -> usize {
         self.sessions.push(rt);
         self.sessions.len() - 1
     }
@@ -2227,7 +2228,7 @@ impl<'t> EventLoop<'t> {
         let Some((spec, built)) = self.slots.land(landed) else {
             return;
         };
-        let on_spec = |rt: &SessionRuntime| rt.app.state.model.spec() == spec;
+        let on_spec = |rt: &SessionTab| rt.app.state.model.spec() == spec;
         match &built {
             Ok(slot) => {
                 for idx in 0..self.sessions.len() {
@@ -2850,7 +2851,7 @@ impl<'t> EventLoop<'t> {
         };
         self.ctx
             .lua_event_handle
-            .end_sessions(self.sessions.iter().map(SessionRuntime::id), reason)
+            .end_sessions(self.sessions.iter().map(SessionTab::id), reason)
             .await;
         let session_end_ms = lap();
         if let Some(ref h) = self.ctx.mcp_handle {
@@ -2864,7 +2865,7 @@ impl<'t> EventLoop<'t> {
         let mut mailboxes = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         for rt in self.sessions.drain(..) {
-            let SessionRuntime {
+            let SessionTab {
                 mut app, handles, ..
             } = rt;
             app.checkpoint_now();

@@ -10,11 +10,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use maki_agent::headless::PromptSlots;
+use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::{AgentMode, Envelope, RunOrigin, SessionEndReason};
 use maki_lua::EventHandle;
 use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_protocol::{Ask, AskId, SessionId};
+use maki_providers::provider::BoxFuture;
 use maki_storage::id::SessionRef;
 
 const ASK_PERMISSION: &str = "permission";
@@ -131,6 +134,15 @@ impl LuaSession {
     pub(crate) fn observe(&self, envelope: &Envelope, origin: Option<&RunOrigin>) {
         self.snapshot.observe(envelope);
         agent_autocmd::dispatch(&self.handle, &self.id, envelope, origin);
+    }
+
+    /// Plugins answer for this session, the way the TUI asks for its own.
+    pub(crate) fn prompt_slots(&self) -> PromptSlots {
+        let (handle, id) = (self.handle.clone(), self.id.clone());
+        Arc::new(move || -> BoxFuture<'static, ResolvedPrompts> {
+            let (handle, id) = (handle.clone(), id.clone());
+            Box::pin(async move { handle.collect_prompt_slots(Some(id.as_str())).await })
+        })
     }
 
     pub(crate) fn switch_mode(&self, mode: &AgentMode) {

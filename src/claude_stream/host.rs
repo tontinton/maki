@@ -2,33 +2,21 @@
 //! startup stack, and the subscription it is driven through.
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
 use futures::StreamExt;
-use maki_agent::headless::SessionSetup;
-use maki_agent::mcp::{self, McpHandle};
-use maki_agent::permissions::PluginRuleStore;
-use maki_agent::tools::ToolRegistry;
-use maki_agent::{AgentConfig, CancelToken, HostPrompt, PermissionsConfig, SessionDefaults};
-use maki_config::{ModelPolicy, ProjectConfig, UnattendedAsks};
-use maki_lua::EventHandle;
+use maki_agent::CancelToken;
+use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-    EventStream, ExcludedTools, McpServerConfig, OpenSession, Policy, QuestionMode, RejectCode,
-    Sequenced, SessionApi, SessionEvent, SessionId, SessionTotals, SessionView, StartConfig,
-    SubscribeRequest, Subscriber, SubscriptionId, UiSupport,
+    EventStream, ExcludedTools, OpenSession, Policy, QuestionMode, RejectCode, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionTotals, SessionView, StartConfig, SubscribeRequest,
+    Subscriber, SubscriptionId, UiSupport,
 };
-use maki_providers::Timeouts;
-use maki_providers::model::Model;
-use maki_server::services::mcp::injected;
-use maki_server::{
-    HostParams, HostSettings, LocalHost, LuaHost, SessionFactory, SetupRequest,
-    background_after_input,
-};
+use maki_server::services::mcp::McpStartup;
+use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
 
 use super::{add, since};
 use crate::bootstrap::Bootstrap;
@@ -37,87 +25,10 @@ use crate::resume::Resolved;
 use crate::setup;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MCP_CONFIG_ERROR: &str = "MCP config error";
 const OPEN_FAILED: &str = "open the session";
 /// `resume::resolve` checked the id, so only a race with another process
 /// gets here.
 const SESSION_ID_TAKEN: &str = "--session-id names a session that already exists";
-
-/// Every session on the stack this process started with. The host owns ids,
-/// claims and transcripts, and hands them through.
-struct StackFactory {
-    model: Model,
-    config: AgentConfig,
-    permissions: PermissionsConfig,
-    timeouts: Timeouts,
-    lua: EventHandle,
-    defaults: SessionDefaults,
-    model_policy: Arc<ModelPolicy>,
-    plugin_rules: Arc<PluginRuleStore>,
-    project_config: ProjectConfig,
-    host_prompt: HostPrompt,
-    stop: CancelToken,
-}
-
-#[async_trait]
-impl SessionFactory for StackFactory {
-    async fn setup(&self, request: SetupRequest) -> Result<SessionSetup, ApiError> {
-        let SetupRequest {
-            cwd,
-            resumed,
-            claim,
-            mcp_servers,
-        } = request;
-        // Per session, not per process: plugin callbacks see the id they build for.
-        let prompt_slots = self
-            .lua
-            .collect_prompt_slots(Some(resumed.id.as_str()))
-            .await;
-        Ok(SessionSetup {
-            model: self.model.clone(),
-            registry: Arc::clone(ToolRegistry::global_arc()),
-            config: self.config.clone(),
-            permissions_config: self.permissions.clone(),
-            timeouts: self.timeouts,
-            prompt_slots: Arc::new(prompt_slots),
-            mcp_handle: connect_mcp(&cwd, &self.project_config, &mcp_servers).await,
-            initial_wd: cwd,
-            resumed,
-            claim,
-            yolo: false,
-            host_prompt: self.host_prompt.clone(),
-            defaults: self.defaults,
-            model_policy: Arc::clone(&self.model_policy),
-            plugin_rules: Arc::clone(&self.plugin_rules),
-            project_config: self.project_config.clone(),
-            local_tools: Default::default(),
-            stop: self.stop.clone(),
-        })
-    }
-
-    fn model_policy(&self) -> Arc<ModelPolicy> {
-        Arc::clone(&self.model_policy)
-    }
-}
-
-/// Connected before the session starts, so its first turn and the init
-/// message see every tool. Nothing shows a headless run's config errors but
-/// stderr.
-async fn connect_mcp(
-    cwd: &Path,
-    project_config: &ProjectConfig,
-    servers: &[McpServerConfig],
-) -> Option<McpHandle> {
-    let (handle, errors) =
-        mcp::start_with_extra(cwd, project_config.clone(), injected(servers)).await;
-    if !errors.is_empty() {
-        eprintln!("{MCP_CONFIG_ERROR}: {errors}");
-    }
-    if let Some(handle) = &handle {
-        handle.ready().await;
-    }
-    handle
-}
 
 /// Who drives a headless session, and what it starts with.
 pub struct Frontend {
@@ -143,22 +54,9 @@ impl HeadlessSession {
     /// caught up.
     pub async fn open(boot: &Bootstrap, resolved: Resolved, frontend: Frontend) -> Result<Self> {
         let (launch, stack) = (&boot.launch, &boot.stack);
-        let lua = stack.plugin_host.event_handle();
-        let factory = StackFactory {
-            model: stack.model.clone(),
-            config: stack.config.agent.clone(),
-            permissions: stack.config.permissions.clone(),
-            timeouts: stack.timeouts(),
-            lua: lua.clone(),
-            defaults: stack.config.session_defaults,
-            model_policy: Arc::new(stack.config.provider.model_policy.clone()),
-            plugin_rules: stack.plugin_host.plugin_rules(),
-            project_config: boot.trust.project_config.clone(),
-            host_prompt: launch.cli.host_prompt(),
-            stop: stop_token(boot),
-        };
+        let factory = stack.session_factory(launch, McpStartup::Ready, stop_token(boot));
         let host = LocalHost::new(HostParams {
-            lua: Some(LuaHost::sole(lua)),
+            lua: Some(LuaHost::sole(stack.plugin_host.event_handle())),
             settings: HostSettings {
                 unattended_asks: frontend.unattended_asks,
                 custom_commands: !launch.cli.no_commands,

@@ -10,6 +10,7 @@ use color_eyre::Report;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use maki_agent::CancelToken;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{
@@ -20,6 +21,8 @@ use maki_lua::{
 };
 use maki_providers::Timeouts;
 use maki_providers::model::Model;
+use maki_server::StackFactory;
+use maki_server::services::mcp::McpStartup;
 use maki_storage::StateDir;
 
 use crate::cli::Cli;
@@ -110,6 +113,31 @@ pub struct Stack {
 impl Stack {
     pub fn timeouts(&self) -> Timeouts {
         Timeouts::from(&self.config.provider)
+    }
+
+    /// What every session a headless mode opens runs on. {stop} ends them
+    /// all.
+    pub fn session_factory(
+        &self,
+        launch: &Launch,
+        mcp: McpStartup,
+        stop: CancelToken,
+    ) -> StackFactory {
+        StackFactory {
+            model: self.model.clone(),
+            config: self.config.agent.clone(),
+            timeouts: self.timeouts(),
+            defaults: self.config.session_defaults,
+            model_policy: Arc::new(self.config.provider.model_policy.clone()),
+            plugin_rules: self.plugin_host.plugin_rules(),
+            host_prompt: launch.cli.host_prompt(),
+            yolo: self.config.permissions.yolo,
+            storage: launch.storage.clone(),
+            trust_mode: launch.trust_mode,
+            trust_policy: Arc::new(self.config.trust.clone()),
+            mcp,
+            stop,
+        }
     }
 }
 
