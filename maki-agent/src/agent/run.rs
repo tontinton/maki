@@ -732,7 +732,7 @@ impl<'h> Agent<'h> {
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
-        let mut response = match stream_with_retry(
+        let (mut response, duration_ms, ttft_ms) = match stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
                 model: &self.model,
@@ -754,9 +754,12 @@ impl<'h> Agent<'h> {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
                 accept_sent_images(&self.model, self.history.as_slice());
-                self.history
-                    .note_sent(self.opts, answered.output_budget, answered.sent_at);
-                answered.response
+                self.history.note_sent(
+                    self.opts,
+                    answered.output_budget,
+                    answered.sent_at.into_std(),
+                );
+                (answered.response, answered.duration_ms, answered.ttft_ms)
             }
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();
@@ -815,7 +818,7 @@ impl<'h> Agent<'h> {
         );
 
         // The gauge already took the provider's own count inside the stream.
-        self.emit_turn_complete(&response)?;
+        self.emit_turn_complete(&response, duration_ms, ttft_ms)?;
 
         if has_tools {
             let history_len_before = self.history.len();
@@ -1097,7 +1100,12 @@ impl<'h> Agent<'h> {
         }
     }
 
-    fn emit_turn_complete(&self, response: &StreamResponse) -> Result<(), AgentError> {
+    fn emit_turn_complete(
+        &self,
+        response: &StreamResponse,
+        duration_ms: u64,
+        ttft_ms: Option<u64>,
+    ) -> Result<(), AgentError> {
         let cost = self.model.billed_cost(&response.usage, self.opts.fast);
         let subsidised_list_cost = self
             .model
@@ -1128,6 +1136,8 @@ impl<'h> Agent<'h> {
                 subsidised_list_cost,
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
+                duration_ms,
+                ttft_ms,
             })))
     }
 
@@ -1542,6 +1552,7 @@ mod tests {
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time::sleep;
 
     use super::compaction::{CompactReason, FIELD_CONTINUE};
     use super::testing::{
@@ -1587,6 +1598,8 @@ mod tests {
         "TurnComplete, Done, and the compaction trigger must read one context gauge";
     const NOTICE_BODY: &str = "Background task find auth finished:\n\nok";
     const NOTICE_LINE: &str = "Background agent finished: find auth";
+    const PREFILL_MS: u64 = 200;
+    const GENERATION_MS: u64 = 20;
 
     struct MockInterruptSource {
         commands: Mutex<VecDeque<ExtractedCommand>>,
@@ -4191,6 +4204,53 @@ mod tests {
         drop(agent);
 
         assert!(history.sent_prefix(&model).unwrap().opts.fast);
+    }
+
+    /// Waits, streams its reply, and waits again before it answers.
+    struct StreamingTurn;
+
+    impl Provider for StreamingTurn {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            ptx: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                sleep(Duration::from_millis(PREFILL_MS)).await;
+                let _ = ptx.send(ProviderEvent::TextDelta {
+                    text: RESPONSE_TEXT.into(),
+                });
+                sleep(Duration::from_millis(GENERATION_MS)).await;
+                Ok(text_response(StopReason::EndTurn))
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turn_complete_carries_the_response_timing() {
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, mut event_rx) = make_agent(StreamingTurn, &mut history);
+        agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        let events = drain_events(&mut event_rx);
+        let timing = events
+            .iter()
+            .find_map(|e| match &e.event {
+                AgentEvent::TurnComplete(tc) => Some((tc.duration_ms, tc.ttft_ms)),
+                _ => None,
+            })
+            .expect("TurnComplete fires");
+        assert_eq!(timing, (PREFILL_MS + GENERATION_MS, Some(PREFILL_MS)));
     }
 
     /// `TurnComplete`, `Done` and the auto-compaction trigger all report the

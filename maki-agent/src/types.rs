@@ -1288,6 +1288,12 @@ pub struct TurnCompleteEvent {
     /// The model's context window, so consumers can gauge `context_size`
     /// against the ceiling without resolving the model.
     pub context_window: u32,
+    /// The whole attempt that answered, without retries or backoff.
+    pub duration_ms: u64,
+    /// From the same start to the first event that is not prompt progress,
+    /// `None` when nothing was streamed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
 }
 
 /// What one run spent, itself and everything it spawned.

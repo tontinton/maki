@@ -52,6 +52,11 @@ pub enum HostEvent<'a> {
         /// base64 for every image. The Lua thread builds the table plugins know.
         #[serde(skip)]
         message: &'a Message,
+        usage: &'a TokenUsage,
+        duration_ms: u64,
+        /// Absent when nothing was streamed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ttft_ms: Option<u64>,
         /// Absent when the host does not know the gauge.
         #[serde(skip_serializing_if = "Option::is_none")]
         context_size: Option<u32>,
@@ -221,7 +226,17 @@ impl HostEventKind {
                 &["tool_id", "tool", "is_error", "bytes", "duration_ms"],
             ),
             Self::AutoCompacting => (&[], &["context_size", "context_window"]),
-            Self::TurnComplete => (&[MESSAGE_KEY], &["context_size", "context_window", "id"]),
+            Self::TurnComplete => (
+                &[MESSAGE_KEY],
+                &[
+                    "usage",
+                    "duration_ms",
+                    "ttft_ms",
+                    "context_size",
+                    "context_window",
+                    "id",
+                ],
+            ),
             Self::CompactionDone => (
                 &["summary"],
                 &[
@@ -327,6 +342,9 @@ pub fn host_event_for<'a>(
         }),
         AgentEvent::TurnComplete(e) => Some(HostEvent::TurnComplete {
             message: &e.message,
+            usage: &e.usage,
+            duration_ms: e.duration_ms,
+            ttft_ms: e.ttft_ms,
             context_size: e.context_size,
             context_window: e.context_window,
             id: task_id,
@@ -415,6 +433,9 @@ mod tests {
     const TOOL_COMMAND: &str = "cargo test";
     const TOOL_MILLIS: u64 = 42;
     const PROMPT_INPUT: u64 = 1;
+    const OUTPUT_TOKENS: u64 = 200;
+    const RESPONSE_MS: u64 = 2_000;
+    const TTFT_MS: u64 = 500;
 
     fn prompted() -> RunOrigin {
         RunOrigin::Prompt {
@@ -455,6 +476,8 @@ mod tests {
             subsidised_list_cost: None,
             context_size,
             context_window: 200_000,
+            duration_ms: RESPONSE_MS,
+            ttft_ms: None,
         }))
     }
 
@@ -628,6 +651,9 @@ mod tests {
             },
             HostEventKind::TurnComplete => HostEvent::TurnComplete {
                 message: &SAMPLE_MESSAGE,
+                usage: Box::leak(Box::default()),
+                duration_ms: 0,
+                ttft_ms: Some(0),
                 context_size: Some(0),
                 context_window: 0,
                 id: Some(SAMPLE_TEXT),
@@ -740,6 +766,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn turn_complete_exposes_usage_and_timing() {
+        let event = AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: no_reply(),
+            usage: TokenUsage {
+                output: OUTPUT_TOKENS,
+                ..Default::default()
+            },
+            model: "m".into(),
+            provider: Default::default(),
+            cost: None,
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 200_000,
+            duration_ms: RESPONSE_MS,
+            ttft_ms: Some(TTFT_MS),
+        }));
+        let (name, data) = fired(&event).expect("TurnComplete fires");
+        assert_eq!(name, "TurnComplete");
+        assert_eq!(data["usage"]["output_tokens"], OUTPUT_TOKENS);
+        assert_eq!(data["duration_ms"], RESPONSE_MS);
+        assert_eq!(data["ttft_ms"], TTFT_MS);
+    }
+
+    #[test]
+    fn turn_complete_omits_ttft_when_nothing_was_streamed() {
+        let data = fired(&turn_complete(no_reply(), None))
+            .expect("TurnComplete fires")
+            .1;
+        assert_eq!(data["duration_ms"], RESPONSE_MS);
+        assert!(data.get("ttft_ms").is_none(), "absent, not zero");
     }
 
     #[test]
