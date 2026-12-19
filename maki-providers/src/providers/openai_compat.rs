@@ -318,6 +318,8 @@ impl OpenAiCompatProvider {
             .as_u64()
             .or_else(|| m["max_model_len"].as_u64())
             .or_else(|| m["max_context_length"].as_u64())
+            // NVIDIA Dynamo's frontend.
+            .or_else(|| m["context_window"].as_u64())
             .and_then(|v| u32::try_from(v).ok());
         let max_output_tokens = m["max_tokens"]
             .as_u64()
@@ -928,6 +930,25 @@ data: [DONE]\n\n";
         let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
         assert_eq!(info.context_window, Some(524_288));
         assert_eq!(info.max_output_tokens, Some(65_536));
+    }
+
+    #[test_case("context_length" ; "openrouter")]
+    #[test_case("max_model_len" ; "vllm")]
+    #[test_case("max_context_length" ; "max_context_length")]
+    #[test_case("context_window" ; "dynamo")]
+    fn default_model_parser_reads_each_context_field(field: &str) {
+        let info =
+            OpenAiCompatProvider::default_model_parser(&json!({"id": "m", field: 32_768})).unwrap();
+        assert_eq!(info.context_window, Some(32_768));
+    }
+
+    #[test_case(json!({"id": "m"}) ; "missing")]
+    #[test_case(json!({"id": "m", "context_window": "32768"}) ; "string")]
+    #[test_case(json!({"id": "m", "context_window": -1}) ; "negative")]
+    #[test_case(json!({"id": "m", "context_window": 1_u64 << 32}) ; "above_u32")]
+    fn default_model_parser_unusable_context_stays_none(m: Value) {
+        let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
+        assert_eq!(info.context_window, None);
     }
 
     #[test]
