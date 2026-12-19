@@ -157,11 +157,45 @@ fn resolve_instruction_files(config: &InstructionsConfig, cwd: &Path) -> Vec<Str
     config.resolve_files(&root, &remotes, INSTRUCTION_FILES)
 }
 
+fn display_instruction_path(
+    path: &Path,
+    host_cwd: Option<&Path>,
+    display_cwd: Option<&str>,
+) -> String {
+    let Some((host_cwd, display_cwd)) = host_cwd.zip(display_cwd) else {
+        return path.display().to_string();
+    };
+    let Ok(path) = path.canonicalize() else {
+        return path.display().to_string();
+    };
+    let Ok(host_cwd) = host_cwd.canonicalize() else {
+        return path.display().to_string();
+    };
+    match path.strip_prefix(&host_cwd) {
+        Ok(rest) if rest.as_os_str().is_empty() => display_cwd.to_string(),
+        Ok(rest) => format!("{display_cwd}/{}", rest.to_string_lossy()),
+        Err(_) => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+    }
+}
+
 fn collect_instruction_files(
     cwd: &str,
     global_dir: Option<&Path>,
     loaded: &LoadedInstructions,
     files: &[String],
+) -> Vec<(String, String)> {
+    collect_instruction_files_display(cwd, global_dir, loaded, files, None)
+}
+
+fn collect_instruction_files_display(
+    cwd: &str,
+    global_dir: Option<&Path>,
+    loaded: &LoadedInstructions,
+    files: &[String],
+    display_cwd: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
 
@@ -173,14 +207,13 @@ fn collect_instruction_files(
         ancestor_dirs.into_iter().take(1).collect()
     };
 
+    let host_cwd = Path::new(cwd);
     // Load root instructions first so cwd instructions come last and override on conflicts.
     for dir in project_dirs.into_iter().rev() {
         for filename in files {
             if let Some((canonical, content)) = read_instruction(&dir.join(filename), loaded) {
-                out.push((
-                    format!("Project instructions ({})", canonical.display()),
-                    content,
-                ));
+                let shown = display_instruction_path(&canonical, Some(host_cwd), display_cwd);
+                out.push((format!("Project instructions ({shown})"), content));
                 break;
             }
         }
@@ -188,10 +221,8 @@ fn collect_instruction_files(
         if let Some((canonical, content)) =
             read_instruction(&dir.join(LOCAL_INSTRUCTION_FILE), loaded)
         {
-            out.push((
-                format!("Local instructions ({})", canonical.display()),
-                content,
-            ));
+            let shown = display_instruction_path(&canonical, Some(host_cwd), display_cwd);
+            out.push((format!("Local instructions ({shown})"), content));
         }
     }
 
@@ -210,6 +241,48 @@ fn collect_instruction_files(
 
 pub fn load_instruction_text(cwd: &str, config: &InstructionsConfig) -> String {
     load_instructions(cwd, config).text
+}
+
+pub fn load_instruction_text_display(
+    cwd: &str,
+    config: &InstructionsConfig,
+    display_cwd: Option<&str>,
+) -> String {
+    load_instructions_display(cwd, config, display_cwd).text
+}
+
+pub fn load_instructions_display(
+    cwd: &str,
+    config: &InstructionsConfig,
+    display_cwd: Option<&str>,
+) -> Instructions {
+    let mut instr = load_instructions(cwd, config);
+    if display_cwd.is_some() {
+        instr.text = load_instruction_text_with_global_dir_display(
+            cwd,
+            maki_storage::paths::config_dir().ok().as_deref(),
+            config,
+            display_cwd,
+        );
+    }
+    instr
+}
+
+pub(crate) fn load_instruction_text_with_global_dir_display(
+    cwd: &str,
+    global_dir: Option<&Path>,
+    config: &InstructionsConfig,
+    display_cwd: Option<&str>,
+) -> String {
+    let loaded = LoadedInstructions::new();
+    let names = resolve_instruction_files(config, Path::new(cwd));
+    let files = collect_instruction_files_display(cwd, global_dir, &loaded, &names, display_cwd);
+
+    let mut text = String::new();
+    for (label, content) in files {
+        text.push_str(&format!("\n\n{label}:\n{content}"));
+    }
+    text
 }
 
 pub fn load_instructions(cwd: &str, config: &InstructionsConfig) -> Instructions {

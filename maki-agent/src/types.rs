@@ -24,65 +24,7 @@ pub const NO_FILES_FOUND: &str = "No files found";
 const UNPRICED_UNDER_CAP: &str =
     "maki has no price for this model, so --max-budget-usd does not count its turns";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GrepFileEntry {
-    pub path: String,
-    pub groups: Vec<GrepMatchGroup>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GrepMatchGroup {
-    pub lines: Vec<GrepLine>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GrepLine {
-    pub line_nr: usize,
-    pub text: String,
-    pub is_match: bool,
-    /// `text` lost its end to the line limit and closes with a marker the
-    /// file does not have.
-    #[serde(default)]
-    pub cut: bool,
-}
-
-impl GrepLine {
-    pub fn matched(line_nr: usize, text: impl Into<String>) -> Self {
-        Self {
-            line_nr,
-            text: text.into(),
-            is_match: true,
-            cut: false,
-        }
-    }
-
-    pub fn context(line_nr: usize, text: impl Into<String>) -> Self {
-        Self {
-            line_nr,
-            text: text.into(),
-            is_match: false,
-            cut: false,
-        }
-    }
-}
-
-impl GrepMatchGroup {
-    pub fn single(line_nr: usize, text: impl Into<String>) -> Self {
-        Self {
-            lines: vec![GrepLine::matched(line_nr, text)],
-        }
-    }
-
-    pub fn match_count(&self) -> usize {
-        self.lines.iter().filter(|l| l.is_match).count()
-    }
-}
-
-impl GrepFileEntry {
-    pub fn match_count(&self) -> usize {
-        self.groups.iter().map(|g| g.match_count()).sum()
-    }
-}
+pub use maki_fs::grep::{GrepFileEntry, GrepLine, GrepMatchGroup};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoItem {
