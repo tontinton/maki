@@ -311,11 +311,33 @@ local COMPLEX_TYPES = {
   arithmetic_expansion = true,
 }
 
--- tree-sitter-bash leaves some substitutions as plain text: an indented line
--- in a heredoc body, and a backtick or `<(` inside `${...}`. Bash still runs
--- them, so for these two nodes we look at the text too. A false hit only
--- means one more prompt.
-local function has_text(text, needles)
+-- The tree and bash do not always agree: some substitutions stay plain text in
+-- the tree, and some tokens swallow the command that follows them. So we also
+-- read the source text and only trust the few places bash never expands. A
+-- false hit is one more prompt.
+local SUBSTITUTION_MARKERS = { "$(", "`", "<(", ">(" }
+
+-- Bash glues the next line onto a `$` and ends the command at a CRLF. The tree
+-- does neither.
+local MISREAD_LINE_BREAKS = { "$\\\n", "\\\r\n" }
+
+-- Not all of their text has a child node.
+local PARTIAL_TEXT_TYPES = { string = true, heredoc_body = true, expansion = true }
+
+local PATTERN_TYPES = { regex = true, extglob_pattern = true }
+local QUOTE_PATTERN = "['\"]"
+
+-- Bash can end `${...}` at an earlier `}` than the tree and reads `'` inside
+-- `"${...}"` as plain text, so no quotes and nothing that starts a command.
+local PLAIN_EXPANSION_PATTERN = "^[^;&|<>()`'\n]*}$"
+
+-- `E`, `'E'`, `"E"` or `\E`, then the rest of the heredoc.
+local HEREDOC_PATTERN = "^%d*<<(%-?)[ \t]*(['\"\\]?)([%w_]+)(['\"]?)([ \t\n].*)$"
+
+-- What runs next to the heredoc, and may bring a second one.
+local HEREDOC_CHAIN_TYPES = { pipeline = true, ["&&"] = true, ["||"] = true }
+
+local function contains_any(text, needles)
   for _, needle in ipairs(needles) do
     if text:find(needle, 1, true) then
       return true
@@ -324,21 +346,72 @@ local function has_text(text, needles)
   return false
 end
 
-local HEREDOC_SUBSTITUTIONS = { "$(", "`" }
-local EXPANSION_SUBSTITUTIONS = { "$(", "`", "<(", ">(" }
+-- Left to right in pairs, so the backtick in `\\` + backtick stays live.
+local function strip_escapes(text)
+  return (text:gsub("\\(.)", function(char)
+    return char == "\n" and "" or " "
+  end))
+end
+
+-- `#` starts a comment only after a real blank, not in `\ #` or a joined line.
+local function is_comment_misread(node, source)
+  local _, _, start_byte = node:start()
+  return not ("\n\n" .. source:sub(start_byte - 1, start_byte)):find("[^\\][ \t\n]$")
+end
+
+-- Bash ends a heredoc at the first line that is only the delimiter. The tree
+-- also takes a line that starts with it, and reads `E>f` as one delimiter.
+local function is_heredoc_misread(node, source)
+  for child in node:iter_children() do
+    if HEREDOC_CHAIN_TYPES[child:type()] then
+      return true
+    end
+  end
+  local _, _, start_byte = node:start()
+  local _, _, end_byte = node:end_()
+  local text = (source .. "\n"):sub(start_byte + 1, end_byte + 1)
+  local dash, open, delimiter, close, body = text:match(HEREDOC_PATTERN)
+  if not delimiter or close ~= (open == "\\" and "" or open) then
+    return true
+  end
+  if open == "" then
+    body = strip_escapes(body)
+  end
+  local indent = dash == "-" and "\t*" or ""
+  local _, stop = body:find("\n" .. indent .. delimiter .. "\n")
+  return stop ~= #body
+end
 
 -- `<<'E'`, `<<"E"` and `<<\E` turn off expansion, so the body is only text.
-local function heredoc_expands(body, source)
-  local redirect = body:parent()
+local function is_quoted_heredoc_body(node, source)
+  if node:type() ~= "heredoc_body" then
+    return false
+  end
+  local redirect = node:parent()
   if not redirect then
-    return true
+    return false
   end
   for child in redirect:iter_children() do
     if child:type() == "heredoc_start" then
-      return not maki.treesitter.get_node_text(child, source):find("['\"\\]")
+      return maki.treesitter.get_node_text(child, source):find("['\"\\]") ~= nil
     end
   end
-  return true
+  return false
+end
+
+local function is_text_misread(node, kind, source)
+  local text = maki.treesitter.get_node_text(node, source)
+  if kind == "ansi_c_string" then
+    return text:find("'", 3, true) ~= #text
+  end
+  text = strip_escapes(text)
+  if kind == "expansion" then
+    return not text:find(PLAIN_EXPANSION_PATTERN)
+  end
+  if PATTERN_TYPES[kind] and (node:parent():type() == "command" or text:find(QUOTE_PATTERN)) then
+    return true
+  end
+  return contains_any(text, SUBSTITUTION_MARKERS)
 end
 
 local function is_complex(node, source)
@@ -346,17 +419,17 @@ local function is_complex(node, source)
   if COMPLEX_TYPES[kind] then
     return true
   end
-  if kind == "heredoc_body" then
-    if
-      heredoc_expands(node, source)
-      and has_text(maki.treesitter.get_node_text(node, source), HEREDOC_SUBSTITUTIONS)
-    then
-      return true
-    end
-  elseif kind == "expansion" then
-    if has_text(maki.treesitter.get_node_text(node, source), EXPANSION_SUBSTITUTIONS) then
-      return true
-    end
+  if kind == "raw_string" or is_quoted_heredoc_body(node, source) then
+    return false
+  end
+  if kind == "comment" then
+    return is_comment_misread(node, source)
+  end
+  if kind == "heredoc_redirect" and is_heredoc_misread(node, source) then
+    return true
+  end
+  if (node:child_count() == 0 or PARTIAL_TEXT_TYPES[kind]) and is_text_misread(node, kind, source) then
+    return true
   end
   for child in node:iter_children() do
     if is_complex(child, source) then
@@ -640,7 +713,7 @@ maki.api.register_tool({
     end
 
     local root = parser:parse()[1]:root()
-    if root:has_error() or is_complex(root, command) then
+    if root:has_error() or contains_any(command, MISREAD_LINE_BREAKS) or is_complex(root, command) then
       return { scopes = { command }, force_prompt = true }
     end
 
