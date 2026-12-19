@@ -400,7 +400,7 @@ fn resolve_base_url() -> Result<String, AgentError> {
     {
         return Ok(trim_slash(url));
     }
-    Err(AgentError::Config {
+    Err(AgentError::NotConfigured {
         message: format!("{HOST_ENV} not set"),
     })
 }

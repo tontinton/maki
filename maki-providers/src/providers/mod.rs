@@ -644,7 +644,7 @@ pub struct KeyPool {
 
 impl KeyPool {
     pub fn from_env(env_var: &str) -> Result<Self, AgentError> {
-        let raw = std::env::var(env_var).map_err(|_| AgentError::Config {
+        let raw = std::env::var(env_var).map_err(|_| AgentError::NotConfigured {
             message: format!("{env_var} not set"),
         })?;
         let keys: Vec<String> = raw
@@ -653,7 +653,7 @@ impl KeyPool {
             .filter(|s| !s.is_empty())
             .collect();
         if keys.is_empty() {
-            return Err(AgentError::Config {
+            return Err(AgentError::NotConfigured {
                 message: format!("{env_var} is empty"),
             });
         }
@@ -676,7 +676,7 @@ impl KeyPool {
             debug!(slug, "resolved API key from providers.toml");
             return Ok(Self::from_keys(vec![key]));
         }
-        Err(AgentError::Config {
+        Err(AgentError::NotConfigured {
             message: format!(
                 "{env_var} not set and no saved credentials for '{slug}': run `maki auth login {slug}`"
             ),
@@ -1222,10 +1222,12 @@ mod tests {
     fn resolve_returns_error_when_nothing_found() {
         let slug = format!("test_resolve_none_{}", fastrand::u32(..));
         let env_var = format!("MAKI_TEST_KEY_NONE_{}", fastrand::u32(..));
-        let result = KeyPool::resolve(&slug, &env_var);
-        assert!(result.is_err());
-        let msg = format!("{result:?}");
-        assert!(msg.contains(&env_var) || msg.contains(&slug));
+        match KeyPool::resolve(&slug, &env_var) {
+            Err(AgentError::NotConfigured { message }) => {
+                assert!(message.contains(&env_var) || message.contains(&slug));
+            }
+            other => panic!("expected NotConfigured error, got {:?}", other.err()),
+        }
     }
 
     const TEST_SLUG: &str = "gateway";

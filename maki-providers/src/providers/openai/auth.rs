@@ -311,7 +311,7 @@ pub fn resolve(dir: &StateDir) -> Result<(ResolvedAuth, Option<OAuthTokens>), Ag
         return Ok((ResolvedAuth::bearer(PROVIDER, &creds.api_key)?, None));
     }
 
-    Err(AgentError::Config {
+    Err(AgentError::NotConfigured {
         message: "not authenticated, run `maki auth login openai` or set OPENAI_API_KEY".into(),
     })
 }

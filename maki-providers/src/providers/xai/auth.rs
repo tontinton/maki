@@ -216,7 +216,7 @@ pub fn resolve(dir: &StateDir) -> Result<(ResolvedAuth, Option<OAuthTokens>), Ag
         return Ok((ResolvedAuth::bearer(PROVIDER, pool.current())?, None));
     }
 
-    Err(AgentError::Config {
+    Err(AgentError::NotConfigured {
         message: NOT_AUTHENTICATED.into(),
     })
 }

@@ -275,13 +275,21 @@ pub fn available_model_specs(policy: &ModelPolicy) -> Vec<String> {
 /// The registry providers whose credentials resolve right now. Each build
 /// reads credential files and `providers.toml`, so this belongs on the
 /// blocking pool, all of it in one job.
+///
+/// A provider nobody signed into is the common case, so its missing
+/// credentials are debug news; anything else fails at warn, with the reason.
 pub(crate) fn build_registry() -> Vec<(&'static ProviderSpec, Box<dyn Provider>)> {
     let timeouts = Timeouts::default();
     ProviderRegistry::all()
         .into_iter()
         .filter_map(|spec| {
             provider_for_slug(spec.slug, timeouts)
-                .inspect_err(|_| warn!(provider = spec.slug, "failed to create provider, skipping"))
+                .inspect_err(|e| match e {
+                    AgentError::NotConfigured { .. } => {
+                        debug!(provider = spec.slug, error = %e, "no credentials, skipping")
+                    }
+                    _ => warn!(provider = spec.slug, error = %e, "failed to create provider, skipping"),
+                })
                 .ok()
                 .map(|provider| (spec, provider))
         })
