@@ -12,6 +12,7 @@ use crate::event::{
 };
 use crate::ids::{AskId, MessageId, RunId, SessionId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
+use crate::ui::{Hint, Keymap, Segment};
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
 /// `SessionView::apply` took `event`, so `view` holds the state the event
@@ -22,7 +23,8 @@ pub trait Encoder {
 
 /// Session state as `fold(events)`. `apply` reads no clock, does no I/O and
 /// mints no ids, so folding a prefix, or a replay from a resume point, gives
-/// the view staying connected gives.
+/// the view staying connected gives. It skips `SessionEvent::Ui`, which is
+/// one stream's delivery and no state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionView {
     /// Its `totals` are the session's spend, subagents included.
@@ -40,6 +42,9 @@ pub struct SessionView {
     pub plan: Vec<PlanEntry>,
     pub config: Option<SessionConfig>,
     pub commands: Vec<CommandInfo>,
+    pub keymaps: Vec<Keymap>,
+    pub hints: Vec<Hint>,
+    pub segments: Vec<Segment>,
     pub title: Option<String>,
     pub draft: String,
     pub mcp: Vec<McpServer>,
@@ -231,6 +236,11 @@ impl SessionView {
             SessionEvent::Plan { entries } => self.plan.clone_from(entries),
             SessionEvent::Config { config } => self.config = Some(config.clone()),
             SessionEvent::Commands { commands } => self.commands.clone_from(commands),
+            SessionEvent::Keymaps { keymaps } => self.keymaps.clone_from(keymaps),
+            SessionEvent::Hints { hints, segments } => {
+                self.hints.clone_from(hints);
+                self.segments.clone_from(segments);
+            }
             SessionEvent::Title { title } => self.title = Some(title.clone()),
             SessionEvent::Draft { text } => self.draft.clone_from(text),
             SessionEvent::Mcp { servers } => self.mcp.clone_from(servers),

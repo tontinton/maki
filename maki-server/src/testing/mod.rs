@@ -1,10 +1,12 @@
 //! The `SessionApi` contract as a suite any host runs, and what it runs on:
-//! a scripted model, tools that ask, and a [`LocalHost`] built from them.
-//! WP11 runs the same [`Case`]s against `RemoteHost`.
+//! a scripted model, tools that ask, a scripted plugin's UI, and a
+//! [`LocalHost`] built from them. WP11 runs the same [`Case`]s against
+//! `RemoteHost`.
 
 mod provider;
 mod suite;
 mod tools;
+mod ui;
 
 use std::sync::Arc;
 
@@ -27,8 +29,8 @@ use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequ
 pub const EXCLUDED_MODEL: &str = "scripted/excluded-model";
 const INVALID_POLICY: &str = "the scripted model policy compiles";
 
-/// A host whose sessions run on `provider` and the suite's tools, keeping
-/// their files in `storage`.
+/// A host whose sessions run on `provider`, the suite's tools and its
+/// scripted plugin UI, keeping their files in `storage`.
 pub fn local_host(
     provider: ScriptedProvider,
     storage: StateDir,
@@ -36,6 +38,7 @@ pub fn local_host(
 ) -> LocalHost {
     LocalHost::new(HostParams {
         settings,
+        plugin_ui: Some(ui::plugin_ui()),
         ..HostParams::new(Arc::new(ScriptedStack::new(provider)), storage)
     })
 }

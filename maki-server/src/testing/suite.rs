@@ -21,8 +21,8 @@ use maki_protocol::{
     OpenSession, Origin, PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode,
     QueueItemId, RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi,
     SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCall, ToolStatus, UiSupport,
-    feature,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCall, ToolStatus, UiEvent,
+    UiRequest, UiSupport, WinId, feature,
 };
 use maki_providers::Role;
 use maki_storage::id::MakiId;
@@ -33,6 +33,9 @@ use super::provider::Turn;
 use super::tools::{
     ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, NO_ANSWER, SUBAGENT_CALL,
     TARGET_FIELD,
+};
+use super::ui::{
+    BIND_KEY, BROADCAST_KEY, CALL_KEY, FLASH_KEY, FLOAT_KEY, REFUSED, hint, keymap, plugin_command,
 };
 use crate::host::HostSettings;
 
@@ -88,6 +91,14 @@ const NO_CONFIG: &str = "a session announces its config";
 const NOT_EXPANDED: &str = "the host expands the command before the model reads it";
 const NOT_ONE_END: &str = "each queued item ends with exactly one terminal fact";
 const SPEND_HIDDEN: &str = "a resumed session shows what it spent before from the first event";
+const NOT_ITS_AUDIENCE: &str = "plugin ui reaches only the clients it is for";
+const CALL_PARKED: &str = "a call no attached client can answer is refused at once";
+const UI_LOGGED: &str = "plugin ui is never logged, so no catch-up holds it";
+const LISTS_LOST: &str = "the plugins' lists come back with the prefix";
+const REPLAYED: &str = "attend changes the subscription without a replay";
+const NOT_REANNOUNCED: &str = "clients announces the sender's new attendance";
+/// Any window: the scripted plugin only closes it.
+const WINDOW: WinId = WinId(0);
 /// Long on the scripted model's clock, which the paused runtime skips.
 const DENY_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Small, so a subscriber that stops reading overflows in a few commands.
@@ -121,6 +132,10 @@ pub enum Case {
     ModelPolicyIsEnforced,
     SlashCommandsExpandOnTheHost,
     EveryItemEndsOnce,
+    UiGoesToItsAudience,
+    PluginListsSurviveAReconnect,
+    AttendReroutesAPendingAsk,
+    RebindAppliesItsAttendance,
 }
 
 impl Case {
@@ -142,7 +157,9 @@ impl Case {
             | Self::SlowSubscriberResumes
             | Self::ProposedIdIsKept
             | Self::StartConfigApplies
-            | Self::ModelPolicyIsEnforced => Vec::new(),
+            | Self::ModelPolicyIsEnforced
+            | Self::UiGoesToItsAudience
+            | Self::PluginListsSurviveAReconnect => Vec::new(),
             Self::ResumeRunsWhereTheClientIs => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::SlashCommandsExpandOnTheHost => vec![Turn::Text(REPLY), Turn::Text(SUMMARY)],
             Self::EveryItemEndsOnce => vec![Turn::Stall(THINKING)],
@@ -152,7 +169,9 @@ impl Case {
             | Self::UnrenderedAskWaits
             | Self::UnattendedAskDeniedAfter
             | Self::DroppedStreamRebinds
-            | Self::ResumeFromEverySeq => guarded_then_reply(GUARDED_CALL).into(),
+            | Self::ResumeFromEverySeq
+            | Self::AttendReroutesAPendingAsk
+            | Self::RebindAppliesItsAttendance => guarded_then_reply(GUARDED_CALL).into(),
             Self::AutoAllowAnswersOnlyItsOwnRuns => guarded_then_reply(GUARDED_CALL)
                 .into_iter()
                 .chain(guarded_then_reply(SECOND_GUARDED_CALL))
@@ -218,6 +237,12 @@ impl Case {
                 slash_commands_expand_on_the_host(api, cwd).await;
             }
             Self::EveryItemEndsOnce => every_item_ends_once(api, cwd).await,
+            Self::UiGoesToItsAudience => ui_goes_to_its_audience(api, cwd).await,
+            Self::PluginListsSurviveAReconnect => {
+                plugin_lists_survive_a_reconnect(api, cwd).await;
+            }
+            Self::AttendReroutesAPendingAsk => attend_reroutes_a_pending_ask(api, cwd).await,
+            Self::RebindAppliesItsAttendance => rebind_applies_its_attendance(api, cwd).await,
         }
     }
 }
@@ -328,11 +353,17 @@ impl Watch {
         (self.id, resume, self.view)
     }
 
+    /// A `Ui` delivery is never logged and shares the `seq` of the logged
+    /// event before it.
     async fn find<T>(&mut self, pick: impl Fn(&Sequenced) -> Option<T>) -> T {
         loop {
             let event = self.events.next().await.expect(STREAM_ENDED);
             if let Some(last) = self.seen.last() {
-                assert!(event.seq > last.seq, "{SEQ_NOT_INCREASING}: {event:?}");
+                let delivered = matches!(event.event, SessionEvent::Ui { .. });
+                assert!(
+                    event.seq > last.seq || (delivered && event.seq == last.seq),
+                    "{SEQ_NOT_INCREASING}: {event:?}"
+                );
             }
             self.view.apply(&event);
             let picked = pick(&event);
@@ -383,6 +414,22 @@ impl Watch {
             _ => None,
         })
         .await
+    }
+
+    /// The next plugin UI delivered to this stream.
+    async fn ui(&mut self) -> UiRequest {
+        self.find(|event| match &event.event {
+            SessionEvent::Ui { request } => Some(request.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Whether this subscription read anything but its own catch-up again.
+    fn replayed(&self) -> bool {
+        self.seen
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::ReplayComplete))
     }
 
     /// Reads to the end of the stream.
@@ -524,6 +571,26 @@ fn prompt_text(text: &str) -> Command {
 fn queued(key: &str) -> CommandAck {
     CommandAck::Queued {
         item: QueueItemId(key.into()),
+    }
+}
+
+fn press(key: &str) -> Command {
+    Command::Ui {
+        event: UiEvent::Key {
+            win: WINDOW,
+            key: key.into(),
+        },
+    }
+}
+
+fn flash(text: &str) -> UiRequest {
+    UiRequest::Flash { text: text.into() }
+}
+
+fn attend(attendance: Attendance) -> Command {
+    Command::Attend {
+        attendance,
+        asks: permissions(),
     }
 }
 
@@ -1478,4 +1545,142 @@ fn terminal_facts(events: &[Sequenced]) -> HashMap<QueueItemId, Vec<Option<DropR
         }
     }
     ends
+}
+
+/// Plugin UI reaches the streams it is for (decision 23). UI a client
+/// caused goes to it alone, and UI nobody caused to every subscriber that
+/// renders its kind. A call no attached client can answer is refused at
+/// once. None of it is logged, so a later catch-up holds none. Each stream
+/// keeps the order requests were made in, so a client's next request being
+/// a later one proves it missed the earlier.
+async fn ui_goes_to_its_audience(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let draws_floats = Subscriber {
+        ui: UiSupport {
+            floats: true,
+            calls: false,
+        },
+        ..interactive()
+    };
+    let mut drawing = Watch::attach(api, &session, draws_floats).await;
+    let mut plain = Watch::attach(api, &session, interactive()).await;
+
+    for (sent, pressed) in [
+        (FIRST, FLASH_KEY),
+        (SECOND, FLOAT_KEY),
+        (THIRD, BROADCAST_KEY),
+    ] {
+        api.send(&drawing.id, key(sent), press(pressed))
+            .await
+            .expect(SEND_FAILED);
+    }
+    assert_eq!(drawing.ui().await, flash(FLASH_KEY));
+    assert_eq!(drawing.ui().await, UiRequest::FloatClose { win: WINDOW });
+    assert_eq!(drawing.ui().await, flash(BROADCAST_KEY));
+    assert_eq!(plain.ui().await, flash(BROADCAST_KEY), "{NOT_ITS_AUDIENCE}");
+
+    api.send(&plain.id, key(FOURTH), press(CALL_KEY))
+        .await
+        .expect(SEND_FAILED);
+    assert_eq!(plain.ui().await, flash(REFUSED), "{CALL_PARKED}");
+
+    let later = Watch::attach(api, &session, interactive()).await;
+    assert!(
+        !later
+            .caught_up
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::Ui { .. })),
+        "{UI_LOGGED}"
+    );
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// The plugins' keymaps, hints and commands are session state, so a client
+/// that comes back with no resume point folds them from the prefix.
+async fn plugin_lists_survive_a_reconnect(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), press(BIND_KEY))
+        .await
+        .expect(SEND_FAILED);
+    watch
+        .find(|event| match &event.event {
+            SessionEvent::Commands { commands } if commands.contains(&plugin_command()) => Some(()),
+            _ => None,
+        })
+        .await;
+    let (subscription, _, before) = watch.drop_stream();
+
+    let request = subscribe_request(&session, interactive(), None, Some(subscription));
+    let back = Watch::subscribe(api, request, SessionView::default()).await;
+    assert_eq!(back.view.keymaps, [keymap()], "{LISTS_LOST}");
+    assert_eq!(back.view.hints, [hint()], "{LISTS_LOST}");
+    assert_eq!(back.view.commands, before.commands, "{LISTS_LOST}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// `Attend` changes the sender's own subscription on its live stream: its
+/// pending ask goes unattended at once, and turning `AutoAllow` allows it
+/// once in its name (decision 5). Nothing replays.
+async fn attend_reroutes_a_pending_ask(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    let me = watch.id.clone();
+    api.send(&me, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (_, id, _) = watch.ask().await;
+    assert!(!needs_input(api, &session).await);
+
+    api.send(&me, key(SECOND), attend(Attendance::Unattended))
+        .await
+        .expect(SEND_FAILED);
+    let announced = watch
+        .find(|event| match &event.event {
+            SessionEvent::Clients { clients } if event.by.as_ref() == Some(&me) => clients
+                .iter()
+                .find(|client| client.subscription == me)
+                .map(|client| client.subscriber.attendance.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(announced, Attendance::Unattended, "{NOT_REANNOUNCED}");
+    assert!(needs_input(api, &session).await);
+
+    api.send(&me, key(THIRD), attend(Attendance::AutoAllow))
+        .await
+        .expect(SEND_FAILED);
+    assert_eq!(
+        watch.resolved(&id).await,
+        (AskResolver::Answered, Some(me.clone()))
+    );
+    watch.run_ended().await;
+    assert_eq!(watch.call(GUARDED_CALL).status, ToolStatus::Done);
+    assert!(!watch.replayed(), "{REPLAYED}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// A rebind applies its subscriber as `Attend` does, so a client that
+/// comes back as `AutoAllow` gets its pending permission allowed once in
+/// its name rather than leaving its own run waiting (decision 5).
+async fn rebind_applies_its_attendance(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (_, id, _) = watch.ask().await;
+    let (me, resume, view) = watch.drop_stream();
+
+    let auto_allow = subscriber(Attendance::AutoAllow, permissions());
+    let request = subscribe_request(&session, auto_allow, Some(resume), Some(me.clone()));
+    let mut back = Watch::subscribe(api, request, view).await;
+    assert_eq!(back.resolved(&id).await, (AskResolver::Answered, Some(me)));
+    back.run_ended().await;
+    assert_eq!(back.call(GUARDED_CALL).status, ToolStatus::Done);
+
+    api.close(session).await.expect(CLOSE_FAILED);
 }

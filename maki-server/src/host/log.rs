@@ -4,7 +4,8 @@
 //! The log keeps the newest events of its epoch, within the host's
 //! retention budget, so a resume inside that tail replays a slice of it.
 //! An older resume, and history from before the epoch, reach a subscriber
-//! through the prefix the fold builds (decision 21).
+//! through the prefix the fold builds (decision 21). Plugin UI goes to the
+//! streams it is for beside the log, never into it (decision 23).
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -19,7 +20,7 @@ use futures::Stream;
 use maki_protocol::{
     Ask, AttachedClient, ContextFill, EndReason, LogEpoch, Origin, ResumePoint, Seq, Sequenced,
     SessionEvent, SessionTotals, SessionView, Subscriber, Subscription, SubscriptionId, ThreadView,
-    ToolBodyPatch,
+    ToolBodyPatch, UiRequest,
 };
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tokio::time::Instant;
@@ -143,15 +144,51 @@ impl EventLog {
             event,
         });
         self.view.apply(&sequenced);
+        self.feed(&sequenced, reserve, |_| true);
+        self.retain(sequenced);
+    }
+
+    /// Plugin UI for `to`'s stream, or every stream with `None`, if its
+    /// subscriber renders that kind. Never logged: only the streams
+    /// attached now get it, under the head's `seq`. `false` when no stream
+    /// took it.
+    pub(super) fn deliver(&mut self, to: Option<&SubscriptionId>, request: UiRequest) -> bool {
+        let delivery = Arc::new(Sequenced {
+            seq: self.head,
+            origin: None,
+            by: None,
+            event: SessionEvent::Ui { request },
+        });
+        let SessionEvent::Ui { request } = &delivery.event else {
+            return false;
+        };
+        self.feed(&delivery, END_SLOT, |client| {
+            to.is_none_or(|to| *to == client.id) && client.subscriber.ui.renders(request)
+        }) > 0
+    }
+
+    /// Hands `event` to the live streams `reaches` picks, and counts those
+    /// that took it. A stream that would keep fewer than `reserve` free
+    /// slots is dropped instead.
+    fn feed(
+        &mut self,
+        event: &Arc<Sequenced>,
+        reserve: usize,
+        reaches: impl Fn(&Client) -> bool,
+    ) -> usize {
         let until = grace_end(self.rebind_grace);
-        for client in &mut self.clients {
-            if let Link::Live(feed) = &client.link
-                && (feed.capacity() <= reserve || feed.try_send(Arc::clone(&sequenced)).is_err())
-            {
+        let mut took = 0;
+        for client in self.clients.iter_mut().filter(|client| reaches(client)) {
+            let Link::Live(feed) = &client.link else {
+                continue;
+            };
+            if feed.capacity() > reserve && feed.try_send(Arc::clone(event)).is_ok() {
+                took += 1;
+            } else {
                 client.link = Link::Dropped { until };
             }
         }
-        self.retain(sequenced);
+        took
     }
 
     /// Drops the oldest events past either budget.
@@ -195,7 +232,8 @@ impl EventLog {
     /// Catch-up first: the logged events after a resume point of this
     /// epoch, or else the prefix the fold builds (decision 21), then
     /// `ReplayComplete`. A rebind of a subscription in `Clients` takes it
-    /// over and ends the stream it had. Any other subscribe gets a fresh id.
+    /// over, ends the stream it had and applies its `subscriber` as an
+    /// `Attend` does. Any other subscribe gets a fresh id.
     pub(super) fn attach(
         &mut self,
         subscriber: Subscriber,
@@ -217,14 +255,14 @@ impl EventLog {
         self.streams += 1;
         let stream = self.streams;
         let rebound = rebind.and_then(|id| self.clients.iter().position(|client| client.id == id));
-        let (id, changed) = match rebound {
+        let id = match rebound {
             Some(index) => {
                 let client = &mut self.clients[index];
-                let changed = client.subscriber != subscriber;
-                client.subscriber = subscriber;
                 client.stream = stream;
                 client.link = Link::Live(feed);
-                (client.id.clone(), changed)
+                let id = client.id.clone();
+                self.resubscribe(&id, subscriber);
+                id
             }
             None => {
                 let id = SubscriptionId(mint());
@@ -234,12 +272,10 @@ impl EventLog {
                     stream,
                     link: Link::Live(feed),
                 });
-                (id, true)
+                self.publish_clients(&id);
+                id
             }
         };
-        if changed {
-            self.publish_clients(&id);
-        }
         Subscription {
             id: id.clone(),
             epoch: self.epoch.clone(),
@@ -265,6 +301,24 @@ impl EventLog {
         }
         self.publish_clients(subscription);
         true
+    }
+
+    /// The one way a subscription's `Subscriber` changes, by a rebind or
+    /// `Attend`. `Clients` announces a change, caused by the subscription
+    /// itself.
+    pub(super) fn resubscribe(&mut self, subscription: &SubscriptionId, subscriber: Subscriber) {
+        let Some(client) = self
+            .clients
+            .iter_mut()
+            .find(|client| client.id == *subscription)
+        else {
+            return;
+        };
+        if client.subscriber == subscriber {
+            return;
+        }
+        client.subscriber = subscriber;
+        self.publish_clients(subscription);
     }
 
     /// Starts the grace of a subscription whose current stream was dropped.
@@ -429,6 +483,16 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     prefix.replace(&view.commands, |commands| SessionEvent::Commands {
         commands,
     });
+    prefix.replace(&view.keymaps, |keymaps| SessionEvent::Keymaps { keymaps });
+    if !view.hints.is_empty() || !view.segments.is_empty() {
+        prefix.push(
+            None,
+            SessionEvent::Hints {
+                hints: view.hints.clone(),
+                segments: view.segments.clone(),
+            },
+        );
+    }
     prefix.replace(&view.mcp, |servers| SessionEvent::Mcp { servers });
     prefix.replace(&view.plan, |entries| SessionEvent::Plan { entries });
     prefix.replace(&view.queue, |items| SessionEvent::Queue { items });

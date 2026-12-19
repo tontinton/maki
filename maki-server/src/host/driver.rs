@@ -17,12 +17,12 @@ use maki_agent::{
     SessionEndReason, SubagentInfo,
 };
 use maki_protocol::{
-    ApiError, Ask, AskId, AskResolver, Attendance, CancelTarget, ClientKind, Command, CommandAck,
-    CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DropReason, EndReason,
-    ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
-    QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig,
-    SessionEvent, SessionId, SessionTotals, Subscriber, Subscription, SubscriptionId, ToolCallId,
-    ToolInfo, feature,
+    ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, CancelTarget, ClientKind, Command,
+    CommandAck, CommandInfo, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide,
+    DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers,
+    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
+    SessionConfig, SessionEvent, SessionId, SessionTotals, Subscriber, Subscription,
+    SubscriptionId, ToolCallId, ToolInfo, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message};
@@ -33,6 +33,7 @@ use tokio::time::{self, sleep_until};
 
 use super::acks::{Acks, digest};
 use super::log::{EventLog, Gone};
+use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, Registration, Request, agent_mode, ended, internal, mint,
     not_subscribed, rejected, unknown, unsupported, with_plan_file,
@@ -76,6 +77,7 @@ pub(super) struct Opening {
     pub(super) settings: HostSettings,
     /// Hears of asks nobody attends.
     pub(super) lua: Option<LuaHost>,
+    pub(super) plugin_ui: Option<PluginUi>,
 }
 
 /// What a stored session spent before this open, as it recorded it.
@@ -147,6 +149,7 @@ pub(super) struct Driver {
     /// Streams their readers dropped, which start a rebind grace.
     gone: UnboundedReceiver<Gone>,
     lua: Option<LuaHost>,
+    plugin_ui: Option<PluginUi>,
     projection: Projection<fn() -> String>,
     lifecycle: Lifecycle,
     events: RuntimeEvents,
@@ -213,6 +216,7 @@ impl Driver {
             project_answers,
             settings,
             lua,
+            plugin_ui,
         } = opening;
         let (gone_tx, gone) = unbounded_channel();
         let mut log = EventLog::new(&settings, gone_tx);
@@ -232,14 +236,9 @@ impl Driver {
             context_window: None,
         };
         log.publish(None, None, SessionEvent::Config { config });
-        let commands_now = commands.list().0;
-        log.publish(
-            None,
-            None,
-            SessionEvent::Commands {
-                commands: commands_now,
-            },
-        );
+        let plugin_commands = lists_of(plugin_ui.as_ref()).commands;
+        let offered = catalog(commands.list().0, &plugin_commands);
+        log.publish(None, None, SessionEvent::Commands { commands: offered });
         let messages: Vec<CommittedMessage> = history
             .into_iter()
             .map(|message| CommittedMessage {
@@ -285,13 +284,14 @@ impl Driver {
             }
             None => (SessionTotals::default(), None),
         };
-        Self {
+        let mut driver = Self {
             session,
             cwd,
             home: paths::home(),
             log,
             gone,
             lua,
+            plugin_ui,
             projection: Projection::new(mint as fn() -> String, settled.clone()),
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
             canceller: runtime.canceller(),
@@ -315,7 +315,9 @@ impl Driver {
             input_ended: false,
             end_reason: None,
             closers: Vec::new(),
-        }
+        };
+        driver.publish_plugin_lists();
+        driver
     }
 
     /// The select is biased, and its order is the point. The agent's events
@@ -487,11 +489,46 @@ impl Driver {
 
     /// Each change replaces the whole list, so an unchanged one says nothing.
     fn publish_commands(&mut self) {
-        let (commands, _) = self.commands.list();
+        let plugin_commands = lists_of(self.plugin_ui.as_ref()).commands;
+        self.publish_catalog(&plugin_commands);
+    }
+
+    fn publish_catalog(&mut self, plugin_commands: &[CommandInfo]) {
+        let commands = catalog(self.commands.list().0, plugin_commands);
         if commands != self.log.view.commands {
             self.log
                 .publish(None, None, SessionEvent::Commands { commands });
         }
+    }
+
+    /// The plugins' lists as this session shows them, each published only
+    /// when it changed. Hints another session owns stay out.
+    fn publish_plugin_lists(&mut self) {
+        let PluginLists {
+            keymaps,
+            hints,
+            segments,
+            commands,
+        } = lists_of(self.plugin_ui.as_ref());
+        if keymaps != self.log.view.keymaps {
+            self.log
+                .publish(None, None, SessionEvent::Keymaps { keymaps });
+        }
+        let session = &self.session;
+        let shown = |owner: &Option<SessionId>| owner.as_ref().is_none_or(|owner| owner == session);
+        let hints: Vec<_> = hints
+            .into_iter()
+            .filter(|hint| shown(&hint.session))
+            .collect();
+        let segments: Vec<_> = segments
+            .into_iter()
+            .filter(|segment| shown(&segment.session))
+            .collect();
+        if hints != self.log.view.hints || segments != self.log.view.segments {
+            self.log
+                .publish(None, None, SessionEvent::Hints { hints, segments });
+        }
+        self.publish_catalog(&commands);
     }
 
     /// The carried spend's cost came in, so the root's totals grow by it, on
@@ -749,6 +786,14 @@ impl Driver {
             Request::Cut { at, reply } => {
                 let _ = reply.send(self.cut(&at));
             }
+            Request::Ui { to, request, call } => {
+                if self.log.deliver(to.as_ref(), *request)
+                    && let Some(call) = call
+                {
+                    call.delivered();
+                }
+            }
+            Request::PluginLists => self.publish_plugin_lists(),
         }
     }
 
@@ -766,7 +811,7 @@ impl Driver {
         let subscription = self.log.attach(subscriber, resume, rebind);
         self.registration
             .subscribed(&self.session, &subscription.id);
-        self.reattend();
+        self.follow_attendance(&subscription.id);
         subscription
     }
 
@@ -808,6 +853,52 @@ impl Driver {
         }
     }
 
+    /// The sender's own subscription attends as `attendance` and `asks` say
+    /// from now on (decision 5), on the path a rebind takes too.
+    fn attend(
+        &mut self,
+        by: &SubscriptionId,
+        attendance: Attendance,
+        asks: AskKinds,
+    ) -> Result<CommandAck, ApiError> {
+        if let Attendance::Unknown(raw) = &attendance {
+            return Err(unknown(Some(feature::ATTEND), raw));
+        }
+        let Some(client) = self.log.client(by) else {
+            return Err(not_subscribed(by));
+        };
+        let subscriber = Subscriber {
+            attendance,
+            asks,
+            ..client.subscriber.clone()
+        };
+        self.log.resubscribe(by, subscriber);
+        self.follow_attendance(by);
+        Ok(CommandAck::Accepted)
+    }
+
+    /// Follows what `by` attends now, after a subscribe, a rebind or an
+    /// `Attend`, so each way in ends the same. An `AutoAllow` subscription
+    /// allows once the pending permissions of runs it started, in its name,
+    /// as if it had attended so from the start. A reconnect can then never
+    /// leave its own run waiting on it.
+    fn follow_attendance(&mut self, by: &SubscriptionId) {
+        let auto_allows = self
+            .log
+            .client(by)
+            .is_some_and(|client| client.subscriber.attendance == Attendance::AutoAllow);
+        if auto_allows {
+            for (id, origin) in self.router.allow_runs_of(by) {
+                let resolved = SessionEvent::AskResolved {
+                    id,
+                    by: AskResolver::Answered,
+                };
+                self.log.publish(origin, Some(by.clone()), resolved);
+            }
+        }
+        self.reattend();
+    }
+
     /// Follows a change of `Clients`. An ask nobody attends any more starts
     /// its wait, and plugins hear of it.
     fn reattend(&mut self) {
@@ -845,12 +936,18 @@ impl Driver {
         if self.log.client(&by).is_none() {
             return Err(not_subscribed(&by));
         }
-        let sent = digest(&command);
-        if let Some(resent) = self.acks.resend(&key, sent) {
+        // Plugin UI input is no retried intent, so keystrokes never take the
+        // slots a prompt's ack needs.
+        let sent = (!matches!(command, Command::Ui { .. })).then(|| digest(&command));
+        if let Some(sent) = sent
+            && let Some(resent) = self.acks.resend(&key, sent)
+        {
             return resent;
         }
         let ack = self.act(&by, &key, command, model)?;
-        self.acks.keep(key, sent, ack.clone());
+        if let Some(sent) = sent {
+            self.acks.keep(key, sent, ack.clone());
+        }
         Ok(ack)
     }
 
@@ -940,7 +1037,15 @@ impl Driver {
             Command::Shell { .. } => Err(unsupported(feature::SHELL)),
             Command::Reload => Err(unsupported(feature::RELOAD)),
             Command::McpToggle { .. } => Err(unsupported(feature::MCP_TOGGLE)),
-            Command::Ui { .. } => Err(unsupported(feature::UI)),
+            Command::Ui { event } => {
+                let ui = self
+                    .plugin_ui
+                    .as_ref()
+                    .ok_or_else(|| unsupported(feature::UI))?;
+                ui.events.event(Some(by), event);
+                Ok(CommandAck::Accepted)
+            }
+            Command::Attend { attendance, asks } => self.attend(by, attendance, asks),
             Command::Unknown(raw) => Err(unknown(None, &raw)),
         }
     }
@@ -1215,6 +1320,26 @@ impl Driver {
             self.raise(ask, None, call, admitted);
         }
     }
+}
+
+/// Empty on a host that serves no plugin UI. Plugin commands could not run
+/// there, so the catalog offers none of them until plugin UI is wired in.
+fn lists_of(plugin_ui: Option<&PluginUi>) -> PluginLists {
+    plugin_ui.map(|ui| ui.hub.lists()).unwrap_or_default()
+}
+
+/// The host's commands, then each plugin command whose name none before it
+/// took, case-blind, as the host's own lookup matches (decision 16).
+fn catalog(mut commands: Vec<CommandInfo>, plugin_commands: &[CommandInfo]) -> Vec<CommandInfo> {
+    for command in plugin_commands {
+        if !commands
+            .iter()
+            .any(|known| known.name.eq_ignore_ascii_case(&command.name))
+        {
+            commands.push(command.clone());
+        }
+    }
+    commands
 }
 
 fn attended(log: &EventLog, audience: &Audience) -> bool {

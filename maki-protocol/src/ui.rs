@@ -1,8 +1,9 @@
 //! Plugin UI on the wire. The host owns the state (floats, hints, keymaps)
 //! and sends it as data. A float is a `WinId` showing a `BufId`, and both
-//! change by patches. A list a client reads is a full-replace snapshot it
-//! folds. A question to a client names a `UiCallId`, and the answer names it
-//! back. See DECISIONS.md, decision 23.
+//! change by patches. A question to a client names a `UiCallId`, and the
+//! answer names it back. The lists a client reads (keymaps, hints, plugin
+//! commands) are session state, so they travel as logged `SessionEvent`s a
+//! reconnect gets back. See DECISIONS.md, decision 23.
 
 use std::path::PathBuf;
 
@@ -20,11 +21,14 @@ use crate::open_enum::open_enum;
 #[serde(transparent)]
 pub struct UiCallId(pub u64);
 
-/// Plugin UI the host asks subscribers to show.
+/// Plugin UI the host asks subscribers to show, delivered as
+/// `SessionEvent::Ui` on their streams and never logged.
 ///
 /// A request caused by one client goes to that client only. Autonomous UI
 /// (a spawned loop, a timer) goes to every subscriber. The host picks the
-/// target, the request does not carry it.
+/// target, the request does not carry it. A subscriber gets the requests
+/// made while its stream is attached and no others: a catch-up holds none.
+/// It gets only the kinds its `UiSupport` renders.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -76,21 +80,6 @@ pub enum UiRequest {
         win: WinId,
         key: String,
     },
-    /// Every plugin's status hints and segments, replacing the last ones.
-    Hints {
-        hints: Vec<Hint>,
-        segments: Vec<Segment>,
-    },
-    /// Every plugin command, replacing the last list. The host checks what
-    /// a command may reach when it runs.
-    Commands {
-        commands: Vec<PluginCommand>,
-    },
-    /// Every plugin binding, newest first, replacing the last list. A key a
-    /// client matches here goes back as `UiEvent::Keybind`.
-    Keymaps {
-        keymaps: Vec<Keymap>,
-    },
     /// Answered with the editor's exit code, `-1` if it could not start.
     OpenEditor {
         call: UiCallId,
@@ -112,7 +101,8 @@ pub enum UiRequest {
     Unknown(Value),
 }
 
-/// A subscriber's input to plugin UI.
+/// A subscriber's input to plugin UI, sent as `Command::Ui` through its
+/// subscription. The UI it causes goes to that subscription alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -137,7 +127,8 @@ pub enum UiEvent {
         win: WinId,
         text: String,
     },
-    /// The client matched `keymap` against a key. The host answers with the
+    /// The client matched `keymap`, an id from `SessionEvent::Keymaps`,
+    /// against a key. The host answers with the
     /// binding's work, then lets the client go on with the keys typed after
     /// `ticket`.
     Keybind {
@@ -159,11 +150,44 @@ pub enum UiEvent {
     Unknown(Value),
 }
 
+impl UiRequest {
+    /// The question this request asks, which a client answers or refuses.
+    pub fn call(&self) -> Option<UiCallId> {
+        match self {
+            Self::OpenEditor { call, .. } | Self::SaveView { call } => Some(*call),
+            _ => None,
+        }
+    }
+}
+
 /// The plugin UI a subscriber can render. WP16 grows it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSupport {
     pub floats: bool,
+    /// Answers calls (`OpenEditor`, `SaveView`) and takes what follows
+    /// them (`RestoreView`, `Cancel`).
+    pub calls: bool,
+}
+
+impl UiSupport {
+    /// Whether a subscriber with this support gets `request`. A flash or a
+    /// title needs nothing, since any client may show or skip it.
+    pub fn renders(&self, request: &UiRequest) -> bool {
+        match request {
+            UiRequest::FloatOpen { .. }
+            | UiRequest::BufLines { .. }
+            | UiRequest::FloatPatch { .. }
+            | UiRequest::FloatCursor { .. }
+            | UiRequest::FloatClose { .. }
+            | UiRequest::KeyReturned { .. } => self.floats,
+            UiRequest::OpenEditor { .. }
+            | UiRequest::SaveView { .. }
+            | UiRequest::RestoreView { .. }
+            | UiRequest::Cancel { .. } => self.calls,
+            UiRequest::Flash { .. } | UiRequest::SetTitle { .. } | UiRequest::Unknown(_) => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -370,14 +394,6 @@ pub struct Segment {
     pub text: String,
     /// A theme style name.
     pub style: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PluginCommand {
-    pub name: String,
-    pub description: String,
-    pub plugin: String,
-    pub max_args: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

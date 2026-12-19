@@ -329,6 +329,17 @@ expression: catalog()
         "win": 3
       },
       "type": "ui"
+    },
+    {
+      "asks": {
+        "auth": false,
+        "permission": true,
+        "plugin": false,
+        "question": true,
+        "trust": true
+      },
+      "attendance": "unattended",
+      "type": "attend"
     }
   ],
   "CommandAck": [
@@ -992,9 +1003,53 @@ expression: catalog()
           "description": "hello",
           "hint": "hello",
           "name": "bash"
+        },
+        {
+          "description": "hello",
+          "hint": null,
+          "max_args": 1,
+          "name": "notify",
+          "plugin": "notify"
         }
       ],
       "type": "commands"
+    },
+    {
+      "keymaps": [
+        {
+          "buf": 1,
+          "desc": "hello",
+          "id": 4,
+          "key": "<C-n>",
+          "mode": "n",
+          "plugin": "notify"
+        }
+      ],
+      "type": "keymaps"
+    },
+    {
+      "hints": [
+        {
+          "keys": [
+            {
+              "key": "<C-n>",
+              "label": "hello"
+            }
+          ],
+          "plugin": "notify",
+          "session": "3n1JkqdKt4wRBXkNUyC5Ev"
+        }
+      ],
+      "segments": [
+        {
+          "id": "hello",
+          "plugin": "notify",
+          "session": null,
+          "style": "keyword",
+          "text": "hello"
+        }
+      ],
+      "type": "hints"
     },
     {
       "title": "hello",
@@ -1041,6 +1096,7 @@ expression: catalog()
               "version": "0.8.0"
             },
             "ui": {
+              "calls": true,
               "floats": true
             }
           },
@@ -1255,6 +1311,7 @@ expression: catalog()
           "version": "0.8.0"
         },
         "ui": {
+          "calls": true,
           "floats": true
         }
       }
@@ -1276,6 +1333,7 @@ expression: catalog()
         "version": "0.8.0"
       },
       "ui": {
+        "calls": true,
         "floats": true
       }
     }
@@ -1527,54 +1585,6 @@ expression: catalog()
       "key": "<C-n>",
       "type": "key_returned",
       "win": 3
-    },
-    {
-      "hints": [
-        {
-          "keys": [
-            {
-              "key": "<C-n>",
-              "label": "hello"
-            }
-          ],
-          "plugin": "notify",
-          "session": "3n1JkqdKt4wRBXkNUyC5Ev"
-        }
-      ],
-      "segments": [
-        {
-          "id": "hello",
-          "plugin": "notify",
-          "session": null,
-          "style": "keyword",
-          "text": "hello"
-        }
-      ],
-      "type": "hints"
-    },
-    {
-      "commands": [
-        {
-          "description": "hello",
-          "max_args": 1,
-          "name": "/notify",
-          "plugin": "notify"
-        }
-      ],
-      "type": "commands"
-    },
-    {
-      "keymaps": [
-        {
-          "buf": 1,
-          "desc": "hello",
-          "id": 4,
-          "key": "<C-n>",
-          "mode": "n",
-          "plugin": "notify"
-        }
-      ],
-      "type": "keymaps"
     },
     {
       "call": 2,

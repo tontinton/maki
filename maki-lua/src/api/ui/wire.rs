@@ -1,11 +1,12 @@
 //! Plugin UI in its wire shape: who a request goes to, and the conversions
 //! between the host's buffers and float configs and `maki_protocol`'s.
 
+use maki_agent::command::COMMAND_PREFIX;
 use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
 use maki_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
 use maki_protocol::{
-    BufId, FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint,
-    KeyHint, Keymap, PluginCommand, Segment, SessionId, StyledLine, StyledSpan, SubscriptionId,
+    BufId, CommandInfo, FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit,
+    Hint, KeyHint, Keymap, Segment, SessionId, StyledLine, StyledSpan, SubscriptionId,
     TitlePos as WireTitlePos, UiRequest,
 };
 use maki_protocol::{SpanColor as WireColor, SpanStyle as WireStyle};
@@ -64,68 +65,68 @@ pub(crate) fn session_id(id: MakiId) -> SessionId {
     SessionId(id.to_string())
 }
 
-/// The full-replace snapshots a client folds. The host keeps the last of
-/// each and sends it to a client as it attaches, then again on each change.
+/// The plugins' lists in wire shape. They are session state a client folds
+/// from `SessionEvent::Keymaps`, `Hints` and `Commands`, which the session
+/// host publishes into each session's log (decision 23).
 impl HintSnapshot {
-    pub fn to_request(&self) -> UiRequest {
-        UiRequest::Hints {
-            hints: self
-                .entries
-                .iter()
-                .map(|entry| Hint {
-                    plugin: entry.plugin.to_string(),
-                    session: entry.session.map(session_id),
-                    keys: wire_footer(&entry.spans),
-                })
-                .collect(),
-            segments: self
-                .segments
-                .iter()
-                .map(|segment| Segment {
-                    plugin: segment.plugin.to_string(),
-                    id: segment.id.clone(),
-                    session: segment.session.map(session_id),
-                    text: segment.text.clone(),
-                    style: segment.style.clone(),
-                })
-                .collect(),
-        }
+    pub fn wire_hints(&self) -> Vec<Hint> {
+        self.entries
+            .iter()
+            .map(|entry| Hint {
+                plugin: entry.plugin.to_string(),
+                session: entry.session.map(session_id),
+                keys: wire_footer(&entry.spans),
+            })
+            .collect()
+    }
+
+    pub fn wire_segments(&self) -> Vec<Segment> {
+        self.segments
+            .iter()
+            .map(|segment| Segment {
+                plugin: segment.plugin.to_string(),
+                id: segment.id.clone(),
+                session: segment.session.map(session_id),
+                text: segment.text.clone(),
+                style: segment.style.clone(),
+            })
+            .collect()
     }
 }
 
 impl KeymapSnapshot {
-    pub fn to_request(&self) -> UiRequest {
-        UiRequest::Keymaps {
-            keymaps: self
-                .entries
-                .iter()
-                .map(|entry| Keymap {
-                    id: entry.id,
-                    key: entry.key.notation(),
-                    mode: entry.mode.letter().to_owned(),
-                    buf: entry.buf(),
-                    plugin: entry.plugin.to_string(),
-                    desc: entry.desc.clone(),
-                })
-                .collect(),
-        }
+    pub fn wire_keymaps(&self) -> Vec<Keymap> {
+        self.entries
+            .iter()
+            .map(|entry| Keymap {
+                id: entry.id,
+                key: entry.key.notation(),
+                mode: entry.mode.letter().to_owned(),
+                buf: entry.buf(),
+                plugin: entry.plugin.to_string(),
+                desc: entry.desc.clone(),
+            })
+            .collect()
     }
 }
 
+/// Named as the catalog names every command, after the `/`.
 impl LuaCommandSnapshot {
-    pub fn to_request(&self) -> UiRequest {
-        UiRequest::Commands {
-            commands: self
-                .commands
-                .iter()
-                .map(|command| PluginCommand {
-                    name: command.name.to_string(),
-                    description: command.description.to_string(),
-                    plugin: command.plugin.to_string(),
-                    max_args: wire_count(command.max_args),
-                })
-                .collect(),
-        }
+    pub fn wire_commands(&self) -> Vec<CommandInfo> {
+        self.commands
+            .iter()
+            .map(|command| CommandInfo {
+                name: command
+                    .name
+                    .strip_prefix(COMMAND_PREFIX)
+                    .unwrap_or(&command.name)
+                    .to_owned(),
+                description: command.description.to_string(),
+                hint: None,
+                plugin: Some(command.plugin.to_string()),
+                max_args: Some(wire_count(command.max_args)),
+            })
+            .collect()
     }
 }
 

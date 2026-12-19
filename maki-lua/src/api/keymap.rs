@@ -1083,7 +1083,6 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::UiRequest;
     use test_case::test_case;
 
     use super::*;
@@ -1508,9 +1507,7 @@ mod tests {
         bind_on(&mut store, &lua, PLUGIN, &buf);
         global(&mut store, &lua, TAB, OTHER_PLUGIN);
 
-        let UiRequest::Keymaps { keymaps } = published(&store).load().to_request() else {
-            panic!("bindings are a keymaps snapshot");
-        };
+        let keymaps = published(&store).load().wire_keymaps();
         let scopes: Vec<_> = keymaps.iter().map(|keymap| keymap.buf).collect();
         assert_eq!(scopes, [None, Some(buf_id(&buf))], "newest first");
     }

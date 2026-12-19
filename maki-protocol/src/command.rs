@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::VariantNames;
 
-use crate::ask::AskAnswer;
+use crate::ask::{AskAnswer, AskKinds};
 use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ToolCallId};
 use crate::open_enum::open_enum;
-use crate::session::{ApiError, feature};
+use crate::session::{ApiError, Attendance, feature};
 use crate::ui::UiEvent;
 
 /// An intent. The host answers with events, never by mutating client state.
@@ -22,7 +22,10 @@ pub enum Command {
     /// Queued under the command's key. The item keeps the session's mode
     /// and workflow from when it was queued. Text led by one of the
     /// session's `Commands`, like `/review src`, is expanded by the host when
-    /// the item runs, and a `/compact` queues as a compaction. A command
+    /// the item runs, and a `/compact` queues as a compaction. A plugin's
+    /// command (`CommandInfo::plugin`) runs its handler for the sender and
+    /// queues nothing (WP14 wires it; until then a host that cannot run it
+    /// sends the text to the model as typed). A command
     /// that cannot run as typed is rejected with `RejectCode::CommandUsage`.
     /// The item ends with its run's `RunEnded`, or `ItemDropped` when it
     /// leaves the queue without running.
@@ -89,8 +92,20 @@ pub enum Command {
         server: String,
         enabled: bool,
     },
+    /// Input to plugin UI. The sender is the client the UI it causes goes
+    /// to (decision 23). It is no retried intent: the host keeps no ack for
+    /// its key and lets it pass commands still resolving.
     Ui {
         event: UiEvent,
+    },
+    /// Changes how the sender's own subscription attends asks, as
+    /// `Subscriber` set them at subscribe, with no new subscription and no
+    /// replay. `Clients` announces it, pending asks reroute at once, and an
+    /// `AutoAllow` sender's pending permissions of its own runs are allowed
+    /// once (decision 5). A rebind applies its `Subscriber` the same way.
+    Attend {
+        attendance: Attendance,
+        asks: AskKinds,
     },
     #[serde(skip)]
     Unknown(Value),

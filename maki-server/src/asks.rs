@@ -388,7 +388,23 @@ impl AskRouter {
     /// Withdrawing denies or dismisses each, so nothing waits on an ask
     /// nobody can answer any more.
     pub(crate) fn withdraw_settled(&mut self, view: &SessionView) -> Vec<(AskId, Option<Origin>)> {
-        self.take(|pending| !pending.stands(view))
+        self.take(|pending| !pending.stands(view), &AskAnswer::Dismissed)
+    }
+
+    /// The pending asks of runs `by` started that an `AutoAllow` subscriber
+    /// settles, allowed once now that `by` attends as `AutoAllow`.
+    pub(crate) fn allow_runs_of(&mut self, by: &SubscriptionId) -> Vec<(AskId, Option<Origin>)> {
+        let auto_allow = Attendance::AutoAllow;
+        let allow = AskAnswer::Permission {
+            answer: PermissionAnswer::AllowOnce,
+        };
+        self.take(
+            |pending| {
+                pending.audience.run_by.as_ref() == Some(by)
+                    && allowed_once(pending.audience.kind, Some(&auto_allow))
+            },
+            &allow,
+        )
     }
 
     /// A run's end stops every wait of its session.
@@ -396,17 +412,21 @@ impl AskRouter {
         &mut self,
         origin: Option<&Origin>,
     ) -> Vec<(AskId, Option<Origin>)> {
-        self.take(|pending| pending.of_thread(origin))
+        self.take(|pending| pending.of_thread(origin), &AskAnswer::Dismissed)
     }
 
-    fn take(&mut self, leaves: impl Fn(&Pending) -> bool) -> Vec<(AskId, Option<Origin>)> {
+    fn take(
+        &mut self,
+        leaves: impl Fn(&Pending) -> bool,
+        answer: &AskAnswer,
+    ) -> Vec<(AskId, Option<Origin>)> {
         let (taken, kept): (Vec<Pending>, Vec<Pending>) =
             mem::take(&mut self.pending).into_iter().partition(leaves);
         self.pending = kept;
         taken
             .into_iter()
             .map(|pending| {
-                pending.waiter.settle(AskAnswer::Dismissed);
+                pending.waiter.settle(answer.clone());
                 (pending.id, pending.origin)
             })
             .collect()

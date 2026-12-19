@@ -43,8 +43,8 @@ pub use session::{
 };
 pub use ui::{
     FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint, KeyHint,
-    Keymap, PluginCommand, Segment, SpanColor, SpanStyle, StyledLine, StyledSpan, TitlePos,
-    UiCallId, UiEvent, UiRequest, UiSupport, Viewport,
+    Keymap, Segment, SpanColor, SpanStyle, StyledLine, StyledSpan, TitlePos, UiCallId, UiEvent,
+    UiRequest, UiSupport, Viewport,
 };
 pub use view::{
     CallState, Chunk, ContextFill, Encoder, PendingAsk, RunEnd, RunRecord, SessionView,
@@ -94,7 +94,7 @@ mod tests {
     const KEY: &str = "<C-n>";
     const MODE: &str = "n";
     const STYLE: &str = "keyword";
-    const COMMAND: &str = "/notify";
+    const COMMAND: &str = "notify";
     const MCP_COMMAND: &str = "/usr/bin/mcp-server";
     const URL: &str = "https://mcp.example.com";
     const HEADER: &str = "Authorization";
@@ -280,17 +280,35 @@ mod tests {
         }
     }
 
+    fn ask_kinds() -> AskKinds {
+        AskKinds {
+            permission: true,
+            question: true,
+            auth: false,
+            trust: true,
+            plugin: false,
+        }
+    }
+
+    fn keymap() -> Keymap {
+        Keymap {
+            id: 4,
+            key: KEY.into(),
+            mode: MODE.into(),
+            buf: Some(BufId(1)),
+            plugin: PLUGIN.into(),
+            desc: TEXT.into(),
+        }
+    }
+
     fn subscriber() -> Subscriber {
         Subscriber {
             attendance: Attendance::AutoAllow,
-            asks: AskKinds {
-                permission: true,
-                question: true,
-                auth: false,
-                trust: true,
-                plugin: false,
+            asks: ask_kinds(),
+            ui: UiSupport {
+                floats: true,
+                calls: true,
             },
-            ui: UiSupport { floats: true },
             client: ClientInfo {
                 name: CLIENT_NAME.into(),
                 version: CLIENT_VERSION.into(),
@@ -463,34 +481,6 @@ mod tests {
                 UiRequest::FloatCursor { win: WinId(3), row: 3 },
                 UiRequest::FloatClose { win: WinId(3) },
                 UiRequest::KeyReturned { win: WinId(3), key: KEY.into() },
-                UiRequest::Hints {
-                    hints: vec![Hint { plugin: PLUGIN.into(), session: Some(session()), keys: vec![key_hint()] }],
-                    segments: vec![Segment {
-                        plugin: PLUGIN.into(),
-                        id: TEXT.into(),
-                        session: None,
-                        text: TEXT.into(),
-                        style: STYLE.into(),
-                    }],
-                },
-                UiRequest::Commands {
-                    commands: vec![PluginCommand {
-                        name: COMMAND.into(),
-                        description: TEXT.into(),
-                        plugin: PLUGIN.into(),
-                        max_args: 1,
-                    }],
-                },
-                UiRequest::Keymaps {
-                    keymaps: vec![Keymap {
-                        id: 4,
-                        key: KEY.into(),
-                        mode: MODE.into(),
-                        buf: Some(BufId(1)),
-                        plugin: PLUGIN.into(),
-                        desc: TEXT.into(),
-                    }],
-                },
                 UiRequest::OpenEditor { call: UiCallId(2), path: PATH.into() },
                 UiRequest::SaveView { call: UiCallId(2) },
                 UiRequest::RestoreView { scroll_top: 10 },
@@ -567,6 +557,7 @@ mod tests {
                 Command::Reload,
                 Command::McpToggle { server: PLUGIN.into(), enabled: false },
                 Command::Ui { event: UiEvent::Closed { win: WinId(3) } },
+                Command::Attend { attendance: Attendance::Unattended, asks: ask_kinds() },
             ],
             ImageMediaType as "image_media_type" => [
                 ImageMediaType::Png,
@@ -686,7 +677,27 @@ mod tests {
                     },
                 },
                 SessionEvent::Commands {
-                    commands: vec![CommandInfo { name: TOOL.into(), description: TEXT.into(), hint: Some(TEXT.into()) }],
+                    commands: vec![
+                        CommandInfo { name: TOOL.into(), description: TEXT.into(), hint: Some(TEXT.into()), ..CommandInfo::default() },
+                        CommandInfo {
+                            name: COMMAND.into(),
+                            description: TEXT.into(),
+                            hint: None,
+                            plugin: Some(PLUGIN.into()),
+                            max_args: Some(1),
+                        },
+                    ],
+                },
+                SessionEvent::Keymaps { keymaps: vec![keymap()] },
+                SessionEvent::Hints {
+                    hints: vec![Hint { plugin: PLUGIN.into(), session: Some(session()), keys: vec![key_hint()] }],
+                    segments: vec![Segment {
+                        plugin: PLUGIN.into(),
+                        id: TEXT.into(),
+                        session: None,
+                        text: TEXT.into(),
+                        style: STYLE.into(),
+                    }],
                 },
                 SessionEvent::Title { title: TEXT.into() },
                 SessionEvent::Draft { text: TEXT.into() },

@@ -9,6 +9,7 @@
 mod acks;
 mod driver;
 mod log;
+mod ui;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, EndReason, HostInfo,
     ListFilter, LiveState, McpServerConfig, Mode, OpenSession, Policy, QuestionMode, RejectCode,
     ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{TokenUsage as ProviderTokenUsage, settle_session};
@@ -39,6 +40,8 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task;
 
 use self::driver::{Carried, Driver, Opening, PendingCost};
+use self::ui::CallHold;
+pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::runtime::{RuntimeParams, SessionRuntime};
@@ -56,6 +59,7 @@ const FEATURES: &[&str] = &[
     feature::CONFIG_MODE,
     feature::CONFIG_YOLO,
     feature::SEVERAL_SUBSCRIBERS,
+    feature::ATTEND,
 ];
 const MS_PER_SECOND: u64 = 1000;
 const NOT_SAVED_YET: &str = "the cursor is past what the session saved so far";
@@ -115,6 +119,9 @@ pub struct HostParams {
     pub storage: StateDir,
     /// `None` runs sessions no plugin hears of.
     pub lua: Option<LuaHost>,
+    /// `None` serves no plugin UI: it refuses `Command::Ui` and lists no
+    /// plugin commands, since none could run.
+    pub plugin_ui: Option<PluginUi>,
     pub settings: HostSettings,
 }
 
@@ -126,6 +133,7 @@ impl HostParams {
             factory,
             storage,
             lua: None,
+            plugin_ui: None,
             settings: HostSettings::default(),
         }
     }
@@ -296,6 +304,16 @@ enum Request {
         at: Cursor,
         reply: oneshot::Sender<Result<usize, ApiError>>,
     },
+    /// Plugin UI for subscription `to`, or every subscriber with `None`.
+    Ui {
+        to: Option<SubscriptionId>,
+        request: Box<UiRequest>,
+        /// This session's share of a call, marked once a client that
+        /// answers calls got it.
+        call: Option<Arc<CallHold>>,
+    },
+    /// The plugins' lists changed, so the driver folds them in again.
+    PluginLists,
 }
 
 struct LiveSummary {
@@ -381,16 +399,24 @@ impl Restored {
 
 impl LocalHost {
     pub fn new(params: HostParams) -> Self {
+        let registry: Arc<Registry> = Arc::default();
+        if let Some(ui) = &params.plugin_ui {
+            ui.hub
+                .bind(Arc::downgrade(&registry), Arc::downgrade(&ui.events));
+        }
+        let ui = params.plugin_ui.as_ref().map(|_| feature::UI);
         Self {
-            params,
             info: HostInfo {
                 version: VERSION.into(),
                 features: FEATURES
                     .iter()
-                    .map(|&key| (key.to_owned(), FEATURE_VERSION))
+                    .copied()
+                    .chain(ui)
+                    .map(|key| (key.to_owned(), FEATURE_VERSION))
                     .collect(),
             },
-            registry: Arc::default(),
+            params,
+            registry,
         }
     }
 
@@ -563,6 +589,7 @@ impl LocalHost {
             project_answers,
             settings: self.params.settings.clone(),
             lua: self.params.lua.clone(),
+            plugin_ui: self.params.plugin_ui.clone(),
         };
         let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
             setup,
@@ -728,7 +755,8 @@ impl SessionApi for LocalHost {
     /// A model switch is checked here, against the session's model policy,
     /// so warming the catalog holds up no other session. The session's
     /// later commands wait for it, since commands apply in the order they
-    /// were sent.
+    /// were sent. Plugin UI input skips that line: a keystroke must never
+    /// wait for a model to resolve.
     async fn send(
         &self,
         sub: &SubscriptionId,
@@ -737,7 +765,10 @@ impl SessionApi for LocalHost {
     ) -> Result<CommandAck, ApiError> {
         let session = self.subscription(sub)?;
         let hosted = self.hosted(&session).await?;
-        let _in_order = hosted.sends.lock().await;
+        let _in_order = match &cmd {
+            Command::Ui { .. } => None,
+            _ => Some(hosted.sends.lock().await),
+        };
         let model = match &cmd {
             Command::Config {
                 change: ConfigChange::Model { model },
@@ -978,7 +1009,7 @@ mod tests {
     use futures::{FutureExt, StreamExt};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
-        ExcludedTools, PermissionAnswer, PromptInput, SessionEvent, UiSupport,
+        ExcludedTools, PermissionAnswer, PromptInput, SessionEvent, UiEvent, UiSupport, WinId,
     };
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1001,6 +1032,10 @@ mod tests {
     const OTHER_MODEL: &str = "scripted/recorded-model";
     const RESTORED_INPUT: u64 = 1234;
     const OVERTAKEN: &str = "a later command applied before an earlier one resolved";
+    const ACK_TAKEN: &str = "a keystroke took the ack slot of its key";
+    /// Real time, since the test that waits on it runs on an unpaused clock.
+    const HANG_GUARD: Duration = Duration::from_secs(10);
+    const KEYSTROKE_WAITED: &str = "a keystroke waited on a command still resolving";
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
         local_host(
@@ -1043,6 +1078,10 @@ mod tests {
     #[test_case(Case::ModelPolicyIsEnforced ; "model_policy_is_enforced")]
     #[test_case(Case::SlashCommandsExpandOnTheHost ; "slash_commands_expand_on_the_host")]
     #[test_case(Case::EveryItemEndsOnce ; "every_item_ends_once")]
+    #[test_case(Case::UiGoesToItsAudience ; "ui_goes_to_its_audience")]
+    #[test_case(Case::PluginListsSurviveAReconnect ; "plugin_lists_survive_a_reconnect")]
+    #[test_case(Case::AttendReroutesAPendingAsk ; "attend_reroutes_a_pending_ask")]
+    #[test_case(Case::RebindAppliesItsAttendance ; "rebind_applies_its_attendance")]
     #[tokio::test(start_paused = true)]
     async fn the_api_suite_passes_on_a_local_host(case: Case) {
         let state = TempDir::new().unwrap();
@@ -1252,7 +1291,10 @@ mod tests {
                 trust: true,
                 plugin: true,
             },
-            ui: UiSupport { floats: true },
+            ui: UiSupport {
+                floats: true,
+                calls: true,
+            },
             ..interactive()
         };
         let second = attach(&host, &session, richer).await;
@@ -1298,6 +1340,34 @@ mod tests {
 
         drop(resolving);
         assert_eq!(later.await, Ok(CommandAck::Accepted));
+        host.close(session).await.unwrap();
+    }
+
+    /// Plugin UI input is no retried intent. A keystroke neither waits for
+    /// a command still resolving nor keeps an ack, so it never evicts a
+    /// prompt's ack, and its key stays free.
+    #[tokio::test]
+    async fn a_keystroke_skips_the_send_order_and_the_ack_cache() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(Vec::new(), &state);
+        let (session, subscription) = subscribed(&host, &cwd).await;
+        let hosted = host.live(&session).unwrap();
+        let resolving = hosted.sends.lock().await;
+
+        let closed = Command::Ui {
+            event: UiEvent::Closed { win: WinId(0) },
+        };
+        time::timeout(HANG_GUARD, send(&host, &subscription, FIRST, closed))
+            .await
+            .expect(KEYSTROKE_WAITED);
+        drop(resolving);
+
+        let draft = Command::SetDraft { text: REPLY.into() };
+        let reused = host
+            .send(&subscription.id, CommandKey(FIRST.into()), draft)
+            .await;
+        assert_eq!(reused, Ok(CommandAck::Accepted), "{ACK_TAKEN}");
         host.close(session).await.unwrap();
     }
 
