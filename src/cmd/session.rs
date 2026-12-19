@@ -1,22 +1,26 @@
 use std::borrow::Cow;
 use std::env;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write as _};
+use std::fs::{self, File};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, bail, eyre};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use maki_agent::Transcript;
 use maki_agent::agent::SessionExport;
-use maki_agent::session::store_new;
+use maki_agent::session::{StoredSession, store_new};
+use maki_agent::{AtifExport, AtifMedia, AtifOptions, SubagentMode, Transcript, to_atif};
 use maki_storage::id::MakiId;
 use maki_storage::paths;
 use maki_storage::sessions::{SessionClaim, SessionSummary};
 use maki_storage::{StateDir, now_epoch};
 use maki_ui::AppSession;
+
+use crate::cli::SessionExportFormat;
 
 /// Mirrors `AGE_UNITS` in the `sessions` picker plugin.
 const AGE_UNITS: [(u64, &str); 6] = [
@@ -44,6 +48,10 @@ const LIVE_SESSION_NOTICE: &str = "session is open in a running maki; exported a
 const INVALID_TRANSCRIPT: &str = "invalid transcript";
 const CONTINUE_HINT: &str = "continue with: maki -r";
 const NOT_FOUND: &str = "not found";
+const OUTPUT_REQUIRED: &str = "--output is required for --atif-subagents split and --extract-media";
+const OUTPUT_NOT_A_DIRECTORY: &str =
+    "--output must be a directory for --atif-subagents split and --extract-media";
+const NOTHING_TO_EXPORT: &str = "nothing to export";
 
 pub fn list(global: bool, json: bool, storage: &StateDir) -> Result<()> {
     let summaries = if global {
@@ -92,13 +100,24 @@ pub fn delete(session_id: &str, force: bool, storage: &StateDir) -> Result<()> {
     Ok(())
 }
 
-pub fn export(session_id: &str, storage: &StateDir) -> Result<()> {
+pub fn export(
+    session_id: &str,
+    storage: &StateDir,
+    format: SessionExportFormat,
+    output: Option<&Path>,
+    atif: &AtifOptions,
+) -> Result<()> {
     let id = parse_id(session_id)?;
-    let (json, live) = export_json(id, storage)?;
-    if live {
-        eprintln!("{LIVE_SESSION_NOTICE}");
+    match format {
+        SessionExportFormat::Json => {
+            let (json, live) = export_json(id, storage)?;
+            if live {
+                eprintln!("{LIVE_SESSION_NOTICE}");
+            }
+            writeln!(io::stdout().lock(), "{json}").context("write transcript")
+        }
+        SessionExportFormat::Atif => export_atif(id, storage, output, atif),
     }
-    writeln!(io::stdout().lock(), "{json}").context("write transcript")
 }
 
 pub fn import(file: Option<&Path>, storage: &StateDir) -> Result<()> {
@@ -124,19 +143,104 @@ fn parse_id(session_id: &str) -> Result<MakiId> {
 
 /// Reads without a claim, so it also works for a session a running maki
 /// holds, and without resolving the model, so it works for one this machine
-/// cannot run. The flag says whether that session is held right now.
-fn export_json(id: MakiId, storage: &StateDir) -> Result<(String, bool)> {
-    let session = AppSession::read_only(id, storage).map_err(|e| {
+/// cannot run.
+fn read_session(id: MakiId, storage: &StateDir) -> Result<StoredSession> {
+    AppSession::read_only(id, storage).map_err(|e| {
         if e.is_not_found() {
             eyre!("session {id} {NOT_FOUND}")
         } else {
             Report::new(e).wrap_err("read session")
         }
-    })?;
+    })
+}
+
+/// The flag says whether the session is held right now, which the caller
+/// reports.
+fn export_json(id: MakiId, storage: &StateDir) -> Result<(String, bool)> {
+    let session = read_session(id, storage)?;
     let live = SessionClaim::is_held(id, storage);
     let json =
         serde_json::to_string(&SessionExport::stored(session)).context("serialize transcript")?;
     Ok((json, live))
+}
+
+fn export_atif(
+    id: MakiId,
+    storage: &StateDir,
+    output: Option<&Path>,
+    options: &AtifOptions,
+) -> Result<()> {
+    let session = read_session(id, storage)?;
+    if SessionClaim::is_held(id, storage) {
+        eprintln!("{LIVE_SESSION_NOTICE}");
+    }
+    let export = to_atif(&session, options);
+    write_atif(&export, output, options, io::stdout().lock())
+}
+
+fn write_atif(
+    export: &AtifExport,
+    output: Option<&Path>,
+    options: &AtifOptions,
+    mut stdout: impl Write,
+) -> Result<()> {
+    let directory = options.subagents == SubagentMode::Split
+        || options.extract_media
+        || export.documents.len() > 1;
+    match output {
+        Some(path) if directory => write_atif_directory(export, path),
+        Some(path) => write_atif_file(export, path),
+        None if directory => bail!("{OUTPUT_REQUIRED}"),
+        None => {
+            for (_, body) in &export.documents {
+                stdout
+                    .write_all(body.as_bytes())
+                    .context("write ATIF document")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_atif_directory(export: &AtifExport, directory: &Path) -> Result<()> {
+    if directory.exists() && !directory.is_dir() {
+        bail!("{OUTPUT_NOT_A_DIRECTORY}: {}", directory.display());
+    }
+    fs::create_dir_all(directory)
+        .with_context(|| format!("create output directory {}", directory.display()))?;
+    for (name, body) in &export.documents {
+        let path = directory.join(name);
+        fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    }
+    write_media(&export.media, directory)
+}
+
+fn write_atif_file(export: &AtifExport, path: &Path) -> Result<()> {
+    let Some((_, body)) = export.documents.first() else {
+        bail!("{NOTHING_TO_EXPORT}");
+    };
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(directory) = directory {
+        fs::create_dir_all(directory).with_context(|| format!("create {}", directory.display()))?;
+    }
+    fs::write(path, body).with_context(|| format!("write {}", path.display()))?;
+    write_media(&export.media, directory.unwrap_or(Path::new(".")))
+}
+
+fn write_media(media: &[AtifMedia], directory: &Path) -> Result<()> {
+    for item in media {
+        let path = directory.join(&item.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        let bytes = BASE64
+            .decode(&item.data)
+            .with_context(|| format!("decode media {}", item.path))?;
+        fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn import_from(mut reader: impl Read, cwd: &str, storage: &StateDir) -> Result<MakiId> {
@@ -301,9 +405,12 @@ fn format_row(cells: [&str; 4], widths: &[usize; 4]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use maki_agent::agent::NEWER_FORMAT;
+    use maki_agent::atif::ATIF_VERSION;
     use maki_agent::session::NOTHING_TO_STORE;
-    use maki_providers::Message;
+    use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
     use serde_json::{Value, json};
     use tempfile::{TempDir, tempdir};
 
@@ -318,6 +425,13 @@ mod tests {
     const NOT_JSON: &str = "{ not json";
     const TABLE_NOW: u64 = 1_000_000;
     const TABLE_BUDGET: usize = 80;
+    const TASK_ID: &str = "task-1";
+    const SUB_PROMPT: &str = "find the config";
+    const IMAGE_DATA: &str = "aGk=";
+    const IMAGE_BYTES: &[u8] = b"hi";
+    const ROOT_DOCUMENT: &str = "trajectory.atif.jsonl";
+    const SPLIT_DOCUMENT: &str = "trajectory.atif.task-1.jsonl";
+    const SUBAGENT_LINEAGE: &str = "\"parent_reason\":\"subagent\"";
     const LONG_TITLE: &str =
         "rework the session table so that a long title is cut off before the project column";
     const TABLE_IDS: [&str; 3] = [
@@ -336,6 +450,38 @@ mod tests {
         let mut session = AppSession::new(MODEL, ORIGIN_CWD);
         session.replace_messages(messages);
         store_new(session, storage).unwrap()
+    }
+
+    fn seed_with_subagent(storage: &StateDir) -> MakiId {
+        let mut session = AppSession::new(MODEL, ORIGIN_CWD);
+        session.replace_messages(vec![
+            Message::user(PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    TASK_ID,
+                    "task",
+                    json!({ "prompt": SUB_PROMPT }),
+                )],
+                ..Message::default()
+            },
+        ]);
+        session.set_subagent_messages(
+            TASK_ID.into(),
+            vec![Message::user(SUB_PROMPT.into())],
+            |_: &Message| Vec::new(),
+        );
+        store_new(session, storage).unwrap()
+    }
+
+    fn seed_with_image(storage: &StateDir) -> MakiId {
+        seed(
+            storage,
+            vec![Message::user_with_images(
+                "look at this".into(),
+                vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))],
+            )],
+        )
     }
 
     fn document(overrides: Value) -> String {
@@ -397,6 +543,120 @@ mod tests {
         let error = export_json(MakiId::generate(), &storage).unwrap_err();
 
         assert!(error.to_string().contains(NOT_FOUND), "{error}");
+    }
+
+    #[test]
+    fn atif_export_writes_ndjson_to_stdout() {
+        let (_dir, storage) = storage();
+        let id = seed(&storage, vec![Message::user(PROMPT.into())]);
+        let export = to_atif(
+            &read_session(id, &storage).unwrap(),
+            &AtifOptions::default(),
+        );
+        let mut stdout = Vec::new();
+
+        write_atif(&export, None, &AtifOptions::default(), &mut stdout).unwrap();
+
+        let body = String::from_utf8(stdout).unwrap();
+        let first: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        assert_eq!(first["type"], "meta");
+        assert_eq!(first["meta"]["schema_version"], ATIF_VERSION);
+        assert!(body.contains(&format!("\"trajectory_id\":\"{id}\"")));
+    }
+
+    #[test]
+    fn atif_export_writes_one_document_to_a_file() {
+        let (_dir, storage) = storage();
+        let id = seed(&storage, vec![Message::user(PROMPT.into())]);
+        let options = AtifOptions::default();
+        let export = to_atif(&read_session(id, &storage).unwrap(), &options);
+        let output = tempdir().unwrap();
+        let path = output.path().join(ROOT_DOCUMENT);
+
+        write_atif(&export, Some(&path), &options, &mut Vec::new()).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), export.documents[0].1);
+    }
+
+    #[test]
+    fn split_subagents_write_one_document_per_file() {
+        let (_dir, storage) = storage();
+        let id = seed_with_subagent(&storage);
+        let options = AtifOptions {
+            subagents: SubagentMode::Split,
+            ..AtifOptions::default()
+        };
+        let export = to_atif(&read_session(id, &storage).unwrap(), &options);
+        let output = tempdir().unwrap();
+
+        write_atif(&export, Some(output.path()), &options, &mut Vec::new()).unwrap();
+
+        let root = fs::read_to_string(output.path().join(ROOT_DOCUMENT)).unwrap();
+        let split = fs::read_to_string(output.path().join(SPLIT_DOCUMENT)).unwrap();
+        assert!(root.contains(&format!("\"trajectory_id\":\"{id}\"")));
+        assert!(!root.contains(SUBAGENT_LINEAGE));
+        assert!(split.contains(SUBAGENT_LINEAGE));
+        assert!(split.contains(&format!("\"trajectory_id\":\"{TASK_ID}\"")));
+    }
+
+    #[test]
+    fn extracted_media_files_match_the_document_uris() {
+        let (_dir, storage) = storage();
+        let id = seed_with_image(&storage);
+        let options = AtifOptions {
+            extract_media: true,
+            ..AtifOptions::default()
+        };
+        let export = to_atif(&read_session(id, &storage).unwrap(), &options);
+        let output = tempdir().unwrap();
+
+        write_atif(&export, Some(output.path()), &options, &mut Vec::new()).unwrap();
+
+        assert_eq!(export.media.len(), 1);
+        let media = &export.media[0];
+        let document = fs::read_to_string(output.path().join(ROOT_DOCUMENT)).unwrap();
+        assert!(document.contains(&format!("\"uri\":\"{}\"", media.path)));
+        assert_eq!(
+            fs::read(output.path().join(&media.path)).unwrap(),
+            IMAGE_BYTES
+        );
+    }
+
+    #[test]
+    fn directory_export_without_output_is_refused() {
+        let options = AtifOptions {
+            extract_media: true,
+            ..AtifOptions::default()
+        };
+
+        let error =
+            write_atif(&AtifExport::default(), None, &options, &mut Vec::new()).unwrap_err();
+
+        assert!(error.to_string().contains(OUTPUT_REQUIRED), "{error}");
+    }
+
+    #[test]
+    fn directory_export_refuses_a_file_output() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("export.jsonl");
+        fs::write(&file, "").unwrap();
+        let options = AtifOptions {
+            subagents: SubagentMode::Split,
+            ..AtifOptions::default()
+        };
+
+        let error = write_atif(
+            &AtifExport::default(),
+            Some(&file),
+            &options,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains(OUTPUT_NOT_A_DIRECTORY),
+            "{error}"
+        );
     }
 
     #[test_case(NOT_JSON, None ; "malformed json")]

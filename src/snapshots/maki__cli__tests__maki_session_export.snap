@@ -2,14 +2,38 @@
 source: src/cli.rs
 expression: command.render_long_help()
 ---
-Write a session as a portable JSON transcript to stdout
+Write a session as a portable document
 
-Usage: maki session export <SESSION_ID>
+Usage: maki session export [OPTIONS] <SESSION_ID>
 
 Arguments:
   <SESSION_ID>
           Session ID (see `maki session list`)
 
 Options:
+      --format <FORMAT>
+          Document format: the JSON transcript or ATIF trajectories
+          
+          [default: json]
+          [possible values: json, atif]
+
+      --output <PATH>
+          Where to write: a file for one ATIF document, a directory for split subagents or extracted media. Defaults to stdout
+
+      --atif-subagents <ATIF_SUBAGENTS>
+          Subagent transcripts: inline in the root document, one file each, or left out
+          
+          [default: inline]
+          [possible values: inline, split, off]
+
+      --include-system-prompt
+          Include the system prompt in the ATIF agent metadata
+
+      --include-host-messages
+          Include host bookkeeping messages (observations, context updates) as ATIF system steps
+
+      --extract-media
+          Write images to files under images/ next to the output instead of placeholders
+
   -h, --help
           Print help

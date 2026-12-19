@@ -7,8 +7,8 @@ use color_eyre::Result;
 use color_eyre::eyre::bail;
 use thiserror::Error;
 
-use maki_agent::HostPrompt;
 use maki_agent::tools::{all_builtin_tool_names, is_builtin_tool};
+use maki_agent::{HostPrompt, SubagentMode};
 use maki_config::AgentConfig;
 
 use crate::print::OutputFormat;
@@ -75,6 +75,31 @@ pub enum InputFormat {
     #[default]
     Text,
     StreamJson,
+}
+
+#[derive(Clone, Copy, ValueEnum, Default, PartialEq, Eq, Debug)]
+pub enum SessionExportFormat {
+    #[default]
+    Json,
+    Atif,
+}
+
+#[derive(Clone, Copy, ValueEnum, Default, PartialEq, Eq, Debug)]
+pub enum SubagentExport {
+    #[default]
+    Inline,
+    Split,
+    Off,
+}
+
+impl From<SubagentExport> for SubagentMode {
+    fn from(mode: SubagentExport) -> Self {
+        match mode {
+            SubagentExport::Inline => Self::Inline,
+            SubagentExport::Split => Self::Split,
+            SubagentExport::Off => Self::Off,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -515,11 +540,30 @@ pub enum SessionAction {
         #[arg(short, long)]
         force: bool,
     },
-    /// Write a session as a portable JSON transcript to stdout
+    /// Write a session as a portable document
     Export {
         /// Session ID (see `maki session list`)
         #[arg(value_name = "SESSION_ID")]
         session_id: String,
+        /// Document format: the JSON transcript or ATIF trajectories
+        #[arg(long, value_enum, default_value_t = SessionExportFormat::Json)]
+        format: SessionExportFormat,
+        /// Where to write: a file for one ATIF document, a directory for split
+        /// subagents or extracted media. Defaults to stdout
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Subagent transcripts: inline in the root document, one file each, or left out
+        #[arg(long, value_enum, default_value_t = SubagentExport::Inline)]
+        atif_subagents: SubagentExport,
+        /// Include the system prompt in the ATIF agent metadata
+        #[arg(long)]
+        include_system_prompt: bool,
+        /// Include host bookkeeping messages (observations, context updates) as ATIF system steps
+        #[arg(long)]
+        include_host_messages: bool,
+        /// Write images to files under images/ next to the output instead of placeholders
+        #[arg(long)]
+        extract_media: bool,
     },
     /// Store a JSON transcript as a new session in this directory and print its ID
     Import {
@@ -675,6 +719,72 @@ mod tests {
         let argv = std::iter::once("maki").chain(args.iter().copied());
 
         assert_eq!(Cli::try_parse_from(argv).is_ok(), accepted);
+    }
+
+    #[test]
+    fn session_export_defaults_to_the_json_transcript() {
+        let Some(Command::Session {
+            action:
+                SessionAction::Export {
+                    format,
+                    output,
+                    atif_subagents,
+                    include_system_prompt,
+                    include_host_messages,
+                    extract_media,
+                    ..
+                },
+        }) = parse(&["session", "export", SESSION_ID]).command
+        else {
+            panic!("session export");
+        };
+
+        assert_eq!(format, SessionExportFormat::Json);
+        assert!(output.is_none());
+        assert_eq!(atif_subagents, SubagentExport::Inline);
+        assert!(!include_system_prompt);
+        assert!(!include_host_messages);
+        assert!(!extract_media);
+    }
+
+    #[test]
+    fn session_export_parses_the_atif_flags() {
+        let Some(Command::Session {
+            action:
+                SessionAction::Export {
+                    format,
+                    output,
+                    atif_subagents,
+                    include_system_prompt,
+                    include_host_messages,
+                    extract_media,
+                    ..
+                },
+        }) = parse(&[
+            "session",
+            "export",
+            SESSION_ID,
+            "--format",
+            "atif",
+            "--output",
+            "out",
+            "--atif-subagents",
+            "split",
+            "--include-system-prompt",
+            "--include-host-messages",
+            "--extract-media",
+        ])
+        .command
+        else {
+            panic!("session export");
+        };
+
+        assert_eq!(format, SessionExportFormat::Atif);
+        assert_eq!(output, Some(PathBuf::from("out")));
+        assert_eq!(atif_subagents, SubagentExport::Split);
+        assert!(include_system_prompt);
+        assert!(include_host_messages);
+        assert!(extract_media);
     }
 
     #[test_case(&["-p"], None ; "print_default_is_off")]
