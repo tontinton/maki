@@ -929,8 +929,9 @@ mod tests {
         MONITOR_ID, MONITOR_PLUGIN, MOVE_RECEIPT, MOVED_ID, RESEARCH_NAME, SLOW_TOOL,
         STARTED_AT_KEY, agent_msg, app_with_moved_call, app_with_plugin_task,
         app_with_subagent_call, app_with_subagent_id, cancel_app, close_subagent_transcript, done,
-        end_turn, error_app, finish_subagent, hold_mailbox, moved_done, moved_subagent_event,
-        plugin_event, reload, start_subagent, streaming_app, subagent_info, test_app, tool_start,
+        end_turn, error_app, finish_subagent, hold_mailbox, host_asks, moved_done,
+        moved_subagent_event, plugin_event, reload, start_subagent, streaming_app, subagent_info,
+        test_app, tool_start,
     };
     use crate::chat::{DONE_TEXT, ERROR_TEXT};
     use crate::components::input::Placeholder;
@@ -938,7 +939,6 @@ mod tests {
     use crate::components::{Overlay, Status};
     use crate::repaint::Cadence;
     use maki_agent::{Envelope, SharedBuf, ToolOutput};
-    use maki_config::ToolKey;
     use test_case::test_case;
     use tokio::sync::oneshot;
 
@@ -1017,12 +1017,7 @@ mod tests {
     #[test_case(2, 1 ; "beside_another_call")]
     fn a_call_waiting_for_permission_says_so(calls: usize, asked: usize) {
         let mut app = app_running(calls);
-        app.update(agent_msg(AgentEvent::PermissionRequest {
-            id: call_id(0),
-            tool: ToolKey::native(SLOW_TOOL),
-            scopes: vec![],
-            reason: None,
-        }));
+        host_asks(&mut app, &call_id(0), SLOW_TOOL, None);
         assert!(app.permission_prompt.is_open());
 
         press_background(&mut app);
@@ -1058,15 +1053,7 @@ mod tests {
         let mut app = app_with_subagent_call(TASK_ID);
         if own_call {
             subagent_event(&mut app, tool_start(SUB_CALL_ID, SUB_TOOL));
-            subagent_event(
-                &mut app,
-                AgentEvent::PermissionRequest {
-                    id: SUB_CALL_ID.into(),
-                    tool: ToolKey::native(SUB_TOOL),
-                    scopes: vec![],
-                    reason: None,
-                },
-            );
+            host_asks(&mut app, SUB_CALL_ID, SUB_TOOL, Some(TASK_ID));
         }
         app.focus_task(TASK_ID).unwrap();
 

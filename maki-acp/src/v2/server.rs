@@ -1225,6 +1225,7 @@ mod tests {
     const ELICITATION_CREATE: &str = "elicitation/create";
     const ELICITATION_COMPLETE: &str = "elicitation/complete";
     const AUTH_CODE_CAPABILITY: &str = "sh.maki/auth_code";
+    const SUBAGENT_SEND_CAPABILITY: &str = "sh.maki/subagent_send";
     const ACCEPT: &str = "accept";
     const DECLINE: &str = "decline";
     const URL_MODE: &str = "url";
@@ -1921,6 +1922,46 @@ mod tests {
             assert_eq!(error_code(answered), Some(&json!(INVALID_PARAMS_CODE)));
         }
         assert_eq!(texts(&seen, AGENT_MESSAGE), [&json!(REPLY)]);
+        agent.finish().await;
+    }
+
+    /// A maki client's `_sh.maki/subagent/send` reaches the running child on
+    /// the host, which takes it: only then does its held call end and its
+    /// parent's run go on to the reply.
+    #[tokio::test]
+    async fn a_message_sent_to_a_running_child_reaches_it() {
+        let held = Turn::tool(HELD_CALL, HOLD_TOOL, json!({ SUBAGENT_FIELD: true }));
+        let capabilities = json!({
+            "elicitation": {"form": {}},
+            "_meta": { EVENTS_CAPABILITY: EVENTS_VERSION, SUBAGENT_SEND_CAPABILITY: 1 },
+        });
+        let script = vec![held, Turn::Text(REPLY)];
+        let (mut agent, _) = Agent::start_with(script, capabilities, LoginSite::Remote).await;
+        let session = agent.open().await;
+        agent
+            .call(SESSION_PROMPT, prompt(&session, USER_TEXT, None))
+            .await;
+        let announced = agent
+            .until(|message| kind(message) == Some(SUBAGENT_UPDATE))
+            .await;
+        let child = announced
+            .last()
+            .and_then(|update| update.pointer(UPDATE_SESSION))
+            .unwrap()
+            .clone();
+
+        let mut seen = agent
+            .call(extensions::SUBAGENT_SEND, prompt(&child, OTHER_TEXT, None))
+            .await;
+        assert_eq!(error_code(&seen), None);
+        // The run may end before the answer comes.
+        let root_idle =
+            |message: &Value| idle(message) && message.pointer(NOTIFIED_SESSION) == Some(&session);
+        if !seen.iter().any(root_idle) {
+            seen.extend(agent.until(root_idle).await);
+        }
+
+        assert!(texts(&seen, AGENT_MESSAGE).contains(&&json!(REPLY)));
         agent.finish().await;
     }
 

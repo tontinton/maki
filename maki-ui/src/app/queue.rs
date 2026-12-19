@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use maki_agent::{
     AgentInput, AgentMode, CompactTrigger, Delivery, ImageSource, InputSource, SessionMailbox,
 };
+use maki_protocol::{Image, PromptInput, SessionId};
 
 use super::{Action, App, Status};
 
@@ -106,6 +107,17 @@ impl MessageQueue {
         self.shared.as_ref().map_or(vec![], |s| s.text_messages())
     }
 
+    /// See [`TabQueue::subagent`].
+    pub(crate) fn subagent(&self, call: &str) -> Option<SessionId> {
+        self.shared.as_ref()?.subagent(call)
+    }
+
+    pub(crate) fn send_to_subagent(&self, child: SessionId, input: PromptInput) {
+        if let Some(shared) = &self.shared {
+            shared.send_to_subagent(child, input);
+        }
+    }
+
     fn clamp_focus(&mut self) {
         let len = self.len();
         self.focus = match self.focus {
@@ -157,15 +169,28 @@ impl App {
     /// A message typed in a subagent's chat is for that subagent: it waits in
     /// the subagent's inbox until its loop reaches a turn boundary, and the
     /// `QueueItemConsumed` relayed from there draws it in this chat. The
-    /// subagent runs its own settings, so the input carries them. A chat
-    /// without an inbox shows no input box, see `App::chat_accepts_input`.
-    /// A session can end before its chat hears about it, so a refused message
-    /// flashes the reason instead of vanishing.
+    /// subagent runs its own settings, which the host applies to a message
+    /// it delivers. A chat without an inbox shows no input box, see
+    /// `App::chat_accepts_input`. A session can end before its chat hears
+    /// about it, so a refused message flashes the reason instead of
+    /// vanishing, see [`Self::subagent_refused`].
+    ///
+    /// A plugin's own session runs off the host, and a subagent the host has
+    /// not announced yet is not its to name, so those take the message from
+    /// the chat's own control.
     pub(super) fn queue_for_subagent(&mut self, msg: QueuedMessage) -> Vec<Action> {
         let chat = &self.chats[self.active_chat];
         let Some(control) = chat.control.as_ref() else {
             return vec![];
         };
+        if let Some(child) = chat.task_id().and_then(|call| self.queue.subagent(call)) {
+            let input = PromptInput {
+                images: msg.images.iter().map(Image::from).collect(),
+                text: msg.text,
+            };
+            self.queue.send_to_subagent(child, input);
+            return vec![];
+        }
         let (thinking, fast) = chat
             .opts
             .map_or((self.state.thinking, self.state.fast), |o| {
@@ -187,9 +212,15 @@ impl App {
             Delivery::NextTurn,
         );
         if let Err(reason) = sent {
-            self.flash(format!("{SUBAGENT_REFUSED_PREFIX}{reason}"));
+            self.subagent_refused(&reason.to_string());
         }
         vec![]
+    }
+
+    /// The subagent's session refused a message typed for it, which then
+    /// never reaches it.
+    pub(crate) fn subagent_refused(&mut self, reason: &str) {
+        self.flash(format!("{SUBAGENT_REFUSED_PREFIX}{reason}"));
     }
 
     /// The panel above the input shows the queue of the chat in front: the

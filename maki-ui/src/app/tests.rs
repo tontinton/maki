@@ -1,3 +1,4 @@
+use super::agent_events::ANSWER_LOST;
 use super::mouse::FLASH_COPIED;
 use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX};
 use super::view::NO_INPUT_TAB_HINT;
@@ -12,7 +13,7 @@ use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
-use crate::components::permission_prompt::ProjectAnswers;
+use crate::components::permission_prompt::{Asker, ProjectAnswers};
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
@@ -61,7 +62,10 @@ use maki_lua::{
     Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
     Split, TextEdit, UiAction, WinCommand, WinEvent, WinEventTx,
 };
-use maki_protocol::{Cursor, CursorSide, MessageId};
+use maki_protocol::{
+    AskId, Cursor, CursorSide, MessageId, PermissionAsk, ProjectAnswers as HostProjectAnswers,
+    SessionId, ToolCallId,
+};
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, THINKING_USAGE,
@@ -80,6 +84,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
+use serde_json::Value;
 use std::env;
 use std::fs;
 use std::iter;
@@ -99,6 +104,10 @@ const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_OUTPUT_CAP: u32 = 8192;
 const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
 const TASK_ID: &str = "task1";
+/// The child session the host runs for the subagent of [`TASK_ID`].
+const TASK_CHILD: &str = "child-1";
+const FOR_THE_SUBAGENT: &str = "look there too";
+const HELD_INPUT: &str = "hi";
 const COMPACT_INSTRUCTIONS: &str = "keep tests";
 pub(crate) const STARTED_AT_KEY: &str = "started_at";
 const ENDED_AT_KEY: &str = "ended_at";
@@ -183,6 +192,11 @@ const GATED_INIT_SOURCE: &str = "-- shipped by the project";
 const PREVIOUS_ANSWER: &str = "Previous answer to select";
 const FIRST_ASK: &str = "ask-a";
 const SECOND_ASK: &str = "ask-b";
+const ASK_NOT_ANSWERED: &str = "the key must answer the host's ask it names, once";
+const HELD_Y_ANSWERED: &str = "the held y answered the prompt";
+const ANSWERED_ELSEWHERE: &str = "answered on phone";
+const HALF_TYPED: &str = "use the fixture";
+const ASKED_TOOL: &str = "bash";
 const OTHER_SESSION_ID: &str = "11111111-1111-1111-1111-111111111111";
 const EDIT_PLUGIN: &str = "completion";
 const CD_TARGET_DIR: &str = "other";
@@ -3839,10 +3853,9 @@ fn open_login_text_field(app: &mut App) -> Style {
 
 fn open_deny_prompt(app: &mut App, scope: &str) {
     app.permission_prompt.push(
-        IME_PROMPT_ID.into(),
+        local_asker(IME_PROMPT_ID),
         ToolKey::native(IME_TOOL),
         vec![scope.into()],
-        None,
         ProjectAnswers::Saved,
         None,
     );
@@ -4338,10 +4351,9 @@ fn an_input_edit_meets_a_prompt_opened_since_the_last_frame() {
     draw_to_buffer(&mut app);
 
     app.permission_prompt.push(
-        "perm-1".into(),
+        local_asker("perm-1"),
         maki_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        None,
         ProjectAnswers::Saved,
         None,
     );
@@ -5926,39 +5938,142 @@ fn allow_once(ask_id: &str) -> String {
     TaggedAnswer::new(ask_id, PermissionAnswer::AllowOnce).encode()
 }
 
+/// What the host says when it asks about {call} of {tool}.
+fn permission_ask(call: &str, tool: &str) -> PermissionAsk {
+    PermissionAsk {
+        tool_call: ToolCallId(call.into()),
+        tool: tool.into(),
+        raw_input: Value::Null,
+        scopes: vec!["ls".into()],
+        reason: None,
+        file_context: None,
+        project_answers: HostProjectAnswers::Saved,
+    }
+}
+
+/// The host asks about {call}, under an ask named {call} too.
+pub(crate) fn host_asks(app: &mut App, call: &str, tool: &str, subagent: Option<&str>) {
+    let ask = AskId(call.into());
+    let permission = permission_ask(call, tool);
+    app.host_permission(ask, subagent.map(str::to_owned), permission);
+}
+
+#[track_caller]
+fn assert_allowed(actions: &[Action], ask: &str) {
+    assert!(
+        matches!(
+            actions,
+            [Action::AnswerAsk { ask: answered, answer: PermissionAnswer::AllowOnce }]
+                if answered.0 == ask
+        ),
+        "{ASK_NOT_ANSWERED}"
+    );
+}
+
 /// Subagents run in parallel and each parks its own tool call on its own ask.
-/// Every answer has to reach the subagent that asked, tagged with its own ask,
-/// or that tool call waits forever.
+/// Every answer has to name the host's ask it settles, or that tool call
+/// waits forever.
 #[test]
 fn concurrent_subagent_permission_requests_are_each_answered() {
-    let (first_tx, mut first_rx) = unbounded_channel();
-    let (second_tx, mut second_rx) = unbounded_channel();
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    for (parent, ask, tx) in [
-        ("sub-a", FIRST_ASK, first_tx),
-        ("sub-b", SECOND_ASK, second_tx),
-    ] {
-        app.update(Msg::Agent(Box::new(Envelope {
-            event: AgentEvent::PermissionRequest {
-                id: ask.into(),
-                tool: ToolKey::native("bash"),
-                scopes: vec!["ls".into()],
-                reason: None,
-            },
-            subagent: Some(subagent_info_with_tx(parent, RESEARCH_NAME, Some(tx))),
-            run_id: 1,
-        })));
-    }
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, Some("sub-a"));
+    host_asks(&mut app, SECOND_ASK, ASKED_TOOL, Some("sub-b"));
 
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_eq!(first_rx.try_recv().unwrap(), allow_once(FIRST_ASK));
-    assert!(second_rx.is_empty(), "the queued ask is still unanswered");
+    let first = app.update(Msg::Key(key(KeyCode::Char('y'))));
+    assert_allowed(&first, FIRST_ASK);
+    assert!(app.permission_prompt.is_open(), "the queued ask waits");
 
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_eq!(second_rx.try_recv().unwrap(), allow_once(SECOND_ASK));
+    let second = app.update(Msg::Key(key(KeyCode::Char('y'))));
+    assert_allowed(&second, SECOND_ASK);
     assert!(!app.permission_prompt.is_open());
+}
+
+/// The host raises the asks of the session it runs, so the agent's own
+/// request opens nothing, and an ask the host announces again after a
+/// resubscribe shows once.
+#[test]
+fn only_the_hosts_ask_opens_the_prompt() {
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    ask_permission(&mut app);
+    assert!(!app.permission_prompt.is_open());
+
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
+    let answered = app.update(Msg::Key(key(KeyCode::Char('y'))));
+
+    assert_allowed(&answered, FIRST_ASK);
+    assert!(!app.permission_prompt.is_open(), "{ASK_NOT_ANSWERED}");
+}
+
+/// Another client answered the ask on screen: it closes saying where, and
+/// the guidance the user was typing for it joins the input as a draft.
+#[test_case("", HALF_TYPED.to_owned() ; "into_an_empty_input")]
+#[test_case(HELD_INPUT, format!("{HELD_INPUT}\n{HALF_TYPED}") ; "below_what_the_input_holds")]
+fn an_ask_answered_elsewhere_keeps_what_was_typed(input: &str, kept: String) {
+    let mut app = test_app();
+    app.input_box.set_input(input);
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
+    app.update(Msg::Key(key(KeyCode::Char('n'))));
+    type_keys(&mut app, HALF_TYPED);
+
+    app.ask_resolved(&AskId(FIRST_ASK.into()), Some(ANSWERED_ELSEWHERE.into()));
+
+    assert!(!app.permission_prompt.is_open());
+    assert_eq!(app.status_bar.flash_text(), Some(ANSWERED_ELSEWHERE));
+    assert_eq!(app.input_box.buffer.value(), kept);
+}
+
+fn its_answer_won(app: &mut App) {
+    app.ask_resolved(&AskId(FIRST_ASK.into()), None);
+}
+
+fn another_answer_won(app: &mut App) {
+    let ask = AskId(FIRST_ASK.into());
+    app.ask_resolved(&ask, Some(ANSWERED_ELSEWHERE.into()));
+    app.answer_lost(&ask);
+}
+
+fn refused_before_it_settled(app: &mut App) {
+    let ask = AskId(FIRST_ASK.into());
+    app.answer_lost(&ask);
+    app.ask_resolved(&ask, Some(ANSWERED_ELSEWHERE.into()));
+}
+
+/// The tab's own answer already took the ask off the screen. When it won,
+/// the ask settles quietly. When another client's answer came first, the
+/// user hears theirs did not count, once, from whichever the host says
+/// first: the ask settled by that client, or the refusal of the tab's.
+#[test_case(its_answer_won, None ; "its_answer_won")]
+#[test_case(another_answer_won, Some(ANSWERED_ELSEWHERE) ; "another_answer_won")]
+#[test_case(refused_before_it_settled, Some(ANSWER_LOST) ; "refused_before_it_settled")]
+fn an_ask_the_tab_answered_says_only_if_it_lost(settle: fn(&mut App), told: Option<&str>) {
+    let mut app = test_app();
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
+
+    settle(&mut app);
+
+    assert_eq!(app.status_bar.flash_text(), told);
+}
+
+/// After a catch-up the host rebuilt from its fold, an ask it no longer
+/// announces was settled while the tab was away, so it leaves the prompt.
+/// One it announces stays.
+#[test]
+fn a_rebuilt_catch_up_drops_the_asks_settled_away() {
+    let mut app = test_app();
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
+    host_asks(&mut app, SECOND_ASK, ASKED_TOOL, None);
+
+    app.asks_standing(&[AskId(SECOND_ASK.into())]);
+
+    assert!(!app.permission_prompt.holds(&AskId(FIRST_ASK.into())));
+    assert!(app.permission_prompt.holds(&AskId(SECOND_ASK.into())));
+    assert_eq!(app.status_bar.flash_text(), None);
 }
 
 #[test]
@@ -7244,6 +7359,7 @@ fn answer_channel(app: &mut App) -> UnboundedReceiver<String> {
     answer_rx
 }
 
+/// The agent's own request, which the host raises as its ask.
 fn ask_permission(app: &mut App) {
     app.update(agent_msg(AgentEvent::PermissionRequest {
         id: FIRST_ASK.into(),
@@ -7258,13 +7374,9 @@ const ASK_REASON: &str = "plugin wants a human to look";
 #[test]
 fn permission_request_reason_reaches_the_prompt() {
     let mut app = test_app();
-    let _answers = answer_channel(&mut app);
-    app.update(agent_msg(AgentEvent::PermissionRequest {
-        id: FIRST_ASK.into(),
-        tool: ToolKey::native("bash"),
-        scopes: vec!["ls".into()],
-        reason: Some(ASK_REASON.into()),
-    }));
+    let mut permission = permission_ask(FIRST_ASK, ASKED_TOOL);
+    permission.reason = Some(ASK_REASON.into());
+    app.host_permission(AskId(FIRST_ASK.into()), None, permission);
 
     assert!(app.permission_prompt.is_asking(FIRST_ASK));
     assert!(rendered(&mut app).contains(ASK_REASON));
@@ -7301,19 +7413,23 @@ fn held_keys_never_answer_a_prompt_that_opened_while_they_waited(
     let mut app = test_app();
     let probe = install_override(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     setup(&mut app);
-    let answer_rx = answer_channel(&mut app);
+    let _answers = answer_channel(&mut app);
 
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
     type_keys(&mut app, "y");
-    ask_permission(&mut app);
-    if handler_done {
-        app.keybind_done(tab.id());
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
+    let replayed = if handler_done {
+        app.keybind_done(tab.id())
     } else {
         let _ = app.tick();
-    }
+        Vec::new()
+    };
 
-    assert!(app.permission_prompt.is_open());
-    assert!(answer_rx.is_empty(), "the held y answered the prompt");
+    let answered = replayed
+        .iter()
+        .any(|action| matches!(action, Action::AnswerAsk { .. }));
+    assert!(app.permission_prompt.is_open(), "{HELD_Y_ANSWERED}");
+    assert!(!answered, "{HELD_Y_ANSWERED}");
     assert_eq!(app.status_bar.flash_text(), Some(HELD_KEYS_DROPPED));
 }
 
@@ -7957,12 +8073,20 @@ fn open_permission_prompt(app: &mut App) {
     ask_tool_permission(app, "bash");
 }
 
+/// An ask the prompt answers on its own channel, as a plugin session's.
+pub(crate) fn local_asker(id: &str) -> Asker {
+    Asker {
+        id: id.into(),
+        subagent_id: None,
+        ask: None,
+    }
+}
+
 pub(crate) fn ask_tool_permission(app: &mut App, tool: &str) {
     app.permission_prompt.push(
-        "perm-1".into(),
+        local_asker("perm-1"),
         ToolKey::native(tool),
         vec!["execute".into()],
-        None,
         ProjectAnswers::Saved,
         None,
     );
@@ -10266,10 +10390,9 @@ fn a_pending_permission_prompt_answers_before_the_package_review() {
         plan: PackPlan::default(),
     });
     app.permission_prompt.push(
-        "id".into(),
+        local_asker("id"),
         maki_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        None,
         ProjectAnswers::Saved,
         None,
     );
@@ -11124,23 +11247,29 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
     );
 }
 
-#[test]
-fn ctrl_c_denies_permission_prompt() {
+/// Ctrl+C denies the ask on screen instead of quitting. A host ask's denial
+/// goes back to the host as a command.
+#[test_case(|app| ask_tool_permission(app, ASKED_TOOL), None ; "a_plugin_sessions_ask")]
+#[test_case(|app| host_asks(app, FIRST_ASK, ASKED_TOOL, None), Some(FIRST_ASK) ; "a_host_ask")]
+fn ctrl_c_denies_permission_prompt(ask: fn(&mut App), denied: Option<&str>) {
     let mut app = test_app();
-    app.permission_prompt.push(
-        "id".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
+    ask(&mut app);
     assert!(app.permission_prompt.is_open());
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert_eq!(app.exit_request, ExitRequest::None);
     assert!(!app.permission_prompt.is_open());
-    assert!(actions.is_empty());
+    let sent = match actions.as_slice() {
+        [
+            Action::AnswerAsk {
+                ask,
+                answer: PermissionAnswer::Deny,
+            },
+        ] => Some(ask.0.as_str()),
+        _ => None,
+    };
+    assert_eq!(sent, denied);
+    assert_eq!(actions.len(), usize::from(denied.is_some()));
 }
 
 const TEST_AREA: Rect = Rect {
@@ -11356,10 +11485,9 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
     open_split_window(&mut app, maki_lua::Split::Left);
     open_split_window(&mut app, maki_lua::Split::Above);
     app.permission_prompt.push(
-        "perm-1".into(),
+        local_asker("perm-1"),
         maki_config::ToolKey::native("bash"),
         vec!["ls".into()],
-        None,
         ProjectAnswers::Saved,
         None,
     );
@@ -11625,6 +11753,25 @@ fn ended_subagent_refuses_typed_message_with_its_reason() {
     );
 }
 
+/// A subagent the host announced takes a typed message as a host command,
+/// past its chat's control. One the host never announced, like a plugin
+/// session's, takes it on that control.
+#[test_case(true, 0 ; "announced_by_the_host")]
+#[test_case(false, 1 ; "unknown_to_the_host")]
+fn a_message_for_a_subagent_goes_the_way_its_host_knows_it(announced: bool, on_control: usize) {
+    let (mut app, control) = app_with_subagent_inbox();
+    let (shared, feed, _posted) = shared_queue::queue(None);
+    app.queue.set_shared(shared);
+    if announced {
+        feed.subagent(TASK_ID.into(), Some(SessionId(TASK_CHILD.into())));
+    }
+
+    type_and_submit(&mut app, FOR_THE_SUBAGENT);
+
+    assert_eq!(control.len(), on_control);
+    assert_eq!(app.status_bar.flash_text(), None);
+}
+
 /// A finished subagent's chat is a transcript: no box to type into, and
 /// Enter sends nothing.
 #[test]
@@ -11788,10 +11935,9 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
     app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.permission_prompt.push(
-        "id".into(),
+        local_asker("id"),
         maki_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        None,
         ProjectAnswers::Saved,
         None,
     );
@@ -11804,10 +11950,9 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
 
     app.permission_prompt.close();
     app.permission_prompt.push(
-        "id".into(),
+        local_asker("id"),
         maki_config::ToolKey::Wildcard,
         vec![],
-        None,
         ProjectAnswers::Saved,
         None,
     );

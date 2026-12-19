@@ -9,15 +9,16 @@ use std::mem;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use maki_agent::agent::live_snapshot;
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, CompactTrigger, Envelope, InputId, InputSource, McpCommand,
-    RunLedger, RunTotals, SessionDefaults, SessionEndReason, SubagentInfo,
+    AgentEvent, AgentInput, AgentMode, CompactTrigger, Delivery, Envelope, InputId, InputSource,
+    McpCommand, RunLedger, RunTotals, SessionControl, SessionDefaults, SessionEndReason,
+    SubagentInfo,
 };
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, BtwId, BtwUpdate, CancelTarget,
@@ -28,7 +29,7 @@ use maki_protocol::{
     Subscriber, Subscription, SubscriptionId, ToolCallId, ToolInfo, feature,
 };
 use maki_providers::model::Model;
-use maki_providers::{ImageSource, Message, Role};
+use maki_providers::{ImageSource, Message, RequestOptions, Role};
 use maki_storage::{StateDir, paths};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
@@ -227,6 +228,9 @@ pub(super) struct Driver {
     /// Who asked for each rewind the agent has yet to take, oldest first,
     /// so its cut or its miss names the client that asked.
     rewinds: VecDeque<SubscriptionId>,
+    /// Each subagent's inbox, by the call that opened it, as its stamped
+    /// events name it. `SubagentSend` finds it through the fold's `Origin`.
+    inboxes: HashMap<String, Inbox>,
     inputs_name_runs: bool,
     /// What an in-process frontend built for the items it queued, kept
     /// while each can still run.
@@ -238,6 +242,13 @@ pub(super) struct Driver {
     input_ended: bool,
     end_reason: Option<EndReason>,
     closers: Vec<oneshot::Sender<SessionTotals>>,
+}
+
+/// Where a subagent takes messages typed for it, and the settings they run
+/// under. Weak, so a subagent that ended is not kept alive for its inbox.
+struct Inbox {
+    control: Weak<SessionControl>,
+    opts: Option<RequestOptions>,
 }
 
 /// The side questions in flight. Each runs as its own task and hands its
@@ -416,6 +427,7 @@ impl Driver {
             acks: Acks::default(),
             dispatched: None,
             rewinds: VecDeque::new(),
+            inboxes: HashMap::new(),
             inputs_name_runs,
             local: HashMap::new(),
             joining: Joining::Closed,
@@ -546,6 +558,9 @@ impl Driver {
                 self.steered(text);
             }
         }
+        if let Some(info) = &subagent {
+            self.note_inbox(info);
+        }
         let (rewound_by, cut) = match (&event, &subagent) {
             (
                 AgentEvent::HistoryCut {
@@ -575,6 +590,73 @@ impl Driver {
         if let Some(permission) = permission {
             self.ask_permission(permission, subagent.as_ref()).await;
         }
+    }
+
+    /// Every event of a subagent names its control, so the first one keeps
+    /// it and a later stamp fills in the settings the first lacked. Runs per
+    /// event, so a known inbox costs no allocation.
+    fn note_inbox(&mut self, info: &SubagentInfo) {
+        if let Some(inbox) = self.inboxes.get_mut(&info.parent_tool_use_id)
+            && Weak::as_ptr(&inbox.control) == Arc::as_ptr(&info.control)
+        {
+            inbox.opts = info.opts.or(inbox.opts);
+            return;
+        }
+        self.inboxes
+            .retain(|_, inbox| inbox.control.strong_count() > 0);
+        self.inboxes.insert(
+            info.parent_tool_use_id.clone(),
+            Inbox {
+                control: Arc::downgrade(&info.control),
+                opts: info.opts,
+            },
+        );
+    }
+
+    /// Hands `input` to the inbox of the running subagent `child`, read at
+    /// its next turn boundary under the subagent's own settings, the way a
+    /// message typed in its tab always went. A subagent that ended, or was
+    /// never announced, is not running.
+    fn send_to_subagent(
+        &self,
+        child: &SessionId,
+        input: PromptInput,
+        by: &SubscriptionId,
+    ) -> Result<CommandAck, ApiError> {
+        let not_running = || rejected(RejectCode::NotRunning, SUBAGENT_NOT_RUNNING);
+        let inbox = self
+            .log
+            .view
+            .subagents
+            .get(child)
+            .filter(|subagent| subagent.ended.is_none())
+            .and_then(|subagent| self.inboxes.get(&subagent.origin.parent_tool_call.0))
+            .ok_or_else(not_running)?;
+        let control = inbox.control.upgrade().ok_or_else(not_running)?;
+        let PromptInput { text, images } = input;
+        let images = images
+            .into_iter()
+            .filter_map(|image| ImageSource::try_from(image).ok())
+            .collect();
+        let defaults = SessionDefaults {
+            workflow: false,
+            ..self.defaults
+        };
+        let mut message = AgentInput::from_defaults(
+            text,
+            AgentMode::Build,
+            images,
+            defaults,
+            self.source(Some(by)),
+        );
+        if let Some(opts) = inbox.opts {
+            message.thinking = opts.thinking;
+            message.fast = opts.fast;
+        }
+        control
+            .send(message, Delivery::NextTurn)
+            .map_err(|reason| rejected(RejectCode::NotRunning, &reason.to_string()))?;
+        Ok(CommandAck::Accepted)
     }
 
     /// Opens the run of dispatched work, as its sender's.
@@ -1407,7 +1489,7 @@ impl Driver {
             Command::Rewind { to } => self.rewind(&to, by),
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
             Command::TaskStop { .. } => Err(unsupported(feature::TASK_STOP)),
-            Command::SubagentSend { .. } => Err(unsupported(feature::SUBAGENT_SEND)),
+            Command::SubagentSend { child, input } => self.send_to_subagent(&child, input, by),
             Command::Btw { id, question } => self.ask_btw(id, question, by),
             Command::Shell { .. } => Err(unsupported(feature::SHELL)),
             Command::Reload => Err(unsupported(feature::RELOAD)),

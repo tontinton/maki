@@ -254,7 +254,8 @@ impl SessionControl {
         self.lock().activity = activity;
     }
 
-    pub(crate) async fn wait_nonempty(&self) {
+    /// Resolves once a message waits in the inbox.
+    pub async fn wait_nonempty(&self) {
         loop {
             let notified = self.pushed.notified();
             if !self.is_empty() {

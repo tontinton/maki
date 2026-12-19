@@ -36,9 +36,10 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::AgentInput;
+use maki_agent::permissions::PermissionAnswer;
 use maki_agent::{BufferSnapshot, TaskEnd, ToolDoneEvent, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
-use maki_protocol::Cursor;
+use maki_protocol::{AskId, Cursor};
 use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellWidth};
@@ -307,6 +308,11 @@ pub enum Action {
     },
     /// The host cuts the session back to the cursor.
     Rewind(Cursor),
+    /// The user's answer to the host's permission ask.
+    AnswerAsk {
+        ask: AskId,
+        answer: PermissionAnswer,
+    },
     /// `/new` swapped a blank session in, which the host runs from here.
     NewSession,
     /// A copy of this session, to run beside it and take the focus.

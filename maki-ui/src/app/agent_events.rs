@@ -2,6 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolDoneEvent};
+use maki_config::ToolKey;
+use maki_protocol::{AskId, PermissionAsk};
 use maki_providers::{TokenUsage, add_cost};
 use maki_storage::sessions::StoredTokenUsage;
 
@@ -11,11 +13,23 @@ use super::{
 };
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
-use crate::components::permission_prompt::ProjectAnswers;
+use crate::components::permission_prompt::{Asker, ProjectAnswers};
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
 };
 use crate::markdown::TRUNCATION_PREFIX;
+
+pub(super) const ANSWER_LOST: &str = "answered elsewhere first, your answer did not count";
+
+/// Who raises the asks a stream of events carries.
+#[derive(PartialEq)]
+enum Asks {
+    /// The host, as `Ask`s of its own: the tab's session and its subagents.
+    Host,
+    /// The session itself, through its events: a plugin's own session,
+    /// which runs off the host.
+    Session,
+}
 
 fn cap_error_text(message: &str) -> String {
     match message.char_indices().nth(ERROR_BUBBLE_MAX_CHARS) {
@@ -132,7 +146,7 @@ impl App {
         // What an adopted subagent sent before its call moved belongs to its
         // task, not to the run, and may land after the next run started.
         if let Some(plugin) = task_id_of(&envelope).and_then(|id| self.task_plugin(id)) {
-            self.deliver(envelope, Some(plugin));
+            self.deliver_from(envelope, Some(plugin), Asks::Host);
             return;
         }
         if envelope.run_id != self.run_id && !self.is_racing_receipt(&envelope) {
@@ -150,7 +164,7 @@ impl App {
             }
             return;
         }
-        self.deliver(envelope, None);
+        self.deliver_from(envelope, None, Asks::Host);
     }
 
     /// A move racing Esc lands after the run it moved out of. Its task lives
@@ -166,8 +180,13 @@ impl App {
     /// `plugin` names the plugin whose session sent the event, which the chat
     /// shows as a task of that plugin. Those events skip the run gate above:
     /// the session outlives turns, Esc and rewinds, so the only gate is the
-    /// chat session, which the event loop already matched.
+    /// chat session, which the event loop already matched. A plugin's own
+    /// session runs off the host, so it asks through its events.
     pub(crate) fn deliver(&mut self, envelope: Envelope, plugin: Option<Arc<str>>) {
+        self.deliver_from(envelope, plugin, Asks::Session);
+    }
+
+    fn deliver_from(&mut self, envelope: Envelope, plugin: Option<Arc<str>>, asks: Asks) {
         let Some(envelope) = self.route_outside_chats(envelope, plugin.is_some()) else {
             return;
         };
@@ -227,7 +246,7 @@ impl App {
 
         self.account_usage(chat_idx, subagent_id.as_deref(), &event);
 
-        let Some(event) = self.answer_request(chat_idx, subagent_id, event) else {
+        let Some(event) = self.answer_request(chat_idx, subagent_id, event, asks) else {
             return;
         };
 
@@ -380,6 +399,7 @@ impl App {
         chat_idx: usize,
         subagent_id: Option<String>,
         event: AgentEvent,
+        asks: Asks,
     ) -> Option<AgentEvent> {
         match event {
             AgentEvent::QueueItemConsumed { text, images } => {
@@ -389,29 +409,120 @@ impl App {
                     self.chats[chat_idx].show_user_message(text, images);
                 }
             }
+            // The host raises it as an `Ask`, see `Self::host_permission`.
+            AgentEvent::PermissionRequest { .. } if asks == Asks::Host => {}
             AgentEvent::PermissionRequest {
                 id,
                 tool,
                 scopes,
                 reason,
             } => {
-                let project_answers =
-                    ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
-                self.open_prompt(|app| {
-                    app.permission_prompt.push(
-                        id,
-                        tool,
-                        scopes,
-                        subagent_id,
-                        project_answers,
-                        reason,
-                    );
-                });
+                let asker = Asker {
+                    id,
+                    subagent_id,
+                    ask: None,
+                };
+                self.ask_permission(asker, tool, scopes, reason);
             }
             AgentEvent::AuthRequired => self.park_for_auth(chat_idx),
             event => return Some(event),
         }
         None
+    }
+
+    fn ask_permission(
+        &mut self,
+        asker: Asker,
+        tool: ToolKey,
+        scopes: Vec<String>,
+        reason: Option<String>,
+    ) {
+        let project_answers =
+            ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
+        self.open_prompt(|app| {
+            app.permission_prompt
+                .push(asker, tool, scopes, project_answers, reason);
+        });
+    }
+
+    /// The host asks about a call of the session, or of the subagent the
+    /// call `subagent` opened. The answer goes back as a command, so every
+    /// client sees it settled. A resubscribe can announce an ask again, even
+    /// one whose answer is on its way.
+    pub(crate) fn host_permission(
+        &mut self,
+        ask: AskId,
+        subagent: Option<String>,
+        permission: PermissionAsk,
+    ) {
+        if self.permission_prompt.holds(&ask) || self.answered_asks.contains(&ask) {
+            return;
+        }
+        let PermissionAsk {
+            tool_call,
+            tool,
+            scopes,
+            reason,
+            ..
+        } = permission;
+        let tool = ToolKey::parse(&tool).unwrap_or_else(|_| ToolKey::Native(tool.into()));
+        let asker = Asker {
+            id: tool_call.0,
+            subagent_id: subagent,
+            ask: Some(ask),
+        };
+        self.ask_permission(asker, tool, scopes, reason);
+    }
+
+    /// The host settled `ask`. When another client answered it while it was
+    /// on screen, or before the tab's own answer, `note` says where, and the
+    /// guidance the user was typing for it stays as a draft in the input.
+    pub(crate) fn ask_resolved(&mut self, ask: &AskId, note: Option<String>) {
+        let answered = self.answered_asks.remove(ask);
+        let withdrawn = self.permission_prompt.withdraw(ask);
+        if !answered && withdrawn.is_none() {
+            return;
+        }
+        if let Some(draft) = withdrawn.and_then(|withdrawn| withdrawn.draft) {
+            self.keep_draft(&draft);
+        }
+        if let Some(note) = note {
+            self.flash(note);
+        }
+    }
+
+    /// The host refused the tab's answer to `ask`, which another answer
+    /// settled first. Said only when its `AskResolved` has not said it.
+    pub(crate) fn answer_lost(&mut self, ask: &AskId) {
+        if self.answered_asks.remove(ask) {
+            self.flash(ANSWER_LOST.to_owned());
+        }
+    }
+
+    /// A catch-up the host rebuilt from its fold announced `standing`, the
+    /// only asks still pending, so every other one was settled while the
+    /// tab was away.
+    pub(crate) fn asks_standing(&mut self, standing: &[AskId]) {
+        let settled: Vec<AskId> = self
+            .permission_prompt
+            .asks()
+            .filter(|ask| !standing.contains(ask))
+            .cloned()
+            .collect();
+        for ask in &settled {
+            self.ask_resolved(ask, None);
+        }
+        self.answered_asks.retain(|ask| standing.contains(ask));
+    }
+
+    /// Joins `draft` to what the input holds, below it, so neither is lost.
+    fn keep_draft(&mut self, draft: &str) {
+        let buffer = &mut self.input_box.buffer;
+        buffer.move_to_end();
+        if !buffer.value().trim().is_empty() {
+            buffer.add_line();
+        }
+        buffer.insert_text(draft);
     }
 
     fn park_for_auth(&mut self, chat_idx: usize) {

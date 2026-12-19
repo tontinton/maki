@@ -831,6 +831,11 @@ that already came.
 - The host decides "not running" from what it can stop now, not from the fold alone, so
   a call that ended between the event and the cancel is refused, never acknowledged
   with nothing done.
+- `Command::SubagentSend { child }` names a subagent the same way. Its message waits in
+  the subagent's inbox for its next turn boundary, under the subagent's own settings, as
+  a message typed in its TUI tab always did. A subagent that ended or was never
+  announced gets `NotRunning`, so no client waits on a message nobody reads. A host
+  that runs it advertises `subagent_send`.
 
 ## 26. The native wire
 

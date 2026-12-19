@@ -1,7 +1,8 @@
 //! Tools the suite's scripted model calls: one that meets the permission
 //! prompt, one that stands in for a subagent asking through the root, one
-//! that works until it is stopped, and one that streams to a live buffer
-//! while the run is otherwise quiet, like a chatty `bash`.
+//! that works until it is stopped or its stand-in subagent takes a message,
+//! and one that streams to a live buffer while the run is otherwise quiet,
+//! like a chatty `bash`.
 
 use std::borrow::Cow;
 use std::future::ready;
@@ -14,9 +15,11 @@ use maki_agent::tools::{
     PermissionScopes, Tool, ToolContext, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
 };
 use maki_agent::{
-    AgentEvent, Envelope, SessionControl, SharedBuf, SnapshotLine, SubagentInfo, ToolOutput,
+    AgentEvent, AgentInput, Envelope, SessionControl, SharedBuf, SnapshotLine, SubagentInfo,
+    ToolOutput,
 };
 use maki_config::ToolKey;
+use maki_providers::{RequestOptions, ThinkingConfig};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::sleep;
@@ -34,6 +37,12 @@ pub(super) const LINES_FIELD: &str = "lines";
 pub(super) const SUBAGENT_FIELD: &str = "subagent";
 /// What a held call answers once it was stopped.
 pub(super) const STOPPED: &str = "stopped";
+/// Starts what a held call answers once its stand-in subagent took a
+/// message, see [`took`].
+const TOOK: &str = "took";
+const FAST: &str = "fast";
+/// The stand-in subagent's own thinking, which the session's is not.
+const SUBAGENT_THINKING_BUDGET: u32 = 2048;
 pub(super) const TARGET_FIELD: &str = "target";
 pub(super) const ANSWERABLE_FIELD: &str = "answerable";
 /// The call the stand-in subagent asks about, under its own session.
@@ -183,9 +192,26 @@ impl ToolInvocation for DelegateCall {
     }
 }
 
+/// The settings the stand-in subagent runs under, unlike the session's, so
+/// a message handed to it shows whose settings it came under.
+pub(super) fn subagent_options() -> RequestOptions {
+    RequestOptions {
+        thinking: ThinkingConfig::Budget(SUBAGENT_THINKING_BUDGET),
+        fast: true,
+        ..RequestOptions::default()
+    }
+}
+
+/// What a held call answers once its stand-in subagent took `message`
+/// under `thinking` and `fast`.
+pub(super) fn took(message: &str, thinking: ThinkingConfig, fast: bool) -> String {
+    format!("{TOOK} {message}, {thinking:?}, {FAST} {fast}")
+}
+
 /// Works until it is stopped. With `subagent` it opens a stand-in subagent
 /// session where a host stops subagents, by its call's id, and waits on
-/// that session instead of its own call.
+/// that session instead of its own call, until it is stopped or takes a
+/// message from its inbox.
 struct Hold;
 
 struct HoldCall {
@@ -218,12 +244,18 @@ impl ToolInvocation for HoldCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            if self.subagent {
-                hold_subagent(ctx).await;
-            } else {
-                ctx.cancel.cancelled().await;
-            }
-            ToolExecResult::from(Ok(ToolOutput::Plain(STOPPED.into())))
+            let taken = match self.subagent {
+                true => hold_subagent(ctx).await,
+                false => {
+                    ctx.cancel.cancelled().await;
+                    None
+                }
+            };
+            let output = taken.map_or_else(
+                || STOPPED.to_owned(),
+                |input| took(&input.message, input.thinking, input.fast),
+            );
+            ToolExecResult::from(Ok(ToolOutput::Plain(output.into())))
         })
     }
 }
@@ -298,9 +330,10 @@ impl ToolInvocation for LiveCall {
     }
 }
 
-/// Speaks once as a subagent, so the host announces it, waits for its
-/// stop, and closes its stream, as a real subagent's relay does.
-async fn hold_subagent(ctx: &ToolContext) {
+/// Speaks once as a subagent, so the host announces it, waits for its stop
+/// or a message, and closes its stream, as a real subagent's relay does. A
+/// message it takes is consumed as a real subagent's turn boundary does.
+async fn hold_subagent(ctx: &ToolContext) -> Option<AgentInput> {
     let call = ctx.tool_use_id.clone().unwrap_or_default();
     let control = Arc::new(SessionControl::new(&ctx.cancel));
     let slot = ctx
@@ -311,7 +344,7 @@ async fn hold_subagent(ctx: &ToolContext) {
         name: SUBAGENT_NAME.into(),
         prompt: None,
         model: None,
-        opts: None,
+        opts: Some(subagent_options()),
         answer_tx: None,
         control: Arc::clone(&control),
         parent_call: None,
@@ -325,9 +358,21 @@ async fn hold_subagent(ctx: &ToolContext) {
         text: SUBAGENT_NAME.into(),
     };
     let _ = ctx.event_tx.send_envelope(stamped(text));
-    control.token().cancelled().await;
+    let stop = control.token();
+    let taken = tokio::select! {
+        () = stop.cancelled() => None,
+        () = control.wait_nonempty() => control.remove(0),
+    };
+    if let Some(input) = &taken {
+        let consumed = AgentEvent::QueueItemConsumed {
+            text: input.message.clone(),
+            images: input.images.clone(),
+        };
+        let _ = ctx.event_tx.send_envelope(stamped(consumed));
+    }
     ctx.subagent_cancels.retire(&call, slot);
     let _ = ctx
         .event_tx
         .send_envelope(stamped(AgentEvent::StreamClosed));
+    taken
 }

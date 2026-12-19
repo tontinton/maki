@@ -79,7 +79,7 @@ use maki_lua::{
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
-use maki_protocol::BtwId;
+use maki_protocol::{AskId, BtwId};
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
 use maki_storage::StateDir;
@@ -571,6 +571,9 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
+    /// The host asks the tab answered, until they resolve, so an answer that
+    /// lost the race is told, see [`Self::ask_resolved`].
+    answered_asks: HashSet<AskId>,
     pub(super) permissions_picker: PermissionsPicker,
     pub(super) plan_form: PlanForm,
     pub(super) status_bar: StatusBar,
@@ -736,6 +739,7 @@ impl App {
             file_picker: FilePickerModal::new(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
+            answered_asks: HashSet::new(),
             permissions_picker: PermissionsPicker::new(),
             plan_form: PlanForm::new(),
             status_bar: StatusBar::new(flash),
@@ -1530,10 +1534,16 @@ impl App {
                 if key::BACKGROUND.matches(key) {
                     return Some(self.run_builtin(BuiltinAction::Background));
                 }
-                if let Some(answered) = self.permission_prompt.handle_key(key) {
-                    let encoded = TaggedAnswer::new(&answered.id, answered.answer).encode();
-                    self.send_to_agent(answered.subagent_id.as_deref(), encoded);
+                let Some(answered) = self.permission_prompt.handle_key(key) else {
+                    return Some(vec![]);
+                };
+                if let Some(ask) = answered.ask {
+                    self.answered_asks.insert(ask.clone());
+                    let answer = answered.answer;
+                    return Some(vec![Action::AnswerAsk { ask, answer }]);
                 }
+                let encoded = TaggedAnswer::new(&answered.id, answered.answer).encode();
+                self.send_to_agent(answered.subagent_id.as_deref(), encoded);
                 Some(vec![])
             }
             KeyboardOwner::PackReview => Some(match self.pack_review.handle_key(key) {

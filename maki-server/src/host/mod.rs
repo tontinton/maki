@@ -87,6 +87,7 @@ const FEATURES: &[&str] = &[
     feature::ATTEND,
     feature::CANCEL_TOOL,
     feature::CANCEL_SUBAGENT,
+    feature::SUBAGENT_SEND,
     feature::STEER,
 ];
 const MS_PER_SECOND: u64 = 1000;

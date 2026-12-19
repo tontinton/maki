@@ -100,9 +100,9 @@ pub(crate) struct TabSession {
     /// another client changed, refusals, the answers to its side questions
     /// and what a rewind left.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
-    /// Where the main chat answers its asks. A permission's answer reaches
-    /// the host as a command, see [`TabHost`], and the rest reach the agent
-    /// until every ask is a command.
+    /// Where the main chat retries a lapsed login, which the agent waits on
+    /// until the host raises auth asks. Permissions are host asks the tab
+    /// answers with a command, see [`HostUpdate::Ask`].
     pub(crate) answer_tx: UnboundedSender<String>,
     pub(crate) history: SharedMessages,
     pub(crate) deps: AgentDeps,
@@ -320,8 +320,7 @@ fn attach_session(
     publish_live_history(id.id(), &mirror);
     let mailbox = SessionMailbox::register(id.id());
     let (teardown, stop) = CancelToken::new();
-    let (runtime_answers, answers) = unbounded_channel();
-    let (answer_tx, tab_answers) = unbounded_channel();
+    let (answer_tx, answers) = unbounded_channel();
     let Attached {
         session,
         events,
@@ -338,7 +337,7 @@ fn attach_session(
         mirror: Arc::clone(&mirror),
         gauge: ContextGauge::restored(context_size),
         events: stream.sender(),
-        answer_tx: runtime_answers.clone(),
+        answer_tx: answer_tx.clone(),
         answers,
         prompt_slots: lua_prompt_slots(lua_handle, id),
         runs_from,
@@ -360,7 +359,6 @@ fn attach_session(
     let host = TabHost::new(
         (stream.clone(), agent_tx.clone()),
         session,
-        (tab_answers, runtime_answers),
         (Arc::clone(&facts), Arc::clone(&mirror)),
         (queue_feed, posted),
         runs_from,

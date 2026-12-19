@@ -89,13 +89,15 @@ pub struct Chat {
     /// A subagent's own settings; `None` on the main chat, which reads the
     /// session's.
     pub opts: Option<RequestOptions>,
-    /// A running subagent's control, whose inbox takes messages typed in its
-    /// chat. Taken when the chat finishes, since nothing would drain it after
-    /// that.
+    /// A running subagent's control, whose inbox the queue panel shows. The
+    /// host delivers what is typed for a subagent it announced, see
+    /// `App::queue_for_subagent`. Taken when the chat finishes, since nothing
+    /// would drain it after that.
     pub(crate) control: Option<Arc<SessionControl>>,
-    /// Where a subagent's permission answers go. It lives until the chat
-    /// finishes, not the turn, so a subagent moved off its turn can still be
-    /// answered.
+    /// Where a subagent retries a lapsed login, and where a plugin session's
+    /// subagent takes its permission answers, since the host raises asks only
+    /// for the sessions it runs. It lives until the chat finishes, not the
+    /// turn, so a subagent moved off its turn can still be answered.
     pub(crate) answer_tx: Option<UnboundedSender<String>>,
     /// Parked while another chat is in front, see `App::set_active_chat`.
     pub(crate) draft: Draft,

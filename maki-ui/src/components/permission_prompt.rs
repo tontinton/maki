@@ -10,6 +10,7 @@ use ratatui::widgets::Paragraph;
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
 use maki_config::ToolKey;
 use maki_config::project::TrustState;
+use maki_protocol::AskId;
 
 use crate::components::Overlay;
 use crate::components::form::{FORM_WRAP, render_form};
@@ -144,11 +145,21 @@ impl ProjectAnswers {
     }
 }
 
+/// Who waits on an answer: the call parked on it, the subagent whose call it
+/// is, and the host's ask when the host raised it. A plugin's own session
+/// asks without the host, so its answer goes to that session.
+pub struct Asker {
+    pub id: String,
+    pub subagent_id: Option<String>,
+    pub ask: Option<AskId>,
+}
+
 struct Request {
     id: String,
     tool: ToolKey,
     scopes: Vec<String>,
     subagent_id: Option<String>,
+    ask: Option<AskId>,
     allow_scopes: Vec<String>,
     project_answers: ProjectAnswers,
     /// Set when a plugin escalated the call, so the user sees why they are
@@ -162,7 +173,14 @@ struct Request {
 pub struct AnsweredRequest {
     pub id: String,
     pub subagent_id: Option<String>,
+    pub ask: Option<AskId>,
     pub answer: PermissionAnswer,
+}
+
+/// An ask the host settled without this prompt.
+pub(crate) struct Withdrawn {
+    /// The guidance the user was typing for it, kept so it is not lost.
+    pub(crate) draft: Option<String>,
 }
 
 /// Where the deny field's caret sits in the prompt's lines, before wrapping.
@@ -214,13 +232,17 @@ impl PermissionPrompt {
 
     pub fn push(
         &mut self,
-        id: String,
+        asker: Asker,
         tool: ToolKey,
         scopes: Vec<String>,
-        subagent_id: Option<String>,
         project_answers: ProjectAnswers,
         reason: Option<String>,
     ) {
+        let Asker {
+            id,
+            subagent_id,
+            ask,
+        } = asker;
         let allow_scopes = generalized_scopes(&tool, &scopes);
         let allow_scopes = if allow_scopes == scopes {
             vec![]
@@ -232,6 +254,7 @@ impl PermissionPrompt {
             tool,
             scopes,
             subagent_id,
+            ask,
             allow_scopes,
             project_answers,
             reason,
@@ -257,6 +280,34 @@ impl PermissionPrompt {
         self.queue.iter().any(|request| request.id == id)
     }
 
+    pub(crate) fn holds(&self, ask: &AskId) -> bool {
+        self.asks().any(|held| held == ask)
+    }
+
+    /// The host's asks it holds, the one on screen first.
+    pub(crate) fn asks(&self) -> impl Iterator<Item = &AskId> {
+        self.queue.iter().filter_map(|request| request.ask.as_ref())
+    }
+
+    /// The host settled {ask} without this prompt: another client answered
+    /// it, or it no longer stands. The ask behind it moves up with a clean
+    /// entry state, as after an answer.
+    pub(crate) fn withdraw(&mut self, ask: &AskId) -> Option<Withdrawn> {
+        let at = self
+            .queue
+            .iter()
+            .position(|request| request.ask.as_ref() == Some(ask))?;
+        let mut draft = None;
+        if at == 0 {
+            draft = (self.state == PromptState::DenyEditing)
+                .then(|| self.buffer.value().trim().to_owned())
+                .filter(|typed| !typed.is_empty());
+            self.reset_entry();
+        }
+        self.queue.remove(at);
+        Some(Withdrawn { draft })
+    }
+
     pub(crate) fn tool(&self) -> Option<&ToolKey> {
         self.queue.front().map(|request| &request.tool)
     }
@@ -268,6 +319,7 @@ impl PermissionPrompt {
         Some(AnsweredRequest {
             id: request.id,
             subagent_id: request.subagent_id,
+            ask: request.ask,
             answer,
         })
     }
@@ -538,33 +590,48 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CONFIRM_ALLOW_PROJECT_HINTS, CONFIRM_ALLOW_PROJECT_SESSION_HINTS,
+        Asker, CONFIRM_ALLOW_PROJECT_HINTS, CONFIRM_ALLOW_PROJECT_SESSION_HINTS,
         CONFIRM_DENY_PROJECT_HINTS, CONFIRM_DENY_PROJECT_SESSION_HINTS, Overlay, PermissionPrompt,
         ProjectAnswers, PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER,
         UNTRUSTED_NOTICE,
     };
+    use maki_protocol::AskId;
 
     const MAIN_ID: &str = "id";
     const SUB_ID: &str = "id-2";
     const SUB_AGENT: &str = "sub-2";
+    const MAIN_ASK: &str = "ask-1";
+    const SUB_ASK: &str = "ask-2";
+    const HALF_TYPED: &str = "use the fixture";
+
+    fn main_asker() -> Asker {
+        Asker {
+            id: MAIN_ID.into(),
+            subagent_id: None,
+            ask: Some(AskId(MAIN_ASK.into())),
+        }
+    }
 
     fn open_with(prompt: &mut PermissionPrompt, project_answers: ProjectAnswers) {
         prompt.push(
-            MAIN_ID.into(),
+            main_asker(),
             ToolKey::native("bash"),
             vec!["execute".into()],
-            None,
             project_answers,
             None,
         );
     }
 
     fn push_subagent_ask(prompt: &mut PermissionPrompt) {
+        let asker = Asker {
+            id: SUB_ID.into(),
+            subagent_id: Some(SUB_AGENT.into()),
+            ask: Some(AskId(SUB_ASK.into())),
+        };
         prompt.push(
-            SUB_ID.into(),
+            asker,
             ToolKey::native("read"),
             vec!["/tmp/x".into()],
-            Some(SUB_AGENT.into()),
             ProjectAnswers::Saved,
             None,
         );
@@ -661,14 +728,55 @@ mod tests {
     fn wildcard_tool_key_opens() {
         let mut prompt = PermissionPrompt::new();
         prompt.push(
-            MAIN_ID.into(),
+            main_asker(),
             ToolKey::Wildcard,
             vec![],
-            None,
             ProjectAnswers::Saved,
             None,
         );
         assert!(prompt.is_open());
+    }
+
+    /// An ask another client answered leaves the panel. The guidance the
+    /// user was typing for it comes back as a draft, and the ask behind it
+    /// moves up with a clean entry state.
+    #[test_case(true, Some(HALF_TYPED) ; "while_typing_guidance")]
+    #[test_case(false, None ; "before_typing")]
+    fn an_ask_settled_elsewhere_hands_back_what_was_typed(typing: bool, draft: Option<&str>) {
+        let mut prompt = open_prompt();
+        push_subagent_ask(&mut prompt);
+        if typing {
+            prompt.handle_key(key(KeyCode::Char('n')));
+            prompt.handle_paste(HALF_TYPED);
+        }
+
+        let withdrawn = prompt.withdraw(&AskId(MAIN_ASK.into()));
+
+        assert_eq!(
+            withdrawn.expect("the ask was on screen").draft.as_deref(),
+            draft
+        );
+        assert!(prompt.withdraw(&AskId(MAIN_ASK.into())).is_none());
+        let next = prompt
+            .handle_key(key(KeyCode::Char('y')))
+            .expect("the ask behind it answers at once");
+        assert_eq!(next.ask, Some(AskId(SUB_ASK.into())));
+    }
+
+    /// An ask behind the one on screen leaves without touching what the user
+    /// is typing.
+    #[test]
+    fn an_ask_settled_behind_the_screen_keeps_the_entry() {
+        let mut prompt = open_prompt();
+        push_subagent_ask(&mut prompt);
+        prompt.handle_key(key(KeyCode::Char('n')));
+        prompt.handle_paste(HALF_TYPED);
+
+        let withdrawn = prompt.withdraw(&AskId(SUB_ASK.into()));
+
+        assert!(withdrawn.is_some_and(|withdrawn| withdrawn.draft.is_none()));
+        assert_eq!(prompt.buffer.value(), HALF_TYPED);
+        assert!(!rendered(&prompt).contains(QUEUED_NOTICE));
     }
 
     /// Parallel subagents each park a tool call on their own ask. An ask that
@@ -799,10 +907,9 @@ mod tests {
     fn why_row_follows_reason(reason: Option<&str>) {
         let mut prompt = PermissionPrompt::new();
         prompt.push(
-            MAIN_ID.into(),
+            main_asker(),
             ToolKey::native("bash"),
             vec!["execute".into()],
-            None,
             ProjectAnswers::Saved,
             reason.map(str::to_owned),
         );

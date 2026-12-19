@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
 use maki_protocol::{
-    ApiError, BtwId, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor,
-    DropReason, Image, PromptInput, QueueItemId, RunCause, RunId, SessionConfig, SessionId,
-    ToolCallId,
+    ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandAck, CommandKey, ConfigChange,
+    Cursor, DropReason, Image, PermissionAnswer, PromptInput, QueueItemId, RunCause, RunId,
+    SessionConfig, SessionId, ToolCallId,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::SteeredQueue;
@@ -114,6 +115,10 @@ pub(crate) enum Asked {
     McpToggle,
     /// A rewind, which the tab applies only once the host cut.
     Rewind,
+    /// A message typed in a subagent's tab, which then never reaches it.
+    SubagentSend,
+    /// The tab's answer to a host ask, which then did not count.
+    Answer(AskId),
 }
 
 /// What the panel shows of an item.
@@ -440,6 +445,31 @@ impl TabQueue {
         self.post(Command::Cancel { target });
     }
 
+    /// The running subagent the call {call} opened, as the host announced
+    /// it. `None` for one of a session the host does not run.
+    pub(crate) fn subagent(&self, call: &str) -> Option<SessionId> {
+        self.shared.entries().subagents.get(call).cloned()
+    }
+
+    /// A message typed in a subagent's tab, for its inbox.
+    pub(crate) fn send_to_subagent(&self, child: SessionId, input: PromptInput) {
+        let command = Command::SubagentSend { child, input };
+        self.ask(mint_key(), command, Asked::SubagentSend);
+    }
+
+    /// The user's answer to the host's permission ask {ask}. A refusal
+    /// means another answer won, see [`super::HostUpdate::AnswerLost`].
+    pub(crate) fn answer(&self, ask: AskId, answer: AgentAnswer) {
+        let answer = AskAnswer::Permission {
+            answer: permission(answer),
+        };
+        let command = Command::Answer {
+            ask: ask.clone(),
+            answer,
+        };
+        self.ask(mint_key(), command, Asked::Answer(ask));
+    }
+
     /// For a command whose refusal changes nothing the tab shows: one that
     /// names what already left, or a session that ended.
     fn post(&self, command: Command) {
@@ -649,7 +679,7 @@ impl QueueFeed {
         entries.drained()
     }
 
-    pub(super) fn subagent(&self, call: String, child: Option<SessionId>) {
+    pub(crate) fn subagent(&self, call: String, child: Option<SessionId>) {
         let mut entries = self.shared.entries();
         match child {
             Some(child) => entries.subagents.insert(call, child),
@@ -662,6 +692,19 @@ impl QueueFeed {
 /// host knows a prompt by the key it was queued under, after a reopen.
 pub(super) fn mint_key() -> CommandKey {
     CommandKey(MakiId::generate().to_string())
+}
+
+fn permission(answer: AgentAnswer) -> PermissionAnswer {
+    match answer {
+        AgentAnswer::AllowOnce => PermissionAnswer::AllowOnce,
+        AgentAnswer::AllowSession => PermissionAnswer::AllowSession,
+        AgentAnswer::AllowAlwaysProject => PermissionAnswer::AllowAlwaysProject,
+        AgentAnswer::AllowAlwaysGlobal => PermissionAnswer::AllowAlwaysGlobal,
+        AgentAnswer::Deny | AgentAnswer::Unattended => PermissionAnswer::Deny,
+        AgentAnswer::DenyWithGuidance(guidance) => PermissionAnswer::DenyWithGuidance { guidance },
+        AgentAnswer::DenyAlwaysProject => PermissionAnswer::DenyAlwaysProject,
+        AgentAnswer::DenyAlwaysGlobal => PermissionAnswer::DenyAlwaysGlobal,
+    }
 }
 
 /// The queue shows what the user typed. The agent runs what the tab built.

@@ -34,7 +34,7 @@ use super::EXCLUDED_MODEL;
 use super::provider::Turn;
 use super::tools::{
     ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, LINES_FIELD, LIVE_LINES,
-    LIVE_TOOL, NO_ANSWER, SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD,
+    LIVE_TOOL, NO_ANSWER, SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD, subagent_options, took,
 };
 use super::ui::{
     BIND_KEY, BROADCAST_KEY, CALL_KEY, FLASH_KEY, FLOAT_KEY, REFUSED, hint, keymap, plugin_command,
@@ -176,6 +176,7 @@ pub enum Case {
     ForkCutsWhereAsked,
     CancelToolStopsOneCall,
     CancelSubagentStopsIt,
+    SubagentSendReachesIt,
     McpServersAreCheckedAtOpen,
     QueuedPromptSteersTheRun,
     QueuedPromptsShareOneRun,
@@ -227,6 +228,7 @@ macro_rules! every_case {
         #[test_case::test_case(Case::ForkCutsWhereAsked ; "fork_cuts_where_asked")]
         #[test_case::test_case(Case::CancelToolStopsOneCall ; "cancel_tool_stops_one_call")]
         #[test_case::test_case(Case::CancelSubagentStopsIt ; "cancel_subagent_stops_it")]
+        #[test_case::test_case(Case::SubagentSendReachesIt ; "subagent_send_reaches_it")]
         #[test_case::test_case(Case::McpServersAreCheckedAtOpen ; "mcp_servers_are_checked_at_open")]
         #[test_case::test_case(Case::QueuedPromptSteersTheRun ; "queued_prompt_steers_the_run")]
         #[test_case::test_case(Case::QueuedPromptsShareOneRun ; "queued_prompts_share_one_run")]
@@ -271,7 +273,9 @@ impl Case {
                 vec![Turn::Text(REPLY)]
             }
             Self::CancelToolStopsOneCall => held_then_reply(false).into(),
-            Self::CancelSubagentStopsIt => held_then_reply(true).into(),
+            Self::CancelSubagentStopsIt | Self::SubagentSendReachesIt => {
+                held_then_reply(true).into()
+            }
             Self::QueuedPromptSteersTheRun
             | Self::SteerJoinsTheRun
             | Self::RemoveNeverCutsTheRun => held_then_reply(false).into(),
@@ -373,6 +377,7 @@ impl Case {
             Self::ForkCutsWhereAsked => fork_cuts_where_asked(api, cwd).await,
             Self::CancelToolStopsOneCall => cancel_tool_stops_one_call(api, cwd).await,
             Self::CancelSubagentStopsIt => cancel_subagent_stops_it(api, cwd).await,
+            Self::SubagentSendReachesIt => subagent_send_reaches_it(api, cwd).await,
             Self::McpServersAreCheckedAtOpen => mcp_servers_are_checked_at_open(api, cwd).await,
             Self::QueuedPromptSteersTheRun => queued_prompt_steers_the_run(api, cwd).await,
             Self::QueuedPromptsShareOneRun => queued_prompts_share_one_run(api, cwd).await,
@@ -2278,6 +2283,67 @@ async fn cancel_subagent_stops_it(api: &dyn SessionApi, cwd: &Path) {
         .send(&watch.id, key(FOURTH), stop_subagent(&nobody))
         .await;
     assert!(rejected_with(&never, &RejectCode::NotRunning), "{never:?}");
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+fn send_to_subagent(child: &SessionId) -> Command {
+    Command::SubagentSend {
+        child: child.clone(),
+        input: PromptInput {
+            text: PROMPT.into(),
+            images: Vec::new(),
+        },
+    }
+}
+
+/// A message for a running subagent lands in its inbox, which only a live
+/// one takes, and the subagent consumes it under its own settings. One that
+/// ended, or was never announced, is not running.
+async fn subagent_send_reaches_it(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    assert!(
+        info.host.features.contains_key(feature::SUBAGENT_SEND),
+        "{NOT_ADVERTISED}"
+    );
+    let mut watch = Watch::attach(api, &info.id, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let child = watch
+        .find(|event| match &event.event {
+            SessionEvent::Subagent {
+                origin,
+                ended: None,
+                ..
+            } => Some(origin.child.clone()),
+            _ => None,
+        })
+        .await;
+
+    let sent = api
+        .send(&watch.id, key(SECOND), send_to_subagent(&child))
+        .await;
+    assert_eq!(sent, Ok(CommandAck::Accepted));
+    let nobody = SessionId(UNKNOWN_CHILD.into());
+    let never = api
+        .send(&watch.id, key(THIRD), send_to_subagent(&nobody))
+        .await;
+    assert!(rejected_with(&never, &RejectCode::NotRunning), "{never:?}");
+
+    // The held call ends once its subagent took the message, which lets the
+    // run go on to its reply.
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    let held = watch.call(HELD_CALL);
+    let output = held.output.as_ref().expect(NO_SUCH_CALL);
+    let options = subagent_options();
+    let consumed = took(PROMPT, options.thinking, options.fast);
+    assert!(output.text.contains(&consumed), "{output:?}");
+    let late = api
+        .send(&watch.id, key(FOURTH), send_to_subagent(&child))
+        .await;
+    assert!(rejected_with(&late, &RejectCode::NotRunning), "{late:?}");
 
     api.close(info.id).await.expect(CLOSE_FAILED);
 }

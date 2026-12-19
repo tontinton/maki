@@ -1,9 +1,9 @@
 //! The tab's end of its session on the host. The host queues, batches,
 //! steers, dispatches and cancels the tab's runs, see [`TabQueue`], and
 //! this follows what it says of the queue and the runs, the session's
-//! settings and the side questions it answers. Until the tab reads
-//! `SessionEvent`s (WP15) it still renders the runtime's own events, which
-//! come on the tab's stream, and the host folds a copy of each.
+//! settings, its asks and the side questions it answers. Until the tab
+//! renders the rest from `SessionEvent`s it still renders the runtime's own
+//! events, which come on the tab's stream, and the host folds a copy of each.
 //!
 //! [`TabQueue`]: super::shared_queue::TabQueue
 
@@ -14,20 +14,20 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use maki_agent::permissions::{PermissionAnswer as AgentAnswer, TaggedAnswer};
 use maki_agent::{AgentEvent, Envelope, EventStreamGuard, SharedMessages};
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, AskId, BtwId, BtwUpdate, Command, Mode, Origin, PermissionAnswer,
-    ResumePoint, Seq, SessionConfig, SessionEvent, Subscription, SubscriptionId,
+    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, LogEpoch, Mode, Origin, PermissionAsk,
+    RejectCode, ResumePoint, Seq, SessionConfig, SessionEvent, Subscription, SubscriptionId,
 };
 use maki_server::persist::HostFacts;
 use maki_server::{LocalSession, duplicate};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::shared_queue::{Asked, Posted, QueueFeed, mint_key};
+use super::shared_queue::{Asked, Posted, QueueFeed};
 
 const CHANGED_ON: &str = "changed on";
+const ANSWERED_ON: &str = "answered on";
 const ANOTHER_CLIENT: &str = "another client";
 const ON: &str = "on";
 const OFF: &str = "off";
@@ -59,6 +59,25 @@ pub(crate) enum HostUpdate {
     /// The host refused the tab's rewind, or the agent skipped it, so
     /// nothing was cut.
     RewindSkipped { message: String },
+    /// The host asks the user about a call of the session, or of the
+    /// subagent the call `subagent` opened, and waits on its answer.
+    Ask {
+        id: AskId,
+        subagent: Option<String>,
+        permission: Box<PermissionAsk>,
+    },
+    /// The ask is settled, by any client or by the host. `note` says where
+    /// when another client answered it.
+    AskResolved { id: AskId, note: Option<String> },
+    /// Why the host refused a message typed for a subagent, which then
+    /// never reaches it.
+    SubagentRefused { reason: String },
+    /// The host refused the tab's answer to the ask, which another answer
+    /// settled first.
+    AnswerLost { id: AskId },
+    /// A catch-up the host rebuilt from its fold announced these asks, the
+    /// only ones still pending.
+    AsksStanding { asks: Vec<AskId> },
 }
 
 /// What every runtime of the tab says, kept by the tab rather than by any
@@ -147,13 +166,6 @@ pub(super) struct TabHost {
     stream: TabStream,
     agent_tx: UnboundedSender<Envelope>,
     session: Arc<LocalSession>,
-    /// What the tab answers on its main chat.
-    answers: UnboundedReceiver<String>,
-    /// Where an answer the host does not route goes: a question's, or an
-    /// auth retry.
-    agent_answers: UnboundedSender<String>,
-    /// The main chat's pending permission asks, by the call they ask about.
-    asks: HashMap<String, AskId>,
     /// What this host knows about the session better than the tab, kept
     /// current from everything it passes on.
     facts: Arc<HostFacts>,
@@ -167,17 +179,18 @@ pub(super) struct TabHost {
     own: Option<SubscriptionId>,
     /// The settings the host announced last.
     config: Option<SessionConfig>,
-    /// Who is attached, by subscription, to say who changed what.
+    /// Who is attached, by subscription, to say who changed or answered what.
     clients: HashMap<SubscriptionId, String>,
     /// The stream is still catching up, so what it says happened before.
     replaying: bool,
+    /// The catch-up after a resubscribe, until it completes.
+    catch_up: Option<CatchUp>,
 }
 
 impl TabHost {
     pub(super) fn new(
         (stream, agent_tx): (TabStream, UnboundedSender<Envelope>),
         session: Arc<LocalSession>,
-        (answers, agent_answers): (UnboundedReceiver<String>, UnboundedSender<String>),
         (facts, history): (Arc<HostFacts>, SharedMessages),
         (queue, posted): (QueueFeed, UnboundedReceiver<Posted>),
         runs_from: u64,
@@ -187,9 +200,6 @@ impl TabHost {
             stream,
             agent_tx,
             session,
-            answers,
-            agent_answers,
-            asks: HashMap::new(),
             facts,
             history,
             queue,
@@ -200,6 +210,7 @@ impl TabHost {
             config: None,
             clients: HashMap::new(),
             replaying: true,
+            catch_up: None,
         }
     }
 
@@ -237,6 +248,9 @@ impl TabHost {
                 }
                 event = events.next() => match event {
                     Some(sequenced) => {
+                        if let Some(catch_up) = &mut self.catch_up {
+                            catch_up.heard(sequenced.seq, &sequenced.event);
+                        }
                         resume.seq = sequenced.seq;
                         ended |= sequenced.origin.is_none()
                             && matches!(sequenced.event, SessionEvent::SessionEnded { .. });
@@ -245,6 +259,7 @@ impl TabHost {
                     None if ended => break,
                     None => match self.session.resubscribe(resume.clone()).await {
                         Ok(again) => {
+                            self.catch_up = Some(CatchUp::after(&resume, &again.epoch));
                             resume.epoch = again.epoch;
                             self.own = Some(again.id);
                             self.replaying = true;
@@ -253,7 +268,6 @@ impl TabHost {
                         Err(_) => break,
                     },
                 },
-                Some(answer) = self.answers.recv() => self.answer(answer),
                 Some(Posted { asked, ack }) = self.posted.recv() => {
                     acks.push(async move { (asked, ack.await) });
                 }
@@ -275,22 +289,34 @@ impl TabHost {
     }
 
     fn follow(&mut self, origin: Option<&Origin>, by: Option<SubscriptionId>, event: SessionEvent) {
-        if let SessionEvent::Subagent { origin, ended, .. } = event {
-            let child = ended.is_none().then_some(origin.child);
-            self.queue.subagent(origin.parent_tool_call.0, child);
-            return;
-        }
-        if origin.is_some() {
-            return;
-        }
-        match event {
+        let event = match event {
+            SessionEvent::Subagent { origin, ended, .. } => {
+                let child = ended.is_none().then_some(origin.child);
+                self.queue.subagent(origin.parent_tool_call.0, child);
+                return;
+            }
+            // A subagent's asks are the tab's to answer too, in its tab.
             SessionEvent::Ask {
                 id,
                 ask: Ask::Permission(permission),
             } => {
-                self.asks.insert(permission.tool_call.0, id);
+                let _ = self.updates.send(host_ask(origin, id, permission));
+                return;
             }
-            SessionEvent::AskResolved { id, .. } => self.asks.retain(|_, ask| *ask != id),
+            SessionEvent::AskResolved { id, resolver } => {
+                let note = matches!(resolver, AskResolver::Answered)
+                    .then(|| self.elsewhere(by.as_ref()))
+                    .flatten()
+                    .map(|client| format!("{ANSWERED_ON} {client}"));
+                let _ = self.updates.send(HostUpdate::AskResolved { id, note });
+                return;
+            }
+            event => event,
+        };
+        if origin.is_some() {
+            return;
+        }
+        match event {
             SessionEvent::Queue { items } => {
                 let queued: Vec<_> = items.into_iter().map(|queued| queued.id).collect();
                 self.queue.queued(&queued);
@@ -327,7 +353,12 @@ impl TabHost {
                     let _ = self.updates.send(update);
                 }
             }
-            SessionEvent::ReplayComplete => self.replaying = false,
+            SessionEvent::ReplayComplete => {
+                self.replaying = false;
+                if let Some(asks) = self.catch_up.take().and_then(CatchUp::standing) {
+                    let _ = self.updates.send(HostUpdate::AsksStanding { asks });
+                }
+            }
             SessionEvent::Btw { id, update } if by.is_some() && by == self.own => {
                 let _ = self.updates.send(HostUpdate::Btw { id, update });
             }
@@ -335,27 +366,24 @@ impl TabHost {
         }
     }
 
-    /// Who else changed the settings to `config`, and what. A change the
-    /// stream replays happened before this tab looked, and one that touched
-    /// nothing, like a reconnect, says nothing.
+    /// Who else changed the settings to `config`, and what. One that
+    /// touched nothing, like a reconnect, says nothing.
     fn changed_elsewhere(
         &self,
         by: Option<&SubscriptionId>,
         config: &SessionConfig,
     ) -> Option<String> {
-        if self.replaying {
-            return None;
-        }
-        let other = by.filter(|by| self.own.as_ref() != Some(*by))?;
+        let client = self.elsewhere(by)?;
         let changed = changed_settings(self.config.as_ref(), config);
         if changed.is_empty() {
             return None;
         }
-        let client = self
-            .clients
-            .get(other)
-            .map_or(ANOTHER_CLIENT, String::as_str);
         Some(format!("{changed} {CHANGED_ON} {client}"))
+    }
+
+    /// The client `by` names when it is another one, as it is attached.
+    fn elsewhere(&self, by: Option<&SubscriptionId>) -> Option<&str> {
+        other_client((self.own.as_ref(), self.replaying), &self.clients, by)
     }
 
     /// A setting change the host announced before it answered, so only one
@@ -393,25 +421,20 @@ impl TabHost {
             Asked::Rewind => {
                 let _ = self.updates.send(HostUpdate::RewindSkipped { message });
             }
+            Asked::SubagentSend => {
+                let reason = subagent_refusal(error);
+                let _ = self.updates.send(HostUpdate::SubagentRefused { reason });
+            }
+            Asked::Answer(id) => {
+                if let ApiError::Rejected {
+                    code: RejectCode::AlreadyResolved,
+                    ..
+                } = error
+                {
+                    let _ = self.updates.send(HostUpdate::AnswerLost { id });
+                }
+            }
         }
-    }
-
-    /// A permission the main chat answered goes to the host, which settles
-    /// the ask for every client. Anything else goes to the agent as before.
-    fn answer(&mut self, raw: String) {
-        let ask = TaggedAnswer::decode(&raw)
-            .and_then(|tagged| Some((self.asks.remove(&tagged.request_id)?, tagged.answer)));
-        let Some((ask, answer)) = ask else {
-            let _ = self.agent_answers.send(raw);
-            return;
-        };
-        let answer = AskAnswer::Permission {
-            answer: permission(answer),
-        };
-        drop(
-            self.session
-                .post(mint_key(), Command::Answer { ask, answer }, None),
-        );
     }
 
     fn drain(&self, drained: Option<u64>) {
@@ -425,17 +448,79 @@ impl TabHost {
     }
 }
 
-fn permission(answer: AgentAnswer) -> PermissionAnswer {
-    match answer {
-        AgentAnswer::AllowOnce => PermissionAnswer::AllowOnce,
-        AgentAnswer::AllowSession => PermissionAnswer::AllowSession,
-        AgentAnswer::AllowAlwaysProject => PermissionAnswer::AllowAlwaysProject,
-        AgentAnswer::AllowAlwaysGlobal => PermissionAnswer::AllowAlwaysGlobal,
-        AgentAnswer::Deny | AgentAnswer::Unattended => PermissionAnswer::Deny,
-        AgentAnswer::DenyWithGuidance(guidance) => PermissionAnswer::DenyWithGuidance { guidance },
-        AgentAnswer::DenyAlwaysProject => PermissionAnswer::DenyAlwaysProject,
-        AgentAnswer::DenyAlwaysGlobal => PermissionAnswer::DenyAlwaysGlobal,
+/// The catch-up after a resubscribe. A replay of the log names every ask
+/// that settled since, but one the host rebuilt from its fold announces
+/// only the asks still pending (decision 11).
+struct CatchUp {
+    /// The seq a replay of the log goes on with.
+    next: Seq,
+    rebuilt: bool,
+    announced: Vec<AskId>,
+}
+
+impl CatchUp {
+    /// From `resume`, on the log of `epoch`. A log of another epoch has
+    /// nothing to replay from it.
+    fn after(resume: &ResumePoint, epoch: &LogEpoch) -> Self {
+        Self {
+            next: Seq(resume.seq.0 + 1),
+            rebuilt: resume.epoch != *epoch,
+            announced: Vec::new(),
+        }
     }
+
+    /// A replay goes on from the resume point a seq at a time, and every
+    /// event of a rebuilt catch-up carries the seq it folds up to
+    /// (decision 21), so a seq out of that step tells them apart.
+    fn heard(&mut self, seq: Seq, event: &SessionEvent) {
+        match event {
+            SessionEvent::ReplayComplete => return,
+            SessionEvent::Ask { id, .. } => self.announced.push(id.clone()),
+            _ => {}
+        }
+        self.rebuilt |= seq != self.next;
+        self.next = Seq(seq.0 + 1);
+    }
+
+    /// The asks still pending after a rebuilt catch-up. `None` after a
+    /// replay, which settled the rest itself.
+    fn standing(self) -> Option<Vec<AskId>> {
+        self.rebuilt.then_some(self.announced)
+    }
+}
+
+/// A permission ask of the session, or of the subagent whose call
+/// `origin` names, for the tab to show in that subagent's tab.
+fn host_ask(origin: Option<&Origin>, id: AskId, permission: Box<PermissionAsk>) -> HostUpdate {
+    HostUpdate::Ask {
+        id,
+        subagent: origin.map(|origin| origin.parent_tool_call.0.clone()),
+        permission,
+    }
+}
+
+/// Why the host refused a message typed for a subagent: a rejection's own
+/// message, without the prefix the error adds.
+fn subagent_refusal(error: &ApiError) -> String {
+    match error {
+        ApiError::Rejected { message, .. } => message.clone(),
+        _ => error.to_string(),
+    }
+}
+
+/// The name of the client `by` names, as `clients` lists it, when it is not
+/// the tab's own subscription. `own` is that and whether the stream still
+/// replays: what a replay says happened before the tab looked.
+fn other_client<'a>(
+    (own, replaying): (Option<&SubscriptionId>, bool),
+    clients: &'a HashMap<SubscriptionId, String>,
+    by: Option<&SubscriptionId>,
+) -> Option<&'a str> {
+    if replaying {
+        return None;
+    }
+    let other = by.filter(|by| own != Some(*by))?;
+    Some(clients.get(other).map_or(ANOTHER_CLIENT, String::as_str))
 }
 
 /// How the tab's own live rewind ended, from what the host said of it to
@@ -517,9 +602,10 @@ fn described(config: &SessionConfig) -> [String; 7] {
 mod tests {
     use futures::FutureExt;
     use maki_agent::{SessionEvents, SessionMailbox, event_stream};
-    use maki_protocol::{CommittedMessage, MessageId};
+    use maki_protocol::{CommittedMessage, MessageId, ProjectAnswers, SessionId, ToolCallId};
     use maki_providers::Message;
     use maki_storage::id::MakiId;
+    use serde_json::Value;
 
     use test_case::test_case;
 
@@ -536,6 +622,20 @@ mod tests {
     const KEPT: &str = "m-kept";
     const MEASURED: u32 = 4321;
     const SKIPPED: &str = "the rewind was skipped";
+    const GONE: &str = "sub-gone";
+    const PHONE: &str = "phone";
+    const ASK: &str = "ask-1";
+    const STANDING: &str = "ask-standing";
+    const ASKED_CALL: &str = "toolu_asked";
+    const SUBAGENT_CALL: &str = "toolu_subagent";
+    const CHILD: &str = "child-1";
+    const ASKED_TOOL: &str = "bash";
+    const NOT_RUNNING: &str = "subagent not running";
+    const EPOCH: &str = "e-1";
+    const NEW_EPOCH: &str = "e-2";
+    const RESUMED_AT: u64 = 7;
+    /// Where the host's log stands when the tab resubscribes.
+    const HEAD: u64 = 20;
 
     fn envelope(event: AgentEvent, run_id: u64) -> Envelope {
         Envelope {
@@ -609,6 +709,28 @@ mod tests {
         assert_eq!(changed_settings(Some(&settings()), &new), expected);
     }
 
+    /// An ask settled elsewhere names the client that answered it, as it was
+    /// attached. The tab's own answer, the host's and a replayed one name
+    /// nobody.
+    #[test_case(Some(OTHER), false, Some(PHONE) ; "another_attached_client")]
+    #[test_case(Some(GONE), false, Some(ANOTHER_CLIENT) ; "a_client_that_left")]
+    #[test_case(Some(OWN), false, None ; "the_tab_itself")]
+    #[test_case(Some(OTHER), true, None ; "a_replayed_answer")]
+    #[test_case(None, false, None ; "the_host")]
+    fn an_answer_elsewhere_names_its_client(
+        by: Option<&str>,
+        replaying: bool,
+        expected: Option<&str>,
+    ) {
+        let own = SubscriptionId(OWN.into());
+        let clients = HashMap::from([(SubscriptionId(OTHER.into()), PHONE.to_owned())]);
+        let by = by.map(|by| SubscriptionId(by.into()));
+
+        let named = other_client((Some(&own), replaying), &clients, by.as_ref());
+
+        assert_eq!(named, expected);
+    }
+
     #[derive(Debug, PartialEq)]
     enum Heard {
         Cut { emptied: bool },
@@ -674,5 +796,85 @@ mod tests {
             Some(_) | None => Heard::Nothing,
         };
         assert_eq!(heard, expected);
+    }
+
+    fn asked() -> Box<PermissionAsk> {
+        Box::new(PermissionAsk {
+            tool_call: ToolCallId(ASKED_CALL.into()),
+            tool: ASKED_TOOL.into(),
+            raw_input: Value::Null,
+            scopes: Vec::new(),
+            reason: None,
+            file_context: None,
+            project_answers: ProjectAnswers::Saved,
+        })
+    }
+
+    fn subagents_origin() -> Origin {
+        Origin {
+            parent_tool_call: ToolCallId(SUBAGENT_CALL.into()),
+            child: SessionId(CHILD.into()),
+            depth: 1,
+        }
+    }
+
+    /// A subagent's ask shows in the tab of the call that opened it, and the
+    /// session's own in the main one.
+    #[test_case(None, None ; "the_sessions_own")]
+    #[test_case(Some(subagents_origin()), Some(SUBAGENT_CALL) ; "a_subagents")]
+    fn an_ask_goes_to_the_tab_it_is_from(origin: Option<Origin>, expected: Option<&str>) {
+        let update = host_ask(origin.as_ref(), AskId(ASK.into()), asked());
+
+        assert!(matches!(
+            update,
+            HostUpdate::Ask { id, subagent, .. } if id.0 == ASK && subagent.as_deref() == expected
+        ));
+    }
+
+    /// A refused message says why in the host's own words, without the
+    /// prefix every rejection carries. Any other refusal says what failed.
+    #[test]
+    fn a_refused_message_says_why() {
+        let rejected = ApiError::Rejected {
+            code: RejectCode::NotRunning,
+            message: NOT_RUNNING.into(),
+        };
+        let ended = ApiError::Ended {
+            session: SessionId(CHILD.into()),
+        };
+
+        assert_eq!(subagent_refusal(&rejected), NOT_RUNNING);
+        assert!(subagent_refusal(&ended).contains(CHILD));
+    }
+
+    /// Only a catch-up the host rebuilt from its fold says which asks still
+    /// stand: it announces no other. A replay of the log settles the rest
+    /// itself.
+    #[test_case(EPOCH, [RESUMED_AT + 1, RESUMED_AT + 2], None ; "a_replay_of_the_log")]
+    #[test_case(EPOCH, [HEAD, HEAD], Some(STANDING) ; "a_prefix_of_the_fold")]
+    #[test_case(EPOCH, [RESUMED_AT + 1, RESUMED_AT + 1], Some(STANDING) ; "a_prefix_one_event_on")]
+    #[test_case(NEW_EPOCH, [RESUMED_AT + 1, RESUMED_AT + 2], Some(STANDING) ; "a_log_of_another_epoch")]
+    fn only_a_rebuilt_catch_up_says_which_asks_stand(
+        epoch: &str,
+        seqs: [u64; 2],
+        standing: Option<&str>,
+    ) {
+        let [first, second] = seqs;
+        let resumed = ResumePoint {
+            epoch: LogEpoch(EPOCH.into()),
+            seq: Seq(RESUMED_AT),
+        };
+        let mut catch_up = CatchUp::after(&resumed, &LogEpoch(epoch.into()));
+        let ask = SessionEvent::Ask {
+            id: AskId(STANDING.into()),
+            ask: Ask::Permission(asked()),
+        };
+
+        catch_up.heard(Seq(first), &skipped());
+        catch_up.heard(Seq(second), &ask);
+        catch_up.heard(Seq(second), &SessionEvent::ReplayComplete);
+
+        let expected = standing.map(|id| vec![AskId(id.into())]);
+        assert_eq!(catch_up.standing(), expected);
     }
 }

@@ -1212,6 +1212,15 @@ impl<'t> EventLoop<'t> {
                 self.dispatch(idx, actions);
             }
             HostUpdate::RewindSkipped { message } => rt.app.rewind_skipped(message),
+            HostUpdate::Ask {
+                id,
+                subagent,
+                permission,
+            } => rt.app.host_permission(id, subagent, *permission),
+            HostUpdate::AskResolved { id, note } => rt.app.ask_resolved(&id, note),
+            HostUpdate::SubagentRefused { reason } => rt.app.subagent_refused(&reason),
+            HostUpdate::AnswerLost { id } => rt.app.answer_lost(&id),
+            HostUpdate::AsksStanding { asks } => rt.app.asks_standing(&asks),
         }
     }
 
@@ -2353,6 +2362,9 @@ impl<'t> EventLoop<'t> {
                 self.emit_task_stopped(idx, &id, Some(&plugin));
             }
             Action::Rewind(cursor) => self.sessions[idx].session.queue.rewind(cursor),
+            Action::AnswerAsk { ask, answer } => {
+                self.sessions[idx].session.queue.answer(ask, answer);
+            }
             Action::NewSession => {
                 let history = self.sessions[idx].app.state.session.messages().to_vec();
                 self.attach_session(idx, history);
