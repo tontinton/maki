@@ -37,6 +37,7 @@ pub use providers::catalog::{
 };
 pub use providers::copilot::auth as copilot_auth;
 pub use providers::custom;
+pub use providers::oauth_loopback::{LoginPage, LoginSite, LoginUi};
 pub use providers::openai::auth as openai_auth;
 pub use providers::plugin;
 pub use providers::xai::auth as xai_auth;

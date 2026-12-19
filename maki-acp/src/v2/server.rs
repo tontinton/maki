@@ -8,7 +8,8 @@
 //! `$/cancel_request` takes the prompt off the queue while it waits there.
 //!
 //! A child session is the host's: the client can cancel it where it was
-//! offered to, and nothing else.
+//! offered to, and a maki client can prompt it with `_sh.maki/subagent/send`
+//! where that was offered, and nothing else.
 
 use std::collections::HashMap;
 use std::mem;
@@ -27,12 +28,12 @@ use agent_client_protocol_schema::v2::{
 use futures::StreamExt;
 use maki_otel::emit::{START_FRESH, START_RESUME, session_started};
 use maki_protocol::{
-    ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, EventStream,
-    OpenSession, Policy, QueueItemId, ResumePoint, SessionApi, SessionEvent,
+    ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, EventStream, LoginSite,
+    OpenSession, Policy, PromptInput, QueueItemId, ResumePoint, SessionApi, SessionEvent,
     SessionId as HostSessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest,
     Subscription, SubscriptionId, ToolCallId,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
@@ -48,6 +49,8 @@ use crate::router::Router;
 use crate::v2::codec::{
     self, Abilities, EPOCH_KEY, Encoder, MODE_CONFIG, Peer, SEQ_REPLAY, Wire, YOLO_CONFIG,
 };
+use crate::v2::extensions::{self, Call, Paste};
+use crate::v2::login::{AUTH_LOGIN, AUTH_LOGOUT, Logins};
 use crate::v2::pump::{self, Prompted, PumpParams, Shared};
 use crate::v2::{Client, Local, translate};
 
@@ -72,6 +75,17 @@ const METHODS: Methods = Methods {
         SESSION_DELETE,
         TOOL_CALL_CANCEL,
         TERMINAL_CANCEL,
+        AUTH_LOGIN,
+        AUTH_LOGOUT,
+        extensions::STEER,
+        extensions::QUEUE_MOVE,
+        extensions::SUBAGENT_SEND,
+        extensions::TOOL_BACKGROUND,
+        extensions::BTW,
+        extensions::SHELL,
+        extensions::RELOAD,
+        extensions::ATTEND,
+        extensions::AUTH_CODE,
     ],
 };
 const EMPTY_PROMPT: &str = "a prompt needs at least one content block";
@@ -82,6 +96,7 @@ const UNKNOWN_REPLAY: &str = "a replay position this agent does not take";
 const UNKNOWN_CURSOR: &str = "no cursor of this session";
 const NOT_CANCELLABLE: &str = "not a call that can be cancelled now";
 const CHILD_SESSION: &str = "a subagent's session, which only takes a cancel";
+const NOT_A_CHILD: &str = "not a subagent's session this connection serves";
 
 /// Keyed by the id the client names the session with, the host's own.
 pub(crate) type Sessions = Arc<Mutex<HashMap<HostSessionId, Session>>>;
@@ -153,16 +168,24 @@ pub(crate) struct Frontend {
     home: Option<PathBuf>,
     /// `false` keeps every tool call blocking.
     background: bool,
+    /// Where the client sits, which decides how a login reaches it.
+    site: LoginSite,
     client: Arc<Mutex<Client>>,
     sessions: Sessions,
 }
 
 impl Frontend {
-    pub(crate) fn new(host: Arc<dyn SessionApi>, home: Option<PathBuf>, background: bool) -> Self {
+    pub(crate) fn new(
+        host: Arc<dyn SessionApi>,
+        home: Option<PathBuf>,
+        background: bool,
+        site: LoginSite,
+    ) -> Self {
         Self {
             host,
             home,
             background,
+            site,
             client: Arc::default(),
             sessions: Sessions::default(),
         }
@@ -198,6 +221,8 @@ impl Frontend {
         mut incoming: UnboundedReceiver<Incoming>,
     ) -> Leftover {
         let mut server = Server {
+            logins: Logins::new(Arc::clone(&self.host), conn.clone(), self.site),
+            signing_in: Vec::new(),
             conn,
             frontend: self,
             closing: HashMap::new(),
@@ -235,6 +260,9 @@ struct Server {
     /// resume of one waits for it, and the end of the connection for all
     /// of them.
     closing: HashMap<HostSessionId, JoinHandle<()>>,
+    logins: Logins,
+    /// The `auth/login`s still running, given up when the connection ends.
+    signing_in: Vec<AbortOnDropHandle<()>>,
 }
 
 impl Server {
@@ -248,14 +276,23 @@ impl Server {
             SESSION_NEW => self.new_session(params).await,
             SESSION_RESUME => self.resume(params).await,
             SESSION_FORK => self.fork(params).await,
-            SESSION_PROMPT => return self.prompt(params, responder).await,
+            SESSION_PROMPT => {
+                return self
+                    .prompt(params, responder, |input| Command::Prompt { input })
+                    .await;
+            }
             SESSION_CLOSE => return self.close(params, responder),
             SESSION_DELETE => return self.delete(params, responder),
+            AUTH_LOGIN => return self.login(params, responder),
+            method if extensions::METHODS.contains(&method) => {
+                return self.extension(method, params, responder).await;
+            }
             _ => {
                 let answer = match method.as_str() {
                     SESSION_SET_CONFIG_OPTION => self.set_config(params).await,
                     TOOL_CALL_CANCEL => self.cancel_call(params).await,
                     TERMINAL_CANCEL => self.cancel_terminal(params).await,
+                    AUTH_LOGOUT => self.logout(&params).await,
                     _ => Err(RpcError::new(METHOD_NOT_FOUND, method.clone())),
                 };
                 return responder.respond(answer);
@@ -465,7 +502,7 @@ impl Server {
         let client = lock(&self.frontend.client).clone();
         let request = SubscribeRequest {
             session: info.id.clone(),
-            subscriber: client.subscriber.clone(),
+            subscriber: lock(&state).subscriber(&client.subscriber),
             resume: replay.point(),
             rebind: rebind.clone(),
         };
@@ -489,7 +526,8 @@ impl Server {
         if let Some(pump) = draining {
             let _ = pump.await;
         }
-        let abilities = Abilities::of(&info.host);
+        let mut abilities = Abilities::of(&info.host);
+        abilities.subagent_send &= client.extensions.serves(extensions::SUBAGENT_SEND);
         let mut encoder = Encoder::new(
             info.id.clone(),
             id.clone(),
@@ -584,8 +622,14 @@ impl Server {
     }
 
     /// Sent as typed, a leading slash command included, which the host
-    /// expands. Answered once inserted, see [`pump`].
-    async fn prompt(&mut self, params: Value, responder: Responder) {
+    /// expands, as the command `make` wraps it in: a prompt, or a steer.
+    /// Answered once inserted, see [`pump`].
+    async fn prompt(
+        &mut self,
+        params: Value,
+        responder: Responder,
+        make: fn(PromptInput) -> Command,
+    ) {
         let request: PromptRequest = match parse(params) {
             Ok(request) => request,
             Err(e) => return responder.respond(Err(e)),
@@ -621,7 +665,7 @@ impl Server {
         let sent = self
             .frontend
             .host
-            .send(&subscription, key, Command::Prompt { input })
+            .send(&subscription, key, make(input))
             .await;
         let (withdraw, inserted) = {
             let mut state = lock(&shared);
@@ -793,6 +837,122 @@ impl Server {
         encode(SetSessionConfigOptionResponse::new(options))
     }
 
+    fn opens_pages(&self) -> bool {
+        lock(&self.frontend.client).opens_pages()
+    }
+
+    async fn logout(&self, params: &Value) -> Result<Value, RpcError> {
+        let (opens_pages, peer) = {
+            let client = lock(&self.frontend.client);
+            (client.opens_pages(), client.peer)
+        };
+        self.logins.logout(params, opens_pages, peer).await
+    }
+
+    fn login(&mut self, params: Value, responder: Responder) {
+        let opens_pages = self.opens_pages();
+        self.signing_in.retain(|login| !login.is_finished());
+        if let Some(login) = self.logins.login(params, opens_pages, responder) {
+            self.signing_in.push(login);
+        }
+    }
+
+    /// Only the extensions this client was offered, see [`extensions`].
+    async fn extension(&mut self, method: &str, params: Value, responder: Responder) {
+        if !lock(&self.frontend.client).extensions.serves(method) {
+            return responder.respond(Err(RpcError::new(METHOD_NOT_FOUND, method)));
+        }
+        let answer = match method {
+            extensions::STEER => {
+                return self
+                    .prompt(params, responder, |input| Command::Steer { input })
+                    .await;
+            }
+            extensions::ATTEND => self.attend(params).await,
+            extensions::AUTH_CODE => self.paste(params).await,
+            _ => self.session_call(method, params).await,
+        };
+        responder.respond(answer);
+    }
+
+    /// A child's command goes through its root's subscription.
+    async fn session_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let Call {
+            session,
+            command,
+            answer,
+        } = extensions::call(method, params)?;
+        let shared = match command {
+            Command::SubagentSend { .. } => self.child(&session)?,
+            _ => self.root(&session)?,
+        };
+        self.send(&shared, &session, command).await?;
+        Ok(answer)
+    }
+
+    /// Every later subscribe of the session sends the attendance too, so a
+    /// reconnect keeps it. It is set before the host hears it, so a rebind
+    /// that races the command subscribes with it too.
+    async fn attend(&self, params: Value) -> Result<Value, RpcError> {
+        let (session, attendance) = extensions::attend(params)?;
+        let shared = self.root(&session)?;
+        let asks = lock(&self.frontend.client).subscriber.asks.clone();
+        let previous = lock(&shared).attendance.replace(attendance.clone());
+        let command = Command::Attend { attendance, asks };
+        if let Err(e) = self.send(&shared, &session, command).await {
+            lock(&shared).attendance = previous;
+            return Err(e);
+        }
+        Ok(json!({}))
+    }
+
+    async fn paste(&self, params: Value) -> Result<Value, RpcError> {
+        match extensions::paste(params)? {
+            Paste::Ask {
+                session,
+                ask,
+                answer,
+            } => {
+                let shared = self.owner(&session).ok_or_else(|| not_found(&session.0))?;
+                lock(&shared).pasting.insert(ask.clone());
+                let command = Command::Answer {
+                    ask: ask.clone(),
+                    answer,
+                };
+                if let Err(e) = self.send(&shared, &session, command).await {
+                    lock(&shared).pasting.remove(&ask);
+                    return Err(e);
+                }
+            }
+            Paste::Login { elicitation, code } => self.logins.pages.paste(&elicitation, code)?,
+        }
+        Ok(json!({}))
+    }
+
+    /// A child of a session this connection serves.
+    fn child(&self, sid: &HostSessionId) -> Result<Shared, RpcError> {
+        self.owner(sid)
+            .filter(|shared| lock(shared).view.subagents.contains_key(sid))
+            .ok_or_else(|| invalid_params(&format!("{NOT_A_CHILD}: {sid}")))
+    }
+
+    async fn send(
+        &self,
+        shared: &Shared,
+        session: &HostSessionId,
+        command: Command,
+    ) -> Result<CommandAck, RpcError> {
+        let subscription = lock(shared)
+            .live
+            .clone()
+            .ok_or_else(|| not_found(&session.0))?;
+        self.frontend
+            .host
+            .send(&subscription, command_key(), command)
+            .await
+            .map_err(|e| api_error(&e))
+    }
+
     /// The client is done with the session for good, which ends its work.
     /// An id this connection does not serve is already closed, so it
     /// succeeds too. The answer comes once the client heard the session
@@ -935,13 +1095,20 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
-    use maki_protocol::{EndReason, ListFilter, Sequenced, SessionSummary, SessionTotals};
+    use maki_protocol::{
+        EndReason, HostInfo, ListFilter, LoginFlow, LoginRequest, Sequenced, SessionSummary,
+        SessionTotals,
+    };
     use maki_server::services::models::ModelCatalog;
-    use maki_server::testing::{self, EXCLUDED_MODEL, ScriptedProvider, Turn, guarded_call};
+    use maki_server::testing::{
+        self, EXCLUDED_MODEL, LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL,
+        SIGNED_IN_PROVIDER, ScriptedProvider, Turn, WRONG_PASTE, guarded_call,
+    };
     use maki_server::{HostSettings, LocalHost};
     use maki_storage::StateDir;
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
     use tokio::sync::watch;
 
     use super::*;
@@ -1019,6 +1186,18 @@ mod tests {
     const UPDATE_CANCEL: &str = "/params/update/capabilities/cancel";
     const UPDATE_SESSION: &str = "/params/update/sessionId";
     const NOTIFIED_SESSION: &str = "/params/sessionId";
+    const AUTH_METHODS: &str = "/result/authMethods";
+    const AUTH_METHOD: &str = "/result/authMethods/0/methodId";
+    const ELICITATION_CREATE: &str = "elicitation/create";
+    const ELICITATION_COMPLETE: &str = "elicitation/complete";
+    const AUTH_CODE_CAPABILITY: &str = "sh.maki/auth_code";
+    const ACCEPT: &str = "accept";
+    const DECLINE: &str = "decline";
+    const URL_MODE: &str = "url";
+    const SOME_PAGE: &str = "a page nobody opened";
+    const WRONG_CODE: &str = "not-the-code";
+    const AUTH_REQUIRED: i32 = -32000;
+    const PROVIDER_META_KEY: &str = "sh.maki/provider";
 
     #[derive(Clone, Copy)]
     enum Peer {
@@ -1032,6 +1211,8 @@ mod tests {
         host: LocalHost,
         cuts: watch::Sender<u64>,
         refusing: AtomicBool,
+        /// Each provider the client signed out of.
+        logouts: Mutex<Vec<String>>,
     }
 
     impl Links {
@@ -1094,6 +1275,19 @@ mod tests {
         async fn delete(&self, id: HostSessionId) -> Result<(), ApiError> {
             self.host.delete(id).await
         }
+
+        fn info(&self) -> HostInfo {
+            self.host.info()
+        }
+
+        async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
+            self.host.login(req, site).await
+        }
+
+        async fn logout(&self, provider: &str) -> Result<(), ApiError> {
+            lock(&self.logouts).push(provider.to_owned());
+            self.host.logout(provider).await
+        }
     }
 
     /// `maki acp` over a pipe, on a host whose model follows a script, and
@@ -1111,6 +1305,22 @@ mod tests {
 
     impl Agent {
         async fn start(script: Vec<Turn>, peer: Peer) -> Self {
+            let mut capabilities = json!({"elicitation": {"form": {}}});
+            if let Peer::Maki = peer {
+                capabilities["_meta"] = json!({ EVENTS_CAPABILITY: EVENTS_VERSION });
+            }
+            Self::start_with(script, capabilities, LoginSite::Remote)
+                .await
+                .0
+        }
+
+        /// Initialized with the client's `capabilities`, served as a
+        /// transport at `site` serves it, and the answer.
+        async fn start_with(
+            script: Vec<Turn>,
+            capabilities: Value,
+            site: LoginSite,
+        ) -> (Self, Value) {
             let state = TempDir::new().unwrap();
             let cwd = TempDir::new().unwrap();
             let settings = HostSettings {
@@ -1123,6 +1333,7 @@ mod tests {
                 host: testing::local_host(provider.clone(), storage, settings),
                 cuts: watch::channel(0).0,
                 refusing: AtomicBool::new(false),
+                logouts: Mutex::default(),
             });
             let (catalog, _) = watch::channel(ModelCatalog::default());
             let weak = Arc::downgrade(&links);
@@ -1134,6 +1345,7 @@ mod tests {
                 relay: false,
                 background: false,
                 home: None,
+                login_site: site,
             };
             let (reader, writer, raw) = pipe();
             let mut agent = Self {
@@ -1145,18 +1357,15 @@ mod tests {
                 _state: state,
                 next_id: 0,
             };
-            let mut capabilities = json!({"elicitation": {"form": {}}});
-            if let Peer::Maki = peer {
-                capabilities["_meta"] = json!({ EVENTS_CAPABILITY: EVENTS_VERSION });
-            }
             let initialize = json!({
                 "protocolVersion": V2,
                 "info": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
                 "capabilities": capabilities,
             });
             let seen = agent.call(INITIALIZE, initialize).await;
-            assert_eq!(answer(&seen).pointer(RESULT_VERSION), Some(&json!(V2)));
-            agent
+            let initialized = answer(&seen).clone();
+            assert_eq!(initialized.pointer(RESULT_VERSION), Some(&json!(V2)));
+            (agent, initialized)
         }
 
         /// Sends a request and returns its id, without waiting.
@@ -1822,5 +2031,152 @@ mod tests {
             }
         }
         assert_eq!(view.asks.len(), 1);
+    }
+
+    /// Opens sign-in pages, and as a maki peer pastes too.
+    fn opens_pages(maki: bool) -> Value {
+        let mut capabilities = json!({"elicitation": {"url": {}}});
+        if maki {
+            capabilities["_meta"] = json!({
+                EVENTS_CAPABILITY: EVENTS_VERSION,
+                AUTH_CODE_CAPABILITY: 1,
+            });
+        }
+        capabilities
+    }
+
+    fn answered(seen: &[Value], id: u64) -> Option<&Value> {
+        seen.iter()
+            .find(|message| message.get(METHOD).is_none() && message[ID] == id)
+    }
+
+    /// Starts a login and answers the page it is sent with `action`.
+    async fn sign_in(agent: &mut Agent, action: &str) -> (u64, Value) {
+        let login = agent
+            .send(AUTH_LOGIN, json!({"methodId": LOGIN_PROVIDER}))
+            .await;
+        let page = agent
+            .until(|message| message[METHOD] == ELICITATION_CREATE)
+            .await
+            .pop()
+            .unwrap();
+        agent.peer.answer(&page, json!({"action": action})).await;
+        (login, page)
+    }
+
+    #[test_case(LoginSite::Remote, LOGIN_PASTE, None ; "remote_gets_a_device_code")]
+    #[test_case(LoginSite::Remote, WRONG_CODE, Some(AUTH_REQUIRED) ; "a_paste_the_provider_refuses")]
+    #[test_case(LoginSite::Local, LOGIN_PASTE, None ; "local_as_over_stdio_gets_no_device_code")]
+    #[tokio::test]
+    async fn a_login_sends_its_page_scoped_to_the_request_and_ends_on_the_paste(
+        site: LoginSite,
+        pasted: &str,
+        failure: Option<i32>,
+    ) {
+        let (mut agent, initialized) = Agent::start_with(Vec::new(), opens_pages(true), site).await;
+        assert_eq!(
+            initialized.pointer(AUTH_METHOD),
+            Some(&json!(LOGIN_PROVIDER))
+        );
+
+        let (login, page) = sign_in(&mut agent, ACCEPT).await;
+        let elicitation = page["params"]["elicitationId"].clone();
+        let paste = json!({"elicitationId": elicitation, "code": pasted});
+        let paste = agent.send(extensions::AUTH_CODE, paste).await;
+        let mut seen = Vec::new();
+        while answered(&seen, paste).is_none() || answered(&seen, login).is_none() {
+            seen.push(agent.peer.recv().await);
+        }
+
+        let params = &page["params"];
+        assert_eq!(params["mode"], URL_MODE);
+        assert_eq!(params["requestId"], login);
+        assert_eq!(params["url"], LOGIN_URL);
+        assert_eq!(
+            params["message"].as_str().unwrap().contains(LOGIN_CODE),
+            site == LoginSite::Remote
+        );
+        assert!(answered(&seen, paste).unwrap().get("result").is_some());
+        let completed = seen
+            .iter()
+            .find(|message| message[METHOD] == ELICITATION_COMPLETE);
+        assert_eq!(
+            completed.map(|message| &message["params"]["elicitationId"]),
+            Some(&elicitation)
+        );
+        let ended = answered(&seen, login).unwrap();
+        assert_eq!(
+            ended.pointer(ERROR_CODE),
+            failure.map(|code| json!(code)).as_ref()
+        );
+        if failure.is_some() {
+            assert_eq!(ended["error"]["data"], WRONG_PASTE);
+        }
+        agent.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_declined_page_gives_the_login_up_and_a_plain_client_cannot_paste() {
+        let (mut agent, _) =
+            Agent::start_with(Vec::new(), opens_pages(false), LoginSite::Remote).await;
+
+        let (login, _) = sign_in(&mut agent, DECLINE).await;
+        let declined = agent.through_answer(login).await;
+        let paste = json!({"elicitationId": SOME_PAGE, "code": LOGIN_PASTE});
+        let pasted = agent.call(extensions::AUTH_CODE, paste).await;
+
+        assert_eq!(error_code(&declined), Some(&json!(AUTH_REQUIRED)));
+        assert_eq!(error_code(&pasted), Some(&json!(METHOD_NOT_FOUND)));
+        agent.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_opens_no_pages_is_offered_no_login() {
+        let (mut agent, initialized) = Agent::start_with(
+            Vec::new(),
+            json!({"elicitation": {"form": {}}}),
+            LoginSite::Remote,
+        )
+        .await;
+
+        let login = agent
+            .call(AUTH_LOGIN, json!({"methodId": LOGIN_PROVIDER}))
+            .await;
+
+        assert_eq!(initialized.pointer(AUTH_METHODS), None);
+        assert_eq!(error_code(&login), Some(&json!(METHOD_NOT_FOUND)));
+        agent.finish().await;
+    }
+
+    #[test_case(false, true, None, &[SIGNED_IN_PROVIDER] ; "a_plain_client_signs_out_of_what_it_signed_in_to")]
+    #[test_case(false, true, Some(LOGIN_PROVIDER), &[SIGNED_IN_PROVIDER] ; "a_plain_client_names_no_provider")]
+    #[test_case(false, false, None, &[] ; "a_client_that_signed_in_to_nothing_signs_out_of_nothing")]
+    #[test_case(true, true, Some(LOGIN_PROVIDER), &[LOGIN_PROVIDER] ; "a_maki_client_names_the_provider")]
+    #[tokio::test]
+    async fn a_logout_signs_out_of_one_provider_alone(
+        maki: bool,
+        signs_in: bool,
+        named: Option<&str>,
+        expected: &[&str],
+    ) {
+        let (mut agent, _) =
+            Agent::start_with(Vec::new(), opens_pages(maki), LoginSite::Remote).await;
+        if signs_in {
+            let signed_in = agent
+                .call(AUTH_LOGIN, json!({"methodId": SIGNED_IN_PROVIDER}))
+                .await;
+            assert_eq!(error_code(&signed_in), None);
+        }
+
+        let params = match named {
+            Some(provider) => json!({"_meta": { PROVIDER_META_KEY: provider }}),
+            None => json!({}),
+        };
+        let signed_out = agent.call(AUTH_LOGOUT, params).await;
+
+        assert_eq!(error_code(&signed_out), None);
+        let links = agent.links.upgrade().unwrap();
+        assert_eq!(*lock(&links.logouts), expected);
+        agent.finish().await;
     }
 }

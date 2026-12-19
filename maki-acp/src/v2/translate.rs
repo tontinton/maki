@@ -3,14 +3,14 @@
 //! resume points.
 
 use agent_client_protocol_schema::v2::{
-    ClientCapabilities, ContentBlock, CreateElicitationRequest, ElicitationSessionScope,
+    ClientCapabilities, ContentBlock, CreateElicitationRequest, ElicitationScope,
     ElicitationUrlMode, EmbeddedResourceResource, EnvVariable, HttpHeader, ImageContent,
     Implementation, McpServer, OtherReplayFrom, SessionInfo as ListedSession, SessionUpdate,
     TextContent, UserMessage,
 };
 use maki_protocol::{
-    AskId, AskKinds, Image, LogEpoch, McpServerConfig, MessageId, NameValue, PromptInput,
-    ResumePoint, Seq, SessionId, SessionSummary, Subscriber,
+    AskKinds, Image, LogEpoch, McpServerConfig, MessageId, NameValue, PromptInput, ResumePoint,
+    Seq, SessionSummary, Subscriber,
 };
 use serde_json::Value;
 
@@ -148,12 +148,12 @@ pub(super) fn resume_point(replay: &OtherReplayFrom) -> Result<ResumePoint, RpcE
     }
 }
 
-/// The page a provider signs in on, scoped to the session that needs it.
-/// Only the URL and a device code travel: the credentials stay on the
-/// host (decision 9).
+/// The page a provider signs in on, scoped to the session that needs it or
+/// the `auth/login` that asked for it. Only the URL and a device code
+/// travel: the credentials stay on the host (decision 9).
 pub(super) fn sign_in(
-    session: &SessionId,
-    ask: &AskId,
+    scope: impl Into<ElicitationScope>,
+    elicitation: &str,
     provider: &str,
     url: &str,
     code: Option<&str>,
@@ -162,15 +162,15 @@ pub(super) fn sign_in(
         Some(code) => format!("{SIGN_IN} {provider} {DEVICE_CODE} {code}"),
         None => format!("{SIGN_IN} {provider}"),
     };
-    let scope = ElicitationSessionScope::new(session.0.clone());
     CreateElicitationRequest::new(
-        ElicitationUrlMode::new(scope, ask.0.clone(), url.to_owned()),
+        ElicitationUrlMode::new(scope, elicitation.to_owned(), url.to_owned()),
         message,
     )
 }
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol_schema::v2::ElicitationSessionScope;
     use maki_protocol::ImageMediaType;
     use serde_json::json;
     use test_case::test_case;
@@ -244,8 +244,8 @@ mod tests {
     #[test_case(Some(CODE) ; "device_code")]
     fn a_sign_in_page_carries_its_url_and_code_alone(code: Option<&str>) {
         let page = sign_in(
-            &SessionId(SESSION.into()),
-            &AskId(ASK.into()),
+            ElicitationSessionScope::new(SESSION.to_owned()),
+            ASK,
             PROVIDER,
             URL,
             code,

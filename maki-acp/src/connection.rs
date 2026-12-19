@@ -145,6 +145,11 @@ impl Responder {
         self.finish(result);
     }
 
+    /// The id the peer sent the request under, until it is answered.
+    pub fn id(&self) -> Option<&Value> {
+        self.id.as_ref()
+    }
+
     /// Runs `callback` once the peer cancels the request or goes away, or at
     /// once if that already happened. After the answer went out it never runs,
     /// unless a cancel arrived at the same moment.

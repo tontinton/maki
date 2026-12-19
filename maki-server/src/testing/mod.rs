@@ -3,6 +3,7 @@
 //! [`LocalHost`] built from them. WP11 runs the same [`Case`]s against
 //! `RemoteHost`.
 
+mod login;
 mod provider;
 mod suite;
 mod tools;
@@ -20,10 +21,15 @@ use maki_protocol::ApiError;
 use maki_providers::Timeouts;
 use maki_storage::StateDir;
 
+pub use login::{
+    LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL, SIGNED_IN_PROVIDER, ScriptedLogins,
+    WRONG_PASTE,
+};
 pub use provider::{ScriptedProvider, Turn};
 pub use suite::{Case, guarded_call};
 
 use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest};
+use crate::services::login::Logins;
 
 /// The one model spec the scripted policy refuses.
 pub const EXCLUDED_MODEL: &str = "scripted/excluded-model";
@@ -44,7 +50,8 @@ pub fn local_host(
 }
 
 /// Every session on the scripted model with default config, trusted for
-/// the session only. Its model policy refuses [`EXCLUDED_MODEL`].
+/// the session only. Its model policy refuses [`EXCLUDED_MODEL`], and it
+/// signs in through [`ScriptedLogins`].
 pub struct ScriptedStack {
     provider: ScriptedProvider,
     registry: Arc<ToolRegistry>,
@@ -100,5 +107,9 @@ impl SessionFactory for ScriptedStack {
 
     fn connector(&self) -> Option<Arc<dyn Connector>> {
         Some(Arc::new(self.provider.clone()))
+    }
+
+    fn logins(&self) -> Option<Arc<dyn Logins>> {
+        Some(Arc::new(ScriptedLogins))
     }
 }

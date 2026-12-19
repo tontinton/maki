@@ -37,9 +37,10 @@ pub use ids::{
 };
 pub use session::{
     ApiError, Attendance, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream,
-    ExcludedTools, HostInfo, ListFilter, LiveState, McpServerConfig, NameValue, OpenSession,
-    Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionInfo, SessionSummary,
-    SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, TokenUsage, feature,
+    ExcludedTools, HostInfo, ListFilter, LiveState, LoginFlow, LoginPage, LoginProvider,
+    LoginRequest, LoginSite, McpServerConfig, NameValue, OpenSession, Policy, QuestionMode,
+    RejectCode, ResumePoint, SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    SubscribeRequest, Subscriber, Subscription, TokenUsage, feature,
 };
 pub use ui::{
     FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint, KeyHint,
@@ -98,6 +99,8 @@ mod tests {
     const MCP_COMMAND: &str = "/usr/bin/mcp-server";
     const URL: &str = "https://mcp.example.com";
     const HEADER: &str = "Authorization";
+    const LOGIN_PROVIDER: &str = "openai";
+    const LOGIN_NAME: &str = "OpenAI";
     const ONE_UNKNOWN: &str = "every open enum has exactly one `unknown` variant";
 
     trait Examples: Serialize + DeserializeOwned + PartialEq + Debug + VariantNames {
@@ -402,6 +405,8 @@ mod tests {
                 RejectCode::InvalidValue,
                 RejectCode::CommandUsage,
                 RejectCode::NotRunning,
+                RejectCode::LoginFailed,
+                RejectCode::LoginInProgress,
             ],
             LiveState as "live_state" => [
                 LiveState::Idle,
@@ -871,8 +876,14 @@ mod tests {
                 id: session(),
                 cwd: CWD.into(),
                 history_cwd: Some(PATH.into()),
-                host: HostInfo { version: CLIENT_VERSION.into(), features: BTreeMap::from([(FEATURE.into(), 1)]) },
+                host: HostInfo {
+                    version: CLIENT_VERSION.into(),
+                    features: BTreeMap::from([(FEATURE.into(), 1)]),
+                    logins: vec![LoginProvider { id: LOGIN_PROVIDER.into(), name: LOGIN_NAME.into() }],
+                },
             },
+            LoginRequest => LoginRequest { provider: LOGIN_PROVIDER.into() },
+            LoginPage => LoginPage { url: URL.into(), code: Some(TEXT.into()), paste: true },
             SubscribeRequest => SubscribeRequest {
                 session: session(),
                 subscriber: subscriber(),

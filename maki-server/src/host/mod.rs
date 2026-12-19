@@ -24,9 +24,10 @@ use maki_agent::{AgentMode, SessionEndReason};
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, EndReason,
-    HostInfo, ListFilter, LiveState, McpServerConfig, Mode, OpenSession, Policy, QuestionMode,
-    RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals,
-    StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiRequest, feature,
+    HostInfo, ListFilter, LiveState, LoginFlow, LoginRequest, LoginSite, McpServerConfig, Mode,
+    OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{Message, TokenUsage as ProviderTokenUsage, settle_session};
@@ -47,6 +48,7 @@ use crate::lua::LuaHost;
 use crate::persist::StorageWriter;
 use crate::runtime::{RuntimeParams, SessionRuntime};
 use crate::services::commands::SessionCommands;
+use crate::services::login::{HostLogins, Logins};
 use crate::services::{mcp, trust};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -108,6 +110,11 @@ pub trait SessionFactory: Send + Sync {
     /// What the sessions' models talk to, `None` for the providers the
     /// process registered.
     fn connector(&self) -> Option<Arc<dyn Connector>> {
+        None
+    }
+
+    /// The providers users sign in to through the host, `None` for none.
+    fn logins(&self) -> Option<Arc<dyn Logins>> {
         None
     }
 }
@@ -193,6 +200,7 @@ pub struct LocalHost {
     /// [`SessionRuntime::finish`], and the next one to open spawns another.
     writer: Mutex<Weak<StorageWriter>>,
     warn_tx: UnboundedSender<String>,
+    logins: Option<HostLogins>,
 }
 
 /// Which sessions and subscriptions a host serves. Each driver removes its
@@ -434,6 +442,12 @@ impl LocalHost {
                 .bind(Arc::downgrade(&registry), Arc::downgrade(&ui.events));
         }
         let ui = params.plugin_ui.as_ref().map(|_| feature::UI);
+        let logins = params.factory.logins().map(HostLogins::new);
+        let providers = logins
+            .as_ref()
+            .map(HostLogins::providers)
+            .unwrap_or_default();
+        let login = (!providers.is_empty()).then_some(feature::LOGIN);
         Self {
             info: HostInfo {
                 version: VERSION.into(),
@@ -441,13 +455,16 @@ impl LocalHost {
                     .iter()
                     .copied()
                     .chain(ui)
+                    .chain(login)
                     .map(|key| (key.to_owned(), FEATURE_VERSION))
                     .collect(),
+                logins: providers,
             },
             params,
             registry,
             writer: Mutex::default(),
             warn_tx,
+            logins,
         }
     }
 
@@ -492,6 +509,12 @@ impl LocalHost {
             .get(sub)
             .cloned()
             .ok_or_else(|| not_subscribed(sub))
+    }
+
+    fn logins(&self) -> Result<&HostLogins, ApiError> {
+        self.logins
+            .as_ref()
+            .ok_or_else(|| unsupported(feature::LOGIN))
     }
 
     fn session_info(&self, id: SessionId, hosted: &Hosted) -> SessionInfo {
@@ -909,6 +932,18 @@ impl SessionApi for LocalHost {
             Err(e) if live.is_some() && e.is_not_found() => Ok(()),
             Err(e) => Err(storage_error(&id, &e)),
         }
+    }
+
+    fn info(&self) -> HostInfo {
+        self.info.clone()
+    }
+
+    async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
+        self.logins()?.start(req, site).await
+    }
+
+    async fn logout(&self, provider: &str) -> Result<(), ApiError> {
+        self.logins()?.logout(provider).await
     }
 }
 

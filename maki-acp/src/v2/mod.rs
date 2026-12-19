@@ -3,6 +3,8 @@
 //! between `SessionEvent` and v2 `session/update`.
 
 pub mod codec;
+mod extensions;
+mod login;
 mod negotiate;
 mod pump;
 mod server;
@@ -21,7 +23,7 @@ use agent_client_protocol_schema::v2::{
     SessionCapabilities, SessionDeleteCapabilities, SessionForkCapabilities,
 };
 use futures::future::BoxFuture;
-use maki_protocol::{ListFilter, SessionApi, Subscriber};
+use maki_protocol::{HostInfo, ListFilter, SessionApi, Subscriber};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -31,6 +33,7 @@ use crate::pump::encode;
 use crate::router::Owner;
 use crate::server::SHUTTING_DOWN;
 use crate::v2::codec::Peer;
+use crate::v2::extensions::Served;
 
 const AGENT_NAME: &str = "maki";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -47,6 +50,8 @@ pub(crate) struct Client {
     /// How the codec encodes for it.
     pub(crate) peer: Peer,
     pub(crate) subscriber: Subscriber,
+    /// The `_sh.maki/*` methods it is served.
+    pub(crate) extensions: Served,
 }
 
 impl Default for Client {
@@ -54,6 +59,7 @@ impl Default for Client {
         Self {
             peer: Peer::default(),
             subscriber: translate::subscriber(None, None),
+            extensions: Served::default(),
         }
     }
 }
@@ -62,7 +68,7 @@ impl Client {
     /// Only `protocolVersion` must parse. The rest of the request is read
     /// as far as it can be, as v2 asks of a receiver, so a client with an
     /// odd capability still gets in.
-    fn initialize(params: &Value) -> Result<Self, RpcError> {
+    fn initialize(params: &Value, host: &HostInfo) -> Result<Self, RpcError> {
         let version = params
             .get(PROTOCOL_VERSION)
             .ok_or_else(|| RpcError::new(INVALID_PARAMS, format!("no `{PROTOCOL_VERSION}`")))?;
@@ -71,10 +77,17 @@ impl Client {
         let meta = params.pointer(CAPABILITIES_META).and_then(Value::as_object);
         let capabilities = readable::<ClientCapabilities>(params, CAPABILITIES);
         let info = readable::<Implementation>(params, INFO);
+        let peer = Peer::from_capabilities(meta);
         Ok(Self {
-            peer: Peer::from_capabilities(meta),
+            peer,
             subscriber: translate::subscriber(capabilities.as_ref(), info.as_ref()),
+            extensions: Served::negotiate(peer, meta, host),
         })
+    }
+
+    /// It opens sign-in pages, so it can be offered logins.
+    pub(crate) fn opens_pages(&self) -> bool {
+        self.subscriber.asks.auth
     }
 }
 
@@ -92,8 +105,15 @@ pub(crate) struct Local {
 
 impl Owner for Local {
     fn initialize(&self, params: &Value) -> Result<Value, RpcError> {
-        *lock(&self.client) = Client::initialize(params)?;
-        encode(initialize_response())
+        let host = self
+            .host
+            .upgrade()
+            .map(|host| host.info())
+            .unwrap_or_default();
+        let client = Client::initialize(params, &host)?;
+        let answer = encode(initialize_response(&host, &client));
+        *lock(&self.client) = client;
+        answer
     }
 
     fn stored_sessions(&self, params: &Value) -> BoxFuture<'static, Result<Vec<Value>, RpcError>> {
@@ -119,9 +139,10 @@ impl Owner for Local {
     }
 }
 
-/// The baseline session methods, `session/delete` and `session/fork`. No
-/// `authMethods`: the host has no login a client can start yet.
-fn initialize_response() -> InitializeResponse {
+/// The baseline session methods, `session/delete` and `session/fork`, the
+/// host's logins for a client that opens their pages, and in `_meta` what
+/// [`extensions::advertised`] says.
+fn initialize_response(host: &HostInfo, client: &Client) -> InitializeResponse {
     let session = SessionCapabilities::new()
         .prompt(
             PromptCapabilities::new()
@@ -142,8 +163,9 @@ fn initialize_response() -> InitializeResponse {
     .capabilities(
         AgentCapabilities::new()
             .session(session)
-            .meta(codec::advertised()),
+            .meta(extensions::advertised(host)),
     )
+    .auth_methods(login::auth_methods(host, client.opens_pages()))
 }
 
 #[cfg(test)]
@@ -214,7 +236,7 @@ mod tests {
             INFO_FIELD: {"name": CLIENT_NAME, "version": CLIENT_VERSION},
         });
 
-        let client = Client::initialize(&params).unwrap();
+        let client = Client::initialize(&params, &HostInfo::default()).unwrap();
 
         let asks = &client.subscriber.asks;
         assert!(asks.permission);

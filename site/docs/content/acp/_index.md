@@ -100,3 +100,43 @@ The editor's own controls replace TUI-only commands like `/model`. Lua plugin co
 `background = true` and `background_on_timeout` move work to the background as in the TUI. No turn starts on its own, so results arrive with the next prompt. Closing the session stops the work.
 
 Moves are on by default. `maki --background-timeout 0 acp` turns them off, and other values change nothing in ACP. See [Background Tasks](/docs/background-tasks/#headless-sdk-and-acp).
+
+## ACP v2
+
+`maki acp` speaks ACP v1 and v2. The `protocolVersion` of the client's `initialize` picks one: 2 or higher gets v2, anything lower gets v1. A client that never sends `initialize` gets v1. The client may send `initialize` again until its first other request, and the last one counts.
+
+A v2 client also gets:
+
+- **Queued prompts.** A prompt sent while the session is busy waits its turn. It is answered once queued, with its `messageId`. A retry with the same `idempotencyKey` gets the same answer, and `$/cancel_request` takes a waiting prompt off the queue.
+- **Resume and fork.** `session/resume` replays the session from the start, or from the `seq` the client last saw. `session/fork` copies a session up to a message.
+- **Finer cancel.** `tool_call/cancel` and `terminal/cancel` stop one call, and `session/cancel` on a subagent's session stops that subagent.
+- **Session state.** The editor sees when a session runs and when it is idle, with the `stopReason` and token usage of each turn.
+- **Config options.** Model and mode, plus yolo as an on/off switch.
+
+### Sign in from the editor
+
+A v2 client that supports URL elicitation gets the providers Maki can sign in to (OpenAI and xAI) as `authMethods`. `auth/login` sends the sign-in page back as a URL elicitation tied to that request, and `elicitation/complete` follows once the login ends. Declining the page gives the login up. The credentials stay on the machine that runs Maki.
+
+Over stdio, the login opens a browser page with a local callback, or shows a device code when you reached the machine over SSH or it runs in a container. A client on another machine always gets a device code, because its browser cannot reach a callback on the host.
+
+Only one login per provider runs at a time. A second `auth/login` for it fails until the first ends.
+
+A session that needs a login shows the same page, tied to the session. Opening it answers nothing. The login finishes when the provider confirms it, or when a Maki client pastes the code with `_sh.maki/auth/code`.
+
+`auth/logout` in v2 names no provider. A Maki client names one in `_meta`, as `"sh.maki/provider": "openai"`. Any other client signs out only of the providers it signed in to on the same connection.
+
+### Maki extensions
+
+Maki's own clients get methods that ACP has no standard for. A client gets them when its capability `_meta` holds `"sh.maki/events": 1` and the key of each method it wants, like `"sh.maki/steer": 1`. Maki advertises the keys it serves in its own capability `_meta`, and only for commands the host supports. Any other client gets `-32601` (method not found).
+
+| Method | Key | What it does |
+|---|---|---|
+| `_sh.maki/steer` | `steer` | Sends a prompt that cuts into the running turn |
+| `_sh.maki/queue/move` | `queue_move` | Moves a waiting prompt to another place in the queue, so prompts no longer run in the order received |
+| `_sh.maki/subagent/send` | `subagent_send` | Sends a prompt to a running subagent, where its session offers it |
+| `_sh.maki/tool/background` | `background` | Moves a running tool call to the background |
+| `_sh.maki/btw` | `btw` | Asks a side question, like `/btw` |
+| `_sh.maki/shell` | `shell` | Runs a shell command in the session |
+| `_sh.maki/reload` | `reload` | Reloads plugins and config, like `/reload` |
+| `_sh.maki/attend` | `attend` | Sets how this client answers asks: `interactive`, `unattended` or `auto_allow` |
+| `_sh.maki/auth/code` | `auth_code` | Pastes a code or redirect URL into a sign-in page |

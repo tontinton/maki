@@ -9,15 +9,15 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use agent_client_protocol_schema::v2::{
-    CLIENT_METHOD_NAMES, PromptResponse, RequestPermissionRequest, RequestPermissionSubject,
-    SessionUpdate, StateUpdate, ToolCallPermissionSubject, UnknownStateUpdate,
-    UpdateSessionNotification,
+    CLIENT_METHOD_NAMES, CompleteElicitationNotification, ElicitationSessionScope, PromptResponse,
+    RequestPermissionRequest, RequestPermissionSubject, SessionUpdate, StateUpdate,
+    ToolCallPermissionSubject, UnknownStateUpdate, UpdateSessionNotification,
 };
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
-    ApiError, Ask, AskId, DropReason, EventStream, LogEpoch, MessageId, PermissionAsk, PromptInput,
-    QueueItemId, ResumePoint, RunCause, RunOutcome, RunRecord, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, SubscriptionId,
+    ApiError, Ask, AskId, Attendance, DropReason, EventStream, LogEpoch, MessageId, PermissionAsk,
+    PromptInput, QueueItemId, ResumePoint, RunCause, RunOutcome, RunRecord, Seq, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, SubscriptionId,
 };
 use maki_providers::Role;
 use serde_json::Value;
@@ -37,6 +37,7 @@ use crate::{elicitation, permissions};
 const SESSION_UPDATE: &str = CLIENT_METHOD_NAMES.session_update;
 const REQUEST_PERMISSION: &str = CLIENT_METHOD_NAMES.session_request_permission;
 const ELICITATION_CREATE: &str = CLIENT_METHOD_NAMES.elicitation_create;
+const ELICITATION_COMPLETE: &str = CLIENT_METHOD_NAMES.elicitation_complete;
 /// How often a lost stream is asked back, the first retry after
 /// [`RESUBSCRIBE_DELAY`] and each later one after twice the wait before it.
 const RESUBSCRIBE_ATTEMPTS: u32 = 4;
@@ -64,11 +65,18 @@ pub(super) struct State {
     acked: Vec<QueueItemId>,
     /// Wakes the pump to check [`State::acked`].
     pub(super) ack_check: Arc<Notify>,
+    /// What `_sh.maki/attend` set, which every later subscribe sends, so a
+    /// rebind never reverts it.
+    pub(super) attendance: Option<Attendance>,
     /// Items this connection heard queued whose run has not started, nor
     /// were they dropped. One the agent was handed is in no queue and no
     /// run until its run starts, so only this tells it from one that left
     /// unheard.
     heard: HashSet<QueueItemId>,
+    /// Asks a paste of this client is answering, until the host resolves
+    /// them. An answer of the client's own otherwise turned its sign-in
+    /// page down, which then needs no closing.
+    pub(super) pasting: HashSet<AskId>,
 }
 
 struct HeldPrompt {
@@ -94,6 +102,18 @@ pub(super) enum Prompted {
 }
 
 impl State {
+    /// What the session subscribes as: the client's, with the attendance
+    /// it set since.
+    pub(super) fn subscriber(&self, client: &Subscriber) -> Subscriber {
+        Subscriber {
+            attendance: self
+                .attendance
+                .clone()
+                .unwrap_or_else(|| client.attendance.clone()),
+            ..client.clone()
+        }
+    }
+
     /// Holds the request for `item` until its prompt is inserted, unless
     /// that already happened.
     pub(super) fn prompt(
@@ -351,12 +371,16 @@ struct Pump {
     /// Each ask put to the client, until the host says it is resolved.
     /// Dropping one withdraws its request.
     asks: HashMap<AskId, AbortOnDropHandle<()>>,
+    /// The sign-in pages among them, each closed with `elicitation/complete`
+    /// once its ask is resolved.
+    pages: HashSet<AskId>,
 }
 
 pub(super) fn spawn(params: PumpParams, events: EventStream) -> AbortOnDropHandle<()> {
     let pump = Pump {
         params,
         asks: HashMap::new(),
+        pages: HashSet::new(),
     };
     AbortOnDropHandle::new(tokio::spawn(pump.run(events)))
 }
@@ -419,7 +443,7 @@ impl Pump {
 
     fn on_event(&mut self, sequenced: Sequenced) -> ControlFlow<()> {
         self.params.seq = sequenced.seq;
-        let (wire, inserted) = {
+        let (wire, inserted, pasted) = {
             let mut state = lock(&self.params.state);
             state.view.apply(&sequenced);
             let wire = match sequenced.event {
@@ -432,10 +456,18 @@ impl Pump {
                 None => state.settle(&sequenced.event),
                 Some(_) => Vec::new(),
             };
-            (wire, inserted)
+            let pasted = match &sequenced.event {
+                SessionEvent::AskResolved { id, .. } => state.pasting.remove(id),
+                _ => false,
+            };
+            (wire, inserted, pasted)
         };
         if let SessionEvent::AskResolved { id, .. } = &sequenced.event {
             self.asks.remove(id);
+            let declined = sequenced.by.as_ref() == Some(&self.params.subscription) && !pasted;
+            if self.pages.remove(id) && !declined {
+                self.close_page(id);
+            }
         }
         for wire in wire {
             match wire {
@@ -511,7 +543,7 @@ impl Pump {
     fn resume_request(&self) -> SubscribeRequest {
         SubscribeRequest {
             session: self.params.session.clone(),
-            subscriber: self.params.subscriber.clone(),
+            subscriber: lock(&self.params.state).subscriber(&self.params.subscriber),
             resume: Some(ResumePoint {
                 epoch: self.params.epoch.clone(),
                 seq: self.params.seq,
@@ -572,8 +604,8 @@ impl Pump {
             } => (
                 ELICITATION_CREATE,
                 serde_json::to_value(translate::sign_in(
-                    session,
-                    &id,
+                    ElicitationSessionScope::new(session.0.clone()),
+                    &id.0,
                     provider,
                     url,
                     code.as_deref(),
@@ -601,7 +633,20 @@ impl Pump {
             self.params.subscription.clone(),
             id.clone(),
         );
+        if let Ask::Auth { .. } = ask {
+            self.pages.insert(id.clone());
+        }
         self.asks.insert(id, answering);
+    }
+
+    /// Tells the client the sign-in page of `ask` is done, as the host
+    /// resolved it: the provider signed the user in, a paste answered it, or
+    /// another client did.
+    fn close_page(&self, ask: &AskId) {
+        match serde_json::to_value(CompleteElicitationNotification::new(ask.0.clone())) {
+            Ok(params) => self.params.conn.notify(ELICITATION_COMPLETE, params),
+            Err(e) => warn!(ask = %ask, error = %e, "a page's completion that cannot be encoded"),
+        }
     }
 
     /// A child's permission goes to the child session, whose call it is.
@@ -646,19 +691,43 @@ pub(super) fn notify(conn: &Connection, session: &SessionId, update: SessionUpda
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use maki_protocol::testing::FakeHost;
     use maki_protocol::{
-        CommittedMessage, DoneReason, QueueItem, QueuedWork, RunId, SessionTotals,
+        AskKinds, AskResolver, CommittedMessage, DoneReason, QueueItem, QueuedWork, RunId,
+        SessionTotals,
     };
     use maki_providers::Message;
+    use serde_json::json;
     use test_case::test_case;
 
     use super::*;
+    use crate::connection::test_support::{RawPeer, connect};
+    use crate::connection::{Handler, METHOD};
+    use crate::translate::acp_subscriber;
+    use crate::v2::codec::Peer;
 
     const FIRST: &str = "q-first";
     const SECOND: &str = "q-second";
     const RUN: &str = "r-1";
     const TEXT: &str = "hello";
     const SUBSCRIPTION: &str = "sub-1";
+    const OTHER_CLIENT: &str = "sub-2";
+    const SESSION: &str = "s-1";
+    const EPOCH: &str = "e-1";
+    const ASK: &str = "a-auth";
+    const PROVIDER: &str = "openai";
+    const URL: &str = "https://auth.openai.com/device";
+    const ACCEPT: &str = "accept";
+    const DECLINE: &str = "decline";
+    const CANCEL: &str = "cancel";
+    const SENTINEL: &str = "test/sentinel";
+    const ELICITATION_ID: &str = "/params/elicitationId";
+
+    struct Silent;
+
+    impl Handler for Silent {}
 
     fn item(id: &str) -> QueueItemId {
         QueueItemId(id.into())
@@ -784,5 +853,107 @@ mod tests {
         assert_eq!(state.withdraw(&item(FIRST)), None);
         assert!(state.queued(&item(FIRST)));
         assert_eq!(state.withdraw(&item(FIRST)), state.live.clone());
+    }
+
+    /// A pump of a plain client at the far end of `RawPeer`.
+    fn pumping() -> (Pump, RawPeer) {
+        let (conn, peer) = connect(|_| Silent);
+        let session = SessionId(SESSION.into());
+        let subscription = SubscriptionId(SUBSCRIPTION.into());
+        let encoder = Encoder::new(
+            session.clone(),
+            subscription.clone(),
+            Peer::Plain,
+            PathBuf::new(),
+            None,
+            Abilities::default(),
+        );
+        let params = PumpParams {
+            session,
+            subscription,
+            epoch: LogEpoch(EPOCH.into()),
+            seq: Seq(0),
+            subscriber: acp_subscriber(AskKinds::default(), None),
+            conn,
+            host: Weak::<FakeHost>::new(),
+            encoder,
+            state: Arc::new(Mutex::new(serving())),
+        };
+        let pump = Pump {
+            params,
+            asks: HashMap::new(),
+            pages: HashSet::new(),
+        };
+        (pump, peer)
+    }
+
+    /// The host resolved the ask after the client answered its page with
+    /// `action`. Resolved twice, so a page is closed once at most.
+    #[test_case(ACCEPT, None, AskResolver::Withdrawn, false, true ; "the_provider_signed_in")]
+    #[test_case(ACCEPT, Some(OTHER_CLIENT), AskResolver::Answered, false, true ; "another_client_answered")]
+    #[test_case(ACCEPT, Some(SUBSCRIPTION), AskResolver::Answered, true, true ; "a_paste_answered")]
+    #[test_case(DECLINE, Some(SUBSCRIPTION), AskResolver::Answered, false, false ; "declined")]
+    #[test_case(CANCEL, Some(SUBSCRIPTION), AskResolver::Answered, false, false ; "cancelled")]
+    #[tokio::test]
+    async fn a_resolved_sign_in_page_is_closed_unless_the_client_turned_it_down(
+        action: &str,
+        by: Option<&str>,
+        resolver: AskResolver,
+        pasted: bool,
+        closed: bool,
+    ) {
+        let (mut pump, mut peer) = pumping();
+        let ask = AskId(ASK.into());
+        let auth = Ask::Auth {
+            provider: PROVIDER.into(),
+            url: URL.into(),
+            code: None,
+        };
+        let asked = root(SessionEvent::Ask {
+            id: ask.clone(),
+            ask: auth,
+        });
+        assert!(pump.on_event(asked).is_continue());
+        let page = loop {
+            let message = peer.recv().await;
+            if message[METHOD] == ELICITATION_CREATE {
+                break message;
+            }
+        };
+        peer.answer(&page, json!({ "action": action })).await;
+        if pasted {
+            lock(&pump.params.state).pasting.insert(ask.clone());
+        }
+
+        for _ in 0..2 {
+            let resolved = Sequenced {
+                by: by.map(|subscription| SubscriptionId(subscription.into())),
+                ..root(SessionEvent::AskResolved {
+                    id: ask.clone(),
+                    by: resolver.clone(),
+                })
+            };
+            assert!(pump.on_event(resolved).is_continue());
+        }
+        pump.params.conn.notify(SENTINEL, json!({}));
+
+        let mut completed = Vec::new();
+        loop {
+            let message = peer.recv().await;
+            if message[METHOD] == SENTINEL {
+                break;
+            }
+            if message[METHOD] == ELICITATION_COMPLETE {
+                completed.push(message.pointer(ELICITATION_ID).cloned());
+            }
+        }
+        let expected: Vec<Option<Value>> = if closed {
+            vec![page.pointer(ELICITATION_ID).cloned()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(page.pointer(ELICITATION_ID), Some(&json!(ASK)));
+        assert_eq!(completed, expected);
+        assert!(lock(&pump.params.state).pasting.is_empty());
     }
 }

@@ -5,6 +5,7 @@ use color_eyre::Result;
 
 use maki_acp::{AcpParams, RELAYED_ENV};
 use maki_agent::CancelToken;
+use maki_protocol::LoginSite;
 use maki_server::services::mcp::McpStartup;
 use maki_server::{HostParams, HostSettings, LuaHost};
 
@@ -40,6 +41,9 @@ pub async fn run(cli: Cli) -> Result<()> {
         child_env,
         relay,
         background: launch.cli.background_wait().is_some(),
+        // Over stdio the user sits at this machine, or reached it over ssh,
+        // which the provider's login tells by itself.
+        login_site: LoginSite::Local,
         stop: interrupt.stop(),
     })
     .await?;

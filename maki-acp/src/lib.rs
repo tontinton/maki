@@ -16,6 +16,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use maki_agent::CancelToken;
+use maki_protocol::LoginSite;
 use maki_server::HostParams;
 
 pub struct AcpParams {
@@ -37,6 +38,9 @@ pub struct AcpParams {
     /// background and their results ride the next prompt. The server is long
     /// lived, so it never waits for them: closing the session stops them.
     pub background: bool,
+    /// Where the client sits, which decides how a login reaches it. Only the
+    /// transport knows it: a client never says.
+    pub login_site: LoginSite,
     /// Firing it shuts the server down as end of input does, without waiting
     /// for the client to close stdin.
     pub stop: CancelToken,

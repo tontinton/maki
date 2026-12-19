@@ -41,6 +41,15 @@ provider `Message`s that `-p --verbose` and the SDK print.
   - capabilities: capability `_meta` entry `"sh.maki/<feature>": {version}`, the same map
     as `HostInfo.features` (decision 22)
 - Extensions move to standard fields as v2 adds them (steering, queueing, seq cursors).
+- An extension method's capability key is the host feature its command needs, or its
+  own name when every host does it (`queue_move`, `auth_code`). A connection is served
+  one only when the client is a maki peer that advertised its key, and the host does
+  the command, so a command the host lacks is never offered. Everyone else gets
+  `-32601`.
+- `_sh.maki/queue/move` breaks v2's rule that held prompts run in the order received.
+  A client that sends it asked for that.
+- Rewind is v2's `session/rewind` with `session_rewound`, never an extension, and is
+  not served until the host rewinds.
 
 ## 2. Serde
 
@@ -193,6 +202,28 @@ third-party client may log.
 - Code paste only through `_sh.maki/auth/code`, for maki clients. Form mode must not
   carry secrets.
 - Loopback-callback flows are disabled for remote clients.
+- Login is host-level, outside sessions: `SessionApi::login(LoginRequest { provider },
+  site)` answers a `LoginFlow` once the user has a page (`LoginPage { url, code,
+  paste }`, what `Ask::Auth` carries in a session), with a paste channel and a `done`
+  future. `HostInfo::logins` lists the providers, which ACP v2 offers as `authMethods`
+  to a client that opens URL elicitations. `logout(provider)` forgets one.
+- One login per provider runs on the host at a time. A second is `login_in_progress`,
+  so one client cannot flood a provider or hold its callback port.
+- `LoginSite` comes from the transport's config, never from the client, and is not
+  serde, so no relay can read a claim of one. `maki acp` over stdio is `Local`, a
+  daemon's transport `Remote`. Providers
+  pick the flow in one place (`oauth_loopback::select_login_method`): `Remote` gets a
+  device code, `Local` a browser with a loopback unless the machine is reached over
+  ssh or runs in a container, and only `maki auth login` at a terminal is asked.
+- The v2 page is a URL elicitation scoped by the `auth/login` `requestId`, and
+  `elicitation/complete` follows the login. A declined page gives the login up.
+- Accepting a session's `Ask::Auth` page answers nothing. A pasted code
+  (`_sh.maki/auth/code`) answers the ask, or the host resolves it once the provider
+  signed the user in.
+- `auth/logout` names no provider in v2. A maki client names one in `_meta`
+  (`sh.maki/provider`). Any other signs out only of what it signed in to on that
+  connection.
+- Plugin providers' login hooks talk to a terminal, so they stay with `maki auth login`.
 
 ## 10. Trust
 
@@ -545,7 +576,9 @@ tell a lost answer race from a bad cursor without parsing text.
   `invalid_cursor` (the cursor names no message of the session), `key_reused`,
   `item_not_queued`, `not_movable`, `unknown_model` (no provider serves it, or the
   host's model policy refuses it), `session_exists`, `invalid_value`, `command_usage` and
-  `not_running` (a cancel named a call or subagent that is unknown or finished).
+  `not_running` (a cancel named a call or subagent that is unknown or finished),
+  `login_failed` (the provider refused a login, or it ran out of time) and
+  `login_in_progress` (a login to the provider is already running).
 - `feature` is always a key from `maki_protocol::feature`, never prose. A command's key
   is its wire `type`. A variant of one of its fields adds its own name (`cancel_tool`,
   `config_thinking`). A variant the host cannot name is refused under its wire name,

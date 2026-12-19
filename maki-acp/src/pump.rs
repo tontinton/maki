@@ -83,11 +83,14 @@ pub(crate) enum Reading {
 }
 
 impl Reading {
-    fn answer(self, result: Result<Value, RpcError>) -> AskAnswer {
+    /// `None` leaves the ask open: a sign-in page the user went to is
+    /// answered by their paste, or resolved by the host once the provider
+    /// signed them in.
+    fn answer(self, result: Result<Value, RpcError>) -> Option<AskAnswer> {
         match self {
-            Self::Permission => permissions::answer(result.ok()),
-            Self::Question { count } => elicitation::answer(result.ok(), count),
-            Self::Login => elicitation::login_answer(result.ok()),
+            Self::Permission => Some(permissions::answer(result.ok())),
+            Self::Question { count } => Some(elicitation::answer(result.ok(), count)),
+            Self::Login => (!elicitation::accepted(result.ok())).then_some(AskAnswer::Dismissed),
         }
     }
 }
@@ -371,8 +374,7 @@ pub(crate) fn put_ask(
         if response.is_err() && conn.is_closed() {
             return;
         }
-        let answer = reading.answer(response);
-        let Some(host) = host.upgrade() else {
+        let (Some(answer), Some(host)) = (reading.answer(response), host.upgrade()) else {
             return;
         };
         let command = Command::Answer { ask, answer };

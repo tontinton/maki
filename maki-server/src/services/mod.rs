@@ -2,6 +2,7 @@
 //! A frontend only translates to and from its own wire.
 
 pub mod commands;
+pub mod login;
 pub mod mcp;
 pub mod models;
 pub mod question;

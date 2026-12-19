@@ -26,10 +26,10 @@ use maki_agent::CancelToken;
 use maki_config::ModelPolicy;
 use maki_otel::emit::{START_FRESH, START_RESUME, session_started};
 use maki_protocol::{
-    ApiError, CancelTarget, Command, ConfigChange, EventStream, ListFilter, OpenSession, Policy,
-    QueueItemId, RejectCode, SessionApi, SessionEvent, SessionId as HostSessionId, SessionInfo,
-    SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
-    TokenUsage,
+    ApiError, CancelTarget, Command, ConfigChange, EventStream, ListFilter, LoginSite, OpenSession,
+    Policy, QueueItemId, RejectCode, SessionApi, SessionEvent, SessionId as HostSessionId,
+    SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId, TokenUsage,
 };
 use maki_server::LocalHost;
 use maki_server::services::models::{self, ModelCatalog};
@@ -163,6 +163,8 @@ pub(crate) struct Service {
     /// `false` keeps every tool call blocking.
     pub(crate) background: bool,
     pub(crate) home: Option<PathBuf>,
+    /// Where the client sits, as only the transport knows.
+    pub(crate) login_site: LoginSite,
 }
 
 /// Owned by the dispatch loop, which takes one request at a time like the
@@ -187,6 +189,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         child_env,
         relay,
         background,
+        login_site,
         stop,
     } = params;
     let model_policy = host.factory.model_policy();
@@ -201,6 +204,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         relay,
         background,
         home: maki_storage::paths::home(),
+        login_site,
     };
     serve_on(service, client_input(stop), stdout()).await
 }
@@ -220,13 +224,14 @@ pub(crate) async fn serve_on(
         relay,
         background,
         home,
+        login_site,
     } = service;
     let subscriber = Arc::new(Mutex::new(translate::subscriber(
         &ClientCapabilities::default(),
         None,
     )));
     let sessions = Sessions::default();
-    let v2 = v2::Frontend::new(Arc::clone(&host), home.clone(), background);
+    let v2 = v2::Frontend::new(Arc::clone(&host), home.clone(), background, login_site);
     let (inbox, incoming) = unbounded_channel();
     let (v2_inbox, v2_incoming) = unbounded_channel();
     let mut routers = None;
@@ -760,6 +765,7 @@ mod tests {
                 relay: false,
                 background: false,
                 home: None,
+                login_site: LoginSite::Local,
             };
             let (reader, writer, peer) = pipe();
             Self {

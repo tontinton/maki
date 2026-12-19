@@ -76,6 +76,7 @@ use crate::methods::{MODE_BUILD, MODE_PLAN, MODEL_CONFIG_ID, mode_id};
 use crate::translate::{
     FileChange, as_streamed, fenced, file_change, input_spot, mime_type, written_path,
 };
+use crate::v2::extensions;
 
 /// The capability `_meta` entry of a peer that reads this codec's
 /// extensions, valued with the version it reads (decision 1).
@@ -154,6 +155,9 @@ pub struct Abilities {
     pub fork: bool,
     pub cancel_tool: bool,
     pub cancel_subagent: bool,
+    /// Prompt a running child with `_sh.maki/subagent/send`. The frontend
+    /// clears it for a client that was not offered the extension.
+    pub subagent_send: bool,
 }
 
 impl Abilities {
@@ -163,6 +167,7 @@ impl Abilities {
             fork: has(feature::FORK),
             cancel_tool: has(feature::CANCEL_TOOL),
             cancel_subagent: has(feature::CANCEL_SUBAGENT),
+            subagent_send: has(feature::SUBAGENT_SEND),
         }
     }
 }
@@ -409,7 +414,7 @@ impl Encoder {
                 name,
                 ended,
                 ..
-            } => subagent_update(origin, name, ended.as_ref(), self.abilities.cancel_subagent),
+            } => subagent_update(origin, name, ended.as_ref(), &self.abilities),
             SessionEvent::Compaction { stage } => match self.compaction(session, seq, stage) {
                 Some(update) => update,
                 None => return Vec::new(),
@@ -1374,11 +1379,13 @@ pub fn commands_offered(commands: &[CommandInfo]) -> Vec<AvailableCommand> {
 /// The prompt it was sent goes as a `session_message`, not a description.
 /// A running child can be cancelled on its own if the host can (per-child
 /// capabilities, v2 "Restricted methods").
+/// What a running child takes is advertised on it, and withdrawn once it
+/// ended: a cancel, and a maki client's `_sh.maki/subagent/send`.
 fn subagent_update(
     origin: &Origin,
     name: &str,
     ended: Option<&SubagentEnd>,
-    cancellable: bool,
+    abilities: &Abilities,
 ) -> SessionUpdate {
     let state = match ended {
         None => StateUpdate::Running(RunningStateUpdate::new()),
@@ -1387,11 +1394,15 @@ fn subagent_update(
     let mut update = SubagentUpdate::new(origin.child.0.clone())
         .title(name.to_owned())
         .state(state);
-    if cancellable {
-        let cancel = ended
-            .is_none()
-            .then(|| SubagentSessionCapabilities::new().cancel(SessionCancelCapabilities::new()));
-        update = update.capabilities(cancel);
+    if abilities.cancel_subagent || abilities.subagent_send {
+        let capabilities = ended.is_none().then(|| {
+            let cancel = abilities
+                .cancel_subagent
+                .then(SessionCancelCapabilities::new);
+            let send = abilities.subagent_send.then(extensions::subagent_send);
+            SubagentSessionCapabilities::new().cancel(cancel).meta(send)
+        });
+        update = update.capabilities(capabilities);
     }
     SessionUpdate::SubagentUpdate(update)
 }
@@ -1581,6 +1592,7 @@ mod tests {
     const ANCHOR_TYPE_POINTER: &str = "/update/anchor/type";
     const FORK_POINTER: &str = "/update/capabilities/fork";
     const CANCEL_POINTER: &str = "/update/capabilities/cancel";
+    const SEND_POINTER: &str = "/update/capabilities/_meta/sh.maki~1subagent_send";
     const CAPABILITIES_POINTER: &str = "/update/capabilities";
     const SESSION_POINTER: &str = "/sessionId";
     const CURSOR_UPDATE: &str = "cursor_update";
@@ -2773,6 +2785,31 @@ mod tests {
         assert_eq!(announced.pointer(CHILD_ERROR_POINTER), Some(&json!(REPLY)));
     }
 
+    #[test]
+    fn a_running_child_alone_offers_to_be_prompted() {
+        let sending = Abilities {
+            subagent_send: true,
+            ..Abilities::default()
+        };
+        let mut wired = Wired::able(Peer::Maki, sending);
+        let announced = |updates: Vec<Value>| {
+            updates
+                .into_iter()
+                .find(|update| update.pointer(KIND_POINTER) == Some(&json!(SUBAGENT_UPDATE)))
+                .unwrap()
+        };
+
+        let running = announced(wired.event(subagent(None)));
+        let end = SubagentEnd {
+            status: SubagentStatus::Done,
+            summary: None,
+        };
+        let ended = announced(wired.event(subagent(Some(end))));
+
+        assert_eq!(running.pointer(SEND_POINTER), Some(&json!(1)));
+        assert_eq!(running.pointer(CANCEL_POINTER), None);
+        assert_eq!(ended.pointer(CAPABILITIES_POINTER), Some(&Value::Null));
+    }
     #[test_case(TOOL, TERMINAL_WORK, TERMINAL_ID_FIELD ; "a_process")]
     #[test_case(GREP_TOOL, TOOL_CALL_WORK, TOOL_CALL_ID_FIELD ; "other_work")]
     fn background_work_is_listed_by_what_runs_it(tool: &str, kind: &str, id_field: &str) {

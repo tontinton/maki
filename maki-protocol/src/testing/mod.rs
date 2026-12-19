@@ -8,10 +8,10 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::{StreamExt, stream};
 
 use crate::{
-    ApiError, Command, CommandAck, CommandKey, EndReason, ListFilter, LogEpoch, OpenSession,
-    QueueItemId, RejectCode, ResumePoint, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
-    SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscription, SubscriptionId,
-    feature,
+    ApiError, Command, CommandAck, CommandKey, EndReason, HostInfo, ListFilter, LogEpoch,
+    LoginFlow, LoginRequest, LoginSite, OpenSession, QueueItemId, RejectCode, ResumePoint, Seq,
+    Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals,
+    SubscribeRequest, Subscription, SubscriptionId, feature,
 };
 
 const SUBSCRIPTION_PREFIX: &str = "fake-";
@@ -23,7 +23,9 @@ const KEY_REUSED: &str = "the key was sent before with another command";
 /// as its prefix, stamped with the head `seq`. Both end the catch-up with `ReplayComplete` and then stay
 /// open for what the test `push`es, until `SessionEnded` or a detach. A
 /// subscription stays rebindable until detached, as if the grace period never
-/// ran out. Every command is recorded with its sender, once per key.
+/// ran out. Every command is recorded with its sender, once per key, and
+/// acked whatever its feature: `info` names what a frontend may send. It
+/// signs in to nothing.
 pub struct FakeHost {
     info: SessionInfo,
     state: Mutex<State>,
@@ -261,6 +263,24 @@ impl SessionApi for FakeHost {
 
     async fn delete(&self, id: SessionId) -> Result<(), ApiError> {
         self.end(&id, EndReason::Deleted).map(drop)
+    }
+
+    fn info(&self) -> HostInfo {
+        self.info.host.clone()
+    }
+
+    async fn login(&self, _req: LoginRequest, _site: LoginSite) -> Result<LoginFlow, ApiError> {
+        Err(no_login())
+    }
+
+    async fn logout(&self, _provider: &str) -> Result<(), ApiError> {
+        Err(no_login())
+    }
+}
+
+fn no_login() -> ApiError {
+    ApiError::Unsupported {
+        feature: feature::LOGIN.into(),
     }
 }
 
