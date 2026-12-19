@@ -11,6 +11,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -108,8 +109,13 @@ pub enum SessionError {
     MissingHeader { path: String },
     #[error("session log diverged ({reason}); rewrite required")]
     LogDiverged { reason: &'static str },
-    #[error("session {id} is open in another maki process")]
-    Busy { id: MakiId },
+    #[error("session {id} is open in another maki process{}", owner_note(.owner))]
+    Busy {
+        id: MakiId,
+        /// The pid the holder recorded, `None` when it recorded none (an older
+        /// build, or a filesystem that refused the write).
+        owner: Option<u32>,
+    },
     #[error("session {given_id} cannot be written while holding the claim on {claim_id}")]
     ClaimMismatch { claim_id: MakiId, given_id: MakiId },
 }
@@ -231,8 +237,14 @@ impl SessionClaim {
         origin: ClaimOrigin,
     ) -> Result<Self, SessionError> {
         match lock {
-            Ok(lock) => Ok(Self::new(id, dir.to_path_buf(), Some(lock), origin)),
-            Err(LockError::Held { .. }) => Err(SessionError::Busy { id }),
+            Ok(lock) => {
+                record_owner(&lock_path(dir, id));
+                Ok(Self::new(id, dir.to_path_buf(), Some(lock), origin))
+            }
+            Err(LockError::Held { .. }) => Err(SessionError::Busy {
+                id,
+                owner: read_owner(&lock_path(dir, id)),
+            }),
             Err(LockError::Io { path, source }) => {
                 warn!(
                     error = %source,
@@ -322,8 +334,16 @@ impl Drop for ClaimInner {
     /// then locks a file nobody else can find. That is harmless, because only
     /// ids without a transcript get here and there is nothing to clobber.
     fn drop(&mut self) {
-        if self.lock.is_some() && !self.has_transcript() {
-            let _ = fs::remove_file(lock_path(&self.dir, self.id));
+        if self.lock.is_none() {
+            return;
+        }
+        let path = lock_path(&self.dir, self.id);
+        if self.has_transcript() {
+            // The next holder records itself, and an older build never does,
+            // so a pid left here would name a process that let go.
+            let _ = fs::write(path, "");
+        } else {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -343,6 +363,22 @@ fn locks_dir(dir: &Path) -> PathBuf {
 
 fn lock_path(dir: &Path, id: MakiId) -> PathBuf {
     locks_dir(dir).join(id.to_string())
+}
+
+/// One live owner per session: whoever holds the claim writes its pid into
+/// the lock file, so `-r` and `delete` can name the process in the way. The
+/// flock is advisory, so the write goes through while it is held. A failed
+/// write (Windows locks the bytes) only costs the name.
+fn record_owner(path: &Path) {
+    let _ = fs::write(path, process::id().to_string());
+}
+
+fn read_owner(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn owner_note(owner: &Option<u32>) -> String {
+    owner.map_or_else(String::new, |pid| format!(" (pid {pid})"))
 }
 
 /// Per-model token breakdown entry. Mirrors the four usage counters tracked by
@@ -2672,12 +2708,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::process;
+
     use super::Effort;
     use super::StoredFrame;
     use super::StoredThinking;
     use super::ThinkingParseError;
     #[cfg(unix)]
     use super::canonical_key;
+    use super::read_owner;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
         MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SealedBy, StoredSubagent,
@@ -2715,6 +2754,8 @@ mod tests {
     const READ_UNDER_CLAIM: &str = "the transcript must be read under a claim still held";
     const SHARED_CLAIM_HELD: &str = "a claim is held until its last clone drops";
     const BUSY_ONLY_WHILE_HELD: &str = "a session is busy exactly while another claim holds it";
+    const OWNER_NAMED: &str = "a busy session must name the process that holds it";
+    const OWNER_FORGOTTEN: &str = "a claim let go must not leave its pid behind";
     const PENDING_DRAFT: &str = "half typed thought";
     const QUEUED_PROMPT: &str = "and then the tests";
     const FORK_PLAN: &str = "1. split the parser";
@@ -4293,12 +4334,40 @@ mod tests {
         drop(claim);
         let err = SessionClaim::acquire_in(id, tmp.path()).unwrap_err();
         assert!(
-            matches!(err, SessionError::Busy { id: busy } if busy == id),
+            matches!(err, SessionError::Busy { id: busy, .. } if busy == id),
             "{SHARED_CLAIM_HELD}"
         );
 
         drop(queued);
         SessionClaim::acquire_in(id, tmp.path()).expect(SHARED_CLAIM_HELD);
+    }
+
+    /// One live owner per session: `-r` and `delete` refuse a held one, and
+    /// the refusal says who holds it.
+    #[test]
+    fn a_busy_session_names_its_owner_until_it_lets_go() {
+        let tmp = TempDir::new().unwrap();
+        let id = MakiId::generate();
+        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/tmp");
+        session.id = id;
+        session.push_message(user_message("hello"));
+        let claim = claim_id(tmp.path(), id);
+        session.save_to(&claim, tmp.path()).unwrap();
+
+        let err = SessionClaim::acquire_in(id, tmp.path()).unwrap_err();
+        let pid = process::id();
+        assert!(
+            matches!(err, SessionError::Busy { owner: Some(owner), .. } if owner == pid),
+            "{OWNER_NAMED}: {err:?}"
+        );
+        assert!(err.to_string().contains(&pid.to_string()), "{OWNER_NAMED}");
+
+        drop(claim);
+        assert_eq!(
+            read_owner(&lock_path(tmp.path(), id)),
+            None,
+            "{OWNER_FORGOTTEN}"
+        );
     }
 
     #[test_case(true ; "busy_while_held")]
@@ -4311,7 +4380,7 @@ mod tests {
         let _holder = held.then(|| SessionClaim::acquire(id, &state).expect(UNCLAIMED));
 
         match (held, SessionClaim::acquire_async(id, &state).await) {
-            (true, Err(SessionError::Busy { id: busy })) => assert_eq!(busy, id),
+            (true, Err(SessionError::Busy { id: busy, .. })) => assert_eq!(busy, id),
             (false, Ok(_claim)) => assert!(SessionClaim::is_held(id, &state), "{LOCK_WHILE_HELD}"),
             (held, claimed) => panic!("{BUSY_ONLY_WHILE_HELD}: held {held}, got {claimed:?}"),
         }

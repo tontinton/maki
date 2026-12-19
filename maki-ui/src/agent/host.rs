@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use maki_agent::mcp::config::McpServerStatus;
 use maki_agent::mcp::oauth::{self, Interaction};
-use maki_agent::{AgentEvent, CancelToken, Envelope, McpCommand, McpHandle};
+use maki_agent::{AgentEvent, CancelToken, Envelope, McpCommand, McpHandle, SharedMessages};
 use maki_server::AttachedRuntime;
+use maki_server::persist::HostFacts;
 use maki_storage::StateDir;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -52,6 +53,11 @@ pub(super) struct TabHost {
     /// The last run that ended, until the tab hears the queue drained or the
     /// next run starts.
     ended: Option<u64>,
+    /// What this host knows about the session better than the tab, kept
+    /// current from everything it relays.
+    facts: Arc<HostFacts>,
+    /// The runtime's transcript, as the host finishes the session with it.
+    history: SharedMessages,
 }
 
 impl TabHost {
@@ -61,6 +67,8 @@ impl TabHost {
         stream: &TabStream,
         agent_tx: UnboundedSender<Envelope>,
         teardown: CancelToken,
+        facts: Arc<HostFacts>,
+        history: SharedMessages,
     ) -> Self {
         Self {
             queue,
@@ -69,6 +77,8 @@ impl TabHost {
             agent_tx,
             teardown,
             ended: None,
+            facts,
+            history,
         }
     }
 
@@ -76,14 +86,19 @@ impl TabHost {
     /// the old host holds the stream until its own teardown, so this one
     /// waits for it. What the old runtime still says then reaches the tab
     /// through this host, and the tab drops it by run id.
+    ///
+    /// Once the runtime stopped, the host finishes the session: what the
+    /// runtime said as it stopped is measured, and the tab's last
+    /// checkpoint, which came before, is written again with the transcript
+    /// the runtime left, a cancelled run's cut-off note in it.
     pub(super) async fn serve(mut self, runtime: AttachedRuntime) {
         let teardown = self.teardown.clone();
-        let events = tokio::select! {
+        let mut events = tokio::select! {
             biased;
             () = teardown.cancelled() => None,
             events = Arc::clone(&self.stream).lock_owned() => Some(events),
         };
-        if let Some(mut events) = events {
+        if let Some(events) = &mut events {
             self.dispatch(&runtime);
             loop {
                 tokio::select! {
@@ -102,6 +117,13 @@ impl TabHost {
             }
         }
         runtime.shut_down().await;
+        if let Some(events) = &mut events {
+            while let Ok(envelope) = events.try_recv() {
+                self.facts.observe(&envelope);
+                let _ = self.agent_tx.send(envelope);
+            }
+        }
+        self.facts.settle(&self.history.load_full()).await;
     }
 
     /// Only the ending of the run in flight frees the runtime: a stray one,
@@ -113,6 +135,9 @@ impl TabHost {
                 envelope.event,
                 AgentEvent::Done { .. } | AgentEvent::Error { .. }
             );
+        // Before the tab hears it, so no checkpoint the event prompts reads
+        // a measure older than the transcript it adopts.
+        self.facts.observe(&envelope);
         let _ = self.agent_tx.send(envelope);
         if ends_run && self.queue.end_run(run_id) {
             self.ended = Some(run_id);

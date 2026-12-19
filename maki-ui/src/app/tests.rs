@@ -27,6 +27,7 @@ use crate::highlight::TAB_SPACES;
 use crate::markdown::TRUNCATION_PREFIX;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{RowPos, SelectableZone, SelectionState, SelectionZone};
+use crate::storage_writer::Sent;
 use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark};
 use crate::theme;
 use arc_swap::ArcSwap;
@@ -11837,7 +11838,11 @@ fn type_draft_into_saved_session(app: &mut App) -> Sent {
         .session_mut()
         .push_message(Message::user(LIVE_AGENT_TEXT.into()));
     app.checkpoint();
-    let saved = app.last_sent.clone().expect("a message puts it on disk");
+    let saved = app
+        .keeper
+        .sent()
+        .cloned()
+        .expect("a message puts it on disk");
 
     for c in TYPED_DRAFT.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
@@ -12206,7 +12211,7 @@ const LOADED_MODEL_IGNORED: &str =
 /// handle, or the old agent's messages land under the freshly loaded id. And
 /// `revision` is `#[serde(skip)]`, so the loaded session starts back at zero and
 /// can collide with the revision already sent for the one it replaced, which
-/// only keying `last_sent` by id survives.
+/// only keying the keeper's stamp by id survives.
 #[test]
 fn load_session_persists_the_new_session_and_leaks_no_history_into_it() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
@@ -12273,14 +12278,14 @@ fn draft_keystrokes_wait_and_land_in_one_write() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     let saved_stamp = type_draft_into_saved_session(&mut app);
     assert_eq!(
-        app.last_sent.as_ref(),
+        app.keeper.sent(),
         Some(&saved_stamp),
         "a keystroke on its own waits instead of costing a write",
     );
 
     app.checkpoint_with(Duration::ZERO);
     assert_ne!(
-        app.last_sent.as_ref(),
+        app.keeper.sent(),
         Some(&saved_stamp),
         "and lands once the delay is up"
     );

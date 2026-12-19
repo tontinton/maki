@@ -86,7 +86,7 @@ use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_expanded_providers, persist_thinking};
 use maki_storage::sessions::StoredThinking;
 
-use crate::storage_writer::StorageWriter;
+use crate::storage_writer::{SessionKeeper, StorageWriter};
 use ratatui::layout::{Position, Rect};
 use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
@@ -102,7 +102,6 @@ use mouse::EDGE_SCROLL_LINES;
 use plan_form::PlanAction;
 use plan_form::PlanAnswers;
 pub(crate) use queue::{MessageQueue, SubmitOutcome};
-use session::Sent;
 pub(crate) use session::session_has_content;
 use session_state::SessionState;
 use shell::ShellPrefix;
@@ -622,8 +621,9 @@ pub struct App {
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
-    storage_writer: Arc<StorageWriter>,
-    last_sent: Option<Sent>,
+    /// The host's half of every checkpoint, and the writer behind it. The tab
+    /// proposes, the keeper decides what reaches disk.
+    pub(crate) keeper: SessionKeeper,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
@@ -765,8 +765,7 @@ impl App {
             shared_history: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
-            storage_writer,
-            last_sent: None,
+            keeper: SessionKeeper::new(storage_writer),
             shell: shell::ShellState::default(),
             ui_config,
             permissions,
@@ -991,7 +990,8 @@ impl App {
             .clamped(&self.state.model);
         self.state.pending_thinking = None;
         let stored = StoredThinking::from(self.state.thinking);
-        self.storage_writer
+        self.keeper
+            .writer()
             .persist(move |dir| persist_thinking(dir, stored));
         Ok(self.state.thinking)
     }
@@ -1650,7 +1650,8 @@ impl App {
                 // only changes how the picker looks, and the writer lives here.
                 ModelPickerAction::Folded => {
                     let slugs = self.model_picker.expanded_providers();
-                    self.storage_writer
+                    self.keeper
+                        .writer()
                         .persist(move |dir| persist_expanded_providers(dir, &slugs));
                     vec![]
                 }

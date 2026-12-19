@@ -3844,6 +3844,7 @@ version = "0.8.0"
 dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
+ "base64 0.23.1",
  "color-eyre",
  "futures",
  "insta",
@@ -3857,6 +3858,8 @@ dependencies = [
  "maki-storage",
  "serde",
  "serde_json",
+ "similar 3.2.1",
+ "strum",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

@@ -2526,7 +2526,10 @@ fn req_describes_the_compaction() {
     assert_eq!(served.instructions.as_deref(), Some(LAYER_INSTRUCTIONS));
     assert_eq!(
         served.input,
-        Some(vec![Given::New(text_message(Role::User, LAYER_INPUT))])
+        Some(vec![Given::New(Box::new(text_message(
+            Role::User,
+            LAYER_INPUT
+        )))])
     );
     assert_eq!(summary_of(&answer), Some((None, SERVED_SUMMARY)));
 }

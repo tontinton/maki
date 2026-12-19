@@ -11,7 +11,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use maki_agent::headless::{Canceller, SessionInput};
 use maki_agent::mcp::McpHandle;
-use maki_agent::session::SessionTrack;
 use maki_agent::{
     AgentEvent, Envelope, InputId, InputSource, RunLedger, RunTotals, SessionDefaults,
     SessionEndReason, SubagentInfo,
@@ -102,14 +101,14 @@ struct Pricing {
     cost: PendingCost,
 }
 
-type Track = Pin<Box<dyn Future<Output = Option<SessionTrack>> + Send>>;
+type Finish = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 enum Lifecycle {
     Running(Box<SessionRuntime>),
     /// The runtime went to `finish`. `stop` cuts its wait for background
     /// work short, and is spent once sent.
     Finishing {
-        track: Track,
+        finish: Finish,
         stop: Option<oneshot::Sender<SessionEndReason>>,
     },
     Finished,
@@ -359,9 +358,9 @@ impl Driver {
                     let projected = self.projection.sample();
                     self.publish_projected(projected, None);
                 }
-                // Dropping the track writes the full bill, now that nothing
-                // spends any more.
-                _track = finished(&mut self.lifecycle) => self.lifecycle = Lifecycle::Finished,
+                // The session is on disk by then, so a client told it ended
+                // finds it there.
+                () = finished(&mut self.lifecycle) => self.lifecycle = Lifecycle::Finished,
             }
         }
         self.finalize();
@@ -713,14 +712,14 @@ impl Driver {
         self.lifecycle = match mem::replace(&mut self.lifecycle, Lifecycle::Finished) {
             Lifecycle::Running(runtime) => {
                 let (stop, stopped) = oneshot::channel();
-                let track = runtime.finish(async move {
+                let finish = runtime.finish(async move {
                     match stopped.await {
                         Ok(reason) => reason,
                         Err(_) => pending().await,
                     }
                 });
                 Lifecycle::Finishing {
-                    track: Box::pin(track),
+                    finish: Box::pin(finish),
                     stop: Some(stop),
                 }
             }
@@ -1377,9 +1376,9 @@ async fn priced(pricing: Option<&mut Pricing>) -> Option<f64> {
     }
 }
 
-async fn finished(lifecycle: &mut Lifecycle) -> Option<SessionTrack> {
+async fn finished(lifecycle: &mut Lifecycle) {
     match lifecycle {
-        Lifecycle::Finishing { track, .. } => track.await,
+        Lifecycle::Finishing { finish, .. } => finish.await,
         _ => pending().await,
     }
 }

@@ -15,6 +15,7 @@ use maki_agent::headless::{self, Batch, BatchKey, Queued, SessionInput};
 use maki_agent::{
     AgentInput, CompactRequest, CompactTrigger, ExtractedCommand, ImageSource, InterruptSource,
 };
+use maki_server::persist::SteeredQueue;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::components::input::Submission;
@@ -144,6 +145,8 @@ struct Entries {
     /// The run the runtime is on, which takes the front of the queue at its
     /// next turn boundary unless Esc stopped it.
     in_flight: Option<u64>,
+    /// The host stopped the runtime, which takes nothing from here on.
+    withdrawn: bool,
 }
 
 impl Entries {
@@ -171,7 +174,7 @@ impl Entries {
 
     /// Takes the front run out for the run in flight to steer on.
     fn steer(&mut self) -> Option<ExtractedCommand> {
-        if self.in_flight? < self.first_live {
+        if self.withdrawn || self.in_flight? < self.first_live {
             return None;
         }
         let len = self.front_run();
@@ -191,7 +194,7 @@ impl Entries {
     /// by: its newest item's, the only run the tab still follows. Nothing
     /// while a run is in flight, since the runtime takes one at a time.
     fn take_run(&mut self) -> Option<(u64, SessionInput)> {
-        if self.in_flight.is_some() {
+        if self.withdrawn || self.in_flight.is_some() {
             return None;
         }
         let len = self.front_run();
@@ -211,6 +214,18 @@ impl Entries {
         };
         self.in_flight = Some(run_id);
         Some((run_id, input))
+    }
+
+    /// What the panel shows as messages is what the session keeps as queued.
+    fn texts(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|item| item.visible_in_panel())
+            .filter_map(|item| match item {
+                QueueItem::Message(queued) => Some(queued.text.clone()),
+                QueueItem::Compact(_) => None,
+            })
+            .collect()
     }
 }
 
@@ -236,6 +251,17 @@ impl Shared {
 impl InterruptSource for Shared {
     fn poll(&self) -> Option<ExtractedCommand> {
         self.entries().steer()
+    }
+}
+
+/// Under the same lock as [`InterruptSource::poll`], so no steer slips in
+/// between the withdrawal and the texts it returns.
+impl SteeredQueue for Shared {
+    fn withdraw(&self) -> Vec<String> {
+        self.update(|entries| {
+            entries.withdrawn = true;
+            entries.texts()
+        })
     }
 }
 
@@ -295,16 +321,7 @@ impl QueueSender {
     }
 
     pub(crate) fn text_messages(&self) -> Vec<String> {
-        self.shared
-            .entries()
-            .items
-            .iter()
-            .filter(|item| item.visible_in_panel())
-            .filter_map(|item| match item {
-                QueueItem::Message(queued) => Some(queued.text.clone()),
-                QueueItem::Compact(_) => None,
-            })
-            .collect()
+        self.shared.entries().texts()
     }
 
     pub(crate) fn panel_len(&self) -> usize {
@@ -331,6 +348,11 @@ impl QueueReceiver {
     /// What the run in flight steers on.
     pub(super) fn interrupts(&self) -> Arc<dyn InterruptSource> {
         Arc::clone(&self.shared) as Arc<dyn InterruptSource>
+    }
+
+    /// What the host withdraws from the runtime when it stops it.
+    pub(super) fn steering(&self) -> Arc<dyn SteeredQueue> {
+        Arc::clone(&self.shared) as Arc<dyn SteeredQueue>
     }
 
     /// The next run, which is then the run in flight.
@@ -385,6 +407,7 @@ mod tests {
     const NOTHING_TO_RUN: &str = "the queue holds a run";
     const TAKEN_STAYS_QUEUED: &str = "what a run took must leave the queue as it is taken";
     const STOPPED_RUN_STEERED: &str = "a run Esc stopped must take nothing";
+    const WITHDRAWN_TAKEN: &str = "a runtime the host stopped must take nothing from the queue";
     const RUN_ID: u64 = 4;
 
     fn input(message: &str) -> AgentInput {
@@ -611,6 +634,23 @@ mod tests {
 
         assert!(rx.interrupts().poll().is_none(), "{STOPPED_RUN_STEERED}");
         assert_eq!(tx.text_messages(), [SECOND]);
+    }
+
+    /// The quit race: the host withdraws the queue as it stops the runtime,
+    /// so the run winding down takes none of it and no next run starts. What
+    /// the host keeps as queued is exactly what is left.
+    #[test]
+    fn a_withdrawn_queue_offers_the_stopping_runtime_nothing() {
+        let (tx, rx) = running(RUN_ID);
+        tx.push(QueueItem::Message(queued(SECOND, RUN_ID + 1)));
+
+        let kept = rx.steering().withdraw();
+
+        assert!(rx.interrupts().poll().is_none(), "{WITHDRAWN_TAKEN}");
+        rx.end_run(RUN_ID);
+        assert!(rx.take_run().is_none(), "{WITHDRAWN_TAKEN}");
+        assert_eq!(kept, [SECOND]);
+        assert_eq!(tx.text_messages(), kept);
     }
 
     #[test]

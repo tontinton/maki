@@ -19,6 +19,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, watch};
+use tokio::task::JoinError;
 use tokio::time::{sleep_until, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
@@ -27,7 +28,7 @@ use crate::agent::{self, AgentHooks, CompactTrigger, HostPrompt, RunContext, Run
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedPrompts;
-use crate::session::{Resumed, SessionTrack, SessionTurn};
+use crate::session::{Persist, Resumed, SessionTrack, SessionTurn};
 use crate::template;
 use crate::tools::{
     BackgroundFor, FileAccess, LocalTools, RequestTools, ToolAudience, ToolRegistry,
@@ -498,8 +499,8 @@ async fn await_listing(model: &Model, provider: &dyn Provider, cancel: &CancelTo
 #[derive(Default)]
 pub struct SessionEnd {
     /// `None` when no provider connected. Drop it once the session's
-    /// background work is stopped: that writes what the work spent after the
-    /// last turn.
+    /// background work is stopped: that hands the keeper what the work spent
+    /// after the last turn.
     pub track: Option<SessionTrack>,
     mcp: Option<McpHandle>,
 }
@@ -628,6 +629,8 @@ pub struct InteractiveParams {
     pub background: BackgroundMode,
     /// `None` builds providers from the process's registry.
     pub connector: Option<Arc<dyn Connector>>,
+    /// The host's keeper, which every write of the session goes through.
+    pub persist: Box<dyn Persist>,
 }
 
 /// A host's way to end its session, for a host whose stop is not a signal
@@ -898,6 +901,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         prompt_slots,
         background,
         connector,
+        persist,
     } = params;
     let vars = template::env_vars();
     let cwd = vars.apply("{cwd}").into_owned();
@@ -983,6 +987,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             track_spend,
             base_tx.clone(),
             &working_dir,
+            persist,
         );
         let seed = publish_seed(&mailbox, &background, || {
             AgentSeed::new(
@@ -1320,7 +1325,7 @@ impl Connection {
 
 /// Who keeps the transcript between runs.
 enum Keeper {
-    /// The session, which writes each turn to disk as it ends.
+    /// The session, which hands each turn to the host's keeper as it ends.
     Stored(Box<SessionTrack>),
     Mirrored(Box<MirroredTranscript>),
 }
@@ -1333,8 +1338,8 @@ struct MirroredTranscript {
     workflow: bool,
 }
 
-/// One run against a [`Keeper`]'s transcript. A stored turn writes when it
-/// drops.
+/// One run against a [`Keeper`]'s transcript. A stored turn hands itself
+/// to the host's keeper when it drops.
 enum KeptTurn<'a> {
     Stored(SessionTurn<'a>),
     Mirrored {
@@ -1410,6 +1415,13 @@ impl KeptTurn<'_> {
                 event_tx,
                 context,
             },
+        }
+    }
+
+    /// See [`SessionTurn::fail`].
+    fn fail(&mut self) {
+        if let Self::Stored(turn) = self {
+            turn.fail();
         }
     }
 }
@@ -1618,9 +1630,9 @@ impl Driver {
         self.inputs.follow(&input);
 
         let subagent_cancels = self.subagent_cancels.clone().unwrap_or_default();
-        // Outlives `agent` and drops at the end, so a stored turn is on disk
-        // before the next input is read, without this body remembering to
-        // write it.
+        // Outlives `agent` and drops at the end, so a stored turn is with the
+        // keeper before the next input is read, without this body remembering
+        // to hand it over.
         let mut turn = self.keeper.turn(model.spec(), &input);
         let ledger = turn.ledger();
         let instructions = self.context.instructions();
@@ -1673,6 +1685,7 @@ impl Driver {
         drop(agent);
         if result.is_err() {
             self.inputs.fail();
+            turn.fail();
         }
         (result, ledger.totals())
     }
@@ -1741,6 +1754,9 @@ async fn compact_session(
         &ledger,
     )
     .await;
+    if result.is_err() {
+        turn.fail();
+    }
     (result, ledger.totals())
 }
 
@@ -1782,8 +1798,9 @@ pub async fn await_shutdown(task: SessionTask) -> Option<SessionTrack> {
 /// [`await_shutdown`] for a stopped session. A stop ends the run in flight
 /// cooperatively, but an await that does not race it (an MCP prompt preamble,
 /// a provider connect on a model switch) can outlast it, so a task still
-/// running after {grace} is aborted. Its run's ending and its track are lost
-/// with it.
+/// running after {grace} is aborted. Its run's ending is lost with it, and
+/// its track, dropped by the abort, hands the keeper what it held before
+/// this returns.
 pub async fn await_stopped(mut task: SessionTask, grace: Duration) -> Option<SessionTrack> {
     let ended = match timeout(grace, &mut task).await {
         Ok(ended) => ended,
@@ -1793,6 +1810,12 @@ pub async fn await_stopped(mut task: SessionTask, grace: Duration) -> Option<Ses
             task.await
         }
     };
+    torn_down(ended).await
+}
+
+/// Tears down what a session task left once it ended. A panic in it goes on
+/// unwinding.
+pub async fn torn_down(ended: Result<SessionEnd, JoinError>) -> Option<SessionTrack> {
     match ended {
         Ok(end) => end.shut_down().await,
         Err(e) if e.is_panic() => panic::resume_unwind(e.into_panic()),
@@ -1866,6 +1889,7 @@ mod tests {
     use crate::mcp::McpCommand;
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
+    use crate::session::testing::WriteThrough;
     use crate::tools::test_support::stub_seed;
     use crate::{BackgroundNotice, Envelope, ImageMediaType, InputSource, RunTracker, TaskEnd};
 
@@ -2273,6 +2297,7 @@ mod tests {
             prompt_slots: no_prompt_slots(),
             background,
             connector: None,
+            persist: Box::new(WriteThrough),
         })
         .await
     }
@@ -2907,6 +2932,7 @@ mod tests {
             Arc::default(),
             retained.clone(),
             CWD,
+            Box::new(WriteThrough),
         );
         let event_tx = retained.clone();
         let (cmd_tx, mut cmd_rx) = unbounded_channel();

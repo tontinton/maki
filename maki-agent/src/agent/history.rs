@@ -169,10 +169,6 @@ pub struct History {
     /// disagree and so a new run can never inherit the last one's epoch.
     snapshot: HistorySnapshot,
     mirror: Option<SharedMessages>,
-    /// Set by every change and cleared only once a save lands, so a failed
-    /// write is retried by the next turn instead of lost. [`Self::restored`]
-    /// leaves it clear: its repair alone is not worth rewriting the file for.
-    unsaved: bool,
     /// The in-memory half of `snapshot.frame`. It sits next to the transcript
     /// because messages only make sense under the prefix they were sent with,
     /// and every frontend already keeps a `History` for the whole session.
@@ -190,7 +186,6 @@ impl History {
         Self {
             snapshot: HistorySnapshot::new(messages),
             mirror: None,
-            unsaved: false,
             live: None,
             sent: None,
             reports: None,
@@ -242,7 +237,6 @@ impl History {
         let mut grown = StoredFrame::clone(stored);
         grown.mcp_tools.extend_from_slice(added);
         *stored = Arc::new(grown);
-        self.unsaved = true;
         self.publish();
     }
 
@@ -326,7 +320,6 @@ impl History {
     pub(crate) fn set_frame(&mut self, frame: NewFrame) {
         self.live = Some(frame.live);
         self.snapshot.frame = Some(Arc::new(frame.stored));
-        self.unsaved = true;
         self.publish();
     }
 
@@ -349,14 +342,6 @@ impl History {
     pub fn restored(mut messages: Vec<Message>) -> Self {
         sanitize_restored(&mut messages);
         Self::new(messages)
-    }
-
-    pub fn has_unsaved(&self) -> bool {
-        self.unsaved
-    }
-
-    pub fn mark_saved(&mut self) {
-        self.unsaved = false;
     }
 
     pub fn with_mirror(mut self, mirror: SharedMessages) -> Self {
@@ -507,11 +492,9 @@ impl History {
         }
     }
 
-    /// Every change goes through here, so this is the one place that has to
-    /// mark the list unsaved.
+    /// Every change goes through here, so the mirror never misses one.
     fn change(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
         f(Arc::make_mut(&mut self.snapshot.messages));
-        self.unsaved = true;
         self.publish();
     }
 

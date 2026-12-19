@@ -44,6 +44,7 @@ use self::ui::CallHold;
 pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
+use crate::persist::StorageWriter;
 use crate::runtime::{RuntimeParams, SessionRuntime};
 use crate::services::commands::SessionCommands;
 use crate::services::trust;
@@ -68,6 +69,8 @@ const SESSION_EXISTS: &str = "a session already has this id";
 const BAD_SESSION_ID: &str = "not a session id";
 const BAD_THINKING: &str = "not a thinking setting";
 const NO_PLAN_FILE: &str = "plan mode names no plan file";
+/// A host draws no screen, so a write that failed is reported on stderr.
+const WRITE_WARNING_PREFIX: &str = "maki: ";
 /// Turns already recorded were priced when they ran. `always_fast` is a live
 /// config value, so reading it here would reprice what was paid at standard
 /// rates. New turns still honour it.
@@ -179,6 +182,11 @@ pub struct LocalHost {
     params: HostParams,
     info: HostInfo,
     registry: Arc<Registry>,
+    /// The writer every live session shares, so one writer holds every
+    /// session's rules. Weak, so the last session to end shuts it down, see
+    /// [`SessionRuntime::finish`], and the next one to open spawns another.
+    writer: Mutex<Weak<StorageWriter>>,
+    warn_tx: UnboundedSender<String>,
 }
 
 /// Which sessions and subscriptions a host serves. Each driver removes its
@@ -398,7 +406,14 @@ impl Restored {
 }
 
 impl LocalHost {
+    /// Spawns the reporter of failed writes, so it needs a runtime.
     pub fn new(params: HostParams) -> Self {
+        let (warn_tx, mut warnings) = unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(warning) = warnings.recv().await {
+                eprintln!("{WRITE_WARNING_PREFIX}{warning}");
+            }
+        });
         let registry: Arc<Registry> = Arc::default();
         if let Some(ui) = &params.plugin_ui {
             ui.hub
@@ -417,7 +432,21 @@ impl LocalHost {
             },
             params,
             registry,
+            writer: Mutex::default(),
+            warn_tx,
         }
+    }
+
+    fn writer(&self) -> Arc<StorageWriter> {
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        writer.upgrade().unwrap_or_else(|| {
+            let spawned = Arc::new(StorageWriter::new(
+                self.params.storage.clone(),
+                self.warn_tx.clone(),
+            ));
+            *writer = Arc::downgrade(&spawned);
+            spawned
+        })
     }
 
     fn live(&self, id: &SessionId) -> Option<Hosted> {
@@ -597,6 +626,7 @@ impl LocalHost {
             mode: start_mode.clone(),
             lua: self.params.lua.clone(),
             connector: self.params.factory.connector(),
+            writer: self.writer(),
         })
         .await;
         // The spawn mode only reaches plugins. A background wake runs in the

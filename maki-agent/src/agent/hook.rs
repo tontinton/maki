@@ -171,7 +171,7 @@ pub enum Given {
     Transcript(usize),
     /// A message the layer built or edited, checked and stripped of thinking
     /// by [`resolve_given`](super::resolve_given).
-    New(Message),
+    New(Box<Message>),
 }
 
 /// What the host's own summary is asked with. `None` keeps the host default.
@@ -492,6 +492,10 @@ mod tests {
         }
     }
 
+    fn new(message: Message) -> Given {
+        Given::New(Box::new(message))
+    }
+
     fn result(messages: Vec<Message>) -> CompactResult {
         CompactResult {
             messages,
@@ -520,9 +524,9 @@ mod tests {
     #[test_case(None, 2, true ; "unset")]
     #[test_case(Some(vec![Given::Transcript(0), Given::Transcript(1)]), 2, true ; "whole")]
     #[test_case(Some(vec![Given::Transcript(0)]), 1, false ; "older_part")]
-    #[test_case(Some(vec![Given::Transcript(0), Given::New(Message::user(TEXT.into()))]), 1, false ; "edited_tail")]
+    #[test_case(Some(vec![Given::Transcript(0), new(Message::user(TEXT.into()))]), 1, false ; "edited_tail")]
     #[test_case(Some(vec![Given::Transcript(1), Given::Transcript(0)]), 0, false ; "reordered")]
-    #[test_case(Some(vec![Given::New(Message::user(TEXT.into())), Given::Transcript(0), Given::Transcript(1), Given::New(Message::user(TEXT.into()))]), 0, true ; "new_around_the_whole")]
+    #[test_case(Some(vec![new(Message::user(TEXT.into())), Given::Transcript(0), Given::Transcript(1), new(Message::user(TEXT.into()))]), 0, true ; "new_around_the_whole")]
     #[test_case(Some(vec![Given::Transcript(0), Given::Transcript(1), Given::Transcript(1)]), 2, false ; "repeated")]
     fn coverage_is_read_off_the_indices(input: Option<Vec<Given>>, kept: usize, whole: bool) {
         const SUMMARIZED: usize = 2;

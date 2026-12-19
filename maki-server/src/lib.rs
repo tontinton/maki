@@ -3,6 +3,7 @@
 mod asks;
 mod host;
 mod lua;
+pub mod persist;
 pub mod projection;
 mod runtime;
 pub mod services;

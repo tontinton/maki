@@ -25,7 +25,6 @@ mod render_worker;
 pub mod repaint;
 mod selection;
 pub mod splash;
-mod storage_writer;
 mod text_buffer;
 mod theme;
 mod trust_card;
@@ -46,8 +45,10 @@ use std::time::Instant;
 
 use color_eyre::Result;
 use maki_agent::SessionMailbox;
-use maki_agent::session::{StoreError, save_new};
+use maki_agent::session::StoreError;
 use maki_lua::PackPlan;
+// The host's writer, under the name the tabs have always used for it.
+use maki_server::persist as storage_writer;
 use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::MakiId;
@@ -89,10 +90,11 @@ impl OpenSession {
         .await
     }
 
-    /// For a session no tab opens. The write lands before this returns, so a
-    /// caller told the id already finds it in a listing.
+    /// For a session no tab opens. The host stores it, and the write lands
+    /// before this returns, so a caller told the id already finds it in a
+    /// listing.
     pub(crate) fn store(self, storage: &StateDir) -> Result<MakiId, StoreError> {
-        save_new(self.session, &self.claim, storage)
+        storage_writer::store_unopened(self.session, &self.claim, storage)
     }
 }
 

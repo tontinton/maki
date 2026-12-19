@@ -681,7 +681,8 @@ pub enum TaskAnswer {
 
 /// Part of the frozen session surface (disk, exports, Lua), written flat:
 /// `{"role", "content", "display_text"?, "kind"?, "facts"?, "receipts"?,
-/// "settles"?, "partial"?, "markdown"?, "created_at"?, "compaction"?}`, with
+/// "settles"?, "partial"?, "markdown"?, "created_at"?, "compaction"?,
+/// "message_id"?, "idempotency_key"?}`, with
 /// `kind` as a bare tag and `facts` beside a `context_update`. Older logs nest it as
 /// `{"kind": {"context_update": facts}}`. Those still load, and are not
 /// rewritten just for that.
@@ -718,6 +719,14 @@ pub struct Message {
     /// cut inside that head, or a build that drops the field, reads as no head.
     #[serde(default)]
     pub compaction: Option<CompactionMark>,
+    /// The id clients know this message by once the host committed it.
+    /// `None` on messages from before the host minted ids.
+    #[serde(default)]
+    pub message_id: Option<String>,
+    /// The key a client sent the prompt behind this message under, so a
+    /// retried prompt is recognized after a resume instead of queued twice.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 /// Where a compaction's head ends and who wrote it.
@@ -753,6 +762,10 @@ struct RawMessage {
     created_at: Option<u64>,
     #[serde(default)]
     compaction: Option<CompactionMark>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 /// A newer build may write a [`TaskEnd`] this one does not know. Only the
@@ -810,6 +823,8 @@ impl TryFrom<RawMessage> for Message {
             markdown: raw.markdown,
             created_at: raw.created_at,
             compaction: raw.compaction,
+            message_id: raw.message_id,
+            idempotency_key: raw.idempotency_key,
         })
     }
 }
@@ -827,7 +842,9 @@ impl Serialize for Message {
             + usize::from(self.answers.is_some())
             + usize::from(self.markdown)
             + usize::from(self.created_at.is_some())
-            + usize::from(self.compaction.is_some());
+            + usize::from(self.compaction.is_some())
+            + usize::from(self.message_id.is_some())
+            + usize::from(self.idempotency_key.is_some());
         let mut state = serializer.serialize_struct("Message", len)?;
         state.serialize_field("role", &self.role)?;
         state.serialize_field("content", &self.content)?;
@@ -856,6 +873,12 @@ impl Serialize for Message {
         }
         if let Some(compaction) = &self.compaction {
             state.serialize_field("compaction", compaction)?;
+        }
+        if let Some(message_id) = &self.message_id {
+            state.serialize_field("message_id", message_id)?;
+        }
+        if let Some(idempotency_key) = &self.idempotency_key {
+            state.serialize_field("idempotency_key", idempotency_key)?;
         }
         state.end()
     }
@@ -899,6 +922,8 @@ impl Message {
             markdown,
             created_at,
             compaction,
+            message_id,
+            idempotency_key,
         } = self;
         Self {
             role: role.clone(),
@@ -910,6 +935,8 @@ impl Message {
             markdown: *markdown,
             created_at: *created_at,
             compaction: compaction.clone(),
+            message_id: message_id.clone(),
+            idempotency_key: idempotency_key.clone(),
         }
     }
 

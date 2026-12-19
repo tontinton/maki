@@ -79,6 +79,7 @@ const VOLATILE_KEYS: [&str; 6] = [
     "fingerprint",
 ];
 const SESSION_ID_PLACEHOLDER: &str = "[SESSION_ID]";
+const SESSION_ID_FIELD: &str = "session_id";
 const CWD_PLACEHOLDER: &str = "[CWD]";
 const HOME_PLACEHOLDER: &str = "[HOME]";
 const ROOT_PLACEHOLDER: &str = "[ROOT]";
@@ -254,8 +255,14 @@ impl Sandbox {
             (display(&self.root), ROOT_PLACEHOLDER),
             (provider.origin().to_owned(), PROVIDER_PLACEHOLDER),
         ];
-        if let Some((id, _)) = &session {
-            replacements.push((id.clone(), SESSION_ID_PLACEHOLDER));
+        // A run that failed before any answer leaves no file, so its id is
+        // only in what the run printed.
+        let id = session
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .or_else(|| run.reported_session_id());
+        if let Some(id) = id {
+            replacements.push((id, SESSION_ID_PLACEHOLDER));
         }
         let redactor = Redactor { replacements };
         let requests = provider.requests();
@@ -515,6 +522,18 @@ pub struct Run {
     exit_code: Option<i32>,
     transcript: Vec<Line>,
     stderr: String,
+}
+
+impl Run {
+    fn reported_session_id(&self) -> Option<String> {
+        self.transcript.iter().find_map(|line| match line {
+            Line::Received(value) => value
+                .get(SESSION_ID_FIELD)
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            Line::Sent(_) | Line::Raw(_) => None,
+        })
+    }
 }
 
 /// The binary on the other end of stdio. Lines are recorded in the order the

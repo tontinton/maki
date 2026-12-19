@@ -1806,7 +1806,10 @@ mod tests {
         buf.append(SnapshotLine::plain(OUTPUT_NEXT.into()));
         buf.append(SnapshotLine::plain(OUTPUT_LAST.into()));
         assert!(projection.changed().now_or_never().is_some(), "{NOT_WOKEN}");
-        assert!(projection.changed().now_or_never().is_none(), "{WOKEN_PER_LINE}");
+        assert!(
+            projection.changed().now_or_never().is_none(),
+            "{WOKEN_PER_LINE}"
+        );
         projected.extend(projection.sample());
         buf.set_lines(vec![SnapshotLine::plain(OUTPUT_NEXT.into())]);
         projected.extend(projection.project(root(AgentEvent::Nudge).input(&explorer)));

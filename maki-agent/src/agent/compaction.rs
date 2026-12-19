@@ -2833,7 +2833,7 @@ mod tests {
         ; "system"
     )]
     #[test_case(
-        || SummaryInputs { input: Some(vec![Given::New(Message::user(LAYER_TEXT.into()))]), ..Default::default() },
+        || SummaryInputs { input: Some(vec![Given::New(Box::new(Message::user(LAYER_TEXT.into())))]), ..Default::default() },
         |sent, transcript| {
             assert_eq!(sent[0][0].first_text_content(), Some(LAYER_TEXT));
             assert_eq!(sent[0].len(), 2, "{LAYER_INPUT_MSG}");

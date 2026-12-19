@@ -263,7 +263,8 @@ pub fn resolve_given(
                         index,
                     })
             }
-            Given::New(mut message) => {
+            Given::New(message) => {
+                let mut message = *message;
                 strip_thinking(slice::from_mut(&mut message));
                 Ok(message)
             }
@@ -443,6 +444,10 @@ mod tests {
 
     fn call(id: &str) -> Message {
         assistant(vec![ContentBlock::tool_use(id, TOOL_NAME, json!({}))])
+    }
+
+    fn new(message: Message) -> Given {
+        Given::New(Box::new(message))
     }
 
     fn result(id: &str) -> Message {
@@ -824,7 +829,7 @@ mod tests {
     #[test]
     fn given_originals_come_back_verbatim() {
         let transcript = conversation();
-        let new = assistant(vec![thinking(), text(ANSWER)]);
+        let answer = assistant(vec![thinking(), text(ANSWER)]);
 
         let resolved = resolve_given(
             &transcript,
@@ -832,7 +837,7 @@ mod tests {
                 Given::Transcript(0),
                 Given::Transcript(1),
                 Given::Transcript(2),
-                Given::New(new),
+                new(answer),
             ],
         )
         .unwrap();
@@ -842,7 +847,7 @@ mod tests {
     }
 
     #[test_case(vec![Given::Transcript(usize::MAX)], "messages[0]", PAST_TRANSCRIPT ; "index_past_the_end")]
-    #[test_case(vec![Given::New(call(TOOL_ID)), Given::New(user(PROMPT))], "messages[0].content[0]", NO_TOOL_RESULT ; "orphan_call")]
+    #[test_case(vec![new(call(TOOL_ID)), new(user(PROMPT))], "messages[0].content[0]", NO_TOOL_RESULT ; "orphan_call")]
     fn a_bad_given_list_is_refused_where_it_breaks(given: Vec<Given>, at: &str, problem: &str) {
         assert_refused_at(
             resolve_given(&conversation(), given).unwrap_err(),

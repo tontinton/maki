@@ -841,8 +841,21 @@ expression: catalog()
     },
     {
       "body": {
-        "text": "hello",
-        "type": "plain"
+        "head": 1,
+        "lines": [
+          {
+            "spans": [
+              {
+                "style": {
+                  "name": "keyword",
+                  "type": "named"
+                },
+                "text": "hello"
+              }
+            ]
+          }
+        ],
+        "type": "replace"
       },
       "call": "toolu_01",
       "type": "tool_body"
@@ -1351,8 +1364,37 @@ expression: catalog()
   ],
   "ToolBodyPatch": [
     {
-      "text": "hello",
-      "type": "plain"
+      "lines": [
+        {
+          "spans": [
+            {
+              "style": {
+                "name": "keyword",
+                "type": "named"
+              },
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "type": "append"
+    },
+    {
+      "head": 1,
+      "lines": [
+        {
+          "spans": [
+            {
+              "style": {
+                "name": "keyword",
+                "type": "named"
+              },
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "type": "replace"
     }
   ],
   "ToolContent": [

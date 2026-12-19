@@ -1,17 +1,17 @@
 //! The one vocabulary every driver uses to talk about a persisted session.
 
+use std::mem;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use maki_providers::{ContextGauge, Message, TokenUsage};
+use maki_providers::{ContextGauge, Message, Role, TokenUsage};
 use maki_storage::StateDir;
 use maki_storage::frame::StoredFrame;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{
-    SAVE_FAILED, Session, SessionClaim, SessionError, SessionMeta, StoredMode, StoredThinking,
+    Session, SessionClaim, SessionError, SessionMeta, StoredMode, StoredThinking,
 };
 use thiserror::Error;
-use tracing::warn;
 
 use crate::agent::{
     History, HistorySnapshot, RunContextBuilder, SharedHeader, SharedMessages, publish_live_session,
@@ -26,6 +26,32 @@ pub const NOTHING_TO_STORE: &str = "session has no messages, nothing to store";
 /// The one spelling of a persisted maki session. It cannot live in
 /// maki-storage: [`ToolOutput`] is ours, and maki-storage must not depend on us.
 pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
+
+/// Where a session's writes go. maki-agent only proposes them: the host
+/// injects its keeper, which shares the process's one writer with every
+/// other session, so a headless session reaches disk by the same rules as a
+/// TUI tab.
+pub trait Persist: Send {
+    /// Adopts `transcript`, `meta` and `usage` into `session` and queues it
+    /// for the writer if that moved it. Never blocks on disk: a write that
+    /// fails is the writer's to retry.
+    fn keep(
+        &mut self,
+        session: &mut Arc<StoredSession>,
+        claim: &SessionClaim,
+        transcript: &HistorySnapshot,
+        meta: SessionMeta,
+        usage: TokenUsage,
+    );
+}
+
+/// The calls `message` makes, whose state a session keeps beside its log.
+pub fn tool_use_ids(message: &Message) -> Vec<String> {
+    message
+        .tool_uses()
+        .map(|(id, _, _)| id.to_owned())
+        .collect()
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -151,13 +177,13 @@ impl Resumed {
 /// hold a transcript it never persists.
 ///
 /// The transcript is only reachable through [`Self::turn`] or
-/// [`Self::turn_as_before`], whose guard writes it back when it drops, so
-/// "built an agent and forgot to persist it" is not a mistake a driver can
-/// make.
+/// [`Self::turn_as_before`], whose guard hands it to the keeper when it
+/// drops, so "built an agent and forgot to persist it" is not a mistake a
+/// driver can make.
 ///
 /// Work moved off a turn can keep spending after the last turn ended.
-/// Dropping the track writes that spend, so a driver drops it once the work
-/// is stopped.
+/// Dropping the track hands that spend over, so a driver drops it once the
+/// work is stopped, and then flushes the writer.
 pub struct SessionTrack {
     history: History,
     gauge: ContextGauge,
@@ -169,6 +195,14 @@ pub struct SessionTrack {
     opened_usage: TokenUsage,
     /// The part of `spend` some turn's ledger reported.
     reported: RunTotals,
+    /// A new session hands the keeper nothing until a turn gives it birth,
+    /// see [`Self::settle_birth`], so no file is left for a session no model
+    /// ever answered. The history keeps everything meanwhile, and the first
+    /// write carries all of it.
+    unborn: bool,
+    /// Born since the last settle, so the next one writes even though the
+    /// session in memory already holds everything.
+    just_born: bool,
 }
 
 impl SessionTrack {
@@ -177,7 +211,7 @@ impl SessionTrack {
     ///
     /// Takes the claim by value, so nobody else can write the session for as
     /// long as this track can. It also names the dir the run writes to, the
-    /// one its history was read from.
+    /// one its history was read from. Every write goes through `persist`.
     ///
     /// Holds `mailbox`, so the live session outlives the last write, which
     /// stores the receipts still in it.
@@ -198,20 +232,32 @@ impl SessionTrack {
         spend: Arc<RunLedger>,
         events: EventSender,
         cwd: &str,
+        persist: Box<dyn Persist>,
     ) -> Self {
+        let unborn = resumed.session.is_none() && resumed.history.is_empty();
         let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
-        let store = SessionStore::open(claim, mailbox, resumed.session, cwd);
+        let history = History::restored(resumed.history)
+            .with_frame(resumed.frame)
+            .with_mirror(Arc::clone(&mirror))
+            .reporting_to(events);
+        let store = SessionStore::open(
+            claim,
+            mailbox,
+            resumed.session,
+            cwd,
+            persist,
+            history.snapshot(),
+        );
         publish_live_session(resumed.id.id(), &mirror, &store.header);
         Self {
             opened_usage: store.session.token_usage,
             store,
-            history: History::restored(resumed.history)
-                .with_frame(resumed.frame)
-                .with_mirror(mirror)
-                .reporting_to(events),
+            history,
             gauge: ContextGauge::restored(resumed.context_size),
             spend,
             reported: RunTotals::default(),
+            unborn,
+            just_born: false,
         }
     }
 
@@ -253,31 +299,42 @@ impl SessionTrack {
         SessionTurn {
             track: self,
             ledger,
+            failed: false,
         }
     }
 
-    /// Puts what the session spent on it, and writes it when that or the
-    /// transcript moved since the last write. A turn that changed nothing
-    /// writes nothing: a write would move `updated_at`, which reorders
-    /// `--continue`, stamp a model no turn ran on, and commit the
+    /// The first turn that leaves a transcript gives the session birth,
+    /// unless it failed before any model answered.
+    fn settle_birth(&mut self, failed: bool) {
+        if !self.unborn {
+            return;
+        }
+        let answered = self
+            .history
+            .as_slice()
+            .iter()
+            .any(|message| message.role == Role::Assistant);
+        self.unborn = self.history.is_empty() || (failed && !answered);
+        self.just_born = !self.unborn;
+    }
+
+    /// Hands the keeper what the session spent and holds, when that or the
+    /// transcript moved since the session last adopted them. A turn that
+    /// changed nothing hands nothing: a write would move `updated_at`, which
+    /// reorders `--continue`, stamp a model no turn ran on, and commit the
     /// restore-time repair over the only copy of the transcript.
     fn settle(&mut self) {
         let mut usage = self.opened_usage;
         usage += self.spend.totals().usage;
-        if usage == self.store.session.token_usage && !self.history.has_unsaved() {
+        let snapshot = self.history.snapshot();
+        let written = !mem::take(&mut self.just_born);
+        if written && usage == self.store.session.token_usage && self.store.holds(snapshot) {
             return;
         }
-        let history = &mut self.history;
-        let store = &mut self.store;
-        match store.record_turn(history.snapshot(), self.gauge.size(), usage) {
-            Ok(()) => history.mark_saved(),
-            // Only headless runs save through here (the TUI has its own
-            // writer), so printing cannot tear a drawn frame.
-            Err(e) => {
-                warn!(error = %e, session_id = %store.session.id, "failed to persist session");
-                eprintln!("{SAVE_FAILED}{}: {e}", store.session.id);
-            }
-        }
+        // Readers still see what an unborn session spent, but nothing reaches
+        // the disk until a model answered once.
+        self.store
+            .record_turn(snapshot, self.gauge.size(), usage, !self.unborn);
     }
 }
 
@@ -291,6 +348,7 @@ impl Drop for SessionTrack {
 pub struct SessionTurn<'a> {
     track: &'a mut SessionTrack,
     ledger: Arc<RunLedger>,
+    failed: bool,
 }
 
 impl SessionTurn<'_> {
@@ -304,6 +362,12 @@ impl SessionTurn<'_> {
     /// turn with no input of its own keeps the frame that prompt had.
     pub fn workflow(&self) -> bool {
         self.track.store.session.meta.workflow
+    }
+
+    /// The turn's run failed, so it gives an unborn session no birth unless
+    /// a model answered in it.
+    pub(crate) fn fail(&mut self) {
+        self.failed = true;
     }
 
     pub fn run_params(
@@ -323,6 +387,7 @@ impl SessionTurn<'_> {
 impl Drop for SessionTurn<'_> {
     fn drop(&mut self) {
         self.track.reported += self.ledger.totals();
+        self.track.settle_birth(self.failed);
         self.track.settle();
         self.track.store.publish_header(false);
     }
@@ -331,8 +396,9 @@ impl Drop for SessionTurn<'_> {
 struct SessionStore {
     claim: SessionClaim,
     mailbox: SessionMailbox,
-    /// An `Arc` because [`Session::checkpoint`] adopts into one. Nothing else
-    /// holds it between turns, so editing it copies nothing.
+    persist: Box<dyn Persist>,
+    /// An `Arc` because [`Session::checkpoint`] adopts into one. Only a write
+    /// still queued holds it between turns, so editing it rarely copies.
     session: Arc<StoredSession>,
     /// `session`'s header as readers see it, republished whenever it moves.
     header: SharedHeader,
@@ -344,23 +410,38 @@ impl SessionStore {
     /// yet is held in memory until [`Self::record_turn`] has something to
     /// store, so every file on disk has a transcript in it. The blank model
     /// spec is [`SessionTrack::turn`]'s to fill, and it runs before any write.
+    ///
+    /// `restored` is the transcript as the run starts on it, repaired. It is
+    /// adopted here in memory only, so a run that changes nothing hands the
+    /// keeper nothing, and the first that does writes the repair with it.
     fn open(
         claim: SessionClaim,
         mailbox: SessionMailbox,
         stored: Option<StoredSession>,
         cwd: &str,
+        persist: Box<dyn Persist>,
+        restored: &HistorySnapshot,
     ) -> Self {
-        let session = stored.unwrap_or_else(|| {
+        let mut session = Arc::new(stored.unwrap_or_else(|| {
             let mut session = StoredSession::new("", cwd);
             session.id = claim.id();
             session
-        });
+        }));
+        let (meta, usage) = (session.meta.clone(), session.token_usage);
+        StoredSession::checkpoint(&mut session, Some(restored), meta, usage, tool_use_ids);
         Self {
             claim,
             mailbox,
+            persist,
             header: Arc::new(ArcSwap::from_pointee(SessionHeader::of(&session))),
-            session: Arc::new(session),
+            session,
         }
+    }
+
+    /// Whether `snapshot` is the transcript the session last adopted.
+    fn holds(&self, snapshot: &HistorySnapshot) -> bool {
+        Arc::ptr_eq(self.session.shared_messages(), &snapshot.messages)
+            && self.session.frame().map(Arc::as_ptr) == snapshot.frame.as_ref().map(Arc::as_ptr)
     }
 
     fn publish_header(&self, working: bool) {
@@ -374,37 +455,61 @@ impl SessionStore {
     /// its gauge from it. Stored without one, the next process is back to
     /// estimating a transcript this one had measured.
     ///
-    /// An empty transcript is not a session, the same rule [`save_new`]
-    /// holds a new one to. An empty log is one the picker offers and `--continue`
-    /// resolves to, so a run killed before its first turn would leave a dead
-    /// entry behind for good. The same guard stops a history that sanitized
-    /// down to nothing from replacing the copy it was restored from.
+    /// An empty transcript is the keeper's to refuse, by the rule it holds a
+    /// TUI tab to: it never writes one, nor lets it wipe a stored transcript.
     ///
     /// The receipts still unsettled go with the transcript that holds them,
     /// so a process that dies with work out leaves a resume something to
     /// tell the model.
     ///
-    /// The transcript is adopted the way the TUI's writer adopts it, so after
-    /// this process's first write a turn that only grew it is an append.
+    /// The keeper adopts the transcript, so after this process's first write
+    /// a turn that only grew it is an append.
     fn record_turn(
         &mut self,
         snapshot: &HistorySnapshot,
         context_size: u32,
         usage: TokenUsage,
-    ) -> Result<(), SessionError> {
-        if snapshot.messages.is_empty() {
-            Arc::make_mut(&mut self.session).token_usage = usage;
-            return Ok(());
-        }
+        born: bool,
+    ) {
         let meta = SessionMeta {
             context_size,
             pending_background: self.mailbox.unsettled(),
             ..self.session.meta.clone()
         };
-        StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, |m| {
-            m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-        });
-        self.claim.persist(&self.session)
+        if born {
+            self.persist
+                .keep(&mut self.session, &self.claim, snapshot, meta, usage);
+        } else {
+            StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, tool_use_ids);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    const WRITE_FAILED: &str = "a test session writes to a temp dir";
+
+    /// The host's keeper as a test sees it once the writer flushed: every
+    /// checkpoint that holds a transcript is on disk when `keep` returns.
+    /// Retries are the real keeper's, tested in maki-server.
+    pub(crate) struct WriteThrough;
+
+    impl Persist for WriteThrough {
+        fn keep(
+            &mut self,
+            session: &mut Arc<StoredSession>,
+            claim: &SessionClaim,
+            transcript: &HistorySnapshot,
+            meta: SessionMeta,
+            usage: TokenUsage,
+        ) {
+            StoredSession::checkpoint(session, Some(transcript), meta, usage, tool_use_ids);
+            if !session.messages().is_empty() {
+                claim.persist(&**session).expect(WRITE_FAILED);
+            }
+        }
     }
 }
 
@@ -423,6 +528,7 @@ mod tests {
     use crate::tools::RequestTools;
     use crate::{BackgroundNotice, InputSource, RunContext, SessionDefaults, TaskEnd};
 
+    use super::testing::WriteThrough;
     use super::*;
     use crate::agent::testing::sync_builder;
     use crate::agent::{live_header, live_history};
@@ -439,9 +545,7 @@ mod tests {
     const PLAN_PATH: &str = "/plans/plan.md";
     const NO_EMPTY_FILE: &str = "a session with no transcript must not be on disk";
     const NO_EMPTY_LATEST: &str = "an empty session must not be what --continue resolves to";
-    const NOT_WIPED: &str = "an empty history must not replace the transcript it came from";
     const UNTOUCHED: &str = "a run that changed nothing must not rewrite the log";
-    const RETRIED: &str = "a turn a failed write dropped has to reach disk on the next one";
     const REPAIRED: &str = "a turn that ran on the repaired transcript has to store it repaired";
     const APPENDED: &str =
         "a later turn must append to the file the first one wrote, not replace it";
@@ -522,7 +626,15 @@ mod tests {
 
     fn open_track(resumed: Resumed, claim: SessionClaim) -> SessionTrack {
         let mailbox = SessionMailbox::register(resumed.id.id());
-        SessionTrack::open(resumed, claim, mailbox, Arc::default(), unheard(), CWD)
+        SessionTrack::open(
+            resumed,
+            claim,
+            mailbox,
+            Arc::default(),
+            unheard(),
+            CWD,
+            Box::new(WriteThrough),
+        )
     }
 
     fn unheard() -> EventSender {
@@ -592,19 +704,6 @@ mod tests {
         );
     }
 
-    /// The same guard from the other side: once a transcript is stored, a turn
-    /// that ends with an empty history leaves it alone instead of emptying the
-    /// only copy of it.
-    #[test]
-    fn an_empty_history_does_not_wipe_a_stored_transcript() {
-        let tmp = TempDir::new().unwrap();
-        let mut track = track_on(&tmp);
-        push_prompt(&mut track, MODEL_SPEC, PROMPT);
-        push_turn(&mut track, MODEL_SPEC, |params| params.history.truncate(0));
-
-        assert_eq!(load(&tmp).messages().len(), 1, "{NOT_WIPED}");
-    }
-
     /// What a driver pushes through `run_params` is on disk once the turn ends,
     /// under the id, cwd, spec, title and measured size a resumed run reads
     /// back. Nothing here calls a save, ending the turn is the save.
@@ -640,8 +739,9 @@ mod tests {
         );
     }
 
-    /// Headless runs save only through `record_turn`, so the typed text has
-    /// to reach the title through it while the log keeps the rewrite.
+    /// Headless runs hand the keeper only what `record_turn` proposes, so
+    /// the typed text has to reach the title through it while the log keeps
+    /// the rewrite.
     #[test]
     fn a_wrapped_prompt_saves_the_typed_title() {
         let tmp = TempDir::new().unwrap();
@@ -700,24 +800,20 @@ mod tests {
         session.insert_tool_output("gone".into(), output());
         session.insert_tool_output("kept".into(), output());
 
-        track
-            .store
-            .record_turn(
-                &HistorySnapshot::new(vec![call("gone"), call("kept")]),
-                CONTEXT_SIZE,
-                TokenUsage::default(),
-            )
-            .unwrap();
+        track.store.record_turn(
+            &HistorySnapshot::new(vec![call("gone"), call("kept")]),
+            CONTEXT_SIZE,
+            TokenUsage::default(),
+            true,
+        );
         assert!(load(&tmp).tool_outputs().contains_key("gone"));
 
-        track
-            .store
-            .record_turn(
-                &HistorySnapshot::new(vec![Message::user("summary".into()), call("kept")]),
-                CONTEXT_SIZE,
-                TokenUsage::default(),
-            )
-            .unwrap();
+        track.store.record_turn(
+            &HistorySnapshot::new(vec![Message::user("summary".into()), call("kept")]),
+            CONTEXT_SIZE,
+            TokenUsage::default(),
+            true,
+        );
         let compacted = load(&tmp);
         assert!(!compacted.tool_outputs().contains_key("gone"));
         assert!(compacted.tool_outputs().contains_key("kept"));
@@ -733,14 +829,12 @@ mod tests {
         Arc::make_mut(&mut track.store.session)
             .insert_tool_output("live".into(), Arc::new(ToolOutput::Plain("x".into())));
 
-        track
-            .store
-            .record_turn(
-                &HistorySnapshot::new(vec![Message::user("next turn".into())]),
-                CONTEXT_SIZE,
-                TokenUsage::default(),
-            )
-            .unwrap();
+        track.store.record_turn(
+            &HistorySnapshot::new(vec![Message::user("next turn".into())]),
+            CONTEXT_SIZE,
+            TokenUsage::default(),
+            true,
+        );
 
         assert!(load(&tmp).tool_outputs().contains_key("live"));
     }
@@ -756,29 +850,6 @@ mod tests {
             .flat_map(|m| &m.content)
             .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
         assert!(!has_tool_result, "{REPAIRED}");
-    }
-
-    /// The second turn changes nothing, so only the flag the failed write
-    /// left set can make it save.
-    #[test]
-    fn a_failed_save_is_retried_by_the_next_turn() {
-        let tmp = TempDir::new().unwrap();
-        let mut track = track_on(&tmp);
-        // A directory where the rewrite puts its temp file: `File::create`
-        // cannot replace it, so the save fails before anything lands.
-        let blocker = log_path(&tmp).with_extension("jsonl.tmp");
-        std::fs::create_dir(&blocker).unwrap();
-        push_prompt(&mut track, MODEL_SPEC, PROMPT);
-        assert!(
-            StoredSession::load(session_id(), &state_dir(&tmp)).is_err(),
-            "the blocked write cannot have landed"
-        );
-
-        std::fs::remove_dir(&blocker).unwrap();
-        push_turn(&mut track, MODEL_SPEC, |_| {});
-        drop(track);
-
-        assert_eq!(load(&tmp).messages().len(), 1, "{RETRIED}");
     }
 
     /// A hard link keeps the inode the first turn wrote, which a rename-based
@@ -1109,6 +1180,7 @@ mod tests {
             Arc::clone(&spend),
             unheard(),
             CWD,
+            Box::new(WriteThrough),
         );
         let moved = turn_leaving_moved_work(&mut track);
         for _ in 0..turns_after_move {
@@ -1151,6 +1223,7 @@ mod tests {
             Arc::default(),
             unheard(),
             CWD,
+            Box::new(WriteThrough),
         );
         mailbox.track(BACKGROUND_TASK_ID);
         let moved = turn_leaving_moved_work(&mut track);

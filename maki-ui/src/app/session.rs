@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, tab_ending};
 use crate::chat::{Chat, DONE_TEXT, history_to_display};
@@ -17,14 +17,16 @@ use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage, estimate_message_tokens};
-use maki_storage::id::MakiId;
+use maki_server::persist::rules_to_stored;
 use maki_storage::sessions::{
     SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredWriters,
 };
 
 use crate::{AppSession, OpenSession};
 
-use super::session_state::{SessionState, rules_to_stored, stored_to_rules};
+pub(crate) use maki_server::persist::session_has_content;
+
+use super::session_state::{SessionState, stored_to_rules};
 use super::{App, MAIN_CHAT, Mode, PlanState, Sending, Status};
 
 /// The shortest gap between two writes that carry only UI state.
@@ -33,18 +35,6 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
-
-/// What `App::checkpoint` last handed to the writer: which session, how far
-/// along it was, and when. The id is part of it because a session swapped into
-/// the tab starts its revisions back at zero and would otherwise look older
-/// than the stamp left by the one it replaced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Sent {
-    pub id: MakiId,
-    pub revision: u64,
-    pub content_revision: u64,
-    pub at: Instant,
-}
 
 /// Every user turn was sent by the user or by a plugin that could send a
 /// prompt, and we do not keep which. So a turn that Enter would run rather
@@ -79,14 +69,6 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
         permissions.set(perm, writers == StoredWriters::Agent);
     }
     PluginReach::new(permissions)
-}
-
-/// The one content check. `App::checkpoint` saves a session only when this
-/// holds, and the shutdown report asks the same question, so the report and the
-/// disk never disagree. A draft, a queue or plan mode used to count too, and
-/// every tab that had one showed up in the picker as another empty session.
-pub(crate) fn session_has_content(session: &AppSession) -> bool {
-    !session.messages().is_empty()
 }
 
 /// Cuts the transcript right before `turn_index` and returns what is left of
@@ -150,17 +132,18 @@ impl App {
             && meta.mode == Some(StoredMode::Build)
     }
 
-    /// The event loop runs this once per frame per session. It syncs whatever
-    /// the session mirrors from live state, then writes only if a mutator
-    /// really changed something. No dirty flags and no per-event save calls,
-    /// so there is nothing left to forget.
+    /// The event loop runs this once per frame per session. The tab proposes
+    /// what it mirrors from live state and the host's keeper decides what of
+    /// it reaches disk, see [`SessionKeeper`](maki_server::persist::SessionKeeper).
     pub(crate) fn checkpoint(&mut self) {
         self.checkpoint_with(SOFT_SAVE_DELAY);
     }
 
     /// A checkpoint for the paths that get no later frame, so a draft typed a
     /// keystroke ago still reaches disk: shutdown, and swapping the session out
-    /// from under the tab.
+    /// from under the tab. On shutdown the loop still adds to the transcript
+    /// after this (a cut-off note), which the host writes once it stopped,
+    /// see [`HostFacts::settle`](maki_server::persist::HostFacts::settle).
     pub(crate) fn checkpoint_now(&mut self) {
         self.checkpoint_with(Duration::ZERO);
     }
@@ -169,55 +152,23 @@ impl App {
         self.sync_subagents();
         let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
         let meta = self.build_meta();
-        AppSession::checkpoint(
+        self.keeper.checkpoint(
             &mut self.state.session,
+            &self.state.claim,
             snapshot.as_deref(),
             meta,
             self.state.token_usage,
-            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+            soft_delay,
         );
-
-        if !session_has_content(&self.state.session) {
-            // A rewind to the first prompt empties a session already on disk,
-            // which the picker would otherwise still offer to resume.
-            let id = self.state.session.id;
-            if self.last_sent.take_if(|last| last.id == id).is_some() {
-                self.storage_writer
-                    .delete(id, Some(self.state.claim.clone()), |_| {});
-            }
-            return;
-        }
-        let session = &self.state.session;
-        let sent = Sent {
-            id: session.id,
-            revision: session.revision(),
-            content_revision: session.content_revision(),
-            at: Instant::now(),
-        };
-        if let Some(last) = &self.last_sent
-            && last.id == sent.id
-        {
-            if last.revision == sent.revision {
-                return;
-            }
-            // Only UI state moved: a keystroke in the draft, the queue or a
-            // session rule. Each one costs a meta record plus an fsync, so they
-            // land at most once per `soft_delay`, which bounds what a crash
-            // takes with it. Anything the agent produced skips the wait.
-            if last.content_revision == sent.content_revision && last.at.elapsed() < soft_delay {
-                return;
-            }
-        }
-
-        self.storage_writer
-            .send(Arc::clone(&self.state.session), self.state.claim.clone());
-        self.last_sent = Some(sent);
     }
 
     /// Everything the session mirrors from live state, built field by field so
     /// a new `SessionMeta` field forces a decision here. Every frame calls it,
     /// so it stays cheap: an idle UI has an empty draft, queue and rule list,
-    /// and an empty `Vec` does not allocate.
+    /// and an empty `Vec` does not allocate. The keeper overrides what the
+    /// host serving the session knows better: its measured context size, its
+    /// mailbox's receipts and the queue it withdrew when it stopped. The draft
+    /// rides along, held back by the keeper's soft delay.
     fn build_meta(&self) -> SessionMeta {
         let state = &self.state;
         let (draft, writers) = self.main_draft();
@@ -525,6 +476,7 @@ impl App {
     /// agent's stale copy back. Only `respawn_agent` hands a live mirror in.
     fn install_local_history(&mut self) -> Vec<Message> {
         self.shared_history = None;
+        self.keeper.detach();
         self.state.session.messages().to_vec()
     }
 
@@ -731,6 +683,8 @@ impl App {
         let context_size = truncate_to_turn(session, entry.turn_index, measured);
         session.update_title_if_default(None);
         self.state.context_size = context_size;
+        self.keeper
+            .delete_if_emptied(&self.state.session, &self.state.claim);
 
         // A tool task still running belongs to a turn that is over.
         self.reset_ui_chrome_keeping(|chat| {

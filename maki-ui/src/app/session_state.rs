@@ -213,23 +213,6 @@ impl From<Mode> for StoredMode {
     }
 }
 
-pub(crate) fn rules_to_stored(rules: &[maki_config::PermissionRule]) -> Vec<StoredRule> {
-    rules
-        .iter()
-        .map(|r| {
-            let effect = match r.effect {
-                Effect::Allow => StoredEffect::Allow,
-                Effect::Deny => StoredEffect::Deny,
-            };
-            StoredRule {
-                tool: r.tool.to_string(),
-                scope: r.scope.clone(),
-                effect,
-            }
-        })
-        .collect()
-}
-
 /// Migrate old stored tool key formats to `ToolKey`.
 /// Handles `"mcp:server__tool"` (pre-PR1 format) -> `McpTool`.
 /// All other formats go through `ToolKey::parse` (current format: `server.tool`).

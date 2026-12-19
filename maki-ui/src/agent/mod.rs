@@ -23,6 +23,7 @@ use maki_lua::EventHandle;
 use maki_providers::provider::BoxFuture;
 use maki_providers::{ContextGauge, Message, Timeouts};
 use maki_server::AttachedRuntime;
+use maki_server::persist::HostFacts;
 use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
@@ -106,6 +107,9 @@ pub(crate) struct AgentHandles {
     teardown: CancelTrigger,
     subagent_cancels: Arc<CancelMap<String>>,
     mailbox: SessionMailbox,
+    /// What the host knows about the session it serves, which the tab's
+    /// keeper stamps over the tab's own view on every checkpoint.
+    facts: Arc<HostFacts>,
     task: AbortOnDropHandle<()>,
 }
 
@@ -128,7 +132,7 @@ impl AgentHandles {
             resumed,
             lua_handle,
             deps,
-            false,
+            Spawned::First,
         )
     }
 
@@ -144,6 +148,7 @@ impl AgentHandles {
         app.answer_tx = Some(self.answer_tx.clone());
         app.mailbox = Some(self.mailbox.clone());
         app.shared_history = Some(Arc::clone(&self.history));
+        app.keeper.attach(Arc::clone(&self.facts));
         app.queue.set_shared(self.queue.clone());
         let restore_tx =
             maki_agent::EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
@@ -177,8 +182,13 @@ impl AgentHandles {
     }
 
     /// Respawn or shutdown: this runtime is done, whatever it was in the
-    /// middle of. What is still queued stays queued for the session file.
+    /// middle of. What is still queued stays queued for the session file:
+    /// the host withdraws it before the loop hears the stop, so a loop
+    /// winding down takes none of it. The tab's checkpoints from here on are
+    /// the host's to finish once the loop stopped, see
+    /// [`HostFacts::settle`]: the host task ends only after that write.
     pub(crate) fn cancel_all(&self) {
+        self.facts.withdraw_queue();
         self.teardown.handle().fire();
         self.subagent_cancels.cancel_all();
     }
@@ -191,6 +201,11 @@ impl AgentHandles {
 
     pub(crate) fn mailbox(&self) -> &SessionMailbox {
         &self.mailbox
+    }
+
+    /// Outlives the host task, so a shutdown reads what it finished with.
+    pub(crate) fn facts(&self) -> Arc<HostFacts> {
+        Arc::clone(&self.facts)
     }
 
     /// The new runtime runs under the app's permissions and Lua handle.
@@ -233,7 +248,9 @@ impl AgentHandles {
             resumed,
             app.lua_event_handle.clone(),
             self.deps.clone(),
-            true,
+            Spawned::Respawn {
+                runs_from: app.run_id,
+            },
         );
         let old = mem::replace(self, new);
         // Repoint the app at the new queue before the restored items go in,
@@ -282,6 +299,17 @@ pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duratio
     }
 }
 
+/// Which of a tab's runtimes this is.
+enum Spawned {
+    First,
+    /// After a login or a session swap. It reloads auth before its first run,
+    /// and the old runtime's tail it relays, with run ids below `runs_from`,
+    /// is no measure of this one's transcript.
+    Respawn {
+        runs_from: u64,
+    },
+}
+
 /// The tab's runtime and the host that feeds it. The mirror, the mailbox
 /// and the seed are in place before this returns, so a checkpoint or a
 /// monitor never sees a session that is not there yet.
@@ -292,8 +320,12 @@ fn spawn_agent_internal(
     resumed: Resumed,
     lua_handle: EventHandle,
     deps: AgentDeps,
-    reload_auth: bool,
+    spawned: Spawned,
 ) -> AgentHandles {
+    let (reload_auth, runs_from) = match spawned {
+        Spawned::First => (false, 0),
+        Spawned::Respawn { runs_from } => (true, runs_from),
+    };
     let Resumed {
         id,
         history,
@@ -316,6 +348,12 @@ fn spawn_agent_internal(
     let provider = Arc::clone(&seed.model_slot.load().provider);
     let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
     let (queue, queue_rx, queue_changed) = shared_queue::queue();
+    let facts = HostFacts::new(
+        mailbox.clone(),
+        queue_rx.steering(),
+        context_size,
+        runs_from,
+    );
     let (teardown, stop) = CancelToken::new();
     let runtime = AttachedRuntime::spawn(AttachedParams {
         seed,
@@ -337,6 +375,8 @@ fn spawn_agent_internal(
         &stream,
         agent_tx.clone(),
         stop.clone(),
+        Arc::clone(&facts),
+        Arc::clone(&mirror),
     );
     let mcp = deps.mcp_handle.clone();
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -364,6 +404,7 @@ fn spawn_agent_internal(
         teardown,
         subagent_cancels,
         mailbox,
+        facts,
         task,
     }
 }

@@ -53,7 +53,7 @@ use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::normalize_title;
+use maki_storage::sessions::{SessionError, normalize_title};
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::Notify;
@@ -89,7 +89,7 @@ use crate::present::{Caret, present};
 use crate::repaint::{Dirty, IDLE_POLL};
 use crate::{AppSession, OpenSession};
 
-use crate::storage_writer::StorageWriter;
+use crate::storage_writer::{self, StorageWriter};
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
 
 /// Max events handled per frame so a flood cannot starve rendering.
@@ -1768,27 +1768,33 @@ impl<'t> EventLoop<'t> {
                         return;
                     }
                 };
-                let mut claim = None;
-                if let Some(i) = self.position(id) {
-                    if i == self.focused {
-                        let _ = reply_tx.send(Err(DELETE_FOCUSED_ERR.into()));
-                        return;
-                    }
-                    let rt = self.remove_runtime(i);
-                    self.ctx
-                        .lua_event_handle
-                        .end_session(rt.id(), SessionEndReason::Delete);
-                    rt.handles.cancel_all();
-                    claim = Some(rt.app.state.claim.clone());
+                let open = self.position(id);
+                if open == Some(self.focused) {
+                    let _ = reply_tx.send(Err(DELETE_FOCUSED_ERR.into()));
+                    return;
                 }
-                self.ctx.storage_writer.delete(id, claim, move |res| {
+                let done = move |res: Result<(), SessionError>| {
                     let reply = match res {
                         Ok(()) => Ok(json!(true)),
                         Err(e) if e.is_not_found() => Ok(json!(true)),
                         Err(e) => Err(e.to_string()),
                     };
                     let _ = reply_tx.send(reply);
-                });
+                };
+                match open {
+                    // The tab's keeper deletes under the claim the tab holds.
+                    Some(i) => {
+                        let mut rt = self.remove_runtime(i);
+                        self.ctx
+                            .lua_event_handle
+                            .end_session(rt.id(), SessionEndReason::Delete);
+                        rt.handles.cancel_all();
+                        let claim = rt.app.state.claim.clone();
+                        rt.app.keeper.delete(claim, done);
+                    }
+                    // A session another process owns is refused as busy.
+                    None => self.ctx.storage_writer.delete(id, None, done),
+                }
             }
             SessionRequest::Live => {
                 let list: Vec<_> = self
@@ -1871,14 +1877,10 @@ impl<'t> EventLoop<'t> {
                     let _ = reply_tx.send(Ok(json!(true)));
                     return;
                 }
-                // No tab has it, so the claim taken here is the only writer.
+                // No tab has it, so the claim the host takes is the only writer.
                 let storage = self.ctx.storage.clone();
                 self.stored_writes.spawn_blocking(move || {
-                    let reply = OpenSession::load(id, &storage)
-                        .and_then(|OpenSession { mut session, claim }| {
-                            session.set_title(title);
-                            claim.persist(&session)
-                        })
+                    let reply = storage_writer::retitle_unopened(id, title, &storage)
                         .map(|()| json!(true))
                         .map_err(|e| e.to_string());
                     let _ = reply_tx.send(reply);
@@ -2861,7 +2863,7 @@ impl<'t> EventLoop<'t> {
             rt.handles.cancel_all();
         }
         let kill_mcp_ms = lap();
-        let mut tabs = Vec::with_capacity(self.sessions.len());
+        let mut stopping = Vec::with_capacity(self.sessions.len());
         let mut mailboxes = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         for rt in self.sessions.drain(..) {
@@ -2871,10 +2873,7 @@ impl<'t> EventLoop<'t> {
             app.checkpoint_now();
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
-            tabs.push(OpenSession {
-                session: Arc::unwrap_or_clone(app.state.session),
-                claim: app.state.claim,
-            });
+            stopping.push((app.state.session, app.state.claim, handles.facts()));
             mailboxes.push(handles.mailbox().clone());
             agent_tasks.push(handles.into_task());
         }
@@ -2892,6 +2891,23 @@ impl<'t> EventLoop<'t> {
                 Vec::new()
             }
         };
+        // Each host wrote its session once more as its loop stopped, a
+        // cut-off note in it. A reload goes on from that copy, or its first
+        // write would drop what the host added. The writer is done with
+        // every copy by now, so none of them is cloned.
+        let tabs = stopping
+            .into_iter()
+            .map(|(session, claim, facts)| {
+                let session = facts
+                    .take_settled()
+                    .filter(|settled| settled.id == session.id)
+                    .unwrap_or(session);
+                OpenSession {
+                    session: Arc::unwrap_or_clone(session),
+                    claim,
+                }
+            })
+            .collect();
         self.stored_writes.close();
         if timeout(AGENT_SHUTDOWN_TIMEOUT, self.stored_writes.wait())
             .await

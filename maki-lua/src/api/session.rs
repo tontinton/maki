@@ -1093,7 +1093,9 @@ pub(crate) async fn given_messages(
             .into_iter()
             .chain(repeat(None))
             .zip(parsed)
-            .map(|(original, message)| original.map_or(Given::New(message), Given::Transcript))
+            .map(|(original, message)| {
+                original.map_or_else(|| Given::New(Box::new(message)), Given::Transcript)
+            })
             .collect()
     }))
 }
