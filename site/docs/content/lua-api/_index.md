@@ -137,6 +137,7 @@ The rules:
 | [`maki.json.SchemaValidator`](#maki-json-SchemaValidator) | A compiled JSON Schema validator. |
 | [`maki.keymap`](#maki-keymap) | Key mappings, modeled after `vim.keymap`. |
 | [`maki.log`](#maki-log) | Structured logging for plugins. |
+| [`maki.mcp`](#maki-mcp) | Inspect connected MCP servers and published skills. |
 | [`maki.model`](#maki-model) | The model behind the focused session. |
 | [`maki.net`](#maki-net) | HTTP, plain TCP, and Unix sockets for plugins. |
 | [`maki.net.Conn`](#maki-net-Conn) | A TCP or Unix socket connection, from `maki.net.connect`, `maki.net.connect_unix` or `Listener:accept`. |
@@ -4543,6 +4544,29 @@ Emit an ERROR-level log message. Use for failures that need attention.
 
 ```lua
 maki.log.error("failed to connect to API")
+```
+
+
+## maki.mcp {#maki-mcp}
+
+Inspect connected MCP servers and published skills.
+
+---
+
+### `maki.mcp.list_skills()` {#maki-mcp-list_skills}
+
+```lua
+maki.mcp.list_skills()
+```
+
+Lists skills published by connected MCP servers.
+
+**Returns:** (`table`) Array of `{ server, name, description, uri, dynamic }`.
+
+**Example:**
+
+```lua
+local skills = maki.mcp.list_skills()
 ```
 
 

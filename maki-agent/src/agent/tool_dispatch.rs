@@ -17,7 +17,8 @@ use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
 use crate::mcp::transport::ToolReply;
 use crate::mcp::{
-    McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
+    MCP_SKILL_TOOL_NAME, McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP,
+    format_loaded_skill, internal_tool_name, is_wire_name,
 };
 use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
 use crate::tools::hook::{
@@ -629,6 +630,7 @@ enum Route<'a> {
     Local(&'a LocalTool),
     Native(RegisteredTool),
     ToolSearch(&'a McpSession),
+    McpSkill(&'a McpSession),
     Mcp(&'a McpSession, Arc<str>),
     Unknown,
 }
@@ -642,6 +644,7 @@ impl Route<'_> {
             Self::Local(_) => Cow::Borrowed(SOURCE_LOCAL),
             Self::Mcp(..) => Cow::Borrowed(SOURCE_MCP),
             Self::ToolSearch(_) => Cow::Borrowed(TOOL_SEARCH_TOOL_NAME),
+            Self::McpSkill(_) => Cow::Borrowed(MCP_SKILL_TOOL_NAME),
             Self::Unknown => Cow::Borrowed(SOURCE_UNKNOWN),
         }
     }
@@ -655,7 +658,9 @@ impl Route<'_> {
     fn authority(&self) -> Option<Authority> {
         match self {
             Self::Native(entry) => Some(Authority::from(entry.tool.reach())),
-            Self::ToolSearch(_) | Self::Local(_) | Self::Mcp(..) => Some(Authority::Unbounded),
+            Self::ToolSearch(_) | Self::McpSkill(_) | Self::Local(_) | Self::Mcp(..) => {
+                Some(Authority::Unbounded)
+            }
             // A rewrite cannot make the name exist, so firing here would hand
             // out a tool's authority without the tool.
             Self::Unknown => None,
@@ -693,6 +698,7 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
         match mcp.resolve(name) {
             Some(qualified) => Route::Mcp(mcp, qualified),
             None if name == TOOL_SEARCH_TOOL_NAME => Route::ToolSearch(mcp),
+            None if name == MCP_SKILL_TOOL_NAME && mcp.has_skills_enabled() => Route::McpSkill(mcp),
             None => Route::Unknown,
         }
     } else {
@@ -770,6 +776,9 @@ pub fn callable(ctx: &ToolContext) -> Vec<Callable> {
     if let Some(mcp) = ctx.mcp.as_ref() {
         let mut names = mcp.wire_names();
         names.push(TOOL_SEARCH_TOOL_NAME.to_owned());
+        if mcp.has_skills_enabled() {
+            names.push(MCP_SKILL_TOOL_NAME.to_owned());
+        }
         names.sort();
         for name in names {
             // MCP has no audience system: a server is reachable or it is not,
@@ -854,6 +863,9 @@ async fn run_inner(
             run_native_tool(entry, id, name, input, ctx, origin, ask, hook).await
         }
         Route::ToolSearch(mcp) => run_tool_search(mcp, id, input, ctx, origin).into(),
+        Route::McpSkill(mcp) => run_mcp_skill(mcp, id, input, ctx, origin, ask, hook)
+            .await
+            .into(),
         Route::Mcp(mcp, qualified) => {
             execute_mcp_tool(ctx, mcp, &id, qualified, input, origin, ask, hook)
                 .await
@@ -1018,6 +1030,26 @@ impl RoutedView {
         }
     }
 
+    fn mcp_skill(input: &Value) -> Self {
+        let action = input["action"].as_str().unwrap_or("load");
+        let summary = match action {
+            "list" => input["query"]
+                .as_str()
+                .filter(|q| !q.trim().is_empty())
+                .map_or_else(|| "list".to_owned(), |q| format!("list {q}")),
+            "read_file" => input["file_uri"]
+                .as_str()
+                .or_else(|| input["skill"].as_str())
+                .unwrap_or("read_file")
+                .to_owned(),
+            _ => input["skill"].as_str().unwrap_or(action).to_owned(),
+        };
+        Self {
+            summary,
+            markdown: true,
+        }
+    }
+
     fn mcp(qualified: &str) -> Self {
         Self {
             summary: format!("{MCP_SUMMARY_PREFIX}{qualified}"),
@@ -1041,6 +1073,8 @@ fn search_query(input: &Value) -> &str {
 pub fn routed_view(name: &str, input: &Value) -> Option<RoutedView> {
     if name == TOOL_SEARCH_TOOL_NAME {
         Some(RoutedView::tool_search(input))
+    } else if name == MCP_SKILL_TOOL_NAME {
+        Some(RoutedView::mcp_skill(input))
     } else if is_wire_name(name) {
         Some(RoutedView::mcp(&internal_tool_name(name)))
     } else {
@@ -1092,6 +1126,104 @@ fn run_tool_search(
         Err(e) => (e.into(), true),
     };
     ToolDoneEvent::new(id, tool_id, view.output(output), is_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mcp_skill(
+    mcp: &McpSession,
+    id: String,
+    input: &Value,
+    ctx: &ToolContext,
+    origin: CallOrigin,
+    ask: Option<&str>,
+    hook: Option<&Hook<'_>>,
+) -> ToolDoneEvent {
+    let tool_id: Arc<str> = Arc::from(MCP_SKILL_TOOL_NAME);
+    let view = RoutedView::mcp_skill(input);
+    emit_raw_start(ctx, origin, &id, &tool_id, view.summary.clone(), input);
+    let done = |output: TextOutput, is_error: bool| {
+        ToolDoneEvent::new(
+            id.clone(),
+            Arc::clone(&tool_id),
+            view.output(output),
+            is_error,
+        )
+    };
+
+    let action = input["action"].as_str().unwrap_or("load");
+    match action {
+        "list" => {
+            if let Some(_) = ask
+                && let Err(e) = gate_on_input(
+                    ctx,
+                    &ToolKey::native(MCP_SKILL_TOOL_NAME),
+                    &id,
+                    input,
+                    ask,
+                    hook,
+                )
+                .await
+            {
+                return done(e.into(), true);
+            }
+            let text = mcp.list_skills_text(input["query"].as_str());
+            done(text.into(), false)
+        }
+        "load" => {
+            let Some(skill_arg) = input["skill"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return done("mcp_skill load requires 'skill'".into(), true);
+            };
+            let uri = match mcp.resolve_skill_uri(skill_arg) {
+                Ok(uri) => uri,
+                Err(e) => return done(e.to_string().into(), true),
+            };
+            let Some(server) = mcp.skill_server(&uri) else {
+                return done(format!("unknown MCP skill: {skill_arg}").into(), true);
+            };
+            let perm_tool = match ToolKey::parse(&format!("{server}.mcp_skill")) {
+                Ok(k) => k,
+                Err(_) => ToolKey::native(MCP_SKILL_TOOL_NAME),
+            };
+            if let Err(e) = gate_on_input(ctx, &perm_tool, &id, input, ask, hook).await {
+                return done(e.into(), true);
+            }
+            match mcp.load_skill(&uri).await {
+                Ok(loaded) => done(format_loaded_skill(&loaded).into(), false),
+                Err(e) => done(e.to_string().into(), true),
+            }
+        }
+        "read_file" => {
+            let Some(skill_arg) = input["skill"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return done("mcp_skill read_file requires 'skill'".into(), true);
+            };
+            let Some(file_uri) = input["file_uri"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return done("mcp_skill read_file requires 'file_uri'".into(), true);
+            };
+            let skill_uri = match mcp.resolve_skill_uri(skill_arg) {
+                Ok(uri) => uri,
+                Err(e) => return done(e.to_string().into(), true),
+            };
+            let Some(server) = mcp.skill_server(&skill_uri) else {
+                return done(format!("unknown MCP skill: {skill_arg}").into(), true);
+            };
+            let perm_tool = match ToolKey::parse(&format!("{server}.mcp_skill")) {
+                Ok(k) => k,
+                Err(_) => ToolKey::native(MCP_SKILL_TOOL_NAME),
+            };
+            if let Err(e) = gate_on_input(ctx, &perm_tool, &id, input, ask, hook).await {
+                return done(e.into(), true);
+            }
+            match mcp.read_skill_file(&skill_uri, file_uri).await {
+                Ok(text) => done(text.into(), false),
+                Err(e) => done(e.to_string().into(), true),
+            }
+        }
+        other => done(
+            format!("unknown mcp_skill action '{other}'; expected 'load', 'list', or 'read_file'")
+                .into(),
+            true,
+        ),
+    }
 }
 
 /// Why a file-mutating tool is stopped before its permission check, if it is.

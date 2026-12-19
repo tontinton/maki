@@ -15,6 +15,7 @@ use super::{
 use crate::components::command::ParsedCommand;
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::{Action, ExitRequest, Status};
+use maki_agent::McpPromptRef;
 use maki_config::{PermissionRule, PermissionTarget, RuleOrigin};
 
 const PERMISSION_RULE_GONE_MSG: &str = "Permission rule not found";
@@ -160,6 +161,9 @@ impl App {
                 self.run_lua_command(name, cmd.args, depth);
                 vec![]
             }
+            name if self.command_palette.find_mcp_skill(name).is_some() => {
+                self.execute_mcp_skill(name, &cmd.args)
+            }
             _ => vec![],
         }
     }
@@ -213,6 +217,30 @@ impl App {
             images: Vec::new(),
         });
         input.prompt = Some(Box::new(prompt_ref));
+
+        if self.status == Status::Streaming {
+            self.flash(AGENT_BUSY_MSG.into());
+            vec![]
+        } else {
+            self.start_run(input, display_text)
+        }
+    }
+
+    fn execute_mcp_skill(&mut self, name: &str, args: &str) -> Vec<Action> {
+        let Some(skill) = self.command_palette.find_mcp_skill(name).cloned() else {
+            self.flash(format!("{UNKNOWN_COMMAND_PREFIX} {name}"));
+            return vec![];
+        };
+        let display_text = if args.trim().is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {args}")
+        };
+        let mut input = self.build_agent_input(&QueuedMessage {
+            text: display_text.clone(),
+            images: Vec::new(),
+        });
+        input.prompt = Some(Box::new(McpPromptRef::for_skill(skill.server, skill.uri)));
 
         if self.status == Status::Streaming {
             self.flash(AGENT_BUSY_MSG.into());

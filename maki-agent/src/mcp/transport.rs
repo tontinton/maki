@@ -21,12 +21,17 @@ use reqwest::redirect::{Action, Attempt, Policy};
 use reqwest::{Certificate, Client, ClientBuilder, Error as ReqwestError, StatusCode};
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ClientRequest, ConstString,
-    ContentBlock, ErrorCode, ErrorData, GetPromptRequestParams, Implementation, InitializeResult,
-    InitializeResultMethod, ListPromptsRequest, ListPromptsRequestMethod, ListToolsRequest,
-    ListToolsRequestMethod, PaginatedRequestParams, Prompt, ProtocolVersion, ResourceContents,
-    Role, ServerResult, Tool,
+    ContentBlock, ErrorCode, ErrorData, ExtensionCapabilities, GetPromptRequestParams,
+    GetSkillRequestParams, Implementation, InitializeResult, InitializeResultMethod,
+    ListPromptsRequest, ListPromptsRequestMethod, ListSkillsRequest, ListSkillsRequestMethod,
+    ListToolsRequest, ListToolsRequestMethod, PaginatedRequestParams, Prompt, ProtocolVersion,
+    ReadResourceRequestParams, ResourceContents, Role, SKILLS_EXTENSION_ID, ServerResult, Skill,
+    SkillsCapability, Tool,
 };
-use rmcp::service::{ClientInitializeError, Peer, RunningService};
+use rmcp::service::{
+    ClientCacheConfig, ClientInitializeError, ClientLifecycleMode, ClientServiceExt, Peer,
+    RunningService,
+};
 use rmcp::transport::common::http_header::{HEADER_LAST_EVENT_ID, HEADER_SESSION_ID};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
@@ -67,6 +72,24 @@ pub trait McpTransport: Send + Sync {
         name: &'a str,
         arguments: &'a HashMap<String, String>,
     ) -> BoxFuture<'a, Result<Vec<PromptMessage>, McpError>>;
+    fn get_skill<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<Skill, McpError>> {
+        let _ = uri;
+        Box::pin(async {
+            Err(McpError::SkillError {
+                server: String::new(),
+                reason: "skills not supported by this transport".into(),
+            })
+        })
+    }
+    fn read_resource_text<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<String, McpError>> {
+        let _ = uri;
+        Box::pin(async {
+            Err(McpError::SkillError {
+                server: String::new(),
+                reason: "resource reads not supported by this transport".into(),
+            })
+        })
+    }
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()>;
     fn child_pids(&self) -> Vec<u32> {
         Vec::new()
@@ -118,7 +141,7 @@ pub async fn connect(
                 environment,
             } => {
                 let (stdout, stdin, process) = spawn_stdio(name, program, args, environment)?;
-                let service = serve(name, (stdout, stdin)).await?;
+                let service = serve(name, (stdout, stdin), config.skills).await?;
                 Ok((service, Some(process)))
             }
             Transport::Http {
@@ -127,15 +150,28 @@ pub async fn connect(
                 ca_file,
                 ..
             } => Ok((
-                connect_http(name, url, headers, ca_file.as_deref(), storage).await?,
+                connect_http(
+                    name,
+                    url,
+                    headers,
+                    ca_file.as_deref(),
+                    storage,
+                    config.skills,
+                )
+                .await?,
                 None,
             )),
         }
     })
     .await?;
+    let peer = service.peer().clone();
+    if config.skills {
+        peer.set_response_cache_config(ClientCacheConfig::disabled())
+            .await;
+    }
     Ok(Connection {
         name: Arc::from(name),
-        peer: service.peer().clone(),
+        peer,
         service: Mutex::new(Some(service)),
         timeout: config.timeout,
         startup_timeout: config.startup_timeout,
@@ -154,6 +190,32 @@ impl Connection {
         self.peer
             .peer_info()
             .is_some_and(|info| info.capabilities.prompts.is_some())
+    }
+
+    pub fn declares_skills(&self) -> bool {
+        self.peer.peer_info().is_some_and(|info| {
+            info.capabilities.supports_skills() && info.capabilities.resources.is_some()
+        })
+    }
+
+    pub async fn list_skills(&self) -> Result<Vec<Skill>, McpError> {
+        let listed = self
+            .listing(paginate(|params| async move {
+                let page = match self.send(ListSkillsRequest::with_param(params)).await? {
+                    ServerResult::ListSkillsResult(page) => page,
+                    other => reparse(&self.name, ListSkillsRequestMethod::VALUE, &other)?,
+                };
+                Ok((page.skills, page.next_cursor))
+            }))
+            .await;
+        match listed {
+            Err(McpError::RpcError { code, .. })
+                if code == i64::from(ErrorCode::METHOD_NOT_FOUND.0) =>
+            {
+                Ok(Vec::new())
+            }
+            listed => listed,
+        }
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
@@ -282,6 +344,38 @@ impl McpTransport for Connection {
         })
     }
 
+    fn get_skill<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<Skill, McpError>> {
+        Box::pin(async move {
+            let params = GetSkillRequestParams::new(uri);
+            let result = self.request(self.peer.get_skill(params)).await?;
+            Ok(result.skill)
+        })
+    }
+
+    fn read_resource_text<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<String, McpError>> {
+        Box::pin(async move {
+            let params = ReadResourceRequestParams::new(uri);
+            let result = self.request(self.peer.read_resource(params)).await?;
+            let Some(first) = result.contents.into_iter().next() else {
+                return Err(McpError::SkillError {
+                    server: self.name.to_string(),
+                    reason: format!("empty resource content for {uri}"),
+                });
+            };
+            match first {
+                ResourceContents::TextResourceContents { text, .. } => Ok(text),
+                ResourceContents::BlobResourceContents { .. } => Err(McpError::SkillError {
+                    server: self.name.to_string(),
+                    reason: format!("binary skill resource is not supported: {uri}"),
+                }),
+                _ => Err(McpError::SkillError {
+                    server: self.name.to_string(),
+                    reason: format!("unsupported skill resource content: {uri}"),
+                }),
+            }
+        })
+    }
+
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let service = self
@@ -300,26 +394,52 @@ impl McpTransport for Connection {
     }
 }
 
-fn client_config() -> ClientConfig {
-    ClientConfig::new(
-        ClientCapabilities::default(),
+fn client_config(skills: bool) -> ClientConfig {
+    let mut capabilities = ClientCapabilities::default();
+    if skills {
+        let mut extensions = ExtensionCapabilities::new();
+        if let Ok(Value::Object(settings)) =
+            serde_json::to_value(SkillsCapability::new().with_directory_read())
+        {
+            extensions.insert(SKILLS_EXTENSION_ID.to_string(), settings);
+        }
+        capabilities.extensions = Some(extensions);
+    }
+    let config = ClientConfig::new(
+        capabilities,
         Implementation::new(CLIENT_NAME, env!("CARGO_PKG_VERSION")),
-    )
-    .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    );
+    if skills {
+        config.with_protocol_version(ProtocolVersion::V_2026_07_28)
+    } else {
+        config.with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    }
 }
 
 async fn serve<T, E, A>(
     name: &str,
     transport: T,
+    skills: bool,
 ) -> Result<RunningService<RoleClient, ClientConfig>, McpError>
 where
     T: IntoTransport<RoleClient, E, A>,
     E: Error + Send + Sync + 'static,
 {
-    client_config()
-        .serve(transport)
-        .await
-        .map_err(|e| init_error(name, e))
+    let config = client_config(skills);
+    let result = if skills {
+        config
+            .serve_with_lifecycle(
+                transport,
+                ClientLifecycleMode::Auto {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+                },
+            )
+            .await
+    } else {
+        config.serve(transport).await
+    };
+    result.map_err(|e| init_error(name, e))
 }
 
 fn spawn_stdio(
@@ -374,6 +494,7 @@ async fn connect_http(
     headers: &HashMap<String, String>,
     ca_file: Option<&Path>,
     storage: Option<&StateDir>,
+    skills: bool,
 ) -> Result<RunningService<RoleClient, ClientConfig>, McpError> {
     let custom_headers = header_map(name, headers).map_err(|reason| start_failed(name, reason))?;
     let oauth_storage = storage.filter(|_| !custom_headers.contains_key(&AUTHORIZATION));
@@ -387,7 +508,15 @@ async fn connect_http(
     })
     .await
     .map_err(|reason| start_failed(name, reason))?;
-    let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(custom_headers);
+    let mut config =
+        StreamableHttpClientTransportConfig::with_uri(url).custom_headers(custom_headers);
+    if skills {
+        const SKILL_FRAME_LIMIT: usize = 98 * 1024 * 1024;
+        config = config
+            .reinit_on_expired_session(false)
+            .max_json_response_size(SKILL_FRAME_LIMIT)
+            .max_sse_event_size(SKILL_FRAME_LIMIT);
+    }
 
     let stored = match oauth_storage.zip(oauth_client) {
         Some((storage, oauth_client)) => {
@@ -417,6 +546,7 @@ async fn connect_http(
     serve(
         name,
         StreamableHttpClientTransport::with_client(client, config),
+        skills,
     )
     .await
 }
@@ -925,6 +1055,7 @@ mod tests {
             timeout: TIMEOUT,
             startup_timeout: TIMEOUT,
             always_load: false,
+            skills: false,
             transport: Transport::Http {
                 url: format!("{base}{MCP_PATH}"),
                 headers: headers

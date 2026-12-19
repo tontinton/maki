@@ -27,7 +27,10 @@ fn build_entries(infos: &[McpServerInfo]) -> (Vec<McpEntry>, Vec<bool>) {
                     if info.prompt_count > 0 {
                         parts.push(format!("{} prompts", info.prompt_count));
                     }
-                    if info.tool_count == 0 && info.prompt_count == 0 {
+                    if info.skill_count > 0 {
+                        parts.push(format!("{} skills", info.skill_count));
+                    }
+                    if info.tool_count == 0 && info.prompt_count == 0 && info.skill_count == 0 {
                         parts.push("no capabilities".into());
                     }
                     parts.join(" \u{00b7} ")
@@ -184,6 +187,7 @@ mod tests {
                     transport_kind: "stdio",
                     tool_count: 5,
                     prompt_count: 0,
+                    skill_count: 0,
                     status: McpServerStatus::Running,
                     config_path: PathBuf::from("/home/.config/maki/config.toml"),
                     url: None,
@@ -195,6 +199,7 @@ mod tests {
                     transport_kind: "stdio",
                     tool_count: 3,
                     prompt_count: 0,
+                    skill_count: 0,
                     status: McpServerStatus::Disabled,
                     config_path: PathBuf::from("/project/.maki/config.toml"),
                     url: None,
@@ -203,6 +208,7 @@ mod tests {
                 },
             ],
             prompts: vec![],
+            skills: vec![],
             pids: vec![],
             generation: 0,
         })

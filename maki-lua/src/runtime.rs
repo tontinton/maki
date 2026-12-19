@@ -453,6 +453,9 @@ pub enum Request {
     InstallSessionSnapshot {
         provider: crate::api::session::SessionSnapshotFn,
     },
+    InstallMcpSnapshot {
+        reader: maki_agent::mcp::McpSnapshotReader,
+    },
     /// Takes the package operations Lua recorded, leaving the queue empty.
     TakePackOps {
         reply: SyncSender<Vec<crate::api::pack::PackOp>>,
@@ -6077,6 +6080,9 @@ pub fn spawn(
                         Request::InstallSessionSnapshot { provider } => {
                             rt.lua
                                 .set_app_data(crate::api::session::SessionSnapshotSlot(provider));
+                        }
+                        Request::InstallMcpSnapshot { reader } => {
+                            rt.lua.set_app_data(crate::api::mcp::McpSnapshotSlot(reader));
                         }
                         Request::LoadSource {
                             name,

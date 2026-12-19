@@ -12,6 +12,7 @@ pub(crate) mod interpreter;
 pub(crate) mod json;
 pub(crate) mod keymap;
 pub(crate) mod log;
+pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod net;
 pub(crate) mod options;
@@ -92,6 +93,7 @@ pub(crate) fn create_maki_global(
         fs::create_fs_table(lua, permissions, Arc::clone(&plugin))?,
     )?;
     maki.set("log", log::create_log_table(lua, Arc::clone(&plugin))?)?;
+    maki.set("mcp", mcp::create_mcp_table(lua)?)?;
     maki.set(
         "treesitter",
         treesitter::create_treesitter_table(lua, permissions)?,

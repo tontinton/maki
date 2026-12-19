@@ -447,7 +447,8 @@ fn advertise_commands(srv: &mut Server, sid: &SessionId) {
         return;
     };
     let snapshot = session.mcp_prompts.load_full();
-    let update = commands::available_commands(&session.commands, &snapshot.prompts);
+    let update =
+        commands::available_commands(&session.commands, &snapshot.prompts, &snapshot.skills);
     session_update(&srv.out_tx, sid, update);
     if let Some(mcp) = &session.mcp {
         let watch = watch_prompt_commands(
@@ -477,7 +478,7 @@ fn watch_prompt_commands(
             return;
         }
         if let Some(out_tx) = out_tx.upgrade() {
-            let update = commands::available_commands(&custom, &snapshot.prompts);
+            let update = commands::available_commands(&custom, &snapshot.prompts, &snapshot.skills);
             session_update(&out_tx, &sid, update);
         }
     })
@@ -1069,7 +1070,12 @@ fn handle_prompt(
         _ => ("", req.prompt.as_slice()),
     };
     let snapshot = session.mcp_prompts.load_full();
-    let invocation = match commands::parse(command_line, &session.commands, &snapshot.prompts) {
+    let invocation = match commands::parse(
+        command_line,
+        &session.commands,
+        &snapshot.prompts,
+        &snapshot.skills,
+    ) {
         Ok(invocation) => invocation,
         Err(usage) => {
             session_update(&srv.out_tx, &req.session_id, translate::text_delta(&usage));

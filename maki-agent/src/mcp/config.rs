@@ -119,6 +119,7 @@ pub struct McpServerInfo {
     pub transport_kind: &'static str,
     pub tool_count: usize,
     pub prompt_count: usize,
+    pub skill_count: usize,
     pub status: McpServerStatus,
     pub config_path: PathBuf,
     pub url: Option<String>,
@@ -150,6 +151,8 @@ pub struct RawServerConfig {
     pub startup_timeout: Option<u64>,
     #[serde(default)]
     pub always_load: bool,
+    #[serde(default)]
+    pub skills: bool,
     #[serde(flatten)]
     pub transport: RawTransport,
 }
@@ -162,6 +165,7 @@ impl RawServerConfig {
             timeout: DEFAULT_TIMEOUT_MS,
             startup_timeout: None,
             always_load: false,
+            skills: false,
             transport,
         }
     }
@@ -203,6 +207,7 @@ pub struct ServerConfig {
     /// Skip deferral: every tool from this server enters the context upfront
     /// instead of being discoverable through `tool_search`.
     pub always_load: bool,
+    pub skills: bool,
     pub transport: Transport,
 }
 
@@ -273,6 +278,7 @@ impl McpConfig {
                     transport_kind: transport_kind(&raw.transport),
                     tool_count: 0,
                     prompt_count: 0,
+                    skill_count: 0,
                     status,
                     config_path: self.origins.get(name).cloned().unwrap_or_default(),
                     url: match &raw.transport {
@@ -403,6 +409,7 @@ pub fn parse_server(
         timeout: Duration::from_millis(server.timeout),
         startup_timeout: Duration::from_millis(startup_timeout),
         always_load: server.always_load,
+        skills: server.skills,
         transport,
     })
 }
@@ -542,6 +549,7 @@ mod tests {
             timeout: DEFAULT_TIMEOUT_MS,
             startup_timeout: None,
             always_load: false,
+            skills: false,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: cmd.iter().map(|s| s.to_string()).collect(),
                 environment: HashMap::new(),
@@ -559,6 +567,7 @@ mod tests {
             timeout: DEFAULT_TIMEOUT_MS,
             startup_timeout: None,
             always_load: false,
+            skills: false,
             transport: RawTransport::Http(RawHttpFields {
                 url: url.to_string(),
                 headers: HashMap::new(),

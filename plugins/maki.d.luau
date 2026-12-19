@@ -120,6 +120,9 @@ declare maki: {
     warn: @checked (msg: string) -> (),
     error: @checked (msg: string) -> (),
   },
+  mcp: {
+    list_skills: @checked () -> (any),
+  },
   model: {
     get: @checked () -> (any, string?),
     available: @checked () -> (any, string?),
