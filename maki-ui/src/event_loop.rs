@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::{pending, ready};
+use std::io::{Stdout, Write};
 use std::mem;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::{
     AgentConfig, AgentEvent, CancelToken, CompactTrigger, Envelope, HostPrompt, McpCommand,
-    McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
+    McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox, Transcript, UiWaker, mcp,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, PermissionRule, ProjectConfig, UiConfig};
@@ -52,7 +53,8 @@ use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::normalize_title;
+use maki_storage::sessions::{SessionClaim, normalize_title};
+use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -76,17 +78,18 @@ use crate::app::{
     turn_response,
 };
 use crate::appearance::{self, Background};
-use crate::backend::Tui;
+use crate::backend::Vs16SafeBackend;
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
+use crate::components::lua_float::FloatManager;
 use crate::components::model_picker::PickerMemory;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{Action, ExitRequest};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
-use crate::repaint::{Dirty, IDLE_POLL};
+use crate::repaint::{Cadence, Dirty, IDLE_POLL};
 use crate::{AppSession, OpenSession};
 
 use crate::storage_writer::StorageWriter;
@@ -95,6 +98,8 @@ use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cu
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Rows a wheel notch scrolls the loop-hosted session picker.
+const PICKER_SCROLL_ROWS: i32 = 3;
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const NOT_LIVE_ERR: &str = "session not live";
 const PACK_PREPARING: &str = "Checking packages...";
@@ -304,6 +309,9 @@ fn live_entry(app: &App, focused: bool) -> serde_json::Value {
         "resumable": session_has_content(session),
         "updated_at": session.updated_at,
         "focused": focused,
+        // A live session is held by this process, so the picker never marks
+        // it open elsewhere; only a stored session can be.
+        "held": false,
     })
 }
 
@@ -589,6 +597,44 @@ impl SpawnCtx {
             base: slot,
         }
     }
+
+    fn mcp_reader(&self) -> McpSnapshotReader {
+        self.mcp_handle
+            .as_ref()
+            .map(McpHandle::reader)
+            .unwrap_or_else(McpSnapshotReader::empty)
+    }
+
+    /// Builds the read-only App the picker preview draws behind the loop
+    /// float. Same skeleton as [`Self::spawn_runtime`], minus the agent: no
+    /// claim is taken, no runtime spawns, and the transcript is loaded for
+    /// display only, so previewing a row costs a read and a frame, not a tab.
+    fn preview_app(&self, session: AppSession, model: &Model) -> App {
+        let open = OpenSession::read_only(session, &self.storage);
+        let permissions = Arc::new(self.permissions.fork());
+        let mut app = App::new(
+            model,
+            open,
+            self.storage.clone(),
+            Arc::clone(&self.available_models),
+            Arc::clone(&self.picker_memory),
+            self.mcp_reader(),
+            self.mcp_config_errors.clone(),
+            self.lua_command_reader.clone(),
+            self.keymap_reader.clone(),
+            self.hint_reader.clone(),
+            self.input_rules_reader.clone(),
+            Arc::clone(&self.storage_writer),
+            self.ui_config.clone(),
+            self.input_history_size,
+            permissions,
+            Arc::clone(&self.custom_commands),
+            self.lua_event_handle.clone(),
+        );
+        app.trust = self.trust.clone();
+        app.restore_display();
+        app
+    }
 }
 
 /// A tab's own slot: the shared one under its session's context window cap.
@@ -652,8 +698,8 @@ async fn provider_quota_for_slug(
     }
 }
 
-pub(crate) struct EventLoop<'t> {
-    terminal: &'t mut Tui,
+pub(crate) struct EventLoop<'t, W: Write = Stdout> {
+    terminal: &'t mut ratatui::Terminal<Vs16SafeBackend<CrosstermBackend<W>>>,
     sessions: Vec<SessionRuntime>,
     focused: usize,
     /// The `(session, task)` pair whose transcript was on screen last frame.
@@ -688,6 +734,18 @@ pub(crate) struct EventLoop<'t> {
     stored_writes: TaskTracker,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
+    /// A plugin float the event loop hosts instead of a session's tab, so it
+    /// survives a session switch. The sessions picker runs in it, previewing
+    /// the highlighted row while the list stays up.
+    loop_float: FloatManager,
+    /// The read-only render of a stored session the picker is previewing,
+    /// drawn behind the loop float in place of the focused tab. `None` while
+    /// the cursor is on a live session or no preview is running.
+    preview: Option<App>,
+    /// The stored read a preview is waiting on. One at a time; a cursor move
+    /// or a commit replaces it, and dropping the handle aborts the read, so a
+    /// row the cursor has moved off cannot land after it.
+    preview_opening: Option<AbortOnDropHandle<Box<Result<AppSession, String>>>>,
     _model_fetch_task: AbortOnDropHandle<()>,
 }
 
@@ -830,6 +888,9 @@ enum Wake {
     Pack(Box<PackPreparation>),
     /// `None` when the read panicked, which dropped its reply.
     SessionOpened(Option<Box<OpenedSession>>),
+    /// A stored session a preview read off the loop, `None` when the read
+    /// panicked or the cursor moved off before it landed.
+    PreviewOpened(Option<Box<Result<AppSession, String>>>),
     ModelsDiscovered,
     SlotBuilt(Landed),
 }
@@ -948,8 +1009,11 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
     }
 }
 
-impl<'t> EventLoop<'t> {
-    pub(crate) async fn new(terminal: &'t mut Tui, params: EventLoopParams) -> Result<Self> {
+impl<'t, W: Write> EventLoop<'t, W> {
+    pub(crate) async fn new(
+        terminal: &'t mut ratatui::Terminal<Vs16SafeBackend<CrosstermBackend<W>>>,
+        params: EventLoopParams,
+    ) -> Result<Self> {
         let EventLoopParams {
             mut model,
             needs_login,
@@ -1098,7 +1162,11 @@ impl<'t> EventLoop<'t> {
             program_status,
             ctx,
             slots,
-            input: InputReader::new().context("watch terminal input")?,
+            input: if cfg!(test) {
+                InputReader::detached()
+            } else {
+                InputReader::new().context("watch terminal input")?
+            },
             warn_rx: bg.warn_rx,
             warn_tx: bg.warn_tx,
             models_fetched: bg.models_fetched,
@@ -1110,6 +1178,9 @@ impl<'t> EventLoop<'t> {
             waiting: SlotWaiters::default(),
             stored_writes: TaskTracker::new(),
             cwd_lost: false,
+            loop_float: FloatManager::new(),
+            preview: None,
+            preview_opening: None,
             _model_fetch_task: bg.task,
         })
     }
@@ -1119,14 +1190,29 @@ impl<'t> EventLoop<'t> {
     }
 
     fn paint(&mut self) -> Result<()> {
-        let app = &mut self.sessions[self.focused].app;
+        let focused = &mut self.sessions[self.focused].app;
+        let preview = &mut self.preview;
+        let loop_float = &mut self.loop_float;
         present(self.terminal, |frame| {
-            let position = app.view(frame);
+            // The preview App stands in for the focused tab while the picker
+            // previews a stored session behind the loop float.
+            let position = match preview {
+                Some(preview) => preview.view(frame),
+                None => focused.view(frame),
+            };
+            // The loop float lives on the event loop, not on an app, so it
+            // survives a session switch and stays up over the preview.
+            let float_caret = if loop_float.is_open() {
+                loop_float.view(frame, frame.area(), position);
+                loop_float.focused_caret()
+            } else {
+                None
+            };
             color_compat::downgrade_if_needed(frame.buffer_mut());
-            position.map(|position| Caret {
+            float_caret.or(position).map(|position| Caret {
                 position,
-                shown: app.shows_terminal_cursor(),
-                style: app.cursor_style().map(cursor_style),
+                shown: focused.shows_terminal_cursor(),
+                style: focused.cursor_style().map(cursor_style),
             })
         })?;
         Ok(())
@@ -1181,8 +1267,13 @@ impl<'t> EventLoop<'t> {
             }
 
             // Sleeping a whole frame instead of a fraction of one is what
-            // makes a spinner cost 12 paints a second instead of 62.
-            let cadence = self.sessions[self.focused].app.cadence();
+            // makes a spinner cost 12 paints a second instead of 62. The loop
+            // float owes a frame of its own: a picker spinner runs while the
+            // loop is otherwise idle.
+            let cadence = Cadence::any([
+                self.sessions[self.focused].app.cadence(),
+                self.loop_float.cadence(),
+            ]);
             match self.next_wake(cadence.frame().unwrap_or(IDLE_POLL)).await {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
@@ -1235,6 +1326,7 @@ impl<'t> EventLoop<'t> {
             Some(warning) = self.warn_rx.recv() => Wake::Warn(warning),
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
             answer = answered(&mut self.opening) => Wake::SessionOpened(answer),
+            answer = answered(&mut self.preview_opening) => Wake::PreviewOpened(answer),
             Some(landed) = self.slots.next_built() => Wake::SlotBuilt(landed),
             () = self.models_fetched.notified() => Wake::ModelsDiscovered,
             wake = session_wake(&mut self.sessions) => wake,
@@ -1252,6 +1344,7 @@ impl<'t> EventLoop<'t> {
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Pack(preparation) => self.finish_pack(*preparation),
             Wake::SessionOpened(answer) => self.finish_open(answer),
+            Wake::PreviewOpened(answer) => self.finish_preview(answer),
             Wake::ModelsDiscovered => self.rebuild_models(),
             Wake::SlotBuilt(landed) => self.land_slot(landed),
         }
@@ -1304,6 +1397,14 @@ impl<'t> EventLoop<'t> {
             } else {
                 rt.app.tick_background();
             }
+        }
+        // The loop float is not on any app, so its commands and spinners are
+        // drained here rather than by a tab's tick. Once it is gone the preview
+        // it hosted goes with it, and a read still in flight is aborted.
+        dirty |= self.loop_float.tick();
+        if !self.loop_float.is_open() {
+            self.preview = None;
+            self.preview_opening = None;
         }
         // A plan form row outlives the key press that picked it: its handler
         // runs on the Lua thread, and the built-in outcome the row kept
@@ -1411,9 +1512,16 @@ impl<'t> EventLoop<'t> {
                 buf,
                 config,
                 focus,
+                loop_owned,
                 event_tx,
                 cmd_rx,
             } => {
+                // A sticky float lives on the event loop, so it outlives any
+                // session switch and needs no tab of its own.
+                if loop_owned {
+                    self.loop_float.open(buf, config, focus, event_tx, cmd_rx);
+                    return;
+                }
                 let Some(idx) = self.tab_of(session) else {
                     debug!(session = ?session, "open_win for a session open in no tab, closed");
                     let _ = event_tx.send(WinEvent::Close);
@@ -1748,7 +1856,21 @@ impl<'t> EventLoop<'t> {
                     let cwd = std::env::current_dir().unwrap_or_default();
                     let reply = AppSession::list(&cwd.to_string_lossy(), &storage)
                         .map_err(|e| e.to_string())
-                        .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
+                        .and_then(|list| {
+                            // A session another maki holds open cannot be taken
+                            // here, so the picker marks it and steps over it.
+                            let marked: Vec<_> = list
+                                .iter()
+                                .map(|entry| {
+                                    let mut value =
+                                        serde_json::to_value(entry).map_err(|e| e.to_string())?;
+                                    value["held"] =
+                                        json!(SessionClaim::is_held(entry.id, &storage));
+                                    Ok(value)
+                                })
+                                .collect::<Result<Vec<_>, String>>()?;
+                            serde_json::to_value(marked).map_err(|e| e.to_string())
+                        });
                     let _ = reply_tx.send(reply);
                 });
             }
@@ -1837,6 +1959,12 @@ impl<'t> EventLoop<'t> {
             }
             SessionRequest::Focus { id } => match parse_session_id(&id) {
                 Ok(id) => self.focus_session(id, reply_tx),
+                Err(e) => {
+                    let _ = reply_tx.send(Err(e));
+                }
+            },
+            SessionRequest::Preview { id } => match parse_session_id(&id) {
+                Ok(id) => self.preview_session(id, reply_tx),
                 Err(e) => {
                     let _ = reply_tx.send(Err(e));
                 }
@@ -2162,6 +2290,11 @@ impl<'t> EventLoop<'t> {
     /// Focus a live session, or read a stored one off the loop and bring it up
     /// once [`Wake::SessionOpened`] lands, see [`Self::show_opened`].
     fn focus_session(&mut self, id: MakiId, reply_tx: oneshot::Sender<UiReply>) {
+        // Committing to a tab ends any preview: the read-only render the
+        // picker showed is replaced by the session's own tab, and a preview
+        // still in flight is aborted so it cannot land over the new tab.
+        self.preview = None;
+        self.preview_opening = None;
         if self.opening.is_some() || self.waiting.opens_a_session() {
             self.queued_focus.push_back((id, reply_tx));
             return;
@@ -2184,6 +2317,45 @@ impl<'t> EventLoop<'t> {
                 .map_err(|e| format!("Failed to load session: {e}"));
             Box::new(OpenedSession(focus, opened))
         })));
+    }
+
+    /// Previews {id} behind the open picker: a live session focuses at once, a
+    /// stored one is read off the loop and drawn read-only once it lands, see
+    /// [`Self::finish_preview`]. No tab is opened and nothing is claimed until
+    /// a caller commits with [`Self::focus_session`], so the cursor can walk
+    /// the list without stacking tabs.
+    fn preview_session(&mut self, id: MakiId, reply_tx: oneshot::Sender<UiReply>) {
+        if let Some(i) = self.position(id) {
+            self.preview = None;
+            self.preview_opening = None;
+            self.set_focused(i);
+            let _ = reply_tx.send(Ok(json!(true)));
+            return;
+        }
+        let storage = self.ctx.storage.clone();
+        self.preview_opening = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            Box::new(
+                blocking(move || AppSession::read_only(id, &storage).map_err(|e| e.to_string()))
+                    .await,
+            )
+        })));
+        let _ = reply_tx.send(Ok(json!(true)));
+    }
+
+    /// Draws the read the cursor's preview asked for. A read that landed after
+    /// the cursor moved off is dropped with the handle that carried it, so the
+    /// render always matches the row on screen.
+    fn finish_preview(&mut self, answer: Option<Box<Result<AppSession, String>>>) {
+        let Some(read) = answer.map(|read| *read) else {
+            return;
+        };
+        match read {
+            Ok(session) => {
+                let model = self.sessions[self.focused].base.model.clone();
+                self.preview = Some(self.ctx.preview_app(session, &model));
+            }
+            Err(e) => self.focused_app().flash(e),
+        }
     }
 
     fn finish_open(&mut self, answer: Option<Box<OpenedSession>>) {
@@ -2311,6 +2483,10 @@ impl<'t> EventLoop<'t> {
     /// Handles one input event plus any leftover produced while coalescing
     /// bursts of scroll/drag events.
     fn handle_input(&mut self, raw: Event) {
+        if self.loop_float.focused_on_screen() {
+            self.route_to_loop_float(raw);
+            return;
+        }
         let mut pending = Some(raw);
         while let Some(ev) = pending.take() {
             let (msg, leftover) = self.translate(ev);
@@ -2319,6 +2495,28 @@ impl<'t> EventLoop<'t> {
                 self.dispatch(self.focused, actions);
             }
             pending = leftover;
+        }
+    }
+
+    /// Keys belong to the loop float while it is up and focused, not the app
+    /// behind it, so the picker survives a session switch and the cursor keeps
+    /// tabbing while the background follows.
+    fn route_to_loop_float(&mut self, raw: Event) {
+        match raw {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                self.focus.note_input();
+                let _ = self.loop_float.handle_focused_key(key);
+            }
+            Event::Paste(text) => {
+                self.focus.note_input();
+                let _ = self.loop_float.handle_paste(&text);
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => self.loop_float.scroll(PICKER_SCROLL_ROWS),
+                MouseEventKind::ScrollDown => self.loop_float.scroll(-PICKER_SCROLL_ROWS),
+                _ => {}
+            },
+            _ => {}
         }
     }
 
@@ -2813,7 +3011,6 @@ impl<'t> EventLoop<'t> {
             }
         }
     }
-
     async fn shutdown(mut self) -> ShutdownReport {
         let started = Instant::now();
         let mut phase_start = started;
@@ -2945,6 +3142,13 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::oneshot;
 
+    use crate::backend::Vs16SafeBackend;
+    use maki_agent::SharedBuf;
+    use maki_lua::{FloatConfig, WinCommand};
+    use maki_storage::sessions::SessionClaim;
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::{Terminal, TerminalOptions, Viewport};
+
     const OBSERVATION: &str = "failed";
     const ASKED_TOOL: &str = "bash";
     const OTHER_TOOL: &str = "write";
@@ -3061,7 +3265,7 @@ mod tests {
             manager.load_session_rules(vec![copy.clone()]);
         }
 
-        EventLoop::drop_reloaded_rules(
+        EventLoop::<Stdout>::drop_reloaded_rules(
             managers.iter(),
             &[PermissionRule {
                 tool,
@@ -3504,6 +3708,138 @@ mod tests {
             timeout(Duration::ZERO, slots.next_built())
                 .await
                 .is_ok_and(|next| next.is_none())
+        );
+    }
+
+    const LOOP_TEST_AREA: Rect = Rect::new(0, 0, 80, 24);
+    const LOOP_TEST_LOG_BYTES: u64 = 1 << 20;
+    const LOOP_TEST_CWD: &str = "/tmp/test";
+
+    /// A terminal that needs no tty: a fixed viewport writes into a sink.
+    fn loop_test_terminal() -> Terminal<Vs16SafeBackend<CrosstermBackend<Vec<u8>>>> {
+        Terminal::with_options(
+            Vs16SafeBackend(CrosstermBackend::new(Vec::new())),
+            TerminalOptions {
+                viewport: Viewport::Fixed(LOOP_TEST_AREA),
+            },
+        )
+        .expect("a fixed viewport needs no tty")
+    }
+
+    fn loop_test_params(storage: StateDir, sessions: Vec<OpenSession>) -> EventLoopParams {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        EventLoopParams {
+            model: Model::from_spec(STARTUP_SPEC).expect("the startup spec resolves"),
+            needs_login: false,
+            commands: vec![],
+            sessions,
+            focused: 0,
+            startup_warnings: vec![],
+            startup_notice: None,
+            startup_alert: None,
+            storage: storage.clone(),
+            config: AgentConfig::default(),
+            ui_config: UiConfig::default(),
+            input_history_size: 100,
+            max_log_bytes: LOOP_TEST_LOG_BYTES,
+            permissions: test_permissions(false),
+            timeouts: Timeouts::default(),
+            exit_on_done: false,
+            background_wait: None,
+            lua_command_reader: LuaCommandReader::empty(),
+            keymap_reader: KeymapReader::empty(),
+            hint_reader: HintReader::empty(),
+            input_rules_reader: InputRulesReader::empty(),
+            ui_action_rx: unbounded_channel().1,
+            ui_waker: UiWaker::default(),
+            lua_event_handle: EventHandle::disconnected_for_test(),
+            model_policy: Arc::new(ModelPolicy::default()),
+            project_config: maki_config::project::resolve_noninteractive(
+                &cwd,
+                maki_config::project::TrustMode::Session,
+            )
+            .project_config,
+            trust: TrustState::Inert,
+            handed_over: vec![],
+            host_prompt: HostPrompt::new(None, None),
+        }
+    }
+
+    fn live_test_session(storage: &StateDir) -> OpenSession {
+        OpenSession::fresh(STARTUP_SPEC, LOOP_TEST_CWD, storage)
+    }
+
+    /// A session on disk no tab carries: the preview target. Storing drops the
+    /// claim, so nothing holds it once the loop is built. A stored session with
+    /// no messages is refused, so it carries one.
+    fn stored_test_session(storage: &StateDir) -> MakiId {
+        let mut open = OpenSession::fresh(STARTUP_SPEC, LOOP_TEST_CWD, storage);
+        open.session.push_message(Message::user("hello".into()));
+        let id = open.session.id;
+        open.store(storage).expect("the preview target stores");
+        id
+    }
+
+    /// A sticky float lives on the loop, not on a session's tab, so switching
+    /// sessions leaves it up: the sessions picker survives to preview behind it.
+    #[tokio::test]
+    async fn a_loop_hosted_float_survives_a_session_switch() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut terminal = loop_test_terminal();
+        let sessions = vec![live_test_session(&storage), live_test_session(&storage)];
+        let mut el = EventLoop::new(&mut terminal, loop_test_params(storage, sessions))
+            .await
+            .expect("the loop builds");
+
+        let (event_tx, _event_rx) = unbounded_channel::<WinEvent>();
+        let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
+        el.handle_ui_action(UiAction::OpenWin {
+            session: None,
+            buf: Arc::new(SharedBuf::new()),
+            config: FloatConfig::default(),
+            focus: true,
+            loop_owned: true,
+            event_tx,
+            cmd_rx,
+        });
+        assert!(el.loop_float.is_open(), "the sticky float opened");
+
+        el.set_focused(1);
+        assert!(
+            el.loop_float.is_open(),
+            "the session switch destroyed the loop float"
+        );
+    }
+
+    /// Previewing a stored row reads it without a claim and renders it without
+    /// spawning a tab, so walking the picker stacks no sessions.
+    #[tokio::test]
+    async fn previewing_a_stored_session_neither_claims_nor_spawns() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let stored_id = stored_test_session(&storage);
+        let mut terminal = loop_test_terminal();
+        let mut el = EventLoop::new(
+            &mut terminal,
+            loop_test_params(storage.clone(), vec![live_test_session(&storage)]),
+        )
+        .await
+        .expect("the loop builds");
+        let tabs_before = el.sessions.len();
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        el.preview_session(stored_id, reply_tx);
+        assert!(reply_rx.await.expect("the preview answers").is_ok());
+
+        let answer = answered(&mut el.preview_opening).await;
+        el.finish_preview(answer);
+
+        assert!(el.preview.is_some(), "the preview did not render");
+        assert_eq!(el.sessions.len(), tabs_before, "the preview opened a tab");
+        assert!(
+            !SessionClaim::is_held(stored_id, &storage),
+            "the preview claimed the session"
         );
     }
 }

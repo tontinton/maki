@@ -257,6 +257,18 @@ impl SessionClaim {
         })
     }
 
+    /// A claim for a session only read, never written: the picker preview's. It
+    /// takes no lock, so a session another maki holds still previews, and
+    /// [`Self::is_held`] keeps reporting only real writers.
+    pub fn read_only(id: MakiId, dir: &StateDir) -> Self {
+        Self::new(
+            id,
+            dir.path().join(SESSIONS_DIR),
+            None,
+            ClaimOrigin::Existing,
+        )
+    }
+
     /// Whether a writer holds `id` right now. Unlike [`Self::acquire`] it
     /// never waits and never takes the claim, so a reader asking is never
     /// slowed down and never gets in a writer's way.
@@ -4446,6 +4458,23 @@ mod tests {
         assert_eq!(read.messages().len(), 1);
         assert_eq!(fs::read(&legacy_path).unwrap(), before);
         assert!(!jsonl_path(dir, id).exists());
+    }
+
+    /// The picker preview's claim takes no lock, so previewing a session
+    /// neither holds it nor blocks a writer: `is_held` keeps reporting only
+    /// real holders, and an acquire still lands.
+    #[test]
+    fn a_read_only_claim_leaves_the_session_to_writers() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let id = MakiId::generate();
+
+        let preview = SessionClaim::read_only(id, &dir);
+        assert!(!SessionClaim::is_held(id, &dir), "preview took the lock");
+        drop(preview);
+
+        let writer = SessionClaim::acquire(id, &dir).expect(UNCLAIMED);
+        assert_eq!(writer.id(), id);
     }
 
     /// Unlinking the lock while another holder still writes the id would let a

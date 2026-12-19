@@ -592,7 +592,9 @@ pub(crate) fn can_suspend() -> bool {
     true
 }
 
-pub(crate) fn suspend(terminal: &mut Tui) {
+pub(crate) fn suspend<W: Write>(
+    terminal: &mut ratatui::Terminal<Vs16SafeBackend<CrosstermBackend<W>>>,
+) {
     teardown();
     #[cfg(unix)]
     {
@@ -646,7 +648,9 @@ fn pop_terminal_modes() {
     stdout().execute(DisableBracketedPaste).ok();
 }
 
-pub(crate) fn resume(terminal: &mut Tui) {
+pub(crate) fn resume<W: Write>(
+    terminal: &mut ratatui::Terminal<Vs16SafeBackend<CrosstermBackend<W>>>,
+) {
     crate::terminal_image::invalidate();
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     stdout().execute(EnterAlternateScreen).ok();
@@ -765,7 +769,10 @@ fn push_keyboard_enhancement() {
     }
 }
 
-pub(crate) fn edit_temp_content(content: &str, terminal: &mut Tui) -> Result<String, String> {
+pub(crate) fn edit_temp_content<W: Write>(
+    content: &str,
+    terminal: &mut ratatui::Terminal<Vs16SafeBackend<CrosstermBackend<W>>>,
+) -> Result<String, String> {
     let tmp = tempfile::Builder::new()
         .prefix("maki-input-")
         .suffix(".md")
@@ -779,7 +786,10 @@ pub(crate) fn edit_temp_content(content: &str, terminal: &mut Tui) -> Result<Str
     std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
 }
 
-pub(crate) fn open_in_editor(path: &Path, terminal: &mut Tui) -> Result<i32, String> {
+pub(crate) fn open_in_editor<W: Write>(
+    path: &Path,
+    terminal: &mut ratatui::Terminal<Vs16SafeBackend<CrosstermBackend<W>>>,
+) -> Result<i32, String> {
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
         .map_err(|_| "Set $VISUAL or $EDITOR to open files".to_string())?;

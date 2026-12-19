@@ -528,6 +528,13 @@ pub enum SessionRequest {
     Focus {
         id: String,
     },
+    /// Renders {id} behind the open picker without opening a tab: a live
+    /// session focuses at once, a stored one is read off the loop and drawn
+    /// read-only. The sessions picker calls it as the cursor moves, so the
+    /// highlighted row shows through the float before Enter commits to a tab.
+    Preview {
+        id: String,
+    },
     Delete {
         id: String,
     },
@@ -811,6 +818,10 @@ pub enum UiAction {
         buf: Arc<SharedBuf>,
         config: FloatConfig,
         focus: bool,
+        /// The event loop hosts the float instead of the session's tab, so it
+        /// survives a session switch. The sessions picker opens with this to
+        /// keep the list up while it previews other sessions behind it.
+        loop_owned: bool,
         event_tx: UnboundedSender<WinEvent>,
         cmd_rx: UnboundedReceiver<WinCommand>,
     },

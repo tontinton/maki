@@ -15,6 +15,7 @@ local EMPTY_HINT = "  No sessions yet. Press Ctrl+N to start one."
 local NO_MATCHES_HINT = "  No matches"
 local LOADING_HINT = "  Loading sessions…"
 local CURRENT_LABEL = "current"
+local HELD_LABEL = "open elsewhere"
 local TICK_MS = 100
 local AGE_TICKS = 10
 -- Placeholder only: the host swaps "spinner:*"-styled spans for the live
@@ -155,6 +156,18 @@ local function dispw(s)
   return utf8.len(s) or #s
 end
 
+-- Previews the highlighted row behind the float, so the background shows the
+-- session the cursor is on. Guarded on the row changing, so a redraw or an age
+-- tick never re-loads the row the cursor has not moved off.
+local function preview_selected()
+  local idx = sel_index()
+  local s = idx and board.items[idx]
+  if s and board.last_preview ~= s.id then
+    board.last_preview = s.id
+    maki.session.preview(s.id)
+  end
+end
+
 local function render()
   local lines = {}
   local inner = board.width - 4
@@ -167,8 +180,9 @@ local function render()
     local selected = s.id == board.sel_id
     local icon, icon_style, spinning = icon_of(s)
     local base = selected and "selected" or "item"
-    local right = s.focused and CURRENT_LABEL or age(s.updated_at)
-    local right_style = selected and "selected" or (s.focused and "accent" or "dim")
+    local right = s.held and HELD_LABEL or (s.focused and CURRENT_LABEL or age(s.updated_at))
+    local right_style =
+      selected and "selected" or (s.held and "error" or (s.focused and "accent" or "dim"))
     if selected then
       icon_style = "selected"
     end
@@ -201,6 +215,7 @@ local function render()
   end
   board.buf:set_lines(lines)
   board.win:set_cursor(cursor_line)
+  preview_selected()
 end
 
 -- Rebuilds the list from live runtimes and the stored snapshot, then
@@ -264,10 +279,16 @@ local function refresh()
   render()
 end
 
-local function close()
+local function close(restore)
   if board then
+    local origin = board.origin
     board.win:close()
     board = nil
+    -- Cancelling puts the session the picker opened from back in front, so a
+    -- preview that moved focus onto a live row does not strand the user there.
+    if restore and origin then
+      maki.session.preview(origin)
+    end
   end
 end
 
@@ -276,8 +297,19 @@ local function selected()
   return idx and board.items[idx] or nil
 end
 
+-- Arrow steps land on the next row this maki can take: a session another
+-- maki holds open is marked, and the cursor steps over it.
 local function set_sel(i)
-  board.sel_id = board.items[i] and board.items[i].id or nil
+  local from = sel_index() or i
+  local step = i
+  local dir = step >= from and 1 or -1
+  while step >= 1 and step <= #board.items and board.items[step].held do
+    step = step + dir
+  end
+  if step < 1 or step > #board.items then
+    step = from
+  end
+  board.sel_id = board.items[step] and board.items[step].id or nil
   board.confirm = nil
   render()
 end
@@ -409,7 +441,7 @@ end
 
 local function handle_key(key)
   if key == "<C-c>" then
-    close()
+    close(true)
   elseif board.rename then
     handle_rename_key(key)
   elseif key == "<Esc>" then
@@ -421,7 +453,7 @@ local function handle_key(key)
       filter_changed()
       render()
     else
-      close()
+      close(true)
     end
   elseif key == "<CR>" then
     open_selected()
@@ -456,7 +488,11 @@ local function open_picker(filter)
     border = "rounded",
     focus = true,
     footer = FILTER_KEYS,
+    -- The host runs this float on the event loop, so previewing switches the
+    -- session behind it without destroying the list.
+    sticky = true,
   })
+  local _, origin = maki.session.current()
   board = {
     win = win,
     buf = buf,
@@ -473,6 +509,8 @@ local function open_picker(filter)
     sel_id = nil,
     frame = 0,
     loading = true,
+    origin = origin,
+    last_preview = nil,
   }
   if filter then
     board.input:insert_text(filter)

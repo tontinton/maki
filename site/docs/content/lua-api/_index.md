@@ -5831,6 +5831,31 @@ local _, err = maki.session.focus(id)
 
 ---
 
+### `maki.session.preview()` {#maki-session-preview}
+
+```lua
+maki.session.preview({id})
+```
+
+Renders the session with {id} behind the open picker without opening a
+tab. A live session focuses at once; a stored one is read off the loop and
+drawn read-only, so nothing is claimed and no agent spawns until a caller
+commits with `focus`. The sessions picker calls this as the cursor moves.
+
+**Parameters:**
+
+- `{id}` (`string`) Session id, as returned by `list()` or `live()`.
+
+**Returns:** (`boolean|nil`, `string|nil`) true on success, or nil and an error.
+
+**Example:**
+
+```lua
+local _, err = maki.session.preview(id)
+```
+
+---
+
 ### `maki.session.delete()` {#maki-session-delete}
 
 ```lua
@@ -8386,6 +8411,7 @@ session, closing the tab), or right away if the session is not in any tab.
   - `needs_input` (`boolean`) whether the window means the session needs user input. Default false.
   - `stack` (`boolean`) offset the window past the other stacked windows sharing its anchor, in open order, with a one row gap. Closing one moves the rest up. Floating windows only. Default false.
   - `session` (`string`) id of the session that owns the window, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: the session of the running tool call, else the focused tab's. A `maki.async.run` task keeps the tool call's session, a `maki.async.spawn` task does not.
+  - `sticky` (`boolean`) the event loop hosts the window instead of the session's tab, so it stays up across a session switch. A picker previews other sessions behind it without the switch destroying the list. Default false.
 
 **Returns:** ([`Win`](#maki-ui-Win)) Window handle.
 
