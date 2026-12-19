@@ -913,7 +913,7 @@ mod tests {
 
         let commands = tx.shared.entries().cancel_through(esc);
 
-        let cut = stops.then(|| Command::Cancel {
+        let cut = stops.then_some(Command::Cancel {
             target: CancelTarget::Run { run },
         });
         assert_eq!(commands, Vec::from_iter(cut), "{LATE_ESC_CUT}");
