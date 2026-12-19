@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use maki_providers::{
-    CompactionMark, ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, RequestOptions, Role,
+    CompactionMark, ContentBlock, ContextGauge, EMPTY_RESPONSE_MARKER, Message, Model,
+    RequestOptions, Role, estimate_message_tokens,
 };
 use maki_storage::auth::now_millis;
 use maki_storage::frame::{LiveFacts, StoredFrame};
@@ -32,6 +33,24 @@ pub const UNAVAILABLE_RESULT: &str = "[Tool result not available]";
 pub type HistorySnapshot = maki_storage::sessions::HistorySnapshot<Message>;
 pub type SharedMessages = Arc<ArcSwap<HistorySnapshot>>;
 pub type SharedHeader = Arc<ArcSwap<SessionHeader>>;
+
+/// What `measured`, the size of a prompt carrying `messages`, leaves once
+/// they are cut back to the first `keep`. Rewind and fork both size their
+/// cut here, so the two never disagree.
+///
+/// The measure came from the provider, so it also counts the system prompt
+/// and the tool schemas, a baseline no estimate sees. Only what the cut
+/// drops comes off, or the gauge collapses until the next turn measures it
+/// again. An emptied history is a fresh session, baseline included.
+pub fn cut_size(messages: &[Message], keep: usize, measured: u32) -> u32 {
+    let baseline = measured.saturating_sub(estimate_message_tokens(messages));
+    let kept = estimate_message_tokens(&messages[..keep.min(messages.len())]);
+    if kept == 0 {
+        0
+    } else {
+        baseline.saturating_add(kept)
+    }
+}
 
 /// Who cut a turn short or stopped a task. A subagent stopped by its parent
 /// should not read that the user changed their mind, so the marker names the
@@ -431,6 +450,33 @@ impl History {
         self.rewrite(|msgs| msgs.truncate(len));
     }
 
+    /// A rewind: keeps the messages through the one named `through`, none
+    /// when `None`, and leaves `gauge` at what they measure, see
+    /// [`cut_size`]. Reported as [`AgentEvent::HistoryCut`]. `false`, with
+    /// nothing changed, when no message carries that id, as after a
+    /// compaction that landed since the cut was asked for.
+    pub fn rewind(&mut self, through: Option<&str>, gauge: &mut ContextGauge) -> bool {
+        let keep = match through {
+            None => 0,
+            Some(id) => match self
+                .as_slice()
+                .iter()
+                .position(|message| message.message_id.as_deref() == Some(id))
+            {
+                Some(last) => last + 1,
+                None => return false,
+            },
+        };
+        let context_size = cut_size(self.as_slice(), keep, gauge.size());
+        *gauge = ContextGauge::restored(context_size);
+        let cut = AgentEvent::HistoryCut {
+            keep_through: through.map(str::to_owned),
+            context_size,
+        };
+        self.rewrite_reporting(|msgs| msgs.truncate(keep), cut);
+        true
+    }
+
     /// Drops every thinking block and thought signature, the one edit that
     /// leaves later ones valid whatever moved under them. Returns how many
     /// thinking blocks went. With none, signatures stay too: no provider that
@@ -489,6 +535,15 @@ impl History {
             reports.try_send(AgentEvent::HistoryReplaced {
                 messages: self.as_slice().to_vec(),
             });
+        }
+    }
+
+    /// A rewrite a consumer follows from `report` alone, without the list.
+    fn rewrite_reporting(&mut self, f: impl FnOnce(&mut Vec<Message>), report: AgentEvent) {
+        self.snapshot.epoch = next_epoch();
+        self.change(0, f);
+        if let Some(reports) = &self.reports {
+            reports.try_send(report);
         }
     }
 
@@ -728,8 +783,10 @@ pub(crate) fn sanitize_cancelled_history(
 mod tests {
     use maki_providers::{CompactionMark, ContentBlock, Message, Role};
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
+    use crate::Envelope;
     use crate::agent::testing::assert_ends_with_cancel_marker;
 
     const FIRST: &str = "first";
@@ -740,6 +797,10 @@ mod tests {
     const LAYER_PLUGIN: &str = "condenser";
     const COMPACTION_FIELD: &str = "compaction";
     const HEAD_LEN: usize = 2;
+    const MEASURED: u32 = 50_000;
+    /// More than two short messages estimate at.
+    const SMALL_HISTORY: u32 = 100;
+    const NOT_CUT: &str = "a rewind reports its cut";
 
     fn make_tool_use_msg(ids: &[&str]) -> Message {
         Message {
@@ -762,6 +823,62 @@ mod tests {
             display_text: Some(String::new()),
             ..Default::default()
         }
+    }
+
+    fn named(id: &str) -> Message {
+        Message {
+            message_id: Some(id.into()),
+            ..Message::user(id.into())
+        }
+    }
+
+    /// Dropping a short message shaves a few tokens off the gauge, never the
+    /// baseline under it. With nothing measured the estimate is all there is.
+    #[test_case(MEASURED, MEASURED - SMALL_HISTORY ; "keeps_the_measured_baseline")]
+    #[test_case(0, 0 ; "falls_back_to_the_estimate")]
+    fn a_cut_takes_off_only_what_it_drops(measured: u32, floor: u32) {
+        let messages = [named(FIRST), named(SECOND)];
+        let size = cut_size(&messages, 1, measured);
+        assert!(
+            size > floor && size < floor + SMALL_HISTORY,
+            "context {size} left the {floor}..{} window",
+            floor + SMALL_HISTORY
+        );
+    }
+
+    /// An emptied history is a fresh session, baseline included.
+    #[test]
+    fn a_cut_to_nothing_measures_nothing() {
+        assert_eq!(cut_size(&[named(FIRST)], 0, MEASURED), 0);
+    }
+
+    /// A rewind keeps the messages through the one it names, leaves the
+    /// gauge at what they measure and reports both. A name it does not hold
+    /// changes nothing.
+    #[test]
+    fn a_rewind_reports_its_cut_and_measure() {
+        let (tx, mut reports) = unbounded_channel();
+        let mut history =
+            History::new(vec![named(FIRST), named(SECOND)]).reporting_to(EventSender::new(tx, 0));
+        let mut gauge = ContextGauge::restored(MEASURED);
+
+        assert!(!history.rewind(Some(GO), &mut gauge));
+        assert!(history.rewind(Some(FIRST), &mut gauge));
+
+        assert_eq!(history.len(), 1);
+        let Ok(Envelope {
+            event:
+                AgentEvent::HistoryCut {
+                    keep_through,
+                    context_size,
+                },
+            ..
+        }) = reports.try_recv()
+        else {
+            panic!("{NOT_CUT}");
+        };
+        assert_eq!(keep_through.as_deref(), Some(FIRST));
+        assert_eq!(context_size, gauge.size());
     }
 
     fn make_mirror() -> SharedMessages {
@@ -1245,8 +1362,8 @@ mod tests {
         assert!(!Arc::ptr_eq(&after_push.messages, &mirror.load().messages));
     }
 
-    /// After a respawn the old run's messages must be gone from the mirror
-    /// right away, not only once the new run pushes something.
+    /// Once another session takes the mirror, the old one's messages must be
+    /// gone from it right away, not only once the new run pushes something.
     #[test]
     fn with_mirror_overwrites_previous_run_snapshot_immediately() {
         let mirror = make_mirror();

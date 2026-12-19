@@ -347,8 +347,8 @@ pub struct HostFacts {
     mailbox: SessionMailbox,
     queue: Arc<dyn SteeredQueue>,
     context_size: AtomicU32,
-    /// The first run this runtime serves. The stream outlives a respawn, so
-    /// what an older runtime still reports is not this one's measure.
+    /// The first run this runtime serves. The tab's stream outlives the
+    /// runtime, so what an older one still reports is not this one's measure.
     runs_from: u64,
     /// Set once the host stops the loop.
     stopped: Mutex<Option<Stopped>>,
@@ -381,7 +381,7 @@ struct Handed {
 
 impl HostFacts {
     /// `context_size` is what the transcript the runtime starts on measures:
-    /// the stored count, or what a rewind left of it.
+    /// the stored count.
     pub fn new(
         mailbox: SessionMailbox,
         queue: Arc<dyn SteeredQueue>,
@@ -397,8 +397,9 @@ impl HostFacts {
         })
     }
 
-    /// Every transcript change the runtime makes ends a turn, a compaction or
-    /// a run, and each of those reports what the transcript measures now.
+    /// Every transcript change the runtime makes ends a turn, a compaction, a
+    /// run or a rewind, and each of those reports what the transcript
+    /// measures now.
     pub fn observe(&self, envelope: &Envelope) {
         if envelope.subagent.is_some() || envelope.run_id < self.runs_from {
             return;
@@ -410,7 +411,9 @@ impl HostFacts {
             AgentEvent::CompactionDone {
                 context_size_after, ..
             } => *context_size_after,
-            AgentEvent::Done { context_size, .. } => *context_size,
+            AgentEvent::Done { context_size, .. } | AgentEvent::HistoryCut { context_size, .. } => {
+                *context_size
+            }
             _ => return,
         };
         self.context_size.store(measured, Ordering::Relaxed);
@@ -538,8 +541,8 @@ impl SessionKeeper {
         self.host = Some(host);
     }
 
-    /// The session was replaced under its owner (a rewind, a load, a new
-    /// session), so the runtime that served it no longer speaks for it.
+    /// The session was replaced under its owner (a load, a new session), so
+    /// the runtime that served it no longer speaks for it.
     pub fn detach(&mut self) {
         self.host = None;
     }
@@ -628,6 +631,15 @@ impl SessionKeeper {
         if let Some(host) = self.host.take() {
             host.forget_handed();
         }
+        self.remove(claim, done);
+    }
+
+    /// The session stays this keeper's: the next write stores it in full.
+    fn remove(
+        &mut self,
+        claim: SessionClaim,
+        done: impl FnOnce(Result<(), SessionError>) + Send + 'static,
+    ) {
         let id = claim.id();
         if self.sent.as_ref().is_some_and(|last| last.id == id) {
             self.sent = None;
@@ -635,14 +647,14 @@ impl SessionKeeper {
         self.writer.delete(id, Some(claim), done);
     }
 
-    /// A rewind to the first prompt emptied `session`, which the picker
-    /// would still offer to resume. Only a session this keeper wrote leaves
-    /// disk for it: one it never wrote (resumed, then repaired down to
-    /// nothing) may be the only copy of its transcript, so it stays as it is.
+    /// A rewind the host made emptied `session`, which the picker would
+    /// still offer to resume. The user asked for it, so it leaves disk under
+    /// `claim` whether or not this keeper wrote it, unless a turn since
+    /// filled it again. The host keeps serving it, so a prompt after brings
+    /// it back.
     pub fn delete_if_emptied(&mut self, session: &StoredSession, claim: &SessionClaim) {
-        let written_here = self.sent.as_ref().is_some_and(|last| last.id == session.id);
-        if written_here && !session_has_content(session) {
-            self.delete(claim.clone(), |_| {});
+        if !session_has_content(session) {
+            self.remove(claim.clone(), |_| {});
         }
     }
 }
@@ -712,8 +724,8 @@ mod tests {
     const SETTLE_WAITS: &str = "settle returns only once its write landed";
     const SETTLE_LET_GO: &str = "settle must not hold the writer while it waits for the disk";
     const SETTLED_ADOPTED: &str = "an owner keeping the session must see what the host wrote";
-    const EMPTIED_DELETES_OWN: &str =
-        "a rewind to empty deletes the session only if this keeper wrote it";
+    const EMPTIED_DELETES: &str =
+        "a rewind to empty deletes the session whoever wrote it, unless it was filled again";
     const RUNS_FROM: u64 = 3;
     const CONTEXT_BEFORE: u32 = 40_000;
     const CONTEXT_AFTER: u32 = 6_000;
@@ -1229,13 +1241,17 @@ mod tests {
         assert_eq!(message_texts(&stored), [msg_text(0)], "{NOT_WIPED}");
     }
 
-    /// A rewind to the first prompt takes off disk only a session this keeper
-    /// wrote. One it never wrote stays, so a transcript resumed and repaired
-    /// down to nothing never loses its only copy.
-    #[test_case(true ; "written_by_this_keeper_is_deleted")]
-    #[test_case(false ; "never_written_by_it_stays")]
+    /// The user asked for the rewind, so an emptied session leaves disk even
+    /// if this keeper never wrote it, as one loaded and rewound before any
+    /// turn. One a later turn filled again keeps its file.
+    #[test_case(true, true ; "written_by_this_keeper_is_deleted")]
+    #[test_case(false, true ; "loaded_and_never_written_here_is_deleted")]
+    #[test_case(true, false ; "filled_again_stays")]
     #[tokio::test]
-    async fn a_rewind_to_empty_deletes_only_a_session_this_keeper_wrote(written_here: bool) {
+    async fn a_rewind_to_empty_deletes_the_session_whoever_wrote_it(
+        written_here: bool,
+        emptied: bool,
+    ) {
         let (_tmp, dir) = state_dir();
         let (session, claim) = fresh(&dir);
         let id = session.id;
@@ -1257,18 +1273,20 @@ mod tests {
         }
         writer.flush().await;
 
-        Arc::make_mut(&mut session).truncate_messages(0);
+        if emptied {
+            Arc::make_mut(&mut session).truncate_messages(0);
+        }
         keeper.delete_if_emptied(&session, &claim);
         writer.flush().await;
 
         assert_eq!(
             StoredSession::load(id, &dir).is_ok(),
-            !written_here,
-            "{EMPTIED_DELETES_OWN}"
+            !emptied,
+            "{EMPTIED_DELETES}"
         );
     }
 
-    /// The stream outlives a respawn, so a measure the old runtime still
+    /// The tab's stream outlives the runtime, so a measure the old one still
     /// reports must not land on the transcript the new one serves.
     #[test_case(RUNS_FROM, CONTEXT_AFTER ; "its_own_run_measures")]
     #[test_case(RUNS_FROM - 1, CONTEXT_RESUMED ; "an_older_runtime_does_not")]

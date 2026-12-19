@@ -190,6 +190,8 @@ impl Chat {
             AgentEvent::SubagentHistory { .. }
             | AgentEvent::HistoryAppended { .. }
             | AgentEvent::HistoryReplaced { .. }
+            | AgentEvent::HistoryCut { .. }
+            | AgentEvent::RewindMissed
             | AgentEvent::StreamClosed
             | AgentEvent::ToolSnapshot { .. }
             | AgentEvent::ToolHeaderSnapshot { .. }
@@ -367,7 +369,10 @@ impl Chat {
             AgentEvent::SubagentHistory { .. }
             | AgentEvent::HistoryAppended { .. }
             | AgentEvent::HistoryReplaced { .. }
+            | AgentEvent::HistoryCut { .. }
             | AgentEvent::StreamClosed => {}
+            // The tab hears of it from its host, see `HostUpdate::RewindSkipped`.
+            AgentEvent::RewindMissed => {}
             AgentEvent::LiveToolBuf { id, body } => {
                 self.messages_panel.register_live_buf(id, body);
             }

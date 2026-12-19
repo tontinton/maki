@@ -33,6 +33,8 @@ use maki_providers::{Message, RequestOptions, Role};
 const TOP_LEVEL_DEPTH: u8 = 1;
 const MODEL_SPEC_SEPARATOR: &str = "/";
 const LINE_SEPARATOR: char = '\n';
+const REWIND_MISSED: &str =
+    "The rewind was skipped: the history changed before it landed, so pick the point again";
 
 /// One fact the host learned, fed in the order it learned them.
 #[derive(Debug)]
@@ -448,6 +450,14 @@ impl<M: FnMut() -> String> Projection<M> {
                     messages,
                 });
             }
+            // The context it leaves is the host's to say, see the driver.
+            AgentEvent::HistoryCut { keep_through, .. } => {
+                self.stream(session).0.message = None;
+                out.push(SessionEvent::HistoryReset {
+                    keep_through: keep_through.map(MessageId),
+                    messages: Vec::new(),
+                });
+            }
             // The prompt lands as `HistoryAppended`, and the host's queue
             // says it left.
             AgentEvent::QueueItemConsumed { .. } => {}
@@ -534,6 +544,11 @@ impl<M: FnMut() -> String> Projection<M> {
             // Wakes a frontend's loop and says nothing.
             AgentEvent::Nudge => {}
             AgentEvent::Notice { text } => out.push(SessionEvent::Notice { text }),
+            // No `HistoryReset` follows, so the client that asked hears it
+            // here, see the driver.
+            AgentEvent::RewindMissed => out.push(SessionEvent::Notice {
+                text: REWIND_MISSED.into(),
+            }),
             AgentEvent::ObservationLine {
                 text,
                 detail,
@@ -883,10 +898,12 @@ fn opens_run(event: &AgentEvent, root: bool) -> bool {
         | AgentEvent::AllowedByPlugin { .. }
         | AgentEvent::HistoryAppended { .. }
         | AgentEvent::HistoryReplaced { .. }
+        | AgentEvent::HistoryCut { .. }
         // Trail a run or say nothing about one.
         | AgentEvent::QueueDrained
         | AgentEvent::Nudge
         | AgentEvent::Notice { .. }
+        | AgentEvent::RewindMissed
         | AgentEvent::SubagentHistory { .. }
         | AgentEvent::ToolSnapshot { .. }
         | AgentEvent::ToolHeaderSnapshot { .. }
@@ -1725,6 +1742,8 @@ mod tests {
     #[test_case(results(finished(CALL, TOOL, FILE_TEXT)), &[] ; "tool_results_submitted")]
     #[test_case(appended(assistant(ANSWER)), &[COMMITTED] ; "history_appended")]
     #[test_case(AgentEvent::HistoryReplaced { messages: vec![assistant(ANSWER)] }, &[HISTORY_RESET] ; "history_replaced")]
+    #[test_case(AgentEvent::HistoryCut { keep_through: None, context_size: 0 }, &[HISTORY_RESET] ; "history_cut")]
+    #[test_case(AgentEvent::RewindMissed, &[NOTICE_KIND] ; "rewind_missed")]
     #[test_case(AgentEvent::QueueItemConsumed { text: PROMPT.into(), images: Vec::new() }, &[] ; "queue_item_consumed")]
     #[test_case(AgentEvent::QueueDrained, &[] ; "queue_drained")]
     #[test_case(done(AgentDoneReason::EndTurn, 1), &[RUN_ENDED] ; "done")]

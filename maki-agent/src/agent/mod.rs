@@ -14,8 +14,8 @@ pub use display_order::{DisplayItem, display_order, observation_detail, observat
 pub use frame::{HostPrompt, RunContext, RunContextBuilder, plan_mode_update};
 pub use history::{
     Cutter, History, HistorySnapshot, SharedHeader, SharedMessages, UNAVAILABLE_RESULT,
-    USER_CANCEL_MARKER, close_dangling_tool_calls, live_header, live_history, live_snapshot,
-    publish_live_history, publish_live_session, unbind_thinking,
+    USER_CANCEL_MARKER, close_dangling_tool_calls, cut_size, live_header, live_history,
+    live_snapshot, publish_live_history, publish_live_session, unbind_thinking,
 };
 pub use hook::{
     AgentCall, AgentHook, AgentHooks, AgentSlot, CompactAnswer, CompactJob, CompactLink,

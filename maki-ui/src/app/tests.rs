@@ -61,11 +61,13 @@ use maki_lua::{
     Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
     Split, TextEdit, UiAction, WinCommand, WinEvent, WinEventTx,
 };
+use maki_protocol::{Cursor, CursorSide, MessageId};
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
-    ContentBlock, Effort, Message, Model, RequestOptions, Role, THINKING_USAGE, TaskAnswer,
-    TaskSettled, ThinkingSupport, TokenUsage,
+    ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, THINKING_USAGE,
+    TaskAnswer, TaskSettled, ThinkingSupport, TokenUsage,
 };
+use maki_server::stored_message_id;
 use maki_storage::id::MakiId;
 use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
@@ -1125,7 +1127,7 @@ fn enter_executes_new_command() {
     type_slash(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('n'))));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[0], Action::RestartAgent(h) if h.is_empty()));
+    assert!(matches!(&actions[0], Action::NewSession));
     assert!(!palette_open(&mut app));
 }
 
@@ -1201,7 +1203,7 @@ fn reset_session_clears_plan() {
     let (_tx, rx) = unbounded_channel::<BtwEvent>();
     app.btw_modal.open("q", rx);
     let actions = app.reset_session();
-    assert!(matches!(&actions[0], Action::RestartAgent(h) if h.is_empty()));
+    assert!(matches!(&actions[0], Action::NewSession));
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.state.token_usage.input, 0);
     assert_eq!(app.chats[0].context_size, 0);
@@ -2797,7 +2799,7 @@ fn rewind_leaves_a_live_plugin_task_alone() {
     plugin_event(&mut app, monitor_history(vec![]));
     plugin_event(&mut app, done());
 
-    app.rewind_to(rewind_to_second_turn());
+    rewind_confirmed(&mut app, rewind_to_second_turn());
 
     assert_eq!(app.chats.len(), 2);
     let chat = &app.chats[1];
@@ -5061,7 +5063,7 @@ const LOST_ID: &str = "toolu_lost";
 const STORED_RECEIPT_ID: &str = "toolu_stored";
 const RECEIPTS_KEPT: &str = "a checkpoint must never erase receipts it cannot read";
 
-/// What the agent hands the app, see `AgentHandles::apply_to_app`.
+/// What the agent hands the app, see `TabSession::apply_to_app`.
 pub(crate) fn hold_mailbox(app: &mut App) -> SessionMailbox {
     let mailbox = SessionMailbox::register(app.state.session.id);
     app.mailbox = Some(mailbox.clone());
@@ -5131,7 +5133,7 @@ fn restore_resumed_session_queues_lost_notices_the_meta_keeps_until_drained() {
 }
 
 #[test]
-fn apply_loaded_session_defers_queued_messages_until_respawn() {
+fn apply_loaded_session_defers_queued_messages_until_attach() {
     let mut app = test_app();
     let mut session = AppSession::new("test-model", "/tmp/test");
     session.meta.queued_messages = vec!["deferred".into()];
@@ -5429,7 +5431,7 @@ fn run_cmdline_executes_builtin(cmdline: &str) {
         .run_cmdline(cmdline, 0, &only(Permission::SessionWrite))
         .unwrap();
 
-    assert!(matches!(&actions[..], [Action::RestartAgent(h)] if h.is_empty()));
+    assert!(matches!(&actions[..], [Action::NewSession]));
 }
 
 #[test]
@@ -5650,7 +5652,44 @@ fn seed_rewind_session(session: &mut AppSession) {
     );
 }
 
-const RESTART_EXPECTED: &str = "a rewind must respawn the agent on the truncated history";
+const REWIND_EXPECTED: &str = "a rewind must ask the host to cut at the chosen prompt";
+const FIRST_PROMPT_ID: &str = "first-prompt";
+const RUN_LEFT_SHOWING: &str = "a rewind must stop showing the run it cut";
+const CUT_BEFORE_THE_HOST: &str = "the tab must change nothing until the host cut";
+const SKIPPED_REWIND: &str = "the history changed before the rewind landed";
+const SKIP_UNSAID: &str = "a skipped rewind must say why";
+const LATE_CUT_APPLIED: &str = "a skipped rewind must leave nothing for a later cut to apply";
+
+/// The cut a rewind asks the host for.
+fn rewind_cursor(actions: &[Action]) -> &Cursor {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Rewind(cursor) => Some(cursor),
+            _ => None,
+        })
+        .expect(REWIND_EXPECTED)
+}
+
+/// The host's name for the message at `index` of a session stored before
+/// ids were kept, as the seeded sessions here are.
+fn cursor_before(app: &App, index: usize) -> Cursor {
+    let session = &app.state.session;
+    let id = stored_message_id(session.messages(), session.id, index);
+    Cursor {
+        message: MessageId(id.expect(REWIND_EXPECTED)),
+        side: CursorSide::Before,
+    }
+}
+
+/// A rewind the host made: asked, then confirmed with what it left.
+fn rewind_confirmed(app: &mut App, entry: RewindEntry) -> Vec<Action> {
+    let emptied = entry.turn_index == 0;
+    let mut actions = app.rewind_to(entry);
+    let measured = app.state.context_size;
+    actions.extend(app.rewound(measured, emptied));
+    actions
+}
 
 fn rewind_to_second_turn() -> RewindEntry {
     rewind_to_prompt("second prompt")
@@ -5664,40 +5703,63 @@ fn rewind_to_prompt(text: &str) -> RewindEntry {
     }
 }
 
+/// The tab asks the host to cut and changes nothing until the host says it
+/// did. Then it cuts its own copy, shows what the host measured of the
+/// rest and puts the prompt back in the box.
 #[test]
 fn rewind_to_middle_truncates_and_populates_input() {
     let mut app = build_rewind_app();
+    app.state.context_size = MEASURED_CONTEXT;
     let old_run_id = app.run_id;
+    let expected = cursor_before(&app, 2);
+
     let actions = app.rewind_to(rewind_to_second_turn());
+    assert_eq!(*rewind_cursor(&actions), expected);
+    assert_eq!(
+        app.state.session.messages().len(),
+        5,
+        "{CUT_BEFORE_THE_HOST}"
+    );
+    assert_eq!(app.run_id, old_run_id, "{CUT_BEFORE_THE_HOST}");
+
+    app.rewound(SMALL_HISTORY, false);
 
     assert_eq!(app.state.session.messages().len(), 2);
     assert!(app.state.session.tool_outputs().contains_key("tool-1"));
     assert_eq!(app.input_box.buffer.value(), "second prompt");
-    assert_eq!(app.run_id, old_run_id);
-
-    let Action::RestartAgent(ref history) = actions[0] else {
-        panic!("{RESTART_EXPECTED}");
-    };
-    assert_eq!(history.len(), 2);
+    assert_eq!(app.run_id, old_run_id + 1, "{RUN_LEFT_SHOWING}");
+    assert_eq!(app.state.context_size, SMALL_HISTORY);
+    assert_eq!(app.chats[0].context_size, SMALL_HISTORY);
 }
 
-/// Dropping two short messages may shave a few tokens off the gauge, never the
-/// baseline underneath it. A session that never ran a turn has no baseline, so
-/// there the rough estimate is all we get.
-#[test_case(MEASURED_CONTEXT, MEASURED_CONTEXT - SMALL_HISTORY ; "keeps_measured_baseline")]
-#[test_case(0,                0                                ; "falls_back_to_estimate")]
-fn rewind_recomputes_context_size(measured: u32, floor: u32) {
+/// A rewind the host refused, or the agent skipped once the history moved
+/// under it, cuts nothing: the tab only says why, and a cut that comes
+/// later is not this one.
+#[test]
+fn a_skipped_rewind_leaves_the_tab_as_it_was() {
     let mut app = build_rewind_app();
-    app.state.context_size = measured;
-    app.rewind_to(rewind_to_second_turn());
+    app.state.context_size = MEASURED_CONTEXT;
+    let old_run_id = app.run_id;
 
-    let size = app.state.context_size;
+    app.rewind_to(rewind_to_second_turn());
+    app.rewind_skipped(SKIPPED_REWIND.into());
+    assert!(app.rewound(SMALL_HISTORY, false).is_empty());
+
+    assert_eq!(app.state.session.messages().len(), 5, "{LATE_CUT_APPLIED}");
     assert!(
-        size > floor && size < floor + SMALL_HISTORY,
-        "context {size} left the {floor}..{} window",
-        floor + SMALL_HISTORY
+        app.input_box.buffer.value().is_empty(),
+        "{LATE_CUT_APPLIED}"
     );
-    assert_eq!(app.chats[0].context_size, size);
+    assert_eq!(app.run_id, old_run_id, "{LATE_CUT_APPLIED}");
+    assert_eq!(
+        app.state.context_size, MEASURED_CONTEXT,
+        "{LATE_CUT_APPLIED}"
+    );
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(SKIPPED_REWIND),
+        "{SKIP_UNSAID}"
+    );
 }
 
 /// Left at the pre-compaction value, a session compacted just before exit
@@ -5741,7 +5803,6 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
 #[test]
 fn rewind_to_first_turn_clears_everything() {
     let mut app = build_rewind_app();
-    app.state.context_size = MEASURED_CONTEXT;
     app.state.token_usage.input = 500;
     app.state.token_usage.output = 200;
     let entry = RewindEntry {
@@ -5749,15 +5810,14 @@ fn rewind_to_first_turn_clears_everything() {
         prompt_preview: "1: first".into(),
         prompt_text: "first prompt".into(),
     };
-    let actions = app.rewind_to(entry);
+    let expected = cursor_before(&app, 0);
+    let actions = rewind_confirmed(&mut app, entry);
 
     assert!(app.state.session.messages().is_empty());
     assert!(!app.state.session.tool_outputs().contains_key("tool-1"));
     assert_eq!(app.state.token_usage.input, 500);
     assert_eq!(app.state.token_usage.output, 200);
-    assert_eq!(app.state.context_size, 0);
-    assert_eq!(app.chats[0].context_size, 0);
-    assert!(matches!(&actions[0], Action::RestartAgent(_)));
+    assert_eq!(*rewind_cursor(&actions), expected);
 }
 
 #[test_case(Duration::ZERO,          true  ; "keeps_fresh_error")]
@@ -6721,9 +6781,7 @@ fn plan_form_menu_options(
     assert_eq!(app.state.mode, expected_mode);
     assert_eq!(app.state.plan, PlanState::None);
     assert_eq!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::RestartAgent(h) if h.is_empty())),
+        actions.iter().any(|a| matches!(a, Action::NewSession)),
         has_new_session
     );
     assert_eq!(
@@ -9107,7 +9165,7 @@ fn with_mcp_prompt(app: &mut App) {
 fn enter_on_a_rewound_turn(text: &str) -> Result<(), String> {
     let mut app = build_rewind_app();
     with_mcp_prompt(&mut app);
-    app.rewind_to(rewind_to_prompt(&format!("\n\n{text}")));
+    rewind_confirmed(&mut app, rewind_to_prompt(&format!("\n\n{text}")));
     let entered = press_enter(&mut app);
     assert!(!app.permissions.is_yolo());
     entered
@@ -9116,7 +9174,7 @@ fn enter_on_a_rewound_turn(text: &str) -> Result<(), String> {
 #[test]
 fn a_rewound_message_is_the_users() {
     let mut app = build_rewind_app();
-    app.rewind_to(rewind_to_prompt(PLAIN_LINE));
+    rewind_confirmed(&mut app, rewind_to_prompt(PLAIN_LINE));
     assert!(app.input_box.buffer.writers().is_empty());
 }
 
@@ -9971,7 +10029,7 @@ fn the_command_palette_outranks_the_keys_a_popup_claimed() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(
-        matches!(&actions[0], Action::RestartAgent(h) if h.is_empty()),
+        matches!(&actions[0], Action::NewSession),
         "Enter ran the command the user was typing"
     );
     assert!(!took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
@@ -11934,18 +11992,18 @@ fn reset_session_stamps_the_new_main_chat_with_the_new_session() {
     assert_eq!(item.session_id.map(|s| s.id()), Some(app.state.session.id));
 }
 
-/// In the window between a rewind and the agent respawn, syncing from the
-/// mirror would bring back the messages that were just dropped.
+/// The tab keeps the mirror through a rewind, so what reaches disk is the
+/// cut the host made in it. Until the host confirms, a checkpoint keeps the
+/// tab's own copy, which still holds the tool state of what is cut.
 #[test]
-fn checkpoint_after_rewind_persists_the_truncated_history() {
+fn the_hosts_cut_reaches_disk_through_the_mirror() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
-    let _live = attach_live_history(
-        &mut app,
-        vec![
-            Message::user("first prompt".into()),
-            Message::user("second prompt".into()),
-        ],
-    );
+    let first = Message {
+        message_id: Some(FIRST_PROMPT_ID.into()),
+        ..Message::user("first prompt".into())
+    };
+    let mut live =
+        attach_live_history(&mut app, vec![first, Message::user("second prompt".into())]);
     app.checkpoint();
 
     let entry = RewindEntry {
@@ -11954,6 +12012,14 @@ fn checkpoint_after_rewind_persists_the_truncated_history() {
         prompt_text: "second prompt".into(),
     };
     app.rewind_to(entry);
+    assert!(live.rewind(Some(FIRST_PROMPT_ID), &mut ContextGauge::default()));
+    app.checkpoint();
+    assert_eq!(
+        app.state.session.messages().len(),
+        2,
+        "{CUT_BEFORE_THE_HOST}"
+    );
+    app.rewound(app.state.context_size, false);
     app.checkpoint();
 
     let id = app.state.session.id;
@@ -12093,17 +12159,11 @@ fn fork_to_prompt_keeps_only_the_pending_receipts_it_still_holds() {
     );
 }
 
-const ONE_RESTART: &str = "the gesture must hand the loop exactly one restart";
-const RESTART_MATCHES_SESSION: &str =
-    "the respawned agent must run on the history the session now holds";
-const MIRROR_SURVIVED: &str = "a history the agent did not produce must drop the mirror with it";
-
-fn restart_history(actions: Vec<Action>) -> Vec<Message> {
-    let Ok([Action::RestartAgent(history)]) = <[Action; 1]>::try_from(actions) else {
-        panic!("{ONE_RESTART}");
-    };
-    history
-}
+const ONE_NEW_SESSION: &str = "`/new` must hand the loop exactly one new session";
+const ATTACHED_MATCHES_SESSION: &str =
+    "the attached session must run on the history the tab now holds";
+const MIRROR_SURVIVED: &str = "a session the host does not serve must drop the mirror with it";
+const MIRROR_DROPPED: &str = "a rewind is the served session's own, so its mirror stays";
 
 /// A tab mid-conversation with the agent's mirror attached, the only state in
 /// which these gestures have anything to leak.
@@ -12121,15 +12181,10 @@ fn live_conversation(app: &mut App) -> maki_agent::History {
 }
 
 fn reset_gesture(app: &mut App) -> Vec<Message> {
-    restart_history(app.reset_session())
-}
-
-fn rewind_gesture(app: &mut App) -> Vec<Message> {
-    restart_history(app.rewind_to(RewindEntry {
-        turn_index: 1,
-        prompt_preview: LIVE_AGENT_TEXT.into(),
-        prompt_text: LIVE_AGENT_TEXT.into(),
-    }))
+    let Ok([Action::NewSession]) = <[Action; 1]>::try_from(app.reset_session()) else {
+        panic!("{ONE_NEW_SESSION}");
+    };
+    app.state.session.messages().to_vec()
 }
 
 fn load_gesture(app: &mut App) -> Vec<Message> {
@@ -12138,16 +12193,14 @@ fn load_gesture(app: &mut App) -> Vec<Message> {
     app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model())
 }
 
-/// The three gestures that hand the agent a history it did not produce. Each
-/// restarts it on whatever the session holds right then, so the payload is the
-/// whole contract. Get it wrong and `/new` respawns the agent on the talk the
-/// user just walked away from, or a rewind brings back the messages it dropped.
-/// The mirror has to go in the same breath, or the next checkpoint hands the
-/// agent's stale copy back and writes it to disk.
-#[test_case(reset_gesture,  0, None                       ; "reset")]
-#[test_case(rewind_gesture, 1, Some(LIVE_AGENT_TEXT)      ; "rewind")]
-#[test_case(load_gesture,   1, Some(STORED_SESSION_TEXT)  ; "load")]
-fn restarting_the_agent_installs_a_local_history(
+/// The two gestures that swap in a session the host does not serve yet.
+/// Each attaches it on whatever the tab holds right then, so the payload is
+/// the whole contract. Get it wrong and `/new` runs on the talk the user just
+/// walked away from. The mirror has to go in the same breath, or the next
+/// checkpoint hands the old session's copy back and writes it to disk.
+#[test_case(reset_gesture, 0, None                      ; "reset")]
+#[test_case(load_gesture,  1, Some(STORED_SESSION_TEXT) ; "load")]
+fn swapping_a_session_in_installs_a_local_history(
     gesture: fn(&mut App) -> Vec<Message>,
     kept: usize,
     first_prompt: Option<&str>,
@@ -12162,7 +12215,7 @@ fn restarting_the_agent_installs_a_local_history(
     assert_eq!(
         serde_json::to_value(&history).unwrap(),
         serde_json::to_value(app.state.session.messages()).unwrap(),
-        "{RESTART_MATCHES_SESSION}"
+        "{ATTACHED_MATCHES_SESSION}"
     );
     assert_eq!(history.len(), kept);
     assert!(
@@ -12170,6 +12223,30 @@ fn restarting_the_agent_installs_a_local_history(
         "the gesture dropped nothing, so this proves nothing"
     );
     assert_eq!(history.first().and_then(|m| m.user_text()), first_prompt);
+}
+
+/// The host serves the session a rewind cuts, so the tab keeps reading its
+/// mirror, which shows the cut once the host made it, and asks for the cut
+/// by the host's name for the prompt.
+#[test]
+fn a_rewind_asks_the_host_to_cut_the_session_it_serves() {
+    let (_tmp, _dir, _writer, mut app) = tempdir_app();
+    let _live = live_conversation(&mut app);
+    let before = app.state.session.messages().len();
+
+    let actions = app.rewind_to(RewindEntry {
+        turn_index: 1,
+        prompt_preview: LIVE_AGENT_TEXT.into(),
+        prompt_text: LIVE_AGENT_TEXT.into(),
+    });
+
+    assert!(app.shared_history.is_some(), "{MIRROR_DROPPED}");
+    assert_eq!(*rewind_cursor(&actions), cursor_before(&app, 1));
+    assert_eq!(
+        app.state.session.messages().len(),
+        before,
+        "{CUT_BEFORE_THE_HOST}"
+    );
 }
 
 const RELOAD_ENDS_NOTHING: &str =
@@ -12207,7 +12284,7 @@ fn loading_ends_the_previous_session_only_when_the_id_changes(same: bool) {
 const LOADED_MODEL_IGNORED: &str =
     "a load runs on the model the caller resolved, and records it on the session";
 
-/// Two traps in one switch. `install_local_history` has to drop the mirror
+/// Two traps in one switch. `drop_live_history` has to drop the mirror
 /// handle, or the old agent's messages land under the freshly loaded id. And
 /// `revision` is `#[serde(skip)]`, so the loaded session starts back at zero and
 /// can collide with the revision already sent for the one it replaced, which
@@ -12339,10 +12416,12 @@ fn a_draft_in_plan_mode_is_not_saved_without_a_message() {
     assert!(AppSession::list_all(&dir).unwrap().is_empty());
 }
 
+/// The file goes once the host cut the session to nothing and every client
+/// heard of it.
 #[test]
 fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
-    let _live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
+    let mut live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
     app.checkpoint();
     let id = app.state.session.id;
 
@@ -12351,7 +12430,8 @@ fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
         prompt_preview: LIVE_AGENT_TEXT.into(),
         prompt_text: LIVE_AGENT_TEXT.into(),
     });
-    app.checkpoint();
+    assert!(live.rewind(None, &mut ContextGauge::default()));
+    app.rewound(0, true);
 
     drain_writer(app, writer);
     assert!(AppSession::load(id, &dir).is_err());
@@ -12862,11 +12942,14 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
     mailbox.track(RECEIPT_TURN_ID);
     end_turn(&mut app);
 
-    let actions = app.rewind_to(RewindEntry {
-        turn_index,
-        prompt_preview: String::new(),
-        prompt_text: String::new(),
-    });
+    let actions = rewind_confirmed(
+        &mut app,
+        RewindEntry {
+            turn_index,
+            prompt_preview: String::new(),
+            prompt_text: String::new(),
+        },
+    );
 
     let cancelled = actions.iter().any(|action| {
         matches!(action, Action::CancelPluginTask { id, plugin }
@@ -12876,7 +12959,7 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
         cancelled, stops,
         "the stop names the task's plugin, its tab is gone by then"
     );
-    assert!(matches!(actions.last(), Some(Action::RestartAgent(_))));
+    assert!(matches!(actions.first(), Some(Action::Rewind(_))));
     assert_eq!(app.chat_of_task(RECEIPT_TURN_ID).is_ok(), !stops);
     assert_eq!(
         app.chats[MAIN_CHAT].has_background_badge(RECEIPT_TURN_ID),
@@ -12915,7 +12998,7 @@ fn rewind_keeps_a_stopped_task_whose_receipt_stays(subagent: bool) {
     move_receipt_turn_call(&mut app, subagent);
     app.stop_task(RECEIPT_TURN_ID).unwrap();
 
-    app.rewind_to(rewind_to_second_turn());
+    rewind_confirmed(&mut app, rewind_to_second_turn());
 
     let idx = app
         .chat_of_task(RECEIPT_TURN_ID)

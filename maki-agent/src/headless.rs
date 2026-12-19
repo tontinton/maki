@@ -232,20 +232,29 @@ enum Next {
     Requested(CompactRequest),
 }
 
-impl Next {
+/// What the session does next: a run, or a rewind between two runs.
+enum Step {
+    Run(Next),
+    Rewind(Option<String>),
+}
+
+impl Step {
     fn asked(id: InputId, input: SessionInput) -> Self {
-        match input {
-            SessionInput::Prompt(input) => Self::Prompt(id, input),
-            SessionInput::Batch(batch) => Self::Batch(id, batch),
+        Self::Run(match input {
+            SessionInput::Prompt(input) => Next::Prompt(id, input),
+            SessionInput::Batch(batch) => Next::Batch(id, batch),
             SessionInput::Compact(guidance) => {
-                Self::Compact(id, CompactTrigger::Manual(guidance), None)
+                Next::Compact(id, CompactTrigger::Manual(guidance), None)
             }
             SessionInput::Compaction { trigger, workflow } => {
-                Self::Compact(id, trigger, Some(workflow))
+                Next::Compact(id, trigger, Some(workflow))
             }
-        }
+            SessionInput::Rewind { through } => return Self::Rewind(through),
+        })
     }
+}
 
+impl Next {
     /// The host input whose cancel ends this run. A plugin's request the
     /// host queued answers nobody, yet a cancel covering it still ends it.
     fn input(&self) -> Option<InputId> {
@@ -337,7 +346,7 @@ impl Inputs {
     ///
     /// The stop wins over an input that is ready in the same poll, so a
     /// stopped session never takes notices it would not deliver.
-    async fn next(&mut self) -> Option<Next> {
+    async fn next(&mut self) -> Option<Step> {
         let stop = self.stop.clone();
         let next = async {
             let Some(keep_alive) = self.keep_alive.as_mut() else {
@@ -345,24 +354,27 @@ impl Inputs {
                     .host
                     .recv()
                     .await
-                    .map(|(id, asked)| Next::asked(id, asked));
+                    .map(|(id, asked)| Step::asked(id, asked));
             };
             let asked = tokio::select! {
                 biased;
-                asked = self.host.recv() => asked.map(|(id, asked)| Next::asked(id, asked)),
-                request = keep_alive.mailbox.next_compact() => Some(Next::Requested(request)),
+                asked = self.host.recv() => asked.map(|(id, asked)| Step::asked(id, asked)),
+                request = keep_alive.mailbox.next_compact() => {
+                    Some(Step::Run(Next::Requested(request)))
+                }
             };
             if asked.is_some() {
                 return asked;
             }
             keep_alive.follow_mode_switches();
-            match keep_alive.next_input().await {
+            let next = match keep_alive.next_input().await {
                 Some(woken) => Some(Next::Woken(woken)),
                 None => keep_alive
                     .mailbox
                     .take_compact_or_close()
                     .map(Next::Requested),
-            }
+            };
+            next.map(Step::Run)
         };
         let next = tokio::select! {
             biased;
@@ -667,8 +679,8 @@ impl SessionStop {
         )
     }
 
-    /// [`Self::under`] for a session whose mailbox outlives it: a frontend
-    /// respawns under the same id, so the next session takes it on.
+    /// [`Self::under`] for a session whose mailbox outlives it: the next
+    /// session a frontend attaches under the same id takes it on.
     pub fn sharing_mailbox(parent: &CancelToken) -> (Self, CancelToken) {
         let (trigger, token) = parent.child();
         (
@@ -711,6 +723,12 @@ pub enum SessionInput {
     Compaction {
         trigger: CompactTrigger,
         workflow: bool,
+    },
+    /// Cuts the history back through the message whose id is `through`, to
+    /// none when `None`, once every input sent before it ran. It opens no
+    /// run. Send it with [`InputSender::rewind`].
+    Rewind {
+        through: Option<String>,
     },
 }
 
@@ -844,6 +862,14 @@ impl InputSender {
         let tx = self.tx.as_ref().ok_or(SessionClosed)?;
         self.issued.fetch_max(id, Ordering::SeqCst);
         tx.send((id, input.into())).map_err(|_| SessionClosed)
+    }
+
+    /// See [`SessionInput::Rewind`]. It answers no run, so it takes no id
+    /// of its own, and a host waiting on its runs never waits on it.
+    pub fn rewind(&self, through: Option<String>) -> Result<(), SessionClosed> {
+        let tx = self.tx.as_ref().ok_or(SessionClosed)?;
+        tx.send((self.last_sent(), SessionInput::Rewind { through }))
+            .map_err(|_| SessionClosed)
     }
 
     /// Ends the input as dropping the sender does, for a holder that keeps
@@ -1187,7 +1213,7 @@ pub struct AttachedParams {
     pub gauge: ContextGauge,
     /// The frontend's stream, which outlives the session: a call moved to
     /// the background and a subagent a plugin adopted outlive their run, and
-    /// a respawn too, so what they say must never hang off one session.
+    /// their session too, so what they say must never hang off one session.
     pub events: UnboundedSender<Envelope>,
     /// Where the session's asks are answered: the frontend still answers
     /// some itself, so it hands both ends in.
@@ -1201,7 +1227,7 @@ pub struct AttachedParams {
     /// there came before.
     pub runs_from: InputId,
     /// Ends the session, never a mere cancel. The session never closes the
-    /// mailbox: a respawn under the same id shares it.
+    /// mailbox: a session attached under the same id shares it.
     pub stop: CancelToken,
 }
 
@@ -1225,7 +1251,7 @@ impl Drop for LastWord {
 /// The session runs on the frontend's mailbox and stream, and every run is
 /// named by its input's id, which the host takes from the frontend. Its seed
 /// is published before this returns. It connects its own model before it
-/// takes any input, so a session the frontend respawns after a login runs
+/// takes any input, so a session the frontend attaches after a login runs
 /// on the new credentials. A model it cannot reach still brings it up, so
 /// the frontend keeps its tab: a notice and each run then say why.
 ///
@@ -1349,7 +1375,9 @@ pub fn spawn_attached(
         context.reload_instructions(Some(&*seed)).await;
         let track = Driver {
             session_id,
-            base_tx: EventSender::new(events, 0),
+            // What it says between runs is this session's, and its
+            // frontend routes by run id.
+            base_tx: EventSender::new(events, runs_from),
             inputs: Inputs {
                 host: input_rx,
                 keep_alive: None,
@@ -1639,6 +1667,14 @@ impl Keeper {
             Self::Mirrored(_) => None,
         }
     }
+
+    /// See [`History::rewind`]. A stored transcript is kept at once.
+    fn rewind(&mut self, through: Option<&str>) -> bool {
+        match self {
+            Self::Stored(track) => track.rewind(through),
+            Self::Mirrored(transcript) => transcript.history.rewind(through, &mut transcript.gauge),
+        }
+    }
 }
 
 impl MirroredTranscript {
@@ -1816,7 +1852,16 @@ struct Driver {
 
 impl Driver {
     async fn run(mut self) -> Option<SessionTrack> {
-        while let Some(mut next) = self.inputs.next().await {
+        while let Some(step) = self.inputs.next().await {
+            let mut next = match step {
+                Step::Run(next) => next,
+                Step::Rewind(through) => {
+                    if !self.keeper.rewind(through.as_deref()) {
+                        let _ = self.base_tx.send(AgentEvent::RewindMissed);
+                    }
+                    continue;
+                }
+            };
             let event_tx = self.base_tx.with_run_id(self.run_ids.next(&next));
             let run = RunScope::open(event_tx.clone(), next.origin());
             next.announce(&event_tx);
@@ -2222,6 +2267,10 @@ mod tests {
     const EMPTY_COMPACT_ENDS: &str = "an empty transcript must end its compaction with no request";
     const PROMPT_AFTER_COMPACT: &str = "the prompt after a compaction must run as its own turn";
     const COMPACT_HAS_NO_INPUT: &str = "a compaction carries no agent input";
+    const REWIND_OPENS_NO_RUN: &str = "a rewind is no run";
+    const REWIND_THROUGH: &str = "m-kept";
+    const REWIND_OUT_OF_ORDER: &str = "a rewind must take its place among the inputs sent";
+    const REWIND_NOT_MISSED: &str = "a rewind to a message the history lacks must report the miss";
     const BATCH_FIRST: &str = "also run clippy";
     const BATCH_SECOND: &str = "skip the docs";
     const BATCH_THIRD: &str = "then report back";
@@ -2984,12 +3033,16 @@ mod tests {
         let mailbox = SessionMailbox::register(id);
         let (mut inputs, prompt_tx, _mode_tx) =
             inputs_for(&mailbox, BackgroundMode::Blocking, CancelToken::none());
-        let requested = |next: Option<Next>| matches!(next, Some(Next::Requested(_)));
+        let requested =
+            |next: Option<Step>| matches!(next.map(Step::into_run), Some(Next::Requested(_)));
 
         prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
         SessionMailbox::request_compact(id, None).unwrap();
         assert!(
-            matches!(inputs.next().await, Some(Next::Prompt(..))),
+            matches!(
+                inputs.next().await.map(Step::into_run),
+                Some(Next::Prompt(..))
+            ),
             "{PROMPT_ARRIVES}"
         );
         assert!(requested(inputs.next().await), "{IDLE_REQUEST_COMPACTS}");
@@ -2998,6 +3051,56 @@ mod tests {
         drop(prompt_tx);
         assert!(requested(inputs.next().await), "{REQUEST_OUTLIVES_INPUT}");
         assert!(inputs.next().await.is_none(), "{ENDS_WHEN_IDLE}");
+    }
+
+    /// A rewind comes after every input sent before it and ahead of any
+    /// sent after, and opens no run of its own.
+    #[tokio::test]
+    async fn a_rewind_takes_its_place_among_the_inputs() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        let (mut inputs, prompt_tx, _mode_tx) =
+            inputs_for(&mailbox, BackgroundMode::Blocking, CancelToken::none());
+        let prompted =
+            |step: Option<Step>| matches!(step.map(Step::into_run), Some(Next::Prompt(..)));
+
+        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        prompt_tx.rewind(Some(REWIND_THROUGH.into())).unwrap();
+        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        drop(prompt_tx);
+
+        assert!(prompted(inputs.next().await), "{PROMPT_ARRIVES}");
+        let rewound = inputs.next().await;
+        assert!(
+            matches!(&rewound, Some(Step::Rewind(Some(through))) if through == REWIND_THROUGH),
+            "{REWIND_OUT_OF_ORDER}"
+        );
+        assert!(prompted(inputs.next().await), "{REWIND_OUT_OF_ORDER}");
+        assert!(inputs.next().await.is_none(), "{ENDS_WHEN_IDLE}");
+    }
+
+    /// The host tells the client that asked, since no `HistoryReset` will.
+    #[tokio::test]
+    async fn a_rewind_to_a_message_the_history_lacks_reports_the_miss() {
+        plugin::begin_load();
+        let _listed = register_refusing(REFUSING_SLUG);
+        plugin::commit_load();
+
+        let tmp = TempDir::new().unwrap();
+        let (handle, mut events) =
+            spawn_listing_session(&tmp, plugin_model(REFUSING_SLUG), BackgroundMode::Blocking)
+                .await;
+
+        handle.input_tx.rewind(Some(REWIND_THROUGH.into())).unwrap();
+        drop(handle.input_tx);
+
+        let mut missed = false;
+        while let Some(envelope) = timeout(RELAY_WAIT, events.next())
+            .await
+            .expect(STREAM_CLOSES)
+        {
+            missed |= matches!(envelope.event, AgentEvent::RewindMissed);
+        }
+        assert!(missed, "{REWIND_NOT_MISSED}");
     }
 
     /// Each prompt leaves its message in the transcript, so each compaction
@@ -3431,6 +3534,15 @@ mod tests {
         (inputs, prompt_tx, mode_tx)
     }
 
+    impl Step {
+        fn into_run(self) -> Next {
+            match self {
+                Self::Run(next) => next,
+                Self::Rewind(_) => panic!("{REWIND_OPENS_NO_RUN}"),
+            }
+        }
+    }
+
     impl Next {
         fn into_input(self) -> AgentInput {
             match self {
@@ -3456,7 +3568,7 @@ mod tests {
         mailbox.track(TASK_ID);
 
         prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
-        let prompt = inputs.next().await.expect(PROMPT_ARRIVES);
+        let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_run();
         assert!(
             !prompt.survives_failed_switch(),
             "{PROMPT_ANSWERED_BY_ERROR}"
@@ -3470,7 +3582,7 @@ mod tests {
         );
 
         drop(prompt_tx);
-        let woken = inputs.next().await.expect(WAKES_AFTER_INPUT_END);
+        let woken = inputs.next().await.expect(WAKES_AFTER_INPUT_END).into_run();
         assert!(woken.survives_failed_switch(), "{WOKEN_NOTICES_KEPT}");
         let woken = woken.into_input();
         assert_eq!(woken.preamble.len(), 1);
@@ -3492,7 +3604,12 @@ mod tests {
 
         let woken = async {
             prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
-            let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
+            let prompt = inputs
+                .next()
+                .await
+                .expect(PROMPT_ARRIVES)
+                .into_run()
+                .into_input();
             adopt_chat_settings(seed.as_deref(), &prompt);
             inputs.follow(&prompt);
 
@@ -3503,6 +3620,7 @@ mod tests {
                 .next()
                 .await
                 .expect(WAKES_AFTER_INPUT_END)
+                .into_run()
                 .into_input()
         }
         .await;
@@ -3531,7 +3649,12 @@ mod tests {
 
         prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
         drop(prompt_tx);
-        let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
+        let prompt = inputs
+            .next()
+            .await
+            .expect(PROMPT_ARRIVES)
+            .into_run()
+            .into_input();
         inputs.follow(&prompt);
         inputs.fail();
 

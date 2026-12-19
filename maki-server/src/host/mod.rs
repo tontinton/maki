@@ -13,9 +13,10 @@ mod log;
 mod tap;
 mod ui;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -25,7 +26,8 @@ use maki_agent::headless::{Connector, SessionSetup, batch_key};
 use maki_agent::session::{Resumed, StoredSession};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{
-    AgentInput, AgentMode, CompactTrigger, InputId, SessionDefaults, SessionEndReason,
+    AgentInput, AgentMode, CompactTrigger, History, InputId, SessionDefaults, SessionEndReason,
+    cut_size,
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
@@ -68,6 +70,7 @@ const FEATURE_VERSION: u32 = 1;
 /// What this host does beyond what every host does.
 const FEATURES: &[&str] = &[
     feature::FORK,
+    feature::REWIND,
     feature::COMPACT,
     feature::SET_DRAFT,
     feature::CONFIG_MODEL,
@@ -571,6 +574,8 @@ enum Request {
 /// id, and the model it runs on.
 struct Transcript {
     messages: Vec<Message>,
+    /// What the last request measured, the context the clients see.
+    context_size: u32,
     model: String,
     /// The live session's own copy, see [`SessionRuntime::kept`].
     kept: Option<Arc<StoredSession>>,
@@ -826,7 +831,7 @@ impl LocalHost {
         };
         let mode = runnable_mode(config.mode)?;
         let session = SessionId(resumed.id.to_string());
-        name_stored(&mut resumed.history, resumed.id.id());
+        resumed.history = opened_history(mem::take(&mut resumed.history), resumed.id.id());
         let stored = resumed.session.as_ref();
         let title = stored.map(|stored| stored.title.clone());
         let history_cwd = stored
@@ -1215,7 +1220,7 @@ fn fork_stored(
     storage: &StateDir,
 ) -> Result<(StoredSession, SessionClaim, PathBuf), ApiError> {
     let source_id = session_ref(source)?.id();
-    let (base, mut messages, ran_in) = match live {
+    let (base, mut messages, ran_in, measured) = match live {
         Some((transcript, ran_in)) => {
             let base = match transcript.kept {
                 Some(kept) => Arc::unwrap_or_clone(kept),
@@ -1227,7 +1232,9 @@ fn fork_stored(
                     Err(e) => return Err(storage_error(source, &e)),
                 },
             };
-            (base, transcript.messages, ran_in)
+            // The copy may be behind the history, so the live measure is
+            // the one that covers it.
+            (base, transcript.messages, ran_in, transcript.context_size)
         }
         None => {
             let mut stored = StoredSession::read_only(source_id, storage)
@@ -1235,23 +1242,34 @@ fn fork_stored(
             let mut messages = stored.drain_messages();
             name_stored(&mut messages, source_id);
             let ran_in = PathBuf::from(&stored.cwd);
-            (stored, messages, ran_in)
+            let measured = stored.meta.context_size;
+            (stored, messages, ran_in, measured)
         }
     };
-    messages.truncate(cut_at(&messages, at)?);
+    let keep = cut_at(&messages, at, |message| message)?;
+    let context_size = cut_size(&messages, keep, measured);
+    messages.truncate(keep);
     let cwd = cwd.unwrap_or(ran_in);
     let mut fork = base
         .fork(claim.id(), &cwd.to_string_lossy(), storage)
         .map_err(|e| internal(&e))?;
+    // The copy seeds its gauge from this, and the source's full size on a
+    // shorter copy would compact it on its first prompt.
+    fork.meta.context_size = context_size;
     fork.replace_messages(messages);
     fork.save(&claim, storage).map_err(|e| internal(&e))?;
     Ok((fork, claim, cwd))
 }
 
-/// How many of `messages` a cut at `at` keeps. A cut never splits a tool
-/// call from its result, and `None` cuts at the latest point that holds.
-fn cut_at(messages: &[Message], at: Option<&Cursor>) -> Result<usize, ApiError> {
-    let cuttable = |keep: usize| keep == 0 || !messages[keep - 1].has_tool_calls();
+/// How many of `messages` a cut at `at` keeps, each read as `message`
+/// reads it. A cut never splits a tool call from its result, and `None`
+/// cuts at the latest point that holds.
+fn cut_at<T>(
+    messages: &[T],
+    at: Option<&Cursor>,
+    message: impl Fn(&T) -> &Message,
+) -> Result<usize, ApiError> {
+    let cuttable = |keep: usize| keep == 0 || !message(&messages[keep - 1]).has_tool_calls();
     let Some(at) = at else {
         return Ok((0..=messages.len())
             .rev()
@@ -1260,7 +1278,7 @@ fn cut_at(messages: &[Message], at: Option<&Cursor>) -> Result<usize, ApiError> 
     };
     let index = messages
         .iter()
-        .position(|message| message.message_id.as_ref() == Some(&at.message.0))
+        .position(|held| message(held).message_id.as_ref() == Some(&at.message.0))
         .ok_or_else(|| rejected(RejectCode::InvalidCursor, UNKNOWN_MESSAGE))?;
     let keep = match &at.side {
         CursorSide::Before => index,
@@ -1273,17 +1291,74 @@ fn cut_at(messages: &[Message], at: Option<&Cursor>) -> Result<usize, ApiError> 
     Ok(keep)
 }
 
-/// Names the messages a session stored before ids were kept, as
-/// `<session>-<index>`, so every reopen gives the same ids and the next save
-/// stores them. `session` is the canonical id, not how the client wrote it:
-/// a UUID and its base58 form name the same session and must give the same
-/// message ids.
-fn name_stored(messages: &mut [Message], session: MakiId) {
-    for (index, message) in messages.iter_mut().enumerate() {
-        message
-            .message_id
-            .get_or_insert_with(|| format!("{session}{STORED_ID_SEPARATOR}{index}"));
+/// The history a session opens with from `messages` as stored. They are
+/// named by [`name_stored`] before the restore repairs them, so the names
+/// follow the file and every holder of it reads them alike. What the repair
+/// adds is named fresh, so the host and the agent know every message by
+/// one id.
+pub(super) fn opened_history(mut messages: Vec<Message>, session: MakiId) -> Vec<Message> {
+    name_stored(&mut messages, session);
+    let mut restored = History::restored(messages).into_vec();
+    for message in restored.iter_mut().filter(|m| m.message_id.is_none()) {
+        message.message_id = Some(mint());
     }
+    restored
+}
+
+/// Names the messages a session stored before ids were kept, see
+/// [`stored_message_id`], so every reopen gives the same ids and the next
+/// save stores them.
+fn name_stored(messages: &mut [Message], session: MakiId) {
+    let names: Vec<Option<String>> = {
+        let taken = taken_names(messages);
+        messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                message
+                    .message_id
+                    .is_none()
+                    .then(|| unused_name(&taken, session, index))
+            })
+            .collect()
+    };
+    for (message, name) in messages.iter_mut().zip(names) {
+        if name.is_some() {
+            message.message_id = name;
+        }
+    }
+}
+
+/// The id the message at `index` of `messages` goes by: its own, or for one
+/// stored before ids were kept `<session>-<index>`, its place in the file.
+/// A name another message holds is never given twice, so a file that mixes
+/// both gets the first free `-<n>` after it instead. `session` is the
+/// canonical id, not how the client wrote it: a UUID and its base58 form
+/// name the same session and must give the same message ids.
+pub fn stored_message_id(messages: &[Message], session: MakiId, index: usize) -> Option<String> {
+    let message = messages.get(index)?;
+    Some(match &message.message_id {
+        Some(id) => id.clone(),
+        None => unused_name(&taken_names(messages), session, index),
+    })
+}
+
+fn taken_names(messages: &[Message]) -> HashSet<&str> {
+    messages
+        .iter()
+        .filter_map(|message| message.message_id.as_deref())
+        .collect()
+}
+
+fn unused_name(taken: &HashSet<&str>, session: MakiId, index: usize) -> String {
+    let base = format!("{session}{STORED_ID_SEPARATOR}{index}");
+    let mut name = base.clone();
+    let mut suffix = 0;
+    while taken.contains(name.as_str()) {
+        suffix += 1;
+        name = format!("{base}{STORED_ID_SEPARATOR}{suffix}");
+    }
+    name
 }
 
 /// Like `/model`: a spec the policy does not allow, or no provider serves
@@ -1464,6 +1539,20 @@ mod tests {
     const KEYSTROKE_WAITED: &str = "a keystroke waited on a command still resolving";
     const ANSWERED: &str = "m-answered";
     const KEPT_CONTEXT: u32 = 4321;
+    const FORK_MEASURED_ALL: &str = "a fork at a cursor kept the source's whole measure";
+    const NOT_CUT: &str = "the stream ended before the rewind's cut and its measure";
+    const FOURTH: &str = "k-4";
+    const RUN_NEVER_ENDED: &str = "the stream ended before the run did";
+    const NOT_REPAIRED: &str = "the open must close the call the file left open";
+    const NAMED_TWICE: &str = "every message must have a name of its own";
+    const NAMES_MOVED: &str = "a stored message must get the same name at every open";
+    const TAB_DISAGREES: &str = "the tab must name a stored message as the host does";
+    const CUT_UNNAMED: &str = "a rewind's reset must name the client that asked";
+    const EMPTY_NAMED: &str = "the measure of a cut to nothing must name no message";
+    const CUT_MISMEASURED: &str = "a cut that keeps the prompt must measure less than before";
+    const RUN_NOT_CUT: &str = "a rewind must cut the open run before the history";
+    const EMPTIED_KEPT: &str = "a rewind to nothing must take the session off disk";
+    const QUEUED_WRITE_DELETED: &str = "the delete took what a prompt queued behind it stored";
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
         local_host(
@@ -1909,7 +1998,8 @@ mod tests {
     #[test_case(at(CALLING, CursorSide::After), Err(RejectCode::CursorNotCuttable) ; "between_a_call_and_its_result")]
     #[test_case(at(GUARDED_CALL, CursorSide::After), Err(RejectCode::InvalidCursor) ; "a_message_never_announced")]
     fn a_cut_keeps_whole_tool_calls(at: Option<Cursor>, kept: Result<usize, RejectCode>) {
-        let cut = cut_at(&mid_call(), at.as_ref()).map_err(|refused| match refused {
+        let cut = cut_at(&mid_call(), at.as_ref(), |message| message);
+        let cut = cut.map_err(|refused| match refused {
             ApiError::Rejected { code, .. } => code,
             other => panic!("{other:?}"),
         });
@@ -1934,6 +2024,50 @@ mod tests {
         assert_eq!(once, again);
         assert_eq!(once[1].message_id.as_deref(), Some(PROMPTED));
         assert_ne!(once[0].message_id, None);
+    }
+
+    /// Attach and reopen both open a stored history through
+    /// [`opened_history`], and the tab names a message of its copy of the
+    /// file by [`stored_message_id`], so all of them agree on every stored
+    /// name. A name a message holds is never given again, and what the
+    /// repair adds is named too.
+    #[test]
+    fn every_open_path_names_a_stored_history_alike() {
+        let session = MakiId::generate();
+        let taken = format!("{session}{STORED_ID_SEPARATOR}1");
+        let calling = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                GUARDED_CALL,
+                GUARDED_CALL,
+                Value::Null,
+            )],
+            ..Message::default()
+        };
+        let stored = vec![
+            Message::user(REPLY.into()),
+            Message::user(REPLY.into()),
+            named(&taken, Message::user(REPLY.into())),
+            calling,
+        ];
+
+        let opened = opened_history(stored.clone(), session);
+        let reopened = opened_history(stored.clone(), session);
+
+        let ids: HashSet<&str> = opened
+            .iter()
+            .filter_map(|message| message.message_id.as_deref())
+            .collect();
+        assert_eq!(opened.len(), stored.len() + 1, "{NOT_REPAIRED}");
+        assert_eq!(ids.len(), opened.len(), "{NAMED_TWICE}");
+        for (index, (once, again)) in opened.iter().zip(&reopened).take(stored.len()).enumerate() {
+            assert_eq!(once.message_id, again.message_id, "{NAMES_MOVED}");
+            assert_eq!(
+                once.message_id,
+                stored_message_id(&stored, session, index),
+                "{TAB_DISAGREES}"
+            );
+        }
     }
 
     /// A session stored in `cwd` with `messages`, as written before the host
@@ -2007,7 +2141,6 @@ mod tests {
             GUARDED_CALL.into(),
             Arc::new(ToolOutput::Plain(REPLY.into())),
         );
-        kept.meta.context_size = KEPT_CONTEXT;
         let answer = Message {
             role: Role::User,
             content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)],
@@ -2017,6 +2150,7 @@ mod tests {
         messages.push(named(ANSWERED, answer));
         let live = Transcript {
             messages: messages.clone(),
+            context_size: KEPT_CONTEXT,
             model: OTHER_MODEL.into(),
             kept: Some(Arc::new(kept)),
         };
@@ -2030,6 +2164,260 @@ mod tests {
         assert_eq!(fork.messages(), messages.as_slice());
         assert!(fork.tool_outputs().contains_key(GUARDED_CALL));
         assert_eq!(fork.meta.context_size, KEPT_CONTEXT);
+    }
+
+    /// A shorter copy measures only what it kept, or its first prompt
+    /// would compact it.
+    #[test]
+    fn a_fork_at_a_cursor_measures_what_it_kept() {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let mut stored = store(&storage, state.path(), mid_call());
+        stored.meta.context_size = KEPT_CONTEXT;
+        stored
+            .save(
+                &SessionClaim::acquire(stored.id, &storage).unwrap(),
+                &storage,
+            )
+            .unwrap();
+
+        let source = SessionId(stored.id.to_string());
+        let at = at(PROMPTED, CursorSide::After);
+        let claim = SessionClaim::fresh(&storage);
+        let (fork, ..) = fork_stored(&source, None, None, at.as_ref(), claim, &storage).unwrap();
+
+        assert_eq!(fork.messages().len(), 1);
+        assert!(fork.meta.context_size < KEPT_CONTEXT, "{FORK_MEASURED_ALL}");
+    }
+
+    /// The cut the client sees ends a rewind, names the client that asked,
+    /// and the context it left follows it. One that keeps the prompt takes
+    /// off what it dropped, and one that empties the session measures, and
+    /// names, nothing.
+    #[test_case(CursorSide::Before, None ; "before_the_prompt_empties_it")]
+    #[test_case(CursorSide::After, Some(FIRST) ; "after_it_keeps_the_prompt")]
+    #[tokio::test]
+    async fn a_rewind_cuts_what_every_client_was_told(side: CursorSide, kept: Option<&str>) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(vec![Turn::Text(REPLY)], &state);
+        let (_, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        let measured = measured_run_end(&mut subscription).await;
+
+        let to = Cursor {
+            message: MessageId(FIRST.into()),
+            side,
+        };
+        send(&host, &subscription, SECOND, Command::Rewind { to }).await;
+
+        let cut = next_cut(&mut subscription).await;
+        assert_eq!(cut.keep_through, kept.map(|id| MessageId(id.into())));
+        assert_eq!(cut.by.as_ref(), Some(&subscription.id), "{CUT_UNNAMED}");
+        match kept {
+            None => {
+                assert_eq!(cut.context_size, Some(0));
+                assert_eq!(cut.usage_names, MessageId(String::new()), "{EMPTY_NAMED}");
+            }
+            Some(_) => {
+                let size = cut.context_size.unwrap_or_default();
+                assert!(
+                    size > 0 && size < measured,
+                    "{CUT_MISMEASURED}: {size} of {measured}"
+                );
+            }
+        }
+    }
+
+    /// The host cuts a run still open, whose ask then goes, and the agent
+    /// cuts once it ended.
+    #[tokio::test]
+    async fn a_rewind_cuts_an_open_run_first() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(guarded_then_reply(), &state);
+        let (_, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_ask(&mut subscription).await;
+
+        let to = Cursor {
+            message: MessageId(FIRST.into()),
+            side: CursorSide::Before,
+        };
+        send(&host, &subscription, SECOND, Command::Rewind { to }).await;
+
+        let cut = next_cut(&mut subscription).await;
+        assert!(cut.after_run_end, "{RUN_NOT_CUT}");
+        assert_eq!(cut.keep_through, None);
+    }
+
+    /// A rewind to nothing takes a stored session off disk once every
+    /// client was told of the cut, whoever wrote the file: this host after
+    /// a turn, or storage for a session loaded and rewound before any.
+    #[test_case(true ; "written_by_a_turn")]
+    #[test_case(false ; "loaded_and_rewound_at_once")]
+    #[tokio::test]
+    async fn a_rewind_to_nothing_takes_the_session_off_disk(by_turn: bool) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let host = scripted_host(vec![Turn::Text(REPLY)], &state);
+        let (session, mut subscription, first) = if by_turn {
+            let (session, mut subscription) = subscribed(&host, &cwd).await;
+            send(&host, &subscription, FIRST, prompt()).await;
+            next_run_end(&mut subscription).await;
+            (session, subscription, FIRST.to_owned())
+        } else {
+            let messages = vec![Message::user(REPLY.into())];
+            let stored = store(&storage, cwd.path(), messages.clone());
+            let session = resume(&host, &stored).await;
+            let subscription = attach(&host, &session, interactive()).await;
+            let first = stored_message_id(&messages, stored.id, 0).unwrap();
+            (session, subscription, first)
+        };
+
+        let to = Cursor {
+            message: MessageId(first),
+            side: CursorSide::Before,
+        };
+        send(&host, &subscription, SECOND, Command::Rewind { to }).await;
+        next_cut(&mut subscription).await;
+        send(&host, &subscription, THIRD, Command::EndInput).await;
+        while subscription.events.next().await.is_some() {}
+
+        let id = session_ref(&session).unwrap().id();
+        assert!(
+            StoredSession::read_only(id, &storage).is_err(),
+            "{EMPTIED_KEPT}"
+        );
+    }
+
+    /// A prompt queued behind a rewind to nothing may store the session
+    /// again before the host deletes it, and then the file stays.
+    #[tokio::test]
+    async fn a_prompt_queued_behind_a_rewind_keeps_the_file() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let host = scripted_host(vec![Turn::Text(REPLY), Turn::Text(REPLY)], &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_run_end(&mut subscription).await;
+
+        let to = Cursor {
+            message: MessageId(FIRST.into()),
+            side: CursorSide::Before,
+        };
+        send(&host, &subscription, SECOND, Command::Rewind { to }).await;
+        send(&host, &subscription, THIRD, prompt()).await;
+        send(&host, &subscription, FOURTH, Command::EndInput).await;
+        while subscription.events.next().await.is_some() {}
+
+        let id = session_ref(&session).unwrap().id();
+        let stored = StoredSession::read_only(id, &storage).expect(QUEUED_WRITE_DELETED);
+        assert_eq!(
+            stored
+                .messages()
+                .first()
+                .and_then(|m| m.message_id.as_deref()),
+            Some(THIRD),
+            "{QUEUED_WRITE_DELETED}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rewind_to_a_message_never_told_is_refused() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(Vec::new(), &state);
+        let (_, subscription) = subscribed(&host, &cwd).await;
+
+        let to = Cursor {
+            message: MessageId(GUARDED_CALL.into()),
+            side: CursorSide::Before,
+        };
+        let refused = host
+            .send(
+                &subscription.id,
+                CommandKey(FIRST.into()),
+                Command::Rewind { to },
+            )
+            .await;
+
+        assert_eq!(
+            refused,
+            Err(rejected(RejectCode::InvalidCursor, UNKNOWN_MESSAGE))
+        );
+    }
+
+    async fn resume(host: &LocalHost, stored: &StoredSession) -> SessionId {
+        host.open(OpenSession::Resume {
+            id: SessionId(stored.id.to_string()),
+            cwd: None,
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .id
+    }
+
+    /// The context the last root `Usage` of the run measured, at its end.
+    async fn measured_run_end(subscription: &mut Subscription) -> u32 {
+        let mut measured = 0;
+        while let Some(event) = subscription.events.next().await {
+            match event.event {
+                SessionEvent::Usage { context_size, .. } if event.origin.is_none() => {
+                    measured = context_size.unwrap_or_default();
+                }
+                SessionEvent::RunEnded { .. } if event.origin.is_none() => return measured,
+                _ => {}
+            }
+        }
+        panic!("{RUN_NEVER_ENDED}");
+    }
+
+    /// What a client sees of a rewind: the reset and the `Usage` after it.
+    struct Cut {
+        keep_through: Option<MessageId>,
+        /// Who the reset names as its cause.
+        by: Option<SubscriptionId>,
+        usage_names: MessageId,
+        context_size: Option<u32>,
+        /// A root run ended before the reset.
+        after_run_end: bool,
+    }
+
+    async fn next_cut(subscription: &mut Subscription) -> Cut {
+        let mut after_run_end = false;
+        let mut reset = None;
+        while let Some(event) = subscription.events.next().await {
+            match event.event {
+                SessionEvent::RunEnded { .. } if event.origin.is_none() => after_run_end = true,
+                SessionEvent::HistoryReset {
+                    keep_through,
+                    messages,
+                } if messages.is_empty() => reset = Some((keep_through, event.by)),
+                SessionEvent::Usage {
+                    message,
+                    context_size,
+                    ..
+                } => {
+                    if let Some((keep_through, by)) = reset.take() {
+                        return Cut {
+                            keep_through,
+                            by,
+                            usage_names: message,
+                            context_size,
+                            after_run_end,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("{NOT_CUT}");
     }
 
     /// The prompt makes the session write itself to storage.

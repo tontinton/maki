@@ -1,4 +1,4 @@
-//! Multi-session supervisor: every session owns an `App` + `AgentHandles` and
+//! Multi-session supervisor: every session owns an `App` + `TabSession` and
 //! keeps draining agent events while backgrounded; only the focused session
 //! renders and receives input. `SpawnCtx` carries the shared resources needed
 //! to spawn session runtimes at any point.
@@ -64,7 +64,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, info, warn};
 
 use crate::agent::{
-    AgentDeps, AgentHandles, HostUpdate, Respawn, TabStart,
+    AgentDeps, HostUpdate, TabSession, TabStart,
     shared_queue::{Compaction, QueueItem, QueuedInput},
 };
 use crate::app::mode::Mode;
@@ -443,7 +443,7 @@ fn parse_mode(mode: &str) -> Result<Mode, String> {
 /// One tab: a session's UI state and the agent that runs it.
 struct SessionTab {
     app: App,
-    handles: AgentHandles,
+    session: TabSession,
     shell_tx: UnboundedSender<ShellEvent>,
     shell_rx: UnboundedReceiver<ShellEvent>,
     last_status: SessionStatus,
@@ -536,7 +536,7 @@ impl SpawnCtx {
             self.lua_event_handle.clone(),
         );
         app.trust = self.trust.clone();
-        let handles = AgentHandles::open(
+        let session = TabSession::open(
             TabStart::of(&app),
             resumed,
             self.lua_event_handle.clone(),
@@ -547,7 +547,7 @@ impl SpawnCtx {
                 connector: None,
             },
         );
-        handles.apply_to_app(&mut app);
+        session.apply_to_app(&mut app);
         if restored {
             app.restore_resumed_session();
         }
@@ -555,7 +555,7 @@ impl SpawnCtx {
         let last_title = app.state.session.title.clone();
         SessionTab {
             app,
-            handles,
+            session,
             shell_tx,
             shell_rx,
             last_status: SessionStatus::Idle,
@@ -743,8 +743,8 @@ async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
         .enumerate()
         .flat_map(|(i, rt)| {
             let (agent_rx, host_rx, shell_rx) = (
-                &mut rt.handles.agent_rx,
-                &mut rt.handles.host_rx,
+                &mut rt.session.agent_rx,
+                &mut rt.session.host_rx,
                 &mut rt.shell_rx,
             );
             [
@@ -999,7 +999,7 @@ impl<'t> EventLoop<'t> {
             }
             self.checkpoint_all();
             for rt in &self.sessions {
-                rt.handles.sync_config(&rt.app);
+                rt.session.sync_config(&rt.app);
             }
             if dirty.take()
                 && let Err(e) = self.paint()
@@ -1192,7 +1192,7 @@ impl<'t> EventLoop<'t> {
         let rt = &mut self.sessions[idx];
         match update {
             HostUpdate::Config { note } => {
-                rt.handles.follow_config(&mut rt.app);
+                rt.session.follow_config(&mut rt.app);
                 if let Some(note) = note {
                     rt.app.flash(note);
                 }
@@ -1200,9 +1200,18 @@ impl<'t> EventLoop<'t> {
             HostUpdate::Refused { message } => rt.app.flash(message),
             HostUpdate::Btw { id, update } => {
                 if !rt.app.btw_update(&id, update) {
-                    rt.handles.queue.cancel_btw(id);
+                    rt.session.queue.cancel_btw(id);
                 }
             }
+            HostUpdate::Rewound {
+                context_size,
+                emptied,
+            } => {
+                rt.reset_run_notifications();
+                let actions = rt.app.rewound(context_size, emptied);
+                self.dispatch(idx, actions);
+            }
+            HostUpdate::RewindSkipped { message } => rt.app.rewind_skipped(message),
         }
     }
 
@@ -1245,8 +1254,8 @@ impl<'t> EventLoop<'t> {
         if let Some(runtime) = self.sessions.iter().find(|rt| {
             rt.app.exit_request != ExitRequest::None
                 && rt.notifications.waiting_for_drain()
-                && rt.handles.is_finished()
-                && rt.handles.agent_rx.is_empty()
+                && rt.session.is_finished()
+                && rt.session.agent_rx.is_empty()
         }) {
             return Err(eyre!(
                 "agent for session {} stopped before queue drain",
@@ -1575,7 +1584,7 @@ impl<'t> EventLoop<'t> {
         let mut dirty = Dirty::NO;
         for index in 0..self.sessions.len() {
             let rt = &self.sessions[index];
-            rt.handles.sync_config(&rt.app);
+            rt.session.sync_config(&rt.app);
             if let Some(request) = self.sessions[index].app.take_requested_compact() {
                 self.sessions[index].app.mark_compacting();
                 self.queue_compact(index, CompactTrigger::Requested(request));
@@ -1593,8 +1602,8 @@ impl<'t> EventLoop<'t> {
     fn queue_compact(&mut self, idx: usize, trigger: CompactTrigger) {
         let rt = &mut self.sessions[idx];
         rt.reset_run_notifications();
-        rt.handles.sync_config(&rt.app);
-        rt.handles.queue.push(QueueItem::Compact(Compaction {
+        rt.session.sync_config(&rt.app);
+        rt.session.queue.push(QueueItem::Compact(Compaction {
             run_id: rt.app.run_id,
             trigger,
             workflow: rt.app.state.workflow,
@@ -1647,7 +1656,7 @@ impl<'t> EventLoop<'t> {
                         self.ctx
                             .lua_event_handle
                             .end_session(rt.id(), SessionEndReason::Delete);
-                        rt.handles.cancel_all();
+                        rt.session.cancel_all();
                         let claim = rt.app.state.claim.clone();
                         rt.app.keeper.delete(claim, done);
                     }
@@ -2090,7 +2099,7 @@ impl<'t> EventLoop<'t> {
             let app = &mut self.sessions[idx].app;
             let history = app.apply_loaded_session(open, model);
             app.usage_slot.store(None);
-            self.respawn_agent(idx, history, Respawn::Load);
+            self.attach_session(idx, history);
         } else {
             let idx = self.push_runtime(self.ctx.spawn_runtime(open, model));
             self.set_focused(idx);
@@ -2289,15 +2298,16 @@ impl<'t> EventLoop<'t> {
             if on_provider.is_some_and(|slug| *rt.app.state.model.provider != *slug) {
                 continue;
             }
-            rt.handles.reconnect(&rt.app);
+            rt.session.reconnect(&rt.app);
             self.reread_model(idx);
         }
     }
 
-    fn respawn_agent(&mut self, idx: usize, history: Vec<Message>, reason: Respawn) {
+    /// The tab swapped another session in, which the host runs from here.
+    fn attach_session(&mut self, idx: usize, history: Vec<Message>) {
         let rt = &mut self.sessions[idx];
         rt.reset_run_notifications();
-        rt.handles.reopen(history, &mut rt.app, reason);
+        rt.session.attach(history, &mut rt.app);
     }
 
     /// The fork runs on the model of the session it came from.
@@ -2319,8 +2329,8 @@ impl<'t> EventLoop<'t> {
                 let mut input = *input;
                 prepend_preamble(&mut input.preamble, rt.app.shell.drain_results());
                 let run_id = rt.app.run_id;
-                rt.handles.sync_config(&rt.app);
-                rt.handles.queue.push(QueueItem::Message(QueuedInput {
+                rt.session.sync_config(&rt.app);
+                rt.session.queue.push(QueueItem::Message(QueuedInput {
                     text: input.message.clone(),
                     input,
                     run_id,
@@ -2330,11 +2340,11 @@ impl<'t> EventLoop<'t> {
             Action::CancelAgent { run_id } => {
                 let rt = &mut self.sessions[idx];
                 rt.notifications.reset();
-                rt.handles.cancel_run(run_id);
+                rt.session.cancel_run(run_id);
             }
             Action::CancelSubagent { tool_use_id } => {
                 self.sessions[idx]
-                    .handles
+                    .session
                     .cancel_subagent(tool_use_id.clone());
                 self.emit_task_stopped(idx, &tool_use_id, None);
             }
@@ -2342,7 +2352,11 @@ impl<'t> EventLoop<'t> {
                 self.ctx.lua_event_handle.cancel_plugin_session(&id);
                 self.emit_task_stopped(idx, &id, Some(&plugin));
             }
-            Action::RestartAgent(history) => self.respawn_agent(idx, history, Respawn::Restart),
+            Action::Rewind(cursor) => self.sessions[idx].session.queue.rewind(cursor),
+            Action::NewSession => {
+                let history = self.sessions[idx].app.state.session.messages().to_vec();
+                self.attach_session(idx, history);
+            }
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::ChangeModel(spec) => self.change_model(self.focused, spec, PickOrigin::Picker),
             Action::ReapplyModel => {
@@ -2361,7 +2375,7 @@ impl<'t> EventLoop<'t> {
                 self.queue_compact(idx, CompactTrigger::Manual(instructions));
             }
             Action::ToggleMcp(server, enabled) => {
-                self.sessions[idx].handles.queue.toggle_mcp(server, enabled);
+                self.sessions[idx].session.queue.toggle_mcp(server, enabled);
             }
             Action::ShellCommand {
                 id,
@@ -2415,7 +2429,7 @@ impl<'t> EventLoop<'t> {
             }
             Action::Btw(question) => {
                 let rt = &mut self.sessions[idx];
-                let id = rt.handles.queue.btw(question.clone());
+                let id = rt.session.queue.btw(question.clone());
                 rt.app.open_btw(id, &question);
             }
             Action::PreparePack(command) => self.start_pack(idx, command),
@@ -2631,21 +2645,21 @@ impl<'t> EventLoop<'t> {
             .await;
         let session_end_ms = lap();
         for rt in &self.sessions {
-            rt.handles.cancel_all();
+            rt.session.cancel_all();
         }
         let mut stopping = Vec::with_capacity(self.sessions.len());
         let mut mailboxes = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         for rt in self.sessions.drain(..) {
             let SessionTab {
-                mut app, handles, ..
+                mut app, session, ..
             } = rt;
             app.checkpoint_now();
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
-            stopping.push((app.state.session, app.state.claim, handles.facts()));
-            mailboxes.push(handles.mailbox().clone());
-            agent_tasks.push(handles.into_task());
+            stopping.push((app.state.session, app.state.claim, session.facts()));
+            mailboxes.push(session.mailbox().clone());
+            agent_tasks.push(session.into_task());
         }
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT).await;

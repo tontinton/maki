@@ -38,7 +38,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::AgentInput;
 use maki_agent::{BufferSnapshot, TaskEnd, ToolDoneEvent, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
-use maki_providers::{ImageSource, Message, ModelTier};
+use maki_protocol::Cursor;
+use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Position, Rect};
@@ -304,9 +305,10 @@ pub enum Action {
         /// Read at the stop: a rewind drops the tab before this runs.
         plugin: Arc<str>,
     },
-    /// The history under this runtime changed (reset, load, rewind), so the
-    /// agent has to be respawned on it.
-    RestartAgent(Vec<Message>),
+    /// The host cuts the session back to the cursor.
+    Rewind(Cursor),
+    /// `/new` swapped a blank session in, which the host runs from here.
+    NewSession,
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
     ChangeModel(String),

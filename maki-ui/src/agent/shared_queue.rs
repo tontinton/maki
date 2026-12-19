@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
 use maki_protocol::{
-    ApiError, BtwId, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, DropReason,
-    Image, PromptInput, QueueItemId, RunCause, RunId, SessionConfig, SessionId, ToolCallId,
+    ApiError, BtwId, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor,
+    DropReason, Image, PromptInput, QueueItemId, RunCause, RunId, SessionConfig, SessionId,
+    ToolCallId,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::SteeredQueue;
@@ -111,6 +112,8 @@ pub(crate) enum Asked {
     Change(CommandKey),
     /// An MCP server switched on or off, which the tab only reads back.
     McpToggle,
+    /// A rewind, which the tab applies only once the host cut.
+    Rewind,
 }
 
 /// What the panel shows of an item.
@@ -514,6 +517,12 @@ impl TabQueue {
     pub(crate) fn toggle_mcp(&self, server: String, enabled: bool) {
         let command = Command::McpToggle { server, enabled };
         self.ask(mint_key(), command, Asked::McpToggle);
+    }
+
+    /// Cuts the session back to `to` on the host. It answers with
+    /// [`super::HostUpdate::Rewound`] or [`super::HostUpdate::RewindSkipped`].
+    pub(crate) fn rewind(&self, to: Cursor) {
+        self.ask(mint_key(), Command::Rewind { to }, Asked::Rewind);
     }
 
     pub(crate) fn text_messages(&self) -> Vec<String> {

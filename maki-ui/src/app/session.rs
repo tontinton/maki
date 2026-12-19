@@ -13,11 +13,13 @@ use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::SessionHeader;
-use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript};
+use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
-use maki_providers::{Message, Model, RequestOptions, TokenUsage, estimate_message_tokens};
+use maki_protocol::{Cursor, CursorSide, MessageId};
+use maki_providers::{Message, Model, RequestOptions, TokenUsage};
 use maki_server::persist::rules_to_stored;
+use maki_server::stored_message_id;
 use maki_storage::sessions::{
     SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredWriters,
 };
@@ -35,6 +37,7 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
+const REWIND_PENDING_MSG: &str = "A rewind is still on its way";
 
 /// Every user turn was sent by the user or by a plugin that could send a
 /// prompt, and we do not keep which. So a turn that Enter would run rather
@@ -71,20 +74,12 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
     PluginReach::new(permissions)
 }
 
-/// Cuts the transcript right before `turn_index` and returns what is left of
-/// `context_size`. Rewind and fork both go through here so they never disagree
-/// about what a cut leaves behind.
-fn truncate_to_turn(session: &mut AppSession, turn_index: usize, context_size: u32) -> u32 {
-    // The live size came from the provider, so it also counts the system
-    // prompt and the tool schemas, a baseline the estimator cannot see.
-    // Subtract only what we drop, or the gauge collapses until the next
-    // turn measures it again. An emptied history is a fresh session though,
-    // baseline included.
-    let baseline = context_size.saturating_sub(estimate_message_tokens(session.messages()));
+/// Cuts the transcript right before `turn_index`, with the state only the
+/// cut turns held. Rewind and fork both go through here so they never
+/// disagree about what a cut leaves behind.
+fn truncate_to_turn(session: &mut AppSession, turn_index: usize) {
     session.truncate_messages(turn_index);
     session.prune_orphans(|m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect());
-    let kept = estimate_message_tokens(session.messages());
-    if kept == 0 { 0 } else { baseline + kept }
 }
 
 /// How each call in {messages} that moved to the background ended. A receipt
@@ -150,7 +145,14 @@ impl App {
 
     pub(super) fn checkpoint_with(&mut self, soft_delay: Duration) {
         self.sync_subagents();
-        let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
+        // The mirror may show a cut before the tab dropped the tool state
+        // and tasks of what it cut, so the tab's own copy stands until the
+        // host confirms.
+        let snapshot = self
+            .shared_history
+            .as_ref()
+            .filter(|_| self.pending_rewind.is_none())
+            .map(|h| h.load_full());
         let meta = self.build_meta();
         self.keeper.checkpoint(
             &mut self.state.session,
@@ -380,7 +382,7 @@ impl App {
 
     /// Resume at process start, or a stored session loaded, forked or handed
     /// over by `/reload` into a new tab: the agent was already spawned with
-    /// this history, so no respawn follows and the restored queue must be
+    /// this history, so no attach follows and the restored queue must be
     /// flushed here.
     pub(crate) fn restore_resumed_session(&mut self) {
         self.restore_lost_background();
@@ -453,7 +455,7 @@ impl App {
     }
 
     /// The mailbox of the session on screen. `None` until an agent serves it,
-    /// which includes the gap between a session swap and its respawn, so no
+    /// which includes the gap between a session swap and its attach, so no
     /// session reads another's receipts.
     pub(super) fn live_mailbox(&self) -> Option<&SessionMailbox> {
         self.mailbox
@@ -470,14 +472,15 @@ impl App {
         self.live_mailbox()?.take_compact()
     }
 
-    /// The one funnel for handing a history over. When the UI installs one the
-    /// agent did not give it (rewind, load, new session), the mirror handle
-    /// goes away in the same breath, so no later checkpoint can bring the
-    /// agent's stale copy back. Only `respawn_agent` hands a live mirror in.
-    fn install_local_history(&mut self) -> Vec<Message> {
+    /// The one funnel for swapping a session in that the host does not serve
+    /// yet (a load, a new session): the old one's mirror goes away in the
+    /// same breath, so no later checkpoint can bring its transcript back.
+    /// Only [`TabSession::attach`](crate::agent::TabSession::attach) hands a
+    /// live mirror in.
+    fn drop_live_history(&mut self) {
         self.shared_history = None;
+        self.pending_rewind = None;
         self.keeper.detach();
-        self.state.session.messages().to_vec()
     }
 
     /// `/new` swaps a fresh session under this tab, `Ctrl-N` spawns a new tab
@@ -573,7 +576,8 @@ impl App {
             maki_otel::emit::START_FRESH,
             Some(&self.state.session.id.to_string()),
         );
-        vec![Action::RestartAgent(self.install_local_history())]
+        self.drop_live_history();
+        vec![Action::NewSession]
     }
 
     /// `/fork` copies the session under a fresh id. The event loop opens the
@@ -595,8 +599,13 @@ impl App {
             forked.meta.pending_background = pending;
             // The agent restores its gauge from this, and the full size on a
             // short copy would auto compact it on its first prompt.
-            let context_size = forked.meta.context_size;
-            forked.meta.context_size = truncate_to_turn(forked, entry.turn_index, context_size);
+            let context_size = cut_size(
+                forked.messages(),
+                entry.turn_index,
+                forked.meta.context_size,
+            );
+            truncate_to_turn(forked, entry.turn_index);
+            forked.meta.context_size = context_size;
             forked.meta.input_draft_writers = turn_writers(&entry.prompt_text);
             forked.meta.input_draft = Some(entry.prompt_text);
         })
@@ -647,13 +656,49 @@ impl App {
         }
     }
 
+    /// Asks the host to cut the session it serves before the prompt `entry`
+    /// names, a run still open too. The tab changes nothing until the host
+    /// says it cut, see [`Self::rewound`], so a rewind it refused or skipped
+    /// leaves the tab as it was.
+    pub(super) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+        if self.pending_rewind.is_some() {
+            self.status_bar.flash(REWIND_PENDING_MSG.into());
+            return vec![];
+        }
+        let Some(cursor) = self.cursor_before(entry.turn_index) else {
+            return vec![];
+        };
+        self.pending_rewind = Some(entry);
+        vec![Action::Rewind(cursor)]
+    }
+
+    /// Where the host cuts to keep everything before the message at
+    /// `index`. A message stored before ids were kept goes by the name the
+    /// host gives it.
+    fn cursor_before(&self, index: usize) -> Option<Cursor> {
+        let session = &self.state.session;
+        let id = stored_message_id(session.messages(), session.id, index)?;
+        Some(Cursor {
+            message: MessageId(id),
+            side: CursorSide::Before,
+        })
+    }
+
+    /// The host cut the session as [`Self::rewind_to`] asked, and every
+    /// client heard of it, so the tab cuts its own copy now. What is left
+    /// measures `context_size`, and a session it `emptied` leaves disk,
+    /// unless a prompt queued behind the rewind filled it again.
+    ///
     /// A task whose receipt the rewind drops is stopped first: its result
     /// would answer a call the model no longer made. The mailbox forgets
     /// every such receipt before that, so neither the result of a stop nor a
     /// notice still queued reaches the next run. Its late events find no tab
     /// to bring back. Every other task keeps its tab as it was, ending and
     /// all, and its receipt row in the rebuilt main chat keeps its badge.
-    pub(super) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+    pub(crate) fn rewound(&mut self, context_size: u32, emptied: bool) -> Vec<Action> {
+        let Some(entry) = self.pending_rewind.take() else {
+            return vec![];
+        };
         let messages = self.state.session.messages();
         if let Some(mailbox) = self.live_mailbox() {
             for id in mailbox.unsettled() {
@@ -669,7 +714,7 @@ impl App {
             .filter(|id| drops_receipt(messages, entry.turn_index, id))
             .cloned()
             .collect();
-        let mut actions: Vec<Action> = dropped
+        let actions: Vec<Action> = dropped
             .iter()
             .filter_map(|id| self.stop_task(id).ok())
             .collect();
@@ -678,13 +723,11 @@ impl App {
 
         // The prune and the rebuild below read the meta.
         self.sync_subagents();
-        let measured = self.state.context_size;
         let session = self.state.session_mut();
-        let context_size = truncate_to_turn(session, entry.turn_index, measured);
+        truncate_to_turn(session, entry.turn_index);
         session.update_title_if_default(None);
-        self.state.context_size = context_size;
-        self.keeper
-            .delete_if_emptied(&self.state.session, &self.state.claim);
+        // What the cut run still says never shows.
+        self.run_id += 1;
 
         // A tool task still running belongs to a turn that is over.
         self.reset_ui_chrome_keeping(|chat| {
@@ -694,6 +737,7 @@ impl App {
         self.deleted_tasks = deleted;
         self.deleted_tasks
             .extend(dropped.iter().map(|id| id.to_string()));
+        self.set_context_size(MAIN_CHAT, context_size);
         self.restore_display();
         for badge in badges {
             let id = badge.id.clone();
@@ -702,8 +746,21 @@ impl App {
 
         self.restore_input(&entry.prompt_text, turn_writers(&entry.prompt_text));
 
-        actions.push(Action::RestartAgent(self.install_local_history()));
+        if emptied {
+            // Adopts the mirror, which holds a prompt queued behind the
+            // rewind once that ran, and then the file stays.
+            self.checkpoint_now();
+            self.keeper
+                .delete_if_emptied(&self.state.session, &self.state.claim);
+        }
         actions
+    }
+
+    /// The host refused the rewind, or the agent skipped it, so nothing was
+    /// cut and the tab stays as it was.
+    pub(crate) fn rewind_skipped(&mut self, message: String) {
+        self.pending_rewind = None;
+        self.flash(message);
     }
 
     /// Puts back a draft from disk or a rewound turn. Its {writers} come back
@@ -739,7 +796,8 @@ impl App {
         self.restore_display();
         self.rebadge_moves();
 
-        self.install_local_history()
+        self.drop_live_history();
+        self.state.session.messages().to_vec()
     }
 }
 

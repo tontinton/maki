@@ -52,13 +52,20 @@ pub(crate) enum HostUpdate {
     Refused { message: String },
     /// A side question of this tab, see [`super::TabQueue::btw`].
     Btw { id: BtwId, update: BtwUpdate },
+    /// The host cut the session for the tab's rewind and every client
+    /// heard of it: what the rest measures, and whether nothing is left, so
+    /// its file may go.
+    Rewound { context_size: u32, emptied: bool },
+    /// The host refused the tab's rewind, or the agent skipped it, so
+    /// nothing was cut.
+    RewindSkipped { message: String },
 }
 
 /// What every runtime of the tab says, kept by the tab rather than by any
 /// runtime: a call moved to the background and a subagent a plugin adopted
 /// outlive the runtime that started them, so they keep reporting here after
-/// a respawn. One host reads it at a time, and hands each event's copy to
-/// the session of the runtime that said it.
+/// the tab took another session. One host reads it at a time, and hands
+/// each event's copy to the session of the runtime that said it.
 #[derive(Clone)]
 pub(super) struct TabStream {
     tx: UnboundedSender<Envelope>,
@@ -96,8 +103,8 @@ impl TabStream {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The session serving the runs from `runs_from` on. Each respawn names
-    /// a later first run, so the routes stay in order.
+    /// The session serving the runs from `runs_from` on. Each session the
+    /// tab takes names a later first run, so the routes stay in order.
     pub(super) fn route(&self, runs_from: u64, feed: EventStreamGuard, facts: Arc<HostFacts>) {
         self.routes().push(Route {
             runs_from,
@@ -197,7 +204,7 @@ impl TabHost {
     }
 
     /// Serves until the session ended, which only teardown does: Esc ends a
-    /// run, never the session. After a respawn the old host holds the
+    /// run, never the session. After a session swap the old host holds the
     /// stream until its own session ended, so this one waits for it, and
     /// whichever reads it hands each event to the session it belongs to.
     /// The host drops a subscriber that falls behind, which ends no session:
@@ -312,6 +319,14 @@ impl TabHost {
                 self.config = Some(config);
                 let _ = self.updates.send(HostUpdate::Config { note });
             }
+            SessionEvent::HistoryReset { .. } | SessionEvent::Notice { .. } => {
+                let own = (self.own.as_ref(), self.replaying);
+                // The facts measured the cut as it passed on to the host.
+                let measured = || self.facts.context_size();
+                if let Some(update) = rewind_outcome(own, by.as_ref(), &event, measured) {
+                    let _ = self.updates.send(update);
+                }
+            }
             SessionEvent::ReplayComplete => self.replaying = false,
             SessionEvent::Btw { id, update } if by.is_some() && by == self.own => {
                 let _ = self.updates.send(HostUpdate::Btw { id, update });
@@ -375,6 +390,9 @@ impl TabHost {
             Asked::McpToggle => {
                 let _ = self.updates.send(HostUpdate::Refused { message });
             }
+            Asked::Rewind => {
+                let _ = self.updates.send(HostUpdate::RewindSkipped { message });
+            }
         }
     }
 
@@ -417,6 +435,37 @@ fn permission(answer: AgentAnswer) -> PermissionAnswer {
         AgentAnswer::DenyWithGuidance(guidance) => PermissionAnswer::DenyWithGuidance { guidance },
         AgentAnswer::DenyAlwaysProject => PermissionAnswer::DenyAlwaysProject,
         AgentAnswer::DenyAlwaysGlobal => PermissionAnswer::DenyAlwaysGlobal,
+    }
+}
+
+/// How the tab's own live rewind ended, from what the host said of it to
+/// `by`: cut, measuring `context_size`, or skipped. `own` is the tab's
+/// subscription and whether its stream still replays: a replayed rewind
+/// happened before the tab looked, and another client's is that client's.
+fn rewind_outcome(
+    (own, replaying): (Option<&SubscriptionId>, bool),
+    by: Option<&SubscriptionId>,
+    event: &SessionEvent,
+    context_size: impl FnOnce() -> u32,
+) -> Option<HostUpdate> {
+    if replaying || by.is_none() || by != own {
+        return None;
+    }
+    match event {
+        // Only a cut sends no messages.
+        SessionEvent::HistoryReset {
+            keep_through,
+            messages,
+        } if messages.is_empty() => Some(HostUpdate::Rewound {
+            context_size: context_size(),
+            emptied: keep_through.is_none(),
+        }),
+        // The one notice a command of the tab causes: a rewind the agent
+        // skipped, which no reset follows.
+        SessionEvent::Notice { text } => Some(HostUpdate::RewindSkipped {
+            message: text.clone(),
+        }),
+        _ => None,
     }
 }
 
@@ -468,6 +517,8 @@ fn described(config: &SessionConfig) -> [String; 7] {
 mod tests {
     use futures::FutureExt;
     use maki_agent::{SessionEvents, SessionMailbox, event_stream};
+    use maki_protocol::{CommittedMessage, MessageId};
+    use maki_providers::Message;
     use maki_storage::id::MakiId;
 
     use test_case::test_case;
@@ -480,6 +531,11 @@ mod tests {
     const TAIL: &str = "the tapped tail";
     const CLOSE_OVERTOOK: &str = "a session's events ended ahead of a copy tapped before its close";
     const CLOSE_LEAKED: &str = "a session's last word reached the tab or a later session";
+    const OWN: &str = "sub-own";
+    const OTHER: &str = "sub-other";
+    const KEPT: &str = "m-kept";
+    const MEASURED: u32 = 4321;
+    const SKIPPED: &str = "the rewind was skipped";
 
     fn envelope(event: AgentEvent, run_id: u64) -> Envelope {
         Envelope {
@@ -498,8 +554,9 @@ mod tests {
         events
     }
 
-    /// After a respawn the old session's last word follows its tail on the
-    /// shared stream, so its events end only after every copy of that tail.
+    /// Once the tab took another session, the old one's last word follows
+    /// its tail on the shared stream, so its events end only after every
+    /// copy of that tail.
     #[test]
     fn a_sessions_last_word_ends_its_events_behind_the_tapped_tail() {
         let stream = TabStream::default();
@@ -550,5 +607,72 @@ mod tests {
     #[test_case(settings(), "" ; "nothing")]
     fn a_change_names_what_it_touched(new: SessionConfig, expected: &str) {
         assert_eq!(changed_settings(Some(&settings()), &new), expected);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Heard {
+        Cut { emptied: bool },
+        Skipped,
+        Nothing,
+    }
+
+    fn cut(keep_through: Option<&str>) -> SessionEvent {
+        SessionEvent::HistoryReset {
+            keep_through: keep_through.map(|id| MessageId(id.into())),
+            messages: Vec::new(),
+        }
+    }
+
+    fn rewritten() -> SessionEvent {
+        SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: vec![CommittedMessage {
+                id: MessageId(KEPT.into()),
+                message: Message::default(),
+            }],
+        }
+    }
+
+    fn skipped() -> SessionEvent {
+        SessionEvent::Notice {
+            text: SKIPPED.into(),
+        }
+    }
+
+    /// The tab hears only of its own rewind as it happens: the cut and what
+    /// the rest measures, or why it was skipped, which no reset follows.
+    #[test_case(Some(OWN), false, cut(Some(KEPT)), Heard::Cut { emptied: false } ; "its_cut")]
+    #[test_case(Some(OWN), false, cut(None), Heard::Cut { emptied: true } ; "its_cut_to_nothing")]
+    #[test_case(Some(OWN), false, skipped(), Heard::Skipped ; "its_skip")]
+    #[test_case(Some(OTHER), false, cut(Some(KEPT)), Heard::Nothing ; "another_clients_cut")]
+    #[test_case(Some(OWN), true, cut(Some(KEPT)), Heard::Nothing ; "a_replayed_cut")]
+    #[test_case(None, false, skipped(), Heard::Nothing ; "the_agents_own_notice")]
+    #[test_case(Some(OWN), false, rewritten(), Heard::Nothing ; "a_rewrite")]
+    fn only_the_tabs_own_live_rewind_reaches_it(
+        by: Option<&str>,
+        replaying: bool,
+        event: SessionEvent,
+        expected: Heard,
+    ) {
+        let own = SubscriptionId(OWN.into());
+        let by = by.map(|by| SubscriptionId(by.into()));
+
+        let heard = rewind_outcome((Some(&own), replaying), by.as_ref(), &event, || MEASURED);
+
+        let heard = match heard {
+            Some(HostUpdate::Rewound {
+                context_size,
+                emptied,
+            }) => {
+                assert_eq!(context_size, MEASURED);
+                Heard::Cut { emptied }
+            }
+            Some(HostUpdate::RewindSkipped { message }) => {
+                assert_eq!(message, SKIPPED);
+                Heard::Skipped
+            }
+            Some(_) | None => Heard::Nothing,
+        };
+        assert_eq!(heard, expected);
     }
 }

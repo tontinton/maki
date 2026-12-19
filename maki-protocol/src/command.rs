@@ -74,7 +74,9 @@ pub enum Command {
     SetDraft {
         text: String,
     },
-    /// The host answers with a `HistoryReset` that carries no messages.
+    /// The host answers with a `HistoryReset` that carries no messages, once
+    /// a run still open was cut, or with a `Notice` to the sender when the
+    /// history changed before the cut landed (decision 17).
     Rewind {
         to: Cursor,
     },

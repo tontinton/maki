@@ -12,9 +12,9 @@ use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::user_shell::{self, ShellEvent};
 use maki_agent::{
-    AgentConfig, AgentMode, AgentSeed, CancelToken, Envelope, EventStreamGuard, History,
-    HostPrompt, InputId, McpCommand, McpHandle, McpServerStatus, McpSnapshotReader,
-    SessionDefaults, SessionMailbox, ToolOutputLines,
+    AgentConfig, AgentMode, AgentSeed, CancelToken, Envelope, EventSender, EventStreamGuard,
+    History, HostPrompt, InputId, McpCommand, McpHandle, McpServerStatus, McpSnapshotReader,
+    SessionDefaults, SessionMailbox, SharedMessages, ToolOutputLines,
 };
 use maki_config::ModelPolicy;
 use maki_protocol::{Mode, ProjectAnswers, SessionConfig, SessionId, Subscriber, Subscription};
@@ -22,6 +22,7 @@ use maki_providers::model::Model;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::{Provider, provider_for_slug};
 use maki_providers::{ContextGauge, Message, Timeouts};
+use maki_storage::frame::StoredFrame;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::StoredThinking;
 use maki_storage::{StateDir, blocking};
@@ -32,7 +33,7 @@ use tracing::{info, warn};
 use super::driver::{Driver, Opening};
 use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
-    with_plan_file,
+    opened_history, with_plan_file,
 };
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
@@ -61,18 +62,19 @@ pub struct AttachRequest {
     /// The settings the frontend starts the session with. `model` names
     /// [`Self::model`].
     pub config: SessionConfig,
-    /// The tab's own, which outlive a respawn until WP15 moves the session
+    /// The tab's own, which outlive the session until WP15 moves the session
     /// rules onto the host.
     pub permissions: Arc<PermissionManager>,
     /// What the session's models connect through, `None` for the providers
     /// the process registered.
     pub connector: Option<Arc<dyn Connector>>,
     pub mailbox: SessionMailbox,
-    /// Mirrored already, so the frontend reads the transcript before any run.
-    pub history: History,
-    /// The transcript `history` starts from, which the session's first
-    /// subscriber gets as its prefix.
+    /// What the session starts from, and the prefix it was sent under.
     pub transcript: Vec<Message>,
+    pub frame: Option<Arc<StoredFrame>>,
+    /// Where the frontend reads the transcript, published before
+    /// [`AttachingHost::attach`] returns.
+    pub mirror: SharedMessages,
     pub gauge: ContextGauge,
     /// See [`AttachedParams::events`].
     pub events: UnboundedSender<Envelope>,
@@ -133,7 +135,11 @@ impl AttachingHost {
     /// and the frontend's mirror, mailbox and stream. The host connects
     /// its model, queues, batches, steers, dispatches and cancels its runs
     /// and routes its asks. Under an id already live here, the new session
-    /// takes the id over, as a frontend respawning under it ends the old one.
+    /// takes the id over, as a frontend reopening it ends the old one.
+    ///
+    /// The history names the messages stored before ids were kept as a
+    /// reopen does, and tells the host every change, so the host's
+    /// transcript is the agent's and a cursor into it holds.
     pub fn attach(&self, request: AttachRequest) -> Attached {
         let AttachRequest {
             session: session_ref,
@@ -142,8 +148,9 @@ impl AttachingHost {
             permissions,
             connector,
             mailbox,
-            history,
             transcript,
+            frame,
+            mirror,
             gauge,
             events,
             answer_tx,
@@ -173,6 +180,11 @@ impl AttachingHost {
                 .and_then(|setting| StoredThinking::parse_setting(setting).ok()),
         };
         let context_window = model.context_window;
+        let history = History::new(opened_history(transcript, session_ref.id()))
+            .with_frame(frame)
+            .with_mirror(mirror)
+            .reporting_to(EventSender::new(events.clone(), runs_from));
+        let prefix = history.as_slice().to_vec();
         let (runtime, events, feed) = SessionRuntime::attach(AttachedParams {
             session_id: session_ref,
             model,
@@ -206,7 +218,7 @@ impl AttachingHost {
             commands: SessionCommands::new(Arc::from([]), McpSnapshotReader::empty()),
             mcp: stack.mcp.clone(),
             storage: host.params.storage.clone(),
-            history: transcript,
+            history: prefix,
             title,
             context_window,
             context_cap: config.context_window,

@@ -830,6 +830,16 @@ pub enum AgentEvent {
     HistoryReplaced {
         messages: Vec<Message>,
     },
+    /// A rewind cut the history back to its first messages: through the one
+    /// whose id is `keep_through`, or to none when `None`. `context_size` is
+    /// what the kept messages measure now.
+    HistoryCut {
+        keep_through: Option<String>,
+        context_size: u32,
+    },
+    /// A rewind found no message under the id it named, as after a
+    /// compaction that landed since it was asked for, so it cut nothing.
+    RewindMissed,
     QueueItemConsumed {
         text: String,
         images: Vec<ImageSource>,

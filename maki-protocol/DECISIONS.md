@@ -546,7 +546,10 @@ anchored next to a message, so the codec maps `cursorId` and `anchor` one to one
   - A message stored before ids were kept is named at open as `<session>-<index>`, the
     same at every open, and keeps that name once the history is saved again.
     `<session>` is the canonical id, never the client's spelling, since a UUID names the
-    same session.
+    same session. `<index>` is its place in the file before the restore repairs it, so
+    every open and every holder of the file name it alike. A name another message holds
+    is never given again: the first free `-<n>` goes after it. What the repair adds gets
+    a fresh id.
 - The host checks a cursor against its own transcript, never one a client sends. A
   cursor naming no message of it was never announced and gets `invalid_cursor`. One it
   cannot cut at, like between a tool call and its result, gets `cursor_not_cuttable`.
@@ -561,7 +564,18 @@ anchored next to a message, so the codec maps `cursorId` and `anchor` one to one
   client that proposes one checks the id it gets back, and deletes the fork the host
   made under its own.
 - `Rewind` answers with a `HistoryReset` that keeps the history up to the cursor and
-  carries no messages.
+  carries no messages. Its `by` names the client that asked.
+  - A run still open is cut first, and the agent cuts once it ended, ahead of any
+    work sent after the rewind. Items still queued on the host stay queued and run
+    after the cut.
+  - The context the cut leaves follows as a `Usage` that spent nothing, as at open.
+    After a cut to nothing it names no message: its `message` is empty.
+  - A rewind the agent skips, because the history changed under it (a compaction
+    landed), gets no `HistoryReset`. The client that asked gets a `Notice` under its
+    `by` instead.
+  - A rewind that empties the session takes it off storage only after that reset went
+    to every subscriber, whoever wrote the file, unless a turn stored it again since
+    the cut.
 
 ## 18. Protocol types own their data
 

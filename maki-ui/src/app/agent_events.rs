@@ -493,7 +493,7 @@ impl App {
 
     /// Chat 0 is the session itself, and its size is the one stored in the
     /// session meta.
-    fn set_context_size(&mut self, chat_idx: usize, size: u32) {
+    pub(super) fn set_context_size(&mut self, chat_idx: usize, size: u32) {
         self.chats[chat_idx].context_size = size;
         if chat_idx == MAIN_CHAT {
             self.state.context_size = size;

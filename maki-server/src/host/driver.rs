@@ -2,7 +2,7 @@
 //! folds them into the log and answers the host's requests. It is the only
 //! writer of the session's view, queue and asks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::{Future, pending};
 use std::iter;
 use std::mem;
@@ -22,10 +22,10 @@ use maki_agent::{
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, BtwId, BtwUpdate, CancelTarget,
     ClientKind, Command, CommandAck, CommandInfo, CommandKey, CommittedMessage, ConfigChange,
-    DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers,
-    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
-    SessionConfig, SessionEvent, SessionId, SessionTotals, SteerKind, Subscriber, Subscription,
-    SubscriptionId, ToolCallId, ToolInfo, feature,
+    Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk,
+    ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint,
+    RunCause, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals, SteerKind,
+    Subscriber, Subscription, SubscriptionId, ToolCallId, ToolInfo, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
@@ -40,8 +40,8 @@ use super::log::{EventLog, Gone};
 use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
-    TrustGate, agent_mode, chat_options, ended, internal, mint, not_subscribed, parse_thinking,
-    rejected, unknown, unsupported, with_plan_file,
+    TrustGate, agent_mode, chat_options, cut_at, ended, internal, mint, not_subscribed,
+    parse_thinking, rejected, unknown, unsupported, with_plan_file,
 };
 use crate::asks::{AskKind, AskRouter, Audience, RaisedQuestion, Waiter, answers, file_context};
 use crate::lua::LuaHost;
@@ -224,6 +224,9 @@ pub(super) struct Driver {
     registration: Registration,
     acks: Acks,
     dispatched: Option<Dispatch>,
+    /// Who asked for each rewind the agent has yet to take, oldest first,
+    /// so its cut or its miss names the client that asked.
+    rewinds: VecDeque<SubscriptionId>,
     inputs_name_runs: bool,
     /// What an in-process frontend built for the items it queued, kept
     /// while each can still run.
@@ -412,6 +415,7 @@ impl Driver {
             registration,
             acks: Acks::default(),
             dispatched: None,
+            rewinds: VecDeque::new(),
             inputs_name_runs,
             local: HashMap::new(),
             joining: Joining::Closed,
@@ -542,6 +546,20 @@ impl Driver {
                 self.steered(text);
             }
         }
+        let (rewound_by, cut) = match (&event, &subagent) {
+            (
+                AgentEvent::HistoryCut {
+                    keep_through,
+                    context_size,
+                },
+                None,
+            ) => (
+                self.rewinds.pop_front(),
+                Some((keep_through.is_none(), *context_size)),
+            ),
+            (AgentEvent::RewindMissed, None) => (self.rewinds.pop_front(), None),
+            _ => (None, None),
+        };
         let child = subagent.as_ref().map(|info| Child {
             info,
             started_at: epoch_ms(info.control.opened()),
@@ -550,7 +568,10 @@ impl Driver {
             event,
             subagent: child,
         });
-        self.publish_projected(projected, None);
+        self.publish_projected(projected, rewound_by.as_ref());
+        if let Some((emptied, context_size)) = cut {
+            self.rewound(emptied, context_size);
+        }
         if let Some(permission) = permission {
             self.ask_permission(permission, subagent.as_ref()).await;
         }
@@ -801,6 +822,56 @@ impl Driver {
             stop_reason: None,
         };
         self.log.publish(None, None, usage);
+    }
+
+    /// Every client heard of the cut by now. The context it left rides a
+    /// `Usage` that spent nothing, as at open, and a session it emptied
+    /// leaves disk only now, so no client finds it gone first.
+    fn rewound(&mut self, emptied: bool, context_size: u32) {
+        let view = &self.log.view;
+        let usage = SessionEvent::Usage {
+            // A cut to nothing leaves no message to name, and a minted id
+            // would name one nobody holds.
+            message: view
+                .root
+                .transcript
+                .last()
+                .map_or_else(|| MessageId(String::new()), |kept| kept.id.clone()),
+            model: view
+                .config
+                .as_ref()
+                .map(|config| config.model.clone())
+                .unwrap_or_default(),
+            turn: SessionTotals::default(),
+            totals: view.root.totals.clone(),
+            context_size: Some(context_size),
+            context_window: view.context.as_ref().map_or(0, |context| context.window),
+            stop_reason: None,
+        };
+        self.log.publish(None, None, usage);
+        if emptied && let Some(runtime) = self.runtime() {
+            runtime.delete_emptied();
+        }
+    }
+
+    /// Cuts the transcript at `to`, as the clients were told it. A run still
+    /// open is cut too, and the agent takes the rewind once it ended, ahead
+    /// of any work sent after it. The `HistoryReset` comes as the agent cut,
+    /// so the ack says only that the cut is on its way. A rewind the agent
+    /// misses gets no reset, only a notice to `by`.
+    fn rewind(&mut self, to: &Cursor, by: &SubscriptionId) -> Result<CommandAck, ApiError> {
+        let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
+        let transcript = &self.log.view.root.transcript;
+        let keep = cut_at(transcript, Some(to), |committed| &committed.message)?;
+        let through = keep
+            .checked_sub(1)
+            .map(|last| transcript[last].id.0.clone());
+        runtime.rewind(through).map_err(|_| ended(&self.session))?;
+        self.rewinds.push_back(by.clone());
+        if self.root_running() || self.dispatched.is_some() {
+            self.cut_run();
+        }
+        Ok(CommandAck::Accepted)
     }
 
     /// The item's one terminal fact when it never runs.
@@ -1333,7 +1404,7 @@ impl Driver {
                     .publish(None, Some(by.clone()), SessionEvent::Draft { text });
                 Ok(CommandAck::Accepted)
             }
-            Command::Rewind { .. } => Err(unsupported(feature::REWIND)),
+            Command::Rewind { to } => self.rewind(&to, by),
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
             Command::TaskStop { .. } => Err(unsupported(feature::TASK_STOP)),
             Command::SubagentSend { .. } => Err(unsupported(feature::SUBAGENT_SEND)),
@@ -1815,6 +1886,13 @@ impl Driver {
             .unwrap_or_default();
         Transcript {
             messages,
+            context_size: self
+                .log
+                .view
+                .context
+                .as_ref()
+                .and_then(|context| context.size)
+                .unwrap_or_default(),
             model,
             kept: self.runtime().and_then(SessionRuntime::kept),
         }

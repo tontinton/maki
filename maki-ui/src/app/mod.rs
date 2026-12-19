@@ -1,8 +1,8 @@
 //! Elm-style `update(Msg) -> Vec<Action>`; side effects are dispatched by the caller.
 //! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
-//! `run_id` invalidates in-flight agent events. It bumps in exactly three
-//! places, one per transition: `start_run`, `handle_cancel`, and
-//! `AgentHandles::reopen`. Everything else only reads it.
+//! `run_id` invalidates in-flight agent events. It bumps in exactly four
+//! places, one per transition: `start_run`, `handle_cancel`, `rewound`
+//! and `TabSession::attach`. Everything else only reads it.
 
 mod agent_events;
 mod btw;
@@ -50,7 +50,7 @@ use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
-use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
+use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
@@ -559,6 +559,9 @@ pub struct App {
     pub(super) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
     pub(super) rewind_picker: RewindPicker,
+    /// The rewind the host has yet to confirm or refuse, see
+    /// [`Self::rewind_to`].
+    pub(super) pending_rewind: Option<RewindEntry>,
     pub(super) alert_modal: AlertModal,
     pub(super) help_modal: HelpModal,
     pub(super) usage_modal: UsageModal,
@@ -723,6 +726,7 @@ impl App {
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             rewind_picker: RewindPicker::new(),
+            pending_rewind: None,
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),
             usage_modal: UsageModal::new(),

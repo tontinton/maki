@@ -347,18 +347,35 @@ impl InterruptSource for Steering {
     }
 }
 
-/// The session as its keeper last took it, which may be ahead of storage.
-/// Holding it costs the session one copy at its next edit, as a queued write
-/// does.
-type Kept = Arc<Mutex<Option<Arc<StoredSession>>>>;
+/// A stored session's keeper, shared by its track and the host. `None` for
+/// an attached session, whose frontend still saves it.
+type Kept = Arc<Mutex<Option<Keeping>>>;
 
-/// A [`SessionKeeper`] that leaves what it took in [`Kept`].
 struct Keeping {
     keeper: SessionKeeper,
-    kept: Kept,
+    /// The session as the keeper last took it, which may be ahead of
+    /// storage. Holding it costs the session one copy at its next edit, as
+    /// a queued write does.
+    last: Option<Arc<StoredSession>>,
+    /// The claim of a session a rewind emptied, until it is kept again.
+    emptied: Option<SessionClaim>,
 }
 
-impl Persist for Keeping {
+impl Keeping {
+    /// A keeper on `writer` that has kept nothing yet.
+    fn on(writer: &Arc<StorageWriter>) -> Kept {
+        Arc::new(Mutex::new(Some(Self {
+            keeper: SessionKeeper::new(Arc::clone(writer)),
+            last: None,
+            emptied: None,
+        })))
+    }
+}
+
+/// The track's end of [`Kept`].
+struct SharedKeeper(Kept);
+
+impl Persist for SharedKeeper {
     fn keep(
         &mut self,
         session: &mut Arc<StoredSession>,
@@ -367,8 +384,29 @@ impl Persist for Keeping {
         meta: SessionMeta,
         usage: TokenUsage,
     ) {
-        self.keeper.keep(session, claim, transcript, meta, usage);
-        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(session));
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(keeping) = kept.as_mut() {
+            keeping.keeper.keep(session, claim, transcript, meta, usage);
+            keeping.last = Some(Arc::clone(session));
+            keeping.emptied = None;
+        }
+    }
+
+    fn emptied(&mut self, claim: &SessionClaim) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(keeping) = kept.as_mut() {
+            keeping.emptied = Some(claim.clone());
+        }
+    }
+}
+
+/// See [`SessionRuntime::delete_emptied`].
+fn delete_emptied(kept: &Kept) {
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(keeping) = kept.as_mut()
+        && let Some(claim) = keeping.emptied.take()
+    {
+        keeping.keeper.delete(claim, |_| {});
     }
 }
 
@@ -398,7 +436,7 @@ impl SessionRuntime {
         });
         let (stop, token) = SessionStop::under(&setup.stop, setup.resumed.id.id());
         setup.stop = token;
-        let kept = Kept::default();
+        let kept = Keeping::on(&writer);
         let steering = Arc::<Steering>::default();
         let (handle, events) = headless::spawn_interactive(InteractiveParams {
             excluded_tools: excluded_tools(&policy),
@@ -408,10 +446,7 @@ impl SessionRuntime {
             background: agent_background(&policy.background),
             setup,
             connector,
-            persist: Box::new(Keeping {
-                keeper: SessionKeeper::new(Arc::clone(&writer)),
-                kept: Arc::clone(&kept),
-            }),
+            persist: Box::new(SharedKeeper(Arc::clone(&kept))),
             interrupts: Some(Arc::clone(&steering) as Arc<dyn InterruptSource>),
         })
         .await;
@@ -471,10 +506,22 @@ impl SessionRuntime {
     /// The session with all it holds besides its transcript (tool outputs,
     /// meta), as of the last turn it kept. `None` before the first.
     pub(crate) fn kept(&self) -> Option<Arc<StoredSession>> {
-        self.kept
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref()?.last.clone()
+    }
+
+    /// Deletes the file of a session a rewind emptied, for a host that told
+    /// every client of the cut. The user asked for it, so it goes under the
+    /// runtime's own claim whoever wrote it, as for a session loaded and
+    /// rewound before any turn. One a later turn kept again stays. It stays
+    /// the keeper's, so the next turn a model answers writes it again.
+    pub(crate) fn delete_emptied(&self) {
+        delete_emptied(&self.kept);
+    }
+
+    /// See [`headless::InputSender::rewind`].
+    pub(crate) fn rewind(&self, through: Option<String>) -> Result<(), SessionClosed> {
+        self.handle.input_tx.rewind(through)
     }
 
     pub(crate) fn tool_names(&self) -> &[String] {
@@ -622,6 +669,7 @@ impl SessionRuntime {
             reader,
             lua,
             writer,
+            kept,
             ..
         } = self;
         // `Ok` with what the session left once it ended on its own, `Err`
@@ -654,6 +702,8 @@ impl SessionRuntime {
         // Only now: ending the session for plugins stopped the background
         // work that still spent.
         drop(track);
+        // The keeper holds the writer too, which only the last owner shuts.
+        drop(kept.lock().unwrap_or_else(PoisonError::into_inner).take());
         let Some(writer) = writer else {
             return;
         };
@@ -913,6 +963,10 @@ maki.api.register_tool({
     const JUMPED_AHEAD: &str = "nothing posted joins ahead of a post the run may not take";
     const CLOSED_TAKEN: &str = "a closed host hands over and offers nothing";
     const MOVED_PAST: &str = "a post the run moved past waits for the host's next offer";
+    const GONE_BEFORE_THE_RESET: &str =
+        "the agent's cut must leave the file for the host to delete";
+    const DELETED_WRONG: &str =
+        "the host's delete takes an emptied file whoever wrote it, and keeps one stored since";
 
     /// Fails its first request at once, then answers from its script.
     #[derive(Clone)]
@@ -1678,5 +1732,64 @@ maki.api.register_tool({
 
         assert!(!steering.heard(&QueueItemId(FIRST_ITEM.into())));
         assert!(taken(&steering).is_empty(), "{MOVED_PAST}");
+    }
+
+    /// The agent's cut to nothing leaves the file, so no client finds it
+    /// gone before the reset. The host's delete after it takes the file
+    /// whoever wrote it, as for a session loaded and rewound before any
+    /// turn, unless a prompt queued behind the rewind stored it again.
+    #[test_case(true, false ; "written_here_goes_after_the_reset")]
+    #[test_case(false, false ; "loaded_and_rewound_at_once_goes")]
+    #[test_case(true, true ; "stored_again_by_a_queued_prompt_stays")]
+    #[tokio::test]
+    async fn a_rewind_to_nothing_deletes_only_after_the_reset(by_turn: bool, stored_again: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let writer = writer(&tmp);
+        let kept = Keeping::on(&writer);
+        let mut track = SharedKeeper(Arc::clone(&kept));
+        let claim = SessionClaim::fresh(&dir);
+        let mut session = StoredSession::new(MODEL_ID, &tmp.path().to_string_lossy());
+        session.id = claim.id();
+        let mut session = Arc::new(session);
+        let held = |text: &str| HistorySnapshot::new(vec![Message::user(text.into())]);
+        if by_turn {
+            let meta = SessionMeta::default();
+            track.keep(
+                &mut session,
+                &claim,
+                &held(PROMPT),
+                meta,
+                TokenUsage::default(),
+            );
+        } else {
+            Arc::make_mut(&mut session).push_message(Message::user(PROMPT.into()));
+            claim.persist(&*session).unwrap();
+        }
+
+        track.emptied(&claim);
+        writer.flush().await;
+        assert!(
+            StoredSession::load(claim.id(), &dir).is_ok(),
+            "{GONE_BEFORE_THE_RESET}"
+        );
+
+        if stored_again {
+            let meta = SessionMeta::default();
+            track.keep(
+                &mut session,
+                &claim,
+                &held(NOTICE_BODY),
+                meta,
+                TokenUsage::default(),
+            );
+        }
+        delete_emptied(&kept);
+        writer.flush().await;
+        assert_eq!(
+            StoredSession::load(claim.id(), &dir).is_ok(),
+            stored_again,
+            "{DELETED_WRONG}"
+        );
     }
 }

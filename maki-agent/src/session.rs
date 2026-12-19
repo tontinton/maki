@@ -43,6 +43,11 @@ pub trait Persist: Send {
         meta: SessionMeta,
         usage: TokenUsage,
     );
+
+    /// A rewind left the session under `claim` with nothing in it, so
+    /// nothing is kept for it until a model answers again. Its file is the
+    /// host's to delete, once every client heard of the cut.
+    fn emptied(&mut self, _claim: &SessionClaim) {}
 }
 
 /// The calls `message` makes, whose state a session keeps beside its log.
@@ -309,6 +314,20 @@ impl SessionTrack {
             ledger,
             failed: false,
         }
+    }
+
+    /// See [`History::rewind`]. What is left is kept at once. A rewind to
+    /// nothing makes the session unborn again, see [`Persist::emptied`].
+    pub fn rewind(&mut self, through: Option<&str>) -> bool {
+        if !self.history.rewind(through, &mut self.gauge) {
+            return false;
+        }
+        if self.history.is_empty() {
+            self.unborn = true;
+            self.store.persist.emptied(&self.store.claim);
+        }
+        self.settle();
+        true
     }
 
     /// The first turn that leaves a transcript gives the session birth,

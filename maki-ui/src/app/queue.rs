@@ -249,7 +249,7 @@ impl App {
     }
 
     /// Push restored queue items only here, never in `restore_display`: on
-    /// load/rewind the display is restored before `respawn` swaps the shared
+    /// load or `/new` the display is restored before `attach` swaps the shared
     /// queue, so pushing earlier would fill a queue that is about to die.
     pub(crate) fn flush_restored_queue(&mut self) {
         // The live queue owns the text from here on, so the recovery

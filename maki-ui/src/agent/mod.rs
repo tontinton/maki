@@ -14,7 +14,8 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::{
-    CancelToken, CancelTrigger, Envelope, History, HistorySnapshot, SessionMailbox, SharedMessages,
+    CancelToken, CancelTrigger, Envelope, EventSender, HistorySnapshot, SessionMailbox,
+    SharedMessages,
 };
 #[cfg(test)]
 use maki_agent::{McpConfigErrors, McpSnapshotReader};
@@ -32,7 +33,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
-use crate::app::App;
+use crate::app::{App, RESTORE_RUN_ID};
 
 pub(crate) use self::host::HostUpdate;
 use self::host::{TabHost, TabStream};
@@ -41,19 +42,19 @@ pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 const CLIENT_NAME: &str = "maki";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Why a tab's agent loop is replaced.
-#[derive(Debug, PartialEq, Eq)]
+/// The WP2 harness still names the tab's session by its old type.
+#[cfg(test)]
+pub(crate) type AgentHandles = TabSession;
+
+/// Why the WP2 harness reopens a tab. A rewind no longer reopens one, so
+/// every reopen takes another session, as a load does.
+#[cfg(test)]
 pub(crate) enum Respawn {
-    /// The tab's own session moved on (rewind, `/new`). Its meta lags behind
-    /// the mailbox then, so the receipts it lists are not lost work.
-    Restart,
-    /// A stored session was loaded into the tab. The receipts it left
-    /// unanswered come back as lost notices, ahead of its restored queue.
     Load,
 }
 
-/// What every session a tab spawns shares. The host owns the stack they
-/// run on, so a respawn hands these on as they are.
+/// What every session a tab attaches shares. The host owns the stack they
+/// run on, so another session takes these as they are.
 #[derive(Clone)]
 pub(crate) struct AgentDeps {
     /// Only the WP2 harness reads these back to build its app.
@@ -86,17 +87,18 @@ impl TabStart {
 
 /// The tab's session on the host. What the tab asks of it (`queue`) goes
 /// out per session, so an old one can never take new input. The output
-/// channels are per-tab: `respawn` reuses them, so anyone still holding a
-/// sender (a Lua restore reply, a click, a call an old runtime moved to the
-/// background) can always deliver. Stale events are filtered by `run_id`,
-/// not by killing the channel.
-pub(crate) struct AgentHandles {
+/// channels are per-tab: [`Self::attach`] reuses them, so anyone still
+/// holding a sender (a Lua restore reply, a click, a call an old session
+/// moved to the background) can always deliver. Stale events are filtered
+/// by `run_id`, not by killing the channel.
+pub(crate) struct TabSession {
     pub(crate) agent_rx: UnboundedReceiver<Envelope>,
     pub(crate) agent_tx: UnboundedSender<Envelope>,
-    /// What the runtimes say, which the serving host passes on to `agent_tx`.
+    /// What the sessions say, which the serving host passes on to `agent_tx`.
     stream: TabStream,
-    /// What the host tells the tab besides the runtimes' events: settings
-    /// another client changed, and the answers to its side questions.
+    /// What the host tells the tab besides the sessions' events: settings
+    /// another client changed, refusals, the answers to its side questions
+    /// and what a rewind left.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
     /// Where the main chat answers its asks. A permission's answer reaches
     /// the host as a command, see [`TabHost`], and the rest reach the agent
@@ -104,8 +106,8 @@ pub(crate) struct AgentHandles {
     pub(crate) answer_tx: UnboundedSender<String>,
     pub(crate) history: SharedMessages,
     pub(crate) deps: AgentDeps,
-    /// The tab's intents for the host: prompts, removals and Esc, which is
-    /// a watermark on the tab's run ids, and its settings.
+    /// The tab's intents for the host: prompts, removals, rewinds and Esc,
+    /// which is a watermark on the tab's run ids, and its settings.
     pub(crate) queue: TabQueue,
     /// Ends the session, which Esc never does. Dropping it does too.
     teardown: CancelTrigger,
@@ -116,7 +118,7 @@ pub(crate) struct AgentHandles {
     task: AbortOnDropHandle<()>,
 }
 
-impl AgentHandles {
+impl TabSession {
     /// Only the tab's host task lives here, see [`AgentDeps`].
     pub(crate) fn open(
         start: TabStart,
@@ -124,7 +126,7 @@ impl AgentHandles {
         lua_handle: EventHandle,
         deps: AgentDeps,
     ) -> Self {
-        spawn_agent_internal(
+        attach_session(
             unbounded_channel(),
             TabStream::default(),
             start,
@@ -146,8 +148,7 @@ impl AgentHandles {
         app.shared_history = Some(Arc::clone(&self.history));
         app.keeper.attach(Arc::clone(&self.facts));
         app.queue.set_shared(self.queue.clone());
-        let restore_tx =
-            maki_agent::EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
+        let restore_tx = EventSender::new(self.agent_tx.clone(), RESTORE_RUN_ID);
         app.restore_event_tx = Some(restore_tx.clone());
         for chat in &mut app.chats {
             chat.set_restore_channel(Some(restore_tx.clone()));
@@ -193,11 +194,11 @@ impl AgentHandles {
         self.queue.cancel_subagent(tool_use_id);
     }
 
-    /// Respawn or shutdown: this session is done, whatever it was in the
-    /// middle of. What is still queued stays queued for the session file:
-    /// once it is withdrawn the host hands nothing more to the session and
-    /// the tab sends nothing more. The tab's checkpoints from here on are
-    /// the host's to finish once the session ended, see
+    /// Another session or shutdown: this session is done, whatever it was
+    /// in the middle of. What is still queued stays queued for the session
+    /// file: once it is withdrawn the host hands nothing more to the session
+    /// and the tab sends nothing more. The tab's checkpoints from here on
+    /// are the host's to finish once the session ended, see
     /// [`HostFacts::settle`]: the host task ends only after that write.
     pub(crate) fn cancel_all(&self) {
         self.facts.withdraw_queue();
@@ -213,23 +214,23 @@ impl AgentHandles {
         Arc::clone(&self.facts)
     }
 
-    /// The new session runs on the app's settings, permissions and Lua
-    /// handle.
-    pub(crate) fn reopen(&mut self, history: Vec<Message>, app: &mut App, reason: Respawn) {
-        // The output channel survives the respawn, so this bump is the only
-        // thing that makes the old runtime's in-flight envelopes stale. It lives
-        // here so no caller can respawn without it.
+    /// The tab took another session, a load or a `/new`, which runs on the
+    /// host from here on, on the app's settings, permissions and Lua handle,
+    /// and the one it had ends. A rewind never comes here: the host cuts
+    /// the session it serves.
+    pub(crate) fn attach(&mut self, history: Vec<Message>, app: &mut App) {
+        // The output channel survives the swap, so this bump is the only
+        // thing that makes the old session's in-flight envelopes stale. It
+        // lives here so no caller can swap without it.
         app.run_id += 1;
         let resumed = Resumed {
             id: SessionRef::from(app.state.session.id),
             history,
-            // A respawn carries the app's last reported count across, so
-            // the next request is not left guessing at its own prompt.
             context_size: app.state.context_size,
             frame: app.state.session.frame().cloned(),
             session: None,
         };
-        let new = spawn_agent_internal(
+        let new = attach_session(
             (
                 self.agent_tx.clone(),
                 mem::replace(&mut self.agent_rx, unbounded_channel().1),
@@ -246,10 +247,8 @@ impl AgentHandles {
         // so they land where the new host serves them.
         self.apply_to_app(app);
         // The first restored prompt can start a run at once, and that run
-        // has to drain the lost notices with it.
-        if reason == Respawn::Load {
-            app.restore_lost_background();
-        }
+        // has to drain the lost notices with it. A new session has none.
+        app.restore_lost_background();
         app.flush_restored_queue();
         old.cancel_all();
     }
@@ -288,12 +287,12 @@ pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duratio
     }
 }
 
-/// The tab's runtime, attached to the host, and the task that serves the
+/// The tab's session, attached to the host, and the task that serves the
 /// tab from it. The mirror and the mailbox are in place before this
 /// returns, so a checkpoint never sees a session that is not there yet.
-/// The old runtime's tail the stream relays, with run ids below
+/// The old session's tail the stream relays, with run ids below
 /// `runs_from`, is no measure of this one's transcript.
-fn spawn_agent_internal(
+fn attach_session(
     (agent_tx, agent_rx): (UnboundedSender<Envelope>, UnboundedReceiver<Envelope>),
     stream: TabStream,
     start: TabStart,
@@ -301,7 +300,7 @@ fn spawn_agent_internal(
     lua_handle: EventHandle,
     deps: AgentDeps,
     runs_from: u64,
-) -> AgentHandles {
+) -> TabSession {
     let Resumed {
         id,
         history,
@@ -314,15 +313,11 @@ fn spawn_agent_internal(
         config,
         permissions,
     } = start;
-    // Seeded empty because the history below publishes the real snapshot
+    // Seeded empty because the host publishes the real snapshot
     // synchronously, before any handle escapes: a checkpoint adopting the
     // empty one would wipe a resumed conversation from disk.
     let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
     publish_live_history(id.id(), &mirror);
-    let transcript = history.clone();
-    let history = History::restored(history)
-        .with_frame(frame)
-        .with_mirror(Arc::clone(&mirror));
     let mailbox = SessionMailbox::register(id.id());
     let (teardown, stop) = CancelToken::new();
     let (runtime_answers, answers) = unbounded_channel();
@@ -338,8 +333,9 @@ fn spawn_agent_internal(
         permissions,
         connector: deps.connector.clone(),
         mailbox: mailbox.clone(),
-        history,
-        transcript,
+        transcript: history,
+        frame,
+        mirror: Arc::clone(&mirror),
         gauge: ContextGauge::restored(context_size),
         events: stream.sender(),
         answer_tx: runtime_answers.clone(),
@@ -372,7 +368,7 @@ fn spawn_agent_internal(
     );
     let task = AbortOnDropHandle::new(tokio::spawn(host.serve(events)));
 
-    AgentHandles {
+    TabSession {
         agent_rx,
         agent_tx,
         stream,
@@ -455,7 +451,8 @@ mod tests {
     use super::shared_queue::{QueueItem, QueuedInput};
     use super::*;
     use crate::app::Mode;
-    use crate::app::tests::enter_runtime;
+    use crate::app::tests::{enter_runtime, test_app};
+    use crate::components::test_model;
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -472,8 +469,16 @@ mod tests {
     const NO_CALL: &str = "the agent never reached the provider";
     const NO_TURN_END: &str = "the run never reported that it was over";
     const GATE_CLOSED: &str = "the in-flight call is no longer waiting to be released";
-    const SEED_NOT_LIVE: &str = "the respawned session publishes a seed for the app's session";
+    const SEED_NOT_LIVE: &str = "the attached session publishes a seed for the app's session";
+    const RUN_ID_NOT_BUMPED_ONCE: &str = "each attach must bump run_id exactly once";
+    const FIRST_SENDER_CLOSED: &str = "a sender from before two attaches must still deliver";
+    const NOT_DELIVERED: &str = "the probe or the restored item never reached the tab channel";
+    const RESTORED_NOT_ONCE: &str = "the restored item must run in the new session exactly once";
+    const MIRROR_NOT_WIRED: &str = "attach wires the live mirror into the app";
+    const SEED_SNAPSHOT_SEEN: &str =
+        "a checkpoint right after attach must not see the seeded empty snapshot";
     const LOST_ID: &str = "toolu_lost_on_exit";
+    const NOTICES_NOT_RESTORED: &str = "a loaded session's lost work never reached its first run";
     const AGENT_PANIC: &str = "agent loop panicked";
     const BEHIND_ENDED: &str = "a tab that fell behind the host lost its session";
     const OTHER_TAB_MOVED: &str = "a switch in one tab must not move another tab's model";
@@ -484,11 +489,9 @@ mod tests {
     const NO_FEED_ROOM: usize = 0;
 
     /// Hands every session of a tab the provider a slot holds, the way the
-    /// WP2 harness builds its scripted one. `gate` parks each connect until
-    /// the test drops the gate's sender.
+    /// WP2 harness builds its scripted one.
     struct SlotConnector {
         slot: Arc<ArcSwap<ModelSlot>>,
-        gate: Option<AsyncMutex<UnboundedReceiver<()>>>,
     }
 
     impl Connector for SlotConnector {
@@ -497,16 +500,11 @@ mod tests {
             _model: &'a mut Model,
             _timeouts: Timeouts,
         ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
-            Box::pin(async move {
-                if let Some(gate) = &self.gate {
-                    let _ = gate.lock().await.recv().await;
-                }
-                Ok(Arc::clone(&self.slot.load().provider))
-            })
+            Box::pin(async move { Ok(Arc::clone(&self.slot.load().provider)) })
         }
     }
 
-    impl AgentHandles {
+    impl TabSession {
         /// The WP2 harness's way in: the host connects every session of the
         /// tab to the provider its slot holds, under the harness's
         /// permissions. The host's stack carries the config and output
@@ -520,14 +518,32 @@ mod tests {
             lua_handle: EventHandle,
             deps: AgentDeps,
         ) -> Self {
+            let model = model_slot.load().model.clone();
+            let start = TabStart {
+                config: SessionConfig {
+                    model: model.spec(),
+                    mode: SessionMode::Build,
+                    thinking: None,
+                    fast: false,
+                    yolo: permissions.is_yolo(),
+                    workflow: false,
+                    context_window: None,
+                },
+                model,
+                permissions: Arc::clone(permissions),
+            };
             let connector = SlotConnector {
                 slot: Arc::clone(model_slot),
-                gate: None,
             };
-            spawn_through(connector, resumed, permissions, lua_handle, deps)
+            let deps = AgentDeps {
+                connector: Some(Arc::new(connector)),
+                ..deps
+            };
+            Self::open(start, resumed, lua_handle, deps)
         }
 
-        /// The harness's respawn. The tab's sessions keep connecting the way
+        /// The harness's way to load a session into the tab, see
+        /// [`TabSession::attach`]. The tab's sessions keep connecting the way
         /// [`Self::spawn`] set up, so the slot it hands again changes nothing.
         pub(crate) fn respawn(
             &mut self,
@@ -536,38 +552,10 @@ mod tests {
             _config: AgentConfig,
             _tool_output_lines: ToolOutputLines,
             app: &mut App,
-            reason: Respawn,
+            _reason: Respawn,
         ) {
-            self.reopen(history, app, reason);
+            self.attach(history, app);
         }
-    }
-
-    fn spawn_through(
-        connector: SlotConnector,
-        resumed: Resumed,
-        permissions: &Arc<PermissionManager>,
-        lua_handle: EventHandle,
-        deps: AgentDeps,
-    ) -> AgentHandles {
-        let model = connector.slot.load().model.clone();
-        let start = TabStart {
-            config: SessionConfig {
-                model: model.spec(),
-                mode: SessionMode::Build,
-                thinking: None,
-                fast: false,
-                yolo: permissions.is_yolo(),
-                workflow: false,
-                context_window: None,
-            },
-            model,
-            permissions: Arc::clone(permissions),
-        };
-        let deps = AgentDeps {
-            connector: Some(Arc::new(connector)),
-            ..deps
-        };
-        AgentHandles::open(start, resumed, lua_handle, deps)
     }
 
     /// Never answers, so a run on it only ends by a cancel.
@@ -595,18 +583,18 @@ mod tests {
 
     fn stub_slot() -> Arc<ArcSwap<ModelSlot>> {
         Arc::new(ArcSwap::from_pointee(ModelSlot {
-            model: crate::components::test_model(),
+            model: test_model(),
             provider: Arc::new(StubProvider),
         }))
     }
 
-    fn stub_spawn_with(initial_history: Vec<Message>) -> (AgentHandles, Arc<ArcSwap<ModelSlot>>) {
+    fn stub_spawn_with(initial_history: Vec<Message>) -> (TabSession, Arc<ArcSwap<ModelSlot>>) {
         let model_slot = stub_slot();
         let handles = spawn_on(&model_slot, initial_history);
         (handles, model_slot)
     }
 
-    fn stub_spawn() -> (AgentHandles, Arc<ArcSwap<ModelSlot>>) {
+    fn stub_spawn() -> (TabSession, Arc<ArcSwap<ModelSlot>>) {
         stub_spawn_with(Vec::new())
     }
 
@@ -645,10 +633,7 @@ mod tests {
         }
     }
 
-    fn spawn_on(
-        model_slot: &Arc<ArcSwap<ModelSlot>>,
-        initial_history: Vec<Message>,
-    ) -> AgentHandles {
+    fn spawn_on(model_slot: &Arc<ArcSwap<ModelSlot>>, initial_history: Vec<Message>) -> TabSession {
         spawn_with(model_slot, initial_history, test_deps())
     }
 
@@ -656,8 +641,8 @@ mod tests {
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         initial_history: Vec<Message>,
         deps: AgentDeps,
-    ) -> AgentHandles {
-        AgentHandles::spawn(
+    ) -> TabSession {
+        TabSession::spawn(
             model_slot,
             Resumed {
                 history: initial_history,
@@ -671,25 +656,16 @@ mod tests {
         )
     }
 
-    fn respawn_with(
-        handles: &mut AgentHandles,
-        history: Vec<Message>,
-        model_slot: &Arc<ArcSwap<ModelSlot>>,
-        app: &mut App,
-        reason: Respawn,
-    ) {
+    /// The WP2 scenarios' reopen, through their shim.
+    fn respawn(handles: &mut TabSession, model_slot: &Arc<ArcSwap<ModelSlot>>, app: &mut App) {
         handles.respawn(
-            history,
+            Vec::new(),
             model_slot,
             AgentConfig::default(),
             ToolOutputLines::default(),
             app,
-            reason,
+            Respawn::Load,
         );
-    }
-
-    fn respawn(handles: &mut AgentHandles, model_slot: &Arc<ArcSwap<ModelSlot>>, app: &mut App) {
-        respawn_with(handles, Vec::new(), model_slot, app, Respawn::Restart);
     }
 
     /// Reports which model the agent handed it, then ends the turn with a
@@ -750,7 +726,7 @@ mod tests {
     fn named_model(model_id: &str) -> Model {
         Model {
             id: model_id.into(),
-            ..crate::components::test_model()
+            ..test_model()
         }
     }
 
@@ -761,7 +737,7 @@ mod tests {
         })
     }
 
-    fn push_prompt(handles: &AgentHandles, run_id: u64, text: &str) {
+    fn push_prompt(handles: &TabSession, run_id: u64, text: &str) {
         handles.queue.push(QueueItem::Message(QueuedInput {
             text: text.into(),
             input: AgentInput {
@@ -784,7 +760,7 @@ mod tests {
     /// The failed turn's `Error` is what says the run is over. Queue the next
     /// prompt before it and the running turn swallows it as an interrupt, so
     /// the second request never happens.
-    fn await_turn_end(handles: &mut AgentHandles) {
+    fn await_turn_end(handles: &mut TabSession) {
         loop {
             let envelope = wait_next(&mut handles.agent_rx, LONG_TIMEOUT).expect(NO_TURN_END);
             if matches!(envelope.event, AgentEvent::Error { .. }) {
@@ -794,7 +770,7 @@ mod tests {
     }
 
     fn drive_turn(
-        handles: &mut AgentHandles,
+        handles: &mut TabSession,
         reported: &Receiver<String>,
         run_id: u64,
         text: &str,
@@ -805,7 +781,7 @@ mod tests {
         model_id
     }
 
-    fn switch_to(handles: &AgentHandles, spec: &str) {
+    fn switch_to(handles: &TabSession, spec: &str) {
         handles
             .queue
             .configure(ConfigChange::Model { model: spec.into() });
@@ -854,17 +830,17 @@ mod tests {
         assert!(!handles.is_finished(), "{BEHIND_ENDED}");
     }
 
-    /// A respawn starts the new session on the model the tab shows, so a
+    /// An attach starts the new session on the model the tab shows, so a
     /// pick made before a `/new` or a session load holds after it.
     #[test]
-    fn a_respawned_session_runs_on_the_tabs_model() {
+    fn an_attached_session_runs_on_the_tabs_model() {
         let _runtime = enter_runtime();
         let (provider, reported) = recorder();
         let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
         let mut handles = spawn_on(&cell, Vec::new());
-        let mut app = crate::app::tests::test_app();
+        let mut app = test_app();
         app.state.update_model(&named_model(MODEL_B));
-        respawn(&mut handles, &cell, &mut app);
+        handles.attach(Vec::new(), &mut app);
 
         assert_eq!(
             drive_turn(&mut handles, &reported, app.run_id, FIRST_PROMPT),
@@ -896,71 +872,52 @@ mod tests {
         assert_eq!(next, MODEL_B, "{SWITCH_IN_FLIGHT}");
     }
 
-    /// Senders captured before any respawn (Lua restore replies, clicks) must
-    /// still reach the live receiver, and restored queue items must land in
-    /// the freshly wired queue, not the one that just died. The respawned
-    /// session stays parked connecting its model until the queue has been
-    /// checked: running free, it could pop the item first and leave the
-    /// queue empty.
+    /// Senders captured before any attach (Lua restore replies, clicks)
+    /// still reach the live receiver, and a restored item lands in the new
+    /// session's queue, not the one that just ended. The host hands it to
+    /// the session as soon as it is queued, connected or not, so the panel
+    /// may have let it go already. Only the drain after its run proves it
+    /// ran exactly once.
     #[test]
-    fn respawn_twice_keeps_channel_and_delivers_restored_queue() {
+    fn attaching_twice_keeps_channel_and_delivers_restored_queue() {
         let _runtime = enter_runtime();
-        let (open_connect, gate) = unbounded_channel::<()>();
-        let model_slot = stub_slot();
-        let connector = SlotConnector {
-            slot: Arc::clone(&model_slot),
-            gate: Some(AsyncMutex::new(gate)),
-        };
-        let mut handles = spawn_through(
-            connector,
-            Resumed::fresh(),
-            &test_permissions(),
-            EventHandle::disconnected_for_test(),
-            test_deps(),
-        );
-        let pre_gen1_sender =
-            maki_agent::EventSender::new(handles.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
+        let (provider, _reported) = recorder();
+        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
+        let mut handles = spawn_on(&cell, Vec::new());
+        let first_sender = EventSender::new(handles.agent_tx.clone(), RESTORE_RUN_ID);
 
-        let mut app = crate::app::tests::test_app();
+        let mut app = test_app();
         let run_id_before = app.run_id;
-        respawn(&mut handles, &model_slot, &mut app);
-        assert_eq!(app.run_id, run_id_before + 1);
+        handles.attach(Vec::new(), &mut app);
+        assert_eq!(app.run_id, run_id_before + 1, "{RUN_ID_NOT_BUMPED_ONCE}");
 
         app.state.session_mut().meta.queued_messages = vec![RESTORED_TEXT.into()];
-        respawn(&mut handles, &model_slot, &mut app);
-        assert_eq!(
-            app.run_id,
-            run_id_before + 2,
-            "each respawn must bump run_id exactly once"
-        );
-        assert_eq!(
-            app.queue.text_messages(),
-            [RESTORED_TEXT],
-            "the restored item lands in the new queue exactly once"
-        );
-        drop(open_connect);
+        handles.attach(Vec::new(), &mut app);
+        assert_eq!(app.run_id, run_id_before + 2, "{RUN_ID_NOT_BUMPED_ONCE}");
 
-        pre_gen1_sender
+        first_sender
             .send(AgentEvent::TextDelta {
                 text: PROBE_TEXT.into(),
             })
-            .expect("pre-generation-1 sender must still deliver after two respawns");
+            .expect(FIRST_SENDER_CLOSED);
 
         let mut probe_seen = false;
-        let mut consumed_seen = false;
-        while !(probe_seen && consumed_seen) {
-            let envelope = wait_next(&mut handles.agent_rx, LONG_TIMEOUT)
-                .expect("probe or restored queue item never reached the tab channel");
+        let mut drained = false;
+        let mut consumed = 0;
+        while !(probe_seen && drained) {
+            let envelope = wait_next(&mut handles.agent_rx, LONG_TIMEOUT).expect(NOT_DELIVERED);
             match envelope.event {
                 AgentEvent::TextDelta { ref text } if text == PROBE_TEXT => probe_seen = true,
                 AgentEvent::QueueItemConsumed { ref text, .. } => {
                     assert_eq!(text, RESTORED_TEXT);
                     assert_eq!(envelope.run_id, app.run_id);
-                    consumed_seen = true;
+                    consumed += 1;
                 }
+                AgentEvent::QueueDrained => drained |= envelope.run_id == app.run_id,
                 _ => {}
             }
         }
+        assert_eq!(consumed, 1, "{RESTORED_NOT_ONCE}");
     }
 
     /// If the seeded empty snapshot ever outlived `spawn`, the next checkpoint
@@ -980,47 +937,32 @@ mod tests {
     }
 
     #[test]
-    fn respawn_publishes_the_new_history_into_the_app_mirror() {
+    fn attach_publishes_the_new_history_into_the_app_mirror() {
         let _runtime = enter_runtime();
-        let (mut handles, model_slot) = stub_spawn();
-        let mut app = crate::app::tests::test_app();
-        respawn_with(
-            &mut handles,
-            vec![Message::user(RESUMED_HISTORY_TEXT.into())],
-            &model_slot,
-            &mut app,
-            Respawn::Restart,
-        );
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        handles.attach(vec![Message::user(RESUMED_HISTORY_TEXT.into())], &mut app);
 
-        let mirror = app
-            .shared_history
-            .as_ref()
-            .expect("respawn wires the live mirror into the app");
+        let mirror = app.shared_history.as_ref().expect(MIRROR_NOT_WIRED);
         let snapshot = mirror.load();
-        assert_eq!(
-            snapshot.messages.len(),
-            1,
-            "a checkpoint right after respawn must not see the seeded empty snapshot"
-        );
+        assert_eq!(snapshot.messages.len(), 1, "{SEED_SNAPSHOT_SEEN}");
         assert_eq!(snapshot.messages[0].user_text(), Some(RESUMED_HISTORY_TEXT));
     }
 
     /// A loaded session's lost notices are queued before its restored prompt
-    /// can start a run, so that first run carries them. A restart brings none
-    /// back: the meta lags behind the mailbox there.
-    #[test_case(Respawn::Load, true ; "load_restores_before_the_queue_runs")]
-    #[test_case(Respawn::Restart, false ; "restart_restores_nothing")]
-    fn respawn_restores_lost_notices_only_for_a_loaded_session(reason: Respawn, restored: bool) {
+    /// can start a run, so that first run carries them.
+    #[test]
+    fn a_loaded_session_restores_its_lost_notices_before_its_queue_runs() {
         let _runtime = enter_runtime();
         let (provider, _reported) = recorder();
         let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
         let mut handles = spawn_on(&cell, Vec::new());
-        let mut app = crate::app::tests::test_app();
+        let mut app = test_app();
         let meta = &mut app.state.session_mut().meta;
         meta.pending_background = vec![LOST_ID.into()];
         meta.queued_messages = vec![RESTORED_TEXT.into()];
 
-        respawn_with(&mut handles, Vec::new(), &cell, &mut app, reason);
+        handles.attach(Vec::new(), &mut app);
 
         let mut observed = false;
         loop {
@@ -1031,22 +973,22 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(observed, restored);
+        assert!(observed, "{NOTICES_NOT_RESTORED}");
     }
 
     /// A monitor can prompt before the user sends anything, so the seed has to
     /// know whether the chat plans, and its effort, from the moment the
-    /// session exists, before it connected. `/new` and loads respawn under a
+    /// session exists, before it connected. `/new` and loads attach under a
     /// new id with no settings to inherit.
     #[test]
-    fn a_respawned_seed_starts_with_the_chat_settings() {
+    fn an_attached_seed_starts_with_the_chat_settings() {
         let _runtime = enter_runtime();
-        let (mut handles, model_slot) = stub_spawn();
-        let mut app = crate::app::tests::test_app();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
         app.set_mode(Mode::Plan);
         app.state.thinking = ThinkingConfig::Adaptive;
 
-        respawn(&mut handles, &model_slot, &mut app);
+        handles.attach(Vec::new(), &mut app);
         let id = app.state.session.id;
         let seed = AgentSeed::live(id).expect(SEED_NOT_LIVE);
         assert_eq!(seed.chat_opts(), app.request_options());
@@ -1079,12 +1021,12 @@ mod tests {
     }
 
     /// A tab on the app's own settings, so the host starts where it does.
-    fn open_for(app: &App, connector: impl Connector + 'static) -> AgentHandles {
+    fn open_for(app: &App, connector: impl Connector + 'static) -> TabSession {
         let deps = AgentDeps {
             connector: Some(Arc::new(connector)),
             ..test_deps()
         };
-        AgentHandles::open(
+        TabSession::open(
             TabStart::of(app),
             Resumed::fresh(),
             EventHandle::disconnected_for_test(),
@@ -1098,7 +1040,7 @@ mod tests {
     fn a_pick_reaches_the_host_ahead_of_the_next_prompt() {
         let _runtime = enter_runtime();
         let (provider, reported) = recorder();
-        let mut app = crate::app::tests::test_app();
+        let mut app = test_app();
         let mut handles = open_for(&app, RefusesModelB { provider });
         app.state.update_model(&named_model(MODEL_A));
 
@@ -1116,7 +1058,7 @@ mod tests {
     fn a_failed_switch_takes_the_tab_back_to_the_kept_model() {
         let _runtime = enter_runtime();
         let (provider, _reported) = recorder();
-        let mut app = crate::app::tests::test_app();
+        let mut app = test_app();
         let kept = app.state.model.spec();
         let mut handles = open_for(&app, RefusesModelB { provider });
         app.state.update_model(&named_model(MODEL_B));

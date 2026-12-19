@@ -51,6 +51,14 @@ fn event(event: &AgentEvent) -> AgentEvent {
         AgentEvent::HistoryReplaced { messages } => AgentEvent::HistoryReplaced {
             messages: messages.clone(),
         },
+        AgentEvent::HistoryCut {
+            keep_through,
+            context_size,
+        } => AgentEvent::HistoryCut {
+            keep_through: keep_through.clone(),
+            context_size: *context_size,
+        },
+        AgentEvent::RewindMissed => AgentEvent::RewindMissed,
         AgentEvent::QueueItemConsumed { text, images } => AgentEvent::QueueItemConsumed {
             text: text.clone(),
             images: images.clone(),
