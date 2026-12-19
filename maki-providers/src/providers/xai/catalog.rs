@@ -10,7 +10,7 @@ use tracing::{debug, warn};
 
 use crate::AgentError;
 use crate::model::{ModelInfo, ModelPricing};
-use crate::providers::status_and_text;
+use crate::providers::{oauth_loopback, status_and_text};
 
 use super::auth;
 
@@ -81,10 +81,7 @@ impl From<CachedModel> for ModelInfo {
             )),
             supports_thinking: Some(model.reasoning),
             supports_vision: Some(model.vision),
-            tier: None,
-            provider_info: None,
-            extra: None,
-            effort: None,
+            ..Default::default()
         }
     }
 }
@@ -123,10 +120,6 @@ pub(crate) async fn list_models(access: &str, force: bool) -> Result<Vec<ModelIn
         .into_iter()
         .map(ModelInfo::from)
         .collect())
-}
-
-pub(crate) async fn refresh(access: &str) -> Result<Vec<ModelInfo>, AgentError> {
-    list_models(access, true).await
 }
 
 pub(crate) fn invalidate() {
@@ -184,7 +177,7 @@ fn unavailable() -> AgentError {
 }
 
 async fn fetch_catalog(access: &str) -> FetchOutcome {
-    let Ok(client) = auth::http_client(FETCH_TIMEOUT) else {
+    let Ok(client) = oauth_loopback::side_client(FETCH_TIMEOUT) else {
         return FetchOutcome::Transient;
     };
 
@@ -307,9 +300,15 @@ fn normalize_entry(value: &serde_json::Value) -> EntryResult {
         return EntryResult::Malformed;
     };
 
+    let known = super::SPEC
+        .models()
+        .iter()
+        .find(|entry| entry.prefixes.iter().any(|p| normalized.starts_with(p)));
     let supplied_max = first_value(obj, meta, &["maxCompletionTokens", "max_completion_tokens"]);
     let max_tokens = match supplied_max {
-        None => known_max_tokens(&normalized).unwrap_or(DEFAULT_UNKNOWN_MAX_TOKENS),
+        None => known
+            .and_then(|entry| entry.max_output_tokens)
+            .unwrap_or(DEFAULT_UNKNOWN_MAX_TOKENS),
         Some(value) => {
             let Some(max) = positive_u32(value, MAX_OUTPUT_TOKENS) else {
                 return EntryResult::Malformed;
@@ -321,10 +320,6 @@ fn normalize_entry(value: &serde_json::Value) -> EntryResult {
         }
     };
 
-    let known = super::SPEC
-        .models()
-        .iter()
-        .find(|entry| entry.prefixes.iter().any(|p| normalized.starts_with(p)));
     let vision = first_bool(obj, meta, &["acceptsImages"])
         .or_else(|| parse_accepts_images(first_value(obj, meta, &["inputModalities"])))
         .or_else(|| known.and_then(|entry| entry.supports_vision))
@@ -359,14 +354,6 @@ fn normalize_entry(value: &serde_json::Value) -> EntryResult {
         context_window,
         max_tokens: max_tokens.min(context_window),
     })
-}
-
-fn known_max_tokens(model_id: &str) -> Option<u32> {
-    super::SPEC
-        .models()
-        .iter()
-        .find(|entry| entry.prefixes.iter().any(|p| model_id.starts_with(p)))
-        .and_then(|entry| entry.max_output_tokens)
 }
 
 fn safe_model_id(value: Option<&str>) -> Option<String> {

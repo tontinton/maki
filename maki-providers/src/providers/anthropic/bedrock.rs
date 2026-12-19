@@ -2,7 +2,6 @@ use std::env;
 use std::error::Error;
 use std::fmt::Display;
 use std::future::Future;
-use std::iter;
 use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
 
@@ -28,6 +27,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::headers::header_pairs;
+use crate::http::error_chain;
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider};
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse};
@@ -89,12 +89,6 @@ pub(crate) fn is_enabled() -> bool {
     env::var("CLAUDE_CODE_USE_BEDROCK").is_ok_and(|v| v == "1")
 }
 
-fn resolve_bedrock_top_p() -> Option<f64> {
-    // Bedrock is built from the anthropic branch, so it honours the anthropic
-    // slug's `top_p`; there is no `bedrock` section to read.
-    maki_config::providers::top_p_for(super::SLUG)
-}
-
 fn auth_from_env() -> Auth {
     let auth = choose_auth(
         env::var(BEARER_TOKEN_ENV).ok(),
@@ -151,6 +145,8 @@ impl CredentialCache {
             }
             Err(error) => error,
         };
+        // The SDK's errors keep the useful part (an expired SSO session, a
+        // missing profile) in their sources.
         let message = error_chain(&error);
         if let Cached::Fresh { credentials, .. } = &*cached
             && !expired(credentials, now)
@@ -252,15 +248,6 @@ fn signing_error(e: impl Display) -> AgentError {
     AgentError::Config {
         message: format!("signing the Bedrock request: {e}"),
     }
-}
-
-/// The SDK's errors keep the useful part (an expired SSO session, a missing
-/// profile) in their sources.
-fn error_chain(error: &(dyn Error + 'static)) -> String {
-    iter::successors(Some(error), |&e| e.source())
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ")
 }
 
 fn decode_eventstream_frame(buf: &[u8]) -> Result<(usize, Option<Vec<u8>>), AgentError> {
@@ -367,7 +354,9 @@ impl Bedrock {
             client: super::super::http_client(timeouts),
             auth: auth_from_env(),
             base_url: env::var(BASE_URL_ENV).ok(),
-            top_p: resolve_bedrock_top_p(),
+            // Bedrock is built from the anthropic branch, so it honours the
+            // anthropic slug's `top_p`; there is no `bedrock` section to read.
+            top_p: maki_config::providers::top_p_for(super::SLUG),
             region: OnceCell::new(),
         }
     }
@@ -588,6 +577,7 @@ fn decode_event_payload(payload: &[u8]) -> Result<(String, String), AgentError> 
 #[cfg(test)]
 mod tests {
     use std::future::{Ready, ready};
+    use std::iter;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::UNIX_EPOCH;
     use tokio::sync::mpsc::unbounded_channel;

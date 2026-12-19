@@ -225,13 +225,7 @@ impl Copilot {
         let request = auth
             .listing
             .finish(self.client.get(format!("{}{MODELS_PATH}", auth.endpoint)))?;
-        let body_text = super::send_request(&self.client, request, |response| async move {
-            if !response.status().is_success() {
-                return Err(AgentError::from_response(response).await);
-            }
-            Ok(response.text().await?)
-        })
-        .await?;
+        let body_text = success_text(&self.client, request).await?;
 
         let body: CopilotModelsResponse = serde_json::from_str(&body_text)?;
         let mut models = body
@@ -504,8 +498,7 @@ impl CopilotModel {
                 .model_picker_category
                 .and_then(CopilotModelCategory::tier),
             provider_info: Some(Arc::new(reasoning)),
-            extra: None,
-            effort: None,
+            ..Default::default()
         }
     }
 
@@ -705,6 +698,16 @@ async fn discover_api_endpoint(client: &Client, token: &str, graphql_url: &str) 
     }
 }
 
+async fn success_text(client: &Client, request: Request) -> Result<String, AgentError> {
+    super::send_request(client, request, |response| async move {
+        if !response.status().is_success() {
+            return Err(AgentError::from_response(response).await);
+        }
+        Ok(response.text().await?)
+    })
+    .await
+}
+
 async fn try_discover_api_endpoint(
     client: &Client,
     token: &str,
@@ -717,13 +720,7 @@ async fn try_discover_api_endpoint(
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&body)?)
         .build()?;
-    let body_text = super::send_request(client, request, |response| async move {
-        if !response.status().is_success() {
-            return Err(AgentError::from_response(response).await);
-        }
-        Ok(response.text().await?)
-    })
-    .await?;
+    let body_text = success_text(client, request).await?;
 
     let parsed: GraphQlResponse = serde_json::from_str(&body_text)?;
     parsed
@@ -767,14 +764,11 @@ fn copilot_auth_from_resolved(auth: &super::ResolvedAuth) -> Result<CopilotAuth,
         .ok_or_else(|| AgentError::Config {
             message: "dynamic Copilot provider missing Bearer authorization header".into(),
         })?;
-
-    Ok(CopilotAuth {
-        token,
-        endpoint: auth
-            .base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_API_ENDPOINT.into()),
-    })
+    let endpoint = auth
+        .base_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_API_ENDPOINT.into());
+    Ok(CopilotAuth { token, endpoint })
 }
 
 fn messages_body(

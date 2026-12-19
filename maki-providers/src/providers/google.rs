@@ -36,6 +36,7 @@ const DEFAULT_MODEL: &str = "google/gemini-2.5-pro";
 const LOGIN_URL: &str = "https://aistudio.google.com/apikey";
 const FEATURES: &str = "Native Gemini API with thinking support";
 pub(crate) const API_KEY_HEADER: &str = "x-goog-api-key";
+const KEY_HEADER: KeyHeader = KeyHeader::Raw(API_KEY_HEADER);
 const FLASH_MAX_THINKING: u32 = 24_576;
 const PRO_MAX_THINKING: u32 = 32_768;
 
@@ -105,18 +106,6 @@ fn create_with_auth(
 
 inventory::submit!(SPEC.config_row());
 
-fn resolve_google_base_url() -> Option<String> {
-    let config = maki_config::providers::ProvidersConfig::load();
-    maki_config::providers::resolve_base_url(SLUG, config.get(SLUG))
-}
-
-fn resolve_auth_from_key(key: &str, base_url: Option<String>) -> Result<ResolvedAuth, AgentError> {
-    Ok(
-        ResolvedAuth::new(SLUG, vec![(API_KEY_HEADER.into(), key.to_string())])?
-            .with_base_url(base_url),
-    )
-}
-
 pub struct Google {
     client: Client,
     auth: Arc<Mutex<ResolvedAuth>>,
@@ -132,8 +121,10 @@ pub struct Google {
 impl Google {
     pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
         let pool = KeyPool::resolve(SLUG, ENV_VAR)?;
-        let resolved_base_url = resolve_google_base_url();
-        let resolved = resolve_auth_from_key(pool.current(), resolved_base_url.clone())?;
+        let resolved_base_url = super::resolve_base_url(SLUG);
+        let resolved = KEY_HEADER
+            .auth(SLUG, pool.current())?
+            .with_base_url(resolved_base_url.clone());
         Ok(Self {
             client: http_client(timeouts),
             auth: Arc::new(Mutex::new(resolved)),
@@ -148,13 +139,12 @@ impl Google {
         auth: Arc<Mutex<super::ResolvedAuth>>,
         timeouts: super::Timeouts,
     ) -> Self {
-        let resolved_base_url = auth.lock().unwrap().base_url.clone();
         Self {
             client: http_client(timeouts),
             auth,
             key_pool: None,
             stream_timeout: timeouts.stream,
-            resolved_base_url,
+            resolved_base_url: None,
             fallback_base_url: None,
         }
     }
@@ -218,7 +208,7 @@ impl Google {
         }
 
         let tool_decls = convert_tools(tools);
-        if !tool_defs_empty(&tool_decls) {
+        if !tool_decls.is_empty() {
             body["tools"] = json!([{"functionDeclarations": tool_decls}]);
         }
 
@@ -304,14 +294,15 @@ impl Provider for Google {
                 return Ok(());
             }
             let pool = blocking(|| KeyPool::resolve(SLUG, ENV_VAR)).await?;
-            *self.auth.lock().unwrap() =
-                resolve_auth_from_key(pool.current(), self.resolved_base_url.clone())?;
+            *self.auth.lock().unwrap() = KEY_HEADER
+                .auth(SLUG, pool.current())?
+                .with_base_url(self.resolved_base_url.clone());
             Ok(())
         })
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        KeyRotation::over(&self.key_pool, &self.auth, KeyHeader::Raw(API_KEY_HEADER))
+        KeyRotation::over(&self.key_pool, &self.auth, KEY_HEADER)
     }
 }
 
@@ -468,12 +459,6 @@ fn tool_parameters(tool: &Value) -> Option<Value> {
         .is_some_and(|props| !props.is_empty());
     has_properties.then(|| schema.clone())
 }
-
-fn tool_defs_empty(tool_decls: &[Value]) -> bool {
-    tool_decls.is_empty()
-}
-
-// --- SSE response types ---
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

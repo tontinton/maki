@@ -11,6 +11,7 @@ use std::time::Duration;
 use bytes::Buf;
 use futures::stream::try_unfold;
 use futures::{Stream, TryStreamExt};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{HeaderMap, HeaderName};
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Proxy, Request, RequestBuilder, Response};
@@ -59,6 +60,11 @@ pub(crate) const UNAUTHORIZED_STATUS: u16 = 401;
 const BAD_REQUEST_STATUS: u16 = 400;
 const AUTHORIZATION_HEADER: &str = "authorization";
 const BEARER_PREFIX: &str = "Bearer ";
+const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 #[cfg(test)]
 const TEST_HEADERS_INVALID: &str = "a test's auth headers must parse";
 
@@ -377,20 +383,13 @@ pub(crate) fn with_prefix<'a>(
     }
 }
 
+pub(crate) fn resolve_base_url(slug: &str) -> Option<String> {
+    let config = maki_config::providers::ProvidersConfig::load();
+    maki_config::providers::resolve_base_url(slug, config.get(slug))
+}
+
 pub(crate) fn urlenc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => {
-                out.push('%');
-                out.push_str(&format!("{b:02X}"));
-            }
-        }
-    }
-    out
+    utf8_percent_encode(s, UNRESERVED).to_string()
 }
 
 #[derive(Deserialize)]
@@ -655,10 +654,7 @@ impl KeyPool {
                 message: format!("{env_var} is empty"),
             });
         }
-        Ok(Self {
-            keys: Arc::new(keys),
-            index: Arc::new(AtomicUsize::new(0)),
-        })
+        Ok(Self::from_keys(keys))
     }
 
     pub fn resolve(slug: &str, env_var: &str) -> Result<Self, AgentError> {
@@ -1021,6 +1017,9 @@ mod tests {
     #[test_case("a b", "a%20b" ; "space")]
     #[test_case("a:b", "a%3Ab" ; "colon")]
     #[test_case("abc", "abc"   ; "passthrough")]
+    #[test_case("-_.~", "-_.~" ; "unreserved_marks")]
+    #[test_case("é", "%C3%A9"  ; "multibyte")]
+    #[test_case("+/%=", "%2B%2F%25%3D" ; "reserved")]
     fn urlenc_encodes(input: &str, expected: &str) {
         assert_eq!(urlenc(input), expected);
     }

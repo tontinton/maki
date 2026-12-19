@@ -12,7 +12,9 @@ use tracing::warn;
 use crate::model::{FactSource, Model, ModelFamily, ThinkingSupport};
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::aperture::NO_PATH_PREFIX;
-use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use crate::providers::openai_compat::{
+    DEFAULT_MAX_TOKENS_FIELD, OpenAiCompatConfig, OpenAiCompatProvider,
+};
 use crate::spec::{
     ApertureRoute, AuthDoc, Build, CatalogDoc, GeneratedDocs, LoginConfig, Native, ProviderSpec,
 };
@@ -31,15 +33,13 @@ const CODING_BASE_URL: &str = "https://api.z.ai/api/coding/paas/v4";
 const DEFAULT_MODEL: &str = "zai/glm-5.3";
 const CODING_MODEL: &str = "zai/glm-5.4";
 const LOGIN_URL: &str = "https://z.ai/manage-apikey/apikey-list";
-const MAX_TOKENS_FIELD: &str = "max_tokens";
 const AUTH_NOTE: &str = "(shared across both endpoints)";
 const MODELS_NOTE: &str = "The model list comes from the `/models` endpoint of the plan you log in with, so a model Z.AI adds shows up without a Maki update. A model missing from the table above reads its limits, vision and rates from models.dev, and its tier from the closest row (`glm-5.5` is strong like `glm-5`). The coding plan's models.dev entry lends limits and vision to a model only that plan serves so far, and never its zero rates.";
 
 static CONFIG_STANDARD: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(SLUG),
-    api_key_env: Cow::Borrowed(ENV_VAR),
     base_url: Cow::Borrowed(BASE_URL),
-    max_tokens_field: Cow::Borrowed(MAX_TOKENS_FIELD),
+    max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
     include_stream_usage: false,
     usage_cost: false,
     provider_name: Cow::Borrowed(DISPLAY_NAME),
@@ -190,14 +190,9 @@ pub struct Zai {
 
 impl Zai {
     pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve("zai", &CONFIG_STANDARD.api_key_env)?;
-        let mut auth = ResolvedAuth::bearer("zai", pool.current())?;
-        let provider_config = maki_config::providers::ProvidersConfig::load();
-        if let Some(url) =
-            maki_config::providers::resolve_base_url("zai", provider_config.get("zai"))
-        {
-            auth.base_url = Some(url);
-        }
+        let pool = KeyPool::resolve(SLUG, ENV_VAR)?;
+        let auth = ResolvedAuth::bearer(SLUG, pool.current())?
+            .with_base_url(super::resolve_base_url(SLUG));
         Ok(Self {
             compat: OpenAiCompatProvider::new(&CONFIG_STANDARD, timeouts),
             auth: Arc::new(Mutex::new(auth)),

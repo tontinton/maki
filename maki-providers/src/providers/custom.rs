@@ -91,7 +91,6 @@ fn create_from(
     timeouts: Timeouts,
 ) -> Result<Box<dyn Provider>, AgentError> {
     let protocol = def.protocol.ok_or_else(|| unknown_provider(slug))?;
-    let api_key_env = resolve_api_key_env(slug, Some(def));
     let resolved = ResolvedAuth::bearer(slug, pool.current())?
         .with_base_url(resolve_base_url(slug, Some(def)));
     let auth = Arc::new(Mutex::new(resolved));
@@ -100,10 +99,7 @@ fn create_from(
     // `auth.base_url`, which outranks anything the config could carry here, so
     // restating it would be the same string twice. The slug is what matters,
     // since that is how the compat layer finds `<SLUG>_BASE_URL` at all.
-    let options = CodecOptions {
-        api_key_env: api_key_env.into(),
-        ..CodecOptions::new(protocol, slug.to_owned())
-    };
+    let options = CodecOptions::new(protocol, slug.to_owned());
     Ok(super::codec::build(options, auth, timeouts))
 }
 
