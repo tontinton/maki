@@ -286,6 +286,13 @@ impl State {
                 self.heard.remove(item);
                 self.insert_live(item).into_iter().collect()
             }
+            // It joined the run in flight, which names it from here on.
+            SessionEvent::Steered {
+                item: Some(item), ..
+            } => {
+                self.heard.remove(item);
+                Vec::new()
+            }
             SessionEvent::MessageCommitted(committed)
                 if matches!(committed.message.role, Role::User)
                     && !committed.message.is_from_host() =>
@@ -696,7 +703,7 @@ mod tests {
     use maki_protocol::testing::FakeHost;
     use maki_protocol::{
         AskKinds, AskResolver, CommittedMessage, DoneReason, QueueItem, QueuedWork, RunId,
-        SessionTotals,
+        SessionTotals, SteerKind,
     };
     use maki_providers::Message;
     use serde_json::json;
@@ -794,12 +801,31 @@ mod tests {
                 id: item(id),
                 by: None,
                 work: QueuedWork::Compact { instructions: None },
+                steer: false,
             }],
         }
     }
 
     fn handed_over(id: &str) -> Vec<SessionEvent> {
         vec![queued(id), SessionEvent::Queue { items: Vec::new() }]
+    }
+
+    fn joined(id: &str) -> Vec<SessionEvent> {
+        vec![
+            queued(id),
+            started(&[SECOND]),
+            SessionEvent::Steered {
+                kind: SteerKind::Interrupted,
+                text: TEXT.into(),
+                item: Some(item(id)),
+            },
+        ]
+    }
+
+    fn joined_and_ran(id: &str) -> Vec<SessionEvent> {
+        let mut events = joined(id);
+        events.extend([committed(id), ended()]);
+        events
     }
 
     /// What the pump does with a root event.
@@ -831,6 +857,8 @@ mod tests {
     #[test_case(handed_over(FIRST), true ; "handed_to_the_agent")]
     #[test_case(vec![started(&[FIRST])], true ; "running")]
     #[test_case(vec![started(&[FIRST]), committed(FIRST), ended()], false ; "ran")]
+    #[test_case(joined(FIRST), true ; "joined_a_running_run")]
+    #[test_case(joined_and_ran(FIRST), false ; "joined_a_run_that_ended")]
     #[test_case(Vec::new(), false ; "left_unheard")]
     fn a_resent_key_is_settled_by_what_went_by(history: Vec<SessionEvent>, held: bool) {
         let mut state = serving();

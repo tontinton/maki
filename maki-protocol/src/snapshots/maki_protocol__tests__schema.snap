@@ -483,6 +483,18 @@ expression: catalog()
     "requires_action",
     "unreachable"
   ],
+  "LoginPage": [
+    {
+      "code": "hello",
+      "paste": true,
+      "url": "https://mcp.example.com"
+    }
+  ],
+  "LoginRequest": [
+    {
+      "provider": "openai"
+    }
+  ],
   "McpServerConfig": [
     {
       "args": [
@@ -716,7 +728,9 @@ expression: catalog()
     "session_exists",
     "invalid_value",
     "command_usage",
-    "not_running"
+    "not_running",
+    "login_failed",
+    "login_in_progress"
   ],
   "RunCause": [
     {
@@ -1221,6 +1235,12 @@ expression: catalog()
         "features": {
           "steer": 1
         },
+        "logins": [
+          {
+            "id": "openai",
+            "name": "OpenAI"
+          }
+        ],
         "version": "0.8.0"
       },
       "id": "3n1JkqdKt4wRBXkNUyC5Ev"
@@ -1292,7 +1312,8 @@ expression: catalog()
     "message_dropped",
     "continued",
     "compact_deferred",
-    "compact_continued"
+    "compact_continued",
+    "interrupted"
   ],
   "StopReason": [
     "end_turn",

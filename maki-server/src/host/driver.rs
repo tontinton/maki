@@ -3,16 +3,17 @@
 //! writer of the session's view, queue and asks.
 
 use std::future::{Future, pending};
+use std::iter;
 use std::mem;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use maki_agent::headless::{Canceller, SessionInput};
+use maki_agent::headless::{self, Batch, BatchKey, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
 use maki_agent::{
-    AgentEvent, Envelope, InputId, InputSource, RunLedger, RunTotals, SessionDefaults,
+    AgentEvent, AgentInput, Envelope, InputId, InputSource, RunLedger, RunTotals, SessionDefaults,
     SessionEndReason, SubagentInfo,
 };
 use maki_protocol::{
@@ -20,8 +21,8 @@ use maki_protocol::{
     CommandAck, CommandInfo, CommandKey, CommittedMessage, ConfigChange, DropReason, EndReason,
     ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
     QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig,
-    SessionEvent, SessionId, SessionTotals, Subscriber, Subscription, SubscriptionId, ToolCallId,
-    ToolInfo, feature,
+    SessionEvent, SessionId, SessionTotals, SteerKind, Subscriber, Subscription, SubscriptionId,
+    ToolCallId, ToolInfo, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
@@ -40,10 +41,11 @@ use super::{
 use crate::asks::{AskKind, AskRouter, Audience, RaisedQuestion, Waiter, answers, file_context};
 use crate::lua::LuaHost;
 use crate::projection::{self, Child, Input, Projected, Projection};
-use crate::runtime::{RuntimeEvents, SessionRuntime};
+use crate::runtime::{RuntimeEvents, SessionRuntime, Steering};
 use crate::services::commands::{Attached, Queued, SessionCommands};
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
+const ITEM_TAKEN: &str = "the run in flight already took the item";
 const CALL_NOT_RUNNING: &str = "no call of the session runs under this id";
 const SUBAGENT_NOT_RUNNING: &str = "no subagent of the session runs under this id";
 const NO_CONFIG: &str = "the session announced no config";
@@ -126,6 +128,29 @@ struct Dispatch {
     cause: RunCause,
     /// The sender of its item.
     by: Option<SubscriptionId>,
+    joining: Joining,
+}
+
+/// What prompts must agree on to share a run: the sender, whose attendance
+/// its asks follow, and the agent's [`BatchKey`].
+type JoinKey = (Option<SubscriptionId>, BatchKey);
+
+/// What the open root run takes off the queue at a turn boundary.
+enum Joining {
+    /// Nothing: no run is open, it compacts, or a cut ends it.
+    Closed,
+    /// Steers, and the prompts that share its key. A run that resolves an
+    /// MCP prompt has no key, so only steers join it.
+    Open(Option<JoinKey>),
+}
+
+impl Joining {
+    fn takes(&self, queued: &QueueItem, key: &JoinKey) -> bool {
+        match self {
+            Self::Closed => false,
+            Self::Open(run_key) => queued.steer || run_key.as_ref() == Some(key),
+        }
+    }
 }
 
 impl Dispatch {
@@ -171,6 +196,10 @@ pub(super) struct Driver {
     registration: Registration,
     acks: Acks,
     dispatched: Option<Dispatch>,
+    /// Where the run in flight takes queued prompts from. The queue stays
+    /// the fold's: this only holds what the run took until it lands.
+    steering: Arc<Steering>,
+    joining: Joining,
     input_ended: bool,
     end_reason: Option<EndReason>,
     closers: Vec<oneshot::Sender<SessionTotals>>,
@@ -294,6 +323,7 @@ impl Driver {
             projection: Projection::new(mint as fn() -> String, settled.clone()),
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
             canceller: runtime.canceller(),
+            steering: runtime.steering(),
             spend: Arc::clone(runtime.spend()),
             lifecycle: Lifecycle::Running(Box::new(runtime)),
             events,
@@ -311,6 +341,7 @@ impl Driver {
             registration,
             acks: Acks::default(),
             dispatched: None,
+            joining: Joining::Closed,
             input_ended: false,
             end_reason: None,
             closers: Vec::new(),
@@ -367,6 +398,7 @@ impl Driver {
     }
 
     fn finalize(mut self) {
+        self.steering.release();
         self.drop_queue(DropReason::SessionEnded, None);
         let mut totals = self.settled;
         projection::add(&mut totals, &projection::spent(self.spend.totals()));
@@ -418,6 +450,9 @@ impl Driver {
                     return;
                 }
             }
+            if let AgentEvent::QueueItemConsumed { text, .. } = &event {
+                self.steered(text);
+            }
         }
         let child = subagent.as_ref().map(|info| Child {
             info,
@@ -433,12 +468,102 @@ impl Driver {
         }
     }
 
-    /// Opens the run of dispatched work, as its sender's.
+    /// Opens the run of dispatched work, as its sender's. From here on the
+    /// prompts queued behind it may join it.
     fn start(&mut self, dispatch: Dispatch) {
+        self.joining = dispatch.joining;
         let projected = self.projection.project(Input::Started {
             cause: dispatch.cause,
         });
         self.publish_projected(projected, dispatch.by.as_ref());
+        self.offer_steering();
+    }
+
+    /// The run landed the oldest item it took, so the item joins it.
+    fn steered(&mut self, text: &str) {
+        let Some(item) = self.steering.landed() else {
+            return;
+        };
+        let by = self
+            .log
+            .view
+            .queue
+            .iter()
+            .find(|queued| queued.id == item)
+            .and_then(|queued| queued.by.clone());
+        let steered = SessionEvent::Steered {
+            kind: SteerKind::Interrupted,
+            text: text.to_owned(),
+            item: Some(item),
+        };
+        self.log.publish(None, by, steered);
+    }
+
+    /// Offers the run in flight the prompts at the front of the queue it
+    /// takes, to take at its next turn boundary. What it took and has not
+    /// landed yet stays out of the offer.
+    fn offer_steering(&mut self) {
+        self.steering.withdraw();
+        if matches!(self.joining, Joining::Closed) {
+            return;
+        }
+        let free = self
+            .log
+            .view
+            .queue
+            .iter()
+            .filter(|queued| !self.steering.holds(&queued.id));
+        let offer = self.prompts_while(free, |queued, key| self.joining.takes(queued, key));
+        self.steering.offer(offer);
+    }
+
+    /// The prompts at the front of `queued` that may share a run and that
+    /// `joins` takes, each as the agent runs it, up to the first that cannot.
+    fn prompts_while<'a>(
+        &self,
+        queued: impl IntoIterator<Item = &'a QueueItem>,
+        joins: impl Fn(&QueueItem, &JoinKey) -> bool,
+    ) -> Vec<(QueueItemId, AgentInput)> {
+        queued
+            .into_iter()
+            .map_while(|queued| {
+                let Ok(SessionInput::Prompt(input)) =
+                    self.session_input(queued.work.clone(), queued.by.as_ref())
+                else {
+                    return None;
+                };
+                let key = (queued.by.clone(), batch_key(&input)?);
+                joins(queued, &key).then(|| (queued.id.clone(), input))
+            })
+            .collect()
+    }
+
+    /// What the ended run took and never landed never ran, so it stays
+    /// queued, unless a cancel or remove named it.
+    fn settle_unlanded(&mut self) {
+        for (item, reason) in self.steering.release() {
+            self.drop_item(item, reason, None);
+        }
+    }
+
+    /// Cancels the run in flight, or the work handed over for one. A cut
+    /// run takes nothing more off the queue.
+    fn cut_run(&mut self) {
+        self.joining = Joining::Closed;
+        self.steering.withdraw();
+        self.canceller.cancel();
+    }
+
+    /// Cuts the run if it took `item` and has not landed it, since the run
+    /// is about to read it. The item drops for `reason` as the run ends,
+    /// unless it landed first and the run's end is its end.
+    fn cut_if_taken(&mut self, item: &QueueItemId, reason: DropReason) -> bool {
+        self.steering.withdraw();
+        let taken = self.steering.cancel(item, reason);
+        if taken {
+            self.cut_run();
+        }
+        taken
     }
 
     /// Work the agent stopped before starting still gets its one run.
@@ -464,9 +589,13 @@ impl Driver {
                 SessionEvent::RunEnded { .. } => {
                     let withdrawn = self.router.withdraw_thread(origin.as_ref());
                     let root = origin.is_none();
+                    if root {
+                        self.joining = Joining::Closed;
+                    }
                     self.log.publish(origin, by.cloned(), event);
                     self.publish_withdrawn(withdrawn);
                     if root {
+                        self.settle_unlanded();
                         self.dispatch();
                         self.end_if_drained();
                     }
@@ -575,7 +704,10 @@ impl Driver {
         );
     }
 
+    /// An item the run holds unlanded is left to the run's end, which drops
+    /// it unless the run landed it first.
     fn drop_queue(&mut self, reason: DropReason, by: Option<&SubscriptionId>) {
+        self.steering.withdraw();
         let queued: Vec<QueueItemId> = self
             .log
             .view
@@ -584,7 +716,9 @@ impl Driver {
             .map(|item| item.id.clone())
             .collect();
         for item in queued {
-            self.drop_item(item, reason.clone(), by);
+            if !self.steering.cancel(&item, reason.clone()) {
+                self.drop_item(item, reason.clone(), by);
+            }
         }
     }
 
@@ -602,8 +736,10 @@ impl Driver {
     }
 
     /// Hands the oldest queued item to the agent once it answered every
-    /// input before, so a run's cause names exactly the items it runs. An
-    /// item that cannot run any more leaves the queue, and the next one goes.
+    /// input before, so a run's cause names exactly the items it runs. The
+    /// prompts behind it that would share its run go with it, so a burst
+    /// that queued up behind a run costs one run and one request. An item
+    /// that cannot run any more leaves the queue, and the next one goes.
     fn dispatch(&mut self) {
         while self.runtime().is_some_and(SessionRuntime::idle)
             && self.dispatched.is_none()
@@ -611,7 +747,7 @@ impl Driver {
             && !self.log.view.queue.is_empty()
         {
             let mut items = self.log.view.queue.clone();
-            let QueueItem { id, by, work } = items.remove(0);
+            let QueueItem { id, by, work, .. } = items.remove(0);
             let input = match self.session_input(work, by.as_ref()) {
                 Ok(input) => input,
                 Err(message) => {
@@ -619,22 +755,26 @@ impl Driver {
                     continue;
                 }
             };
-            // The prompt joins the history under its item, so clients find
-            // it by the key they sent, after a reopen too.
-            let input = match input {
-                SessionInput::Prompt(input) => SessionInput::Keyed {
-                    key: id.0.clone(),
-                    input,
-                },
-                other => other,
-            };
-            let cause = match &input {
-                SessionInput::Prompt(_) | SessionInput::Keyed { .. } | SessionInput::Batch(_) => {
-                    RunCause::Prompt { items: vec![id] }
+            // `session_input` reads an item as a prompt or a compaction.
+            let (input, cause, joining) = match input {
+                SessionInput::Prompt(first) => {
+                    let key = batch_key(&first).map(|key| (by.clone(), key));
+                    let joined = match &key {
+                        Some(first_key) => self.prompts_while(&items, |_, key| key == first_key),
+                        None => Vec::new(),
+                    };
+                    items.drain(..joined.len());
+                    let prompts: Vec<_> = iter::once((id, first)).chain(joined).collect();
+                    let cause = RunCause::Prompt {
+                        items: prompts.iter().map(|(item, _)| item.clone()).collect(),
+                    };
+                    // Never empty: it holds the front item.
+                    let Some(batch) = Batch::of(prompts.into_iter().map(batched).collect()) else {
+                        return;
+                    };
+                    (SessionInput::Batch(batch), cause, Joining::Open(key))
                 }
-                SessionInput::Compact(_) | SessionInput::Compaction { .. } => {
-                    RunCause::Compact { item: id }
-                }
+                compaction => (compaction, RunCause::Compact { item: id }, Joining::Closed),
             };
             let Some(Ok(sent)) = self.runtime().map(|runtime| runtime.send(input)) else {
                 return;
@@ -644,6 +784,7 @@ impl Driver {
                 input: sent,
                 cause,
                 by,
+                joining,
             });
         }
     }
@@ -973,50 +1114,18 @@ impl Driver {
     ) -> Result<CommandAck, ApiError> {
         match command {
             Command::Prompt { input } => {
-                if let Some(raw) = input
-                    .images
-                    .iter()
-                    .find_map(|image| match &image.media_type {
-                        ImageMediaType::Unknown(raw) => Some(raw),
-                        _ => None,
-                    })
-                {
-                    return Err(unknown(None, raw));
-                }
-                let queued = self
-                    .commands
-                    .queued(&input.text)
-                    .map_err(|usage| rejected(RejectCode::CommandUsage, &usage))?;
-                let command = match queued {
-                    Queued::Compact(instructions) => {
-                        return self.enqueue(by, key, QueuedWork::Compact { instructions });
-                    }
-                    Queued::Command(name) => Some(name),
-                    Queued::Prompt => None,
-                };
-                let (mode, workflow) = self
-                    .log
-                    .view
-                    .config
-                    .as_ref()
-                    .map_or((Mode::Build, self.defaults.workflow), |config| {
-                        (config.mode.clone(), config.workflow)
-                    });
-                let work = QueuedWork::Prompt {
-                    input,
-                    mode,
-                    workflow,
-                    command,
-                };
-                self.enqueue(by, key, work)
+                let work = self.prompt_work(input)?;
+                self.enqueue(by, key, work, false)
+            }
+            Command::Steer { input } => {
+                let work = self.prompt_work(input)?;
+                self.enqueue(by, key, work, true)
             }
             Command::Compact { instructions } => {
-                self.enqueue(by, key, QueuedWork::Compact { instructions })
+                self.enqueue(by, key, QueuedWork::Compact { instructions }, false)
             }
             Command::QueueRemove { item } => {
-                if !self.unqueue(item, DropReason::Removed, by) {
-                    return Err(rejected(RejectCode::ItemNotQueued, ITEM_NOT_QUEUED));
-                }
+                self.unqueue(item, DropReason::Removed, by)?;
                 Ok(CommandAck::Accepted)
             }
             Command::QueueMove { item, to } => self.requeue(&item, to, by),
@@ -1041,7 +1150,6 @@ impl Driver {
                     .publish(None, Some(by.clone()), SessionEvent::Draft { text });
                 Ok(CommandAck::Accepted)
             }
-            Command::Steer { .. } => Err(unsupported(feature::STEER)),
             Command::Rewind { .. } => Err(unsupported(feature::REWIND)),
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
             Command::TaskStop { .. } => Err(unsupported(feature::TASK_STOP)),
@@ -1063,14 +1171,55 @@ impl Driver {
         }
     }
 
+    /// What a prompt queues as: a leading `/compact` is a compaction, and
+    /// any other prompt keeps the session's mode and workflow of now.
+    fn prompt_work(&self, input: PromptInput) -> Result<QueuedWork, ApiError> {
+        if let Some(raw) = input
+            .images
+            .iter()
+            .find_map(|image| match &image.media_type {
+                ImageMediaType::Unknown(raw) => Some(raw),
+                _ => None,
+            })
+        {
+            return Err(unknown(None, raw));
+        }
+        let queued = self
+            .commands
+            .queued(&input.text)
+            .map_err(|usage| rejected(RejectCode::CommandUsage, &usage))?;
+        let command = match queued {
+            Queued::Compact(instructions) => return Ok(QueuedWork::Compact { instructions }),
+            Queued::Command(name) => Some(name),
+            Queued::Prompt => None,
+        };
+        let (mode, workflow) = self
+            .log
+            .view
+            .config
+            .as_ref()
+            .map_or((Mode::Build, self.defaults.workflow), |config| {
+                (config.mode.clone(), config.workflow)
+            });
+        Ok(QueuedWork::Prompt {
+            input,
+            mode,
+            workflow,
+            command,
+        })
+    }
+
     /// The item is the command's key (decision 15). A key the session
     /// already queued, runs or committed a prompt under is a resend, even
-    /// one the ack cache lost, like after a reopen, so it acts once.
+    /// one the ack cache lost, like after a reopen, so it acts once. A steer
+    /// queues behind the steers before it and ahead of the rest, and the run
+    /// in flight takes it whatever its mode. It never cuts a run.
     fn enqueue(
         &mut self,
         by: &SubscriptionId,
         key: &CommandKey,
         work: QueuedWork,
+        steer: bool,
     ) -> Result<CommandAck, ApiError> {
         let id = QueueItemId(key.0.clone());
         if self.knows_item(&id) {
@@ -1080,43 +1229,73 @@ impl Driver {
             return Err(ended(&self.session));
         }
         let mut items = self.log.view.queue.clone();
-        items.push(QueueItem {
+        let at = if steer {
+            items.iter().take_while(|queued| queued.steer).count()
+        } else {
+            items.len()
+        };
+        let item = QueueItem {
             id: id.clone(),
             by: Some(by.clone()),
             work,
-        });
+            steer,
+        };
+        items.insert(at, item);
         self.log
             .publish(None, Some(by.clone()), SessionEvent::Queue { items });
         self.dispatch();
+        self.offer_steering();
         Ok(CommandAck::Queued { item: id })
     }
 
-    fn unqueue(&mut self, item: QueueItemId, reason: DropReason, by: &SubscriptionId) -> bool {
-        if !self.log.view.queue.iter().any(|queued| queued.id == item) {
-            return false;
-        }
-        self.drop_item(item, reason, Some(by));
-        self.end_if_drained();
-        true
+    /// Drops `item` if it is still queued. It never cuts a run: one the run
+    /// in flight took is refused, since the run reads it unless it is cut
+    /// first, and then it drops for `reason` instead of queueing again.
+    fn unqueue(
+        &mut self,
+        item: QueueItemId,
+        reason: DropReason,
+        by: &SubscriptionId,
+    ) -> Result<(), ApiError> {
+        self.steering.withdraw();
+        let unqueued = if self.steering.cancel(&item, reason.clone()) {
+            Err(rejected(RejectCode::ItemNotQueued, ITEM_TAKEN))
+        } else if self.log.view.queue.iter().any(|queued| queued.id == item) {
+            self.drop_item(item, reason, Some(by));
+            self.end_if_drained();
+            Ok(())
+        } else {
+            Err(rejected(RejectCode::ItemNotQueued, ITEM_NOT_QUEUED))
+        };
+        self.offer_steering();
+        unqueued
     }
 
+    /// An item the run in flight took cannot move any more. It is refused,
+    /// and the run keeps it.
     fn requeue(
         &mut self,
         item: &QueueItemId,
         to: u32,
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
+        self.steering.withdraw();
         let mut items = self.log.view.queue.clone();
-        let from = items
-            .iter()
-            .position(|queued| queued.id == *item)
-            .ok_or_else(|| rejected(RejectCode::ItemNotQueued, ITEM_NOT_QUEUED))?;
-        let moved = items.remove(from);
-        let to = usize::try_from(to).map_or(items.len(), |to| to.min(items.len()));
-        items.insert(to, moved);
-        self.log
-            .publish(None, Some(by.clone()), SessionEvent::Queue { items });
-        Ok(CommandAck::Accepted)
+        let from = items.iter().position(|queued| queued.id == *item);
+        let moved = match from {
+            _ if self.steering.holds(item) => Err(rejected(RejectCode::ItemNotQueued, ITEM_TAKEN)),
+            Some(from) => {
+                let moved = items.remove(from);
+                let to = usize::try_from(to).map_or(items.len(), |to| to.min(items.len()));
+                items.insert(to, moved);
+                self.log
+                    .publish(None, Some(by.clone()), SessionEvent::Queue { items });
+                Ok(CommandAck::Accepted)
+            }
+            None => Err(rejected(RejectCode::ItemNotQueued, ITEM_NOT_QUEUED)),
+        };
+        self.offer_steering();
+        moved
     }
 
     /// `All` stops the work in flight and drops every queued item.
@@ -1128,19 +1307,22 @@ impl Driver {
         match target {
             CancelTarget::Run { run } => {
                 if self.open_root_run().is_some_and(|record| record.run == run) {
-                    self.canceller.cancel();
+                    self.cut_run();
                 }
             }
             CancelTarget::Item { item } => {
-                if self.holds(&item) {
-                    self.canceller.cancel();
-                } else {
-                    self.unqueue(item, DropReason::Cancelled, by);
+                if !self.cut_if_taken(&item, DropReason::Cancelled)
+                    && self
+                        .unqueue(item.clone(), DropReason::Cancelled, by)
+                        .is_err()
+                    && self.holds(&item)
+                {
+                    self.cut_run();
                 }
             }
             CancelTarget::All => {
                 if self.root_running() || self.dispatched.is_some() {
-                    self.canceller.cancel();
+                    self.cut_run();
                 }
                 self.drop_queue(DropReason::Cancelled, Some(by));
                 self.end_if_drained();
@@ -1172,25 +1354,35 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
-    /// Whether `item` is queued, held by the agent, or a prompt the history
-    /// committed under it.
+    /// Whether `item` is queued, held by the agent, named by a run this
+    /// epoch, or a prompt the history committed under it.
     fn knows_item(&self, item: &QueueItemId) -> bool {
         self.log.view.queue.iter().any(|queued| queued.id == *item)
             || self.holds(item)
+            || self
+                .log
+                .view
+                .root
+                .runs
+                .iter()
+                .any(|record| runs(&record.cause, item))
             || self.log.view.root.transcript.iter().any(|committed| {
                 committed.message.role == Role::User
                     && committed.message.message_id.as_ref() == Some(&item.0)
             })
     }
 
-    /// Whether the agent holds `item`: handed over, and its run not ended.
+    /// Whether the agent holds `item`: handed over, taken by the run in
+    /// flight, or named by it, and that run not ended.
     fn holds(&self, item: &QueueItemId) -> bool {
-        self.dispatched
-            .as_ref()
-            .map(|dispatch| &dispatch.cause)
-            .into_iter()
-            .chain(self.open_root_run().map(|record| &record.cause))
-            .any(|cause| runs(cause, item))
+        self.steering.holds(item)
+            || self
+                .dispatched
+                .as_ref()
+                .map(|dispatch| &dispatch.cause)
+                .into_iter()
+                .chain(self.open_root_run().map(|record| &record.cause))
+                .any(|cause| runs(cause, item))
     }
 
     fn configure(
@@ -1433,6 +1625,18 @@ async fn finished(lifecycle: &mut Lifecycle) {
     }
 }
 
+/// A prompt as its run takes it: its message joins the history under its
+/// item, so clients find it by the key they sent, after a reopen too. The
+/// host draws no prompt, so the run announces none.
+fn batched((item, input): (QueueItemId, AgentInput)) -> headless::Queued {
+    headless::Queued {
+        text: input.message.clone(),
+        input,
+        shown: true,
+        key: Some(item.0),
+    }
+}
+
 /// Whether a run of `cause` runs `item`.
 fn runs(cause: &RunCause, item: &QueueItemId) -> bool {
     match cause {
@@ -1453,12 +1657,16 @@ fn epoch_ms(at: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use maki_agent::RunOrigin;
+    use maki_agent::{AgentMode, RunOrigin};
     use test_case::test_case;
 
     use super::*;
 
     const INPUT: InputId = 3;
+    const ITEM: &str = "k-1";
+    const SENDER: &str = "s-1";
+    const OTHER_SENDER: &str = "s-2";
+    const PLAN: &str = "plan.md";
 
     fn started(origin: RunOrigin) -> AgentEvent {
         AgentEvent::RunStarted { origin }
@@ -1490,7 +1698,43 @@ mod tests {
             input: INPUT,
             cause: RunCause::Prompt { items: Vec::new() },
             by: None,
+            joining: Joining::Closed,
         };
         assert_eq!(dispatch.opened_by(&event, root_running), opens);
+    }
+
+    fn join_key(by: &str, mode: AgentMode, source: InputSource) -> JoinKey {
+        (Some(SubscriptionId(by.into())), (mode, false, source))
+    }
+
+    fn built_by(by: &str) -> JoinKey {
+        join_key(by, AgentMode::Build, InputSource::Tui)
+    }
+
+    fn planned() -> JoinKey {
+        join_key(SENDER, AgentMode::Plan(PLAN.into()), InputSource::Tui)
+    }
+
+    #[test_case(Joining::Open(None), true, built_by(SENDER), true ; "an_mcp_prompt_run_takes_a_steer")]
+    #[test_case(Joining::Open(None), false, built_by(SENDER), false ; "an_mcp_prompt_run_takes_no_other_prompt")]
+    #[test_case(Joining::Open(Some(built_by(SENDER))), false, built_by(SENDER), true ; "a_prompt_like_the_run_joins_it")]
+    #[test_case(Joining::Open(Some(built_by(SENDER))), false, built_by(OTHER_SENDER), false ; "another_senders_prompt_waits")]
+    #[test_case(Joining::Open(Some(built_by(SENDER))), false, join_key(SENDER, AgentMode::Build, InputSource::Acp), false ; "another_sources_prompt_waits")]
+    #[test_case(Joining::Open(Some(built_by(SENDER))), false, planned(), false ; "another_modes_prompt_waits")]
+    #[test_case(Joining::Open(Some(built_by(SENDER))), true, planned(), true ; "a_steer_joins_under_another_mode")]
+    #[test_case(Joining::Closed, true, built_by(SENDER), false ; "a_closed_run_takes_no_steer")]
+    fn the_open_run_takes_steers_and_prompts_like_its_own(
+        joining: Joining,
+        steer: bool,
+        key: JoinKey,
+        takes: bool,
+    ) {
+        let queued = QueueItem {
+            id: QueueItemId(ITEM.into()),
+            by: key.0.clone(),
+            work: QueuedWork::Compact { instructions: None },
+            steer,
+        };
+        assert_eq!(joining.takes(&queued, &key), takes);
     }
 }

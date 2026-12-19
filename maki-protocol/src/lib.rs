@@ -659,6 +659,7 @@ mod tests {
                         id: item(),
                         by: Some(subscription()),
                         work: QueuedWork::Prompt { input: input(), mode: Mode::Build, workflow: false, command: None },
+                        steer: false,
                     }],
                 },
                 SessionEvent::ItemDropped { item: item(), reason: DropReason::Cancelled },
@@ -808,6 +809,7 @@ mod tests {
                 SteerKind::Continued,
                 SteerKind::CompactDeferred,
                 SteerKind::CompactContinued,
+                SteerKind::Interrupted,
             ],
             QueuedWork as "queued_work" => [
                 QueuedWork::Prompt {

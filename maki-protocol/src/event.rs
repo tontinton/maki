@@ -1,3 +1,4 @@
+use std::ops::Not;
 use std::path::PathBuf;
 
 use maki_providers::{Message, StopReason as ProviderStopReason, TaskEnd as ProviderTaskEnd};
@@ -103,10 +104,15 @@ pub enum SessionEvent {
         delay_ms: u64,
         message: String,
     },
-    /// A plugin changed the run in a way the transcript alone would not show.
+    /// A plugin changed the run in a way the transcript alone would not show,
+    /// or a queued item joined the run in flight.
     Steered {
         kind: SteerKind,
         text: String,
+        /// The queued item that joined the run in flight at a turn boundary
+        /// (`SteerKind::Interrupted`). It leaves the queue and the open root
+        /// run's cause names it from here on, so that run's `RunEnded` is
+        /// its terminal fact, and no `Queue` restates it.
         item: Option<QueueItemId>,
     },
     /// The transcript line of an observation the loop accepted, like a
@@ -520,6 +526,9 @@ pub enum SteerKind {
     /// `agent.compact.before` deferred an automatic compaction.
     CompactDeferred,
     CompactContinued,
+    /// A prompt queued behind the run reached the model at a turn
+    /// boundary, so the run answers it. `text` is the prompt.
+    Interrupted,
     #[serde(skip)]
     Unknown(Value),
 }
@@ -540,6 +549,10 @@ pub struct QueueItem {
     /// The subscription that queued it, `None` when the host did.
     pub by: Option<SubscriptionId>,
     pub work: QueuedWork,
+    /// Sent as `Command::Steer`: it queues ahead of every other prompt and
+    /// joins the run in flight whatever its mode.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub steer: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]

@@ -86,7 +86,7 @@ pub enum ExtractedCommand {
     /// all. A source must stop there and hand anything else over on its own,
     /// since a command like `/compact` rewrites the history the later messages
     /// land in.
-    Interrupt(Vec<AgentInput>),
+    Interrupt(Vec<InterruptInput>),
     /// A typed `/compact` with the user's words, or a plugin's request just as
     /// it came out of the mailbox, so a request that was deferred once
     /// remembers it.
@@ -136,6 +136,8 @@ pub struct EarlierInput {
     pub message: String,
     pub images: Vec<ImageSource>,
     pub preamble: Vec<Message>,
+    /// The id its message joins the history under. See [`InterruptInput::key`].
+    pub key: Option<String>,
 }
 
 impl From<AgentInput> for EarlierInput {
@@ -144,7 +146,22 @@ impl From<AgentInput> for EarlierInput {
             message: input.message,
             images: input.images,
             preamble: input.preamble,
+            key: None,
         }
+    }
+}
+
+/// A message that joins a run in flight at a turn boundary.
+pub struct InterruptInput {
+    pub input: AgentInput,
+    /// The id its message joins the history under: the host's queue item,
+    /// which clients know it by, after a reopen too. `None` gets a fresh id.
+    pub key: Option<String>,
+}
+
+impl From<AgentInput> for InterruptInput {
+    fn from(input: AgentInput) -> Self {
+        Self { input, key: None }
     }
 }
 

@@ -23,7 +23,7 @@ use tokio::sync::Notify;
 use crate::cancel::{CancelHandle, CancelToken, CancelTrigger};
 use crate::{
     AgentEvent, AgentInput, Cutter, EarlierInput, EventSender, ExtractedCommand, HistorySnapshot,
-    InterruptSource, SharedMessages,
+    InterruptInput, InterruptSource, SharedMessages,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,7 +284,7 @@ impl InterruptSource for SessionControl {
         if state.turn.trigger.is_cancelled() {
             return None;
         }
-        let inputs: Vec<_> = state.inbox.drain(..).collect();
+        let inputs: Vec<_> = state.inbox.drain(..).map(InterruptInput::from).collect();
         (!inputs.is_empty()).then_some(ExtractedCommand::Interrupt(inputs))
     }
 
@@ -356,7 +356,7 @@ mod tests {
         let Some(ExtractedCommand::Interrupt(inputs)) = control.poll() else {
             panic!("a non-empty queue polls as one interrupt");
         };
-        let texts: Vec<_> = inputs.into_iter().map(|i| i.message).collect();
+        let texts: Vec<_> = inputs.into_iter().map(|i| i.input.message).collect();
         assert_eq!(texts, [FIRST, SECOND]);
         assert!(control.poll().is_none());
     }

@@ -39,8 +39,8 @@ use crate::tools::{
 };
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, DoneReason, EventSender,
-    ExtractedCommand, InputSource, InterruptSource, RunLedger, SessionMailbox, SteerKind,
-    TurnCompleteEvent,
+    ExtractedCommand, InputSource, InterruptInput, InterruptSource, RunLedger, SessionMailbox,
+    SteerKind, TurnCompleteEvent,
 };
 use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_storage::id::SessionRef;
@@ -266,7 +266,7 @@ impl<'h> Agent<'h> {
 
     /// The run's prompt joins the history with `key` as its id: the host's
     /// queue item, which clients know it by. Messages queued before it in
-    /// the same burst get ids of their own.
+    /// the same burst carry theirs in `EarlierInput::key`.
     pub fn with_prompt_key(mut self, key: Option<String>) -> Self {
         self.prompt_key = key;
         self
@@ -353,7 +353,7 @@ impl<'h> Agent<'h> {
         // enough for the run to go on.
         let burst = earlier
             .into_iter()
-            .map(|e| (e.message, e.images, e.preamble, None))
+            .map(|e| (e.message, e.images, e.preamble, e.key))
             .chain([(message, images, preamble, self.prompt_key.take())]);
         let mut prompt = None;
         for (message, images, preamble, key) in burst {
@@ -1357,7 +1357,7 @@ impl<'h> Agent<'h> {
             ExtractedCommand::Interrupt(inputs) => {
                 let mut kept_any = false;
                 let last = inputs.len().saturating_sub(1);
-                for (index, input) in inputs.into_iter().enumerate() {
+                for (index, InterruptInput { input, key }) in inputs.into_iter().enumerate() {
                     self.event_tx.send(AgentEvent::QueueItemConsumed {
                         text: input.message.clone(),
                         images: input.images.clone(),
@@ -1367,7 +1367,10 @@ impl<'h> Agent<'h> {
                         .await?;
                     let message = kept.map(|text| {
                         self.history.offer_title_source(&input.message, &text);
-                        interrupt_message(text, input.images, input.source)
+                        Message {
+                            message_id: key,
+                            ..interrupt_message(text, input.images, input.source)
+                        }
                     });
                     if message.is_some() {
                         self.mode = input.mode;
@@ -1837,6 +1840,10 @@ mod tests {
         (agent, event_rx)
     }
 
+    fn queued_interrupt(inputs: Vec<AgentInput>) -> ExtractedCommand {
+        ExtractedCommand::Interrupt(inputs.into_iter().map(InterruptInput::from).collect())
+    }
+
     fn default_input() -> AgentInput {
         AgentInput {
             message: "hello".into(),
@@ -2125,7 +2132,7 @@ mod tests {
         SessionMailbox::notify(id, "mailbox".into(), None, false).unwrap();
         let mut input = default_input();
         input.preamble = vec![Message::observation("preamble".into())];
-        let source = MockInterruptSource::new(vec![ExtractedCommand::Interrupt(vec![input])]);
+        let source = MockInterruptSource::new(vec![queued_interrupt(vec![input])]);
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
         agent.mailbox = Some(mailbox);
@@ -2217,6 +2224,7 @@ mod tests {
                     message: String::new(),
                     images: Vec::new(),
                     preamble: mailbox.claim_wake(),
+                    key: None,
                 }];
             }
             NoticePath::PromptPreamble => input.preamble = mailbox.drain(),
@@ -2230,7 +2238,7 @@ mod tests {
         agent.mailbox = Some(mailbox);
 
         if let NoticePath::Interrupt = path {
-            let source = MockInterruptSource::new(vec![ExtractedCommand::Interrupt(vec![input])]);
+            let source = MockInterruptSource::new(vec![queued_interrupt(vec![input])]);
             let mut agent = agent.with_interrupt_source(source);
             assert!(agent.handle_queued_command().await.unwrap());
         } else {
@@ -2259,15 +2267,14 @@ mod tests {
         SessionMailbox::notify(id, NOTICE_BODY.into(), Some(NOTICE_LINE), false).unwrap();
         let mut history = History::new(Vec::new());
         let (agent, mut event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        let mut agent = agent.with_interrupt_source(MockInterruptSource::new(vec![
-            ExtractedCommand::Interrupt(vec![
+        let mut agent =
+            agent.with_interrupt_source(MockInterruptSource::new(vec![queued_interrupt(vec![
                 default_input(),
                 AgentInput {
                     message: LATER.into(),
                     ..default_input()
                 },
-            ]),
-        ]));
+            ])]));
         agent.mailbox = Some(mailbox.clone());
         script(&agent.registry, move |slot, value| match slot {
             AgentSlot::UserMessage if drop_last && value[FIELD_TEXT] == LATER => {
@@ -2757,9 +2764,9 @@ mod tests {
         expect_injected: bool,
     ) {
         let source = if queued.is_some() {
-            Some(MockInterruptSource::new(vec![ExtractedCommand::Interrupt(
-                vec![default_input()],
-            )]))
+            Some(MockInterruptSource::new(vec![queued_interrupt(vec![
+                default_input(),
+            ])]))
         } else {
             None
         };
@@ -3695,6 +3702,7 @@ mod tests {
                 message: BLOCKED.into(),
                 images: Vec::new(),
                 preamble: vec![Message::observation(SHELL_RESULT.into())],
+                key: None,
             }],
             ..default_input()
         };
@@ -3731,10 +3739,9 @@ mod tests {
             text_response(StopReason::EndTurn),
         ];
         h.run(default_input(), replies, |agent| {
-            agent.interrupt_source =
-                Some(MockInterruptSource::new(vec![ExtractedCommand::Interrupt(
-                    vec![interrupt],
-                )]));
+            agent.interrupt_source = Some(MockInterruptSource::new(vec![queued_interrupt(vec![
+                interrupt,
+            ])]));
         })
         .await;
 
@@ -3852,7 +3859,7 @@ mod tests {
             message: text.into(),
             ..default_input()
         }));
-        let source = MockInterruptSource::new(vec![ExtractedCommand::Interrupt(inputs)]);
+        let source = MockInterruptSource::new(vec![queued_interrupt(inputs)]);
         let mut history = History::new(Vec::new());
         let (agent, mut event_rx) = make_agent(
             MockProvider::new(vec![
@@ -3881,6 +3888,55 @@ mod tests {
                 .count(),
             QUEUED_MESSAGES.len()
         );
+    }
+
+    /// A host finds each prompt it queued by its key, whether it rode ahead
+    /// of the run's own prompt or joined the run in flight.
+    #[tokio::test]
+    async fn queued_messages_join_under_their_keys() {
+        let [earlier, driving, joined] = QUEUED_MESSAGES;
+        let source =
+            MockInterruptSource::new(vec![ExtractedCommand::Interrupt(vec![InterruptInput {
+                input: AgentInput {
+                    message: joined.into(),
+                    ..default_input()
+                },
+                key: Some(joined.into()),
+            }])]);
+        let mut history = History::new(Vec::new());
+        let (agent, _event_rx) = make_agent(
+            MockProvider::new(vec![
+                text_response(StopReason::EndTurn),
+                text_response(StopReason::EndTurn),
+            ]),
+            &mut history,
+        );
+        let mut agent = agent
+            .with_interrupt_source(source)
+            .with_prompt_key(Some(driving.into()));
+        let input = AgentInput {
+            message: driving.into(),
+            earlier: vec![EarlierInput {
+                message: earlier.into(),
+                images: Vec::new(),
+                preamble: Vec::new(),
+                key: Some(earlier.into()),
+            }],
+            ..default_input()
+        };
+        agent.run(input).await.unwrap();
+        drop(agent);
+
+        let ids: Vec<_> = history
+            .as_slice()
+            .iter()
+            .filter(|m| {
+                m.user_text()
+                    .is_some_and(|text| QUEUED_MESSAGES.contains(&text))
+            })
+            .map(|m| m.message_id.as_deref())
+            .collect();
+        assert_eq!(ids, QUEUED_MESSAGES.map(Some));
     }
 
     #[test_case(
@@ -4716,12 +4772,12 @@ mod tests {
         );
         agent.model = Arc::new(small_context_model(TINY_CONTEXT_WINDOW, TINY_MAX_OUTPUT));
         agent.auto_compact = true;
-        agent.interrupt_source = Some(MockInterruptSource::new(vec![ExtractedCommand::Interrupt(
-            vec![AgentInput {
+        agent.interrupt_source = Some(MockInterruptSource::new(vec![queued_interrupt(vec![
+            AgentInput {
                 message: QUEUED_INPUT.into(),
                 ..default_input()
-            }],
-        )]));
+            },
+        ])]));
         agent.run(default_input()).await.unwrap();
         drop(agent);
 
@@ -5271,7 +5327,7 @@ mod tests {
         let mut history = History::new(vec![Message::user("go".into()), last]);
         let (agent, _event_rx) = make_agent(MockProvider::new(replies), &mut history);
         let mut agent = agent.with_interrupt_source(MockInterruptSource::new(vec![
-            ExtractedCommand::Interrupt(vec![AgentInput {
+            queued_interrupt(vec![AgentInput {
                 message: BLOCKED.into(),
                 ..default_input()
             }]),
@@ -5317,7 +5373,7 @@ mod tests {
 
     /// The mock holds one response, so a run that went on anyway would panic
     /// on its second request.
-    #[test_case(ExtractedCommand::Interrupt(vec![AgentInput { message: BLOCKED.into(), ..default_input() }]) ; "dropped_interrupt")]
+    #[test_case(queued_interrupt(vec![AgentInput { message: BLOCKED.into(), ..default_input() }]) ; "dropped_interrupt")]
     #[test_case(ExtractedCommand::Compact(CompactTrigger::Manual(None)) ; "skipped_compact")]
     #[tokio::test]
     async fn queued_command_that_lands_nothing_ends_the_run(cmd: ExtractedCommand) {
@@ -5364,6 +5420,7 @@ mod tests {
                 message: first.into(),
                 images: Vec::new(),
                 preamble: vec![Message::observation(SHELL_RESULT.into())],
+                key: None,
             }],
             ..default_input()
         };
@@ -6397,7 +6454,7 @@ mod tests {
         );
         let mut agent = agent.with_interrupt_source(Arc::new(InterruptWhenSpent {
             seen,
-            cmd: Mutex::new(Some(ExtractedCommand::Interrupt(vec![AgentInput {
+            cmd: Mutex::new(Some(queued_interrupt(vec![AgentInput {
                 message: QUEUED_INPUT.into(),
                 ..default_input()
             }]))),

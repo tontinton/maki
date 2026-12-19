@@ -252,6 +252,19 @@ impl SessionView {
             SessionEvent::ItemDropped { item, .. } => {
                 self.queue.retain(|queued| queued.id != *item)
             }
+            SessionEvent::Steered {
+                item: Some(item), ..
+            } => {
+                self.queue.retain(|queued| queued.id != *item);
+                if let Some(RunRecord {
+                    cause: RunCause::Prompt { items },
+                    ended: None,
+                    ..
+                }) = self.root.runs.last_mut()
+                {
+                    items.push(item.clone());
+                }
+            }
             SessionEvent::Background { tasks } => self.background.clone_from(tasks),
             SessionEvent::Plan { entries } => self.plan.clone_from(entries),
             SessionEvent::Config { config } => self.config = Some(config.clone()),
@@ -405,7 +418,8 @@ mod tests {
     use crate::{
         AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, DropReason, EndReason,
         EventStream, HostInfo, QueueItemId, QueuedWork, ResumePoint, Seq, SessionApi, SessionInfo,
-        SpanStyle, StyledSpan, SubscribeRequest, Subscriber, Subscription, TokenUsage, UiSupport,
+        SpanStyle, SteerKind, StyledSpan, SubscribeRequest, Subscriber, Subscription, TokenUsage,
+        UiSupport,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -426,6 +440,7 @@ mod tests {
     const OTHER_ITEM: &str = "q-2";
     const COMMAND_LINE: &str = "$ cargo test";
     const OUTPUT_LINE: &str = "running 3 tests";
+    const STEERED_TEXT: &str = "and the docs too";
 
     fn fold(events: &[Sequenced]) -> SessionView {
         let mut view = SessionView::default();
@@ -594,6 +609,7 @@ mod tests {
             id: QueueItemId(id.into()),
             by: None,
             work: QueuedWork::Compact { instructions: None },
+            steer: false,
         }
     }
 
@@ -615,6 +631,42 @@ mod tests {
             ),
         ]);
         assert_eq!(view.queue, [queued(OTHER_ITEM)]);
+    }
+
+    #[test]
+    fn a_steered_item_leaves_the_queue_and_joins_the_run_in_flight() {
+        let view = fold(&[
+            at(
+                None,
+                SessionEvent::Queue {
+                    items: vec![queued(ITEM)],
+                },
+            ),
+            at(
+                None,
+                SessionEvent::RunStarted {
+                    run: RunId(RUN.into()),
+                    cause: RunCause::Prompt {
+                        items: vec![QueueItemId(OTHER_ITEM.into())],
+                    },
+                },
+            ),
+            at(
+                None,
+                SessionEvent::Steered {
+                    kind: SteerKind::Interrupted,
+                    text: STEERED_TEXT.into(),
+                    item: Some(QueueItemId(ITEM.into())),
+                },
+            ),
+        ]);
+        assert!(view.queue.is_empty());
+        assert_eq!(
+            view.root.runs[0].cause,
+            RunCause::Prompt {
+                items: vec![QueueItemId(OTHER_ITEM.into()), QueueItemId(ITEM.into())],
+            }
+        );
     }
 
     fn committed_id(event: &Sequenced) -> Option<&MessageId> {

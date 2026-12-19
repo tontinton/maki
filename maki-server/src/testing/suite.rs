@@ -21,9 +21,9 @@ use maki_protocol::{
     LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin, PermissionAnswer,
     PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode, ResumePoint,
     RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
-    SessionSummary, SessionTotals, SessionView, StartConfig, SubagentStatus, SubscribeRequest,
-    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolStatus, UiEvent, UiRequest,
-    UiSupport, WinId, feature,
+    SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind, SubagentStatus,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolStatus,
+    UiEvent, UiRequest, UiSupport, WinId, feature,
 };
 use maki_providers::Role;
 use maki_storage::id::MakiId;
@@ -47,6 +47,7 @@ const FOURTH: &str = "k-4";
 const FIFTH: &str = "k-5";
 const SIXTH: &str = "k-6";
 const PROMPT: &str = "do the thing";
+const FOLLOW_UP: &str = "and the docs too";
 const DRAFT: &str = "half a thought";
 const REPLY: &str = "done";
 const THINKING: &str = "thinking it over";
@@ -98,6 +99,12 @@ const WRITE_FAILED: &str = "the case sets up its folder";
 const NO_CONFIG: &str = "a session announces its config";
 const NOT_EXPANDED: &str = "the host expands the command before the model reads it";
 const NOT_ONE_END: &str = "each queued item ends with exactly one terminal fact";
+const NOT_STEERED: &str = "a prompt queued behind a run joins it at its next turn boundary";
+const NOT_READ: &str = "the model reads a prompt that joined its run, under its key";
+const NOT_BATCHED: &str = "prompts that queued up behind a run go out as one run";
+const NOT_JOINED: &str = "a steer joins the run in flight whatever its mode";
+const NOT_MARKED: &str = "the fold tells a steer from a prompt";
+const CUT_BY_REMOVE: &str = "a remove never cuts the run that took its item";
 const SPEND_HIDDEN: &str = "a resumed session shows what it spent before from the first event";
 const NOT_ITS_AUDIENCE: &str = "plugin ui reaches only the clients it is for";
 const CALL_PARKED: &str = "a call no attached client can answer is refused at once";
@@ -154,6 +161,10 @@ pub enum Case {
     CancelToolStopsOneCall,
     CancelSubagentStopsIt,
     McpServersAreCheckedAtOpen,
+    QueuedPromptSteersTheRun,
+    QueuedPromptsShareOneRun,
+    SteerJoinsTheRun,
+    RemoveNeverCutsTheRun,
 }
 
 impl Case {
@@ -182,6 +193,10 @@ impl Case {
             Self::IdsSurviveAReopen | Self::ForkCutsWhereAsked => vec![Turn::Text(REPLY)],
             Self::CancelToolStopsOneCall => held_then_reply(false).into(),
             Self::CancelSubagentStopsIt => held_then_reply(true).into(),
+            Self::QueuedPromptSteersTheRun
+            | Self::SteerJoinsTheRun
+            | Self::RemoveNeverCutsTheRun => held_then_reply(false).into(),
+            Self::QueuedPromptsShareOneRun => vec![Turn::Stall(THINKING), Turn::Text(REPLY)],
             Self::ResumeRunsWhereTheClientIs => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::SlashCommandsExpandOnTheHost => vec![Turn::Text(REPLY), Turn::Text(SUMMARY)],
             Self::EveryItemEndsOnce => vec![Turn::Stall(THINKING)],
@@ -270,6 +285,10 @@ impl Case {
             Self::CancelToolStopsOneCall => cancel_tool_stops_one_call(api, cwd).await,
             Self::CancelSubagentStopsIt => cancel_subagent_stops_it(api, cwd).await,
             Self::McpServersAreCheckedAtOpen => mcp_servers_are_checked_at_open(api, cwd).await,
+            Self::QueuedPromptSteersTheRun => queued_prompt_steers_the_run(api, cwd).await,
+            Self::QueuedPromptsShareOneRun => queued_prompts_share_one_run(api, cwd).await,
+            Self::SteerJoinsTheRun => steer_joins_the_run(api, cwd).await,
+            Self::RemoveNeverCutsTheRun => remove_never_cuts_the_run(api, cwd).await,
         }
     }
 }
@@ -917,7 +936,9 @@ async fn nested_ask_without_channel_is_denied(api: &dyn SessionApi, cwd: &Path) 
     api.close(session).await.expect(CLOSE_FAILED);
 }
 
-/// Like `-p`: everything queued runs, then the session ends by itself.
+/// Like `-p`: everything queued runs, then the session ends by itself. The
+/// second prompt runs in a run of its own, or joins the first one's if it
+/// queued before that run's turn ended.
 async fn end_input_drains_the_queue(api: &dyn SessionApi, cwd: &Path) {
     let session = open(api, cwd).await;
     let unattended = subscriber(Attendance::Unattended, AskKinds::default());
@@ -931,12 +952,11 @@ async fn end_input_drains_the_queue(api: &dyn SessionApi, cwd: &Path) {
     assert_eq!(ended, Ok(CommandAck::Accepted));
 
     let events = watch.rest().await;
-    let runs_ended = events
-        .iter()
-        .filter(|event| event.origin.is_none())
-        .filter(|event| matches!(event.event, SessionEvent::RunEnded { .. }))
-        .count();
-    assert_eq!(runs_ended, 2);
+    let ran = HashMap::from([
+        (QueueItemId(FIRST.into()), vec![None]),
+        (QueueItemId(SECOND.into()), vec![None]),
+    ]);
+    assert_eq!(terminal_facts(events), ran, "{NOT_ONE_END}");
     assert!(matches!(
         events.last().map(|last| &last.event),
         Some(SessionEvent::SessionEnded {
@@ -1554,6 +1574,7 @@ async fn every_item_ends_once(api: &dyn SessionApi, cwd: &Path) {
 /// for a drop.
 fn terminal_facts(events: &[Sequenced]) -> HashMap<QueueItemId, Vec<Option<DropReason>>> {
     let mut runs: HashMap<&RunId, Vec<&QueueItemId>> = HashMap::new();
+    let mut open: Option<&RunId> = None;
     let mut ends: HashMap<QueueItemId, Vec<Option<DropReason>>> = HashMap::new();
     for event in events.iter().filter(|event| event.origin.is_none()) {
         match &event.event {
@@ -1564,11 +1585,20 @@ fn terminal_facts(events: &[Sequenced]) -> HashMap<QueueItemId, Vec<Option<DropR
                     RunCause::Wake | RunCause::Unknown(_) => Vec::new(),
                 };
                 runs.insert(run, items);
+                open = Some(run);
+            }
+            SessionEvent::Steered {
+                item: Some(item), ..
+            } => {
+                if let Some(items) = open.and_then(|run| runs.get_mut(run)) {
+                    items.push(item);
+                }
             }
             SessionEvent::RunEnded { run, .. } => {
                 for item in runs.remove(run).unwrap_or_default() {
                     ends.entry(item.clone()).or_default().push(None);
                 }
+                open = None;
             }
             SessionEvent::ItemDropped { item, reason } => {
                 ends.entry(item.clone())
@@ -1973,4 +2003,256 @@ async fn mcp_servers_are_checked_at_open(api: &dyn SessionApi, cwd: &Path) {
         };
         assert!(message.contains(MCP_NAME), "{message}");
     }
+}
+
+/// The root run that starts next, once its turn streams.
+async fn streaming_run(watch: &mut Watch) -> RunId {
+    let run = watch
+        .find(|event| match &event.event {
+            SessionEvent::RunStarted { run, .. } if event.origin.is_none() => Some(run.clone()),
+            _ => None,
+        })
+        .await;
+    watch
+        .find(|event| matches!(event.event, SessionEvent::MessageChunk { .. }).then_some(()))
+        .await;
+    run
+}
+
+/// The cause of the root run that starts next.
+async fn next_cause(watch: &mut Watch) -> RunCause {
+    watch
+        .find(|event| match &event.event {
+            SessionEvent::RunStarted { cause, .. } if event.origin.is_none() => Some(cause.clone()),
+            _ => None,
+        })
+        .await
+}
+
+fn prompted(keys: &[&str]) -> RunCause {
+    RunCause::Prompt {
+        items: keys.iter().map(|key| QueueItemId((*key).into())).collect(),
+    }
+}
+
+/// A prompt queued while the model works joins the run at its next turn
+/// boundary: it leaves the queue as `Steered`, the model reads it, and the
+/// run's end is its end too.
+async fn queued_prompt_steers_the_run(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    held_call_runs(&mut watch).await;
+
+    api.send(&watch.id, key(SECOND), prompt_text(FOLLOW_UP))
+        .await
+        .expect(SEND_FAILED);
+    api.send(&watch.id, key(THIRD), stop_call(HELD_CALL))
+        .await
+        .expect(SEND_FAILED);
+    let steered = watch
+        .find(|event| match &event.event {
+            SessionEvent::Steered {
+                kind: SteerKind::Interrupted,
+                item,
+                ..
+            } => Some((item.clone(), event.by.clone())),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        steered,
+        (Some(QueueItemId(SECOND.into())), Some(watch.id.clone())),
+        "{NOT_STEERED}"
+    );
+    let remove = Command::QueueRemove {
+        item: QueueItemId(SECOND.into()),
+    };
+    let removed = api.send(&watch.id, key(FOURTH), remove).await;
+    assert!(
+        rejected_with(&removed, &RejectCode::ItemNotQueued),
+        "{removed:?}"
+    );
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{CUT_BY_REMOVE}: {outcome:?}");
+    assert!(watch.view.queue.is_empty(), "{NOT_STEERED}");
+    let causes: Vec<&RunCause> = watch.view.root.runs.iter().map(|run| &run.cause).collect();
+    assert_eq!(causes, [&prompted(&[FIRST, SECOND])], "{NOT_STEERED}");
+    assert!(read_under_its_key(&watch.view, SECOND), "{NOT_READ}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
+    assert_eq!(
+        terminal_facts(watch.rest().await),
+        HashMap::from([
+            (QueueItemId(FIRST.into()), vec![None]),
+            (QueueItemId(SECOND.into()), vec![None]),
+        ]),
+        "{NOT_ONE_END}"
+    );
+}
+
+/// Prompts that queued up behind a run its cancel cut short, before any
+/// turn boundary could take them, go out together as the next run.
+async fn queued_prompts_share_one_run(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let run = streaming_run(&mut watch).await;
+    for item in [SECOND, THIRD] {
+        api.send(&watch.id, key(item), prompt_text(FOLLOW_UP))
+            .await
+            .expect(SEND_FAILED);
+    }
+
+    api.send(&watch.id, key(FOURTH), cancel(CancelTarget::Run { run }))
+        .await
+        .expect(SEND_FAILED);
+    let (cut, _) = watch.run_ended().await;
+    assert!(
+        matches!(
+            cut,
+            RunOutcome::Done {
+                reason: DoneReason::Cancelled,
+                ..
+            }
+        ),
+        "{cut:?}"
+    );
+    assert_eq!(
+        next_cause(&mut watch).await,
+        prompted(&[SECOND, THIRD]),
+        "{NOT_BATCHED}"
+    );
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
+    watch.rest().await;
+    assert_eq!(watch.runs_started(), 2, "{NOT_BATCHED}");
+}
+
+/// A steer joins the run in flight at its next turn boundary though it was
+/// sent under another mode, and never cancels the run.
+async fn steer_joins_the_run(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    assert!(
+        info.host.features.contains_key(feature::STEER),
+        "{NOT_ADVERTISED}"
+    );
+    let mut watch = Watch::attach(api, &info.id, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    held_call_runs(&mut watch).await;
+    let plan = Command::Config {
+        change: ConfigChange::Mode {
+            mode: Mode::Plan { path: None },
+        },
+    };
+    let switched = api.send(&watch.id, key(SECOND), plan).await;
+    assert_eq!(switched, Ok(CommandAck::Accepted));
+
+    let steer = Command::Steer {
+        input: PromptInput {
+            text: FOLLOW_UP.into(),
+            images: Vec::new(),
+        },
+    };
+    let ack = api.send(&watch.id, key(THIRD), steer).await;
+    assert_eq!(ack, Ok(queued(THIRD)));
+    let marked = watch
+        .find(|event| match &event.event {
+            SessionEvent::Queue { items } => items
+                .iter()
+                .find(|queued| queued.id.0 == THIRD)
+                .map(|queued| queued.steer),
+            _ => None,
+        })
+        .await;
+    assert!(marked, "{NOT_MARKED}");
+    api.send(&watch.id, key(FOURTH), stop_call(HELD_CALL))
+        .await
+        .expect(SEND_FAILED);
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{NOT_JOINED}: {outcome:?}");
+    let causes: Vec<&RunCause> = watch.view.root.runs.iter().map(|run| &run.cause).collect();
+    assert_eq!(causes, [&prompted(&[FIRST, THIRD])], "{NOT_JOINED}");
+    assert!(read_under_its_key(&watch.view, THIRD), "{NOT_READ}");
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// A remove sent as the run reaches the turn boundary that takes its item
+/// never cuts the run, whichever comes first: a removed item drops, and one
+/// the run took is refused and ends with the run.
+async fn remove_never_cuts_the_run(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    held_call_runs(&mut watch).await;
+    api.send(&watch.id, key(SECOND), prompt_text(FOLLOW_UP))
+        .await
+        .expect(SEND_FAILED);
+    api.send(&watch.id, key(THIRD), stop_call(HELD_CALL))
+        .await
+        .expect(SEND_FAILED);
+    let remove = Command::QueueRemove {
+        item: QueueItemId(SECOND.into()),
+    };
+    let removed = api.send(&watch.id, key(FOURTH), remove).await;
+    let joined = rejected_with(&removed, &RejectCode::ItemNotQueued);
+    assert!(joined || removed == Ok(CommandAck::Accepted), "{removed:?}");
+
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{CUT_BY_REMOVE}: {outcome:?}");
+    let (items, second_end) = if joined {
+        (&[FIRST, SECOND][..], None)
+    } else {
+        (&[FIRST][..], Some(DropReason::Removed))
+    };
+    let causes: Vec<&RunCause> = watch.view.root.runs.iter().map(|run| &run.cause).collect();
+    assert_eq!(causes, [&prompted(items)], "{CUT_BY_REMOVE}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
+    assert_eq!(
+        terminal_facts(watch.rest().await),
+        HashMap::from([
+            (QueueItemId(FIRST.into()), vec![None]),
+            (QueueItemId(SECOND.into()), vec![second_end]),
+        ]),
+        "{NOT_ONE_END}"
+    );
+}
+
+/// Waits for the held call of the run in flight to start.
+async fn held_call_runs(watch: &mut Watch) {
+    watch
+        .find(|event| match &event.event {
+            SessionEvent::ToolCall { call }
+                if call.id.0 == HELD_CALL && call.status == ToolStatus::Running =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+}
+
+/// Whether the transcript holds the user message of the follow up sent
+/// under `item`, by the key it was sent under.
+fn read_under_its_key(view: &SessionView, item: &str) -> bool {
+    view.root.transcript.iter().any(|committed| {
+        committed.id.0 == item
+            && committed.message.role == Role::User
+            && committed
+                .message
+                .first_text_content()
+                .is_some_and(|text| text.contains(FOLLOW_UP))
+    })
 }

@@ -37,9 +37,9 @@ use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
     AgentSeed, CompactRequest, DoneReason, EarlierInput, Envelope, EventStreamGuard, History,
-    ImageSource, InputId, InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig,
-    RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox, ToolDeferral, ToolOutputLines,
-    event_stream,
+    ImageSource, InputId, InputSource, InterruptSource, McpHandle, McpSession, ModelSlot,
+    PermissionsConfig, RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox,
+    ToolDeferral, ToolOutputLines, event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -217,10 +217,9 @@ impl KeepAlive {
 }
 
 enum Next {
-    /// With the key its message joins the history under, if the host gave
-    /// one.
-    Prompt(InputId, AgentInput, Option<String>),
-    /// Prompts a host queued back to back, answered by one run.
+    Prompt(InputId, AgentInput),
+    /// Prompts a host queued, answered by one run, each message under the
+    /// key the host gave it.
     Batch(InputId, Batch),
     Woken(AgentInput),
     /// A host's compaction: a `/compact` with its guidance, or a plugin's
@@ -234,8 +233,7 @@ enum Next {
 impl Next {
     fn asked(id: InputId, input: SessionInput) -> Self {
         match input {
-            SessionInput::Prompt(input) => Self::Prompt(id, input, None),
-            SessionInput::Keyed { key, input } => Self::Prompt(id, input, Some(key)),
+            SessionInput::Prompt(input) => Self::Prompt(id, input),
             SessionInput::Batch(batch) => Self::Batch(id, batch),
             SessionInput::Compact(guidance) => {
                 Self::Compact(id, CompactTrigger::Manual(guidance), None)
@@ -259,7 +257,7 @@ impl Next {
 
     fn origin(&self) -> RunOrigin {
         match self {
-            Self::Prompt(input, agent_input, _) => RunOrigin::Prompt {
+            Self::Prompt(input, agent_input) => RunOrigin::Prompt {
                 input: *input,
                 text: agent_input.message.clone(),
             },
@@ -299,9 +297,9 @@ impl Next {
         match self {
             Self::Compact(_, trigger, workflow) => Work::Compact(trigger, workflow),
             Self::Requested(request) => Work::Compact(CompactTrigger::Requested(request), None),
-            Self::Prompt(_, input, key) => Work::Turn(input, key),
+            Self::Prompt(_, input) => Work::Turn(input, None),
             Self::Woken(input) => Work::Turn(input, None),
-            Self::Batch(_, batch) => Work::Turn(batch.input, None),
+            Self::Batch(_, batch) => Work::Turn(batch.input, batch.key),
         }
     }
 }
@@ -635,6 +633,9 @@ pub struct InteractiveParams {
     pub connector: Option<Arc<dyn Connector>>,
     /// The host's keeper, which every write of the session goes through.
     pub persist: Box<dyn Persist>,
+    /// What a run in flight may take at a turn boundary, out of the host's
+    /// queue. `None` for a host that queues nothing behind a run.
+    pub interrupts: Option<Arc<dyn InterruptSource>>,
 }
 
 /// A host's way to end its session, for a host whose stop is not a signal
@@ -673,20 +674,13 @@ impl SessionStop {
 /// unless the session is stopped.
 pub enum SessionInput {
     Prompt(AgentInput),
-    /// A prompt a host queued under `key`: its message joins the history
-    /// with `key` as its id, so a client finds its prompt by the key it
-    /// sent, after a reopen too.
-    Keyed {
-        key: String,
-        input: AgentInput,
-    },
     /// A `/compact` with the user's guidance for the summary, cancelled by
     /// [`Canceller::cancel`]. It ends in `Done` with
     /// [`DoneReason::Compact`] (an empty transcript too, untouched), `Done`
     /// with [`DoneReason::Cancelled`], or `Error`.
     Compact(Option<String>),
     /// Prompts a host took off its own queue together, so one run and one
-    /// request answer them all.
+    /// request answer them all, or one prompt a host queued under a key.
     Batch(Batch),
     /// A compaction a host queued, a plugin's request included, with the
     /// workflow the session was in when it was asked for: the frame it
@@ -712,18 +706,24 @@ pub struct Queued {
     /// Whether the host drew it already. The run draws the rest as it takes
     /// them, with `QueueItemConsumed`.
     pub shown: bool,
+    /// The id its message joins the history under, the key a host queued it
+    /// under, so a client finds its prompt by the key it sent, after a
+    /// reopen too.
+    pub key: Option<String>,
 }
 
 /// Prompts that share one run. The last one drives it and the earlier ones
 /// ride in front of it as their own user messages, so each keeps its images
-/// and `agent.user_message` judges every one. They share one mode and one
-/// workflow by construction (see [`batch_key`]), so only the preferences
+/// and `agent.user_message` judges every one. They share one mode, workflow
+/// and source by construction (see [`batch_key`]), so only the preferences
 /// (thinking, fast) come from the last, the user's most recent intent.
 pub struct Batch {
     input: AgentInput,
     /// The last prompt's text, which names the run.
     text: String,
     unshown: Vec<(String, Vec<ImageSource>)>,
+    /// The last prompt's. The earlier ones carry theirs in `input.earlier`.
+    key: Option<String>,
 }
 
 impl Batch {
@@ -731,32 +731,46 @@ impl Batch {
     pub fn of(queued: Vec<Queued>) -> Option<Self> {
         let text = queued.last()?.text.clone();
         let mut unshown = Vec::new();
-        let mut inputs: Vec<AgentInput> = queued
+        let mut inputs: Vec<_> = queued
             .into_iter()
-            .map(|Queued { text, input, shown }| {
-                if !shown {
-                    unshown.push((text, input.images.clone()));
-                }
-                input
+            .map(
+                |Queued {
+                     text,
+                     input,
+                     shown,
+                     key,
+                 }| {
+                    if !shown {
+                        unshown.push((text, input.images.clone()));
+                    }
+                    (input, key)
+                },
+            )
+            .collect();
+        let (mut input, key) = inputs.pop()?;
+        input.earlier = inputs
+            .into_iter()
+            .map(|(input, key)| EarlierInput {
+                key,
+                ..EarlierInput::from(input)
             })
             .collect();
-        let mut input = inputs.pop()?;
-        input.earlier = inputs.into_iter().map(EarlierInput::from).collect();
         Some(Self {
             input,
             text,
             unshown,
+            key,
         })
     }
 }
 
-/// What prompts must agree on to share a run.
-pub type BatchKey = (AgentMode, bool);
+/// What prompts must agree on to share a run: mode, workflow and source.
+pub type BatchKey = (AgentMode, bool, InputSource);
 
 /// The prompts {input} may share a run with, or `None` when it runs alone:
 /// the agent resolves one MCP prompt per run. `mode` is a permission
 /// boundary and `workflow` picks the tool catalog, so a prompt queued under
-/// either may not run under another one.
+/// either may not run under another one. Plugins read the run's `source`.
 ///
 /// Destructured on purpose: a new `AgentInput` field then has to be
 /// classified here instead of silently merging across.
@@ -771,9 +785,9 @@ pub fn batch_key(input: &AgentInput) -> Option<BatchKey> {
         earlier: _,
         thinking: _,
         fast: _,
-        source: _,
+        source,
     } = input;
-    prompt.is_none().then(|| (mode.clone(), *workflow))
+    prompt.is_none().then(|| (mode.clone(), *workflow, *source))
 }
 
 #[derive(Debug, Error)]
@@ -918,6 +932,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         background,
         connector,
         persist,
+        interrupts,
     } = params;
     let vars = template::env_vars();
     let cwd = vars.apply("{cwd}").into_owned();
@@ -1057,7 +1072,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             mcp,
             answers: Arc::new(Mutex::new(answer_rx)),
             reauth: false,
-            interrupts: None,
+            interrupts,
             subagent_cancels: Some(session_subagents),
             config: params.config,
             tool_output_lines: ToolOutputLines::default(),
@@ -2320,6 +2335,7 @@ mod tests {
             background,
             connector: None,
             persist: Box::new(WriteThrough),
+            interrupts: None,
         })
         .await
     }
@@ -3086,6 +3102,7 @@ mod tests {
                 ..prompt_in(AgentMode::Build)
             },
             shown,
+            key: Some(text.into()),
         }
     }
 
@@ -3105,15 +3122,22 @@ mod tests {
 
         let ((last, _), earlier) = prompts.split_last().expect(BATCH_NOT_EMPTY);
         assert_eq!(batch.text, *last);
+        assert_eq!(batch.key.as_deref(), Some(*last));
         assert_eq!(batch.input.message, *last);
         assert_eq!(batch.input.images.len(), 1);
         let kept: Vec<_> = batch
             .input
             .earlier
             .iter()
-            .map(|earlier| (earlier.message.as_str(), earlier.images.len()))
+            .map(|earlier| {
+                let key = earlier.key.as_deref();
+                (earlier.message.as_str(), earlier.images.len(), key)
+            })
             .collect();
-        let expected: Vec<_> = earlier.iter().map(|&(text, _)| (text, 1)).collect();
+        let expected: Vec<_> = earlier
+            .iter()
+            .map(|&(text, _)| (text, 1, Some(text)))
+            .collect();
         assert_eq!(kept, expected);
         assert_eq!(batch.unshown.len(), drawn);
     }
@@ -3172,7 +3196,7 @@ mod tests {
     impl Next {
         fn into_input(self) -> AgentInput {
             match self {
-                Self::Prompt(_, input, _) | Self::Woken(input) => input,
+                Self::Prompt(_, input) | Self::Woken(input) => input,
                 Self::Batch(_, batch) => batch.input,
                 Self::Compact(..) | Self::Requested(_) => panic!("{COMPACT_HAS_NO_INPUT}"),
             }

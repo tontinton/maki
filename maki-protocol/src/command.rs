@@ -27,19 +27,31 @@ pub enum Command {
     /// queues nothing (WP14 wires it; until then a host that cannot run it
     /// sends the text to the model as typed). A command
     /// that cannot run as typed is rejected with `RejectCode::CommandUsage`.
-    /// The item ends with its run's `RunEnded`, or `ItemDropped` when it
-    /// leaves the queue without running.
+    /// Queued behind a run, it may join that run at a turn boundary
+    /// (`Steered`). The item ends with its run's `RunEnded`, or
+    /// `ItemDropped` when it leaves the queue without running.
     Prompt {
         input: PromptInput,
     },
+    /// Rejected with `RejectCode::ItemNotQueued` once the item left the
+    /// queue. It never cuts a run. An item the run in flight took at a turn
+    /// boundary is rejected as already taken, and drops as removed only if
+    /// the run is cut before it lands. To cut the run use
+    /// `CancelTarget::Item`.
     QueueRemove {
         item: QueueItemId,
     },
+    /// Rejected like `QueueRemove`, an item the run took included. It never
+    /// cuts a run.
     QueueMove {
         item: QueueItemId,
         to: u32,
     },
-    /// Like `Prompt`, and it cuts the running turn to answer it now.
+    /// Like `Prompt`, and it reaches the model now: the item queues behind
+    /// earlier steers and ahead of the rest (`QueueItem::steer`), and joins
+    /// the run in flight at its next turn boundary (`Steered`), even under
+    /// another mode, workflow or sender. With no run in flight it runs next.
+    /// It never cancels a run.
     Steer {
         input: PromptInput,
     },

@@ -291,7 +291,13 @@ Mutable host state kept beside the log drifts from what clients see.
   messages. A compaction, or any other rewrite of the history, keeps none and sends the
   history as it now is. A fork or replace sends what it needs.
 - Host-side queue, pending asks, background list, config and title derive from the same
-  fold.
+  fold. Whether a queued item is a steer changes where it queues and what joins a run,
+  so it is fold state too (`QueueItem::steer`).
+- The one exception is a hand-over between two facts: the items the run took off the
+  queue and has not landed yet, and which of those a request named. The host keeps
+  them beside the fold. A client sees only the `Steered` or `ItemDropped` they end in
+  (decision 16). Until then the fold lists the item, though the host refuses to remove
+  or move it.
 - Tests are trajectories: fixture events in, view out.
 - Scope is the session/host boundary. Agent loop internals stay as they are.
   Composing them over the log is listed under "Later" in the plan.
@@ -434,12 +440,40 @@ later run, which the agent's input-id watermark does today.
 
 **Consequences.**
 - Mode is a permission boundary and workflow picks the tool catalog, so items only share
-  a run when both match, as `shared_queue` batches them today.
+  a run when both match, as `shared_queue` batches them today. They must also share a
+  sender and an `InputSource`, since asks follow the sender's attendance and plugins
+  read the source. Only an explicit steer crosses these lines.
 - Every queued item ends with exactly one terminal fact: the `RunEnded` of the run that
   names it, or `ItemDropped { item, reason }` when it leaves the queue without running
   (`DropReason`: cancelled, removed, session ended, failed). The fold removes a dropped
   item, so no `Queue` restates it. Frontends resolve their prompts on these facts and
   never diff `Queue` snapshots.
+- The queue is the host's alone, and the run in flight steers on it: the host offers the
+  prompts at its front that would share the run, and the steers, to a buffer the agent
+  polls at each turn boundary. One it takes is announced as
+  `Steered { kind: Interrupted, item }` once it lands, which the fold removes from the
+  queue and adds to the open run's `RunCause::Prompt::items`, so that run's `RunEnded`
+  ends it. Until then the fold still lists it. One the agent took but never landed (its
+  run was cut first) stays queued.
+- Only a `CancelTarget::Item` of a taken item cuts the run, as it cuts the run of any
+  item that run holds. `QueueRemove` and `QueueMove` never cut a run: ACP's
+  `$/cancel_request` is a remove, and must never stop a run. From the take on they are
+  refused with `ItemNotQueued`, since the run reads the item unless something else cuts
+  it first. The ack is due before the host knows which, so it says what is true then:
+  the run has the item. A refused remove still names it, so if the run is cut before
+  landing it, it drops `Removed` instead of queueing again. Named by a remove and a
+  cancel, it drops once, for the first. What was taken and named stays host-only
+  (decision 11).
+- Compactions never steer. Prompts that queue up behind a run without steering it go
+  out together as one run, as the TUI batched them.
+- Every prompt commits its user message under its item, the one that drives a run and
+  each that rides with it or joins it, so a client finds its prompt by the key it sent.
+- `Command::Steer` queues its item behind earlier steers and ahead of the rest, marked
+  `QueueItem::steer` so every client and the host's offer read it from the fold. The
+  run in flight is offered it even under another mode, workflow or sender, a run that
+  resolves an MCP prompt too, since the user asked for that run to read it now. It joins
+  at the next turn boundary like any steered prompt. With no run in flight it runs next.
+  It never cancels a run, that takes a `Cancel`.
 - Slash commands are the host's. It publishes `Commands` (full replace) at open, when
   its MCP prompts arrive and when plugins change theirs. It is the one catalog: plugin
   commands ride it with `CommandInfo::plugin` and `max_args`, behind the host's own,

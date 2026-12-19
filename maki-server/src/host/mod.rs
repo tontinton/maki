@@ -65,6 +65,7 @@ const FEATURES: &[&str] = &[
     feature::ATTEND,
     feature::CANCEL_TOOL,
     feature::CANCEL_SUBAGENT,
+    feature::STEER,
 ];
 const MS_PER_SECOND: u64 = 1000;
 const UNKNOWN_MESSAGE: &str = "the cursor names no message this session committed";
@@ -1254,6 +1255,10 @@ mod tests {
     #[test_case(Case::CancelToolStopsOneCall ; "cancel_tool_stops_one_call")]
     #[test_case(Case::CancelSubagentStopsIt ; "cancel_subagent_stops_it")]
     #[test_case(Case::McpServersAreCheckedAtOpen ; "mcp_servers_are_checked_at_open")]
+    #[test_case(Case::QueuedPromptSteersTheRun ; "queued_prompt_steers_the_run")]
+    #[test_case(Case::QueuedPromptsShareOneRun ; "queued_prompts_share_one_run")]
+    #[test_case(Case::SteerJoinsTheRun ; "steer_joins_the_run")]
+    #[test_case(Case::RemoveNeverCutsTheRun ; "remove_never_cuts_the_run")]
     #[tokio::test(start_paused = true)]
     async fn the_api_suite_passes_on_a_local_host(case: Case) {
         let state = TempDir::new().unwrap();

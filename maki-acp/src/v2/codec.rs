@@ -1991,6 +1991,7 @@ mod tests {
                     id: item(),
                     by: Some(own()),
                     work: QueuedWork::Compact { instructions: None },
+                    steer: false,
                 }],
             },
             SessionEvent::ItemDropped {

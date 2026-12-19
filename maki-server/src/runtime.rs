@@ -3,10 +3,12 @@
 //! tool behaviour. The runtime also reads the session's events to their end,
 //! tells the plugins about each one, and owns how the session ends.
 
+use std::collections::VecDeque;
 use std::future::Future;
+use std::mem;
 use std::panic;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maki_agent::headless::{
@@ -18,10 +20,10 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::{Persist, StoredSession};
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentMode, CancelTrigger, Envelope, HistorySnapshot, InputId, RunLedger, RunTracker,
-    SessionEndReason, SessionEvents,
+    AgentInput, AgentMode, CancelTrigger, Envelope, ExtractedCommand, HistorySnapshot, InputId,
+    InterruptInput, InterruptSource, RunLedger, RunTracker, SessionEndReason, SessionEvents,
 };
-use maki_protocol::{BackgroundMode, Policy, QuestionMode};
+use maki_protocol::{BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId};
 use maki_providers::TokenUsage;
 use maki_providers::model::Model;
 use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionMeta};
@@ -71,6 +73,92 @@ pub(crate) struct SessionRuntime {
     lua: Option<LuaSession>,
     writer: Arc<StorageWriter>,
     kept: Kept,
+    steering: Arc<Steering>,
+}
+
+/// What the run in flight may take at a turn boundary: the prompts the host
+/// offers it off the front of its queue. The queue stays the host's. A take
+/// only holds the items until the run says it landed each one, with a
+/// `QueueItemConsumed` per item in the order taken.
+///
+/// A host withdraws the offer before it reads what was taken, so nothing
+/// can be taken between the two.
+#[derive(Default)]
+pub(crate) struct Steering(Mutex<Offer>);
+
+#[derive(Default)]
+struct Offer {
+    offered: Vec<(QueueItemId, AgentInput)>,
+    /// Taken and not landed yet, oldest first, each with why it drops if
+    /// the run ends before it lands. `None` stays queued then.
+    taken: VecDeque<(QueueItemId, Option<DropReason>)>,
+}
+
+impl Steering {
+    fn offer_guard(&self) -> MutexGuard<'_, Offer> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the offer. None of `items` may be held already.
+    pub(crate) fn offer(&self, items: Vec<(QueueItemId, AgentInput)>) {
+        self.offer_guard().offered = items;
+    }
+
+    /// Nothing more is taken until the next offer.
+    pub(crate) fn withdraw(&self) {
+        self.offer_guard().offered.clear();
+    }
+
+    /// Whether the run took `item` and has not landed it yet.
+    pub(crate) fn holds(&self, item: &QueueItemId) -> bool {
+        self.offer_guard()
+            .taken
+            .iter()
+            .any(|(taken, _)| taken == item)
+    }
+
+    /// Drops `item` for `reason` as the run ends, if the run holds it and
+    /// does not land it first. The first reason wins, so it drops once.
+    pub(crate) fn cancel(&self, item: &QueueItemId, reason: DropReason) -> bool {
+        let mut offer = self.offer_guard();
+        let Some((_, dropped)) = offer.taken.iter_mut().find(|(taken, _)| taken == item) else {
+            return false;
+        };
+        dropped.get_or_insert(reason);
+        true
+    }
+
+    /// The item a `QueueItemConsumed` of the root says the run landed.
+    pub(crate) fn landed(&self) -> Option<QueueItemId> {
+        self.offer_guard().taken.pop_front().map(|(item, _)| item)
+    }
+
+    /// Once the run ended: what it took and never landed, which never ran,
+    /// and must drop since a cancel named it.
+    pub(crate) fn release(&self) -> Vec<(QueueItemId, DropReason)> {
+        let mut offer = self.offer_guard();
+        offer.offered.clear();
+        offer
+            .taken
+            .drain(..)
+            .filter_map(|(item, dropped)| Some((item, dropped?)))
+            .collect()
+    }
+}
+
+impl InterruptSource for Steering {
+    fn poll(&self) -> Option<ExtractedCommand> {
+        let mut offer = self.offer_guard();
+        let mut inputs = Vec::new();
+        for (item, input) in mem::take(&mut offer.offered) {
+            offer.taken.push_back((item.clone(), None));
+            inputs.push(InterruptInput {
+                input,
+                key: Some(item.0),
+            });
+        }
+        (!inputs.is_empty()).then_some(ExtractedCommand::Interrupt(inputs))
+    }
 }
 
 /// The session as its keeper last took it, which may be ahead of storage.
@@ -125,6 +213,7 @@ impl SessionRuntime {
         let (stop, token) = SessionStop::under(&setup.stop, setup.resumed.id.id());
         setup.stop = token;
         let kept = Kept::default();
+        let steering = Arc::<Steering>::default();
         let (handle, events) = headless::spawn_interactive(InteractiveParams {
             excluded_tools: excluded_tools(&policy),
             prompt_slots: lua
@@ -137,6 +226,7 @@ impl SessionRuntime {
                 keeper: SessionKeeper::new(Arc::clone(&writer)),
                 kept: Arc::clone(&kept),
             }),
+            interrupts: Some(Arc::clone(&steering) as Arc<dyn InterruptSource>),
         })
         .await;
         let (reader, answered, events) = Reader::spawn(events, lua.clone());
@@ -149,9 +239,15 @@ impl SessionRuntime {
                 lua,
                 writer,
                 kept,
+                steering,
             },
             events,
         )
+    }
+
+    /// Where the host offers the run in flight what it may take.
+    pub(crate) fn steering(&self) -> Arc<Steering> {
+        Arc::clone(&self.steering)
     }
 
     /// The session with all it holds besides its transcript (tool outputs,
@@ -580,6 +676,13 @@ maki.api.register_tool({
         "the first write must carry the prompt of the failed run before it";
     /// The failed run's and the answered one's.
     const PROMPTS_SENT: usize = 2;
+    const FIRST_ITEM: &str = "k-1";
+    const SECOND_ITEM: &str = "k-2";
+    const TAKEN_TWICE: &str = "a take empties the offer";
+    const WITHDRAWN_TAKEN: &str = "a withdrawn offer is never taken";
+    const UNNAMED_DROPPED: &str = "a take no cancel named stays queued when its run ends";
+    const NOT_DROPPED_ONCE: &str = "a cancelled take drops once, unless its run landed it";
+    const NAMED_RELEASED: &str = "a remove leaves a take to the run that took it";
 
     /// Fails its first request at once, then answers from its script.
     #[derive(Clone)]
@@ -1176,5 +1279,88 @@ maki.api.register_tool({
             reason: DoneReason::EndTurn,
         }));
         assert_eq!(*answered_rx.borrow(), expected);
+    }
+
+    fn offered(items: &[&str]) -> Vec<(QueueItemId, AgentInput)> {
+        items
+            .iter()
+            .map(|&item| {
+                let input = AgentInput::from_defaults(
+                    item.into(),
+                    AgentMode::Build,
+                    Vec::new(),
+                    SessionDefaults::default(),
+                    InputSource::Tui,
+                );
+                (QueueItemId(item.into()), input)
+            })
+            .collect()
+    }
+
+    /// The keys the run took, each the id its message joins under.
+    fn taken(steering: &Steering) -> Vec<String> {
+        match steering.poll() {
+            Some(ExtractedCommand::Interrupt(inputs)) => {
+                inputs.into_iter().filter_map(|taken| taken.key).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_take_holds_its_items_until_each_lands_in_order() {
+        let steering = Steering::default();
+        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]));
+
+        assert_eq!(taken(&steering), [FIRST_ITEM, SECOND_ITEM]);
+        assert!(taken(&steering).is_empty(), "{TAKEN_TWICE}");
+        let second = QueueItemId(SECOND_ITEM.into());
+        assert!(steering.holds(&second));
+        assert_eq!(steering.landed(), Some(QueueItemId(FIRST_ITEM.into())));
+        assert!(steering.release().is_empty(), "{UNNAMED_DROPPED}");
+        assert!(!steering.holds(&second));
+    }
+
+    #[test]
+    fn a_withdrawn_offer_is_never_taken() {
+        let steering = Steering::default();
+        steering.offer(offered(&[FIRST_ITEM]));
+        steering.withdraw();
+        assert!(taken(&steering).is_empty(), "{WITHDRAWN_TAKEN}");
+        assert!(!steering.cancel(&QueueItemId(FIRST_ITEM.into()), DropReason::Cancelled));
+    }
+
+    /// Named twice, by a remove and then a cancel, it drops once for the
+    /// first, unless the run landed it after all.
+    #[test_case(false, Some(DropReason::Removed) ; "cut_before_it_lands")]
+    #[test_case(true, None ; "landed_after_all")]
+    fn a_cancelled_take_drops_once_unless_it_lands(lands: bool, dropped: Option<DropReason>) {
+        let steering = Steering::default();
+        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]));
+        taken(&steering);
+        let second = QueueItemId(SECOND_ITEM.into());
+
+        assert!(steering.cancel(&second, DropReason::Removed));
+        assert!(steering.cancel(&second, DropReason::Cancelled));
+        if lands {
+            steering.landed();
+            steering.landed();
+        }
+        let expected: Vec<_> = dropped.map(|reason| (second, reason)).into_iter().collect();
+        assert_eq!(steering.release(), expected, "{NOT_DROPPED_ONCE}");
+    }
+
+    /// Naming a take never takes it from the run, which still lands it.
+    #[test]
+    fn a_removed_take_stays_the_runs() {
+        let steering = Steering::default();
+        steering.offer(offered(&[FIRST_ITEM]));
+        taken(&steering);
+        let first = QueueItemId(FIRST_ITEM.into());
+
+        assert!(steering.cancel(&first, DropReason::Removed));
+        assert!(steering.holds(&first), "{NAMED_RELEASED}");
+        assert_eq!(steering.landed(), Some(first), "{NAMED_RELEASED}");
+        assert!(steering.release().is_empty(), "{NAMED_RELEASED}");
     }
 }

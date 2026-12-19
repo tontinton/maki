@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::headless::{self, Batch, BatchKey, Queued, SessionInput};
 use maki_agent::{
-    AgentInput, CompactRequest, CompactTrigger, ExtractedCommand, ImageSource, InterruptSource,
+    AgentInput, CompactRequest, CompactTrigger, ExtractedCommand, ImageSource, InterruptInput,
+    InterruptSource,
 };
 use maki_server::persist::SteeredQueue;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -55,6 +56,7 @@ impl QueuedInput {
             text: self.text,
             input: self.input,
             shown: self.displayed,
+            key: None,
         }
     }
 }
@@ -184,7 +186,7 @@ impl Entries {
             QueueItem::Message(first) => ExtractedCommand::Interrupt(
                 iter::once(first)
                     .chain(run.filter_map(QueueItem::into_message))
-                    .map(|queued| queued.input)
+                    .map(|queued| InterruptInput::from(queued.input))
                     .collect(),
             ),
         })
@@ -482,9 +484,10 @@ mod tests {
         let interrupts = rx.interrupts();
         iter::from_fn(|| interrupts.poll())
             .map(|command| match command {
-                ExtractedCommand::Interrupt(inputs) => {
-                    inputs.into_iter().map(|input| input.message).collect()
-                }
+                ExtractedCommand::Interrupt(inputs) => inputs
+                    .into_iter()
+                    .map(|taken| taken.input.message)
+                    .collect(),
                 ExtractedCommand::Compact(_) => vec![COMPACT_LABEL.into()],
             })
             .collect()

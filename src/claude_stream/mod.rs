@@ -661,6 +661,10 @@ impl Encoder for ClaudeStream {
                 text,
                 ..
             } if stamp.is_none() => self.run.answer.clone_from(text),
+            // A prompt that joined the open run is answered by it.
+            SessionEvent::Steered {
+                item: Some(item), ..
+            } if stamp.is_none() => self.run.items.push(item.clone()),
             SessionEvent::Observation { text, .. } if stamp.is_none() => self.notice(text),
             SessionEvent::Retry {
                 attempt,
