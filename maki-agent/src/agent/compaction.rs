@@ -110,7 +110,7 @@ impl CompactReason {
 
 /// Why a compaction runs, with what its asker brought. Policy reads this and
 /// nothing else: who may skip, who may defer and how, who is announced.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompactTrigger {
     /// The gauge crossed the threshold.
     Auto,

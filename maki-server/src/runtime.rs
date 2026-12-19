@@ -4,20 +4,21 @@
 //! tells the plugins about each one, and owns how the session ends.
 
 use std::future::Future;
+use std::panic;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use maki_agent::headless::{
-    self, BackgroundMode as AgentBackground, Canceller, Connector, InteractiveHandle,
-    InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop,
+    self, AttachedHandle, AttachedParams, BackgroundMode as AgentBackground, Canceller, Connector,
+    InteractiveHandle, InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::SessionTrack;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentMode, CancelToken, Envelope, InputId, RunLedger, RunTracker, SessionEndReason,
-    SessionEvents,
+    AgentMode, CancelToken, CancelTrigger, Envelope, InputId, RunLedger, RunTracker,
+    SessionEndReason, SessionEvents,
 };
 use maki_protocol::{Attendance, BackgroundMode, Policy, QuestionMode};
 use maki_providers::model::Model;
@@ -297,6 +298,70 @@ impl SessionRuntime {
             let track = headless::await_stopped(task, CLOSE_GRACE).await;
             hear_out(reader, lua, reason).await;
             track
+        }
+    }
+}
+
+/// A session its frontend still keeps, see [`AttachedParams`]. Plugins hear
+/// of it through the frontend, and it speaks on the frontend's own stream.
+/// It offers only what such a session takes: the frontend names every run,
+/// picks the model through the seed's cell, and hands the mailbox on to its
+/// next session, so nothing here switches a model or closes the mailbox.
+pub struct AttachedRuntime {
+    handle: AttachedHandle,
+    /// Dropping it stops the session too.
+    stop: CancelTrigger,
+}
+
+impl AttachedRuntime {
+    /// Stopped by [`AttachedParams::stop`] as well.
+    pub fn spawn(params: AttachedParams) -> Self {
+        let (stop, token) = params.stop.child();
+        let handle = headless::spawn_attached(AttachedParams {
+            stop: token,
+            ..params
+        });
+        Self { handle, stop }
+    }
+
+    /// Where permission answers of the main agent go.
+    pub fn answer_tx(&self) -> &UnboundedSender<String> {
+        &self.handle.answer_tx
+    }
+
+    /// Cancels by the frontend's run ids, and outlives the runtime.
+    pub fn canceller(&self) -> Canceller {
+        self.handle.canceller.clone()
+    }
+
+    /// Sends {input} as the frontend's run {id}, which names the run that
+    /// answers it. Ids never go down, and inputs may share one.
+    pub fn send_as(
+        &self,
+        id: InputId,
+        input: impl Into<SessionInput>,
+    ) -> Result<(), SessionClosed> {
+        self.handle.input_tx.send_as(id, input)
+    }
+
+    /// Resolves once the session ended, by its stop or a panic.
+    pub async fn ended(&self) {
+        self.handle.ended.cancelled().await;
+    }
+
+    /// Stops the session, then waits for its run to wind down, never
+    /// bounded, like [`SessionRuntime::shut_down`]. A panic in the session
+    /// carries on here.
+    pub async fn shut_down(self) {
+        let Self {
+            handle: AttachedHandle { task, .. },
+            stop,
+        } = self;
+        stop.cancel();
+        if let Err(e) = task.await
+            && e.is_panic()
+        {
+            panic::resume_unwind(e.into_panic());
         }
     }
 }

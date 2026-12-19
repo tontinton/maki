@@ -11,15 +11,14 @@ use arc_swap::ArcSwap;
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_providers::model::Model;
 use maki_providers::provider::{self, BoxFuture, Provider};
-use maki_providers::{Message, RequestOptions, Timeouts};
+use maki_providers::{ContextGauge, Message, RequestOptions, Timeouts};
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::SessionClaim;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::time::{sleep_until, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
@@ -28,17 +27,18 @@ use crate::agent::{self, AgentHooks, CompactTrigger, HostPrompt, RunContext, Run
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedPrompts;
-use crate::session::{Resumed, SessionTrack};
+use crate::session::{Resumed, SessionTrack, SessionTurn};
 use crate::template;
 use crate::tools::{
     BackgroundFor, FileAccess, LocalTools, RequestTools, ToolAudience, ToolRegistry,
 };
 use crate::types::EventSender;
 use crate::{
-    Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    CompactRequest, DoneReason, EventStreamGuard, InputId, McpHandle, McpSession, ModelSlot,
-    PermissionsConfig, RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox,
-    ToolDeferral, ToolOutputLines, event_stream,
+    Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
+    AgentSeed, CompactRequest, DoneReason, EarlierInput, Envelope, EventStreamGuard, History,
+    ImageSource, InputId, InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig,
+    RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox, ToolDeferral, ToolOutputLines,
+    event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -113,6 +113,7 @@ fn warn_unreported(unreported: usize, cause: &str) {
 /// wait, so a chain of wakes cannot keep the process up for good.
 struct KeepAlive {
     mailbox: SessionMailbox,
+    modes: UnboundedReceiver<AgentMode>,
     /// `None` when the session ends with its input.
     wait: Option<Duration>,
     deadline: Option<Instant>,
@@ -129,13 +130,18 @@ enum AfterInput {
 }
 
 impl KeepAlive {
-    fn new(mailbox: SessionMailbox, background: BackgroundMode) -> Self {
+    fn new(
+        mailbox: SessionMailbox,
+        background: BackgroundMode,
+        modes: UnboundedReceiver<AgentMode>,
+    ) -> Self {
         let wait = match background {
             BackgroundMode::KeepAlive(wait) => Some(wait),
             BackgroundMode::Blocking | BackgroundMode::Detached => None,
         };
         Self {
             mailbox,
+            modes,
             wait,
             deadline: None,
             next: AfterInput::End,
@@ -159,8 +165,10 @@ impl KeepAlive {
 
     /// The host switched after the last run, so a woken turn runs in the
     /// mode it switched to.
-    fn switch_mode(&mut self, mode: AgentMode) {
-        if let AfterInput::Wake(next) = &mut self.next {
+    fn follow_mode_switches(&mut self) {
+        if let Some(mode) = iter::from_fn(|| self.modes.try_recv().ok()).last()
+            && let AfterInput::Wake(next) = &mut self.next
+        {
             next.mode = mode;
         }
     }
@@ -209,25 +217,69 @@ impl KeepAlive {
 
 enum Next {
     Prompt(InputId, AgentInput),
+    /// Prompts a host queued back to back, answered by one run.
+    Batch(InputId, Batch),
     Woken(AgentInput),
-    /// A host's `/compact`, with its guidance.
-    Compact(InputId, Option<String>),
+    /// A host's compaction: a `/compact` with its guidance, or a plugin's
+    /// request the host queued itself. When the host names a workflow, the
+    /// frame left behind carries that one instead of the last turn's.
+    Compact(InputId, CompactTrigger, Option<bool>),
     /// A plugin's request, which answers no input.
     Requested(CompactRequest),
 }
 
 impl Next {
+    fn asked(id: InputId, input: SessionInput) -> Self {
+        match input {
+            SessionInput::Prompt(input) => Self::Prompt(id, input),
+            SessionInput::Batch(batch) => Self::Batch(id, batch),
+            SessionInput::Compact(guidance) => {
+                Self::Compact(id, CompactTrigger::Manual(guidance), None)
+            }
+            SessionInput::Compaction { trigger, workflow } => {
+                Self::Compact(id, trigger, Some(workflow))
+            }
+        }
+    }
+
+    /// The host input whose cancel ends this run. A plugin's request the
+    /// host queued answers nobody, yet a cancel covering it still ends it.
+    fn input(&self) -> Option<InputId> {
+        match self {
+            Self::Prompt(input, _) | Self::Batch(input, _) | Self::Compact(input, ..) => {
+                Some(*input)
+            }
+            Self::Woken(_) | Self::Requested(_) => None,
+        }
+    }
+
     fn origin(&self) -> RunOrigin {
         match self {
             Self::Prompt(input, agent_input) => RunOrigin::Prompt {
                 input: *input,
                 text: agent_input.message.clone(),
             },
+            Self::Batch(input, batch) => RunOrigin::Prompt {
+                input: *input,
+                text: batch.text.clone(),
+            },
             Self::Woken(agent_input) => RunOrigin::Woken {
                 text: agent_input.message.clone(),
             },
-            Self::Compact(input, _) => RunOrigin::Compact { input: *input },
-            Self::Requested(_) => RunOrigin::Requested,
+            Self::Compact(_, CompactTrigger::Requested(_), _) | Self::Requested(_) => {
+                RunOrigin::Requested
+            }
+            Self::Compact(input, ..) => RunOrigin::Compact { input: *input },
+        }
+    }
+
+    /// Draws the prompts of a batch its host has not shown yet, as the run
+    /// that takes them opens.
+    fn announce(&mut self, event_tx: &EventSender) {
+        if let Self::Batch(_, batch) = self {
+            for (text, images) in batch.unshown.drain(..) {
+                let _ = event_tx.send(AgentEvent::QueueItemConsumed { text, images });
+            }
         }
     }
 
@@ -241,24 +293,27 @@ impl Next {
 
     fn into_work(self) -> Work {
         match self {
-            Self::Compact(_, guidance) => Work::Compact(CompactTrigger::Manual(guidance)),
-            Self::Requested(request) => Work::Compact(CompactTrigger::Requested(request)),
+            Self::Compact(_, trigger, workflow) => Work::Compact(trigger, workflow),
+            Self::Requested(request) => Work::Compact(CompactTrigger::Requested(request), None),
             Self::Prompt(_, input) | Self::Woken(input) => Work::Turn(input),
+            Self::Batch(_, batch) => Work::Turn(batch.input),
         }
     }
 }
 
-/// What a run does: a compaction, or a turn on its input.
+/// What a run does: a compaction, under the workflow a host named if it
+/// did, or a turn on its input.
 enum Work {
-    Compact(CompactTrigger),
+    Compact(CompactTrigger, Option<bool>),
     Turn(AgentInput),
 }
 
 /// Where an interactive session's turns come from.
 struct Inputs {
     host: UnboundedReceiver<(InputId, SessionInput)>,
-    modes: UnboundedReceiver<AgentMode>,
-    keep_alive: KeepAlive,
+    /// `None` when the frontend reads the mailbox itself: it wakes its own
+    /// turns and queues plugins' compaction requests behind its prompts.
+    keep_alive: Option<KeepAlive>,
     /// Ends the session at once, whatever is still out.
     stop: CancelToken,
 }
@@ -280,24 +335,25 @@ impl Inputs {
     async fn next(&mut self) -> Option<Next> {
         let stop = self.stop.clone();
         let next = async {
+            let Some(keep_alive) = self.keep_alive.as_mut() else {
+                return self
+                    .host
+                    .recv()
+                    .await
+                    .map(|(id, asked)| Next::asked(id, asked));
+            };
             let asked = tokio::select! {
                 biased;
-                asked = self.host.recv() => asked.map(|(id, asked)| match asked {
-                    SessionInput::Prompt(input) => Next::Prompt(id, input),
-                    SessionInput::Compact(guidance) => Next::Compact(id, guidance),
-                }),
-                request = self.keep_alive.mailbox.next_compact() => Some(Next::Requested(request)),
+                asked = self.host.recv() => asked.map(|(id, asked)| Next::asked(id, asked)),
+                request = keep_alive.mailbox.next_compact() => Some(Next::Requested(request)),
             };
             if asked.is_some() {
                 return asked;
             }
-            if let Some(mode) = iter::from_fn(|| self.modes.try_recv().ok()).last() {
-                self.keep_alive.switch_mode(mode);
-            }
-            match self.keep_alive.next_input().await {
+            keep_alive.follow_mode_switches();
+            match keep_alive.next_input().await {
                 Some(woken) => Some(Next::Woken(woken)),
-                None => self
-                    .keep_alive
+                None => keep_alive
                     .mailbox
                     .take_compact_or_close()
                     .map(Next::Requested),
@@ -308,16 +364,32 @@ impl Inputs {
             () = stop.cancelled() => None,
             next = next => next,
         };
-        if next.is_none() {
-            self.keep_alive.mailbox.close();
+        if next.is_none()
+            && let Some(keep_alive) = &self.keep_alive
+        {
+            keep_alive.mailbox.close();
         }
         next
     }
 
+    fn follow(&mut self, input: &AgentInput) {
+        if let Some(keep_alive) = &mut self.keep_alive {
+            keep_alive.follow(input);
+        }
+    }
+
+    fn fail(&mut self) {
+        if let Some(keep_alive) = &mut self.keep_alive {
+            keep_alive.fail();
+        }
+    }
+
     /// What never reached the model dies with the process once stopped.
     fn warn_if_stopped(&self) {
-        if self.stop.is_cancelled() {
-            warn_unreported(self.keep_alive.mailbox.unsettled().len(), STOPPED_CAUSE);
+        if let Some(keep_alive) = &self.keep_alive
+            && self.stop.is_cancelled()
+        {
+            warn_unreported(keep_alive.mailbox.unsettled().len(), STOPPED_CAUSE);
         }
     }
 }
@@ -590,8 +662,8 @@ impl SessionStop {
     }
 }
 
-/// What a host asks of its session. One channel carries both, so they run
-/// in the order sent, and what is queued when the input ends still runs
+/// What a host asks of its session. One channel carries all of it, so it
+/// runs in the order sent, and what is queued when the input ends still runs
 /// unless the session is stopped.
 pub enum SessionInput {
     Prompt(AgentInput),
@@ -600,12 +672,95 @@ pub enum SessionInput {
     /// [`DoneReason::Compact`] (an empty transcript too, untouched), `Done`
     /// with [`DoneReason::Cancelled`], or `Error`.
     Compact(Option<String>),
+    /// Prompts a host took off its own queue together, so one run and one
+    /// request answer them all.
+    Batch(Batch),
+    /// A compaction a host queued, a plugin's request included, with the
+    /// workflow the session was in when it was asked for: the frame it
+    /// leaves behind carries the tools the next run sends. A plugin's
+    /// request answers no input, so its run never counts as answering one.
+    Compaction {
+        trigger: CompactTrigger,
+        workflow: bool,
+    },
 }
 
 impl From<AgentInput> for SessionInput {
     fn from(input: AgentInput) -> Self {
         Self::Prompt(input)
     }
+}
+
+/// One prompt of a [`Batch`], as its host queued it.
+pub struct Queued {
+    /// What the user typed, which the transcript shows.
+    pub text: String,
+    pub input: AgentInput,
+    /// Whether the host drew it already. The run draws the rest as it takes
+    /// them, with `QueueItemConsumed`.
+    pub shown: bool,
+}
+
+/// Prompts that share one run. The last one drives it and the earlier ones
+/// ride in front of it as their own user messages, so each keeps its images
+/// and `agent.user_message` judges every one. They share one mode and one
+/// workflow by construction (see [`batch_key`]), so only the preferences
+/// (thinking, fast) come from the last, the user's most recent intent.
+pub struct Batch {
+    input: AgentInput,
+    /// The last prompt's text, which names the run.
+    text: String,
+    unshown: Vec<(String, Vec<ImageSource>)>,
+}
+
+impl Batch {
+    /// `None` when there is nothing to run.
+    pub fn of(queued: Vec<Queued>) -> Option<Self> {
+        let text = queued.last()?.text.clone();
+        let mut unshown = Vec::new();
+        let mut inputs: Vec<AgentInput> = queued
+            .into_iter()
+            .map(|Queued { text, input, shown }| {
+                if !shown {
+                    unshown.push((text, input.images.clone()));
+                }
+                input
+            })
+            .collect();
+        let mut input = inputs.pop()?;
+        input.earlier = inputs.into_iter().map(EarlierInput::from).collect();
+        Some(Self {
+            input,
+            text,
+            unshown,
+        })
+    }
+}
+
+/// What prompts must agree on to share a run.
+pub type BatchKey = (AgentMode, bool);
+
+/// The prompts {input} may share a run with, or `None` when it runs alone:
+/// the agent resolves one MCP prompt per run. `mode` is a permission
+/// boundary and `workflow` picks the tool catalog, so a prompt queued under
+/// either may not run under another one.
+///
+/// Destructured on purpose: a new `AgentInput` field then has to be
+/// classified here instead of silently merging across.
+pub fn batch_key(input: &AgentInput) -> Option<BatchKey> {
+    let AgentInput {
+        mode,
+        workflow,
+        prompt,
+        message: _,
+        images: _,
+        preamble: _,
+        earlier: _,
+        thinking: _,
+        fast: _,
+        source: _,
+    } = input;
+    prompt.is_none().then(|| (mode.clone(), *workflow))
 }
 
 #[derive(Debug, Error)]
@@ -630,6 +785,18 @@ impl InputSender {
             .map_err(|_| SessionClosed)
     }
 
+    /// [`Self::send`] under an id the host picked, for a host whose ids name
+    /// its own runs. They never go down, and several inputs may share one.
+    pub fn send_as(
+        &self,
+        id: InputId,
+        input: impl Into<SessionInput>,
+    ) -> Result<(), SessionClosed> {
+        let tx = self.tx.as_ref().ok_or(SessionClosed)?;
+        self.issued.fetch_max(id, Ordering::SeqCst);
+        tx.send((id, input.into())).map_err(|_| SessionClosed)
+    }
+
     /// Ends the input as dropping the sender does, for a holder that keeps
     /// it for [`Self::last_sent`]. Every later send fails.
     pub fn end(&mut self) {
@@ -642,6 +809,8 @@ impl InputSender {
     }
 }
 
+/// Cancels are a watermark: input ids only grow, so one number says what
+/// every cancel so far covers, and a late cancel never lets anything back in.
 #[derive(Clone)]
 pub struct Canceller {
     issued: Arc<AtomicU64>,
@@ -652,14 +821,29 @@ impl Canceller {
     /// Cancels every input sent so far, queued or running, and the run in
     /// flight that answers no input. An input sent after it runs.
     pub fn cancel(&self) {
-        self.cancel.send_replace(self.issued.load(Ordering::SeqCst));
+        self.raise(self.issued.load(Ordering::SeqCst).saturating_add(1));
+    }
+
+    /// Cancels {id} and every input named before it, queued or running, for
+    /// a host that names its inputs. The session lives on and takes the
+    /// next input.
+    pub fn cancel_through(&self, id: InputId) {
+        self.raise(id.saturating_add(1));
+    }
+
+    /// Notifies even when the line stays put, so a run that answers no input
+    /// still hears a cancel made while it runs.
+    fn raise(&self, first_live: InputId) {
+        self.cancel
+            .send_modify(|current| *current = (*current).max(first_live));
     }
 }
 
 /// The session's ends of an [`InputSender`] and its [`Canceller`].
 pub struct InputReceiver {
     pub inputs: UnboundedReceiver<(InputId, SessionInput)>,
-    /// The newest input a cancel covers.
+    /// The oldest input no cancel covers. It starts at 0, so a host that
+    /// names its inputs from 0 has none covered before its first cancel.
     pub cancels: watch::Receiver<InputId>,
 }
 
@@ -753,7 +937,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         },
     ) = input_channel();
     let (answer_tx, answer_rx) = unbounded_channel::<String>();
-    let (model_tx, mut model_rx) = unbounded_channel::<Model>();
+    let (model_tx, model_rx) = unbounded_channel::<Model>();
     let (mode_tx, mode_rx) = unbounded_channel::<AgentMode>();
 
     let session_ref = params.resumed.id.clone();
@@ -769,8 +953,6 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         Arc::clone(&params.plugin_rules),
     ));
 
-    let answer_rx = Arc::new(Mutex::new(answer_rx));
-
     let session_ref_clone = session_ref.clone();
     let task_permissions = Arc::clone(&permissions);
     let spend = Arc::new(
@@ -782,7 +964,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let track_spend = Arc::clone(&spend);
     let task = tokio::spawn(run_session(guard, params.mcp_handle.clone(), async move {
         let mut model = params.model;
-        let mut provider = match connect(&mut model, params.timeouts, connector.as_deref()).await {
+        let provider = match connect(&mut model, params.timeouts, connector.as_deref()).await {
             Ok(provider) => provider,
             // Before any run opened: the session itself fails to start.
             Err(e) => {
@@ -795,7 +977,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             .session
             .as_ref()
             .and_then(|session| session.meta.context_window);
-        let mut track = SessionTrack::open(
+        let track = SessionTrack::open(
             params.resumed,
             params.claim,
             mailbox.clone(),
@@ -821,168 +1003,51 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let file_access = seed
             .as_ref()
             .map_or_else(FileAccess::fresh, |seed| Arc::clone(&seed.file_access));
-        let mut inputs = Inputs {
-            host: input_rx,
-            modes: mode_rx,
-            keep_alive: KeepAlive::new(mailbox.clone(), background),
-            stop: params.stop.clone(),
-        };
-        let mut run_id: u64 = 0;
-        let mut listing = Listing::Due;
-
-        while let Some(next) = inputs.next().await {
-            let origin = next.origin();
-            let event_tx = base_tx.with_run_id(run_id);
-            run_id += 1;
-            let run = RunScope::open(event_tx.clone(), origin.clone());
-            let (trigger, cancel) = params.stop.child();
-            let cancel_task = relay_cancel(&cancel_rx, trigger, origin.input());
-
-            let ended = 'run: {
-                // MCP connects in the background, so a prompt that beats it
-                // waits here instead of shipping a turn without the MCP tools.
-                // The wait is racing cancel: a slow server must not pin the
-                // whole session.
-                if let Some(mcp) = &mcp {
-                    let _ = cancel.race(mcp.ready()).await;
-                }
-
-                // A failed switch is the answer to the run it was tried on,
-                // unless that run carries on: then it is a notice. A plugin's
-                // compaction answers nobody, so it leaves the switch to the
-                // host's next input.
-                if !matches!(origin, RunOrigin::Requested)
-                    && let Some(mut new_model) = iter::from_fn(|| model_rx.try_recv().ok())
-                        .last()
-                        .filter(|candidate| params.model_policy.allows(&candidate.spec()))
-                    && new_model.spec() != model.spec()
-                {
-                    match connect(&mut new_model, params.timeouts, connector.as_deref()).await {
-                        Ok(switched) => {
-                            provider = switched;
-                            model = new_model;
-                            listing = Listing::Due;
-                        }
-                        Err(e) if !next.survives_failed_switch() => {
-                            break 'run (Err(e), RunTotals::default());
-                        }
-                        Err(e) => {
-                            let _ = event_tx.send(AgentEvent::Notice {
-                                text: switch_failed_notice(&new_model, &model, &e),
-                            });
-                        }
-                    }
-                }
-                if matches!(listing, Listing::Due) {
-                    listing = await_listing(&model, provider.as_ref(), &cancel).await;
-                }
-                // The host or another session can discover the provider long
-                // after our own listing gave up, so every turn reads the
-                // registry again.
-                provider::refresh_model(&mut model, provider.as_ref());
-                // The cap a TUI session stored holds wherever it is resumed.
-                if let Some(capped) = model.capped_context(context_cap) {
-                    model = capped;
-                }
-                // Plugin work started off the seed must run on this turn's model.
-                if let Some(seed) = &seed {
-                    seed.model_slot.store(Arc::new(ModelSlot {
-                        model: model.clone(),
-                        provider: Arc::clone(&provider),
-                    }));
-                }
-                let mut input = match next.into_work() {
-                    Work::Compact(trigger) => {
-                        break 'run compact_session(
-                            &mut track,
-                            &provider,
-                            &model,
-                            event_tx,
-                            &context,
-                            mcp.as_ref(),
-                            &cancel,
-                            &session_ref_clone,
-                            &params.config,
-                            &params.registry,
-                            params.timeouts,
-                            &params.model_policy,
-                            trigger,
-                            &mailbox,
-                        )
-                        .await;
-                    }
-                    Work::Turn(input) => input,
-                };
-                // An ask holds this lock from before its request goes out
-                // until its answer lands, so a free lock means nothing queued
-                // has a taker. A call moved to the background can still be
-                // parked on it after its run ended: then whatever is queued
-                // may be its answer, and the new run must not wait for it to
-                // arrive.
-                if let Ok(mut answers) = answer_rx.try_lock() {
-                    while answers.try_recv().is_ok() {}
-                }
-
-                adopt_chat_settings(seed.as_deref(), &input);
-                inputs.keep_alive.follow(&input);
-
-                // Outlives `agent` and drops with this block, so the turn is
-                // on disk before the next input is read, without the loop body
-                // remembering to write it.
-                let mut turn = track.turn(model.spec(), &input);
-                let mut agent = Agent::new(
-                    AgentParams {
-                        provider: Arc::clone(&provider),
-                        model: model.clone(),
-                        config: params.config.clone(),
-                        tool_output_lines: ToolOutputLines::default(),
-                        permissions: Arc::clone(&task_permissions),
-                        session_id: Some(session_ref_clone.clone()),
-                        background_for: BackgroundFor::None,
-                        task_id: None,
-                        mailbox: Some(mailbox.clone()),
-                        timeouts: params.timeouts,
-                        file_access: Arc::clone(&file_access),
-                        prompt_slots: Arc::clone(&params.prompt_slots),
-                        subagent_cancels: Arc::new(CancelMap::new()),
-                        ledger: turn.ledger(),
-                        audience: ToolAudience::MAIN,
-                        model_policy: Arc::clone(&params.model_policy),
-                    },
-                    turn.run_params(event_tx, Arc::clone(&context)),
-                )
-                .with_loaded_instructions(instructions.loaded.clone(), instructions.files.clone())
-                .with_cancel(cancel)
-                .with_registry(Arc::clone(&params.registry))
-                .with_local_tools(Arc::clone(&params.local_tools))
-                .with_mcp(mcp.clone());
-                if !unattended {
-                    agent = agent.with_user_response_rx(Arc::clone(&answer_rx));
-                }
-
-                let preamble = match &input.prompt {
-                    Some(prompt) => McpHandle::prompt_preamble(mcp.as_deref(), prompt).await,
-                    None => Ok(Vec::new()),
-                };
-                let result = match preamble {
-                    Ok(preamble) => {
-                        input.preamble.extend(preamble);
-                        agent.run(input).await
-                    }
-                    Err(e) => Err(e),
-                };
-                drop(agent);
-                if result.is_err() {
-                    inputs.keep_alive.fail();
-                }
-                (result, turn.ledger().totals())
-            };
-            cancel_task.abort();
-            let _ = cancel_task.await;
-            run.end(ended);
+        Driver {
+            session_id: session_ref_clone,
+            base_tx,
+            inputs: Inputs {
+                host: input_rx,
+                keep_alive: Some(KeepAlive::new(mailbox.clone(), background, mode_rx)),
+                stop: params.stop,
+            },
+            cancels: cancel_rx,
+            run_ids: RunIds::Sequence(0),
+            models: Models::Connected(Box::new(Connection {
+                model,
+                provider,
+                connector,
+                switches: model_rx,
+                listing: Listing::Due,
+                context_cap,
+                timeouts: params.timeouts,
+                policy: Arc::clone(&params.model_policy),
+            })),
+            keeper: Keeper::Stored(Box::new(track)),
+            context: Context::Fixed {
+                builder: context,
+                slots: params.prompt_slots,
+                instructions,
+            },
+            seed,
+            mailbox,
+            mcp,
+            answers: Arc::new(Mutex::new(answer_rx)),
+            attended: !unattended,
+            reauth: false,
+            interrupts: None,
+            subagent_cancels: None,
+            config: params.config,
+            tool_output_lines: ToolOutputLines::default(),
+            permissions: task_permissions,
+            timeouts: params.timeouts,
+            file_access,
+            model_policy: params.model_policy,
+            registry: params.registry,
+            local_tools: params.local_tools,
         }
-        inputs.warn_if_stopped();
-        Some(track)
+        .run()
+        .await
     }));
 
     (
@@ -1002,12 +1067,618 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     )
 }
 
+/// Plugins' prompt slots, asked anew before every run.
+pub type PromptSlots = Arc<dyn Fn() -> BoxFuture<'static, ResolvedPrompts> + Send + Sync>;
+
+/// A session its frontend still keeps: the frontend renders and saves the
+/// transcript, picks the model, reads the mailbox, and queues every run
+/// itself. The TUI, until it moves onto the host.
+pub struct AttachedParams {
+    /// Published already. Runs take the model cell, the permissions, the MCP
+    /// session and the knobs off it.
+    pub seed: Arc<AgentSeed>,
+    pub mailbox: SessionMailbox,
+    /// Mirrored already, so the frontend reads the transcript before any run.
+    pub history: History,
+    pub gauge: ContextGauge,
+    /// The frontend's stream, which outlives the session: a call moved to
+    /// the background and a subagent a plugin adopted outlive their run, and
+    /// a respawn too, so what they say must never hang off one session.
+    pub events: UnboundedSender<Envelope>,
+    /// What a run may take at a turn boundary, out of the frontend's queue.
+    pub interrupts: Arc<dyn InterruptSource>,
+    /// The frontend stops a subagent here by its call id. Each run's end
+    /// stops what is left.
+    pub subagent_cancels: Arc<CancelMap<String>>,
+    pub host_prompt: HostPrompt,
+    pub prompt_slots: PromptSlots,
+    /// Ends the session, never a mere cancel. The session never closes the
+    /// mailbox: a respawn under the same id shares it.
+    pub stop: CancelToken,
+}
+
+/// An attached session takes no model or mode switch: the frontend picks
+/// through the seed's model cell, which runs follow mid-flight too, and
+/// keeps the mode itself.
+pub struct AttachedHandle {
+    pub input_tx: InputSender,
+    pub answer_tx: UnboundedSender<String>,
+    pub canceller: Canceller,
+    /// Fires once the session ended, a panic included.
+    pub ended: CancelToken,
+    pub task: AbortOnDropHandle<()>,
+}
+
+/// The session runs on the frontend's mailbox, seed and stream, so it
+/// publishes nothing of its own. Every run is named by its input's id.
+pub fn spawn_attached(params: AttachedParams) -> AttachedHandle {
+    let AttachedParams {
+        seed,
+        mailbox,
+        history,
+        gauge,
+        events,
+        interrupts,
+        subagent_cancels,
+        host_prompt,
+        prompt_slots,
+        stop,
+    } = params;
+    let (
+        input_tx,
+        canceller,
+        InputReceiver {
+            inputs: input_rx,
+            cancels: cancel_rx,
+        },
+    ) = input_channel();
+    let (answer_tx, answer_rx) = unbounded_channel::<String>();
+    let (alive, ended) = CancelToken::new();
+    // Not under `run_session`: the frontend's MCP outlives every session it
+    // spawns.
+    let task = tokio::spawn(async move {
+        // Dropped with the body, so a panic fires it too.
+        let _alive = alive;
+        let mut context = LiveContext {
+            vars: template::env_vars(),
+            instructions: agent::Instructions::default(),
+            slots: prompt_slots,
+            config: seed.config.clone(),
+            registry: Arc::clone(ToolRegistry::global_arc()),
+            mcp: seed.mcp.is_some(),
+            host_prompt,
+        };
+        context.reload_instructions(Some(&*seed)).await;
+        Driver {
+            session_id: seed.session_id.clone(),
+            base_tx: EventSender::new(events, 0),
+            inputs: Inputs {
+                host: input_rx,
+                keep_alive: None,
+                stop,
+            },
+            cancels: cancel_rx,
+            run_ids: RunIds::Inputs,
+            models: Models::Picked(Arc::clone(&seed.model_slot)),
+            keeper: Keeper::Mirrored(Box::new(MirroredTranscript {
+                history,
+                gauge,
+                workflow: false,
+            })),
+            context: Context::Live(Box::new(context)),
+            mailbox,
+            mcp: seed.mcp.clone(),
+            answers: Arc::new(Mutex::new(answer_rx)),
+            attended: true,
+            reauth: true,
+            interrupts: Some(interrupts),
+            subagent_cancels: Some(subagent_cancels),
+            config: seed.config.clone(),
+            tool_output_lines: seed.tool_output_lines,
+            permissions: Arc::clone(&seed.permissions),
+            timeouts: seed.timeouts,
+            file_access: Arc::clone(&seed.file_access),
+            model_policy: Arc::clone(&seed.model_policy),
+            registry: Arc::clone(ToolRegistry::global_arc()),
+            local_tools: LocalTools::default(),
+            seed: Some(seed),
+        }
+        .run()
+        .await;
+    });
+    AttachedHandle {
+        input_tx,
+        answer_tx,
+        canceller,
+        ended,
+        task: AbortOnDropHandle::new(task),
+    }
+}
+
+/// How a session names its runs on the event stream.
+enum RunIds {
+    /// In the order they start, from 0.
+    Sequence(u64),
+    /// By the input each answers, as the frontend named it, so the frontend
+    /// tells a run it follows from one it left.
+    Inputs,
+}
+
+impl RunIds {
+    fn next(&mut self, next: &Next) -> u64 {
+        match self {
+            Self::Sequence(count) => {
+                let run_id = *count;
+                *count += 1;
+                run_id
+            }
+            Self::Inputs => next.input().unwrap_or_default(),
+        }
+    }
+}
+
+/// Where each run gets its model and provider.
+enum Models {
+    /// The session connects the models a host switches to itself.
+    Connected(Box<Connection>),
+    /// A frontend's picker cell, already connected. Each run reads it as it
+    /// starts and follows a pick made mid-flight.
+    Picked(Arc<ArcSwap<ModelSlot>>),
+}
+
+struct Connection {
+    model: Model,
+    provider: Arc<dyn Provider>,
+    connector: Option<Arc<dyn Connector>>,
+    switches: UnboundedReceiver<Model>,
+    listing: Listing,
+    /// The cap a TUI session stored holds wherever it is resumed.
+    context_cap: Option<u32>,
+    timeouts: Timeouts,
+    policy: Arc<ModelPolicy>,
+}
+
+impl Models {
+    async fn for_run(
+        &mut self,
+        next: &Next,
+        cancel: &CancelToken,
+        event_tx: &EventSender,
+        seed: Option<&AgentSeed>,
+    ) -> Result<(Arc<dyn Provider>, Model), AgentError> {
+        match self {
+            Self::Connected(connection) => connection.for_run(next, cancel, event_tx, seed).await,
+            Self::Picked(cell) => {
+                let slot = cell.load();
+                Ok((Arc::clone(&slot.provider), slot.model.clone()))
+            }
+        }
+    }
+
+    fn picker(&self) -> Option<&Arc<ArcSwap<ModelSlot>>> {
+        match self {
+            Self::Connected(_) => None,
+            Self::Picked(cell) => Some(cell),
+        }
+    }
+}
+
+impl Connection {
+    async fn for_run(
+        &mut self,
+        next: &Next,
+        cancel: &CancelToken,
+        event_tx: &EventSender,
+        seed: Option<&AgentSeed>,
+    ) -> Result<(Arc<dyn Provider>, Model), AgentError> {
+        // A failed switch is the answer to the run it was tried on, unless
+        // that run carries on: then it is a notice. A plugin's compaction
+        // answers nobody, so it leaves the switch to the host's next input.
+        if !matches!(next.origin(), RunOrigin::Requested)
+            && let Some(mut new_model) = iter::from_fn(|| self.switches.try_recv().ok())
+                .last()
+                .filter(|candidate| self.policy.allows(&candidate.spec()))
+            && new_model.spec() != self.model.spec()
+        {
+            match connect(&mut new_model, self.timeouts, self.connector.as_deref()).await {
+                Ok(switched) => {
+                    self.provider = switched;
+                    self.model = new_model;
+                    self.listing = Listing::Due;
+                }
+                Err(e) if !next.survives_failed_switch() => return Err(e),
+                Err(e) => {
+                    let _ = event_tx.send(AgentEvent::Notice {
+                        text: switch_failed_notice(&new_model, &self.model, &e),
+                    });
+                }
+            }
+        }
+        if matches!(self.listing, Listing::Due) {
+            self.listing = await_listing(&self.model, self.provider.as_ref(), cancel).await;
+        }
+        // The host or another session can discover the provider long after
+        // our own listing gave up, so every turn reads the registry again.
+        provider::refresh_model(&mut self.model, self.provider.as_ref());
+        if let Some(capped) = self.model.capped_context(self.context_cap) {
+            self.model = capped;
+        }
+        // Plugin work started off the seed must run on this turn's model.
+        if let Some(seed) = seed {
+            seed.model_slot.store(Arc::new(ModelSlot {
+                model: self.model.clone(),
+                provider: Arc::clone(&self.provider),
+            }));
+        }
+        Ok((Arc::clone(&self.provider), self.model.clone()))
+    }
+}
+
+/// Who keeps the transcript between runs.
+enum Keeper {
+    /// The session, which writes each turn to disk as it ends.
+    Stored(Box<SessionTrack>),
+    Mirrored(Box<MirroredTranscript>),
+}
+
+/// A transcript its frontend saves from what the history's mirror shows.
+struct MirroredTranscript {
+    history: History,
+    gauge: ContextGauge,
+    /// The last turn's, which a compaction's frame keeps.
+    workflow: bool,
+}
+
+/// One run against a [`Keeper`]'s transcript. A stored turn writes when it
+/// drops.
+enum KeptTurn<'a> {
+    Stored(SessionTurn<'a>),
+    Mirrored {
+        history: &'a mut History,
+        gauge: &'a mut ContextGauge,
+        ledger: Arc<RunLedger>,
+        workflow: bool,
+    },
+}
+
+impl Keeper {
+    fn turn(&mut self, model_spec: String, input: &AgentInput) -> KeptTurn<'_> {
+        match self {
+            Self::Stored(track) => KeptTurn::Stored(track.turn(model_spec, input)),
+            Self::Mirrored(transcript) => {
+                transcript.workflow = input.workflow;
+                transcript.turn()
+            }
+        }
+    }
+
+    fn turn_as_before(&mut self, model_spec: String) -> KeptTurn<'_> {
+        match self {
+            Self::Stored(track) => KeptTurn::Stored(track.turn_as_before(model_spec)),
+            Self::Mirrored(transcript) => transcript.turn(),
+        }
+    }
+
+    fn into_track(self) -> Option<SessionTrack> {
+        match self {
+            Self::Stored(track) => Some(*track),
+            Self::Mirrored(_) => None,
+        }
+    }
+}
+
+impl MirroredTranscript {
+    fn turn(&mut self) -> KeptTurn<'_> {
+        KeptTurn::Mirrored {
+            history: &mut self.history,
+            gauge: &mut self.gauge,
+            ledger: Arc::default(),
+            workflow: self.workflow,
+        }
+    }
+}
+
+impl KeptTurn<'_> {
+    fn ledger(&self) -> Arc<RunLedger> {
+        match self {
+            Self::Stored(turn) => turn.ledger(),
+            Self::Mirrored { ledger, .. } => Arc::clone(ledger),
+        }
+    }
+
+    fn workflow(&self) -> bool {
+        match self {
+            Self::Stored(turn) => turn.workflow(),
+            Self::Mirrored { workflow, .. } => *workflow,
+        }
+    }
+
+    fn run_params(
+        &mut self,
+        event_tx: EventSender,
+        context: RunContextBuilder,
+    ) -> AgentRunParams<'_> {
+        match self {
+            Self::Stored(turn) => turn.run_params(event_tx, context),
+            Self::Mirrored { history, gauge, .. } => AgentRunParams {
+                history,
+                gauge,
+                event_tx,
+                context,
+            },
+        }
+    }
+}
+
+/// What each run's system prompt and tools are built from.
+enum Context {
+    /// Read once at startup: a headless host has no `/cd`, and its slots
+    /// come from the caller.
+    Fixed {
+        builder: RunContextBuilder,
+        slots: Arc<ResolvedPrompts>,
+        instructions: agent::Instructions,
+    },
+    Live(Box<LiveContext>),
+}
+
+impl Context {
+    /// What a run would start with now. A run and a compaction both take it
+    /// from here, so the frame a compaction leaves behind is the one the
+    /// next run keeps, not a near copy that costs it the cache.
+    async fn current(
+        &mut self,
+        seed: Option<&AgentSeed>,
+    ) -> (RunContextBuilder, Arc<ResolvedPrompts>) {
+        match self {
+            Self::Fixed { builder, slots, .. } => (Arc::clone(builder), Arc::clone(slots)),
+            Self::Live(live) => live.current(seed).await,
+        }
+    }
+
+    fn instructions(&self) -> &agent::Instructions {
+        match self {
+            Self::Fixed { instructions, .. } => instructions,
+            Self::Live(live) => &live.instructions,
+        }
+    }
+}
+
+/// A frontend's context: the instructions follow its working directory,
+/// and plugins answer for their prompt slots before every run.
+struct LiveContext {
+    vars: template::Vars,
+    instructions: agent::Instructions,
+    slots: PromptSlots,
+    config: AgentConfig,
+    registry: Arc<ToolRegistry>,
+    mcp: bool,
+    host_prompt: HostPrompt,
+}
+
+impl LiveContext {
+    async fn current(
+        &mut self,
+        seed: Option<&AgentSeed>,
+    ) -> (RunContextBuilder, Arc<ResolvedPrompts>) {
+        let old_cwd = self.vars.apply("{cwd}").into_owned();
+        self.vars = template::env_vars();
+        if *self.vars.apply("{cwd}") != old_cwd {
+            self.reload_instructions(seed).await;
+        }
+        let slots = Arc::new((self.slots)().await);
+        let spec = ContextSpec {
+            vars: self.vars.clone(),
+            instructions: self.instructions.text.clone(),
+            slots: Arc::clone(&slots),
+            config: self.config.clone(),
+            registry: Arc::clone(&self.registry),
+            excluded_tools: Vec::new(),
+            mcp: self.mcp,
+            background: true,
+            host_prompt: self.host_prompt.clone(),
+        };
+        (spec.builder(), slots)
+    }
+
+    /// Background sessions started off the seed read its list, so it
+    /// follows every reload, the first one included.
+    async fn reload_instructions(&mut self, seed: Option<&AgentSeed>) {
+        let cwd = self.vars.apply("{cwd}").into_owned();
+        let config = self.config.instructions.clone();
+        self.instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
+        if let Some(seed) = seed {
+            seed.instruction_files
+                .store(Arc::clone(&self.instructions.files));
+        }
+    }
+}
+
+/// The one loop every session runs on, whichever frontend drives it: it
+/// takes the next input, opens a run for it, and ends that run exactly once.
+struct Driver {
+    session_id: SessionRef,
+    base_tx: EventSender,
+    inputs: Inputs,
+    cancels: watch::Receiver<InputId>,
+    run_ids: RunIds,
+    models: Models,
+    keeper: Keeper,
+    context: Context,
+    /// Held for the session's life, see [`publish_seed`].
+    seed: Option<Arc<AgentSeed>>,
+    mailbox: SessionMailbox,
+    mcp: Option<McpSession>,
+    answers: Arc<Mutex<UnboundedReceiver<String>>>,
+    /// Nobody answers an unattended session's permission prompts, so they
+    /// are denied at once instead of waiting forever.
+    attended: bool,
+    /// See [`Agent::with_reauth`].
+    reauth: bool,
+    interrupts: Option<Arc<dyn InterruptSource>>,
+    /// One map for the session when the frontend stops subagents by call
+    /// id, emptied as each run ends. `None` gives every run its own.
+    subagent_cancels: Option<Arc<CancelMap<String>>>,
+    config: AgentConfig,
+    tool_output_lines: ToolOutputLines,
+    permissions: Arc<PermissionManager>,
+    timeouts: Timeouts,
+    file_access: Arc<FileAccess>,
+    model_policy: Arc<ModelPolicy>,
+    registry: Arc<ToolRegistry>,
+    local_tools: LocalTools,
+}
+
+impl Driver {
+    async fn run(mut self) -> Option<SessionTrack> {
+        while let Some(mut next) = self.inputs.next().await {
+            let event_tx = self.base_tx.with_run_id(self.run_ids.next(&next));
+            let run = RunScope::open(event_tx.clone(), next.origin());
+            next.announce(&event_tx);
+            let (trigger, cancel) = self.inputs.stop.child();
+            let cancel_task = relay_cancel(&self.cancels, trigger, next.input());
+            let ended = self.serve(next, event_tx, &cancel).await;
+            cancel_task.abort();
+            let _ = cancel_task.await;
+            // A call id only names work inside the run that made the call,
+            // so the run ending is what stops whatever still hangs off one.
+            if let Some(subagents) = &self.subagent_cancels {
+                subagents.cancel_all();
+            }
+            run.end(ended);
+        }
+        self.inputs.warn_if_stopped();
+        self.keeper.into_track()
+    }
+
+    async fn serve(
+        &mut self,
+        next: Next,
+        event_tx: EventSender,
+        cancel: &CancelToken,
+    ) -> (Result<DoneReason, AgentError>, RunTotals) {
+        // MCP connects in the background, so a prompt that beats it waits
+        // here instead of shipping a turn without the MCP tools. The wait
+        // races the cancel: a slow server must not pin the whole session.
+        if let Some(mcp) = &self.mcp {
+            let _ = cancel.race(mcp.ready()).await;
+        }
+        let (context, slots) = self.context.current(self.seed.as_deref()).await;
+        // After the awaits above: a pick can land while the run starts up,
+        // and the frame and the request both name the model current now.
+        let picked = self
+            .models
+            .for_run(&next, cancel, &event_tx, self.seed.as_deref())
+            .await;
+        let (provider, model) = match picked {
+            Ok(picked) => picked,
+            Err(e) => return (Err(e), RunTotals::default()),
+        };
+        let mut input = match next.into_work() {
+            Work::Compact(trigger, workflow) => {
+                return compact_session(
+                    &mut self.keeper,
+                    &provider,
+                    &model,
+                    event_tx,
+                    &context,
+                    self.mcp.as_ref(),
+                    cancel,
+                    &self.session_id,
+                    &self.config,
+                    &self.registry,
+                    self.timeouts,
+                    &self.model_policy,
+                    trigger,
+                    workflow,
+                    &self.mailbox,
+                )
+                .await;
+            }
+            Work::Turn(input) => input,
+        };
+        // An ask holds this lock from before its request goes out until its
+        // answer lands, so a free lock means nothing queued has a taker. A
+        // call moved to the background can still be parked on it after its
+        // run ended: then whatever is queued may be its answer, and the new
+        // run must not wait for it to arrive.
+        if let Ok(mut answers) = self.answers.try_lock() {
+            while answers.try_recv().is_ok() {}
+        }
+
+        adopt_chat_settings(self.seed.as_deref(), &input);
+        self.inputs.follow(&input);
+
+        let subagent_cancels = self.subagent_cancels.clone().unwrap_or_default();
+        // Outlives `agent` and drops at the end, so a stored turn is on disk
+        // before the next input is read, without this body remembering to
+        // write it.
+        let mut turn = self.keeper.turn(model.spec(), &input);
+        let ledger = turn.ledger();
+        let instructions = self.context.instructions();
+        let mut agent = Agent::new(
+            AgentParams {
+                provider: Arc::clone(&provider),
+                model: model.clone(),
+                config: self.config.clone(),
+                tool_output_lines: self.tool_output_lines,
+                permissions: Arc::clone(&self.permissions),
+                session_id: Some(self.session_id.clone()),
+                background_for: BackgroundFor::None,
+                task_id: None,
+                mailbox: Some(self.mailbox.clone()),
+                timeouts: self.timeouts,
+                file_access: Arc::clone(&self.file_access),
+                prompt_slots: slots,
+                subagent_cancels,
+                ledger: Arc::clone(&ledger),
+                audience: ToolAudience::MAIN,
+                model_policy: Arc::clone(&self.model_policy),
+            },
+            turn.run_params(event_tx, context),
+        )
+        .with_loaded_instructions(instructions.loaded.clone(), instructions.files.clone())
+        .with_cancel(cancel.clone())
+        .with_registry(Arc::clone(&self.registry))
+        .with_local_tools(Arc::clone(&self.local_tools))
+        .with_mcp(self.mcp.clone())
+        .with_reauth(self.reauth);
+        if self.attended {
+            agent = agent.with_user_response_rx(Arc::clone(&self.answers));
+        }
+        if let Some(interrupts) = &self.interrupts {
+            agent = agent.with_interrupt_source(Arc::clone(interrupts));
+        }
+        if let Some(picker) = self.models.picker() {
+            agent = agent.with_model_sync(Arc::clone(picker));
+        }
+
+        let preamble = match &input.prompt {
+            Some(prompt) => McpHandle::prompt_preamble(self.mcp.as_deref(), prompt).await,
+            None => Ok(Vec::new()),
+        };
+        let result = match preamble {
+            Ok(preamble) => {
+                input.preamble.extend(preamble);
+                agent.run(input).await
+            }
+            Err(e) => Err(e),
+        };
+        drop(agent);
+        if result.is_err() {
+            self.inputs.fail();
+        }
+        (result, ledger.totals())
+    }
+}
+
 /// One compaction on the session's own model and frame. [`agent::compact`]
 /// sends the `Done` it ends with, a cancel's too, and then returns `Ok`, so
-/// the caller only ends a run that failed.
+/// the caller only ends a run that failed. Without a {workflow} of its own
+/// the frame keeps the one the last turn ran under.
 #[allow(clippy::too_many_arguments)]
 async fn compact_session(
-    track: &mut SessionTrack,
+    keeper: &mut Keeper,
     provider: &Arc<dyn Provider>,
     model: &Model,
     event_tx: EventSender,
@@ -1020,6 +1691,7 @@ async fn compact_session(
     timeouts: Timeouts,
     model_policy: &ModelPolicy,
     trigger: CompactTrigger,
+    workflow: Option<bool>,
     mailbox: &SessionMailbox,
 ) -> (Result<DoneReason, AgentError>, RunTotals) {
     // A cancelled lookup falls back to the session model, which `compact`
@@ -1033,9 +1705,9 @@ async fn compact_session(
         ))
         .await
         .unwrap_or_else(|_| (Arc::clone(provider), model.clone()));
-    let mut turn = track.turn_as_before(model.spec());
+    let mut turn = keeper.turn_as_before(model.spec());
     let ledger = turn.ledger();
-    let workflow = turn.workflow();
+    let workflow = workflow.unwrap_or_else(|| turn.workflow());
     let run = turn.run_params(event_tx, Arc::clone(context));
     let hooks = AgentHooks {
         registry,
@@ -1078,13 +1750,13 @@ fn relay_cancel(
     let mut cancel_rx = cancel_rx.clone();
     cancel_rx.mark_unchanged();
     // Before the run's first step, not whenever the relay task gets polled.
-    if input.is_some_and(|input| *cancel_rx.borrow() >= input) {
+    if input.is_some_and(|input| *cancel_rx.borrow() > input) {
         trigger.handle().fire();
     }
     AbortOnDropHandle::new(tokio::spawn(async move {
         let fired = match input {
             Some(input) => cancel_rx
-                .wait_for(|&covered| covered >= input)
+                .wait_for(|&first_live| first_live > input)
                 .await
                 .is_ok(),
             None => cancel_rx.changed().await.is_ok(),
@@ -1189,7 +1861,7 @@ mod tests {
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
     use crate::tools::test_support::stub_seed;
-    use crate::{BackgroundNotice, Envelope, InputSource, RunTracker, TaskEnd};
+    use crate::{BackgroundNotice, Envelope, ImageMediaType, InputSource, RunTracker, TaskEnd};
 
     const RUN_ID: u64 = 7;
     const TASK_ID: &str = "toolu_bg";
@@ -1251,6 +1923,10 @@ mod tests {
     const EMPTY_COMPACT_ENDS: &str = "an empty transcript must end its compaction with no request";
     const PROMPT_AFTER_COMPACT: &str = "the prompt after a compaction must run as its own turn";
     const COMPACT_HAS_NO_INPUT: &str = "a compaction carries no agent input";
+    const BATCH_FIRST: &str = "also run clippy";
+    const BATCH_SECOND: &str = "skip the docs";
+    const BATCH_THIRD: &str = "then report back";
+    const BATCH_NOT_EMPTY: &str = "a batch of queued prompts runs";
     const REFUSING_SLUG: &str = "refusing";
     const AUTH_REFUSED: &str = "no credentials";
     const STREAM_CLOSES: &str = "a session whose input ended must close its stream";
@@ -2322,6 +2998,78 @@ mod tests {
         assert!(cancel.is_cancelled(), "{LIVE_CANCEL_ENDS_TURN}");
     }
 
+    /// A host naming its inputs starts from 0, which no cancel covers yet,
+    /// and a late cancel for an older input lets nothing back in.
+    #[test_case(&[], 0, false ; "nothing_cancelled_yet")]
+    #[test_case(&[1], 1, true ; "cancel_on_its_input")]
+    #[test_case(&[2, 1], 2, true ; "a_late_cancel_moves_nothing_back")]
+    #[test_case(&[1], 2, false ; "a_newer_input_runs")]
+    #[tokio::test]
+    async fn a_named_cancel_covers_its_input_and_everything_before_it(
+        cancels: &[InputId],
+        input: InputId,
+        cancelled: bool,
+    ) {
+        let (_sender, canceller, receiver) = input_channel();
+        for &id in cancels {
+            canceller.cancel_through(id);
+        }
+        let (trigger, cancel) = CancelToken::none().child();
+        let _relay = relay_cancel(&receiver.cancels, trigger, Some(input));
+        let message = if cancelled {
+            SENT_INPUT_CANCELLED
+        } else {
+            STALE_CANCEL_IGNORED
+        };
+        assert_eq!(cancel.is_cancelled(), cancelled, "{message}");
+    }
+
+    fn queued(text: &str, shown: bool) -> Queued {
+        Queued {
+            text: text.into(),
+            input: AgentInput {
+                message: text.into(),
+                images: vec![ImageSource::new(ImageMediaType::Png, Arc::from(text))],
+                ..prompt_in(AgentMode::Build)
+            },
+            shown,
+        }
+    }
+
+    #[test_case(&[(BATCH_FIRST, true)], 0 ; "a_shown_prompt_is_not_drawn_again")]
+    #[test_case(&[(BATCH_FIRST, false), (BATCH_SECOND, true), (BATCH_THIRD, false)], 2 ; "only_unshown_prompts_are_drawn")]
+    fn a_batch_runs_on_its_last_prompt_and_keeps_each_earlier_one_whole(
+        prompts: &[(&str, bool)],
+        drawn: usize,
+    ) {
+        let batch = Batch::of(
+            prompts
+                .iter()
+                .map(|&(text, shown)| queued(text, shown))
+                .collect(),
+        )
+        .expect(BATCH_NOT_EMPTY);
+
+        let ((last, _), earlier) = prompts.split_last().expect(BATCH_NOT_EMPTY);
+        assert_eq!(batch.text, *last);
+        assert_eq!(batch.input.message, *last);
+        assert_eq!(batch.input.images.len(), 1);
+        let kept: Vec<_> = batch
+            .input
+            .earlier
+            .iter()
+            .map(|earlier| (earlier.message.as_str(), earlier.images.len()))
+            .collect();
+        let expected: Vec<_> = earlier.iter().map(|&(text, _)| (text, 1)).collect();
+        assert_eq!(kept, expected);
+        assert_eq!(batch.unshown.len(), drawn);
+    }
+
+    #[test]
+    fn nothing_queued_is_no_batch() {
+        assert!(Batch::of(Vec::new()).is_none());
+    }
+
     fn prompt_input() -> AgentInput {
         prompt_in(plan_mode())
     }
@@ -2362,8 +3110,7 @@ mod tests {
         let (mode_tx, modes) = unbounded_channel();
         let inputs = Inputs {
             host: receiver.inputs,
-            modes,
-            keep_alive: KeepAlive::new(mailbox.clone(), background),
+            keep_alive: Some(KeepAlive::new(mailbox.clone(), background, modes)),
             stop,
         };
         (inputs, prompt_tx, mode_tx)
@@ -2373,6 +3120,7 @@ mod tests {
         fn into_input(self) -> AgentInput {
             match self {
                 Self::Prompt(_, input) | Self::Woken(input) => input,
+                Self::Batch(_, batch) => batch.input,
                 Self::Compact(..) | Self::Requested(_) => panic!("{COMPACT_HAS_NO_INPUT}"),
             }
         }
@@ -2398,7 +3146,7 @@ mod tests {
             !prompt.survives_failed_switch(),
             "{PROMPT_ANSWERED_BY_ERROR}"
         );
-        inputs.keep_alive.follow(&prompt.into_input());
+        inputs.follow(&prompt.into_input());
 
         settle_waking(&mailbox);
         assert!(
@@ -2431,7 +3179,7 @@ mod tests {
             prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
             let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
             adopt_chat_settings(seed.as_deref(), &prompt);
-            inputs.keep_alive.follow(&prompt);
+            inputs.follow(&prompt);
 
             mode_tx.send(plan_mode()).unwrap();
             drop(prompt_tx);
@@ -2469,8 +3217,8 @@ mod tests {
         prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
         drop(prompt_tx);
         let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
-        inputs.keep_alive.follow(&prompt);
-        inputs.keep_alive.fail();
+        inputs.follow(&prompt);
+        inputs.fail();
 
         settle_waking(&mailbox);
         assert!(inputs.next().await.is_none(), "{FAILED_RUN_ENDS_SESSION}");
@@ -2504,7 +3252,11 @@ mod tests {
     #[tokio::test]
     async fn keep_alive_runs_a_woken_turn_after_a_settled_receipt_then_ends() {
         let mailbox = SessionMailbox::register(MakiId::generate());
-        let mut keep_alive = KeepAlive::new(mailbox.clone(), BackgroundMode::KeepAlive(LONG_WAIT));
+        let mut keep_alive = KeepAlive::new(
+            mailbox.clone(),
+            BackgroundMode::KeepAlive(LONG_WAIT),
+            unbounded_channel().1,
+        );
         mailbox.track(TASK_ID);
         keep_alive.follow(&prompt_input());
 
@@ -2536,8 +3288,11 @@ mod tests {
         if wake_queued {
             settle_waking(&mailbox);
         }
-        let mut keep_alive =
-            KeepAlive::new(mailbox.clone(), BackgroundMode::KeepAlive(Duration::ZERO));
+        let mut keep_alive = KeepAlive::new(
+            mailbox.clone(),
+            BackgroundMode::KeepAlive(Duration::ZERO),
+            unbounded_channel().1,
+        );
         keep_alive.follow(&prompt_input());
 
         assert!(keep_alive.next_input().await.is_none());
@@ -2552,7 +3307,7 @@ mod tests {
         let (mut inputs, prompt_tx, _mode_tx) =
             inputs_for(&mailbox, BackgroundMode::KeepAlive(LONG_WAIT), stop);
         drop(prompt_tx);
-        inputs.keep_alive.follow(&prompt_input());
+        inputs.follow(&prompt_input());
 
         let mut next = pin!(inputs.next());
         assert!(next.as_mut().now_or_never().is_none(), "{WAITS_FOR_WORK}");
@@ -2576,7 +3331,7 @@ mod tests {
             prompt_tx.send(prompt_input()).unwrap();
         } else {
             drop(prompt_tx);
-            inputs.keep_alive.follow(&prompt_input());
+            inputs.follow(&prompt_input());
         }
         settle_waking(&mailbox);
         trigger.cancel();
@@ -2591,7 +3346,8 @@ mod tests {
     async fn detached_never_keeps_the_session_alive() {
         let mailbox = SessionMailbox::register(MakiId::generate());
         mailbox.track(TASK_ID);
-        let mut keep_alive = KeepAlive::new(mailbox, BackgroundMode::Detached);
+        let mut keep_alive =
+            KeepAlive::new(mailbox, BackgroundMode::Detached, unbounded_channel().1);
 
         keep_alive.follow(&prompt_input());
 

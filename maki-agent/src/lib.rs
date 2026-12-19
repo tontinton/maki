@@ -131,6 +131,7 @@ impl InputSource {
 
 /// A message queued ahead of the one that drives a run. It stays apart from
 /// the preamble so `agent.user_message` gets to judge it like any other.
+#[derive(Clone)]
 pub struct EarlierInput {
     pub message: String,
     pub images: Vec<ImageSource>,
@@ -147,6 +148,7 @@ impl From<AgentInput> for EarlierInput {
     }
 }
 
+#[derive(Clone)]
 pub struct AgentInput {
     pub message: String,
     pub mode: AgentMode,

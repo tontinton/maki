@@ -73,7 +73,7 @@ struct Mailbox {
 }
 
 /// A compaction a plugin queued through `maki.session.request_compact`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactRequest {
     pub instructions: Option<String>,
     /// Already deferred once, so the next gate compacts. It rides the request

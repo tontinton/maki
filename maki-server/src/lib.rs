@@ -11,4 +11,6 @@ pub mod testing;
 
 pub use host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest};
 pub use lua::LuaHost;
-pub use runtime::{RuntimeEvents, RuntimeParams, SessionRuntime, background_after_input};
+pub use runtime::{
+    AttachedRuntime, RuntimeEvents, RuntimeParams, SessionRuntime, background_after_input,
+};

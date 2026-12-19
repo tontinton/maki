@@ -1,18 +1,19 @@
-//! Queue of work handed from the UI to the agent loop.
+//! The tab's queue: what its panel shows, and what the tab's host hands its
+//! session runtime one run at a time. A runtime never holds a queue of its
+//! own: the run in flight takes what queues up behind it straight out of
+//! this one, so no item is ever both queued and taken.
 //!
-//! Shutdown rides on `Drop`: when the last [`QueueSender`] goes away, the
-//! notify channel closes, so the loop's notify receiver wakes with `None`
-//! and the agent loop falls out of its main loop on its own. That way
-//! nobody needs a separate "please stop" flag, and callers can't forget to
-//! set it.
+//! The host stops serving on teardown, or once the last [`QueueSender`] is
+//! gone and the change channel closes.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use maki_agent::headless::{self, Batch, BatchKey, Queued, SessionInput};
 use maki_agent::{
-    AgentInput, AgentMode, CompactRequest, CompactTrigger, EarlierInput, ExtractedCommand,
-    ImageSource, InputId, InterruptSource, RunOrigin,
+    AgentInput, CompactRequest, CompactTrigger, ExtractedCommand, ImageSource, InterruptSource,
 };
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
@@ -21,10 +22,6 @@ use crate::components::queue_panel::QueueEntry;
 use crate::theme;
 
 const COMPACT_LABEL: &str = "/compact";
-
-type Items = Arc<Mutex<VecDeque<QueueItem>>>;
-/// What a message must agree on with its neighbours to share their turn.
-type BatchKey = (AgentMode, bool);
 
 pub(crate) struct QueuedMessage {
     pub(crate) text: String,
@@ -52,27 +49,12 @@ pub(crate) struct QueuedInput {
 }
 
 impl QueuedInput {
-    /// The set of messages this one may share a turn with, or `None` when it
-    /// has to run alone: the agent resolves one MCP prompt per run. `mode` is
-    /// a permission boundary and `workflow` picks the tool catalog, so a
-    /// message queued under either may not execute under another one.
-    ///
-    /// Destructured on purpose: a new `AgentInput` field then has to be
-    /// classified here instead of silently merging across.
-    fn batch_key(&self) -> Option<BatchKey> {
-        let AgentInput {
-            mode,
-            workflow,
-            prompt,
-            message: _,
-            images: _,
-            preamble: _,
-            earlier: _,
-            thinking: _,
-            fast: _,
-            source: _,
-        } = &self.input;
-        prompt.is_none().then(|| (mode.clone(), *workflow))
+    fn into_queued(self) -> Queued {
+        Queued {
+            text: self.text,
+            input: self.input,
+            shown: self.displayed,
+        }
     }
 }
 
@@ -103,52 +85,6 @@ pub(crate) enum QueueItem {
     Compact(Compaction),
 }
 
-/// One turn's worth of work. Plain messages typed back to back under the same
-/// mode and workflow travel together, so the whole burst costs one run and one
-/// request. Everything else travels alone and keeps its place, since
-/// `/compact` rewrites the history the later messages land in.
-pub(crate) enum QueueRun {
-    Messages(Vec<QueuedInput>),
-    Compact(Compaction),
-}
-
-impl QueueRun {
-    /// The UI's run id stands for the input, since Esc cancels by it. Only a
-    /// plugin's compaction request answers nobody: a run woken by background
-    /// work is a prompt without text here.
-    pub(crate) fn origin(&self, run_id: InputId) -> RunOrigin {
-        match self {
-            Self::Messages(messages) => RunOrigin::Prompt {
-                input: run_id,
-                text: messages
-                    .last()
-                    .map(|queued| queued.text.clone())
-                    .unwrap_or_default(),
-            },
-            Self::Compact(Compaction {
-                trigger: CompactTrigger::Requested(_),
-                ..
-            }) => RunOrigin::Requested,
-            Self::Compact(_) => RunOrigin::Compact { input: run_id },
-        }
-    }
-
-    /// Forgets whatever the user cancelled before we got to it, and reports
-    /// the id the rest rides on: the newest one, the only run the UI still
-    /// considers current.
-    pub(crate) fn drop_cancelled(&mut self, min_run_id: u64) -> Option<u64> {
-        match self {
-            Self::Messages(messages) => {
-                messages.retain(|queued| queued.run_id >= min_run_id);
-                Some(messages.last()?.run_id)
-            }
-            Self::Compact(compaction) => {
-                (compaction.run_id >= min_run_id).then_some(compaction.run_id)
-            }
-        }
-    }
-}
-
 impl QueueItem {
     fn as_queue_entry(&self) -> QueueEntry<'static> {
         match self {
@@ -168,8 +104,23 @@ impl QueueItem {
 
     fn batch_key(&self) -> Option<BatchKey> {
         match self {
-            Self::Message(queued) => queued.batch_key(),
+            Self::Message(queued) => headless::batch_key(&queued.input),
             Self::Compact(_) => None,
+        }
+    }
+
+    fn into_message(self) -> Option<QueuedInput> {
+        match self {
+            Self::Message(queued) => Some(queued),
+            Self::Compact(_) => None,
+        }
+    }
+
+    /// The run the tab sent it under, which Esc cancels by.
+    fn run_id(&self) -> u64 {
+        match self {
+            Self::Message(queued) => queued.run_id,
+            Self::Compact(compaction) => compaction.run_id,
         }
     }
 
@@ -184,46 +135,147 @@ impl QueueItem {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// The items in order, with what decides which of them a run may take.
+#[derive(Default)]
+struct Entries {
+    items: VecDeque<QueueItem>,
+    /// Esc's line: what queued under it never runs, and it only rises.
+    first_live: u64,
+    /// The run the runtime is on, which takes the front of the queue at its
+    /// next turn boundary unless Esc stopped it.
+    in_flight: Option<u64>,
 }
 
+impl Entries {
+    fn drop_cancelled(&mut self) {
+        let first_live = self.first_live;
+        self.items.retain(|item| item.run_id() >= first_live);
+    }
+
+    /// How many items at the front go out as one run. Plain messages typed
+    /// back to back under the same mode and workflow travel together, so the
+    /// whole burst costs one run and one request. Everything else travels
+    /// alone and keeps its place, since `/compact` rewrites the history the
+    /// later messages land in.
+    fn front_run(&self) -> usize {
+        let mut items = self.items.iter();
+        let Some(first) = items.next() else {
+            return 0;
+        };
+        let key = first.batch_key();
+        if key.is_none() {
+            return 1;
+        }
+        1 + items.take_while(|item| item.batch_key() == key).count()
+    }
+
+    /// Takes the front run out for the run in flight to steer on.
+    fn steer(&mut self) -> Option<ExtractedCommand> {
+        if self.in_flight? < self.first_live {
+            return None;
+        }
+        let len = self.front_run();
+        let mut run = self.items.drain(..len);
+        Some(match run.next()? {
+            QueueItem::Compact(compaction) => ExtractedCommand::Compact(compaction.trigger),
+            QueueItem::Message(first) => ExtractedCommand::Interrupt(
+                iter::once(first)
+                    .chain(run.filter_map(QueueItem::into_message))
+                    .map(|queued| queued.input)
+                    .collect(),
+            ),
+        })
+    }
+
+    /// Takes the front run as the input that starts it and the id it goes
+    /// by: its newest item's, the only run the tab still follows. Nothing
+    /// while a run is in flight, since the runtime takes one at a time.
+    fn take_run(&mut self) -> Option<(u64, SessionInput)> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let len = self.front_run();
+        let mut run: Vec<QueueItem> = self.items.drain(..len).collect();
+        let run_id = run.last()?.run_id();
+        let input = match run.pop()? {
+            QueueItem::Compact(Compaction {
+                trigger, workflow, ..
+            }) => SessionInput::Compaction { trigger, workflow },
+            QueueItem::Message(last) => SessionInput::Batch(Batch::of(
+                run.into_iter()
+                    .filter_map(QueueItem::into_message)
+                    .chain([last])
+                    .map(QueuedInput::into_queued)
+                    .collect(),
+            )?),
+        };
+        self.in_flight = Some(run_id);
+        Some((run_id, input))
+    }
+}
+
+struct Shared(Mutex<Entries>);
+
+impl Shared {
+    fn entries(&self) -> MutexGuard<'_, Entries> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every change goes through here, so nothing Esc cancelled stays.
+    fn update<T>(&self, change: impl FnOnce(&mut Entries) -> T) -> T {
+        let mut entries = self.entries();
+        let changed = change(&mut entries);
+        entries.drop_cancelled();
+        changed
+    }
+}
+
+/// The run in flight steers straight off the queue, under its lock, so what
+/// a run took is gone from the panel, the session file and `remove` the
+/// moment it is taken.
+impl InterruptSource for Shared {
+    fn poll(&self) -> Option<ExtractedCommand> {
+        self.entries().steer()
+    }
+}
+
+/// The UI's end: what the panel shows and edits.
 #[derive(Clone)]
 pub(crate) struct QueueSender {
-    items: Items,
-    notify_tx: Sender<()>,
+    shared: Arc<Shared>,
+    changed: Sender<()>,
 }
 
+/// The host's end, see [`super::host`].
 pub(crate) struct QueueReceiver {
-    items: Items,
+    shared: Arc<Shared>,
 }
 
 pub(crate) fn queue() -> (QueueSender, QueueReceiver, Receiver<()>) {
-    let (notify_tx, notify_rx) = channel(1);
-    let items: Items = Arc::new(Mutex::new(VecDeque::new()));
+    let (changed, changed_rx) = channel(1);
+    let shared = Arc::new(Shared(Mutex::default()));
     (
         QueueSender {
-            items: Arc::clone(&items),
-            notify_tx,
+            shared: Arc::clone(&shared),
+            changed,
         },
-        QueueReceiver { items },
-        notify_rx,
+        QueueReceiver { shared },
+        changed_rx,
     )
 }
 
 impl QueueSender {
     pub(crate) fn push(&self, entry: QueueItem) {
-        lock(&self.items).push_back(entry);
-        let _ = self.notify_tx.try_send(());
+        self.shared.update(|entries| entries.items.push_back(entry));
+        let _ = self.changed.try_send(());
     }
 
     pub(crate) fn remove(&self, index: usize) -> Option<QueueItem> {
-        let mut items = lock(&self.items);
-        (index < items.len()).then(|| items.remove(index)).flatten()
+        self.shared.update(|entries| entries.items.remove(index))
     }
 
     pub(crate) fn len(&self) -> usize {
-        lock(&self.items).len()
+        self.shared.entries().items.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -231,11 +283,21 @@ impl QueueSender {
     }
 
     pub(crate) fn clear(&self) {
-        lock(&self.items).clear();
+        self.shared.update(|entries| entries.items.clear());
+    }
+
+    /// Esc on {run_id}: it and everything queued under it or before it
+    /// never run, and the run in flight takes nothing it covers.
+    pub(crate) fn cancel_through(&self, run_id: u64) {
+        self.shared.update(|entries| {
+            entries.first_live = entries.first_live.max(run_id.saturating_add(1));
+        });
     }
 
     pub(crate) fn text_messages(&self) -> Vec<String> {
-        lock(&self.items)
+        self.shared
+            .entries()
+            .items
             .iter()
             .filter(|item| item.visible_in_panel())
             .filter_map(|item| match item {
@@ -246,14 +308,18 @@ impl QueueSender {
     }
 
     pub(crate) fn panel_len(&self) -> usize {
-        lock(&self.items)
+        self.shared
+            .entries()
+            .items
             .iter()
             .filter(|item| item.visible_in_panel())
             .count()
     }
 
     pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
-        lock(&self.items)
+        self.shared
+            .entries()
+            .items
             .iter()
             .filter(|item| item.visible_in_panel())
             .map(QueueItem::as_queue_entry)
@@ -262,57 +328,39 @@ impl QueueSender {
 }
 
 impl QueueReceiver {
-    /// Takes the next item plus every message queued right behind it that
-    /// shares its batch key.
-    pub(crate) fn pop_run(&self) -> Option<QueueRun> {
-        let mut items = lock(&self.items);
-        let first = match items.pop_front()? {
-            QueueItem::Compact(compaction) => return Some(QueueRun::Compact(compaction)),
-            QueueItem::Message(first) => first,
-        };
-        let key = first.batch_key();
-        let mut run = vec![first];
-        while key.is_some() && items.front().and_then(QueueItem::batch_key) == key {
-            let Some(QueueItem::Message(next)) = items.pop_front() else {
-                break;
-            };
-            run.push(next);
-        }
-        Some(QueueRun::Messages(run))
+    /// What the run in flight steers on.
+    pub(super) fn interrupts(&self) -> Arc<dyn InterruptSource> {
+        Arc::clone(&self.shared) as Arc<dyn InterruptSource>
     }
 
-    /// Runs `publish` under the queue lock, so a drain event can never
-    /// interleave with a concurrent push.
-    pub(crate) fn publish_if_empty(&self, publish: impl FnOnce()) {
-        let items = lock(&self.items);
-        if items.is_empty() {
-            publish();
-        }
+    /// The next run, which is then the run in flight.
+    pub(super) fn take_run(&self) -> Option<(u64, SessionInput)> {
+        self.shared.update(Entries::take_run)
     }
-}
 
-impl InterruptSource for QueueReceiver {
-    fn poll(&self) -> Option<ExtractedCommand> {
-        Some(match self.pop_run()? {
-            QueueRun::Compact(compaction) => ExtractedCommand::Compact(compaction.trigger),
-            QueueRun::Messages(run) => {
-                ExtractedCommand::Interrupt(run.into_iter().map(|queued| queued.input).collect())
+    /// {run_id} ended and takes nothing more. Reports whether it was the run
+    /// in flight: a stray ending of any other run changes nothing.
+    pub(super) fn end_run(&self, run_id: u64) -> bool {
+        self.shared.update(|entries| {
+            let ended = entries.in_flight == Some(run_id);
+            if ended {
+                entries.in_flight = None;
             }
+            ended
         })
     }
-}
 
-/// Folds a run of queued messages into one agent input. The last message
-/// drives the run and the earlier ones ride in front of it as their own user
-/// messages, so each keeps its images and the model answers the burst in one
-/// request. They stay messages rather than preamble, so `agent.user_message`
-/// gets to judge every one. The run shares one mode and one workflow by
-/// construction, so only the preferences (thinking, fast) come from the last
-/// message, the user's most recent intent.
-pub(crate) fn merge_inputs(mut inputs: Vec<AgentInput>) -> Option<AgentInput> {
-    let mut last = inputs.pop()?;
-    last.earlier = inputs.into_iter().map(EarlierInput::from).collect();
-    Some(last)
+    /// Runs `publish` under the queue lock if the queue is empty, so a drain
+    /// event can never interleave with a concurrent push. Reports whether it
+    /// ran.
+    pub(super) fn publish_if_empty(&self, publish: impl FnOnce()) -> bool {
+        let entries = self.shared.entries();
+        let empty = entries.items.is_empty();
+        if empty {
+            publish();
+        }
+        empty
+    }
 }
 
 #[cfg(test)]
@@ -321,7 +369,7 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
-    use maki_agent::{ImageMediaType, InputSource, McpPromptRef};
+    use maki_agent::{AgentMode, InputSource, McpPromptRef};
 
     use super::*;
     use test_case::test_case;
@@ -329,11 +377,14 @@ mod tests {
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     const THIRD: &str = "third";
+    const IN_FLIGHT: &str = "already running";
     const PROMPT_NAME: &str = "server/review";
     const PLAN_PATH: &str = "plan.md";
-    const NOT_AN_INTERRUPT: &str = "expected an interrupt carrying the queued messages";
     const GUIDANCE: &str = "keep the failing test names";
     const NOT_A_QUEUED_COMPACTION: &str = "expected the compaction as it was queued";
+    const NOTHING_TO_RUN: &str = "the queue holds a run";
+    const TAKEN_STAYS_QUEUED: &str = "what a run took must leave the queue as it is taken";
+    const STOPPED_RUN_STEERED: &str = "a run Esc stopped must take nothing";
     const RUN_ID: u64 = 4;
 
     fn input(message: &str) -> AgentInput {
@@ -393,26 +444,34 @@ mod tests {
         })
     }
 
-    /// Drains the queue and names every run it hands over: the texts of a
-    /// burst of messages, or `/compact` on its own.
-    fn runs(rx: &QueueReceiver) -> Vec<Vec<String>> {
-        let mut runs = Vec::new();
-        while let Some(run) = rx.pop_run() {
-            runs.push(match run {
-                QueueRun::Messages(messages) => {
-                    messages.into_iter().map(|queued| queued.text).collect()
+    /// A queue whose host started a run under {run_id}, which steers on
+    /// what queues up behind it.
+    fn running(run_id: u64) -> (QueueSender, QueueReceiver) {
+        let (tx, rx, _changed) = queue();
+        tx.push(QueueItem::Message(queued(IN_FLIGHT, run_id)));
+        rx.take_run().expect(NOTHING_TO_RUN);
+        (tx, rx)
+    }
+
+    /// The run in flight takes the queue run by run at its turn boundaries:
+    /// the texts of a burst of messages, or `/compact` on its own.
+    fn steered(rx: &QueueReceiver) -> Vec<Vec<String>> {
+        let interrupts = rx.interrupts();
+        iter::from_fn(|| interrupts.poll())
+            .map(|command| match command {
+                ExtractedCommand::Interrupt(inputs) => {
+                    inputs.into_iter().map(|input| input.message).collect()
                 }
-                QueueRun::Compact { .. } => vec![COMPACT_LABEL.into()],
-            });
-        }
-        runs
+                ExtractedCommand::Compact(_) => vec![COMPACT_LABEL.into()],
+            })
+            .collect()
     }
 
     #[test_case(message(FIRST), true  ; "deferred_message_visible")]
     #[test_case(QueueItem::Message(QueuedInput { displayed: true, ..queued(FIRST, 0) }), false ; "displayed_message_hidden")]
     #[test_case(compact(None), true  ; "compact_visible")]
     fn panel_visibility(item: QueueItem, visible: bool) {
-        let (tx, _rx, _notify_rx) = queue();
+        let (tx, _rx, _changed) = queue();
         tx.push(item);
         let expected = usize::from(visible);
         assert_eq!(tx.panel_len(), expected);
@@ -421,17 +480,17 @@ mod tests {
 
     #[test]
     fn nonempty_queue_does_not_publish_drain() {
-        let (tx, rx, _notify_rx) = queue();
+        let (tx, rx, _changed) = queue();
         tx.push(message(FIRST));
         let called = Cell::new(false);
 
-        rx.publish_if_empty(|| called.set(true));
+        assert!(!rx.publish_if_empty(|| called.set(true)));
         assert!(!called.get());
     }
 
     #[test]
     fn drain_publication_is_serialized_with_push() {
-        let (tx, rx, _notify_rx) = queue();
+        let (tx, rx, _changed) = queue();
         let barrier = Arc::new(Barrier::new(2));
         let order = Arc::new(Mutex::new(Vec::new()));
         let worker_barrier = Arc::clone(&barrier);
@@ -439,16 +498,16 @@ mod tests {
         let worker = thread::spawn(move || {
             worker_barrier.wait();
             tx.push(message(FIRST));
-            lock(&worker_order).push("push");
+            worker_order.lock().unwrap().push("push");
         });
 
         rx.publish_if_empty(|| {
             barrier.wait();
-            lock(&order).push("drain");
+            order.lock().unwrap().push("drain");
         });
         worker.join().unwrap();
 
-        assert_eq!(*lock(&order), ["drain", "push"]);
+        assert_eq!(*order.lock().unwrap(), ["drain", "push"]);
     }
 
     #[test_case(vec![message(FIRST), message(SECOND), message(THIRD)], vec![vec![FIRST, SECOND, THIRD]] ; "adjacent_messages_ride_together")]
@@ -458,31 +517,63 @@ mod tests {
     #[test_case(vec![plan_message(FIRST), plan_message(SECOND)], vec![vec![FIRST, SECOND]] ; "one_mode_rides_together")]
     #[test_case(vec![plan_message(FIRST), message(SECOND)], vec![vec![FIRST], vec![SECOND]] ; "mode_change_splits_the_drain")]
     #[test_case(vec![message(FIRST), workflow_message(SECOND), message(THIRD)], vec![vec![FIRST], vec![SECOND], vec![THIRD]] ; "workflow_change_splits_the_drain")]
-    fn pop_run_groups_the_queue_into_turns(items: Vec<QueueItem>, expected: Vec<Vec<&str>>) {
-        let (tx, rx, _notify_rx) = queue();
+    fn the_queue_goes_out_in_turns(items: Vec<QueueItem>, expected: Vec<Vec<&str>>) {
+        let (tx, rx) = running(0);
         for item in items {
             tx.push(item);
         }
 
-        assert_eq!(runs(&rx), expected);
-        assert!(tx.is_empty());
+        assert_eq!(steered(&rx), expected);
+        assert!(tx.is_empty(), "{TAKEN_STAYS_QUEUED}");
     }
 
-    #[test_case(0, Some(2) ; "nothing_cancelled")]
-    #[test_case(2, Some(2) ; "cancelled_message_dropped")]
-    #[test_case(3, None    ; "whole_run_cancelled")]
-    fn drop_cancelled_keeps_the_newest_run_id(min_run_id: u64, expected: Option<u64>) {
-        let mut run = QueueRun::Messages(vec![queued(FIRST, 1), queued(SECOND, 2)]);
+    #[test_case(None, 2, Some(2) ; "nothing_cancelled")]
+    #[test_case(Some(1), 1, Some(2) ; "cancelled_message_dropped")]
+    #[test_case(Some(2), 0, None ; "whole_run_cancelled")]
+    fn a_run_goes_by_its_newest_id_past_what_esc_cancelled(
+        esc: Option<u64>,
+        left: usize,
+        expected: Option<u64>,
+    ) {
+        let (tx, rx, _changed) = queue();
+        tx.push(QueueItem::Message(queued(FIRST, 1)));
+        tx.push(QueueItem::Message(queued(SECOND, 2)));
+        if let Some(run_id) = esc {
+            tx.cancel_through(run_id);
+        }
 
-        assert_eq!(run.drop_cancelled(min_run_id), expected);
+        assert_eq!(tx.len(), left);
+        assert_eq!(rx.take_run().map(|(run_id, _)| run_id), expected);
     }
 
-    fn compaction(trigger: CompactTrigger) -> QueueRun {
-        QueueRun::Compact(Compaction {
+    #[test]
+    fn a_queued_compaction_runs_with_the_workflow_it_was_asked_in() {
+        let (tx, rx, _changed) = queue();
+        tx.push(QueueItem::Compact(Compaction {
             run_id: RUN_ID,
-            trigger,
-            workflow: false,
-        })
+            trigger: CompactTrigger::Manual(Some(GUIDANCE.into())),
+            workflow: true,
+        }));
+
+        let Some((
+            RUN_ID,
+            SessionInput::Compaction {
+                trigger: CompactTrigger::Manual(Some(guidance)),
+                workflow: true,
+            },
+        )) = rx.take_run()
+        else {
+            panic!("{NOT_A_QUEUED_COMPACTION}");
+        };
+        assert_eq!(guidance, GUIDANCE);
+    }
+
+    #[test]
+    fn an_idle_queue_is_not_steered_on() {
+        let (tx, rx, _changed) = queue();
+        tx.push(message(FIRST));
+
+        assert!(rx.interrupts().poll().is_none());
     }
 
     fn requested(deferred: bool) -> CompactTrigger {
@@ -492,73 +583,63 @@ mod tests {
         })
     }
 
-    /// A turn starts with the message that drives the burst, and only a
-    /// plugin's compaction answers nobody.
-    #[test_case(QueueRun::Messages(vec![queued(FIRST, RUN_ID), queued(SECOND, RUN_ID)]), RunOrigin::Prompt { input: RUN_ID, text: SECOND.into() } ; "message_burst")]
-    #[test_case(compaction(CompactTrigger::Manual(None)), RunOrigin::Compact { input: RUN_ID } ; "user_compact")]
-    #[test_case(compaction(requested(false)), RunOrigin::Requested ; "plugin_compact")]
-    fn a_run_opens_with_its_origin(run: QueueRun, expected: RunOrigin) {
-        assert_eq!(run.origin(RUN_ID), expected);
-    }
-
-    #[test]
-    fn poll_hands_the_whole_message_run_to_one_turn() {
-        let (tx, rx, _notify_rx) = queue();
-        for text in [FIRST, SECOND, THIRD] {
-            tx.push(message(text));
-        }
-
-        let Some(ExtractedCommand::Interrupt(inputs)) = rx.poll() else {
-            panic!("{NOT_AN_INTERRUPT}");
-        };
-        let messages: Vec<_> = inputs.iter().map(|i| i.message.as_str()).collect();
-
-        assert_eq!(messages, [FIRST, SECOND, THIRD]);
-        assert!(rx.poll().is_none());
-    }
-
     /// The agent gets the trigger as queued: the guidance, and a plugin
     /// request's defer bit, so a request deferred once is not deferred again.
     #[test_case(|| CompactTrigger::Manual(Some(GUIDANCE.into())) ; "manual")]
     #[test_case(|| requested(false) ; "requested")]
     #[test_case(|| requested(true) ; "requested_deferred")]
-    fn poll_hands_the_queued_trigger_over(trigger: fn() -> CompactTrigger) {
-        let (tx, rx, _notify_rx) = queue();
+    fn a_steer_hands_the_queued_trigger_over(trigger: fn() -> CompactTrigger) {
+        let (tx, rx) = running(0);
         tx.push(QueueItem::Compact(Compaction {
             run_id: 0,
             trigger: trigger(),
             workflow: false,
         }));
 
-        let Some(ExtractedCommand::Compact(polled)) = rx.poll() else {
+        let Some(ExtractedCommand::Compact(taken)) = rx.interrupts().poll() else {
             panic!("{NOT_A_QUEUED_COMPACTION}");
         };
-        assert_eq!(polled, trigger());
+        assert_eq!(taken, trigger());
     }
 
-    #[test_case(&[FIRST] ; "single_message_stays_alone")]
-    #[test_case(&[FIRST, SECOND, THIRD] ; "earlier_messages_stay_messages")]
-    fn merge_inputs_keeps_every_message_with_its_own_image(texts: &[&str]) {
-        let inputs = texts
-            .iter()
-            .map(|text| AgentInput {
-                images: vec![ImageSource::new(ImageMediaType::Png, Arc::from(*text))],
-                ..input(text)
-            })
-            .collect();
+    #[test]
+    fn esc_on_the_run_in_flight_stops_it_steering() {
+        let (tx, rx) = running(1);
+        tx.push(QueueItem::Message(queued(SECOND, 2)));
 
-        let merged = merge_inputs(inputs).unwrap();
+        tx.cancel_through(1);
 
-        let (last, earlier) = texts.split_last().unwrap();
-        assert_eq!(merged.message, *last);
-        assert_eq!(merged.images.len(), 1);
-        assert!(merged.preamble.is_empty());
-        let kept: Vec<_> = merged
-            .earlier
-            .iter()
-            .map(|e| (e.message.as_str(), e.images.len()))
-            .collect();
-        let expected: Vec<_> = earlier.iter().map(|text| (*text, 1)).collect();
-        assert_eq!(kept, expected);
+        assert!(rx.interrupts().poll().is_none(), "{STOPPED_RUN_STEERED}");
+        assert_eq!(tx.text_messages(), [SECOND]);
+    }
+
+    #[test]
+    fn esc_drops_what_it_covers_from_the_steer() {
+        let (tx, rx) = running(2);
+        tx.push(QueueItem::Message(queued(FIRST, 1)));
+        tx.push(QueueItem::Message(queued(SECOND, 2)));
+
+        tx.cancel_through(1);
+
+        assert_eq!(steered(&rx), [[SECOND]]);
+    }
+
+    /// Only the ending of the run in flight frees the queue for the next
+    /// run. The ending of an older run, like one an earlier runtime was on,
+    /// changes nothing.
+    #[test_case(RUN_ID, None, Some(RUN_ID + 1) ; "its_own_ending_frees_the_queue")]
+    #[test_case(RUN_ID - 1, Some(FIRST), None ; "a_stray_ending_changes_nothing")]
+    fn the_queue_starts_one_run_at_a_time(
+        ended: u64,
+        steered_on: Option<&str>,
+        next_run: Option<u64>,
+    ) {
+        let (tx, rx) = running(RUN_ID);
+        tx.push(QueueItem::Message(queued(FIRST, RUN_ID + 1)));
+
+        assert_eq!(rx.end_run(ended), next_run.is_some());
+        assert_eq!(rx.take_run().map(|(run_id, _)| run_id), next_run);
+        let expected: Vec<Vec<&str>> = steered_on.into_iter().map(|text| vec![text]).collect();
+        assert_eq!(steered(&rx), expected);
     }
 }

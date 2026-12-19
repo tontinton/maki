@@ -524,13 +524,21 @@ impl Driver {
 
     /// The item's one terminal fact when it never runs.
     fn drop_item(&mut self, item: QueueItemId, reason: DropReason, by: Option<&SubscriptionId>) {
-        self.log
-            .publish(None, by.cloned(), SessionEvent::ItemDropped { item, reason });
+        self.log.publish(
+            None,
+            by.cloned(),
+            SessionEvent::ItemDropped { item, reason },
+        );
     }
 
     fn drop_queue(&mut self, reason: DropReason, by: Option<&SubscriptionId>) {
-        let queued: Vec<QueueItemId> =
-            self.log.view.queue.iter().map(|item| item.id.clone()).collect();
+        let queued: Vec<QueueItemId> = self
+            .log
+            .view
+            .queue
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
         for item in queued {
             self.drop_item(item, reason.clone(), by);
         }
@@ -568,8 +576,12 @@ impl Driver {
                 }
             };
             let cause = match &input {
-                SessionInput::Prompt(_) => RunCause::Prompt { items: vec![id] },
-                SessionInput::Compact(_) => RunCause::Compact { item: id },
+                SessionInput::Prompt(_) | SessionInput::Batch(_) => {
+                    RunCause::Prompt { items: vec![id] }
+                }
+                SessionInput::Compact(_) | SessionInput::Compaction { .. } => {
+                    RunCause::Compact { item: id }
+                }
             };
             let Some(Ok(sent)) = self.runtime().map(|runtime| runtime.send(input)) else {
                 return;

@@ -4231,6 +4231,7 @@ dependencies = [
  "maki-markdown",
  "maki-otel",
  "maki-providers",
+ "maki-server",
  "maki-storage",
  "notify",
  "notify-rust",
