@@ -1014,6 +1014,30 @@ fn clicks_open_and_fold_folded_children(moved: bool, clicks: &[usize], opened: b
     assert!(!text.contains("a1") && !text.contains("b5"), "{text}");
 }
 
+/// A child opened while the batch ran restores open, so clicks recorded
+/// after it replay on the layout they were measured against. A state saved
+/// before `open` existed restores the child folded.
+#[test_case(true ; "a_child_saved_open_restores_open")]
+#[test_case(false ; "an_old_state_restores_folded")]
+fn restore_keeps_children_opened_while_running(saved_open: bool) {
+    let (_reg, host) = load_batch_host();
+    let (input, mut state) = two_truncated_viewers();
+    for child in state["children"].as_array_mut().unwrap() {
+        child["subagent"] = json!(true);
+    }
+    if saved_open {
+        state["children"][1]["open"] = json!(true);
+    }
+    let text = lines_text(&restore_snapshot_lines(
+        &host,
+        input,
+        "irrelevant",
+        Some(state),
+    ));
+    assert_eq!(text.contains("b1"), saved_open, "{text}");
+    assert!(!text.contains("a1"), "{text}");
+}
+
 #[test]
 fn usage_renders_inline_on_matching_child() {
     let (reg, host) = load_batch_host();

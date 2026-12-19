@@ -468,6 +468,7 @@ local function to_state(children, moved)
       usage = c.usage,
       stopped = c.stopped or nil,
       subagent = is_subagent(c) or nil,
+      open = c.open or nil,
     }
   end
   return { children = out, moved = moved or nil }
@@ -584,8 +585,9 @@ end
 -- Row 0 (the header, or the expand replay on restore) and unmapped rows
 -- go to every child drawn in full, since a cut one would toggle out of
 -- sight. A finished child that folds opens on any click and folds again on
--- a click on its header. Opening is only a view, so it stays out of the
--- persisted state, and a replay of the same clicks opens the same children.
+-- a click on its header. Clicks made while the batch runs are never
+-- replayed, so the state keeps which children are open. Replayed clicks
+-- then land on the layout they were measured against.
 function Batch:route_click(row)
   for i, r in ipairs(self.ranges) do
     if row >= r.first and row <= r.last then
@@ -975,6 +977,7 @@ local function restore(input, output, _is_error, rctx)
       c.usage = sc.usage
       c.stopped = c.status == STATUS.ERROR and sc.stopped == true
       c.subagent = sc.subagent == true
+      c.open = sc.open == true
     end
     return Batch.new(children, cctx, st and st.moved == true).buf
   end
