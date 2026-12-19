@@ -7,7 +7,7 @@ group = "Guides"
 
 # Headless Mode
 
-Run Maki non-interactively with `--print` / `-p`. Useful for scripts, CI, and automation.
+Run Maki non-interactively with `--print` / `-p`, for scripts and CI.
 
 ```bash
 maki "explain this codebase" --print
@@ -35,7 +35,16 @@ standard error. In a container, add `--trust` to load it for that run.
 maki "fix the tests" --print --output-format json
 ```
 
-JSON output includes `type`, `subtype`, `is_error`, `duration_ms`, `num_turns`, `result`, `stop_reason`, `session_id`, `total_cost_usd`, and `usage`.
+JSON output includes `type`, `subtype`, `is_error`, `duration_ms`, `num_turns`, `result`, `stop_reason`, `session_id`, `total_cost_usd`, and `usage`. `result` is the text of the last turn.
+
+| `subtype` | When |
+|-----------|------|
+| `success` | The run finished |
+| `error_during_execution` | The provider failed, the run was cancelled, or the prompt never ran, for example because a plugin dropped it |
+| `error_max_turns` | `--max-turns` stopped the run |
+| `error_max_budget_usd` | `--max-budget-usd` stopped the run |
+
+Every subtype except `success` sets `"is_error":true`, and a `-p` run then exits with 1, in `text` output too. After a provider error, `result` holds the error message and `stop_reason` is `null`.
 
 `usage` totals the whole run rather than the last turn. On a multi-turn run
 `input_tokens` is near zero and `cache_read_input_tokens` carries the volume,
@@ -46,9 +55,9 @@ Add `--verbose` to include full turn-by-turn messages in the output.
 ## Sessions
 
 A `--print` run stores its session, so `maki session list` shows it and the next
-run can resume it with `-c` or `-r <id>`. `text` output prints `session: <id>`
-on stderr to keep stdout clean for pipes. `json` and `stream-json` return it as
-`session_id`.
+run can resume it with `-c` or `-r <id>`. Only `text` output prints
+`session: <id>`, on stderr so stdout stays clean for pipes. `json` and
+`stream-json` carry it as `session_id` instead.
 
 Maki saves at the end of each turn, so a run that dies before its first turn
 stores nothing. If a save fails, for example on a full disk, Maki prints
@@ -85,6 +94,20 @@ session <id> is open in another maki process
 The lock is released when the process exits, even after a crash. On a filesystem
 without file locks, such as some NFS mounts, Maki logs a warning and runs
 unlocked.
+
+## Slash Commands
+
+A prompt that starts with `/compact`, a [custom command](/docs/commands/#custom-commands) or an [MCP prompt](/docs/mcp/#prompts) runs that command, as in the TUI. So `maki -p -c /compact` compacts the latest session in this directory. Any other leading `/word`, like `/model`, reaches the model as plain text.
+
+A command that cannot run as typed, such as an MCP prompt missing a required argument, gets an error result that holds its usage line. The prompt never reaches the model.
+
+## Permission Prompts
+
+`-p` has nobody to ask, so a call that would prompt is denied. Give it [allow rules](/docs/permissions/) or `--yolo`.
+
+In SDK mode a prompt goes to the client as a `can_use_tool` control request. Once stdin closes, Maki denies the open requests and every later prompt. With `--permission-mode bypassPermissions`, Maki allows each call once without asking the client. It saves no rule and does not turn on yolo, so leaving the mode brings the prompts back.
+
+A permission prompt or question that no client in the session can show waits as [`unattended_asks`](/docs/configuration/#top-level) says: until a client that can answer it attaches, or for a set time before Maki denies it. The bundled `ask_notify` plugin can send such a prompt to [ntfy or a webhook](/docs/configuration/#plugins-ask-notify).
 
 ## Background Tasks
 
@@ -150,11 +173,11 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 
 ## Stopping a Run
 
-`Ctrl+C` (SIGINT) or SIGTERM stops a `--print` or SDK run without leaving work behind. Maki cancels the turn in flight, stops the background tasks, and kills the processes its tools started. It then sends the result as usual. If a turn was running, the result holds what that turn produced so far, with `"stop_reason":"cancelled"` and `"is_error":true`. Results that never reached the model get the same warning as a timeout, ending in `before the session stopped`.
+`Ctrl+C` (SIGINT) or SIGTERM stops a `--print` or SDK run without leaving work behind. Maki cancels the turn in flight, stops the background tasks, and kills the processes its tools started. It then sends the result as usual. If a turn was running, the result holds what that turn produced so far, with subtype `error_during_execution` and `"stop_reason":"cancelled"`. The cut turn still shows as an assistant message in `--verbose`, `stream-json` and SDK output, and its spend counts in `total_cost_usd`. Results that never reached the model get the same warning as a timeout, ending in `before the session stopped`.
 
 The exit code is 130 after SIGINT and 143 after SIGTERM, as a shell reports a process the signal killed. A second signal exits at once, without stopping the work.
 
-In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each still gets a result, with subtype `error_during_execution` and `"is_error":true`.
+In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each still gets an `error_during_execution` result.
 
 ## Claude Code Compatibility
 
@@ -168,7 +191,7 @@ claude "fix the bug" --print --output-format json
 maki "fix the bug" --print --output-format json
 ```
 
-Same JSON fields, same `--output-format` options, same `--verbose` behavior. Scripts that parse Claude Code output work unchanged.
+It takes the same `--output-format` and `--verbose` options and prints the same JSON fields, so scripts that parse Claude Code output keep working.
 
 ## SDK / Stream Mode
 
@@ -191,16 +214,15 @@ your orchestrator                     maki --print --input-format stream-json
         │  one JSON object per line       (stdout)    │
 ```
 
-Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent; outbound messages match the Claude Code SDK shape. Under the hood it reuses the same driver as the TUI and ACP server, so sessions, tools, and permissions all work the same way.
+Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent, and outbound messages match the Claude Code SDK shape. Sessions, tools and permissions work as in the TUI.
+
+Each `user` message gets one result, in the order you sent them. The `init` message lists the session's commands in `slash_commands`, as does the `initialize` response. Its `apiKeySource` is `ANTHROPIC_API_KEY` when an `anthropic/` model takes its key from that variable, and `none` otherwise.
 
 SDK-only flags (`--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path).
 
-A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends no assistant message and no result. Its cost goes into the next result, or into `background_usage` when none follows. A failure arrives as a `notice`, and an `interrupt` ends it. When input ends, maki waits up to 2 seconds for the last turn's `TurnEnd` and `TurnError` handlers, so a compaction they request still runs.
+A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends no assistant message and no result. Its cost goes into the next result, or into `background_usage` when none follows. A failure arrives as a `notice`, and an `interrupt` ends it. When input ends, Maki waits up to 2 seconds for the last turn's `TurnEnd` and `TurnError` handlers, so a compaction they request still runs.
 
-Two caveats:
-
-- One-shot `--print` always runs in **build** mode. Plan mode needs the SDK path (or the TUI).
-- The plan file for SDK `--permission-mode plan` is `./plan.md` under cwd, not the state-dir `plans/<slug>.md` files the TUI uses.
+One-shot `--print` always runs in build mode. For plan mode, use the TUI or SDK `--permission-mode plan`, which keeps its plan file in the state directory as the TUI does.
 
 ### Quick example
 

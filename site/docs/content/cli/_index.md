@@ -60,8 +60,8 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--disallowed-tools <LIST>` | Comma-separated deny list |
 | `--session-id <ID>` | Write this run under a chosen id. Errors if a session already exists under it, unless `-r` / `-c` is continuing that same session |
 | `--fork-session` | Copy the resumed session's history under a new id, leaving the original untouched. See [Sessions](/docs/headless/#sessions) |
-| `--max-turns <N>` | Cap agent turns (`--print` and SDK) |
-| `--max-budget-usd <USD>` | Stop the session once its spend, subagents included, reaches this many dollars (`--print` and SDK). The request that crosses the cap finishes; the next one does not start, and the SDK result is `error_max_budget_usd`. A model Maki has no price for never counts toward the cap, and Maki warns once when that happens |
+| `--max-turns <N>` | Cap agent turns (`--print` and SDK). The result is then `error_max_turns` |
+| `--max-budget-usd <USD>` | Stop the session once its spend, subagents included, reaches this many dollars (`--print` and SDK). The request that crosses the cap finishes, the next one does not start, and the result is `error_max_budget_usd`. A model Maki has no price for never counts toward the cap, and Maki warns once when that happens |
 | `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, so project instructions are dropped too. Subagents keep their own |
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
@@ -78,9 +78,9 @@ Pass the system prompt flags again when you resume a session. Other text, or non
 | Mode | Effect |
 |------|--------|
 | `default` | Normal permission prompts |
-| `acceptEdits` | Accepted for Claude Code compatibility; currently same as `default` |
-| `plan` | Agent mode plan with plan file `./plan.md` under cwd |
-| `bypassPermissions` | Same as `--yolo` for the SDK path |
+| `acceptEdits` | Accepted for Claude Code compatibility. Works as `default` |
+| `plan` | Plan mode, with the plan file in the state directory as in the TUI |
+| `bypassPermissions` | Allow every permission prompt once without asking the client, saving no rule. The default with `--yolo` |
 
 If both `--yolo` and `--permission-mode` are set, the explicit mode wins. Unknown mode names warn and fall back to `default`.
 

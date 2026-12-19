@@ -11,12 +11,12 @@ local opts = maki.api.register_options({
   ntfy_url = {
     default = "",
     type = "string",
-    desc = "ntfy topic that gets a notification when a session waits for an answer and no attached client can give it, like `https://ntfy.sh/my-secret-topic`. Anyone who knows the topic can read it, so pick a name that is hard to guess. A server on your LAN also needs its host in `net.allowed_private_hosts`. The plugin sends nothing until this or `webhook_url` is set.",
+    desc = "ntfy topic URL to notify when a session waits on a permission prompt or question that no attached client can answer, like `https://ntfy.sh/my-secret-topic`. Anyone who knows the topic can read it, so pick a name that is hard to guess. A server on your LAN also needs its host in `net.allowed_private_hosts`. Nothing is sent until this or `webhook_url` is set.",
   },
   webhook_url = {
     default = "",
     type = "string",
-    desc = "URL that gets a JSON POST in the same case, with the fields of the `AskPending` event: `session_id`, `id`, `kind`, and `tool` and `title` when known.",
+    desc = "URL to POST JSON to in the same case. The body is the data of the [`AskPending`](/docs/lua-api/#maki-api-create_autocmd) event: `session_id`, `id`, `kind`, and `tool` and `title` when known.",
   },
 })
 

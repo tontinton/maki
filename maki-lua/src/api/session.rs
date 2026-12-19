@@ -264,11 +264,10 @@ async fn unhosted_snapshot(lua: &Lua, id: MakiId) -> Result<JsonValue, String> {
 /// One-call snapshot of a session: queue, usage, context, cost, mode, and
 /// status.
 ///
-/// Name a session in `session` to read any one, live or stored. Without it, a
-/// tool call or event handler reads the session it runs for. Anywhere else it
-/// reads the focused tab, or the one session `maki -p` and SDK mode run. ACP
-/// has no focused session, so there a read outside a tool call or event
-/// handler needs `session`.
+/// `session` names any session, live or stored. Without it, a tool call or
+/// event handler reads the session it runs for, and other code reads the
+/// focused tab, or the one session `maki -p` and SDK mode run. ACP has no
+/// focused tab, so there other code must name the session.
 ///
 /// Metadata only, so it needs no permission. Not to be confused with the
 /// `session_read` permission, which guards transcript content
@@ -1429,8 +1428,8 @@ lua_table! {
     /// `current`, `read`, `export`, `messages`, `windows`, `subagents`,
     /// `notify` and `new` without `prompt` or `focus` still work. ACP has no
     /// focused session, so there `current` fails and the read functions need
-    /// `session`. Only `read` can leave it out, inside a tool call or event
-    /// handler. Hook and event payloads carry it as `session_id`.
+    /// `session`, except `read` inside a tool call or event handler. Hook and
+    /// event payloads carry the session id as `session_id`.
     "maki.session" => pub(crate) fn create_session_table(
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,

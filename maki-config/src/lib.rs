@@ -442,7 +442,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Str(UNATTENDED_WAIT),
         min: None,
         env: None,
-        description: "What a session does with a permission or question that no attached client can answer, for example after every client detached. `\"wait\"` keeps it open until a client that can answer attaches. `{ deny_after = \"10m\" }` denies it once it waited that long, at most `168h`. The bundled `ask_notify` plugin can notify you while it waits",
+        description: "What a session does with a permission prompt or question that no attached client can answer. `\"wait\"` keeps it open until a client that can answer attaches. `{ deny_after = \"10m\" }` denies it after that long, at most `168h`. `maki -p` always denies at once. The bundled [`ask_notify`](/docs/configuration/#plugins-ask-notify) plugin can notify you while it waits",
     },
 ];
 

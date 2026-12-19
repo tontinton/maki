@@ -1019,15 +1019,15 @@ name the session now running or focused. What each event adds:
   the `root` of the call that asked for the walk, so a plugin matching
   the two takes an event without a root as a reason to ask again. Asking
   again only ever re-reads the root the plugin passed.
-- `"AskPending"`: a session waits on a permission or a question that no
-  attached client can answer, for example after the last client
-  detached. `data.id` names the ask. `data.kind` is `"permission"`,
+- `"AskPending"`: a session waits on an ask that no attached client can
+  answer. `data.id` names the ask. `data.kind` is `"permission"`,
   `"question"`, `"auth"`, `"trust"` or `"plugin"`. A permission adds
   `data.tool`, and a session with a title adds `data.title`. It fires
   each time the ask is left with nobody to answer it. The
-  `unattended_asks` config key decides how long the ask waits. With a
-  zero `deny_after` the ask is denied at once and this never fires.
-  The bundled `ask_notify` plugin sends it to ntfy or a webhook.
+  [`unattended_asks`](/docs/configuration/#top-level) setting decides
+  how long the ask waits. A zero `deny_after` denies it at once, so this
+  never fires. The bundled `ask_notify` plugin sends it to ntfy or a
+  webhook.
 
 Conversation content needs the `session_read` permission. Without it a
 host event still arrives, carrying only its metadata fields:
@@ -1046,8 +1046,7 @@ A compaction started by `/compact` or `maki.session.request_compact` is
 not a turn. It fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`, and
 `"CompactionDone"` reports it when it finishes.
 
-`"PlanReady"` fires only in the TUI. Under ACP, plugins get no turn
-events yet, because `maki-acp` runs the agent on its own loop.
+`"PlanReady"` fires only in the TUI.
 
 `"SessionEnd"` is the teardown signal: it fires first so handlers can
 still inspect or stop the session's jobs, then session-owned jobs are
@@ -5482,8 +5481,8 @@ Without a UI, most functions return `nil, "no interactive UI attached"`.
 `current`, `read`, `export`, `messages`, `windows`, `subagents`,
 `notify` and `new` without `prompt` or `focus` still work. ACP has no
 focused session, so there `current` fails and the read functions need
-`session`. Only `read` can leave it out, inside a tool call or event
-handler. Hook and event payloads carry it as `session_id`.
+`session`, except `read` inside a tool call or event handler. Hook and
+event payloads carry the session id as `session_id`.
 
 ---
 
@@ -5559,11 +5558,10 @@ maki.session.read({opts?})
 One-call snapshot of a session: queue, usage, context, cost, mode, and
 status.
 
-Name a session in `session` to read any one, live or stored. Without it, a
-tool call or event handler reads the session it runs for. Anywhere else it
-reads the focused tab, or the one session `maki -p` and SDK mode run. ACP
-has no focused session, so there a read outside a tool call or event
-handler needs `session`.
+`session` names any session, live or stored. Without it, a tool call or
+event handler reads the session it runs for, and other code reads the
+focused tab, or the one session `maki -p` and SDK mode run. ACP has no
+focused tab, so there other code must name the session.
 
 Metadata only, so it needs no permission. Not to be confused with the
 `session_read` permission, which guards transcript content
