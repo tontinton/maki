@@ -17,8 +17,8 @@ pub mod mcp;
 pub use mcp::config::{McpConfigError, McpConfigErrors, McpServerInfo, McpServerStatus};
 pub use mcp::transport::PromptRole;
 pub use mcp::{
-    McpCommand, McpHandle, McpPromptArg, McpPromptInfo, McpSession, McpSnapshot, McpSnapshotReader,
-    ToolDeferral,
+    LoadedSkill, McpCommand, McpHandle, McpPromptArg, McpPromptInfo, McpSession, McpSkillFileInfo,
+    McpSkillInfo, McpSnapshot, McpSnapshotReader, ToolDeferral,
 };
 pub mod session;
 mod session_control;
@@ -106,6 +106,26 @@ pub trait InterruptSource: Send + Sync {
 pub struct McpPromptRef {
     pub qualified_name: String,
     pub arguments: HashMap<String, String>,
+}
+
+impl McpPromptRef {
+    const SKILL_PREFIX: &str = "skill:";
+
+    pub fn for_skill(server: String, uri: String) -> Self {
+        let mut arguments = HashMap::new();
+        arguments.insert("server".to_owned(), server);
+        arguments.insert("uri".to_owned(), uri.clone());
+        Self {
+            qualified_name: format!("{}{uri}", Self::SKILL_PREFIX),
+            arguments,
+        }
+    }
+
+    pub fn as_skill(&self) -> Option<(&str, &str)> {
+        let uri = self.qualified_name.strip_prefix(Self::SKILL_PREFIX)?;
+        let server = self.arguments.get("server")?.as_str();
+        Some((server, uri))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

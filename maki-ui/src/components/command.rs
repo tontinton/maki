@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_agent::command::{COMPACT_DESCRIPTION, CustomCommand, PromptCommand};
-use maki_agent::{McpPromptInfo, McpSnapshotReader};
+use maki_agent::{McpPromptInfo, McpSkillInfo, McpSnapshotReader};
 use maki_lua::{LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach, SENDS_PROMPT};
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Nucleo, Utf32String};
@@ -247,6 +248,7 @@ enum CommandType {
     Builtin(&'static BuiltinCommand),
     Custom(usize),
     McpPrompt(usize),
+    McpSkill(usize),
     Lua(usize),
 }
 
@@ -275,6 +277,7 @@ pub struct CommandPalette {
     custom: Arc<[CustomCommand]>,
     mcp_reader: McpSnapshotReader,
     mcp_prompts: Vec<McpPromptInfo>,
+    mcp_skills: Vec<McpSkillInfo>,
     mcp_generation: u64,
     lua_reader: LuaCommandReader,
     lua_commands: Vec<LuaCommandInfo>,
@@ -294,12 +297,13 @@ impl CommandPalette {
         let snap = mcp_reader.load();
         let mcp_generation = snap.generation;
         let prompts = snap.prompts.clone();
+        let skills = snap.skills.clone();
 
         let lua_snap = lua_reader.load();
         let lua_generation = lua_snap.generation;
         let lua_commands = lua_snap.commands.clone();
 
-        let nucleo = Self::build_nucleo(&custom_commands, &prompts, &lua_commands);
+        let nucleo = Self::build_nucleo(&custom_commands, &prompts, &skills, &lua_commands);
         Self {
             synced_version: None,
             selected: 0,
@@ -308,6 +312,7 @@ impl CommandPalette {
             custom: custom_commands,
             mcp_reader,
             mcp_prompts: prompts,
+            mcp_skills: skills,
             mcp_generation,
             lua_reader,
             lua_commands,
@@ -319,13 +324,55 @@ impl CommandPalette {
         }
     }
 
-    /// Every command the palette knows, in display order. The one place that
-    /// enumerates the four sources: matching and name lookup both read it.
+    fn skill_slash_names(
+        custom_commands: &[CustomCommand],
+        mcp_prompts: &[McpPromptInfo],
+        mcp_skills: &[McpSkillInfo],
+        lua_commands: &[LuaCommandInfo],
+    ) -> Vec<(usize, String)> {
+        let mut taken: HashSet<String> = BUILTIN_COMMANDS
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        for (_, cmd) in PromptCommand::catalog(custom_commands, mcp_prompts) {
+            taken.insert(cmd.slash_name().to_ascii_lowercase());
+        }
+        for cmd in lua_commands {
+            taken.insert(cmd.name.to_ascii_lowercase());
+        }
+        let mut name_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for s in mcp_skills {
+            *name_counts.entry(s.name.to_ascii_lowercase()).or_default() += 1;
+        }
+        let mut out = Vec::with_capacity(mcp_skills.len());
+        for (i, s) in mcp_skills.iter().enumerate() {
+            let short = format!("/{}", s.name);
+            let qualified = format!("/{}:{}", s.server, s.name);
+            let unique_name = name_counts
+                .get(&s.name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                == 1;
+            let candidate = if unique_name && !taken.contains(&short.to_ascii_lowercase()) {
+                short
+            } else if !taken.contains(&qualified.to_ascii_lowercase()) {
+                qualified
+            } else {
+                continue;
+            };
+            taken.insert(candidate.to_ascii_lowercase());
+            out.push((i, candidate));
+        }
+        out
+    }
+
     fn items<'a>(
         custom_commands: &'a [CustomCommand],
         mcp_prompts: &'a [McpPromptInfo],
+        mcp_skills: &'a [McpSkillInfo],
         lua_commands: &'a [LuaCommandInfo],
-    ) -> impl Iterator<Item = CommandItem> + 'a {
+    ) -> Vec<CommandItem> {
         let builtins = BUILTIN_COMMANDS.iter().map(|cmd| CommandItem {
             name: cmd.name.to_string(),
             max_args: cmd.max_args,
@@ -345,18 +392,31 @@ impl CommandPalette {
             max_args: cmd.max_args,
             command_type: CommandType::Lua(i),
         });
-        builtins.chain(prompt_commands).chain(lua)
+        let skills =
+            Self::skill_slash_names(custom_commands, mcp_prompts, mcp_skills, lua_commands)
+                .into_iter()
+                .map(|(i, name)| CommandItem {
+                    name,
+                    max_args: usize::MAX,
+                    command_type: CommandType::McpSkill(i),
+                });
+        builtins
+            .chain(prompt_commands)
+            .chain(lua)
+            .chain(skills)
+            .collect()
     }
 
     fn build_nucleo(
         custom_commands: &[CustomCommand],
         mcp_prompts: &[McpPromptInfo],
+        mcp_skills: &[McpSkillInfo],
         lua_commands: &[LuaCommandInfo],
     ) -> Nucleo<CommandItem> {
         let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), None, 1);
         let injector = nucleo.injector();
 
-        for item in Self::items(custom_commands, mcp_prompts, lua_commands) {
+        for item in Self::items(custom_commands, mcp_prompts, mcp_skills, lua_commands) {
             injector.push(item, |item, cols| {
                 cols[0] = Utf32String::from(item.name.as_str());
             });
@@ -450,9 +510,15 @@ impl CommandPalette {
         {
             self.mcp_generation = mcp_snap.generation;
             self.mcp_prompts = mcp_snap.prompts.clone();
+            self.mcp_skills = mcp_snap.skills.clone();
             self.lua_generation = lua_snap.generation;
             self.lua_commands = lua_snap.commands.clone();
-            self.nucleo = Self::build_nucleo(&self.custom, &self.mcp_prompts, &self.lua_commands);
+            self.nucleo = Self::build_nucleo(
+                &self.custom,
+                &self.mcp_prompts,
+                &self.mcp_skills,
+                &self.lua_commands,
+            );
         }
         let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
             self.filtered.clear();
@@ -602,6 +668,7 @@ impl CommandPalette {
             CommandType::Builtin(cmd) => cmd.name.to_string(),
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).slash_name(),
             CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).slash_name(),
+            CommandType::McpSkill(i) => self.skill_slash_name_for(i),
             CommandType::Lua(i) => self.lua_commands[i].name.to_string(),
         }
     }
@@ -611,6 +678,7 @@ impl CommandPalette {
             CommandType::Builtin(cmd) => cmd.max_args > 0,
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).takes_args(),
             CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).takes_args(),
+            CommandType::McpSkill(_) => true,
             CommandType::Lua(i) => self.lua_commands[i].max_args > 0,
         }
     }
@@ -620,6 +688,7 @@ impl CommandPalette {
             CommandType::Builtin(cmd) => cmd.description,
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).description(),
             CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).description(),
+            CommandType::McpSkill(i) => &self.mcp_skills[i].description,
             CommandType::Lua(i) => &self.lua_commands[i].description,
         }
     }
@@ -643,8 +712,14 @@ impl CommandPalette {
     /// alias names one command on purpose, and a typo should report itself
     /// instead of running the closest neighbor.
     fn find_item(&self, name: &str) -> Option<CommandItem> {
-        Self::items(&self.custom, &self.mcp_prompts, &self.lua_commands)
-            .find(|item| item.name.eq_ignore_ascii_case(name))
+        Self::items(
+            &self.custom,
+            &self.mcp_prompts,
+            &self.mcp_skills,
+            &self.lua_commands,
+        )
+        .into_iter()
+        .find(|item| item.name.eq_ignore_ascii_case(name))
     }
 
     /// Hands back the registered spelling, because that is the only one
@@ -662,7 +737,9 @@ impl CommandPalette {
     fn plugin_refusal(&self, item: &CommandItem, caller: &PluginReach) -> Option<String> {
         let access = match item.command_type {
             CommandType::Builtin(cmd) => cmd.plugin_access,
-            CommandType::Custom(_) | CommandType::McpPrompt(_) => SUBMITS_PROMPT,
+            CommandType::Custom(_) | CommandType::McpPrompt(_) | CommandType::McpSkill(_) => {
+                SUBMITS_PROMPT
+            }
             CommandType::Lua(i) => {
                 return caller
                     .first_missing(&self.lua_commands[i].reach)
@@ -682,6 +759,35 @@ impl CommandPalette {
     pub fn find_mcp_prompt(&self, slash_name: &str) -> Option<&McpPromptInfo> {
         let name = slash_name.strip_prefix('/')?;
         self.mcp_prompts.iter().find(|p| p.display_name == name)
+    }
+
+    fn skill_slash_name_for(&self, index: usize) -> String {
+        Self::skill_slash_names(
+            &self.custom,
+            &self.mcp_prompts,
+            &self.mcp_skills,
+            &self.lua_commands,
+        )
+        .into_iter()
+        .find_map(|(i, name)| (i == index).then_some(name))
+        .unwrap_or_else(|| {
+            format!(
+                "/{}:{}",
+                self.mcp_skills[index].server, self.mcp_skills[index].name
+            )
+        })
+    }
+
+    pub fn find_mcp_skill(&self, slash_name: &str) -> Option<&McpSkillInfo> {
+        Self::skill_slash_names(
+            &self.custom,
+            &self.mcp_prompts,
+            &self.mcp_skills,
+            &self.lua_commands,
+        )
+        .into_iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(slash_name))
+        .map(|(i, _)| &self.mcp_skills[i])
     }
 
     pub fn find_lua_command(&self, name: &str) -> Option<&LuaCommandInfo> {
@@ -1032,6 +1138,7 @@ mod tests {
                     arguments: vec![],
                 },
             ],
+            skills: vec![],
             pids: vec![],
             generation: 0,
         })
@@ -1139,6 +1246,7 @@ mod tests {
                 description: "A new prompt".into(),
                 arguments: vec![],
             }],
+            skills: vec![],
             pids: vec![],
             generation: 1,
         });
@@ -1493,5 +1601,72 @@ mod tests {
         assert_eq!(spans[0].style, base);
         assert_eq!(spans[1].style, highlight, "match keeps the selection bg");
         assert_eq!(spans[2].style, base);
+    }
+
+    #[test]
+    fn mcp_skills_register_short_and_fallback_slash_names() {
+        let snapshot = maki_agent::McpSnapshot {
+            generation: 1,
+            skills: vec![
+                McpSkillInfo {
+                    server: "mcphub".into(),
+                    name: "deploy".into(),
+                    description: "Deploy workflow".into(),
+                    uri: "skill://mcphub/1/deploy/SKILL.md".into(),
+                    files: vec![],
+                    dynamic: false,
+                },
+                McpSkillInfo {
+                    server: "mcphub".into(),
+                    name: "help".into(),
+                    description: "Collides with builtin /help".into(),
+                    uri: "skill://mcphub/2/help/SKILL.md".into(),
+                    files: vec![],
+                    dynamic: false,
+                },
+                McpSkillInfo {
+                    server: "a".into(),
+                    name: "dup".into(),
+                    description: "First dup".into(),
+                    uri: "skill://a/1/dup/SKILL.md".into(),
+                    files: vec![],
+                    dynamic: false,
+                },
+                McpSkillInfo {
+                    server: "b".into(),
+                    name: "dup".into(),
+                    description: "Second dup".into(),
+                    uri: "skill://b/1/dup/SKILL.md".into(),
+                    files: vec![],
+                    dynamic: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let palette = CommandPalette::new(
+            Arc::from([]),
+            McpSnapshotReader::from_snapshot(snapshot),
+            LuaCommandReader::empty(),
+        );
+        assert_eq!(
+            palette.find_mcp_skill("/deploy").map(|s| s.uri.as_str()),
+            Some("skill://mcphub/1/deploy/SKILL.md")
+        );
+        assert!(palette.find_mcp_skill("/help").is_none());
+        assert_eq!(
+            palette
+                .find_mcp_skill("/mcphub:help")
+                .map(|s| s.uri.as_str()),
+            Some("skill://mcphub/2/help/SKILL.md")
+        );
+        assert!(palette.find_mcp_skill("/dup").is_none());
+        assert_eq!(
+            palette.find_mcp_skill("/a:dup").map(|s| s.uri.as_str()),
+            Some("skill://a/1/dup/SKILL.md")
+        );
+        assert_eq!(
+            palette.find_mcp_skill("/b:dup").map(|s| s.uri.as_str()),
+            Some("skill://b/1/dup/SKILL.md")
+        );
     }
 }
