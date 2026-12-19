@@ -372,11 +372,23 @@ impl InputBox {
         if text.is_empty() && images.is_empty() {
             return None;
         }
-        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
-            self.history.push(text.clone());
-        }
+        self.remember(&text);
         self.discard();
         Some(Submission { text, images })
+    }
+
+    /// A command runs straight from the box, never as a [`Submission`], so it
+    /// saves here the way a submit does: what the user typed comes back on a
+    /// recall, what a plugin wrote does not.
+    pub fn remember_command(&mut self) {
+        let text = sent_text(self.buffer.value()).to_string();
+        self.remember(&text);
+    }
+
+    fn remember(&mut self, text: &str) {
+        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
+            self.history.push(text.to_string());
+        }
     }
 
     /// The marks go with the text, so ghost text pushed for it never turns
@@ -417,7 +429,10 @@ impl InputBox {
         }
     }
 
-    fn is_untouched_recall(&self) -> bool {
+    /// The box shows a history entry as it came back, so a `/` in it is the
+    /// palette's to follow, but never ahead of the history the user is
+    /// walking.
+    pub(crate) fn is_untouched_recall(&self) -> bool {
         self.history_index
             .and_then(|i| self.history.get(i))
             .is_some_and(|entry| entry == self.buffer.value())

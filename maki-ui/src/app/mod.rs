@@ -1731,7 +1731,9 @@ impl App {
     /// Ctrl keys pass the palette by, as they always did: `Ctrl+C` closes it
     /// and the rest belong to the input box and the built-in bindings. So does
     /// every key while the chat input is not what the keys reach: the `<Tab>` a
-    /// plan form hands on must not complete a `/` command hidden behind it.
+    /// plan form hands on must not complete a `/` command hidden behind it. So
+    /// does ↑/↓ over an untouched recall, or a recalled command would trap the
+    /// history walk in the palette it opens.
     ///
     /// The command an Enter would run is checked first, the way
     /// `maki.api.run_command` checks it, see [`send_refusal`], also for the
@@ -1743,6 +1745,9 @@ impl App {
         caller: Option<&PluginReach>,
     ) -> PaletteKey {
         if !self.input_focused() || is_ctrl(&key) {
+            return PaletteKey::Passthrough;
+        }
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) && self.input_box.is_untouched_recall() {
             return PaletteKey::Passthrough;
         }
         if key.code == KeyCode::Enter
@@ -1760,8 +1765,9 @@ impl App {
             CommandAction::Consumed => PaletteKey::Swallowed,
             CommandAction::Execute(cmd) => {
                 // Commands act on the session, so the main chat comes to
-                // front. Clear the box first, or the command would stay
-                // behind as the subagent chat's draft.
+                // front. Save the line first, then clear the box, or the
+                // command would stay behind as the subagent chat's draft.
+                self.input_box.remember_command();
                 self.input_box.discard();
                 self.set_active_chat(MAIN_CHAT);
                 PaletteKey::Handled(self.execute_command(cmd, 0))
