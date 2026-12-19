@@ -27,6 +27,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Position;
 use ratatui::{Frame, Terminal};
 
+use crate::backend::Vs16SafeBackend;
 use crate::terminal::mark_cursor_styled;
 
 /// Where the cursor goes after a frame. Not `shown` where the caret is
@@ -39,7 +40,7 @@ pub(crate) struct Caret {
 }
 
 pub(crate) fn present<W: Write>(
-    terminal: &mut Terminal<CrosstermBackend<W>>,
+    terminal: &mut Terminal<Vs16SafeBackend<CrosstermBackend<W>>>,
     render: impl FnOnce(&mut Frame) -> Option<Caret>,
 ) -> io::Result<()> {
     queue!(terminal.backend_mut(), BeginSynchronizedUpdate, Hide)?;
@@ -65,6 +66,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::{Caret, present};
+    use crate::backend::Vs16SafeBackend;
     use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
     use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
     use crossterm::{Command, queue};
@@ -128,7 +130,7 @@ mod tests {
             delivered: Rc::clone(&delivered),
         };
         let mut terminal = Terminal::with_options(
-            CrosstermBackend::new(sink),
+            Vs16SafeBackend::new(CrosstermBackend::new(sink)),
             TerminalOptions {
                 viewport: Viewport::Fixed(AREA),
             },

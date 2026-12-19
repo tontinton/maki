@@ -1,6 +1,6 @@
 use shell_words::split;
 use std::env;
-use std::io::{Write, stdout};
+use std::io::{self, Write, stdout};
 use std::panic;
 use std::path::Path;
 use std::process::Stdio;
@@ -27,9 +27,13 @@ use crossterm::terminal::{
 };
 use maki_config::NotificationMethod;
 use maki_lua::{CursorShape, CursorStyle, GRAMMAR_THREAD_NAME};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 use ratatui_image::picker::ProtocolType;
 use tokio::process::Command as ProcessCommand;
 use tokio::time::timeout;
+
+use crate::backend::{Tui, Vs16SafeBackend};
 
 const FALLBACK_NOTIFICATION_MESSAGE: &str = "Maki needs attention";
 const NOTIFICATION_TITLE: &str = "Maki";
@@ -527,9 +531,9 @@ impl TerminalMux {
 }
 
 impl TerminalGuard {
-    pub(crate) fn init(max_log_bytes: u64) -> Result<(Self, ratatui::DefaultTerminal)> {
-        let terminal = ratatui::init();
-        // Runs before the restore hook ratatui::init just chained, so its
+    pub(crate) fn init(max_log_bytes: u64) -> Result<(Self, Tui)> {
+        let terminal = init_tui().inspect_err(|_| ratatui::restore())?;
+        // Runs before the restore hook init_tui just chained, so its
         // errors and the panic message reach the screen. A grammar thread
         // catches its own panics and reports them as errors, so tearing
         // down the screen for one would leave maki running without a UI.
@@ -550,6 +554,18 @@ impl TerminalGuard {
         stderr::mute(max_log_bytes);
         Ok((Self, terminal))
     }
+}
+
+/// `ratatui::init`, on the backend that keeps VS16 emoji in place.
+fn init_tui() -> io::Result<Tui> {
+    let restore_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        ratatui::restore();
+        restore_hook(info);
+    }));
+    terminal::enable_raw_mode()?;
+    stdout().execute(EnterAlternateScreen)?;
+    Terminal::new(Vs16SafeBackend::new(CrosstermBackend::new(stdout())))
 }
 
 impl Drop for TerminalGuard {
@@ -579,7 +595,7 @@ pub(crate) fn can_suspend() -> bool {
     true
 }
 
-pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal) {
+pub(crate) fn suspend(terminal: &mut Tui) {
     teardown();
     #[cfg(unix)]
     {
@@ -633,7 +649,7 @@ fn pop_terminal_modes() {
     stdout().execute(DisableBracketedPaste).ok();
 }
 
-pub(crate) fn resume(terminal: &mut ratatui::DefaultTerminal) {
+pub(crate) fn resume(terminal: &mut Tui) {
     crate::terminal_image::invalidate();
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     stdout().execute(EnterAlternateScreen).ok();
@@ -752,10 +768,7 @@ fn push_keyboard_enhancement() {
     }
 }
 
-pub(crate) fn edit_temp_content(
-    content: &str,
-    terminal: &mut ratatui::DefaultTerminal,
-) -> Result<String, String> {
+pub(crate) fn edit_temp_content(content: &str, terminal: &mut Tui) -> Result<String, String> {
     let tmp = tempfile::Builder::new()
         .prefix("maki-input-")
         .suffix(".md")
@@ -769,10 +782,7 @@ pub(crate) fn edit_temp_content(
     std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
 }
 
-pub(crate) fn open_in_editor(
-    path: &Path,
-    terminal: &mut ratatui::DefaultTerminal,
-) -> Result<i32, String> {
+pub(crate) fn open_in_editor(path: &Path, terminal: &mut Tui) -> Result<i32, String> {
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
         .map_err(|_| "Set $VISUAL or $EDITOR to open files".to_string())?;
