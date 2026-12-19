@@ -17,6 +17,13 @@ case("exact_match", function()
   has(result, R)
 end)
 
+case("exact_match_keeps_the_trailing_newline_state", function()
+  local kept = fr.replace("aaa\nbbb\n", "bbb", R, false)
+  eq(kept, "aaa\n" .. R .. "\n")
+  local bare = fr.replace("aaa\nbbb", "bbb", R, false)
+  eq(bare, "aaa\n" .. R)
+end)
+
 case("only_span_fuzzy_matches_are_reported_as_approximate", function()
   local _, _, exact = fr.replace("fn foo() {}", "fn foo() {}", R, false)
   eq(exact, false)
