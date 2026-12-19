@@ -310,12 +310,56 @@ local COMPLEX_TYPES = {
   arithmetic_expansion = true,
 }
 
-local function is_complex(node)
+-- tree-sitter-bash keeps some substitutions as plain text: an indented heredoc
+-- line, a backtick inside `${...}`, a `[[ =~ ]]` regex. Bash still runs them,
+-- so instead of chasing node types we check every leaf token's text and only
+-- trust the few places bash never expands. A false hit is one more prompt.
+local SUBSTITUTION_MARKERS = { "$(", "`", "<(", ">(" }
+
+local LITERAL_TYPES = {
+  raw_string = true,
+  ansi_c_string = true,
+  comment = true,
+}
+
+local function has_substitution_marker(text)
+  for _, marker in ipairs(SUBSTITUTION_MARKERS) do
+    if text:find(marker, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+-- `<<'E'`, `<<"E"` and `<<\E` turn off expansion, so the body is only text.
+local function is_quoted_heredoc_body(node, source)
+  if node:type() ~= "heredoc_body" then
+    return false
+  end
+  local redirect = node:parent()
+  if not redirect then
+    return false
+  end
+  for child in redirect:iter_children() do
+    if child:type() == "heredoc_start" then
+      return maki.treesitter.get_node_text(child, source):find("['\"\\]") ~= nil
+    end
+  end
+  return false
+end
+
+local function is_complex(node, source)
   if COMPLEX_TYPES[node:type()] then
     return true
   end
+  if LITERAL_TYPES[node:type()] or is_quoted_heredoc_body(node, source) then
+    return false
+  end
+  if node:child_count() == 0 then
+    return has_substitution_marker(maki.treesitter.get_node_text(node, source))
+  end
   for child in node:iter_children() do
-    if is_complex(child) then
+    if is_complex(child, source) then
       return true
     end
   end
@@ -596,7 +640,7 @@ maki.api.register_tool({
     end
 
     local root = parser:parse()[1]:root()
-    if root:has_error() or is_complex(root) then
+    if root:has_error() or is_complex(root, command) then
       return { scopes = { command }, force_prompt = true }
     end
 
