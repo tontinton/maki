@@ -429,6 +429,9 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     let cwd = initial_wd.to_string_lossy().into_owned();
     let (mcp_handle, mcp_config_errors) =
         maki_agent::mcp::start_connected(&initial_wd, project_config.clone()).await;
+    if let Some(ref mcp) = mcp_handle {
+        lua_handle.install_mcp_snapshot(mcp.reader());
+    }
     if !mcp_config_errors.is_empty() {
         eprintln!("MCP config error: {mcp_config_errors}");
     }

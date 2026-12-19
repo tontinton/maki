@@ -1311,6 +1311,10 @@ impl EventHandle {
         let _ = self.tx.send(Request::InstallSessionSnapshot { provider });
     }
 
+    pub fn install_mcp_snapshot(&self, reader: maki_agent::mcp::McpSnapshotReader) {
+        let _ = self.tx.send(Request::InstallMcpSnapshot { reader });
+    }
+
     /// Queue the kill of session-owned jobs and the `SessionEnd` dispatch,
     /// then return. Call from every session-end path so a Lua monitor can
     /// stay a plugin. A caller that must not outrun the handlers wants
