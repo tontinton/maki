@@ -1193,11 +1193,15 @@ impl<'t> EventLoop<'t> {
 
             // Sleeping a whole frame instead of a fraction of one is what
             // makes a spinner cost 12 paints a second instead of 62.
+            // A frame owed but held back sleeps until it may paint. Waking for
+            // the cadence first only spins: a stale clock asks for zero until
+            // a paint redraws it.
             let cadence = self.sessions[self.focused].app.cadence();
-            let mut wait = cadence.frame().unwrap_or(IDLE_POLL);
-            if dirty != Dirty::NO {
-                wait = wait.min(paint_in);
-            }
+            let wait = if dirty == Dirty::NO {
+                cadence.frame().unwrap_or(IDLE_POLL)
+            } else {
+                paint_in
+            };
             match self.next_wake(wait).await {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
