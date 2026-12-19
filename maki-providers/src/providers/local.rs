@@ -124,7 +124,7 @@ impl LocalEndpoint {
                 cfg.cloud_fallback_url.unwrap().to_string()
             }
             None => {
-                return Err(AgentError::Config {
+                return Err(AgentError::NotConfigured {
                     message: format!("{} not set", cfg.host_env),
                 });
             }
@@ -737,10 +737,10 @@ mod tests {
     #[test]
     fn from_env_without_host_or_api_key_errors() {
         match LocalEndpoint::build(&OLLAMA, Timeouts::default(), None, None, None) {
-            Err(AgentError::Config { message }) => {
+            Err(AgentError::NotConfigured { message }) => {
                 assert_eq!(message, "OLLAMA_HOST not set");
             }
-            other => panic!("expected Config error, got {:?}", other.err()),
+            other => panic!("expected NotConfigured error, got {:?}", other.err()),
         }
     }
 
@@ -790,10 +790,10 @@ mod tests {
     #[test]
     fn llamacpp_without_host_errors() {
         match LocalEndpoint::build(&LLAMACPP, Timeouts::default(), None, None, None) {
-            Err(AgentError::Config { message }) => {
+            Err(AgentError::NotConfigured { message }) => {
                 assert_eq!(message, "LLAMA_CPP_HOST not set");
             }
-            other => panic!("expected Config error, got {:?}", other.err()),
+            other => panic!("expected NotConfigured error, got {:?}", other.err()),
         }
     }
 
@@ -816,10 +816,10 @@ mod tests {
     fn llamacpp_no_cloud_fallback() {
         let pool = KeyPool::from_keys(vec!["key".into()]);
         match LocalEndpoint::build(&LLAMACPP, Timeouts::default(), Some(pool), None, None) {
-            Err(AgentError::Config { message }) => {
+            Err(AgentError::NotConfigured { message }) => {
                 assert_eq!(message, "LLAMA_CPP_HOST not set");
             }
-            other => panic!("expected Config error, got {:?}", other.err()),
+            other => panic!("expected NotConfigured error, got {:?}", other.err()),
         }
     }
 

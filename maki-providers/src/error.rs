@@ -129,6 +129,12 @@ pub enum AgentError {
     },
     #[error("{message}")]
     Config { message: String },
+    /// The provider has no credentials: the ordinary state of one the user
+    /// never signed into, not a failure. It projects to
+    /// [`ErrorProjection::Config`], so everything that acts on a config error
+    /// acts on this the same way; only the level it is logged at differs.
+    #[error("{message}")]
+    NotConfigured { message: String },
     #[error("tool error in {tool}: {message}")]
     Tool { tool: String, message: String },
     #[error(transparent)]
@@ -200,7 +206,7 @@ impl AgentError {
                 thinking_unbound: self.is_thinking_unbound(),
                 retry_refused: *retry_refused,
             },
-            Self::Config { .. } => ErrorProjection::Config,
+            Self::Config { .. } | Self::NotConfigured { .. } => ErrorProjection::Config,
             Self::Tool { .. } => ErrorProjection::Tool,
             Self::Io(e) => ErrorProjection::Io(e.kind()),
             Self::Http(e) => ErrorProjection::Http {
@@ -255,6 +261,7 @@ impl AgentError {
             Self::Timeout { .. } => Some(RetryKind::Timeout),
             Self::Api { .. }
             | Self::Config { .. }
+            | Self::NotConfigured { .. }
             | Self::Tool { .. }
             | Self::Channel
             | Self::Json(_)
@@ -433,7 +440,7 @@ impl AgentError {
             return error.message;
         }
         match self {
-            Self::Config { message } => message.clone(),
+            Self::Config { message } | Self::NotConfigured { message } => message.clone(),
             Self::Api {
                 status: 429,
                 retry_refused: false,
@@ -1080,7 +1087,7 @@ mod tests {
 
     /// One sample per `AgentError` variant. A new variant means a new sample
     /// in [`corpus`] and a bump here, or the corpus quietly stops covering it.
-    const VARIANT_COUNT: usize = 11;
+    const VARIANT_COUNT: usize = 12;
     /// One status per branch the answers below split on: refused for size
     /// (400, 413), stale token (401), dead key but live account (403), rate
     /// limit (429), server trouble (500). The rest behave like one of these.
@@ -1092,6 +1099,7 @@ mod tests {
     const OVERFLOW_ALIAS: &str = "context length exceeded";
     const TOOL_NAME: &str = "bash";
     const CONFIG_MESSAGE: &str = "no model configured";
+    const NOT_CONFIGURED_MESSAGE: &str = "OPENAI_API_KEY not set";
     const TIMEOUT_SECS: u64 = 30;
     const INVALID_URI: &str = "http://[";
     const INVALID_JSON: &str = "{";
@@ -1142,6 +1150,9 @@ mod tests {
         corpus.extend([
             AgentError::Config {
                 message: CONFIG_MESSAGE.into(),
+            },
+            AgentError::NotConfigured {
+                message: NOT_CONFIGURED_MESSAGE.into(),
             },
             AgentError::Tool {
                 tool: TOOL_NAME.into(),
