@@ -194,8 +194,8 @@ local function handler(input, ctx)
     return Runner.run(sess, prepared, card)
   end)
 
-  -- A stopped task keeps its checkpoint too, so the model can pick the work
-  -- back up if whoever stopped it changes their mind.
+  -- Only a failure can be resumed. A stop ends the session, which leaves it no
+  -- checkpoint, and the model should not restart work someone stopped on purpose.
   if ok and out.is_error and sid and not ctx:cancelled() then
     local checkpoint = sess:checkpoint()
     if checkpoint then

@@ -222,6 +222,7 @@ behaviors.partial_error = function(sess, msg)
 end
 
 behaviors.stopped = function(sess, msg)
+  sess.ended = true
   return { text = "@PARTIAL_TEXT@" }, "@STOPPED_ERR@"
 end
 
@@ -264,7 +265,8 @@ maki.agent.session = function(ctx, opts)
   local sess = { opts = opts }
   sessions[opts.name] = sess
   function sess:id() return opts.name end
-  function sess:checkpoint() return {} end
+  -- Like the real one: a stop ends the session, and an ended one has none.
+  function sess:checkpoint() return not self.ended and {} or nil end
   function sess:prompt(msg)
     recorder.prompts[#recorder.prompts + 1] = msg
     return behaviors[opts.name](self, msg)
@@ -749,20 +751,21 @@ fn bodies_of(events: &mut UnboundedReceiver<Envelope>, call_id: &str) -> Vec<Str
         .collect()
 }
 
-/// A failure and a stop both leave a checkpoint and tell the model how to
-/// resume it ahead of the reason. The row shows why, and never the hint. It
-/// must show the reply's whole last line, or the host would write it all
-/// again below.
-#[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}") ; "a_failure")]
-#[test_case::test_case(SCENARIO_STOPPED, STOPPED_REPLY.to_owned() ; "a_stop")]
-#[test_case::test_case(SCENARIO_LONG_PARTIAL, format!("{SUB_AGENT_INTERRUPTED_PREFIX}{CANCELLED_ERR}") ; "a_last_line_past_the_line_cap")]
-fn a_failure_or_stop_offers_the_model_a_resume(scenario: &str, reason: String) {
+/// A failure leaves a checkpoint and tells the model how to resume it ahead
+/// of the reason. A stop was on purpose and leaves none. The row shows why,
+/// and never the hint. It must show the reply's whole last line, or the host
+/// would write it all again below.
+#[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}"), true ; "a_failure")]
+#[test_case::test_case(SCENARIO_STOPPED, STOPPED_REPLY.to_owned(), false ; "a_stop")]
+#[test_case::test_case(SCENARIO_LONG_PARTIAL, format!("{SUB_AGENT_INTERRUPTED_PREFIX}{CANCELLED_ERR}"), true ; "a_last_line_past_the_line_cap")]
+fn only_a_failure_offers_the_model_a_resume(scenario: &str, reason: String, resumable: bool) {
     let (reg, _host) = load_task_host();
     let chat = Chat::live();
     let (_trigger, run) = CancelToken::new();
     let (ctx, mut events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
     let (reply, failed) = done_text(&exec(&reg, TASK_TOOL, task_input(scenario, None), &ctx));
-    assert!(failed && reply.starts_with(RESUME_LEAD), "{reply}");
+    assert!(failed, "{reply}");
+    assert_eq!(reply.starts_with(RESUME_LEAD), resumable, "{reply}");
     let bodies = bodies_of(&mut events, FIRST_CALL_ID);
     let [body] = bodies.as_slice() else {
         panic!("one body per finished task: {bodies:?}");
@@ -781,8 +784,10 @@ fn a_failure_or_stop_offers_the_model_a_resume(scenario: &str, reason: String) {
         json!({ "resume": scenario, "description": "resume", "prompt": CONTINUE_PROMPT }),
         &resumed,
     ));
-    assert!(!again.contains(NO_CHECKPOINT), "{again}");
-    assert_eq!(probe(&reg)["prompts"][1], json!(CONTINUE_PROMPT));
+    assert_eq!(again.contains(NO_CHECKPOINT), !resumable, "{again}");
+    if resumable {
+        assert_eq!(probe(&reg)["prompts"][1], json!(CONTINUE_PROMPT));
+    }
 }
 
 #[test]
