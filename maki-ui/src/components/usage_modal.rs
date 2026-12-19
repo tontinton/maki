@@ -19,7 +19,7 @@ use ratatui::widgets::Paragraph;
 use crate::components::ModalScroll;
 use crate::components::keybindings::key;
 use crate::components::modal::{BORDER, Modal};
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::repaint::{Dirty, Watch};
 use crate::theme;
 
@@ -124,6 +124,10 @@ impl UsageModal {
         self.scroll.scroll(delta);
     }
 
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.scroll.scroll_to(offset);
+    }
+
     pub fn handle_key(&mut self, key_event: KeyEvent) {
         if key_event.code == KeyCode::Esc || key::QUIT.matches(key_event) {
             self.close();
@@ -155,7 +159,13 @@ impl UsageModal {
         frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
 
         if total > viewport_h {
-            render_vertical_scrollbar(frame, inner, u32::from(total), u32::from(scroll));
+            render_vertical_scrollbar(
+                frame,
+                inner,
+                ScrollOwner::Usage,
+                u32::from(total),
+                u32::from(scroll),
+            );
         }
 
         let hint = Line::from(vec![

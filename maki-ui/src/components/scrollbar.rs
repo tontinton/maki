@@ -37,12 +37,71 @@ pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// The component that drew a scrollbar, named down to the window or picker, so
+/// a drag scrolls exactly what it grabbed and not whatever else is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScrollOwner {
+    Messages,
+    Input,
+    Btw,
+    Help,
+    Usage,
+    Search,
+    Float(u32),
+    FilePicker,
+    RewindPicker,
+    ThemePicker,
+    ModelPicker,
+    LoginPicker,
+    McpPicker,
+    Permissions,
+}
+
+/// One scrollbar painted this frame, kept so the mouse on its thumb can turn a
+/// screen row into a scroll offset.
+#[derive(Debug, Clone)]
+pub struct ScrollTarget {
+    pub owner: ScrollOwner,
+    pub area: Rect,
+    max_scroll: u32,
+    thumb_top: u16,
+    thumb_bottom: u16,
+}
+
+impl ScrollTarget {
+    /// The offset that puts the top of the thumb on {row}, holding the spot the
+    /// pointer grabbed it by: the thumb travels over the track minus its own
+    /// length, so a tall thumb moves the content a little, not half a screen.
+    pub fn position_at_row(&self, row: u16, grab: u16) -> u32 {
+        let thumb_len = self.thumb_len();
+        let last_top = self.area.bottom().saturating_sub(thumb_len);
+        let top = row.saturating_sub(grab).clamp(self.area.y, last_top);
+        let travel = u32::from(self.area.height.saturating_sub(thumb_len)).max(1);
+        u32::from(top - self.area.y) * self.max_scroll / travel
+    }
+
+    pub fn grab_offset(&self, row: u16) -> u16 {
+        row.saturating_sub(self.thumb_top)
+    }
+
+    pub fn holds_thumb(&self, row: u16) -> bool {
+        (self.thumb_top..=self.thumb_bottom).contains(&row)
+    }
+
+    fn thumb_len(&self) -> u16 {
+        self.thumb_bottom - self.thumb_top + 1
+    }
+}
+
 /// A thumb is painted on the last column of its content, often right on top
 /// of text. Selection copies text straight off the frame, so it would grab the
 /// thumb glyph and lose the letter under it. Each painted thumb keeps the cell
 /// it hid, so the copy can get that letter back.
 #[derive(Debug, Default)]
-pub struct Thumbs(HashMap<Position, Cell>);
+pub struct Thumbs {
+    covered: HashMap<Position, Cell>,
+    targets: Vec<ScrollTarget>,
+}
 
 impl Thumbs {
     pub fn record<R>(draw: impl FnOnce() -> R) -> (R, Self) {
@@ -55,10 +114,18 @@ impl Thumbs {
         buf.cell(pos).is_some_and(|cell| self.shows(cell, pos))
     }
 
+    /// The scrollbars whose thumb is still in the final frame. A popup drawn
+    /// over one hides it from the mouse the way it hides it from the eye.
+    pub fn visible_targets(&self, buf: &Buffer) -> impl Iterator<Item = &ScrollTarget> {
+        self.targets.iter().filter(|t| {
+            (t.thumb_top..=t.thumb_bottom).any(|row| self.covers(buf, Position::new(t.area.x, row)))
+        })
+    }
+
     /// The frame as if no thumb was drawn, which is what a copy should read.
     pub fn uncovered(&self, buf: &Buffer) -> Buffer {
         let mut out = buf.clone();
-        for (&pos, beneath) in &self.0 {
+        for (&pos, beneath) in &self.covered {
             if self.covers(buf, pos) {
                 out[pos] = beneath.clone();
             }
@@ -69,19 +136,25 @@ impl Thumbs {
     /// Something drawn later, like a popup, can paint over a thumb. Then its
     /// text is what the user sees, and checking the glyph catches that.
     fn shows(&self, cell: &Cell, pos: Position) -> bool {
-        cell.symbol() == SCROLLBAR_THUMB && self.0.contains_key(&pos)
+        cell.symbol() == SCROLLBAR_THUMB && self.covered.contains_key(&pos)
     }
 
     /// Call before painting the thumb. When two scrollbars hit the same cell,
     /// the first one already saved the real content, so we keep that.
     fn cover(&mut self, cell: &Cell, pos: Position) {
         if !self.shows(cell, pos) {
-            self.0.insert(pos, cell.clone());
+            self.covered.insert(pos, cell.clone());
         }
     }
 }
 
-pub fn render_vertical_scrollbar(frame: &mut Frame, area: Rect, content_len: u32, position: u32) {
+pub fn render_vertical_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    owner: ScrollOwner,
+    content_len: u32,
+    position: u32,
+) {
     if !is_enabled() {
         return;
     }
@@ -108,32 +181,70 @@ pub fn render_vertical_scrollbar(frame: &mut Frame, area: Rect, content_len: u32
         .filter(|&pos| probe[pos].symbol() == SCROLLBAR_THUMB);
     let buf = frame.buffer_mut();
     RECORDING.with_borrow_mut(|recording| {
+        let mut thumb_top = None;
+        let mut thumb_bottom = 0;
         for pos in thumb {
             let Some(cell) = buf.cell_mut(pos) else {
                 continue;
             };
-            if let Some(thumbs) = recording {
+            thumb_top.get_or_insert(pos.y);
+            thumb_bottom = pos.y;
+            if let Some(thumbs) = recording.as_mut() {
                 thumbs.cover(cell, pos);
             }
             cell.set_symbol(SCROLLBAR_THUMB).set_style(thumb_style());
+        }
+        if let (Some(thumbs), Some(thumb_top)) = (recording.as_mut(), thumb_top)
+            && max_scroll > 0
+        {
+            thumbs.targets.push(ScrollTarget {
+                owner,
+                area: column,
+                max_scroll,
+                thumb_top,
+                thumb_bottom,
+            });
         }
     });
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::ops::RangeInclusive;
+
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
-    use ratatui::layout::Position;
+    use ratatui::layout::{Position, Rect};
     use ratatui::{Frame, Terminal};
 
-    use super::{Thumbs, render_vertical_scrollbar};
+    use super::{ScrollOwner, ScrollTarget, Thumbs, render_vertical_scrollbar};
 
     const CONTENT_SCREENS: u32 = 4;
 
+    pub(crate) fn target(
+        owner: ScrollOwner,
+        area: Rect,
+        max_scroll: u32,
+        thumb: RangeInclusive<u16>,
+    ) -> ScrollTarget {
+        ScrollTarget {
+            owner,
+            area,
+            max_scroll,
+            thumb_top: *thumb.start(),
+            thumb_bottom: *thumb.end(),
+        }
+    }
+
     pub(crate) fn render_scrollbar(frame: &mut Frame) {
         let area = frame.area();
-        render_vertical_scrollbar(frame, area, u32::from(area.height) * CONTENT_SCREENS, 0);
+        render_vertical_scrollbar(
+            frame,
+            area,
+            ScrollOwner::Messages,
+            u32::from(area.height) * CONTENT_SCREENS,
+            0,
+        );
     }
 
     pub(crate) fn thumb_cells(buf: &Buffer, thumbs: &Thumbs) -> Vec<Position> {
@@ -166,6 +277,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::test_support::{draw_recorded, thumb_cells};
     use super::*;
 
@@ -195,15 +308,77 @@ mod tests {
     #[test]
     fn text_drawn_over_a_thumb_wins() {
         let (mut buf, thumbs) = draw_recorded(filled(SCROLLBAR_THUMB), 1);
-        let pos = thumb_cells(&buf, &thumbs)[0];
+        let cells = thumb_cells(&buf, &thumbs);
+        let pos = cells[0];
         buf[pos].set_symbol(FILL);
         assert!(!thumbs.covers(&buf, pos));
         assert_eq!(thumbs.uncovered(&buf)[pos].symbol(), FILL);
+        for pos in cells {
+            buf[pos].set_symbol(FILL);
+        }
+        assert_eq!(
+            thumbs.visible_targets(&buf).count(),
+            0,
+            "a thumb nobody can see takes no click"
+        );
     }
 
     #[test]
     fn stacked_thumbs_uncover_to_the_content_beneath() {
         let (buf, thumbs) = draw_recorded(filled(FILL), 2);
         assert_eq!(thumbs.uncovered(&buf), filled(FILL));
+    }
+
+    const TRACK: Rect = Rect {
+        x: 0,
+        y: 2,
+        width: 1,
+        height: 10,
+    };
+    const MAX_SCROLL: u32 = 90;
+    const MID_SCROLL: u32 = 51;
+    const GRABBED_AT: u16 = 1;
+
+    fn target() -> ScrollTarget {
+        ScrollTarget {
+            owner: ScrollOwner::Messages,
+            area: TRACK,
+            max_scroll: MAX_SCROLL,
+            thumb_top: 4,
+            thumb_bottom: 6,
+        }
+    }
+
+    #[test]
+    fn thumb_rows_map_to_scroll_positions() {
+        let track = target();
+        assert_eq!(track.position_at_row(TRACK.y, 0), 0);
+        assert_eq!(track.position_at_row(TRACK.bottom() - 1, 0), MAX_SCROLL);
+        assert_eq!(track.position_at_row(6, 0), MID_SCROLL);
+    }
+
+    #[test]
+    fn grabbing_lower_on_the_thumb_keeps_that_row_under_the_pointer() {
+        let track = target();
+        assert_eq!(
+            track.position_at_row(5, GRABBED_AT),
+            25,
+            "the thumb top stays where the grab left it, instead of jumping to the row"
+        );
+    }
+
+    #[test]
+    fn rows_outside_the_track_clamp_to_its_ends() {
+        let track = target();
+        assert_eq!(track.position_at_row(0, 0), 0);
+        assert_eq!(track.position_at_row(u16::MAX, 0), MAX_SCROLL);
+    }
+
+    #[test_case(3, false ; "above")]
+    #[test_case(4, true ; "top")]
+    #[test_case(6, true ; "bottom")]
+    #[test_case(7, false ; "below")]
+    fn only_thumb_rows_hold_the_thumb(row: u16, held: bool) {
+        assert_eq!(target().holds_thumb(row), held);
     }
 }
