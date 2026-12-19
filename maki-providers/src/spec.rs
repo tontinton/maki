@@ -75,6 +75,10 @@ pub struct ProviderSpec {
     /// failure falls back to the curated rows.
     pub catalog_is_authoritative: bool,
     pub fallback_max_output: Option<u32>,
+    /// What a model here is assumed to hold when neither the table nor
+    /// models.dev states it. A release nobody curated yet is usually the
+    /// biggest one, so a number below the truth only wastes the window it
+    /// paid for.
     pub fallback_context_window: u32,
     /// This provider's curated table, embedded from `models/<slug>.toml`. Read
     /// it through [`ProviderSpec::models`], which serves the parsed rows.
