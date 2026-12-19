@@ -238,6 +238,7 @@ impl App {
             return false;
         };
         let input = self.build_agent_input(&msg);
+        shared.sync_config(self.session_config());
         shared.push(QueueItem::Message(QueuedInput {
             text: msg.text,
             input,
@@ -273,6 +274,7 @@ impl App {
         let Some(ref shared) = self.queue.shared else {
             return;
         };
+        shared.sync_config(self.session_config());
         shared.push(QueueItem::Compact(Compaction {
             run_id: self.run_id,
             trigger: CompactTrigger::Manual(instructions),

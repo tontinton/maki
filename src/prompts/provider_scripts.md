@@ -36,6 +36,8 @@ Scripts to port:
   With `codec = "openai"`, add a `list_models` hook that reads the API's model list with `ctx.get_json`, or ask me which models I use.
 - `resolve`, `refresh` and `reload`: become one `auth = function(ctx, purpose)` hook.
   It returns `{ base_url = ..., headers = { ... } }`, and `purpose` is `"resolve"`, `"refresh"` or `"reload"`.
+  Maki sends `"reload"` only in place of a refresh, when another maki process rotated the stored credentials, so it re-reads them without spending a token.
+  It no longer sends `"reload"` after a login: the login reconnects the provider, which runs `"resolve"` again.
   Keep the script's expiry checks: a `"resolve"` that finds an expired token refreshes it, as the script did.
 - `login` and `logout`: become `login = function(ctx)` and `logout = function(ctx)`.
   They talk to me through `ctx.print`, `ctx.prompt({ label = ..., secret = true })` and `ctx.open_url`.

@@ -1,6 +1,7 @@
 //! The tab's end of its session on the host. The host queues, batches,
 //! steers, dispatches and cancels the tab's runs, see [`TabQueue`], and
-//! this follows what it says of the queue and the runs. Until the tab reads
+//! this follows what it says of the queue and the runs, the session's
+//! settings and the side questions it answers. Until the tab reads
 //! `SessionEvent`s (WP15) it still renders the runtime's own events, which
 //! come on the tab's stream, and the host folds a copy of each.
 //!
@@ -13,24 +14,45 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use maki_agent::mcp::config::McpServerStatus;
-use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::permissions::{PermissionAnswer as AgentAnswer, TaggedAnswer};
-use maki_agent::{
-    AgentEvent, CancelToken, Envelope, EventStreamGuard, McpCommand, McpHandle, SharedMessages,
-};
+use maki_agent::{AgentEvent, Envelope, EventStreamGuard, SharedMessages};
 use maki_protocol::{
-    Ask, AskAnswer, AskId, Command, Origin, PermissionAnswer, ResumePoint, Seq, SessionEvent,
-    Subscription,
+    ApiError, Ask, AskAnswer, AskId, BtwId, BtwUpdate, Command, Mode, Origin, PermissionAnswer,
+    ResumePoint, Seq, SessionConfig, SessionEvent, Subscription, SubscriptionId,
 };
 use maki_server::persist::HostFacts;
 use maki_server::{LocalSession, duplicate};
-use maki_storage::StateDir;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tracing::{info, warn};
 
-use super::shared_queue::{Posted, QueueFeed, mint_key};
+use super::shared_queue::{Asked, Posted, QueueFeed, mint_key};
+
+const CHANGED_ON: &str = "changed on";
+const ANOTHER_CLIENT: &str = "another client";
+const ON: &str = "on";
+const OFF: &str = "off";
+const DEFAULT: &str = "default";
+const PLAN: &str = "plan";
+const BUILD: &str = "build";
+const THINKING: &str = "thinking";
+const FAST: &str = "fast";
+const YOLO: &str = "yolo";
+const WORKFLOW: &str = "workflow";
+const CONTEXT: &str = "context";
+const SETTINGS_SEPARATOR: &str = ", ";
+
+/// What the host says that the tab did not ask to hear on its stream.
+pub(crate) enum HostUpdate {
+    /// The settings the tab shows may have moved: the host announced new
+    /// ones, or answered a change the tab made. `note` says why when the
+    /// user should hear it: another client changed them, or the host
+    /// refused the tab's change.
+    Config { note: Option<String> },
+    /// The host refused a command whose effect the tab only reads back.
+    Refused { message: String },
+    /// A side question of this tab, see [`super::TabQueue::btw`].
+    Btw { id: BtwId, update: BtwUpdate },
+}
 
 /// What every runtime of the tab says, kept by the tab rather than by any
 /// runtime: a call moved to the background and a subagent a plugin adopted
@@ -133,6 +155,15 @@ pub(super) struct TabHost {
     queue: QueueFeed,
     posted: UnboundedReceiver<Posted>,
     runs_from: u64,
+    updates: UnboundedSender<HostUpdate>,
+    /// This tab's subscription, which names what it caused.
+    own: Option<SubscriptionId>,
+    /// The settings the host announced last.
+    config: Option<SessionConfig>,
+    /// Who is attached, by subscription, to say who changed what.
+    clients: HashMap<SubscriptionId, String>,
+    /// The stream is still catching up, so what it says happened before.
+    replaying: bool,
 }
 
 impl TabHost {
@@ -143,6 +174,7 @@ impl TabHost {
         (facts, history): (Arc<HostFacts>, SharedMessages),
         (queue, posted): (QueueFeed, UnboundedReceiver<Posted>),
         runs_from: u64,
+        updates: UnboundedSender<HostUpdate>,
     ) -> Self {
         Self {
             stream,
@@ -156,6 +188,11 @@ impl TabHost {
             queue,
             posted,
             runs_from,
+            updates,
+            own: None,
+            config: None,
+            clients: HashMap::new(),
+            replaying: true,
         }
     }
 
@@ -172,8 +209,12 @@ impl TabHost {
     /// cancelled run's cut-off note in it, and the queue the host left.
     pub(super) async fn serve(mut self, subscription: Subscription) {
         let Subscription {
-            epoch, mut events, ..
+            id,
+            epoch,
+            mut events,
+            ..
         } = subscription;
+        self.own = Some(id);
         let mut resume = ResumePoint { epoch, seq: Seq(0) };
         let mut ended = false;
         // Pipelined, so the stream is read while the host answers.
@@ -192,27 +233,27 @@ impl TabHost {
                         resume.seq = sequenced.seq;
                         ended |= sequenced.origin.is_none()
                             && matches!(sequenced.event, SessionEvent::SessionEnded { .. });
-                        self.follow(sequenced.origin.as_ref(), sequenced.event);
+                        self.follow(sequenced.origin.as_ref(), sequenced.by, sequenced.event);
                     }
                     None if ended => break,
                     None => match self.session.resubscribe(resume.clone()).await {
                         Ok(again) => {
                             resume.epoch = again.epoch;
+                            self.own = Some(again.id);
+                            self.replaying = true;
                             events = again.events;
                         }
                         Err(_) => break,
                     },
                 },
                 Some(answer) = self.answers.recv() => self.answer(answer),
-                Some(Posted { item, ack }) = self.posted.recv() => {
-                    acks.push(async move { (item, ack.await) });
+                Some(Posted { asked, ack }) = self.posted.recv() => {
+                    acks.push(async move { (asked, ack.await) });
                 }
-                Some((item, acked)) = acks.next(), if !acks.is_empty() => {
-                    if let Err(error) = acked {
-                        let drained = self.queue.refused(&item, &error);
-                        self.drain(drained);
-                    }
-                }
+                Some((asked, acked)) = acks.next(), if !acks.is_empty() => match acked {
+                    Ok(_) => self.accepted(asked),
+                    Err(error) => self.refused(asked, &error),
+                },
             }
         }
         // Released before the write below, so the next host reads on.
@@ -226,7 +267,7 @@ impl TabHost {
         self.facts.settle(&self.history.load_full()).await;
     }
 
-    fn follow(&mut self, origin: Option<&Origin>, event: SessionEvent) {
+    fn follow(&mut self, origin: Option<&Origin>, by: Option<SubscriptionId>, event: SessionEvent) {
         if let SessionEvent::Subagent { origin, ended, .. } = event {
             let child = ended.is_none().then_some(origin.child);
             self.queue.subagent(origin.parent_tool_call.0, child);
@@ -259,7 +300,81 @@ impl TabHost {
                 let drained = self.queue.run_ended(&run);
                 self.drain(drained);
             }
+            SessionEvent::Clients { clients } => {
+                self.clients = clients
+                    .into_iter()
+                    .map(|attached| (attached.subscription, attached.subscriber.client.name))
+                    .collect();
+            }
+            SessionEvent::Config { config } => {
+                let note = self.changed_elsewhere(by.as_ref(), &config);
+                self.queue.announced(config.clone());
+                self.config = Some(config);
+                let _ = self.updates.send(HostUpdate::Config { note });
+            }
+            SessionEvent::ReplayComplete => self.replaying = false,
+            SessionEvent::Btw { id, update } if by.is_some() && by == self.own => {
+                let _ = self.updates.send(HostUpdate::Btw { id, update });
+            }
             _ => {}
+        }
+    }
+
+    /// Who else changed the settings to `config`, and what. A change the
+    /// stream replays happened before this tab looked, and one that touched
+    /// nothing, like a reconnect, says nothing.
+    fn changed_elsewhere(
+        &self,
+        by: Option<&SubscriptionId>,
+        config: &SessionConfig,
+    ) -> Option<String> {
+        if self.replaying {
+            return None;
+        }
+        let other = by.filter(|by| self.own.as_ref() != Some(*by))?;
+        let changed = changed_settings(self.config.as_ref(), config);
+        if changed.is_empty() {
+            return None;
+        }
+        let client = self
+            .clients
+            .get(other)
+            .map_or(ANOTHER_CLIENT, String::as_str);
+        Some(format!("{changed} {CHANGED_ON} {client}"))
+    }
+
+    /// A setting change the host announced before it answered, so only one
+    /// it did not show still moves what the tab shows.
+    fn accepted(&self, asked: Asked) {
+        if let Asked::Change(key) = asked
+            && self.queue.settled(&key)
+        {
+            let _ = self.updates.send(HostUpdate::Config { note: None });
+        }
+    }
+
+    /// The tab shows what it asked as done already, so a refusal undoes
+    /// it: a queued item never runs, a side question ends unanswered, and a
+    /// change gives way to the host's setting, with why.
+    fn refused(&mut self, asked: Asked, error: &ApiError) {
+        let message = error.to_string();
+        match asked {
+            Asked::Item(item) => {
+                let drained = self.queue.refused(&item, error);
+                self.drain(drained);
+            }
+            Asked::Btw(id) => {
+                let update = BtwUpdate::Failed { message };
+                let _ = self.updates.send(HostUpdate::Btw { id, update });
+            }
+            Asked::Change(key) => {
+                self.queue.settled(&key);
+                let note = Some(message);
+                let _ = self.updates.send(HostUpdate::Config { note });
+            }
+            Asked::McpToggle => {
+                let _ = self.updates.send(HostUpdate::Refused { message });
+            }
         }
     }
 
@@ -312,56 +427,41 @@ async fn next(stream: Option<&mut UnboundedReceiver<Envelope>>) -> Option<Envelo
     }
 }
 
-/// Logs in to the servers that need it once MCP is up, in the background.
-pub(super) async fn authenticate_mcp(mcp: McpHandle, teardown: CancelToken) {
-    if teardown.race(mcp.ready()).await.is_ok() {
-        spawn_oauth_for_needs_auth(&mcp);
-    }
+/// What a change from `old` to `new` touched, so a change made elsewhere
+/// reads at a glance.
+fn changed_settings(old: Option<&SessionConfig>, new: &SessionConfig) -> String {
+    let before = old.map(described);
+    described(new)
+        .into_iter()
+        .enumerate()
+        .filter(|(at, now)| before.as_ref().is_none_or(|before| before[*at] != *now))
+        .map(|(_, now)| now)
+        .collect::<Vec<_>>()
+        .join(SETTINGS_SEPARATOR)
 }
 
-fn spawn_oauth_for_needs_auth(handle: &McpHandle) {
-    let snapshot = handle.reader().load().clone();
-    for info in snapshot.infos.iter() {
-        let McpServerStatus::NeedsAuth { ref url } = info.status else {
-            continue;
-        };
-        let Some(ref server_url) = info.url else {
-            continue;
-        };
-        let handle = handle.clone();
-        let server_name = info.name.clone();
-        let server_url = server_url.clone();
-        let www_auth = url.clone();
-        let oauth_config = info.oauth.clone();
-        let ca_file = info.ca_file.clone();
-        tokio::spawn(async move {
-            let storage = match StateDir::resolve() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(server = %server_name, error = %e, "cannot resolve storage for OAuth");
-                    return;
-                }
-            };
-            if let Err(e) = oauth::authenticate(
-                &server_name,
-                &server_url,
-                www_auth.as_deref(),
-                &storage,
-                Interaction::Background,
-                oauth_config,
-                ca_file.as_deref(),
-            )
-            .await
-            {
-                warn!(server = %server_name, error = %e, "background OAuth failed");
-                return;
-            }
-            handle.send(McpCommand::Reconnect {
-                server: server_name.clone(),
-            });
-            info!(server = %server_name, "MCP server authenticated via OAuth");
-        });
-    }
+/// Each setting the way the status bar names it.
+fn described(config: &SessionConfig) -> [String; 7] {
+    let toggle = |on: bool| if on { ON } else { OFF };
+    let mode = match config.mode {
+        Mode::Plan { .. } => PLAN,
+        Mode::Build | Mode::Unknown(_) => BUILD,
+    };
+    let window = config
+        .context_window
+        .map_or_else(|| DEFAULT.to_owned(), |tokens| tokens.to_string());
+    [
+        config.model.clone(),
+        mode.to_owned(),
+        format!(
+            "{THINKING} {}",
+            config.thinking.as_deref().unwrap_or(DEFAULT)
+        ),
+        format!("{FAST} {}", toggle(config.fast)),
+        format!("{YOLO} {}", toggle(config.yolo)),
+        format!("{WORKFLOW} {}", toggle(config.workflow)),
+        format!("{CONTEXT} {window}"),
+    ]
 }
 
 #[cfg(test)]
@@ -369,6 +469,8 @@ mod tests {
     use futures::FutureExt;
     use maki_agent::{SessionEvents, SessionMailbox, event_stream};
     use maki_storage::id::MakiId;
+
+    use test_case::test_case;
 
     use super::*;
     use crate::agent::shared_queue;
@@ -424,5 +526,29 @@ mod tests {
             "{CLOSE_LEAKED}"
         );
         assert!(tab_rx.try_recv().is_err(), "{CLOSE_LEAKED}");
+    }
+
+    const MODEL: &str = "anthropic/claude-opus-4-6";
+    const OTHER_MODEL: &str = "openai/gpt-5";
+    const CAP: u32 = 50_000;
+
+    fn settings() -> SessionConfig {
+        SessionConfig {
+            model: MODEL.into(),
+            mode: Mode::Build,
+            thinking: None,
+            fast: false,
+            yolo: false,
+            workflow: false,
+            context_window: None,
+        }
+    }
+
+    /// A notice names only what the other client changed.
+    #[test_case(SessionConfig { model: OTHER_MODEL.into(), ..settings() }, OTHER_MODEL ; "a_model_switch")]
+    #[test_case(SessionConfig { fast: true, context_window: Some(CAP), ..settings() }, "fast on, context 50000" ; "two_settings")]
+    #[test_case(settings(), "" ; "nothing")]
+    fn a_change_names_what_it_touched(new: SessionConfig, expected: &str) {
+        assert_eq!(changed_settings(Some(&settings()), &new), expected);
     }
 }

@@ -551,10 +551,6 @@ impl Provider for Bedrock {
         })
     }
 
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        self.refresh_auth()
-    }
-
     fn prompt_cache_ttl(&self) -> Option<Duration> {
         Some(shared::EPHEMERAL_TTL)
     }

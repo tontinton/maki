@@ -121,9 +121,8 @@ pub struct Copilot {
 }
 
 enum Credentials {
-    /// Discovered on the first request after construction or `reload_auth`,
-    /// which every agent respawn runs. The lock is held across the discovery,
-    /// so concurrent first requests share one.
+    /// Discovered on the first request. The lock is held across the
+    /// discovery, so concurrent first requests share one.
     Discovered(AsyncMutex<Option<Arc<CopilotSession>>>),
     /// Read per request, since the plugin or Aperture route that owns the
     /// cell can swap the token in it between calls.
@@ -877,15 +876,6 @@ impl Provider for Copilot {
             Ok(infos)
         })
     }
-
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async {
-            if let Credentials::Discovered(cell) = &self.credentials {
-                *cell.lock().await = None;
-            }
-            Ok(())
-        })
-    }
 }
 
 #[cfg(test)]
@@ -991,15 +981,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovers_once_until_reload_auth() {
+    async fn concurrent_first_requests_discover_once() {
         let (_home, copilot, requests) = tunneled_copilot();
 
         let _ = tokio::join!(copilot.fetch_models(), copilot.fetch_models());
         assert_eq!(discoveries(&requests), 1);
-
-        copilot.reload_auth().await.unwrap();
-        let _ = copilot.fetch_models().await;
-        assert_eq!(discoveries(&requests), 2);
     }
 
     #[tokio::test]

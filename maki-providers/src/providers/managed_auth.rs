@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use maki_storage::auth::{OAuthTokens, load_tokens_async};
-use maki_storage::{StateDir, blocking, joined};
+use maki_storage::{StateDir, joined};
 use tracing::debug;
 
 use super::{ResolvedAuth, UNAUTHORIZED_STATUS, needs_refresh, refreshed_tokens};
@@ -203,17 +203,6 @@ impl ManagedAuth {
             }
         }
         result
-    }
-
-    pub async fn reload(&self) -> Result<(), AgentError> {
-        let Source::Stored { held, storage } = &self.source else {
-            return Ok(());
-        };
-        let (resolve, storage) = (self.flow.resolve, storage.clone());
-        let resolved = blocking(move || resolve(&storage)).await?;
-        held.store(Arc::new(resolved.into()));
-        debug!(provider = self.flow.provider, "reloaded auth from storage");
-        Ok(())
     }
 }
 

@@ -697,7 +697,7 @@ Every hook is optional. Without any, the provider reads its key from `api_key_en
 
 | Hook | Runs |
 |------|------|
-| `auth(ctx, purpose)` | `"resolve"` before the first request, `"refresh"` after a 401 on the newest credentials (then retries), `"reload"` to re-read stored credentials after a login or another maki process changed them |
+| `auth(ctx, purpose)` | `"resolve"` before the first request, `"refresh"` after a 401 on the newest credentials (then retries), `"reload"` in place of `"refresh"` when another maki process rotated the stored credentials, to adopt them without spending a token. A login reconnects the provider, which runs `"resolve"` again |
 | `list_models(ctx)` | When the picker or `maki models` lists models |
 | `build_body(ctx, body, model, opts)` | On every request, with the final body |
 | `map_error(ctx, status, message)` | On an API error, before it reaches the UI |
@@ -765,7 +765,7 @@ To port a script by hand, map each subcommand to part of the registration:
 |-------------------|-----|
 | `info` | The same fields on the registration table, minus `has_auth`. Defining `login` replaces it |
 | `models` | The `models` table. `id = "acme"` becomes `prefixes = { "acme" }` and matches the same ids. Rows no longer bound the list, so if the API has no model list, add `list_models = function() return {} end` to list only the rows |
-| `resolve`, `refresh`, `reload` | `auth = function(ctx, purpose)`, with `purpose` naming the subcommand |
+| `resolve`, `refresh`, `reload` | `auth = function(ctx, purpose)`, with `purpose` naming the subcommand. Maki no longer sends `"reload"` after a login, only after another maki process rotated the store |
 | `login` | `login = function(ctx)`, using `ctx.print`, `ctx.prompt` and `ctx.open_url` |
 | `logout` | `logout = function(ctx)` |
 
@@ -846,9 +846,10 @@ maki.provider.register({
     },
   },
 
-  -- `purpose` is "resolve" before the first request, "reload" after a login
-  -- in another process changed the store, and "refresh" after a 401. An Acme
-  -- token is single use, so a refresh mints and stores the next one here.
+  -- `purpose` is "resolve" before the first request, and "refresh" after a
+  -- 401, or "reload" instead when another maki process rotated the stored
+  -- token. An Acme token is single use, so a refresh mints and stores the
+  -- next one here.
   auth = function(ctx, purpose)
     if purpose ~= REFRESH then
       return bearer(stored_token(ctx.slug))

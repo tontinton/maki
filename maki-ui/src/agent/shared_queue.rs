@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
 use maki_protocol::{
-    ApiError, CancelTarget, Command, CommandAck, CommandKey, DropReason, Image, PromptInput,
-    QueueItemId, RunCause, RunId, SessionId, ToolCallId,
+    ApiError, BtwId, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, DropReason,
+    Image, PromptInput, QueueItemId, RunCause, RunId, SessionConfig, SessionId, ToolCallId,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::SteeredQueue;
@@ -19,6 +19,7 @@ use maki_server::{LocalInput, LocalSession, LocalWork};
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use super::settings::Settings;
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
@@ -94,10 +95,22 @@ impl QueueItem {
     }
 }
 
-/// A prompt the tab posted, and the host's answer to come.
+/// A command the tab posted, and the host's answer to come.
 pub(crate) struct Posted {
-    pub(crate) item: QueueItemId,
+    pub(crate) asked: Asked,
     pub(crate) ack: BoxFuture<'static, Result<CommandAck, ApiError>>,
+}
+
+/// What a refusal undoes.
+pub(crate) enum Asked {
+    /// A queued item, which then never runs.
+    Item(QueueItemId),
+    /// A side question, which then ends unanswered.
+    Btw(BtwId),
+    /// A setting the tab shows as changed already, by its command's key.
+    Change(CommandKey),
+    /// An MCP server switched on or off, which the tab only reads back.
+    McpToggle,
 }
 
 /// What the panel shows of an item.
@@ -281,11 +294,18 @@ struct Shared {
     /// `None` for a tab no host serves, which shows what it queues and
     /// sends it nowhere.
     host: Option<Arc<LocalSession>>,
+    /// The session's settings as the tab shows them, `None` with no host.
+    settings: Option<Mutex<Settings>>,
 }
 
 impl Shared {
     fn entries(&self) -> MutexGuard<'_, Entries> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn settings(&self) -> Option<MutexGuard<'_, Settings>> {
+        let settings = self.settings.as_ref()?;
+        Some(settings.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -316,13 +336,18 @@ pub(crate) struct QueueFeed {
     shared: Arc<Shared>,
 }
 
+/// `host` comes with the settings the tab starts its session on.
 pub(crate) fn queue(
-    host: Option<Arc<LocalSession>>,
+    host: Option<(Arc<LocalSession>, SessionConfig)>,
 ) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
     let (posted, posted_rx) = unbounded_channel();
+    let (host, settings) = host
+        .map(|(host, config)| (host, Mutex::new(Settings::new(config))))
+        .unzip();
     let shared = Arc::new(Shared {
         entries: Mutex::default(),
         host,
+        settings,
     });
     (
         TabQueue {
@@ -353,7 +378,10 @@ impl TabQueue {
         };
         let (command, local) = command_of(queued);
         let ack = Box::pin(host.post(key, command, Some(local)));
-        let _ = self.posted.send(Posted { item, ack });
+        let _ = self.posted.send(Posted {
+            asked: Asked::Item(item),
+            ack,
+        });
     }
 
     pub(crate) fn remove(&self, index: usize) -> bool {
@@ -417,6 +445,77 @@ impl TabQueue {
         }
     }
 
+    /// For a command the tab shows as done already: its refusal comes back
+    /// as what it undoes, see [`super::HostUpdate`].
+    fn ask(&self, key: CommandKey, command: Command, asked: Asked) {
+        if let Some(host) = &self.shared.host {
+            let ack = Box::pin(host.post(key, command, None));
+            let _ = self.posted.send(Posted { asked, ack });
+        }
+    }
+
+    /// A change that leaves what the tab shows as it is, like connecting
+    /// the same model again.
+    pub(crate) fn configure(&self, change: ConfigChange) {
+        self.ask_change(mint_key(), change);
+    }
+
+    fn ask_change(&self, key: CommandKey, change: ConfigChange) {
+        self.ask(key.clone(), Command::Config { change }, Asked::Change(key));
+    }
+
+    /// Sends the host every setting the tab changed since it last sent or
+    /// adopted. Called before anything goes out under them, so a pick
+    /// reaches the host ahead of the prompt sent with it.
+    pub(crate) fn sync_config(&self, wanted: SessionConfig) {
+        let Some(edits) = self
+            .shared
+            .settings()
+            .map(|mut settings| settings.edits(wanted, mint_key))
+        else {
+            return;
+        };
+        for (key, change) in edits {
+            self.ask_change(key, change);
+        }
+    }
+
+    /// The host's settings under the tab's changes it has not shown yet.
+    pub(crate) fn shown_config(&self) -> Option<SessionConfig> {
+        self.shared.settings().map(|settings| settings.shown())
+    }
+
+    /// The tab took over `config`, so it need not go back.
+    pub(crate) fn adopted_config(&self, config: SessionConfig) {
+        if let Some(mut settings) = self.shared.settings() {
+            settings.adopted(config);
+        }
+    }
+
+    /// A side question for the host, whose answer comes as updates under
+    /// the id this returns.
+    pub(crate) fn btw(&self, question: String) -> BtwId {
+        let id = BtwId(mint_key().0);
+        let command = Command::Btw {
+            id: id.clone(),
+            question,
+        };
+        self.ask(mint_key(), command, Asked::Btw(id.clone()));
+        id
+    }
+
+    /// Nobody reads its answer any more.
+    pub(crate) fn cancel_btw(&self, id: BtwId) {
+        self.post(Command::Cancel {
+            target: CancelTarget::Btw { id },
+        });
+    }
+
+    pub(crate) fn toggle_mcp(&self, server: String, enabled: bool) {
+        let command = Command::McpToggle { server, enabled };
+        self.ask(mint_key(), command, Asked::McpToggle);
+    }
+
     pub(crate) fn text_messages(&self) -> Vec<String> {
         self.shared.entries().texts()
     }
@@ -445,6 +544,21 @@ impl QueueFeed {
     /// What the host withdraws as it stops the session.
     pub(super) fn steering(&self) -> Arc<dyn SteeredQueue> {
         Arc::clone(&self.shared) as Arc<dyn SteeredQueue>
+    }
+
+    /// The session's settings as the host announced them.
+    pub(super) fn announced(&self, config: SessionConfig) {
+        if let Some(mut settings) = self.shared.settings() {
+            settings.announced(config);
+        }
+    }
+
+    /// The host answered the setting change `key`. `true` when it was still
+    /// pending, so what the tab shows may change.
+    pub(super) fn settled(&self, key: &CommandKey) -> bool {
+        self.shared
+            .settings()
+            .is_some_and(|mut settings| settings.settled(key))
     }
 
     /// The host's queue now, in its order. An item it listed before and no

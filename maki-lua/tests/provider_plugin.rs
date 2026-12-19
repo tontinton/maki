@@ -363,18 +363,14 @@ fn a_recorded_turn_streams_its_events_and_posts_the_body_the_hook_built() {
     );
 }
 
-/// All three auth purposes, each observed through the token that reached the
-/// server: `resolve` before the first request, `refresh` after a 401 that
-/// preceded every event, and `reload` re-reading the store, which by then
-/// holds the token the refresh minted and wrote.
+/// The auth purposes a request drives, each observed through the token that
+/// reached the server: `resolve` before the first request, and `refresh`
+/// after a 401 that preceded every event, whose token the next request keeps.
 #[test]
 fn the_auth_hooks_drive_the_credential_lifecycle() {
     let fixture = Fixture::start(REFRESH_SCRIPT);
 
     fixture.stream(ThinkingConfig::Off).1.expect(STREAM_FAILED);
-    runtime()
-        .block_on(fixture.provider.reload_auth())
-        .expect(HOOK_FAILED);
     fixture.stream(ThinkingConfig::Off).1.expect(STREAM_FAILED);
 
     assert_eq!(

@@ -655,10 +655,6 @@ impl Provider for CompatProvider {
         Box::pin(async { Ok(()) })
     }
 
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async { Ok(()) })
-    }
-
     /// The key pool belongs to whoever resolved the credentials, which wraps
     /// this provider and answers for it.
     fn keys(&self) -> Option<KeyRotation<'_>> {

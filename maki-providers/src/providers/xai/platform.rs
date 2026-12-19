@@ -199,10 +199,6 @@ impl Provider for Xai {
         Box::pin(self.auth.refresh_if_oauth())
     }
 
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(self.auth.reload())
-    }
-
     fn adjust_model(&self, model: &mut Model) {
         let Some(cached) = catalog::cached_model(&model.id) else {
             return;

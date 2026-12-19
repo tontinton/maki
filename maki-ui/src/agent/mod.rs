@@ -1,5 +1,5 @@
 mod host;
-pub(crate) mod model_slots;
+mod settings;
 pub(crate) mod shared_queue;
 
 use std::env;
@@ -9,23 +9,24 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::publish_live_history;
-use maki_agent::headless::{AttachedParams, PromptSlots};
-use maki_agent::mcp::McpSession;
+use maki_agent::headless::{Connector, PromptSlots};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::{
-    AgentConfig, AgentSeed, CancelToken, CancelTrigger, Envelope, History, HistorySnapshot,
-    HostPrompt, McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox,
-    SharedMessages, ToolOutputLines,
+    CancelToken, CancelTrigger, Envelope, History, HistorySnapshot, SessionMailbox, SharedMessages,
 };
-use maki_config::ModelPolicy;
+#[cfg(test)]
+use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_lua::EventHandle;
-use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, Subscriber, UiSupport};
+use maki_protocol::{
+    AskKinds, Attendance, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber,
+    UiSupport,
+};
 use maki_providers::provider::BoxFuture;
-use maki_providers::{ContextGauge, Message, Timeouts};
+use maki_providers::{ContextGauge, Message, Model};
 use maki_server::persist::HostFacts;
-use maki_server::{AttachRequest, Attached, LocalHost};
+use maki_server::{AttachRequest, Attached, AttachingHost};
 use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
@@ -33,10 +34,9 @@ use tracing::{info, warn};
 
 use crate::app::App;
 
+pub(crate) use self::host::HostUpdate;
 use self::host::{TabHost, TabStream};
-pub(crate) use self::model_slots::ModelSlots;
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
-pub(crate) use maki_agent::ModelSlot;
 
 const CLIENT_NAME: &str = "maki";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -52,43 +52,35 @@ pub(crate) enum Respawn {
     Load,
 }
 
-/// What every loop a tab spawns shares: MCP is started once by the event
-/// loop and shut down at exit, so a respawn hands these on as they are.
+/// What every session a tab spawns shares. The host owns the stack they
+/// run on, so a respawn hands these on as they are.
 #[derive(Clone)]
 pub(crate) struct AgentDeps {
-    pub(crate) mcp_handle: Option<McpHandle>,
+    /// Only the WP2 harness reads these back to build its app.
+    #[cfg(test)]
     pub(crate) mcp_config_errors: McpConfigErrors,
-    pub(crate) timeouts: Timeouts,
-    pub(crate) model_policy: Arc<ModelPolicy>,
-    /// Main agent only, so it stays off [`AgentSeed`], which subagents see.
-    pub(crate) host_prompt: Arc<HostPrompt>,
-    /// The host every tab's session runs on.
-    pub(crate) host: Arc<LocalHost>,
+    pub(crate) host: Arc<AttachingHost>,
+    /// What the tab's sessions connect their models through, `None` for the
+    /// providers the process registered.
+    pub(crate) connector: Option<Arc<dyn Connector>>,
 }
 
-impl AgentDeps {
-    fn seed(
-        &self,
-        resumed: &Resumed,
-        model_slot: &Arc<ArcSwap<ModelSlot>>,
-        config: AgentConfig,
-        tool_output_lines: ToolOutputLines,
-        permissions: &Arc<PermissionManager>,
-    ) -> AgentSeed {
-        let mcp = self
-            .mcp_handle
-            .clone()
-            .map(|handle| McpSession::new(handle, &resumed.history));
-        AgentSeed::new(
-            resumed.id.clone(),
-            Arc::clone(model_slot),
-            config,
-            tool_output_lines,
-            Arc::clone(permissions),
-            mcp,
-            self.timeouts,
-            Arc::clone(&self.model_policy),
-        )
+/// What a tab starts its session on: the settings it shows, which the host
+/// takes over from there.
+pub(crate) struct TabStart {
+    /// As the catalog has it, before the session's cap.
+    pub(crate) model: Model,
+    pub(crate) config: SessionConfig,
+    pub(crate) permissions: Arc<PermissionManager>,
+}
+
+impl TabStart {
+    pub(crate) fn of(app: &App) -> Self {
+        Self {
+            model: app.state.catalog_model().clone(),
+            config: app.session_config(),
+            permissions: Arc::clone(&app.permissions),
+        }
     }
 }
 
@@ -103,6 +95,9 @@ pub(crate) struct AgentHandles {
     pub(crate) agent_tx: UnboundedSender<Envelope>,
     /// What the runtimes say, which the serving host passes on to `agent_tx`.
     stream: TabStream,
+    /// What the host tells the tab besides the runtimes' events: settings
+    /// another client changed, and the answers to its side questions.
+    pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
     /// Where the main chat answers its asks. A permission's answer reaches
     /// the host as a command, see [`TabHost`], and the rest reach the agent
     /// until every ask is a command.
@@ -110,7 +105,7 @@ pub(crate) struct AgentHandles {
     pub(crate) history: SharedMessages,
     pub(crate) deps: AgentDeps,
     /// The tab's intents for the host: prompts, removals and Esc, which is
-    /// a watermark on the tab's run ids.
+    /// a watermark on the tab's run ids, and its settings.
     pub(crate) queue: TabQueue,
     /// Ends the session, which Esc never does. Dropping it does too.
     teardown: CancelTrigger,
@@ -123,33 +118,26 @@ pub(crate) struct AgentHandles {
 
 impl AgentHandles {
     /// Only the tab's host task lives here, see [`AgentDeps`].
-    pub(crate) fn spawn(
-        model_slot: &Arc<ArcSwap<ModelSlot>>,
+    pub(crate) fn open(
+        start: TabStart,
         resumed: Resumed,
-        config: AgentConfig,
-        tool_output_lines: ToolOutputLines,
-        permissions: &Arc<PermissionManager>,
         lua_handle: EventHandle,
         deps: AgentDeps,
     ) -> Self {
-        let seed = deps.seed(&resumed, model_slot, config, tool_output_lines, permissions);
         spawn_agent_internal(
             unbounded_channel(),
             TabStream::default(),
-            seed,
+            start,
             resumed,
             lua_handle,
             deps,
-            Spawned::First,
+            0,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn mcp_reader(&self) -> McpSnapshotReader {
-        self.deps
-            .mcp_handle
-            .as_ref()
-            .map(McpHandle::reader)
-            .unwrap_or_else(McpSnapshotReader::empty)
+        self.deps.host.mcp_reader()
     }
 
     pub(crate) fn apply_to_app(&self, app: &mut App) {
@@ -164,17 +152,35 @@ impl AgentHandles {
         for chat in &mut app.chats {
             chat.set_restore_channel(Some(restore_tx.clone()));
         }
-        self.publish_chat_settings(app);
     }
 
-    /// Background subagents read the chat's mode and thinking from the seed. A
-    /// fresh runtime gets them right away, before any monitor can look. The
-    /// event loop then sends them again on every pass, so code that changes a
-    /// setting never has to remember to.
-    pub(crate) fn publish_chat_settings(&self, app: &App) {
-        if let Some(seed) = self.mailbox.seed() {
-            seed.set_chat_settings(app.request_options(), &app.agent_mode());
+    /// The host owns the session's settings. The event loop calls this on
+    /// every pass and before anything goes out, so code that changes one in
+    /// the tab never has to remember to tell the host, and only what changed
+    /// goes out.
+    pub(crate) fn sync_config(&self, app: &App) {
+        self.queue.sync_config(app.session_config());
+    }
+
+    /// The tab shows the host's settings under its own changes the host has
+    /// not shown yet, and the host announced new ones or refused a change.
+    pub(crate) fn follow_config(&self, app: &mut App) {
+        self.sync_config(app);
+        let Some(shown) = self.queue.shown_config() else {
+            return;
+        };
+        if shown != app.session_config() {
+            app.adopt_config(&shown);
+            self.queue.adopted_config(app.session_config());
         }
+    }
+
+    /// Connects the session's model again at its next run, which is how a
+    /// login or new provider settings reach it.
+    pub(crate) fn reconnect(&self, app: &App) {
+        self.queue.configure(ConfigChange::Model {
+            model: app.state.model.spec(),
+        });
     }
 
     /// Esc: stops {run_id} and everything queued under it or before it. The
@@ -198,12 +204,6 @@ impl AgentHandles {
         self.teardown.handle().fire();
     }
 
-    pub(crate) fn send_mcp(&self, cmd: McpCommand) {
-        if let Some(ref h) = self.deps.mcp_handle {
-            h.send(cmd);
-        }
-    }
-
     pub(crate) fn mailbox(&self) -> &SessionMailbox {
         &self.mailbox
     }
@@ -213,16 +213,9 @@ impl AgentHandles {
         Arc::clone(&self.facts)
     }
 
-    /// The new runtime runs under the app's permissions and Lua handle.
-    pub(crate) fn respawn(
-        &mut self,
-        history: Vec<Message>,
-        model_slot: &Arc<ArcSwap<ModelSlot>>,
-        config: AgentConfig,
-        tool_output_lines: ToolOutputLines,
-        app: &mut App,
-        reason: Respawn,
-    ) {
+    /// The new session runs on the app's settings, permissions and Lua
+    /// handle.
+    pub(crate) fn reopen(&mut self, history: Vec<Message>, app: &mut App, reason: Respawn) {
         // The output channel survives the respawn, so this bump is the only
         // thing that makes the old runtime's in-flight envelopes stale. It lives
         // here so no caller can respawn without it.
@@ -236,26 +229,17 @@ impl AgentHandles {
             frame: app.state.session.frame().cloned(),
             session: None,
         };
-        let seed = self.deps.seed(
-            &resumed,
-            model_slot,
-            config,
-            tool_output_lines,
-            &app.permissions,
-        );
         let new = spawn_agent_internal(
             (
                 self.agent_tx.clone(),
                 mem::replace(&mut self.agent_rx, unbounded_channel().1),
             ),
             self.stream.clone(),
-            seed,
+            TabStart::of(app),
             resumed,
             app.lua_event_handle.clone(),
             self.deps.clone(),
-            Spawned::Respawn {
-                runs_from: app.run_id,
-            },
+            app.run_id,
         );
         let old = mem::replace(self, new);
         // Repoint the app at the new queue before the restored items go in,
@@ -304,34 +288,20 @@ pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duratio
     }
 }
 
-/// Which of a tab's runtimes this is.
-enum Spawned {
-    First,
-    /// After a login or a session swap. It reloads auth before its first run,
-    /// and the old runtime's tail it relays, with run ids below `runs_from`,
-    /// is no measure of this one's transcript.
-    Respawn {
-        runs_from: u64,
-    },
-}
-
 /// The tab's runtime, attached to the host, and the task that serves the
-/// tab from it. The mirror, the mailbox and the seed are in place before
-/// this returns, so a checkpoint or a monitor never sees a session that is
-/// not there yet.
+/// tab from it. The mirror and the mailbox are in place before this
+/// returns, so a checkpoint never sees a session that is not there yet.
+/// The old runtime's tail the stream relays, with run ids below
+/// `runs_from`, is no measure of this one's transcript.
 fn spawn_agent_internal(
     (agent_tx, agent_rx): (UnboundedSender<Envelope>, UnboundedReceiver<Envelope>),
     stream: TabStream,
-    seed: AgentSeed,
+    start: TabStart,
     resumed: Resumed,
     lua_handle: EventHandle,
     deps: AgentDeps,
-    spawned: Spawned,
+    runs_from: u64,
 ) -> AgentHandles {
-    let (reload_auth, runs_from) = match spawned {
-        Spawned::First => (false, 0),
-        Spawned::Respawn { runs_from } => (true, runs_from),
-    };
     let Resumed {
         id,
         history,
@@ -339,6 +309,11 @@ fn spawn_agent_internal(
         frame,
         ..
     } = resumed;
+    let TabStart {
+        model,
+        config,
+        permissions,
+    } = start;
     // Seeded empty because the history below publishes the real snapshot
     // synchronously, before any handle escapes: a checkpoint adopting the
     // empty one would wipe a resumed conversation from disk.
@@ -349,9 +324,6 @@ fn spawn_agent_internal(
         .with_frame(frame)
         .with_mirror(Arc::clone(&mirror));
     let mailbox = SessionMailbox::register(id.id());
-    // The registry only holds the seed weakly, so plugins can reach it for
-    // exactly as long as the runtime lives.
-    let seed = mailbox.publish_seed(seed);
     let (teardown, stop) = CancelToken::new();
     let (runtime_answers, answers) = unbounded_channel();
     let (answer_tx, tab_answers) = unbounded_channel();
@@ -360,27 +332,27 @@ fn spawn_agent_internal(
         events,
         feed,
     } = deps.host.attach(AttachRequest {
-        params: AttachedParams {
-            seed,
-            mailbox: mailbox.clone(),
-            history,
-            gauge: ContextGauge::restored(context_size),
-            events: stream.sender(),
-            answer_tx: runtime_answers.clone(),
-            answers,
-            host_prompt: HostPrompt::clone(&deps.host_prompt),
-            prompt_slots: lua_prompt_slots(lua_handle, id),
-            reload_auth,
-            runs_from,
-            stop: stop.clone(),
-        },
+        session: id.clone(),
+        model,
+        config: config.clone(),
+        permissions,
+        connector: deps.connector.clone(),
+        mailbox: mailbox.clone(),
+        history,
+        transcript,
+        gauge: ContextGauge::restored(context_size),
+        events: stream.sender(),
+        answer_tx: runtime_answers.clone(),
+        answers,
+        prompt_slots: lua_prompt_slots(lua_handle, id),
+        runs_from,
+        stop,
         cwd: env::current_dir().unwrap_or_default(),
-        history: transcript,
         title: None,
         subscriber: tui_subscriber(),
     });
     let session = Arc::new(session);
-    let (queue, queue_feed, posted) = shared_queue::queue(Some(Arc::clone(&session)));
+    let (queue, queue_feed, posted) = shared_queue::queue(Some((Arc::clone(&session), config)));
     let facts = HostFacts::new(
         mailbox.clone(),
         queue_feed.steering(),
@@ -388,6 +360,7 @@ fn spawn_agent_internal(
         runs_from,
     );
     stream.route(runs_from, feed, Arc::clone(&facts));
+    let (updates, host_rx) = unbounded_channel();
     let host = TabHost::new(
         (stream.clone(), agent_tx.clone()),
         session,
@@ -395,16 +368,15 @@ fn spawn_agent_internal(
         (Arc::clone(&facts), Arc::clone(&mirror)),
         (queue_feed, posted),
         runs_from,
+        updates,
     );
-    if let Some(mcp) = deps.mcp_handle.clone() {
-        tokio::spawn(host::authenticate_mcp(mcp, stop));
-    }
     let task = AbortOnDropHandle::new(tokio::spawn(host.serve(events)));
 
     AgentHandles {
         agent_rx,
         agent_tx,
         stream,
+        host_rx,
         answer_tx,
         history: mirror,
         deps,
@@ -448,6 +420,8 @@ mod tests {
     mod background_e2e;
     mod driver_e2e;
     mod harness;
+    // The WP2 safety net is read-only, and still builds its stub by `default()`.
+    #[expect(clippy::default_constructed_unit_structs)]
     mod respawn_e2e;
 
     use std::panic::panic_any;
@@ -455,17 +429,22 @@ mod tests {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Instant;
 
+    use maki_agent::headless::Connector;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
-    use maki_agent::{AgentEvent, AgentInput, AgentMode, AgentSeed, InputSource};
+    use maki_agent::{
+        AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, HostPrompt, InputSource,
+        ModelSlot, ToolOutputLines,
+    };
     use maki_config::PermissionsConfig;
     use maki_config::project::{self, TrustMode};
     use maki_lua::test_support::wait_next;
+    use maki_protocol::Mode as SessionMode;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
-        AgentError, Model, ModelInfo, ProviderEvent, RequestOptions, StreamResponse, TaskEnd,
-        ThinkingConfig,
+        AgentError, ModelInfo, ProviderEvent, RequestOptions, StreamResponse, TaskEnd,
+        ThinkingConfig, Timeouts,
     };
-    use maki_server::HostParams;
+    use maki_server::{AttachedStack, HostParams};
     use maki_storage::StateDir;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
@@ -485,6 +464,7 @@ mod tests {
     const RESUMED_HISTORY_TEXT: &str = "resumed-conversation";
     const MODEL_A: &str = "model-a";
     const MODEL_B: &str = "model-b";
+    const SPEC_B: &str = "anthropic/model-b";
     const FIRST_PROMPT: &str = "first-turn";
     const SECOND_PROMPT: &str = "second-turn";
     const RECORDER_TOOL: &str = "recording-provider";
@@ -492,19 +472,107 @@ mod tests {
     const NO_CALL: &str = "the agent never reached the provider";
     const NO_TURN_END: &str = "the run never reported that it was over";
     const GATE_CLOSED: &str = "the in-flight call is no longer waiting to be released";
-    const SEED_NOT_LIVE: &str = "the respawned loop publishes a seed for the app's session";
+    const SEED_NOT_LIVE: &str = "the respawned session publishes a seed for the app's session";
     const LOST_ID: &str = "toolu_lost_on_exit";
     const AGENT_PANIC: &str = "agent loop panicked";
     const BEHIND_ENDED: &str = "a tab that fell behind the host lost its session";
+    const OTHER_TAB_MOVED: &str = "a switch in one tab must not move another tab's model";
+    const SWITCH_IN_FLIGHT: &str = "a switch posted mid-flight must still land on the next turn";
+    const UNREACHABLE: &str = "no provider serves this model";
+    const MODEL_NOT_KEPT: &str = "the tab never took back the model the session stayed on";
     /// No room for one live event, so every event drops the tab's stream.
     const NO_FEED_ROOM: usize = 0;
 
-    /// `auth_gate` parks a respawned loop in `reload_auth`, before it reads
-    /// its queue, until the test drops the gate's sender.
-    #[derive(Default)]
-    struct StubProvider {
-        auth_gate: Option<AsyncMutex<UnboundedReceiver<()>>>,
+    /// Hands every session of a tab the provider a slot holds, the way the
+    /// WP2 harness builds its scripted one. `gate` parks each connect until
+    /// the test drops the gate's sender.
+    struct SlotConnector {
+        slot: Arc<ArcSwap<ModelSlot>>,
+        gate: Option<AsyncMutex<UnboundedReceiver<()>>>,
     }
+
+    impl Connector for SlotConnector {
+        fn connect<'a>(
+            &'a self,
+            _model: &'a mut Model,
+            _timeouts: Timeouts,
+        ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+            Box::pin(async move {
+                if let Some(gate) = &self.gate {
+                    let _ = gate.lock().await.recv().await;
+                }
+                Ok(Arc::clone(&self.slot.load().provider))
+            })
+        }
+    }
+
+    impl AgentHandles {
+        /// The WP2 harness's way in: the host connects every session of the
+        /// tab to the provider its slot holds, under the harness's
+        /// permissions. The host's stack carries the config and output
+        /// lines, which the harness leaves at their defaults like the stack.
+        pub(crate) fn spawn(
+            model_slot: &Arc<ArcSwap<ModelSlot>>,
+            resumed: Resumed,
+            _config: AgentConfig,
+            _tool_output_lines: ToolOutputLines,
+            permissions: &Arc<PermissionManager>,
+            lua_handle: EventHandle,
+            deps: AgentDeps,
+        ) -> Self {
+            let connector = SlotConnector {
+                slot: Arc::clone(model_slot),
+                gate: None,
+            };
+            spawn_through(connector, resumed, permissions, lua_handle, deps)
+        }
+
+        /// The harness's respawn. The tab's sessions keep connecting the way
+        /// [`Self::spawn`] set up, so the slot it hands again changes nothing.
+        pub(crate) fn respawn(
+            &mut self,
+            history: Vec<Message>,
+            _model_slot: &Arc<ArcSwap<ModelSlot>>,
+            _config: AgentConfig,
+            _tool_output_lines: ToolOutputLines,
+            app: &mut App,
+            reason: Respawn,
+        ) {
+            self.reopen(history, app, reason);
+        }
+    }
+
+    fn spawn_through(
+        connector: SlotConnector,
+        resumed: Resumed,
+        permissions: &Arc<PermissionManager>,
+        lua_handle: EventHandle,
+        deps: AgentDeps,
+    ) -> AgentHandles {
+        let model = connector.slot.load().model.clone();
+        let start = TabStart {
+            config: SessionConfig {
+                model: model.spec(),
+                mode: SessionMode::Build,
+                thinking: None,
+                fast: false,
+                yolo: permissions.is_yolo(),
+                workflow: false,
+                context_window: None,
+            },
+            model,
+            permissions: Arc::clone(permissions),
+        };
+        let deps = AgentDeps {
+            connector: Some(Arc::new(connector)),
+            ..deps
+        };
+        AgentHandles::open(start, resumed, lua_handle, deps)
+    }
+
+    /// Never answers, so a run on it only ends by a cancel.
+    #[derive(Default)]
+    struct StubProvider;
 
     impl Provider for StubProvider {
         fn stream_message<'a>(
@@ -523,35 +591,32 @@ mod tests {
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
+    }
 
-        fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async {
-                if let Some(ref gate) = self.auth_gate {
-                    let _ = gate.lock().await.recv().await;
-                }
-                Ok(())
-            })
-        }
+    fn stub_slot() -> Arc<ArcSwap<ModelSlot>> {
+        Arc::new(ArcSwap::from_pointee(ModelSlot {
+            model: crate::components::test_model(),
+            provider: Arc::new(StubProvider),
+        }))
+    }
+
+    fn stub_spawn_with(initial_history: Vec<Message>) -> (AgentHandles, Arc<ArcSwap<ModelSlot>>) {
+        let model_slot = stub_slot();
+        let handles = spawn_on(&model_slot, initial_history);
+        (handles, model_slot)
     }
 
     fn stub_spawn() -> (AgentHandles, Arc<ArcSwap<ModelSlot>>) {
         stub_spawn_with(Vec::new())
     }
 
-    fn stub_spawn_with(initial_history: Vec<Message>) -> (AgentHandles, Arc<ArcSwap<ModelSlot>>) {
-        stub_spawn_on(StubProvider::default(), initial_history)
-    }
-
-    fn stub_spawn_on(
-        provider: StubProvider,
-        initial_history: Vec<Message>,
-    ) -> (AgentHandles, Arc<ArcSwap<ModelSlot>>) {
-        let model_slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
-            model: crate::components::test_model(),
-            provider: Arc::new(provider),
-        }));
-        let handles = spawn_on(&model_slot, initial_history);
-        (handles, model_slot)
+    fn test_permissions() -> Arc<PermissionManager> {
+        Arc::new(PermissionManager::new(
+            PermissionsConfig::default(),
+            PathBuf::from("/tmp"),
+            project::resolve_noninteractive(Path::new("/tmp"), TrustMode::Session).project_config,
+            Arc::default(),
+        ))
     }
 
     /// Spawns the host's tasks, so it needs a runtime.
@@ -564,13 +629,19 @@ mod tests {
     }
 
     fn deps_on(params: HostParams) -> AgentDeps {
-        AgentDeps {
-            mcp_handle: None,
-            mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
+        let stack = AttachedStack {
+            config: AgentConfig::default(),
+            tool_output_lines: ToolOutputLines::default(),
+            permissions: test_permissions(),
+            mcp: None,
             timeouts: Timeouts::default(),
-            model_policy: Arc::new(ModelPolicy::default()),
-            host_prompt: Arc::default(),
-            host: Arc::new(LocalHost::new(params)),
+            model_policy: Arc::default(),
+            host_prompt: HostPrompt::default(),
+        };
+        AgentDeps {
+            mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
+            host: Arc::new(AttachingHost::new(params, stack)),
+            connector: None,
         }
     }
 
@@ -586,12 +657,6 @@ mod tests {
         initial_history: Vec<Message>,
         deps: AgentDeps,
     ) -> AgentHandles {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from("/tmp"),
-            project::resolve_noninteractive(Path::new("/tmp"), TrustMode::Session).project_config,
-            Arc::default(),
-        ));
         AgentHandles::spawn(
             model_slot,
             Resumed {
@@ -600,7 +665,7 @@ mod tests {
             },
             AgentConfig::default(),
             ToolOutputLines::default(),
-            &permissions,
+            &test_permissions(),
             EventHandle::disconnected_for_test(),
             deps,
         )
@@ -682,12 +747,16 @@ mod tests {
         )
     }
 
+    fn named_model(model_id: &str) -> Model {
+        Model {
+            id: model_id.into(),
+            ..crate::components::test_model()
+        }
+    }
+
     fn slot(model_id: &str, provider: &Arc<dyn Provider>) -> Arc<ModelSlot> {
         Arc::new(ModelSlot {
-            model: Model {
-                id: model_id.into(),
-                ..crate::components::test_model()
-            },
+            model: named_model(model_id),
             provider: Arc::clone(provider),
         })
     }
@@ -736,10 +805,16 @@ mod tests {
         model_id
     }
 
-    /// The regression the per-runtime cell fixed. With one process-wide slot,
-    /// picking a model in one tab dragged every other tab onto it.
+    fn switch_to(handles: &AgentHandles, spec: &str) {
+        handles
+            .queue
+            .configure(ConfigChange::Model { model: spec.into() });
+    }
+
+    /// Every tab's session connects its own model, so a switch in one tab
+    /// never drags another onto it.
     #[test]
-    fn a_model_swap_in_one_tab_leaves_the_other_tab_alone() {
+    fn a_model_switch_in_one_tab_leaves_the_other_tab_alone() {
         let _runtime = enter_runtime();
         let (provider_one, reported_one) = recorder();
         let (provider_two, reported_two) = recorder();
@@ -748,7 +823,7 @@ mod tests {
         let mut handles_one = spawn_on(&cell_one, Vec::new());
         let mut handles_two = spawn_on(&cell_two, Vec::new());
 
-        cell_one.store(slot(MODEL_B, &provider_one));
+        switch_to(&handles_one, SPEC_B);
 
         assert_eq!(
             drive_turn(&mut handles_one, &reported_one, 1, FIRST_PROMPT),
@@ -757,7 +832,7 @@ mod tests {
         assert_eq!(
             drive_turn(&mut handles_two, &reported_two, 1, SECOND_PROMPT),
             MODEL_A,
-            "a swap on one runtime's cell must not move another runtime's model"
+            "{OTHER_TAB_MOVED}"
         );
     }
 
@@ -779,30 +854,29 @@ mod tests {
         assert!(!handles.is_finished(), "{BEHIND_ENDED}");
     }
 
-    /// `respawn` hands the new loop the cell, not the model inside it. Captured
-    /// by value, a `/model` pick after a `/new` or a session load would be
-    /// ignored until something respawned the agent again.
+    /// A respawn starts the new session on the model the tab shows, so a
+    /// pick made before a `/new` or a session load holds after it.
     #[test]
-    fn a_swap_after_respawn_still_reaches_the_new_agent() {
+    fn a_respawned_session_runs_on_the_tabs_model() {
         let _runtime = enter_runtime();
         let (provider, reported) = recorder();
         let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
         let mut handles = spawn_on(&cell, Vec::new());
         let mut app = crate::app::tests::test_app();
+        app.state.update_model(&named_model(MODEL_B));
         respawn(&mut handles, &cell, &mut app);
 
-        cell.store(slot(MODEL_B, &provider));
         assert_eq!(
             drive_turn(&mut handles, &reported, app.run_id, FIRST_PROMPT),
             MODEL_B
         );
     }
 
-    /// The loop reads its cell at the start of every run rather than keeping
-    /// the model it spawned with, so a pick made mid-flight leaves the running
-    /// turn alone and still shows up on the next one.
+    /// The session connects a switch made mid-run at once, and the run
+    /// takes it at its next turn, so the request in flight stays on the
+    /// model it started with and the next one runs on the switch.
     #[test]
-    fn a_swap_during_a_turn_only_applies_to_the_following_turn() {
+    fn a_switch_during_a_turn_only_applies_to_the_following_turn() {
         let _runtime = enter_runtime();
         let (provider, reported, release) = gated_recorder();
         let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
@@ -810,7 +884,7 @@ mod tests {
 
         push_prompt(&handles, 1, FIRST_PROMPT);
         let in_flight = reported.recv_timeout(LONG_TIMEOUT).expect(NO_CALL);
-        cell.store(slot(MODEL_B, &provider));
+        switch_to(&handles, SPEC_B);
         release.send(()).expect(GATE_CLOSED);
         await_turn_end(&mut handles);
         assert_eq!(in_flight, MODEL_A);
@@ -819,26 +893,30 @@ mod tests {
         let next = reported.recv_timeout(LONG_TIMEOUT).expect(NO_CALL);
         release.send(()).expect(GATE_CLOSED);
         await_turn_end(&mut handles);
-        assert_eq!(
-            next, MODEL_B,
-            "a swap stored mid-flight must still land on the next turn"
-        );
+        assert_eq!(next, MODEL_B, "{SWITCH_IN_FLIGHT}");
     }
 
     /// Senders captured before any respawn (Lua restore replies, clicks) must
     /// still reach the live receiver, and restored queue items must land in
     /// the freshly wired queue, not the one that just died. The respawned
-    /// loop stays parked in `reload_auth` until the queue has been checked:
-    /// running free, it could pop the item first and leave the queue empty.
+    /// session stays parked connecting its model until the queue has been
+    /// checked: running free, it could pop the item first and leave the
+    /// queue empty.
     #[test]
     fn respawn_twice_keeps_channel_and_delivers_restored_queue() {
         let _runtime = enter_runtime();
-        let (open_auth, auth_gate) = unbounded_channel::<()>();
-        let (mut handles, model_slot) = stub_spawn_on(
-            StubProvider {
-                auth_gate: Some(AsyncMutex::new(auth_gate)),
-            },
-            Vec::new(),
+        let (open_connect, gate) = unbounded_channel::<()>();
+        let model_slot = stub_slot();
+        let connector = SlotConnector {
+            slot: Arc::clone(&model_slot),
+            gate: Some(AsyncMutex::new(gate)),
+        };
+        let mut handles = spawn_through(
+            connector,
+            Resumed::fresh(),
+            &test_permissions(),
+            EventHandle::disconnected_for_test(),
+            test_deps(),
         );
         let pre_gen1_sender =
             maki_agent::EventSender::new(handles.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
@@ -860,7 +938,7 @@ mod tests {
             [RESTORED_TEXT],
             "the restored item lands in the new queue exactly once"
         );
-        drop(open_auth);
+        drop(open_connect);
 
         pre_gen1_sender
             .send(AgentEvent::TextDelta {
@@ -957,9 +1035,9 @@ mod tests {
     }
 
     /// A monitor can prompt before the user sends anything, so the seed has to
-    /// know whether the chat plans, and its effort, from the moment the loop
-    /// exists.
-    /// `/new` and loads respawn under a new id with no settings to inherit.
+    /// know whether the chat plans, and its effort, from the moment the
+    /// session exists, before it connected. `/new` and loads respawn under a
+    /// new id with no settings to inherit.
     #[test]
     fn a_respawned_seed_starts_with_the_chat_settings() {
         let _runtime = enter_runtime();
@@ -976,6 +1054,82 @@ mod tests {
             AgentSeed::background_write_block(id).as_deref(),
             Some(BACKGROUND_PLAN_WRITE_DENIED)
         );
+    }
+
+    /// Connects every model but [`MODEL_B`], which no provider serves.
+    struct RefusesModelB {
+        provider: Arc<dyn Provider>,
+    }
+
+    impl Connector for RefusesModelB {
+        fn connect<'a>(
+            &'a self,
+            model: &'a mut Model,
+            _timeouts: Timeouts,
+        ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+            Box::pin(async move {
+                if model.id == MODEL_B {
+                    return Err(AgentError::Config {
+                        message: UNREACHABLE.into(),
+                    });
+                }
+                Ok(Arc::clone(&self.provider))
+            })
+        }
+    }
+
+    /// A tab on the app's own settings, so the host starts where it does.
+    fn open_for(app: &App, connector: impl Connector + 'static) -> AgentHandles {
+        let deps = AgentDeps {
+            connector: Some(Arc::new(connector)),
+            ..test_deps()
+        };
+        AgentHandles::open(
+            TabStart::of(app),
+            Resumed::fresh(),
+            EventHandle::disconnected_for_test(),
+            deps,
+        )
+    }
+
+    /// The pick goes out ahead of the prompt sent after it, so the prompt
+    /// runs on the pick.
+    #[test]
+    fn a_pick_reaches_the_host_ahead_of_the_next_prompt() {
+        let _runtime = enter_runtime();
+        let (provider, reported) = recorder();
+        let mut app = crate::app::tests::test_app();
+        let mut handles = open_for(&app, RefusesModelB { provider });
+        app.state.update_model(&named_model(MODEL_A));
+
+        handles.sync_config(&app);
+
+        assert_eq!(
+            drive_turn(&mut handles, &reported, 1, FIRST_PROMPT),
+            MODEL_A
+        );
+    }
+
+    /// A model the session cannot connect leaves it on the one it had, and
+    /// the tab takes that back from the host.
+    #[test]
+    fn a_failed_switch_takes_the_tab_back_to_the_kept_model() {
+        let _runtime = enter_runtime();
+        let (provider, _reported) = recorder();
+        let mut app = crate::app::tests::test_app();
+        let kept = app.state.model.spec();
+        let mut handles = open_for(&app, RefusesModelB { provider });
+        app.state.update_model(&named_model(MODEL_B));
+
+        handles.sync_config(&app);
+        push_prompt(&handles, 1, FIRST_PROMPT);
+
+        while app.state.model.spec() != kept {
+            let update = wait_next(&mut handles.host_rx, LONG_TIMEOUT).expect(MODEL_NOT_KEPT);
+            if matches!(update, HostUpdate::Config { .. }) {
+                handles.follow_config(&mut app);
+            }
+        }
     }
 
     #[tokio::test]

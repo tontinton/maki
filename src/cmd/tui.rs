@@ -8,6 +8,9 @@ use color_eyre::Result;
 use color_eyre::eyre::Context;
 
 use maki_agent::command::{self, CustomCommand};
+use maki_agent::mcp;
+use maki_agent::permissions::PermissionManager;
+use maki_server::{AttachedStack, AttachingHost, HostParams};
 use maki_ui::{OpenSession, RunOutcome};
 
 use crate::bootstrap::{self, Bootstrap, Mode};
@@ -132,12 +135,33 @@ async fn run_ui(
             }
         }
 
+        // The host runs what the tabs ask for on this generation's stack:
+        // the models, the MCP servers and the commands typed with `!`. A
+        // reload builds the next one from the rebuilt stack.
+        let (mcp, mcp_config_errors) = mcp::start(&launch.cwd, trust.project_config.clone()).await;
+        let host = Arc::new(AttachingHost::new(
+            HostParams::attached(launch.storage.clone()),
+            AttachedStack {
+                config: stack.config.agent.clone(),
+                tool_output_lines: stack.config.ui.tool_output_lines,
+                permissions: Arc::new(PermissionManager::new(
+                    stack.config.permissions.clone(),
+                    launch.cwd.clone(),
+                    trust.project_config.clone(),
+                    stack.plugin_host.plugin_rules(),
+                )),
+                mcp,
+                timeouts: stack.timeouts(),
+                model_policy: Arc::new(stack.config.provider.model_policy.clone()),
+                host_prompt: launch.cli.host_prompt(),
+            },
+        ));
+
         let outcome = maki_ui::run(
             maki_ui::EventLoopParams {
                 // The startup default only (`--model`, then last-used, then
-                // config). It seeds `ModelSlots` and catches a session whose
-                // model will not resolve. Otherwise each tab runs on its own
-                // recorded spec.
+                // config). It catches a session whose model will not resolve.
+                // Otherwise each tab runs on its own recorded spec.
                 model: stack.model.clone(),
                 needs_login: stack.model_error.is_some(),
                 commands: discover_commands(launch.cli.no_commands, &launch.cwd),
@@ -154,17 +178,11 @@ async fn run_ui(
                     .flatten()
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),
                 storage: launch.storage.clone(),
-                config: stack.config.agent.clone(),
                 ui_config: stack.config.ui.clone(),
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
-                permissions: Arc::new(maki_agent::permissions::PermissionManager::new(
-                    stack.config.permissions.clone(),
-                    launch.cwd.clone(),
-                    trust.project_config.clone(),
-                    stack.plugin_host.plugin_rules(),
-                )),
-                timeouts: stack.timeouts(),
+                host: Arc::clone(&host),
+                mcp_config_errors,
                 exit_on_done: launch.cli.exit_on_done,
                 background_wait: launch.cli.background_wait(),
                 lua_command_reader: stack.plugin_host.command_reader(),
@@ -177,16 +195,18 @@ async fn run_ui(
                     .expect("the UI takes the plugin action queue once"),
                 ui_waker: stack.plugin_host.ui_waker(),
                 lua_event_handle: stack.plugin_host.event_handle(),
-                model_policy: Arc::new(stack.config.provider.model_policy.clone()),
-                project_config: trust.project_config.clone(),
                 trust: trust.state.clone(),
                 handed_over: std::mem::take(&mut handed_over),
-                host_prompt: launch.cli.host_prompt(),
             },
             initial_prompt.take(),
         )
-        .await
-        .context("run UI")?;
+        .await;
+        // The UI ended every session first. The process groups die at once,
+        // so a quit or a reload never waits on a server that hangs, and
+        // the reap follows. A reload starts the next generation's servers.
+        host.kill_mcp();
+        host.shutdown_mcp().await;
+        let outcome = outcome.context("run UI")?;
 
         match outcome {
             RunOutcome::Exit { session_id, code } => {

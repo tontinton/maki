@@ -600,10 +600,6 @@ impl Provider for OpenAi {
         Box::pin(self.auth.refresh_if_oauth())
     }
 
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(self.auth.reload())
-    }
-
     /// An api-key user gets no opinion at all: stamping `Unsupported` here
     /// would shadow the pricing gate in `Model::supports_fast` for good, and
     /// that gate is not ours to close.

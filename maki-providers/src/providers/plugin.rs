@@ -71,8 +71,8 @@ pub struct ProviderHooks {
 }
 
 /// Why the auth hook is being asked for credentials. `Reload` only re-reads
-/// what is stored, after a login or another maki process changed it. It spends
-/// no token, and that is why it can skip the cross-process lock.
+/// what is stored, after another maki process rotated it, so it spends no
+/// token.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthPurpose {
@@ -1113,17 +1113,10 @@ impl PluginEntry {
             return Ok(Recovery::Unhooked);
         };
         let slug = self.decl.slug.clone();
-        // A reload re-reads what is stored, so it spends no token. It waits
-        // for neither the gate nor the cross-process lock: it runs first on a
-        // respawned agent task, and either wait would hold the first request.
-        if matches!(purpose, AuthPurpose::Reload) {
-            self.auth.mint(&slug, hook.as_ref(), purpose).await?;
-            return Ok(Recovery::Adopted);
-        }
-        // Everything else spends a single-use token, so it runs to completion
-        // on its own task. A caller that goes away mid-flight, an Esc or a turn
-        // that timed out, must neither release the gate and the lock while the
-        // hook still holds the token nor drop what the hook minted with it.
+        // The hook may spend a single-use token, so it runs to completion on
+        // its own task. A caller that goes away mid-flight, an Esc or a turn
+        // that timed out, must neither release the gate and the lock while
+        // the hook still holds the token nor drop what the hook minted with it.
         let auth = Arc::clone(&self.auth);
         joined(tokio::spawn(async move {
             auth.gate
@@ -1388,13 +1381,6 @@ impl Provider for PluginProvider {
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
             let result = self.entry.run_auth(AuthPurpose::Refresh).await.map(drop);
-            self.mapped(result).await
-        })
-    }
-
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async move {
-            let result = self.entry.run_auth(AuthPurpose::Reload).await.map(drop);
             self.mapped(result).await
         })
     }
@@ -1746,7 +1732,6 @@ mod tests {
     const STALE_401_REFRESHED: &str = "a 401 on already replaced credentials spent a token";
     const FOREIGN_ROTATION_REFRESHED: &str =
         "a refresh must adopt another process's rotation before spending a token";
-    const RESOLVE_SKIPPED: &str = "a reload before the first request stood in for resolve";
     const TOKEN_ENDPOINT_ERROR: &str = r#"{"error": "invalid_grant"}"#;
     const NOT_AN_API_ERROR: &str = "an auth hook's HTTP error must stay an API error";
     const INNER_UNUSED: &str = "the inner provider is not exercised here";
@@ -2085,26 +2070,6 @@ mod tests {
                 AuthPurpose::Refresh
             ],
             "{FOREIGN_ROTATION_REFRESHED}"
-        );
-    }
-
-    /// A respawn reloads before any request, and the plugin may only do some
-    /// of its work on resolve.
-    #[tokio::test]
-    async fn a_reload_before_the_first_request_still_resolves() {
-        let hook = Arc::new(CountingAuth::new(true));
-        let entry = entry_with(ProviderHooks {
-            auth: Some(hook.clone()),
-            ..ProviderHooks::default()
-        });
-
-        entry.run_auth(AuthPurpose::Reload).await.unwrap();
-        entry.ensure_auth().await.unwrap();
-
-        assert_eq!(
-            hook.purposes(),
-            [AuthPurpose::Reload, AuthPurpose::Resolve],
-            "{RESOLVE_SKIPPED}"
         );
     }
 

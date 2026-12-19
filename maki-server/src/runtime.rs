@@ -20,14 +20,15 @@ use maki_agent::session::{Persist, StoredSession};
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand,
-    HistorySnapshot, InputId, InterruptInput, InterruptSource, RunLedger, RunOrigin, RunTracker,
-    SessionEndReason, SessionEvents,
+    HistorySnapshot, InputId, InterruptInput, InterruptSource, ModelSlot, RunLedger, RunOrigin,
+    RunTracker, SessionEndReason, SessionEvents,
 };
 use maki_protocol::{
     BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
 };
-use maki_providers::TokenUsage;
 use maki_providers::model::Model;
+use maki_providers::{RequestOptions, TokenUsage};
+use maki_storage::id::SessionRef;
 use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionMeta};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -546,6 +547,35 @@ impl SessionRuntime {
             lua.switch_mode(&mode);
         }
         self.handle.switch_mode(mode);
+    }
+
+    /// Takes effect at the next run, `None` lifting the cap.
+    pub(crate) fn cap_context(&self, cap: Option<u32>) {
+        self.handle.context_cap.send_replace(cap);
+    }
+
+    /// What background work started off the seed thinks with. A run's own
+    /// input says it again for that run.
+    pub(crate) fn set_chat_opts(&self, opts: RequestOptions) {
+        if let Some(seed) = self.handle.mailbox.seed() {
+            seed.set_chat_opts(opts);
+        }
+    }
+
+    /// The model and provider the session runs on now, `None` until its
+    /// first connect.
+    pub(crate) fn connection(&self) -> watch::Receiver<Option<Arc<ModelSlot>>> {
+        self.handle.connection.clone()
+    }
+
+    /// Changes each time a switch failed, to the model the session stayed
+    /// on.
+    pub(crate) fn kept_model(&self) -> watch::Receiver<String> {
+        self.handle.kept_model.clone()
+    }
+
+    pub(crate) fn session_ref(&self) -> &SessionRef {
+        &self.handle.session_id
     }
 
     /// Ends the input once the run of the last input sent ended and the

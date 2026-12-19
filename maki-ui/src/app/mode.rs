@@ -8,11 +8,13 @@ use crate::components::DisplayMessage;
 use crate::theme;
 use maki_agent::{AgentInput, AgentMode, InputSource};
 use maki_lua::agent_autocmd::HostEvent;
-use maki_providers::RequestOptions;
+use maki_protocol::{Mode as SessionMode, SessionConfig};
+use maki_providers::{Model, RequestOptions, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::plans;
+use maki_storage::sessions::StoredThinking;
 use ratatui::style::{Color, Modifier, Style};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{App, Status};
 
@@ -162,6 +164,69 @@ impl App {
             thinking: self.state.thinking,
             fast: self.state.fast,
             ..Default::default()
+        }
+    }
+
+    /// The settings the host runs the tab's session with: what the next
+    /// prompt would be sent under.
+    pub(crate) fn session_config(&self) -> SessionConfig {
+        let RequestOptions { thinking, fast, .. } = self.request_options();
+        SessionConfig {
+            model: self.state.model.spec(),
+            mode: match self.state.mode {
+                Mode::Build => SessionMode::Build,
+                Mode::Plan => SessionMode::Plan {
+                    path: self.state.plan.path().map(Path::to_path_buf),
+                },
+            },
+            thinking: Some(StoredThinking::from(thinking).to_string()),
+            fast,
+            yolo: self.permissions.is_yolo(),
+            workflow: self.state.workflow,
+            context_window: self.state.context_window,
+        }
+    }
+
+    /// Takes over the settings the host has, which another client changed
+    /// or the host kept when it refused the tab's change.
+    pub(crate) fn adopt_config(&mut self, config: &SessionConfig) {
+        if config.model != self.state.model.spec() {
+            match Model::from_spec(&config.model) {
+                Ok(model) => self.state.update_model(&model),
+                Err(error) => warn!(model = %config.model, %error, "a model this tab cannot show"),
+            }
+        }
+        match &config.mode {
+            SessionMode::Build => self.state.mode = Mode::Build,
+            // The host's plan file, so every client plans into the same one.
+            SessionMode::Plan { path: Some(path) } => {
+                if self.state.plan.path() != Some(path.as_path()) {
+                    self.state.plan = PlanState::Drafting(path.clone());
+                }
+                self.state.mode = Mode::Plan;
+            }
+            SessionMode::Plan { path: None } => self.enter_plan(),
+            SessionMode::Unknown(_) => {}
+        }
+        if let Some(thinking) = config
+            .thinking
+            .as_deref()
+            .and_then(|setting| StoredThinking::parse_setting(setting).ok())
+        {
+            self.state.thinking = ThinkingConfig::from(thinking).clamped(&self.state.model);
+            self.state.pending_thinking = None;
+        }
+        if config.fast != self.state.fast {
+            self.state.set_fast(config.fast);
+        }
+        if config.yolo != self.permissions.is_yolo() {
+            self.permissions.set_session_yolo(Some(config.yolo));
+        }
+        self.state.workflow = config.workflow;
+        if config.context_window != self.state.context_window {
+            self.state.set_context_window(config.context_window);
+            let model = self.state.catalog_model().clone();
+            self.state.update_model(&model);
         }
     }
 

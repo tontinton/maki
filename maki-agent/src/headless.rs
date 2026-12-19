@@ -3,6 +3,7 @@ use std::iter;
 use std::mem;
 use std::panic;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -50,6 +51,7 @@ const LAPSED_CAUSE: &str = "--background-timeout ran out";
 const STOPPED_CAUSE: &str = "the session stopped";
 const FAILED_CAUSE: &str = "the last run failed";
 const SWITCH_FAILED: &str = "Could not switch to";
+const CONNECTING: &str = "the session is still connecting to its model";
 
 /// What a session does with tool calls that move off their turn.
 #[derive(Clone, Debug)]
@@ -480,8 +482,14 @@ enum Listing {
 
 /// Runs under a turn's cancel, so a host's cancel ends this wait and that turn
 /// instead of being dropped as meant for the turn before. A cancelled wait stays
-/// due, so the next turn lists it.
-async fn await_listing(model: &Model, provider: &dyn Provider, cancel: &CancelToken) -> Listing {
+/// due, so the next turn lists it. A failed listing is a warning for the user,
+/// which `warn_user` delivers where the frontend shows it.
+async fn await_listing(
+    model: &Model,
+    provider: &dyn Provider,
+    cancel: &CancelToken,
+    warn_user: impl FnOnce(String),
+) -> Listing {
     let Ok(answer) = cancel
         .race(provider::discover_provider(model, provider))
         .await
@@ -490,7 +498,7 @@ async fn await_listing(model: &Model, provider: &dyn Provider, cancel: &CancelTo
     };
     if let Err(e) = answer {
         warn!(provider = %model.provider, error = %e, "failed to list models, using static fallback");
-        eprintln!("warning: {}: {e} (using static fallback)", model.provider);
+        warn_user(format!("{}: {e} (using static fallback)", model.provider));
     }
     Listing::Answered
 }
@@ -911,6 +919,9 @@ pub struct InteractiveHandle {
     pub answer_tx: UnboundedSender<String>,
     pub canceller: Canceller,
     pub model_tx: UnboundedSender<Model>,
+    /// The session's cap on its model's context window, read as each run
+    /// starts. `None` lifts it.
+    pub context_cap: watch::Sender<Option<u32>>,
     /// Send through [`Self::switch_mode`], which also tells background work.
     pub mode_tx: UnboundedSender<AgentMode>,
     pub session_id: SessionRef,
@@ -924,6 +935,11 @@ pub struct InteractiveHandle {
     pub subagent_cancels: Arc<CancelMap<String>>,
     /// Stops one running call by its id, see [`SessionMailbox::cancel_call`].
     pub mailbox: SessionMailbox,
+    /// The model and provider the session runs on as capped now, `None`
+    /// until its first connect.
+    pub connection: watch::Receiver<Option<Arc<ModelSlot>>>,
+    /// The model the session stayed on after a switch to another failed.
+    pub kept_model: watch::Receiver<String>,
 }
 
 impl InteractiveHandle {
@@ -986,7 +1002,16 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     ) = input_channel();
     let (answer_tx, answer_rx) = unbounded_channel::<String>();
     let (model_tx, model_rx) = unbounded_channel::<Model>();
+    let (live, connection) = watch::channel(None);
+    let (kept, kept_model) = watch::channel(params.model.spec());
     let (mode_tx, mode_rx) = unbounded_channel::<AgentMode>();
+    let (context_cap_tx, context_cap) = watch::channel(
+        params
+            .resumed
+            .session
+            .as_ref()
+            .and_then(|session| session.meta.context_window),
+    );
 
     let session_ref = params.resumed.id.clone();
     let mailbox = open_mailbox(&params.resumed);
@@ -1023,11 +1048,6 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 return None;
             }
         };
-        let context_cap = params
-            .resumed
-            .session
-            .as_ref()
-            .and_then(|session| session.meta.context_window);
         let track = SessionTrack::open(
             params.resumed,
             params.claim,
@@ -1037,13 +1057,14 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             &working_dir,
             persist,
         );
+        let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
+            model: model.clone(),
+            provider: Arc::clone(&provider),
+        }));
         let seed = publish_seed(&mailbox, &background, || {
             AgentSeed::new(
                 session_ref_clone.clone(),
-                Arc::new(ArcSwap::from_pointee(ModelSlot {
-                    model: model.clone(),
-                    provider: Arc::clone(&provider),
-                })),
+                Arc::clone(&slot),
                 params.config.clone(),
                 ToolOutputLines::default(),
                 Arc::clone(&task_permissions),
@@ -1055,6 +1076,21 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let file_access = seed
             .as_ref()
             .map_or_else(FileAccess::fresh, |seed| Arc::clone(&seed.file_access));
+        let models = Connection {
+            model,
+            provider,
+            connector,
+            switches: model_rx,
+            listing: Listing::Due,
+            context_cap,
+            timeouts: params.timeouts,
+            policy: Arc::clone(&params.model_policy),
+            slot,
+            live,
+            kept,
+            attached: false,
+        };
+        models.publish();
         Driver {
             session_id: session_ref_clone,
             base_tx,
@@ -1065,16 +1101,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             },
             cancels: cancel_rx,
             run_ids: RunIds::Sequence(0),
-            models: Models::Connected(Box::new(Connection {
-                model,
-                provider,
-                connector,
-                switches: model_rx,
-                listing: Listing::Due,
-                context_cap,
-                timeouts: params.timeouts,
-                policy: Arc::clone(&params.model_policy),
-            })),
+            models: Box::new(models),
             keeper: Keeper::Stored(Box::new(track)),
             context: Context::Fixed {
                 spec: Box::new(spec),
@@ -1108,6 +1135,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             answer_tx,
             canceller,
             model_tx,
+            context_cap: context_cap_tx,
             mode_tx,
             session_id: session_ref,
             permissions,
@@ -1115,6 +1143,8 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             spend,
             subagent_cancels,
             mailbox: handle_mailbox,
+            connection,
+            kept_model,
         },
         events,
     )
@@ -1131,13 +1161,26 @@ pub fn no_prompt_slots() -> PromptSlots {
 }
 
 /// A session a host runs for a frontend that still keeps part of it: the
-/// frontend renders and saves the transcript, picks the model and reads the
-/// mailbox, while the host queues, dispatches and cancels its runs. The
-/// TUI, until WP15 moves the rest onto the host.
+/// frontend renders and saves the transcript and reads the mailbox, while
+/// the host connects its models, queues, dispatches and cancels its runs.
+/// The TUI, until WP15 moves the rest onto the host.
 pub struct AttachedParams {
-    /// Published already. Runs take the model cell, the permissions, the MCP
-    /// session and the knobs off it.
-    pub seed: Arc<AgentSeed>,
+    pub session_id: SessionRef,
+    /// What the session starts on. It connects the model itself, and takes
+    /// a switch at the next run like every hosted session.
+    pub model: Model,
+    /// `None` for the providers the process registered.
+    pub connector: Option<Arc<dyn Connector>>,
+    pub context_cap: Option<u32>,
+    pub config: AgentConfig,
+    pub tool_output_lines: ToolOutputLines,
+    pub permissions: Arc<PermissionManager>,
+    pub mcp: Option<McpHandle>,
+    pub timeouts: Timeouts,
+    pub model_policy: Arc<ModelPolicy>,
+    /// What background work reads as the chat's thinking, fast and mode
+    /// until a run or a switch says otherwise.
+    pub chat: (RequestOptions, AgentMode),
     pub mailbox: SessionMailbox,
     /// Mirrored already, so the frontend reads the transcript before any run.
     pub history: History,
@@ -1152,9 +1195,6 @@ pub struct AttachedParams {
     pub answers: UnboundedReceiver<String>,
     pub host_prompt: HostPrompt,
     pub prompt_slots: PromptSlots,
-    /// A session respawned after a login runs on the new credentials from
-    /// its first request on, so it reloads them before it takes any input.
-    pub reload_auth: bool,
     /// The frontend's id of the session's first run. Once the session
     /// ended, its last word on `events` is a [`AgentEvent::StreamClosed`]
     /// under this id, which tells the frontend everything the session said
@@ -1182,11 +1222,12 @@ impl Drop for LastWord {
     }
 }
 
-/// The session runs on the frontend's mailbox, seed and stream, so it
-/// publishes nothing of its own, and every run is named by its input's id,
-/// which the host takes from the frontend. It takes no model or mode
-/// switch: the frontend picks through the seed's model cell, which runs
-/// follow mid-flight too, and keeps the mode itself.
+/// The session runs on the frontend's mailbox and stream, and every run is
+/// named by its input's id, which the host takes from the frontend. Its seed
+/// is published before this returns. It connects its own model before it
+/// takes any input, so a session the frontend respawns after a login runs
+/// on the new credentials. A model it cannot reach still brings it up, so
+/// the frontend keeps its tab: a notice and each run then say why.
 ///
 /// The session speaks on the frontend's stream, so its own [`SessionEvents`]
 /// carry only what the frontend hands back through the returned guard. They
@@ -1198,7 +1239,17 @@ pub fn spawn_attached(
     interrupts: Arc<dyn InterruptSource>,
 ) -> (InteractiveHandle, SessionEvents, EventStreamGuard) {
     let AttachedParams {
-        seed,
+        session_id,
+        model,
+        connector,
+        context_cap,
+        config,
+        tool_output_lines,
+        permissions,
+        mcp,
+        timeouts,
+        model_policy,
+        chat,
         mailbox,
         history,
         gauge,
@@ -1207,7 +1258,6 @@ pub fn spawn_attached(
         answers,
         host_prompt,
         prompt_slots,
-        reload_auth,
         runs_from,
         stop,
     } = params;
@@ -1220,37 +1270,85 @@ pub fn spawn_attached(
         },
     ) = input_channel();
     let (feed, session_events) = event_stream();
+    let (model_tx, switches) = unbounded_channel::<Model>();
+    let (context_cap_tx, context_caps) = watch::channel(context_cap);
+    let (live, connection) = watch::channel(None);
+    let (kept, kept_model) = watch::channel(model.spec());
     let subagent_cancels = Arc::new(CancelMap::new());
     let handle_cancels = Arc::clone(&subagent_cancels);
-    let session_id = seed.session_id.clone();
-    let permissions = Arc::clone(&seed.permissions);
+    let handle_session = session_id.clone();
+    let handle_permissions = Arc::clone(&permissions);
     let handle_mailbox = mailbox.clone();
+    let mcp = mcp.map(|handle| McpSession::new(handle, history.as_slice()));
+    // Out here and before the connect, so a mode, thinking or fast switch
+    // the host makes meanwhile reaches background work, and plan mode
+    // blocks writes from the start.
+    let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
+        model: model
+            .capped_context(context_cap)
+            .unwrap_or_else(|| model.clone()),
+        provider: Arc::from(provider::unconfigured(CONNECTING.into())),
+    }));
+    let seed = AgentSeed::new(
+        session_id.clone(),
+        Arc::clone(&slot),
+        config.clone(),
+        tool_output_lines,
+        Arc::clone(&permissions),
+        mcp.clone(),
+        timeouts,
+        Arc::clone(&model_policy),
+    );
+    let (opts, mode) = chat;
+    seed.set_chat_settings(opts, &mode);
+    let seed = mailbox.publish_seed(seed);
     // Built out here, so a task dropped before it ever ran says it too.
     let last_word = LastWord {
         events: events.clone(),
         run_id: runs_from,
     };
-    // Without MCP: the frontend's outlives every session it spawns.
+    // The MCP servers are the host's, and outlive every session it attaches.
     let task = tokio::spawn(async move {
         let _last_word = last_word;
-        if reload_auth {
-            let provider = Arc::clone(&seed.model_slot.load().provider);
-            if let Err(e) = provider.reload_auth().await {
-                warn!(error = %e, "failed to reload auth, continuing with existing credentials");
+        let mut model = model;
+        let provider = match connect(&mut model, timeouts, connector.as_deref()).await {
+            Ok(provider) => provider,
+            Err(e) => {
+                let reason = e.user_message();
+                let notice = AgentEvent::Notice {
+                    text: reason.clone(),
+                };
+                let _ = EventSender::new(events.clone(), runs_from).send(notice);
+                Arc::from(provider::unconfigured(reason))
             }
-        }
+        };
+        let models = Connection {
+            model,
+            provider,
+            connector,
+            switches,
+            listing: Listing::Due,
+            context_cap: context_caps,
+            timeouts,
+            policy: Arc::clone(&model_policy),
+            slot,
+            live,
+            kept,
+            attached: true,
+        };
+        models.publish();
         let mut context = LiveContext {
             vars: template::env_vars(),
             instructions: agent::Instructions::default(),
             slots: prompt_slots,
-            config: seed.config.clone(),
+            config: config.clone(),
             registry: Arc::clone(ToolRegistry::global_arc()),
-            mcp: seed.mcp.is_some(),
+            mcp: mcp.is_some(),
             host_prompt,
         };
         context.reload_instructions(Some(&*seed)).await;
         let track = Driver {
-            session_id: seed.session_id.clone(),
+            session_id,
             base_tx: EventSender::new(events, 0),
             inputs: Inputs {
                 host: input_rx,
@@ -1259,7 +1357,7 @@ pub fn spawn_attached(
             },
             cancels: cancel_rx,
             run_ids: RunIds::Inputs,
-            models: Models::Picked(Arc::clone(&seed.model_slot)),
+            models: Box::new(models),
             keeper: Keeper::Mirrored(Box::new(MirroredTranscript {
                 history,
                 gauge,
@@ -1267,17 +1365,17 @@ pub fn spawn_attached(
             })),
             context: Context::Live(Box::new(context)),
             mailbox,
-            mcp: seed.mcp.clone(),
+            mcp,
             answers: Arc::new(Mutex::new(answers)),
             reauth: true,
             interrupts: Some(interrupts),
             subagent_cancels: Some(subagent_cancels),
-            config: seed.config.clone(),
-            tool_output_lines: seed.tool_output_lines,
-            permissions: Arc::clone(&seed.permissions),
-            timeouts: seed.timeouts,
+            config,
+            tool_output_lines,
+            permissions,
+            timeouts,
             file_access: Arc::clone(&seed.file_access),
-            model_policy: Arc::clone(&seed.model_policy),
+            model_policy,
             registry: Arc::clone(ToolRegistry::global_arc()),
             local_tools: LocalTools::default(),
             seed: Some(seed),
@@ -1292,15 +1390,19 @@ pub fn spawn_attached(
             input_tx,
             answer_tx,
             canceller,
-            // Nobody reads them: the frontend switches through the seed.
-            model_tx: unbounded_channel().0,
+            model_tx,
+            context_cap: context_cap_tx,
+            // Nobody reads it: background work reads the mode off the seed,
+            // which `InteractiveHandle::switch_mode` sets.
             mode_tx: unbounded_channel().0,
-            session_id,
-            permissions,
+            session_id: handle_session,
+            permissions: handle_permissions,
             task: AbortOnDropHandle::new(task),
             spend: Arc::default(),
             subagent_cancels: handle_cancels,
             mailbox: handle_mailbox,
+            connection,
+            kept_model,
         },
         session_events,
         feed,
@@ -1329,50 +1431,30 @@ impl RunIds {
     }
 }
 
-/// Where each run gets its model and provider.
-enum Models {
-    /// The session connects the models a host switches to itself.
-    Connected(Box<Connection>),
-    /// A frontend's picker cell, already connected. Each run reads it as it
-    /// starts and follows a pick made mid-flight.
-    Picked(Arc<ArcSwap<ModelSlot>>),
-}
-
+/// Where each run gets its model and provider: the session connects the
+/// models a host switches to itself.
 struct Connection {
     model: Model,
     provider: Arc<dyn Provider>,
     connector: Option<Arc<dyn Connector>>,
     switches: UnboundedReceiver<Model>,
     listing: Listing,
-    /// The cap a TUI session stored holds wherever it is resumed.
-    context_cap: Option<u32>,
+    /// The cap a TUI session stored holds wherever it is resumed, and a
+    /// host changes it with the session's config.
+    context_cap: watch::Receiver<Option<u32>>,
     timeouts: Timeouts,
     policy: Arc<ModelPolicy>,
-}
-
-impl Models {
-    async fn for_run(
-        &mut self,
-        next: &Next,
-        cancel: &CancelToken,
-        event_tx: &EventSender,
-        seed: Option<&AgentSeed>,
-    ) -> Result<(Arc<dyn Provider>, Model), AgentError> {
-        match self {
-            Self::Connected(connection) => connection.for_run(next, cancel, event_tx, seed).await,
-            Self::Picked(cell) => {
-                let slot = cell.load();
-                Ok((Arc::clone(&slot.provider), slot.model.clone()))
-            }
-        }
-    }
-
-    fn picker(&self) -> Option<&Arc<ArcSwap<ModelSlot>>> {
-        match self {
-            Self::Connected(_) => None,
-            Self::Picked(cell) => Some(cell),
-        }
-    }
+    /// The model as capped now. Plugin work started off the seed runs on
+    /// it, and an attached run follows it between its turns.
+    slot: Arc<ArcSwap<ModelSlot>>,
+    /// The same, for a host that waits for the first connect.
+    live: watch::Sender<Option<Arc<ModelSlot>>>,
+    /// Set again after each failed switch, so the host takes back the model
+    /// it announced.
+    kept: watch::Sender<String>,
+    /// The frontend shares this process and its terminal: a switch reaches
+    /// a run at its next turn, and a warning is a notice, never stderr.
+    attached: bool,
 }
 
 impl Connection {
@@ -1381,48 +1463,121 @@ impl Connection {
         next: &Next,
         cancel: &CancelToken,
         event_tx: &EventSender,
-        seed: Option<&AgentSeed>,
     ) -> Result<(Arc<dyn Provider>, Model), AgentError> {
         // A failed switch is the answer to the run it was tried on, unless
         // that run carries on: then it is a notice. A plugin's compaction
         // answers nobody, so it leaves the switch to the host's next input.
+        // A switch to the model already running connects it again, which is
+        // how a login reaches a session that could not sign in before.
         if !matches!(next.origin(), RunOrigin::Requested)
             && let Some(mut new_model) = iter::from_fn(|| self.switches.try_recv().ok())
                 .last()
                 .filter(|candidate| self.policy.allows(&candidate.spec()))
-            && new_model.spec() != self.model.spec()
         {
             match connect(&mut new_model, self.timeouts, self.connector.as_deref()).await {
-                Ok(switched) => {
-                    self.provider = switched;
-                    self.model = new_model;
-                    self.listing = Listing::Due;
+                Ok(switched) => self.switch(new_model, switched),
+                Err(e) if !next.survives_failed_switch() => {
+                    self.kept.send_replace(self.model.spec());
+                    return Err(e);
                 }
-                Err(e) if !next.survives_failed_switch() => return Err(e),
-                Err(e) => {
-                    let _ = event_tx.send(AgentEvent::Notice {
-                        text: switch_failed_notice(&new_model, &self.model, &e),
-                    });
-                }
+                Err(e) => self.keep(&new_model, &e, event_tx),
             }
         }
         if matches!(self.listing, Listing::Due) {
-            self.listing = await_listing(&self.model, self.provider.as_ref(), cancel).await;
+            let attached = self.attached;
+            let warn_user = |warning: String| {
+                if attached {
+                    let _ = event_tx.send(AgentEvent::Notice { text: warning });
+                } else {
+                    eprintln!("warning: {warning}");
+                }
+            };
+            self.listing =
+                await_listing(&self.model, self.provider.as_ref(), cancel, warn_user).await;
         }
         // The host or another session can discover the provider long after
         // our own listing gave up, so every turn reads the registry again.
         provider::refresh_model(&mut self.model, self.provider.as_ref());
-        if let Some(capped) = self.model.capped_context(self.context_cap) {
-            self.model = capped;
+        Ok((Arc::clone(&self.provider), self.publish()))
+    }
+
+    fn switch(&mut self, model: Model, provider: Arc<dyn Provider>) {
+        self.provider = provider;
+        self.model = model;
+        self.listing = Listing::Due;
+    }
+
+    /// The session stays on its model, and says why.
+    fn keep(&self, wanted: &Model, error: &AgentError, event_tx: &EventSender) {
+        let _ = event_tx.send(AgentEvent::Notice {
+            text: switch_failed_notice(wanted, &self.model, error),
+        });
+        self.kept.send_replace(self.model.spec());
+    }
+
+    /// Capped on a copy, so lifting the cap brings the model's own window
+    /// back.
+    fn publish(&self) -> Model {
+        let model = self
+            .model
+            .capped_context(*self.context_cap.borrow())
+            .unwrap_or_else(|| self.model.clone());
+        let slot = Arc::new(ModelSlot {
+            model: model.clone(),
+            provider: Arc::clone(&self.provider),
+        });
+        self.slot.store(Arc::clone(&slot));
+        self.live.send_replace(Some(slot));
+        model
+    }
+
+    /// Drives `run`, connecting each model the host switches to meanwhile.
+    /// The run takes it at its next turn when it can, see
+    /// [`Agent::with_model_sync`], and the next run takes it in any case.
+    async fn during<T>(&mut self, run: impl Future<Output = T>, event_tx: &EventSender) -> T {
+        let mut run = pin!(run);
+        let mut connecting = None;
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut run => return done,
+                (model, connected) = until_connected(&mut connecting) => {
+                    connecting = None;
+                    match connected {
+                        Ok(provider) => {
+                            self.switch(model, provider);
+                            provider::refresh_model(&mut self.model, self.provider.as_ref());
+                            self.publish();
+                        }
+                        Err(e) => self.keep(&model, &e, event_tx),
+                    }
+                }
+                Some(model) = self.switches.recv(), if connecting.is_none() => {
+                    if self.policy.allows(&model.spec()) {
+                        connecting = Some(self.connecting(model));
+                    }
+                }
+            }
         }
-        // Plugin work started off the seed must run on this turn's model.
-        if let Some(seed) = seed {
-            seed.model_slot.store(Arc::new(ModelSlot {
-                model: self.model.clone(),
-                provider: Arc::clone(&self.provider),
-            }));
-        }
-        Ok((Arc::clone(&self.provider), self.model.clone()))
+    }
+
+    fn connecting(&self, mut model: Model) -> BoxFuture<'static, Connected> {
+        let connector = self.connector.clone();
+        let timeouts = self.timeouts;
+        Box::pin(async move {
+            let connected = connect(&mut model, timeouts, connector.as_deref()).await;
+            (model, connected)
+        })
+    }
+}
+
+/// A model and whether its provider connected.
+type Connected = (Model, Result<Arc<dyn Provider>, AgentError>);
+
+async fn until_connected(connecting: &mut Option<BoxFuture<'static, Connected>>) -> Connected {
+    match connecting {
+        Some(connecting) => connecting.await,
+        None => future::pending().await,
     }
 }
 
@@ -1461,6 +1616,13 @@ impl Keeper {
                 transcript.workflow = input.workflow;
                 transcript.turn()
             }
+        }
+    }
+
+    /// A mirrored transcript's frontend saves the cap itself.
+    fn cap_context(&mut self, cap: Option<u32>) {
+        if let Self::Stored(track) = self {
+            track.cap_context(cap);
         }
     }
 
@@ -1628,7 +1790,7 @@ struct Driver {
     inputs: Inputs,
     cancels: watch::Receiver<InputId>,
     run_ids: RunIds,
-    models: Models,
+    models: Box<Connection>,
     keeper: Keeper,
     context: Context,
     /// Held for the session's life, see [`publish_seed`].
@@ -1689,14 +1851,12 @@ impl Driver {
         let (context, slots) = self.context.current(self.seed.as_deref()).await;
         // After the awaits above: a pick can land while the run starts up,
         // and the frame and the request both name the model current now.
-        let picked = self
-            .models
-            .for_run(&next, cancel, &event_tx, self.seed.as_deref())
-            .await;
+        let picked = self.models.for_run(&next, cancel, &event_tx).await;
         let (provider, model) = match picked {
             Ok(picked) => picked,
             Err(e) => return (Err(e), RunTotals::default()),
         };
+        self.keeper.cap_context(*self.models.context_cap.borrow());
         let (mut input, key) = match next.into_work() {
             Work::Compact(trigger, workflow) => {
                 return compact_session(
@@ -1739,6 +1899,7 @@ impl Driver {
         let mut turn = self.keeper.turn(model.spec(), &input);
         let ledger = turn.ledger();
         let instructions = self.context.instructions();
+        let notices = event_tx.clone();
         let mut agent = Agent::new(
             AgentParams {
                 provider: Arc::clone(&provider),
@@ -1771,8 +1932,8 @@ impl Driver {
         if let Some(interrupts) = &self.interrupts {
             agent = agent.with_interrupt_source(Arc::clone(interrupts));
         }
-        if let Some(picker) = self.models.picker() {
-            agent = agent.with_model_sync(Arc::clone(picker));
+        if self.models.attached {
+            agent = agent.with_model_sync(Arc::clone(&self.models.slot));
         }
 
         let preamble = match &input.prompt {
@@ -1782,7 +1943,11 @@ impl Driver {
         let result = match preamble {
             Ok(preamble) => {
                 input.preamble.extend(preamble);
-                agent.run(input).await
+                if self.models.attached {
+                    self.models.during(agent.run(input), &notices).await
+                } else {
+                    agent.run(input).await
+                }
             }
             Err(e) => Err(e),
         };
@@ -2129,7 +2294,13 @@ mod tests {
     #[tokio::test]
     async fn an_answered_listing_is_no_longer_due(listing: fn() -> Listed) {
         let model = Model::from_spec(&format!("{LISTED_PROVIDER}/{LISTED_MODEL}")).unwrap();
-        let answer = await_listing(&model, &ListingProvider(listing), &CancelToken::none()).await;
+        let answer = await_listing(
+            &model,
+            &ListingProvider(listing),
+            &CancelToken::none(),
+            drop,
+        )
+        .await;
         assert!(matches!(answer, Listing::Answered));
     }
 
@@ -2138,7 +2309,7 @@ mod tests {
         let (trigger, cancel) = CancelToken::new();
         let model = Model::from_spec(&format!("{NEVER_LISTED_PROVIDER}/{UNLISTED_MODEL}")).unwrap();
         let provider = ListingProvider(hangs);
-        let mut waiting = pin!(await_listing(&model, &provider, &cancel));
+        let mut waiting = pin!(await_listing(&model, &provider, &cancel, drop));
         assert!(waiting.as_mut().now_or_never().is_none(), "{LISTING_WAITS}");
         trigger.cancel();
         assert!(matches!(waiting.await, Listing::Due));

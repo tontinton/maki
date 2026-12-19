@@ -32,8 +32,9 @@ pub(crate) struct SessionState {
     /// This session's context window cap. `None` means the model's own
     /// window applies.
     pub context_window: Option<u32>,
-    /// The model's own window, under any cap.
-    catalog_context_window: u32,
+    /// The model as the catalog has it, under any cap, which the host
+    /// connects and caps itself.
+    catalog_model: Model,
     pub mode: Mode,
     pub plan: PlanState,
     pub warnings: Vec<String>,
@@ -80,7 +81,7 @@ impl SessionState {
     pub fn from_session(open: OpenSession, model: &Model, storage: &StateDir) -> Self {
         let OpenSession { mut session, claim } = open;
         session.set_model(model.spec());
-        let catalog_context_window = model.context_window;
+        let catalog_model = model.clone();
         let context_window = session.meta.context_window;
         let model = model
             .capped_context(context_window)
@@ -142,7 +143,7 @@ impl SessionState {
             claim,
             model,
             context_window,
-            catalog_context_window,
+            catalog_model,
             token_usage,
             cost,
             subsidised_list_cost,
@@ -169,7 +170,11 @@ impl SessionState {
 
     /// The model's own window, before any session cap.
     pub fn catalog_context_window(&self) -> u32 {
-        self.catalog_context_window
+        self.catalog_model.context_window
+    }
+
+    pub fn catalog_model(&self) -> &Model {
+        &self.catalog_model
     }
 
     pub fn set_fast(&mut self, fast: bool) {
@@ -189,7 +194,7 @@ impl SessionState {
             self.pending_fast,
         ) = clamp(self.thinking_intent(), self.fast_intent(), model);
         self.session_mut().set_model(model.spec());
-        self.catalog_context_window = model.context_window;
+        self.catalog_model = model.clone();
         self.model = model
             .capped_context(self.context_window)
             .unwrap_or_else(|| model.clone());

@@ -36,9 +36,10 @@ maki.provider.register({
     },
   },
 
-  -- `purpose` is "resolve" before the first request, "reload" after a login
-  -- in another process changed the store, and "refresh" after a 401. An Acme
-  -- token is single use, so a refresh mints and stores the next one here.
+  -- `purpose` is "resolve" before the first request, and "refresh" after a
+  -- 401, or "reload" instead when another maki process rotated the stored
+  -- token. An Acme token is single use, so a refresh mints and stores the
+  -- next one here.
   auth = function(ctx, purpose)
     if purpose ~= REFRESH then
       return bearer(stored_token(ctx.slug))

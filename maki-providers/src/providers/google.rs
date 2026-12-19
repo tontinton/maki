@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::TryStreamExt;
-use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
 use reqwest::{Client, Request, RequestBuilder};
 use serde::Deserialize;
@@ -122,8 +121,6 @@ pub struct Google {
     auth: Arc<Mutex<ResolvedAuth>>,
     key_pool: Option<KeyPool>,
     stream_timeout: Duration,
-    /// Env / `providers.toml` / inventory default, resolved once at construction.
-    resolved_base_url: Option<String>,
     /// Where a codec caller sends requests when its auth carries no origin.
     /// Kept out of the auth cell, because an origin there outranks the user's.
     fallback_base_url: Option<String>,
@@ -132,14 +129,12 @@ pub struct Google {
 impl Google {
     pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
         let pool = KeyPool::resolve(SLUG, ENV_VAR)?;
-        let resolved_base_url = resolve_google_base_url();
-        let resolved = resolve_auth_from_key(pool.current(), resolved_base_url.clone())?;
+        let resolved = resolve_auth_from_key(pool.current(), resolve_google_base_url())?;
         Ok(Self {
             client: http_client(timeouts),
             auth: Arc::new(Mutex::new(resolved)),
             key_pool: Some(pool),
             stream_timeout: timeouts.stream,
-            resolved_base_url,
             fallback_base_url: None,
         })
     }
@@ -148,13 +143,11 @@ impl Google {
         auth: Arc<Mutex<super::ResolvedAuth>>,
         timeouts: super::Timeouts,
     ) -> Self {
-        let resolved_base_url = auth.lock().unwrap().base_url.clone();
         Self {
             client: http_client(timeouts),
             auth,
             key_pool: None,
             stream_timeout: timeouts.stream,
-            resolved_base_url,
             fallback_base_url: None,
         }
     }
@@ -293,20 +286,6 @@ impl Provider for Google {
                 .collect();
             infos.sort_by(|a, b| a.id.cmp(&b.id));
             Ok(infos)
-        })
-    }
-
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async {
-            // Credentials handed in through `with_auth` belong to the caller,
-            // and our vendor key must never follow them to a third-party origin.
-            if self.key_pool.is_none() {
-                return Ok(());
-            }
-            let pool = blocking(|| KeyPool::resolve(SLUG, ENV_VAR)).await?;
-            *self.auth.lock().unwrap() =
-                resolve_auth_from_key(pool.current(), self.resolved_base_url.clone())?;
-            Ok(())
         })
     }
 

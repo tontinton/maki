@@ -835,6 +835,11 @@ impl AgentSeed {
         *lock(&self.chat_settings) = (opts, mode.plan_path().is_some());
     }
 
+    /// A thinking or fast switch leaves the mode as the last switch set it.
+    pub fn set_chat_opts(&self, opts: RequestOptions) {
+        lock(&self.chat_settings).0 = opts;
+    }
+
     pub fn chat_opts(&self) -> RequestOptions {
         lock(&self.chat_settings).0
     }

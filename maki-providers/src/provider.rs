@@ -73,10 +73,6 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async { Ok(()) })
-    }
-
     /// The keys this provider rotates through, and where the current one lives.
     /// `None` is one fixed credential that never changes. This is the only hook
     /// for rotation: both the count and the swap come off it, so they can never
@@ -151,19 +147,15 @@ pub fn adjust_model(model: &mut Model, timeouts: Timeouts) -> Result<(), AgentEr
     Ok(())
 }
 
-pub fn from_model_fallback(model: &mut Model, timeouts: Timeouts) -> Box<dyn Provider> {
-    match from_model(model, timeouts) {
-        Ok(provider) => provider,
-        Err(e) => {
-            warn!(error = %e, "provider creation failed, using unconfigured provider");
-            Box::new(UnconfiguredProvider)
-        }
-    }
+/// Stands in for a provider that could not be built, so a session still
+/// comes up and each of its requests fails with `reason`.
+pub fn unconfigured(reason: String) -> Box<dyn Provider> {
+    Box::new(UnconfiguredProvider { reason })
 }
 
-struct UnconfiguredProvider;
-
-const NOT_CONFIGURED: &str = "no provider configured: run /login or `maki auth login`";
+struct UnconfiguredProvider {
+    reason: String,
+}
 
 impl Provider for UnconfiguredProvider {
     fn stream_message<'a>(
@@ -178,7 +170,7 @@ impl Provider for UnconfiguredProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async {
             Err(AgentError::Config {
-                message: NOT_CONFIGURED.to_string(),
+                message: self.reason.clone(),
             })
         })
     }
@@ -186,7 +178,7 @@ impl Provider for UnconfiguredProvider {
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async {
             Err(AgentError::Config {
-                message: NOT_CONFIGURED.to_string(),
+                message: self.reason.clone(),
             })
         })
     }

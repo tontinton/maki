@@ -2,7 +2,7 @@
 //! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
 //! `run_id` invalidates in-flight agent events. It bumps in exactly three
 //! places, one per transition: `start_run`, `handle_cancel`, and
-//! `AgentHandles::respawn`. Everything else only reads it.
+//! `AgentHandles::reopen`. Everything else only reads it.
 
 mod agent_events;
 mod btw;
@@ -36,7 +36,7 @@ use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
 use crate::clipboard::ClipboardState;
 use crate::components::alert_modal::AlertModal;
-use crate::components::btw_modal::BtwModal;
+use crate::components::btw_modal::{BtwEvent, BtwModal};
 use crate::components::command::{CommandAction, CommandPalette, PluginAccess, SUBMITS_PROMPT};
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
@@ -79,6 +79,7 @@ use maki_lua::{
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
+use maki_protocol::BtwId;
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
 use maki_storage::StateDir;
@@ -614,10 +615,8 @@ pub struct App {
     /// was shown, so `/trust` must not cover it and the next start asks.
     pub(crate) trust: TrustState,
     pub(crate) usage_slot: Arc<ArcSwapOption<Vec<ProviderQuota>>>,
-    /// The model picked for this tab while its provider is still building.
-    /// Until it lands a run starts on the old one, so the status bar shows
-    /// both.
-    pub(crate) picking: Option<String>,
+    /// The side question the modal shows, and where its answer goes.
+    pub(crate) btw: Option<(BtwId, UnboundedSender<BtwEvent>)>,
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
@@ -761,7 +760,7 @@ impl App {
             storage,
             trust: TrustState::Inert,
             usage_slot: Arc::new(ArcSwapOption::empty()),
-            picking: None,
+            btw: None,
             shared_history: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],

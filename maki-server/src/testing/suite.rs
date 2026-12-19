@@ -15,9 +15,9 @@ use futures::{FutureExt, StreamExt};
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode,
-    CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange, Cursor,
-    CursorSide, DoneReason, DropReason, EndReason, EventStream, ExcludedTools, ListFilter,
+    ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode, BtwId,
+    BtwUpdate, CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
+    Cursor, CursorSide, DoneReason, DropReason, EndReason, EventStream, ExcludedTools, ListFilter,
     LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin, PermissionAnswer,
     PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode, ResumePoint,
     RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
@@ -126,6 +126,12 @@ const MCP_DROPPED: &str = "an MCP server the host would not run is refused at op
 const NOT_ADVERTISED: &str = "the host advertises what it runs";
 const NOT_LIVE: &str = "the output arrived while the call ran";
 const TRANSCRIPT_DIVERGED: &str = "the folded transcript differs from the stored history";
+const CAP_LOST: &str = "a resume keeps the context window the session was capped to";
+const BTW_ID: &str = "btw-1";
+const BTW_QUESTION: &str = "what did the last turn change";
+const BTW_NOT_OURS: &str = "a side question's updates name who asked it";
+const BTW_NOT_ENDED: &str = "a cancel is the last word of the side question it stops";
+const CONTEXT_CAP: u32 = 50_000;
 /// Any window: the scripted plugin only closes it.
 const WINDOW: WinId = WinId(0);
 /// Long on the scripted model's clock, which the paused runtime skips.
@@ -177,6 +183,9 @@ pub enum Case {
     RemoveNeverCutsTheRun,
     LiveOutputStreamsWhileQuiet,
     RetryAndCancelKeepTheTranscript,
+    ConfigChangesApply,
+    BtwRunsBesideTheSession,
+    McpToggleNeedsServers,
 }
 
 /// Runs a test once per [`Case`], which the caller has in scope, so a case
@@ -225,6 +234,9 @@ macro_rules! every_case {
         #[test_case::test_case(Case::RemoveNeverCutsTheRun ; "remove_never_cuts_the_run")]
         #[test_case::test_case(Case::LiveOutputStreamsWhileQuiet ; "live_output_streams_while_quiet")]
         #[test_case::test_case(Case::RetryAndCancelKeepTheTranscript ; "retry_and_cancel_keep_the_transcript")]
+        #[test_case::test_case(Case::ConfigChangesApply ; "config_changes_apply")]
+        #[test_case::test_case(Case::BtwRunsBesideTheSession ; "btw_runs_beside_the_session")]
+        #[test_case::test_case(Case::McpToggleNeedsServers ; "mcp_toggle_needs_servers")]
         $(#[$attr])*
         async fn $name($case: Case) $body
     };
@@ -252,8 +264,12 @@ impl Case {
             | Self::ModelPolicyIsEnforced
             | Self::UiGoesToItsAudience
             | Self::PluginListsSurviveAReconnect
-            | Self::McpServersAreCheckedAtOpen => Vec::new(),
-            Self::IdsSurviveAReopen | Self::ForkCutsWhereAsked => vec![Turn::Text(REPLY)],
+            | Self::McpServersAreCheckedAtOpen
+            | Self::McpToggleNeedsServers => Vec::new(),
+            Self::BtwRunsBesideTheSession => vec![Turn::Stall(THINKING), Turn::Text(REPLY)],
+            Self::IdsSurviveAReopen | Self::ForkCutsWhereAsked | Self::ConfigChangesApply => {
+                vec![Turn::Text(REPLY)]
+            }
             Self::CancelToolStopsOneCall => held_then_reply(false).into(),
             Self::CancelSubagentStopsIt => held_then_reply(true).into(),
             Self::QueuedPromptSteersTheRun
@@ -366,6 +382,9 @@ impl Case {
             Self::RetryAndCancelKeepTheTranscript => {
                 retry_and_cancel_keep_the_transcript(api, cwd).await;
             }
+            Self::ConfigChangesApply => config_changes_apply(api, cwd).await,
+            Self::BtwRunsBesideTheSession => btw_runs_beside_the_session(api, cwd).await,
+            Self::McpToggleNeedsServers => mcp_toggle_needs_servers(api, cwd).await,
         }
     }
 }
@@ -1495,6 +1514,140 @@ async fn start_config_applies(api: &dyn SessionApi, cwd: &Path) {
     );
 
     api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// Thinking, fast, workflow and the context window each land in the
+/// session's config, and a resume keeps the window it was capped to.
+async fn config_changes_apply(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    let changes = [
+        ConfigChange::Thinking {
+            thinking: Some(THINKING_SETTING.into()),
+        },
+        ConfigChange::Fast { on: true },
+        ConfigChange::Workflow { on: true },
+        ConfigChange::ContextWindow {
+            tokens: Some(CONTEXT_CAP),
+        },
+    ];
+    for (name, change) in [FIRST, SECOND, THIRD, FOURTH].into_iter().zip(changes) {
+        let configure = Command::Config { change };
+        api.send(&watch.id, key(name), configure)
+            .await
+            .expect(SEND_FAILED);
+    }
+    let config = watch
+        .find(|event| match &event.event {
+            SessionEvent::Config { config } if config.context_window.is_some() => {
+                Some(config.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(config.thinking.as_deref(), Some(THINKING_SETTING));
+    assert!(config.fast && config.workflow, "{config:?}");
+    assert_eq!(config.context_window, Some(CONTEXT_CAP));
+
+    api.send(&watch.id, key(FIFTH), prompt())
+        .await
+        .expect(SEND_FAILED);
+    watch.run_ended().await;
+    api.close(session.clone()).await.expect(CLOSE_FAILED);
+    let resume = OpenSession::Resume {
+        id: session,
+        cwd: None,
+        policy: policy(),
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    };
+    let info = api.open(resume).await.expect(OPEN_FAILED);
+    let back = Watch::attach(api, &info.id, interactive()).await;
+    let config = back.view.config.clone().expect(NO_CONFIG);
+    assert_eq!(config.context_window, Some(CONTEXT_CAP), "{CAP_LOST}");
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// A side question streams its answer under its id and names who asked.
+/// The same id is refused while that question runs, and a cancel is the
+/// last word of the question it stops, whatever it had on its way.
+async fn btw_runs_beside_the_session(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    let id = BtwId(BTW_ID.into());
+    let ask = || Command::Btw {
+        id: id.clone(),
+        question: BTW_QUESTION.into(),
+    };
+    api.send(&watch.id, key(FIRST), ask())
+        .await
+        .expect(SEND_FAILED);
+    let asker = watch
+        .find(|event| match &event.event {
+            SessionEvent::Btw {
+                update: BtwUpdate::Chunk { .. },
+                ..
+            } => Some(event.by.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(asker.as_ref(), Some(&watch.id), "{BTW_NOT_OURS}");
+
+    let again = api.send(&watch.id, key(SECOND), ask()).await;
+    assert!(
+        rejected_with(&again, &RejectCode::InvalidValue),
+        "{again:?}"
+    );
+
+    let cancel = Command::Cancel {
+        target: CancelTarget::Btw { id: id.clone() },
+    };
+    api.send(&watch.id, key(THIRD), cancel)
+        .await
+        .expect(SEND_FAILED);
+    api.send(&watch.id, key(FOURTH), prompt())
+        .await
+        .expect(SEND_FAILED);
+    watch.run_ended().await;
+
+    let updates: Vec<&BtwUpdate> = watch
+        .seen
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::Btw { id: of, update } if *of == id => Some(update),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(updates.first(), Some(BtwUpdate::Asked { .. })),
+        "{updates:?}"
+    );
+    assert!(
+        matches!(updates.last(), Some(BtwUpdate::Failed { .. })),
+        "{BTW_NOT_ENDED}: {updates:?}"
+    );
+    let ended = updates
+        .iter()
+        .filter(|update| matches!(update, BtwUpdate::Done | BtwUpdate::Failed { .. }))
+        .count();
+    assert_eq!(ended, 1, "{BTW_NOT_ENDED}: {updates:?}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// A session that runs no MCP servers has none to switch.
+async fn mcp_toggle_needs_servers(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let watch = Watch::attach(api, &session, interactive()).await;
+    let toggle = Command::McpToggle {
+        server: MCP_NAME.into(),
+        enabled: false,
+    };
+    let refused = api.send(&watch.id, key(FIRST), toggle).await;
+    assert_eq!(refused, Err(unsupported(feature::MCP_TOGGLE)));
+
+    api.close(session).await.expect(CLOSE_FAILED);
 }
 
 /// Like `maki -r X` from another folder: the session runs where the client

@@ -851,8 +851,10 @@ fn usage_value(usage: &maki_providers::ProviderUsage) -> Result<Value, String> {
 ///   `auth` (function) `function(ctx, purpose)` returning
 ///            `{ base_url = ..., headers = { ... } }`. `purpose` is
 ///            `"resolve"` before the first request, `"refresh"` after a 401
-///            on the newest credentials, or `"reload"` to re-read stored
-///            credentials after a login or another maki process changed them.
+///            on the newest credentials, or `"reload"` in place of
+///            `"refresh"` when another maki process rotated the stored
+///            credentials. A login reconnects the provider, which runs
+///            `"resolve"` again.
 ///            Spend a refresh token only on `"refresh"`. Failing with a 400
 ///            or 401 asks the user to log in again.
 ///            Omitting `base_url` keeps the current one. A returned header

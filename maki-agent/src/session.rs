@@ -289,6 +289,14 @@ impl SessionTrack {
         self.turn_as_before(model_spec)
     }
 
+    /// The cap a host put on the model's window, saved with the next turn
+    /// so a resume keeps it.
+    pub fn cap_context(&mut self, cap: Option<u32>) {
+        if self.store.session.meta.context_window != cap {
+            Arc::make_mut(&mut self.store.session).meta.context_window = cap;
+        }
+    }
+
     /// A [`Self::turn`] with no input, like a `/compact`, so the settings
     /// stay what the last turn ran under.
     pub fn turn_as_before(&mut self, model_spec: String) -> SessionTurn<'_> {

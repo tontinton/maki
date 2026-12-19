@@ -7,36 +7,38 @@
 //! drops keeps its subscription for [`HostSettings::rebind_grace`].
 
 mod acks;
+mod attached;
 mod driver;
 mod log;
 mod tap;
 mod ui;
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use maki_agent::headless::{AttachedParams, Connector, SessionSetup, batch_key};
+use maki_agent::headless::{Connector, SessionSetup, batch_key};
 use maki_agent::session::{Resumed, StoredSession};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{
-    AgentInput, AgentMode, CompactTrigger, EventStreamGuard, InputId, McpSnapshotReader,
-    SessionDefaults, SessionEndReason,
+    AgentInput, AgentMode, CompactTrigger, InputId, SessionDefaults, SessionEndReason,
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, EndReason,
     HostInfo, ListFilter, LiveState, LoginFlow, LoginRequest, LoginSite, McpServerConfig, Mode,
-    OpenSession, Policy, ProjectAnswers, QuestionMode, QueueItemId, RejectCode, ResumePoint,
-    SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiRequest, feature,
+    OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi, SessionId,
+    SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber,
+    Subscription, SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{
-    LOG_FORMAT_VERSION, Message, TokenUsage as ProviderTokenUsage, settle_session,
+    LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig, TokenUsage as ProviderTokenUsage,
+    settle_session,
 };
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
@@ -47,6 +49,7 @@ use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel}
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task;
 
+pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 use self::driver::{Carried, Driver, Opening, PendingCost};
 pub use self::tap::duplicate;
 use self::ui::CallHold;
@@ -69,6 +72,13 @@ const FEATURES: &[&str] = &[
     feature::CONFIG_MODEL,
     feature::CONFIG_MODE,
     feature::CONFIG_YOLO,
+    feature::CONFIG_THINKING,
+    feature::CONFIG_FAST,
+    feature::CONFIG_WORKFLOW,
+    feature::CONFIG_CONTEXT_WINDOW,
+    feature::BTW,
+    feature::CANCEL_BTW,
+    feature::MCP_TOGGLE,
     feature::SEVERAL_SUBSCRIBERS,
     feature::ATTEND,
     feature::CANCEL_TOOL,
@@ -105,6 +115,7 @@ const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
 const DEFAULT_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 /// What a host that only takes attached sessions refuses.
 const OPEN_FEATURE: &str = "open";
+const NOT_ALLOWED: &str = "the model policy does not allow it";
 
 /// Builds what a session runs on: model, tools, config, MCP and the rest of
 /// the process's stack. The host applies the client's `StartConfig` over
@@ -166,7 +177,7 @@ impl HostParams {
     }
 
     /// For a host its frontend only attaches sessions to, see
-    /// [`LocalHost::attach`]: it opens none itself.
+    /// [`AttachingHost::attach`]: it opens none itself.
     pub fn attached(storage: StateDir) -> Self {
         Self::new(Arc::new(AttachOnly), storage)
     }
@@ -185,31 +196,6 @@ impl SessionFactory for AttachOnly {
     }
 }
 
-/// A session its frontend runs in process and still keeps in part, see
-/// [`AttachedParams`]: what the tab holds after a load, a rewind or a
-/// respawn, under the claim the tab holds.
-pub struct AttachRequest {
-    pub params: AttachedParams,
-    pub cwd: PathBuf,
-    /// The transcript `params.history` starts from, which the session's
-    /// first subscriber gets as its prefix.
-    pub history: Vec<Message>,
-    pub title: Option<String>,
-    pub subscriber: Subscriber,
-}
-
-/// The frontend's hold on a session it attached. It is the session's first
-/// subscriber, so `events` misses nothing.
-pub struct Attached {
-    pub session: LocalSession,
-    pub events: Subscription,
-    /// Where the frontend hands the host a copy of every event the session
-    /// speaks on the frontend's stream, see [`duplicate`]. Dropping it ends
-    /// the session's events, so the frontend drops it once the session's
-    /// last word came through, see [`AttachedParams::runs_from`].
-    pub feed: EventStreamGuard,
-}
-
 /// Commands from the in-process frontend, which may carry the input it
 /// built itself beside what a [`Command`] says.
 pub struct LocalSession {
@@ -221,6 +207,9 @@ pub struct LocalSession {
     /// The session's, so a prompt posted mid-run joins the run's next turn
     /// before the host hears of it.
     steering: Arc<Steering>,
+    /// Checks a model switch as it is posted, so the switch keeps its place
+    /// among the commands.
+    model_policy: Arc<ModelPolicy>,
 }
 
 /// The input an in-process frontend built for an item it queues, as the
@@ -261,6 +250,15 @@ impl LocalSession {
         local: Option<LocalWork>,
     ) -> impl Future<Output = Result<CommandAck, ApiError>> + Send + 'static {
         let (reply, answer) = oneshot::channel();
+        let (model, refused) = match &command {
+            Command::Config {
+                change: ConfigChange::Model { model },
+            } => match model_now(model, &self.model_policy) {
+                Ok(model) => (Some(model), None),
+                Err(refused) => (None, Some(refused)),
+            },
+            _ => (None, None),
+        };
         let by = self.subscription().clone();
         let item = QueueItemId(key.0.clone());
         let queues = matches!(
@@ -277,12 +275,14 @@ impl LocalSession {
             by,
             key,
             command,
-            model: None,
+            model,
             local: local.map(Box::new),
             posted,
             reply,
         };
-        let sent = if queues {
+        let sent = if refused.is_some() {
+            false
+        } else if queues {
             self.steering.post(item, prompt, |posted| {
                 self.requests.send(request(posted)).is_ok()
             })
@@ -291,6 +291,9 @@ impl LocalSession {
         };
         let session = self.info.id.clone();
         async move {
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             if !sent {
                 return Err(ended(&session));
             }
@@ -781,6 +784,7 @@ impl LocalHost {
             .map(|stored| PathBuf::from(&stored.cwd))
             .filter(|recorded| recorded.is_absolute());
         let restored = stored.map(Restored::of);
+        let context_cap = stored.and_then(|stored| stored.meta.context_window);
         let history = resumed.history.clone();
         let mut setup = self
             .params
@@ -834,6 +838,7 @@ impl LocalHost {
             history,
             title,
             context_window: setup.model.context_window,
+            context_cap,
             carried,
             project_answers,
             settings: self.params.settings.clone(),
@@ -876,80 +881,6 @@ impl LocalHost {
         self.registry.sessions().insert(session, hosted);
         tokio::spawn(Driver::new(opening, runtime, events, raised, inbox, registration).run());
         Ok(info)
-    }
-
-    /// Hosts a session its frontend runs in process, on what the frontend
-    /// built: its model cell, history mirror, mailbox and stream. The host
-    /// queues, batches, steers, dispatches and cancels its runs and routes
-    /// its asks. Under an id already live here, the new session takes the
-    /// id over, as a frontend respawning under it ends the old one.
-    pub fn attach(&self, request: AttachRequest) -> Attached {
-        let AttachRequest {
-            params,
-            cwd,
-            history,
-            title,
-            subscriber,
-        } = request;
-        let session = SessionId(params.seed.session_id.to_string());
-        let model = params.seed.model_slot.load().model.clone();
-        let model_policy = Arc::clone(&params.seed.model_policy);
-        let project_answers = if params.seed.permissions.project_is_trusted() {
-            ProjectAnswers::Saved
-        } else {
-            ProjectAnswers::SessionOnly
-        };
-        let (runtime, events, feed) = SessionRuntime::attach(params);
-        let steering = runtime.steering();
-        let opening = Opening {
-            session: session.clone(),
-            cwd: cwd.clone(),
-            model: model.spec(),
-            mode: Mode::Build,
-            defaults: SessionDefaults::default(),
-            commands: SessionCommands::new(Arc::from([]), McpSnapshotReader::empty()),
-            mcp: None,
-            storage: self.params.storage.clone(),
-            history,
-            title,
-            context_window: model.context_window,
-            carried: None,
-            project_answers,
-            settings: self.params.settings.clone(),
-            lua: None,
-            plugin_ui: None,
-            inputs_name_runs: true,
-        };
-        // Its frontend answers questions on its own until asks are commands.
-        let (_, raised) = unbounded_channel();
-        let (requests, inbox) = unbounded_channel();
-        let registration = Registration {
-            registry: Arc::downgrade(&self.registry),
-            requests: requests.downgrade(),
-        };
-        let hosted = Hosted {
-            cwd,
-            history_cwd: None,
-            requests: requests.clone(),
-            model_policy,
-            sends: Arc::default(),
-        };
-        let info = self.session_info(session.clone(), &hosted);
-        self.registry.sessions().insert(session, hosted);
-        let mut driver = Driver::new(opening, runtime, events, raised, inbox, registration);
-        let subscription = driver.subscribe(subscriber.clone(), None, None);
-        tokio::spawn(driver.run());
-        Attached {
-            session: LocalSession {
-                info,
-                subscriber,
-                subscription: Mutex::new(subscription.id.clone()),
-                requests,
-                steering,
-            },
-            events: subscription,
-            feed,
-        }
     }
 }
 
@@ -1305,6 +1236,30 @@ async fn resolve_model(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiErr
     Model::from_spec_with_policy(spec, policy)
         .await
         .map_err(|e| rejected(RejectCode::UnknownModel, &format!("{spec}: {e}")))
+}
+
+/// Like [`resolve_model`] without warming the catalog, for a switch that
+/// must not wait behind it: an in-process frontend only offers what its
+/// catalog lists.
+fn model_now(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiError> {
+    let refused =
+        |reason: &dyn Display| rejected(RejectCode::UnknownModel, &format!("{spec}: {reason}"));
+    if !policy.allows(spec) {
+        return Err(refused(&NOT_ALLOWED));
+    }
+    Model::from_spec(spec).map_err(|e| refused(&e))
+}
+
+/// What background work thinks with, from the session's settings.
+fn chat_options(defaults: &SessionDefaults) -> RequestOptions {
+    RequestOptions {
+        thinking: defaults
+            .thinking
+            .map(ThinkingConfig::from)
+            .unwrap_or_default(),
+        fast: defaults.fast,
+        ..RequestOptions::default()
+    }
 }
 
 fn parse_thinking(setting: &str) -> Result<StoredThinking, ApiError> {

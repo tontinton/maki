@@ -12,25 +12,27 @@ use std::slice;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use maki_agent::agent::live_snapshot;
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, CompactTrigger, Envelope, InputId, InputSource, RunLedger,
-    RunTotals, SessionDefaults, SessionEndReason, SubagentInfo,
+    AgentEvent, AgentInput, AgentMode, CompactTrigger, Envelope, InputId, InputSource, McpCommand,
+    RunLedger, RunTotals, SessionDefaults, SessionEndReason, SubagentInfo,
 };
 use maki_protocol::{
-    ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, CancelTarget, ClientKind, Command,
-    CommandAck, CommandInfo, CommandKey, CommittedMessage, ConfigChange, DropReason, EndReason,
-    ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
-    QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig,
-    SessionEvent, SessionId, SessionTotals, SteerKind, Subscriber, Subscription, SubscriptionId,
-    ToolCallId, ToolInfo, feature,
+    ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, BtwId, BtwUpdate, CancelTarget,
+    ClientKind, Command, CommandAck, CommandInfo, CommandKey, CommittedMessage, ConfigChange,
+    DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers,
+    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
+    SessionConfig, SessionEvent, SessionId, SessionTotals, SteerKind, Subscriber, Subscription,
+    SubscriptionId, ToolCallId, ToolInfo, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
 use maki_storage::{StateDir, paths};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{oneshot, watch};
+use tokio::task::{self, AbortHandle};
 use tokio::time::{self, sleep_until};
 
 use super::acks::{Acks, digest};
@@ -38,13 +40,14 @@ use super::log::{EventLog, Gone};
 use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript,
-    agent_mode, ended, internal, mint, not_subscribed, rejected, unknown, unsupported,
-    with_plan_file,
+    agent_mode, chat_options, ended, internal, mint, not_subscribed, parse_thinking, rejected,
+    unknown, unsupported, with_plan_file,
 };
 use crate::asks::{AskKind, AskRouter, Audience, RaisedQuestion, Waiter, answers, file_context};
 use crate::lua::LuaHost;
 use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
+use crate::services::btw::BtwRequest;
 use crate::services::commands::{Attached, Queued, SessionCommands};
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
@@ -56,6 +59,10 @@ const NO_CONFIG: &str = "the session announced no config";
 const NEVER_STARTED: &str = "the session ended before this work started";
 const UNRUNNABLE_WORK: &str = "this host cannot run the queued work";
 const UNRESOLVED_MODEL: &str = "the host did not resolve the model";
+const BTW_NOT_RUNNING: &str = "no side question of the session runs under this id";
+const BTW_CANCELLED: &str = "the side question was cancelled";
+const BTW_RUNNING: &str = "a side question of the session already runs under this id";
+const NEVER_CONNECTED: &str = "the session ended before it connected to its model";
 
 /// What a driver starts from, besides its runtime.
 pub(super) struct Opening {
@@ -67,7 +74,8 @@ pub(super) struct Opening {
     pub(super) defaults: SessionDefaults,
     /// Read once at open, like the TUI does at launch.
     pub(super) commands: SessionCommands,
-    /// Whose prompts join the commands once its servers are up.
+    /// Whose prompts join the commands once its servers are up, and whose
+    /// servers a client turns on and off.
     pub(super) mcp: Option<McpHandle>,
     /// Where plan files start.
     pub(super) storage: StateDir,
@@ -75,6 +83,8 @@ pub(super) struct Opening {
     pub(super) title: Option<String>,
     /// The window of the model it runs on.
     pub(super) context_window: u32,
+    /// The session's own cap on that window.
+    pub(super) context_cap: Option<u32>,
     /// What a stored session spent before this host opened it.
     pub(super) carried: Option<Carried>,
     /// Trust is fixed for the frame (decision 10), so this is too.
@@ -194,6 +204,10 @@ pub(super) struct Driver {
     commands: SessionCommands,
     /// Taken once its servers are up, when their prompts join `commands`.
     mcp_pending: Option<McpHandle>,
+    mcp: Option<McpHandle>,
+    btws: Btws,
+    /// The runtime's, so the host takes back a model it could not connect.
+    kept_model: watch::Receiver<String>,
     storage: StateDir,
     project_answers: ProjectAnswers,
     router: AskRouter,
@@ -214,6 +228,31 @@ pub(super) struct Driver {
     input_ended: bool,
     end_reason: Option<EndReason>,
     closers: Vec<oneshot::Sender<SessionTotals>>,
+}
+
+/// The side questions in flight. Each runs as its own task and hands its
+/// updates to the driver, which logs them, so they keep the log's order.
+struct Btws {
+    updates: UnboundedSender<(BtwId, BtwUpdate)>,
+    updated: UnboundedReceiver<(BtwId, BtwUpdate)>,
+    running: HashMap<BtwId, Btw>,
+}
+
+struct Btw {
+    task: AbortHandle,
+    /// Who asked, so every update names the command that caused it.
+    by: SubscriptionId,
+}
+
+impl Default for Btws {
+    fn default() -> Self {
+        let (updates, updated) = unbounded_channel();
+        Self {
+            updates,
+            updated,
+            running: HashMap::new(),
+        }
+    }
 }
 
 /// An ask the router left for someone to answer.
@@ -258,6 +297,7 @@ impl Driver {
             history,
             title,
             context_window,
+            context_cap,
             carried,
             project_answers,
             settings,
@@ -280,7 +320,7 @@ impl Driver {
             fast: defaults.fast,
             yolo: runtime.permissions().is_yolo(),
             workflow: defaults.workflow,
-            context_window: None,
+            context_window: context_cap,
         };
         log.publish(None, None, SessionEvent::Config { config });
         let plugin_commands = lists_of(plugin_ui.as_ref()).commands;
@@ -343,6 +383,7 @@ impl Driver {
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
             canceller: runtime.canceller(),
             steering: runtime.steering(),
+            kept_model: runtime.kept_model(),
             spend: Arc::clone(runtime.spend()),
             lifecycle: Lifecycle::Running(Box::new(runtime)),
             events,
@@ -351,7 +392,9 @@ impl Driver {
             pricing,
             defaults,
             commands,
-            mcp_pending: mcp,
+            mcp_pending: mcp.clone(),
+            mcp,
+            btws: Btws::default(),
             storage,
             project_answers,
             raised,
@@ -392,6 +435,8 @@ impl Driver {
                     }
                 },
                 Some(raised) = self.raised.recv() => self.on_question(raised),
+                Some((id, update)) = self.btws.updated.recv() => self.on_btw(id, update),
+                Ok(()) = self.kept_model.changed() => self.on_model_kept(),
                 Some(gone) = self.gone.recv() => self.log.gone(&gone),
                 () = mcp_ready(self.mcp_pending.as_ref()), if self.mcp_pending.is_some() => {
                     self.mcp_pending = None;
@@ -1260,10 +1305,17 @@ impl Driver {
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
             Command::TaskStop { .. } => Err(unsupported(feature::TASK_STOP)),
             Command::SubagentSend { .. } => Err(unsupported(feature::SUBAGENT_SEND)),
-            Command::Btw { .. } => Err(unsupported(feature::BTW)),
+            Command::Btw { id, question } => self.ask_btw(id, question, by),
             Command::Shell { .. } => Err(unsupported(feature::SHELL)),
             Command::Reload => Err(unsupported(feature::RELOAD)),
-            Command::McpToggle { .. } => Err(unsupported(feature::MCP_TOGGLE)),
+            Command::McpToggle { server, enabled } => {
+                let mcp = self
+                    .mcp
+                    .as_ref()
+                    .ok_or_else(|| unsupported(feature::MCP_TOGGLE))?;
+                mcp.send(McpCommand::Toggle { server, enabled });
+                Ok(CommandAck::Accepted)
+            }
             Command::Ui { event } => {
                 let ui = self
                     .plugin_ui
@@ -1487,7 +1539,19 @@ impl Driver {
                     return Err(rejected(RejectCode::NotRunning, CALL_NOT_RUNNING));
                 }
             }
-            CancelTarget::Btw { .. } => return Err(unsupported(feature::CANCEL_BTW)),
+            CancelTarget::Btw { id } => {
+                let btw = self
+                    .btws
+                    .running
+                    .remove(&id)
+                    .ok_or_else(|| rejected(RejectCode::NotRunning, BTW_NOT_RUNNING))?;
+                btw.task.abort();
+                let update = BtwUpdate::Failed {
+                    message: BTW_CANCELLED.into(),
+                };
+                self.log
+                    .publish(None, Some(by.clone()), SessionEvent::Btw { id, update });
+            }
             CancelTarget::Unknown(raw) => return Err(unknown(Some(feature::CANCEL), &raw)),
         }
         Ok(CommandAck::Accepted)
@@ -1524,6 +1588,9 @@ impl Driver {
                 .any(|cause| runs(cause, item))
     }
 
+    /// Every change reaches the runtime before the host announces it, and
+    /// background work reads the chat's thinking and fast from the seed, so
+    /// a change made while idle holds for the next wake too.
     fn configure(
         &mut self,
         change: ConfigChange,
@@ -1539,6 +1606,7 @@ impl Driver {
             .ok_or_else(|| ApiError::Internal {
                 message: NO_CONFIG.into(),
             })?;
+        let mut defaults = self.defaults;
         match change {
             ConfigChange::Model { model: spec } => {
                 let switched = model.ok_or_else(|| internal(&UNRESOLVED_MODEL))?;
@@ -1557,17 +1625,138 @@ impl Driver {
                 runtime.permissions().set_session_yolo(Some(on));
                 config.yolo = on;
             }
-            ConfigChange::Thinking { .. } => return Err(unsupported(feature::CONFIG_THINKING)),
-            ConfigChange::Fast { .. } => return Err(unsupported(feature::CONFIG_FAST)),
-            ConfigChange::Workflow { .. } => return Err(unsupported(feature::CONFIG_WORKFLOW)),
-            ConfigChange::ContextWindow { .. } => {
-                return Err(unsupported(feature::CONFIG_CONTEXT_WINDOW));
+            ConfigChange::Thinking { thinking } => {
+                defaults.thinking = thinking.as_deref().map(parse_thinking).transpose()?;
+                config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
+            }
+            ConfigChange::Fast { on } => {
+                defaults.fast = on;
+                config.fast = on;
+            }
+            ConfigChange::Workflow { on } => {
+                defaults.workflow = on;
+                config.workflow = on;
+            }
+            ConfigChange::ContextWindow { tokens } => {
+                runtime.cap_context(tokens);
+                config.context_window = tokens;
             }
             ConfigChange::Unknown(raw) => return Err(unknown(Some(feature::CONFIG), &raw)),
         }
+        runtime.set_chat_opts(chat_options(&defaults));
+        self.defaults = defaults;
         self.log
             .publish(None, Some(by.clone()), SessionEvent::Config { config });
         Ok(CommandAck::Accepted)
+    }
+
+    /// Answered on the model the session runs on now, from the transcript
+    /// its clients see, outside that transcript.
+    fn ask_btw(
+        &mut self,
+        id: BtwId,
+        question: String,
+        by: &SubscriptionId,
+    ) -> Result<CommandAck, ApiError> {
+        let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
+        // Taking the id over would leave the running one unstoppable.
+        if self.btws.running.contains_key(&id) {
+            return Err(rejected(RejectCode::InvalidValue, BTW_RUNNING));
+        }
+        let mut connection = runtime.connection();
+        let opts = chat_options(&self.defaults);
+        let session = runtime.session_ref().clone();
+        let updates = self.btws.updates.clone();
+        let asked = question.clone();
+        let reported = id.clone();
+        let task = tokio::spawn(async move {
+            // A session still connecting answers once it is connected.
+            let connected = connection
+                .wait_for(Option::is_some)
+                .await
+                .map(|slot| slot.clone());
+            let Ok(Some(slot)) = connected else {
+                let failed = BtwUpdate::Failed {
+                    message: NEVER_CONNECTED.into(),
+                };
+                let _ = updates.send((reported, failed));
+                return;
+            };
+            let snapshot = live_snapshot(session.id());
+            let built = task::spawn_blocking(move || {
+                BtwRequest::new(
+                    snapshot.as_deref(),
+                    &asked,
+                    Arc::clone(&slot.provider),
+                    slot.model.clone(),
+                    opts,
+                    session,
+                )
+            })
+            .await;
+            match built {
+                Ok(request) => {
+                    request
+                        .run(|update| updates.send((reported.clone(), update)).is_ok())
+                        .await;
+                }
+                Err(e) => {
+                    let failed = BtwUpdate::Failed {
+                        message: e.to_string(),
+                    };
+                    let _ = updates.send((reported, failed));
+                }
+            }
+        });
+        self.btws.running.insert(
+            id.clone(),
+            Btw {
+                task: task.abort_handle(),
+                by: by.clone(),
+            },
+        );
+        self.log.publish(
+            None,
+            Some(by.clone()),
+            SessionEvent::Btw {
+                id,
+                update: BtwUpdate::Asked { question },
+            },
+        );
+        Ok(CommandAck::Accepted)
+    }
+
+    /// A switch the session could not connect leaves it on the model it
+    /// had, so the host takes back what it announced. Nobody asked for
+    /// this, so it names no sender, and the session's notice says why.
+    fn on_model_kept(&mut self) {
+        let kept = self.kept_model.borrow_and_update().clone();
+        let Some(config) = self.log.view.config.as_ref() else {
+            return;
+        };
+        if config.model == kept {
+            return;
+        }
+        let config = SessionConfig {
+            model: kept,
+            ..config.clone()
+        };
+        self.log
+            .publish(None, None, SessionEvent::Config { config });
+    }
+
+    /// An update of a side question cancelled meanwhile is dropped, so the
+    /// cancel stays its last word.
+    fn on_btw(&mut self, id: BtwId, update: BtwUpdate) {
+        let Some(btw) = self.btws.running.get(&id) else {
+            return;
+        };
+        let by = btw.by.clone();
+        if matches!(update, BtwUpdate::Done | BtwUpdate::Failed { .. }) {
+            self.btws.running.remove(&id);
+        }
+        self.log
+            .publish(None, Some(by), SessionEvent::Btw { id, update });
     }
 
     /// The root history as clients were told it, and the model the session
