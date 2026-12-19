@@ -311,12 +311,55 @@ local COMPLEX_TYPES = {
   arithmetic_expansion = true,
 }
 
-local function is_complex(node)
-  if COMPLEX_TYPES[node:type()] then
+-- tree-sitter-bash leaves some substitutions as plain text: an indented line
+-- in a heredoc body, and a backtick or `<(` inside `${...}`. Bash still runs
+-- them, so for these two nodes we look at the text too. A false hit only
+-- means one more prompt.
+local function has_text(text, needles)
+  for _, needle in ipairs(needles) do
+    if text:find(needle, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local HEREDOC_SUBSTITUTIONS = { "$(", "`" }
+local EXPANSION_SUBSTITUTIONS = { "$(", "`", "<(", ">(" }
+
+-- `<<'E'`, `<<"E"` and `<<\E` turn off expansion, so the body is only text.
+local function heredoc_expands(body, source)
+  local redirect = body:parent()
+  if not redirect then
     return true
   end
+  for child in redirect:iter_children() do
+    if child:type() == "heredoc_start" then
+      return not maki.treesitter.get_node_text(child, source):find("['\"\\]")
+    end
+  end
+  return true
+end
+
+local function is_complex(node, source)
+  local kind = node:type()
+  if COMPLEX_TYPES[kind] then
+    return true
+  end
+  if kind == "heredoc_body" then
+    if
+      heredoc_expands(node, source)
+      and has_text(maki.treesitter.get_node_text(node, source), HEREDOC_SUBSTITUTIONS)
+    then
+      return true
+    end
+  elseif kind == "expansion" then
+    if has_text(maki.treesitter.get_node_text(node, source), EXPANSION_SUBSTITUTIONS) then
+      return true
+    end
+  end
   for child in node:iter_children() do
-    if is_complex(child) then
+    if is_complex(child, source) then
       return true
     end
   end
@@ -597,7 +640,7 @@ maki.api.register_tool({
     end
 
     local root = parser:parse()[1]:root()
-    if root:has_error() or is_complex(root) then
+    if root:has_error() or is_complex(root, command) then
       return { scopes = { command }, force_prompt = true }
     end
 
