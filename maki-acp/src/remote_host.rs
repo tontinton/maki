@@ -109,8 +109,7 @@ struct Feeds {
 /// One stream, as its caller reads it.
 struct Feed {
     items: UnboundedSender<Item>,
-    /// Live events handed over and not read yet.
-    unread: Arc<AtomicUsize>,
+    unread: Arc<Unread>,
     /// Its `subscriber` is the attendance the host last took (decision 5).
     request: SubscribeRequest,
     /// The last `Attend` sent and not answered yet, under its key. A rebind
@@ -133,10 +132,39 @@ struct Rejoining {
     ended: bool,
 }
 
+/// What a caller left on its stream, so a caller that never reads is let
+/// go before it buffers without bound.
+#[derive(Default)]
+struct Unread {
+    /// Live events, which count against the feed's capacity.
+    live: AtomicUsize,
+    /// What rebinds replayed. The next rebind lets the stream go if any of
+    /// it is still unread.
+    replayed: AtomicUsize,
+}
+
 struct Item {
     event: Sequenced,
-    /// A live event, which counts against the feed's capacity.
-    counted: bool,
+    tally: Tally,
+}
+
+/// The count an item stays in until the caller reads it.
+#[derive(Clone, Copy)]
+enum Tally {
+    /// The first catch-up, which came before the caller could read.
+    Uncounted,
+    Live,
+    Replayed,
+}
+
+impl Tally {
+    fn counter(self, unread: &Unread) -> Option<&AtomicUsize> {
+        match self {
+            Self::Uncounted => None,
+            Self::Live => Some(&unread.live),
+            Self::Replayed => Some(&unread.replayed),
+        }
+    }
 }
 
 /// What becomes of a feed.
@@ -167,25 +195,33 @@ impl Feed {
         if matches!(event.event, SessionEvent::ReplayComplete) {
             self.resume = Some(event.seq);
         }
-        self.hand(event, false)
+        self.hand(event, Tally::Uncounted)
     }
 
     /// `SessionEnded` always gets through, so a caller still attached at
     /// the end reads it (decision 21).
     fn live(&mut self, event: Sequenced, capacity: usize) -> Fate {
         let last = matches!(event.event, SessionEvent::SessionEnded { .. });
-        if !last && self.unread.load(Ordering::Acquire) >= capacity {
+        if !last && self.unread.live.load(Ordering::Acquire) >= capacity {
             return Fate::Release;
         }
         self.resume = Some(event.seq);
-        self.hand(event, true)
+        self.hand(event, Tally::Live)
     }
 
-    fn hand(&self, event: Sequenced, counted: bool) -> Fate {
-        if counted {
-            self.unread.fetch_add(1, Ordering::AcqRel);
+    /// A rebind's catch-up counts against no capacity, as the host's does
+    /// not: it came in one burst, so the caller could not have read it
+    /// yet. Its length alone never costs the stream it rebinds.
+    fn replayed(&mut self, event: Sequenced) -> Fate {
+        self.resume = Some(event.seq);
+        self.hand(event, Tally::Replayed)
+    }
+
+    fn hand(&self, event: Sequenced, tally: Tally) -> Fate {
+        if let Some(counter) = tally.counter(&self.unread) {
+            counter.fetch_add(1, Ordering::AcqRel);
         }
-        match self.items.send(Item { event, counted }) {
+        match self.items.send(Item { event, tally }) {
             Ok(()) => Fate::Keep,
             Err(_) => Fate::Release,
         }
@@ -213,6 +249,11 @@ impl Feed {
     /// the caller nothing new. Any other catch-up, like a log that lost
     /// those events, is a new view the caller must fold from scratch, so
     /// the stream ends and the caller subscribes again.
+    ///
+    /// A caller that left the last rebind's catch-up or a full feed unread
+    /// loses the stream here. Each rebind would otherwise add a catch-up
+    /// on a link that keeps dropping, so this bounds what waits for it to
+    /// `capacity` live events and one catch-up.
     fn settle(&mut self, capacity: usize) -> Fate {
         let Some(Rejoining { held, ended, .. }) = self.rejoining.take_if(|rejoining| {
             rejoining.answered && (rejoining.ended || replay_complete(&rejoining.held).is_some())
@@ -227,11 +268,20 @@ impl Feed {
             .zip(after + 1..)
             .all(|(event, seq)| event.seq.0 == seq)
             && complete.is_none_or(|at| held[at].seq.0 == after + at as u64);
-        if !exact {
+        let behind = self.unread.replayed.load(Ordering::Acquire) > 0
+            || self.unread.live.load(Ordering::Acquire) >= capacity;
+        if !exact || behind {
             return Fate::Release;
         }
         for (index, event) in held.into_iter().enumerate() {
-            if Some(index) != complete && matches!(self.live(event, capacity), Fate::Release) {
+            let fate = if index < replayed {
+                self.replayed(event)
+            } else if index > replayed {
+                self.live(event, capacity)
+            } else {
+                continue;
+            };
+            if matches!(fate, Fate::Release) {
                 return Fate::Release;
             }
         }
@@ -330,7 +380,7 @@ impl Shared {
 
     fn open_feed(self: &Arc<Self>, request: &SubscribeRequest) -> (StreamTag, FeedStream) {
         let (items, received) = unbounded_channel();
-        let unread = Arc::new(AtomicUsize::new(0));
+        let unread = Arc::new(Unread::default());
         let mut feeds = lock(&self.feeds);
         feeds.last_tag += 1;
         let tag = feeds.last_tag;
@@ -809,7 +859,7 @@ impl Handler for Demux {
 
 struct FeedStream {
     received: UnboundedReceiver<Item>,
-    unread: Arc<AtomicUsize>,
+    unread: Arc<Unread>,
     _guard: FeedGuard,
 }
 
@@ -819,9 +869,9 @@ impl Stream for FeedStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Sequenced>> {
         let this = self.get_mut();
         this.received.poll_recv(cx).map(|item| {
-            item.map(|Item { event, counted }| {
-                if counted {
-                    this.unread.fetch_sub(1, Ordering::AcqRel);
+            item.map(|Item { event, tally }| {
+                if let Some(counter) = tally.counter(&this.unread) {
+                    counter.fetch_sub(1, Ordering::AcqRel);
                 }
                 event
             })
@@ -850,7 +900,7 @@ mod tests {
     use futures::FutureExt;
 
     use super::*;
-    use crate::connection::test_support::connect;
+    use crate::testing::connect;
 
     const HANDED_OUT: &str = "a call got a connection that closed";
     const NOT_HANDED: &str = "a call never got the new connection";

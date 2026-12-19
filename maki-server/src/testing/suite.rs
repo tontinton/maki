@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::slice;
 use std::time::Duration;
 
-use futures::StreamExt;
 use futures::future::join;
+use futures::{FutureExt, StreamExt};
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
@@ -28,12 +28,13 @@ use maki_protocol::{
 use maki_providers::Role;
 use maki_storage::id::MakiId;
 use serde_json::json;
+use tokio::task::unconstrained;
 
 use super::EXCLUDED_MODEL;
 use super::provider::Turn;
 use super::tools::{
-    ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, LIVE_LINES, LIVE_TOOL,
-    NO_ANSWER, SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD,
+    ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, LINES_FIELD, LIVE_LINES,
+    LIVE_TOOL, NO_ANSWER, SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD,
 };
 use super::ui::{
     BIND_KEY, BROADCAST_KEY, CALL_KEY, FLASH_KEY, FLOAT_KEY, REFUSED, hint, keymap, plugin_command,
@@ -374,6 +375,12 @@ pub fn guarded_call(call: &'static str) -> Turn {
     Turn::tool(call, GUARDED_TOOL, json!({ TARGET_FIELD: TARGET }))
 }
 
+/// A call of the suite's live tool that writes `lines` chatty lines to its
+/// buffer, a hundred a second, then works until it is stopped.
+pub fn chatty_call(call: &'static str, lines: usize) -> Turn {
+    Turn::tool(call, LIVE_TOOL, json!({ LINES_FIELD: lines }))
+}
+
 fn guarded_then_reply(call: &'static str) -> [Turn; 2] {
     [guarded_call(call), Turn::Text(REPLY)]
 }
@@ -398,20 +405,20 @@ fn delegate_then_reply(answerable: bool) -> [Turn; 2] {
 
 /// One client's subscription. It folds everything it reads, so a client
 /// that resumes carries its view over.
-struct Watch {
-    id: SubscriptionId,
-    epoch: LogEpoch,
+pub struct Watch {
+    pub id: SubscriptionId,
+    pub epoch: LogEpoch,
     events: EventStream,
     /// What the client folded so far, across the subscriptions it resumed.
-    view: SessionView,
+    pub view: SessionView,
     /// This subscription's catch-up, `ReplayComplete` last.
     caught_up: Vec<Sequenced>,
     /// The live events read after it.
-    seen: Vec<Sequenced>,
+    pub seen: Vec<Sequenced>,
 }
 
 impl Watch {
-    async fn attach(api: &dyn SessionApi, session: &SessionId, subscriber: Subscriber) -> Self {
+    pub async fn attach(api: &dyn SessionApi, session: &SessionId, subscriber: Subscriber) -> Self {
         let request = subscribe_request(session, subscriber, None, None);
         Self::subscribe(api, request, SessionView::default()).await
     }
@@ -447,7 +454,7 @@ impl Watch {
     }
 
     /// The seq the catch-up folded up to.
-    fn replayed_at(&self) -> Seq {
+    pub fn replayed_at(&self) -> Seq {
         self.caught_up.last().expect(NO_CATCH_UP).seq
     }
 
@@ -482,35 +489,47 @@ impl Watch {
         (self.id, resume, self.view)
     }
 
-    /// A `Ui` delivery is never logged and shares the `seq` of the logged
-    /// event before it.
-    async fn find<T>(&mut self, pick: impl Fn(&Sequenced) -> Option<T>) -> T {
+    pub async fn find<T>(&mut self, pick: impl Fn(&Sequenced) -> Option<T>) -> T {
         loop {
             let event = self.events.next().await.expect(STREAM_ENDED);
-            if let Some(last) = self.seen.last() {
-                let delivered = matches!(event.event, SessionEvent::Ui { .. });
-                assert!(
-                    event.seq > last.seq || (delivered && event.seq == last.seq),
-                    "{SEQ_NOT_INCREASING}: {event:?}"
-                );
-            }
-            self.view.apply(&event);
-            let picked = pick(&event);
-            self.seen.push(event);
-            if let Some(picked) = picked {
+            if let Some(picked) = pick(self.fold(event)) {
                 return picked;
             }
         }
     }
 
-    async fn read_to(&mut self, seq: Seq) {
+    /// What the stream already holds, read without waiting.
+    pub fn ready(&mut self) -> &[Sequenced] {
+        let from = self.seen.len();
+        while let Some(Some(event)) = unconstrained(self.events.next()).now_or_never() {
+            self.fold(event);
+        }
+        &self.seen[from..]
+    }
+
+    /// A `Ui` delivery is never logged and shares the `seq` of the logged
+    /// event before it.
+    fn fold(&mut self, event: Sequenced) -> &Sequenced {
+        if let Some(last) = self.seen.last() {
+            let delivered = matches!(event.event, SessionEvent::Ui { .. });
+            assert!(
+                event.seq > last.seq || (delivered && event.seq == last.seq),
+                "{SEQ_NOT_INCREASING}: {event:?}"
+            );
+        }
+        self.view.apply(&event);
+        self.seen.push(event);
+        &self.seen[self.seen.len() - 1]
+    }
+
+    pub async fn read_to(&mut self, seq: Seq) {
         if self.resume_point().seq < seq {
             self.find(|event| (event.seq >= seq).then_some(())).await;
         }
     }
 
     /// The root run that ends next.
-    async fn run_ended(&mut self) -> (RunOutcome, SessionTotals) {
+    pub async fn run_ended(&mut self) -> (RunOutcome, SessionTotals) {
         self.find(|event| match &event.event {
             SessionEvent::RunEnded { outcome, spent, .. } if event.origin.is_none() => {
                 Some((outcome.clone(), spent.clone()))
@@ -2428,7 +2447,7 @@ async fn live_output_streams_while_quiet(api: &dyn SessionApi, cwd: &Path) {
 }
 
 /// The plain text of a root call's body, line by line.
-fn body_lines(view: &SessionView, call: &str) -> Vec<String> {
+pub fn body_lines(view: &SessionView, call: &str) -> Vec<String> {
     view.root
         .calls
         .get(&ToolCallId(call.into()))

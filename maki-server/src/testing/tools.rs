@@ -27,6 +27,9 @@ pub(super) const HOLD_TOOL: &str = "hold";
 pub(super) const LIVE_TOOL: &str = "live";
 /// What a live call writes to its buffer, a line at a time.
 pub(super) const LIVE_LINES: [&str; 3] = ["compiling", "linking", "finished"];
+/// How many lines a chatty live call writes, one each [`CHATTY_LINE_GAP`],
+/// instead of [`LIVE_LINES`].
+pub(super) const LINES_FIELD: &str = "lines";
 /// `true` makes a held call open a stand-in subagent and wait on it.
 pub(super) const SUBAGENT_FIELD: &str = "subagent";
 /// What a held call answers once it was stopped.
@@ -47,6 +50,9 @@ const HOLD_DESCRIPTION: &str = "Works until it is stopped.";
 const LIVE_DESCRIPTION: &str = "Streams its output until it is stopped.";
 /// Before each line of a live call, on the paused clock the suite runs on.
 const LIVE_LINE_GAP: Duration = Duration::from_secs(1);
+/// A hundred lines a second, like a `bash` that compiles.
+pub const CHATTY_LINE_GAP: Duration = Duration::from_millis(10);
+const CHATTY_LINE: &str = "line";
 const REGISTER_FAILED: &str = "the suite's tools must register";
 
 pub(super) fn registry() -> Arc<ToolRegistry> {
@@ -222,11 +228,21 @@ impl ToolInvocation for HoldCall {
     }
 }
 
-/// Hands the host a live buffer and writes [`LIVE_LINES`] to it, a line
-/// at a time, saying nothing else. Then it works until it is stopped.
+/// Hands the host a live buffer and writes [`LIVE_LINES`] to it, or as
+/// many chatty lines as its input asks for, a line at a time, saying
+/// nothing else. Then it works until it is stopped.
 struct Live;
 
-struct LiveCall;
+struct LiveCall {
+    lines: Vec<String>,
+    gap: Duration,
+}
+
+/// The `nth` line a chatty live call writes. Each differs, so a client's
+/// fold shows any line lost, repeated or out of order.
+pub fn chatty_line(nth: usize) -> String {
+    format!("{CHATTY_LINE} {nth}")
+}
 
 impl Tool for Live {
     fn name(&self) -> &str {
@@ -238,11 +254,24 @@ impl Tool for Live {
     }
 
     fn schema(&self) -> Value {
-        json!({"type": "object", "properties": {}})
+        json!({"type": "object", "properties": {LINES_FIELD: {"type": "integer"}}})
     }
 
-    fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        Ok(Box::new(LiveCall))
+    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        let chatty = input[LINES_FIELD]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok());
+        let call = match chatty {
+            Some(count) => LiveCall {
+                lines: (0..count).map(chatty_line).collect(),
+                gap: CHATTY_LINE_GAP,
+            },
+            None => LiveCall {
+                lines: LIVE_LINES.map(String::from).into(),
+                gap: LIVE_LINE_GAP,
+            },
+        };
+        Ok(Box::new(call))
     }
 }
 
@@ -252,15 +281,16 @@ impl ToolInvocation for LiveCall {
     }
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        let Self { lines, gap } = *self;
         Box::pin(async move {
             let buf = Arc::new(SharedBuf::default());
             let _ = ctx.event_tx.send(AgentEvent::LiveToolBuf {
                 id: ctx.tool_use_id.clone().unwrap_or_default(),
                 body: Arc::clone(&buf),
             });
-            for line in LIVE_LINES {
-                sleep(LIVE_LINE_GAP).await;
-                buf.append(SnapshotLine::plain(line.into()));
+            for line in lines {
+                sleep(gap).await;
+                buf.append(SnapshotLine::plain(line));
             }
             ctx.cancel.cancelled().await;
             ToolExecResult::from(Ok(ToolOutput::Plain(STOPPED.into())))

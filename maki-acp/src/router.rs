@@ -938,8 +938,8 @@ pub(crate) mod test_support {
 
     use super::{ChildIo, Spawner};
     use crate::connection::JSONRPC_VERSION;
+    use crate::testing::PIPE_CAPACITY;
 
-    const PIPE_CAPACITY: usize = 64 * 1024;
     const CHILD_GONE: &str = "the relay closed the fake child's input";
 
     /// The other end of a child's stdio, kept in memory.
@@ -1016,10 +1016,8 @@ mod router_tests {
         SESSION_LIST, SESSION_LOAD, SESSION_NEW, SESSION_RESUME, SESSION_UPDATE, SUBAGENT_UPDATE,
     };
     use crate::connection::JSONRPC_VERSION;
-    use crate::connection::test_support::{
-        RawPeer, cancel_request, connect, notification, request,
-    };
     use crate::connection::{CLOSED_OUTPUT, METHOD_NOT_FOUND, REQUEST_CANCELLED, RpcError};
+    use crate::testing::{RawPeer, cancel_request, connect, notification, request};
 
     const FOLDER_A: &str = "/router-test/alpha";
     const FOLDER_B: &str = "/router-test/beta";

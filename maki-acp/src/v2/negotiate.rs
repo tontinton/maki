@@ -95,7 +95,7 @@ mod tests {
 
     use super::*;
     use crate::connection::RESULT;
-    use crate::connection::test_support::{connect, request};
+    use crate::testing::{connect, request};
 
     const V1_FRONTEND: &str = "v1";
     const V2_FRONTEND: &str = "v2";

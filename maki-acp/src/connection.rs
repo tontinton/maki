@@ -52,7 +52,7 @@ pub(crate) const METHOD: &str = "method";
 pub(crate) const PARAMS: &str = "params";
 pub(crate) const RESULT: &str = "result";
 pub(crate) const ERROR: &str = "error";
-const REQUEST_ID: &str = "requestId";
+pub(crate) const REQUEST_ID: &str = "requestId";
 const NEWLINE: u8 = b'\n';
 const NOT_JSON: &str = "invalid JSON";
 const LINE_TOO_LONG: &str = "message longer than the line limit";
@@ -800,99 +800,18 @@ fn response(id: Value, result: Result<Value, RpcError>) -> Value {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use serde_json::{Value, json};
-    use tokio::io::{
-        AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
-        duplex, split,
-    };
-
-    use super::{CANCEL_REQUEST, Connection, Handler, JSONRPC_VERSION, REQUEST_ID};
-
-    pub const PEER: &str = "the test peer";
-    const PIPE_CAPACITY: usize = 64 * 1024;
-    const PEER_GONE: &str = "the connection closed its output";
-
-    /// The far end of a [`Connection`], speaking raw lines.
-    pub struct RawPeer {
-        lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
-        writer: WriteHalf<DuplexStream>,
-    }
-
-    impl RawPeer {
-        pub async fn recv(&mut self) -> Value {
-            let line = self.lines.next_line().await.unwrap().expect(PEER_GONE);
-            serde_json::from_str(&line).unwrap()
-        }
-
-        /// `true` once the connection ended its output.
-        pub async fn ended(&mut self) -> bool {
-            self.lines.next_line().await.unwrap().is_none()
-        }
-
-        pub async fn send(&mut self, message: &Value) {
-            self.send_line(message.to_string().as_bytes()).await;
-        }
-
-        pub async fn send_line(&mut self, line: &[u8]) {
-            self.writer.write_all(line).await.unwrap();
-            self.writer.write_all(b"\n").await.unwrap();
-        }
-
-        pub async fn close_output(&mut self) {
-            self.writer.shutdown().await.unwrap();
-        }
-
-        pub async fn answer(&mut self, request: &Value, result: Value) {
-            self.send(&json!({"jsonrpc": JSONRPC_VERSION, "id": request["id"], "result": result}))
-                .await;
-        }
-    }
-
-    pub fn connect<H: Handler>(handler: impl FnOnce(&Connection) -> H) -> (Connection, RawPeer) {
-        let (reader, writer, peer) = pipe();
-        let conn = Connection::new(PEER, reader, writer, handler);
-        (conn, peer)
-    }
-
-    /// The near end's halves, and a peer on the far end.
-    pub fn pipe() -> (ReadHalf<DuplexStream>, WriteHalf<DuplexStream>, RawPeer) {
-        let (ours, theirs) = duplex(PIPE_CAPACITY);
-        let (reader, writer) = split(ours);
-        let (peer_reader, peer_writer) = split(theirs);
-        let peer = RawPeer {
-            lines: BufReader::new(peer_reader).lines(),
-            writer: peer_writer,
-        };
-        (reader, writer, peer)
-    }
-
-    pub fn request(id: Value, method: &str, params: Value) -> Value {
-        json!({"jsonrpc": JSONRPC_VERSION, "id": id, "method": method, "params": params})
-    }
-
-    pub fn notification(method: &str, params: Value) -> Value {
-        json!({"jsonrpc": JSONRPC_VERSION, "method": method, "params": params})
-    }
-
-    pub fn cancel_request(id: Value) -> Value {
-        notification(CANCEL_REQUEST, json!({ REQUEST_ID: id }))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::sync::oneshot;
 
-    use super::test_support::{PEER, RawPeer, cancel_request, connect, notification, request};
     use super::{
         CLOSED_OUTPUT, Connection, Handler, ID, INVALID_PARAMS, INVALID_REQUEST, JSONRPC,
         JSONRPC_VERSION, MALFORMED_ERROR, MAX_LINE_BYTES, METHOD, METHOD_NOT_FOUND, Notification,
         PARAMS, PARSE_ERROR, REQUEST_CANCELLED, Request, RpcError,
     };
+    use crate::testing::{PEER, RawPeer, cancel_request, connect, notification, request};
 
     const ECHO: &str = "test/echo";
     const UNKNOWN: &str = "test/unknown";

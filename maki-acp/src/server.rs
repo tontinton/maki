@@ -681,9 +681,9 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::connection::test_support::{RawPeer, notification, pipe, request};
     use crate::connection::{ID, METHOD};
     use crate::front::{INITIALIZE, SESSION_CANCEL};
+    use crate::testing::{RawPeer, notification, pipe, request};
 
     const INITIALIZE_ID: u64 = 0;
     const NEW_ID: u64 = 1;

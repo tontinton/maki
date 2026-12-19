@@ -1,45 +1,42 @@
 //! The `SessionApi` contract across the native wire: the API suite on a
-//! [`RemoteHost`] that reaches a [`LocalHost`] through `maki acp` over a
-//! pipe. Then what only a wire can break: order, a lost connection, values
-//! one side cannot name, and where a login runs.
+//! [`RemoteHost`] that reaches a [`LocalHost`](maki_server::LocalHost)
+//! through `maki acp` over a pipe. Then what only a wire can break: order,
+//! a lost connection, values one side cannot name, and where a login runs.
+//! [`rtt`] runs the same at a far host's latency, and checks the budgets
+//! latency must not break.
+
+mod rtt;
 
 use std::array;
 use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::future::join;
-use futures::{FutureExt, StreamExt};
 use maki_protocol::testing::FakeHost;
 use maki_protocol::testing::fixtures::{Fixture, load};
 use maki_protocol::{
     ApiError, AskAnswer, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck,
-    CommandKey, EventStream, HostInfo, ListFilter, LogEpoch, LoginFlow, LoginPage, LoginRequest,
-    LoginSite, OpenSession, PermissionAnswer, PromptInput, RejectCode, Seq, Sequenced, SessionApi,
+    CommandKey, HostInfo, ListFilter, LogEpoch, LoginFlow, LoginPage, LoginRequest, LoginSite,
+    OpenSession, PermissionAnswer, PromptInput, RejectCode, Seq, Sequenced, SessionApi,
     SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
     Subscription, SubscriptionId, UiSupport,
 };
 use maki_providers::LOG_FORMAT_VERSION;
-use maki_server::every_case;
-use maki_server::services::models::ModelCatalog;
 use maki_server::testing::{
-    self, Case, LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL, ScriptedProvider, Turn,
-    guarded_call,
+    Case, LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL, Turn, Watch, guarded_call,
+    scripted_host,
 };
-use maki_server::{HostSettings, LocalHost};
-use maki_storage::StateDir;
+use maki_server::{HostSettings, every_case};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::io::{copy_bidirectional, duplex, split};
-use tokio::sync::watch;
-use tokio::task::unconstrained;
 use tokio::time::timeout;
-use tokio_util::task::AbortOnDropHandle;
 
 use super::frontend::OUTPUT_BUDGET;
 use super::{
@@ -47,7 +44,6 @@ use super::{
     SESSION_API_VERSION, SUBSCRIBE, StreamTag, Subscribe, Subscribed, Tagged, api_error,
     check_initialized, initialize, initialize_at, rpc_error,
 };
-use crate::connection::test_support::{RawPeer, cancel_request, notification, pipe, request};
 use crate::connection::{
     ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, PARAMS, RESULT, RpcError, lock,
 };
@@ -55,9 +51,9 @@ use crate::front::{self, INITIALIZE};
 use crate::remote_host::{
     DialedReader, DialedWriter, Dialer, NEWER_MESSAGES, RemoteHost, TIMED_OUT,
 };
-use crate::server::{Service, serve_on};
+use crate::server::serve_on;
+use crate::testing::{NO_LATENCY, Pipes, RawPeer, cancel_request, notification, pipe, request};
 
-const PIPE_CAPACITY: usize = 64 * 1024;
 const FEED_CAPACITY: usize = 64;
 const CLIENT: &str = "contract";
 const SESSION: &str = "fixture-session";
@@ -66,7 +62,6 @@ const SECOND: &str = "k-2";
 const PROMPT: &str = "go";
 const REPLY: &str = "done";
 const DRAFT: &str = "half a thought";
-const DRAFTS: usize = 3;
 const GUARDED_CALL: &str = "toolu_guarded";
 const TYPE_FIELD: &str = "type";
 const FUTURE_EVENT: &str = "_sh.maki/from_a_newer_host";
@@ -83,7 +78,6 @@ const CLOSE_FAILED: &str = "the session closes";
 const LOGIN_FAILED: &str = "the login starts";
 const STREAM_ENDED: &str = "the stream ends only when told to";
 const NO_PIPE: &str = "dialed only once";
-const ACK_OVERTOOK: &str = "the ack overtook the command's events";
 const RESUME_DIVERGED: &str = "the rebound stream folds to another view";
 const LOST_OR_REPEATED: &str = "an event was lost or repeated across the reconnect";
 const NOT_PASSED_ON: &str = "an event crossed the wire changed";
@@ -102,12 +96,16 @@ const DRAFT_BYTES: usize = 16 * 1024;
 /// Twice what the connection may hold unwritten.
 const FLOOD: usize = 2 * OUTPUT_BUDGET / DRAFT_BYTES;
 const LIVE_EVENTS: u64 = 2;
+/// What each outage leaves to replay, fewer than [`FEED_CAPACITY`], so
+/// only the unread catch-up can cost the stream.
+const OUTAGE_EVENTS: u64 = 3;
 const STREAM_FIELD: &str = "stream";
 const ID_FIELD: &str = "id";
 const WRONG_METHOD: &str = "the client sent another method";
 const UNBOUNDED: &str = "a client that never reads got every event: nothing bounded it";
 const ATTEND_REVERTED: &str = "the rebind reverted an attend the host may have applied";
 const NOT_REBOUND: &str = "the stream was not taken back on the next connection";
+const KEPT_BEHIND: &str = "a stream that left a catch-up unread was kept through a rebind";
 const NOT_CANCELLED: &str = "the rebind of a stream let go was not cancelled";
 const ATTACHED_ANYWAY: &str = "a stream dropped while subscribing was attached";
 const NOT_DETACHED: &str = "the subscription minted for a given-up subscribe was not detached";
@@ -118,58 +116,6 @@ const NOT_MADE: &str = "the retry did not read the session it made";
 /// task waits.
 const HANG_GUARD: Duration = Duration::from_secs(60 * 60);
 const HUNG: &str = "the test hung: what it waited for never came";
-
-/// Dials `maki acp` serving `host` to a client on another machine, over
-/// in-memory pipes that [`Pipes::cut`] breaks as a lost network does.
-struct Pipes {
-    host: Arc<dyn SessionApi>,
-    cwd: PathBuf,
-    links: Mutex<Vec<AbortOnDropHandle<()>>>,
-}
-
-impl Pipes {
-    fn new(host: Arc<dyn SessionApi>, cwd: &Path) -> Arc<Self> {
-        Arc::new(Self {
-            host,
-            cwd: cwd.to_path_buf(),
-            links: Mutex::default(),
-        })
-    }
-
-    /// Breaks every connection dialed so far.
-    fn cut(&self) {
-        lock(&self.links).clear();
-    }
-
-    fn service(&self) -> Service {
-        Service {
-            host: Arc::clone(&self.host),
-            catalog: Arc::new(watch::channel(ModelCatalog::default()).0),
-            launch_dir: self.cwd.clone(),
-            child_env: Vec::new(),
-            relay: false,
-            background: false,
-            home: None,
-            login_site: LoginSite::Remote,
-        }
-    }
-}
-
-#[async_trait]
-impl Dialer for Pipes {
-    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
-        let (client, mut near) = duplex(PIPE_CAPACITY);
-        let (mut far, served) = duplex(PIPE_CAPACITY);
-        let (reader, writer) = split(served);
-        tokio::spawn(serve_on(self.service(), reader, writer));
-        let link = tokio::spawn(async move {
-            let _ = copy_bidirectional(&mut near, &mut far).await;
-        });
-        lock(&self.links).push(AbortOnDropHandle::new(link));
-        let (reader, writer) = split(client);
-        Ok((Box::new(reader), Box::new(writer)))
-    }
-}
 
 /// Hands out prepared pipes, one per dial.
 struct Prepared(Mutex<VecDeque<(DialedReader, DialedWriter)>>);
@@ -217,13 +163,30 @@ async fn expect(peer: &mut RawPeer, method: &str) -> Value {
 /// [`CAUGHT_UP`]: the resume point of a first one, and nothing to replay
 /// for a rebind from there.
 async fn serve_subscribe(host: &mut RawPeer, id: &SubscriptionId) -> Subscribe {
+    serve_catch_up(host, id, CAUGHT_UP, 0).await
+}
+
+/// Takes a subscribe under `id`, with a catch-up of the `replayed` events
+/// after `after`, then `ReplayComplete` at the last of them.
+async fn serve_catch_up(
+    host: &mut RawPeer,
+    id: &SubscriptionId,
+    after: u64,
+    replayed: u64,
+) -> Subscribe {
     let asked = expect(host, SUBSCRIBE).await;
     let subscribe: Subscribe = serde_json::from_value(asked[PARAMS].clone()).unwrap();
-    let complete = Event {
-        stream: subscribe.stream,
-        sequenced: replay_complete(CAUGHT_UP),
-    };
-    host.send(&notification(EVENT, to_value(complete))).await;
+    let head = after + replayed;
+    let catch_up = (after + 1..=head)
+        .map(drafted)
+        .chain([replay_complete(head)]);
+    for sequenced in catch_up {
+        let event = Event {
+            stream: subscribe.stream,
+            sequenced,
+        };
+        host.send(&notification(EVENT, to_value(event))).await;
+    }
     let subscribed = Subscribed {
         id: id.clone(),
         epoch: LogEpoch(EPOCH.into()),
@@ -254,6 +217,15 @@ fn replay_complete(seq: u64) -> Sequenced {
     }
 }
 
+fn drafted(seq: u64) -> Sequenced {
+    Sequenced {
+        seq: Seq(seq),
+        origin: None,
+        by: None,
+        event: SessionEvent::Draft { text: DRAFT.into() },
+    }
+}
+
 fn to_value(value: impl Serialize) -> Value {
     serde_json::to_value(value).unwrap()
 }
@@ -261,7 +233,7 @@ fn to_value(value: impl Serialize) -> Value {
 /// The near end of `maki acp` serving `host`, where the test is the client.
 async fn native_client(host: Arc<dyn SessionApi>, cwd: &Path) -> RawPeer {
     let (reader, writer, mut client) = pipe();
-    let pipes = Pipes::new(host, cwd);
+    let pipes = Pipes::new(host, cwd, NO_LATENCY);
     tokio::spawn(serve_on(pipes.service(), reader, writer));
     client
         .send(&request(json!(0), INITIALIZE, initialize()))
@@ -277,17 +249,6 @@ fn subscribe_params(stream: StreamTag, session: &SessionId) -> Value {
     })
 }
 
-/// The host a case runs on, and the folder it keeps its sessions in.
-fn local_host(script: Vec<Turn>, settings: HostSettings) -> (Arc<LocalHost>, TempDir) {
-    let state = TempDir::new().unwrap();
-    let storage = StateDir::from_path(state.path().to_path_buf());
-    let provider = ScriptedProvider::new(script);
-    (
-        Arc::new(testing::local_host(provider, storage, settings)),
-        state,
-    )
-}
-
 async fn remote_host(pipes: &Arc<Pipes>, feed_capacity: usize) -> RemoteHost {
     let dialer: Arc<dyn Dialer> = pipes.clone();
     RemoteHost::connect(dialer, feed_capacity)
@@ -298,12 +259,16 @@ async fn remote_host(pipes: &Arc<Pipes>, feed_capacity: usize) -> RemoteHost {
 every_case! {
     #[tokio::test(start_paused = true)]
     async fn the_api_suite_passes_on_a_remote_host(case: Case) {
-        let cwd = TempDir::new().unwrap();
-        let (host, _state) = local_host(case.script(), case.settings());
-        let pipes = Pipes::new(host, cwd.path());
-        let remote = remote_host(&pipes, case.settings().feed_capacity).await;
-        case.run(&remote, cwd.path()).await;
+        run_case(case, NO_LATENCY).await;
     }
+}
+
+async fn run_case(case: Case, latency: Duration) {
+    let cwd = TempDir::new().unwrap();
+    let (host, _state) = scripted_host(case.script(), case.settings());
+    let pipes = Pipes::new(host, cwd.path(), latency);
+    let remote = remote_host(&pipes, case.settings().feed_capacity).await;
+    case.run(&remote, cwd.path()).await;
 }
 
 /// Fails a test that would otherwise wait forever. What it runs must not
@@ -326,69 +291,6 @@ fn acp(version: u64) -> Value {
 /// What a maki host of a later, breaking session api answers.
 fn newer_session_api() -> Value {
     initialize_at(SESSION_API_VERSION + 1)
-}
-
-/// One subscription, read through and folded.
-struct Reader {
-    id: SubscriptionId,
-    events: EventStream,
-    view: SessionView,
-    /// The `seq` its catch-up folded up to.
-    caught_up: Seq,
-    /// The `seq` of each live event read.
-    seqs: Vec<Seq>,
-}
-
-impl Reader {
-    async fn attach(api: &dyn SessionApi, session: &SessionId) -> Self {
-        let Subscription { id, mut events, .. } = api
-            .subscribe(subscribe_request(session))
-            .await
-            .expect(SUBSCRIBE_FAILED);
-        let mut view = SessionView::default();
-        let caught_up = loop {
-            let event = events.next().await.expect(STREAM_ENDED);
-            view.apply(&event);
-            if matches!(event.event, SessionEvent::ReplayComplete) {
-                break event.seq;
-            }
-        };
-        Self {
-            id,
-            events,
-            view,
-            caught_up,
-            seqs: Vec::new(),
-        }
-    }
-
-    async fn find<T>(&mut self, pick: impl Fn(&Sequenced) -> Option<T>) -> T {
-        loop {
-            let event = self.events.next().await.expect(STREAM_ENDED);
-            self.view.apply(&event);
-            self.seqs.push(event.seq);
-            if let Some(picked) = pick(&event) {
-                return picked;
-            }
-        }
-    }
-
-    async fn read_to(&mut self, seq: Seq) {
-        if self.seqs.last().copied().unwrap_or(self.caught_up) < seq {
-            self.find(|event| (event.seq >= seq).then_some(())).await;
-        }
-    }
-
-    /// What the stream already holds, read without waiting.
-    fn ready(&mut self) -> Vec<Sequenced> {
-        let mut ready = Vec::new();
-        while let Some(Some(event)) = unconstrained(self.events.next()).now_or_never() {
-            self.view.apply(&event);
-            self.seqs.push(event.seq);
-            ready.push(event);
-        }
-        ready
-    }
 }
 
 fn subscriber() -> Subscriber {
@@ -456,39 +358,6 @@ async fn resend(
     }
 }
 
-/// The host puts a command's events on the stream before it acks, and the
-/// wire keeps that order, so the ack finds them read already (decision 15).
-#[tokio::test(start_paused = true)]
-async fn a_commands_events_reach_the_stream_before_its_ack() {
-    let cwd = TempDir::new().unwrap();
-    let (host, _state) = local_host(Vec::new(), HostSettings::default());
-    let pipes = Pipes::new(host, cwd.path());
-    let remote = remote_host(&pipes, FEED_CAPACITY).await;
-    let session = remote
-        .open(new_session(cwd.path()))
-        .await
-        .expect(OPEN_FAILED)
-        .id;
-    let mut reader = Reader::attach(&remote, &session).await;
-
-    for nth in 0..DRAFTS {
-        let draft = Command::SetDraft {
-            text: format!("{DRAFT} {nth}"),
-        };
-        remote
-            .send(&reader.id, key(&format!("{FIRST}-{nth}")), draft)
-            .await
-            .expect(SEND_FAILED);
-        let drafted = reader
-            .ready()
-            .into_iter()
-            .any(|event| matches!(event.event, SessionEvent::Draft { .. }));
-        assert!(drafted, "{ACK_OVERTOOK}");
-    }
-
-    remote.close(session).await.expect(CLOSE_FAILED);
-}
-
 /// A connection lost while a run waits on its ask: the client dials again,
 /// takes its subscription back from where it left off, and answers. Its
 /// stream reads every event once, in order, and folds to what a client
@@ -497,15 +366,15 @@ async fn a_commands_events_reach_the_stream_before_its_ack() {
 async fn a_dropped_connection_rebinds_with_nothing_lost_or_repeated() {
     let cwd = TempDir::new().unwrap();
     let script = vec![guarded_call(GUARDED_CALL), Turn::Text(REPLY)];
-    let (host, _state) = local_host(script, HostSettings::default());
-    let pipes = Pipes::new(host.clone(), cwd.path());
+    let (host, _state) = scripted_host(script, HostSettings::default());
+    let pipes = Pipes::new(host.clone(), cwd.path(), NO_LATENCY);
     let remote = remote_host(&pipes, FEED_CAPACITY).await;
     let session = remote
         .open(new_session(cwd.path()))
         .await
         .expect(OPEN_FAILED)
         .id;
-    let mut reader = Reader::attach(&remote, &session).await;
+    let mut reader = Watch::attach(&remote, &session, subscriber()).await;
     remote
         .send(&reader.id, key(FIRST), prompt())
         .await
@@ -527,20 +396,16 @@ async fn a_dropped_connection_rebinds_with_nothing_lost_or_repeated() {
     resend(&remote, &reader.id, key(SECOND), allow)
         .await
         .expect(SEND_FAILED);
-    reader
-        .find(|event| {
-            matches!(event.event, SessionEvent::RunEnded { .. } if event.origin.is_none())
-                .then_some(())
-        })
-        .await;
+    reader.run_ended().await;
 
-    let stayed = Reader::attach(&*host, &session).await;
-    reader.read_to(stayed.caught_up).await;
+    let stayed = Watch::attach(&*host, &session, subscriber()).await;
+    reader.read_to(stayed.replayed_at()).await;
     assert_eq!(reader.view, stayed.view, "{RESUME_DIVERGED}");
-    let every_seq: Vec<Seq> = (reader.caught_up.0 + 1..=stayed.caught_up.0)
+    let every_seq: Vec<Seq> = (reader.replayed_at().0 + 1..=stayed.replayed_at().0)
         .map(Seq)
         .collect();
-    assert_eq!(reader.seqs, every_seq, "{LOST_OR_REPEATED}");
+    let seqs: Vec<Seq> = reader.seen.iter().map(|event| event.seq).collect();
+    assert_eq!(seqs, every_seq, "{LOST_OR_REPEATED}");
 
     remote.close(session).await.expect(CLOSE_FAILED);
 }
@@ -565,10 +430,10 @@ async fn an_old_fixture_reads_new_variants_as_unknown(fixture: Fixture) {
         host: HostInfo::default(),
     };
     let fake = Arc::new(FakeHost::new(info.clone(), log.clone()));
-    let pipes = Pipes::new(fake.clone(), cwd.path());
+    let pipes = Pipes::new(fake.clone(), cwd.path(), NO_LATENCY);
     let remote = remote_host(&pipes, FEED_CAPACITY).await;
 
-    let mut reader = Reader::attach(&remote, &info.id).await;
+    let mut reader = Watch::attach(&remote, &info.id, subscriber()).await;
     let complete = Sequenced {
         seq: Seq(head),
         origin: None,
@@ -606,8 +471,8 @@ fn future_event(seq: u64) -> Sequenced {
 #[tokio::test(start_paused = true)]
 async fn a_login_runs_where_the_transport_says() {
     let cwd = TempDir::new().unwrap();
-    let (host, _state) = local_host(Vec::new(), HostSettings::default());
-    let pipes = Pipes::new(host, cwd.path());
+    let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
+    let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
     let remote = remote_host(&pipes, FEED_CAPACITY).await;
     assert!(
         remote
@@ -670,10 +535,10 @@ async fn a_host_of_another_wire_is_refused_for_good(answer: Value, offered: &str
 #[tokio::test(start_paused = true)]
 async fn a_host_answers_the_session_api_both_speak() {
     let cwd = TempDir::new().unwrap();
-    let (host, _state) = local_host(Vec::new(), HostSettings::default());
+    let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
     let (reader, writer, mut client) = pipe();
     tokio::spawn(serve_on(
-        Pipes::new(host, cwd.path()).service(),
+        Pipes::new(host, cwd.path(), NO_LATENCY).service(),
         reader,
         writer,
     ));
@@ -732,13 +597,13 @@ async fn a_client_that_never_reads_is_dropped_by_the_host() {
         feed_capacity: SLOW_FEED_CAPACITY,
         ..HostSettings::default()
     };
-    let (host, _state) = local_host(Vec::new(), settings);
+    let (host, _state) = scripted_host(Vec::new(), settings);
     let session = host
         .open(new_session(cwd.path()))
         .await
         .expect(OPEN_FAILED)
         .id;
-    let mut drafter = Reader::attach(&*host, &session).await;
+    let mut drafter = Watch::attach(&*host, &session, subscriber()).await;
     let mut slow = native_client(host.clone(), cwd.path()).await;
     let subscribe = subscribe_params(SLOW_STREAM, &session);
     slow.send(&request(json!(1), SUBSCRIBE, subscribe)).await;
@@ -821,12 +686,7 @@ async fn a_connection_lost_mid_rebind_leaves_the_stream_to_the_next() {
             Some(&subscription.id),
             "{NOT_REBOUND}"
         );
-        let live = Sequenced {
-            seq: Seq(CAUGHT_UP + 1),
-            origin: None,
-            by: None,
-            event: SessionEvent::Draft { text: DRAFT.into() },
-        };
+        let live = drafted(CAUGHT_UP + 1);
         let event = Event {
             stream: rebind.stream,
             sequenced: live.clone(),
@@ -835,6 +695,34 @@ async fn a_connection_lost_mid_rebind_leaves_the_stream_to_the_next() {
         let mut events = subscription.events;
         assert_eq!(events.next().await, Some(replay_complete(CAUGHT_UP)));
         assert_eq!(events.next().await, Some(live), "{NOT_REBOUND}");
+    })
+    .await;
+}
+
+/// A caller that never reads, on a link that keeps dropping: the second
+/// rebind finds the first one's catch-up still unread and lets the stream
+/// go, so what waits for the caller never grows past one catch-up.
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_never_reads_loses_its_stream_to_the_next_cut() {
+    let (dialer, [mut first, mut second, mut third]) = scripted::<3>();
+    guarded(async {
+        let (_remote, subscription) = subscribed_remote(&mut first, dialer).await;
+        drop(first);
+        greet(&mut second).await;
+        serve_catch_up(&mut second, &subscription.id, CAUGHT_UP, OUTAGE_EVENTS).await;
+        drop(second);
+        greet(&mut third).await;
+        let rebound = CAUGHT_UP + OUTAGE_EVENTS;
+        let rebind = serve_catch_up(&mut third, &subscription.id, rebound, OUTAGE_EVENTS).await;
+
+        let released = Tagged {
+            stream: rebind.stream,
+        };
+        let dropped = notification(DROP, to_value(released));
+        assert_eq!(third.recv().await, dropped, "{KEPT_BEHIND}");
+        let buffered: Vec<Seq> = subscription.events.map(|event| event.seq).collect().await;
+        let two_catch_ups: Vec<Seq> = (CAUGHT_UP..=rebound).map(Seq).collect();
+        assert_eq!(buffered, two_catch_ups, "{KEPT_BEHIND}");
     })
     .await;
 }

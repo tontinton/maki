@@ -275,7 +275,7 @@ mod tests {
 
     use super::*;
     use crate::connection::RESULT;
-    use crate::connection::test_support::{connect, request};
+    use crate::testing::{connect, request};
 
     const NATIVE_FRONTEND: &str = "native";
     const ACP_FRONTEND: &str = "acp";

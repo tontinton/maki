@@ -360,10 +360,10 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::connection::test_support::{RawPeer, pipe, request};
     use crate::connection::{ID, METHOD, METHOD_NOT_FOUND};
     use crate::front::INITIALIZE;
     use crate::server::{Service, serve_on};
+    use crate::testing::{RawPeer, pipe, request};
     use crate::v2::codec::{EVENTS_CAPABILITY, EVENTS_VERSION};
 
     const V2: u64 = 2;

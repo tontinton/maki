@@ -472,8 +472,8 @@ mod tests {
 
     use super::*;
     use crate::connection::{Handler, Request, ResponseFuture};
+    use crate::testing::PIPE_CAPACITY;
 
-    const PIPE_CAPACITY: usize = 64 * 1024;
     const PEER: &str = "peer";
     const PROMPT_METHOD: &str = "session/prompt";
     const SESSION: &str = "s-1";

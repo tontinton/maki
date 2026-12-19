@@ -1112,10 +1112,10 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::connection::test_support::{RawPeer, cancel_request, notification, pipe, request};
     use crate::connection::{ID, INTERNAL_ERROR, METHOD, REQUEST_CANCELLED};
     use crate::front::{INITIALIZE, SESSION_CANCEL};
     use crate::server::{Service, serve_on};
+    use crate::testing::{RawPeer, cancel_request, notification, pipe, request};
     use crate::v2::codec::{EVENTS_CAPABILITY, EVENTS_VERSION};
 
     const V2: u64 = 2;

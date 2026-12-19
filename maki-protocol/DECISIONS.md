@@ -913,7 +913,11 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   `ApiError::Incompatible`, which no resend changes: `RemoteHost` stops dialing, and every
   call fails with that error.
 - A caller that leaves `feed_capacity` live events unread loses its stream, and
-  `RemoteHost` drops it on the host too (decision 21).
+  `RemoteHost` drops it on the host too (decision 21). A catch-up is not live, a
+  rebind's included, so a catch-up's length never costs the stream it rebinds. A rebind
+  that finds the last rebind's catch-up still unread, or `feed_capacity` live events,
+  drops the stream instead, so a caller that never reads on a link that keeps dropping
+  buffers at most `feed_capacity` live events and one catch-up.
 - A native connection serves the host of its own process. Relaying a maki peer to another
   folder's worker is the daemon's job (WP13).
 - Later versions add methods and fields under the same rules as the types. An unknown

@@ -20,13 +20,15 @@ use maki_config::project::{self, TrustMode};
 use maki_protocol::ApiError;
 use maki_providers::Timeouts;
 use maki_storage::StateDir;
+use tempfile::TempDir;
 
 pub use login::{
     LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL, SIGNED_IN_PROVIDER, ScriptedLogins,
     WRONG_PASTE,
 };
 pub use provider::{ScriptedProvider, Turn};
-pub use suite::{Case, guarded_call};
+pub use suite::{Case, Watch, body_lines, chatty_call, guarded_call};
+pub use tools::{CHATTY_LINE_GAP, chatty_line};
 
 use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest};
 use crate::services::login::Logins;
@@ -34,6 +36,7 @@ use crate::services::login::Logins;
 /// The one model spec the scripted policy refuses.
 pub const EXCLUDED_MODEL: &str = "scripted/excluded-model";
 const INVALID_POLICY: &str = "the scripted model policy compiles";
+const NO_STATE_DIR: &str = "a temporary folder for the host's sessions";
 
 /// A host whose sessions run on `provider`, the suite's tools and its
 /// scripted plugin UI, keeping their files in `storage`.
@@ -47,6 +50,15 @@ pub fn local_host(
         plugin_ui: Some(ui::plugin_ui()),
         ..HostParams::new(Arc::new(ScriptedStack::new(provider)), storage)
     })
+}
+
+/// A [`local_host`] whose sessions answer from `script`, and the folder it
+/// keeps them in, which must outlive it.
+pub fn scripted_host(script: Vec<Turn>, settings: HostSettings) -> (Arc<LocalHost>, TempDir) {
+    let state = TempDir::new().expect(NO_STATE_DIR);
+    let storage = StateDir::from_path(state.path().to_path_buf());
+    let host = local_host(ScriptedProvider::new(script), storage, settings);
+    (Arc::new(host), state)
 }
 
 /// Every session on the scripted model with default config, trusted for

@@ -712,8 +712,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::connection::test_support::{RawPeer, connect};
     use crate::connection::{Handler, METHOD};
+    use crate::testing::{RawPeer, connect};
     use crate::translate::acp_subscriber;
     use crate::v2::codec::Peer;
 

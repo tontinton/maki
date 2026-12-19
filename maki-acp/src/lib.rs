@@ -9,6 +9,8 @@ mod pump;
 pub mod remote_host;
 pub mod router;
 pub mod server;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod translate;
 pub mod v2;
 
