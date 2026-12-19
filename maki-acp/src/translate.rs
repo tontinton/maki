@@ -15,6 +15,7 @@ use maki_protocol::{
     UiSupport,
 };
 use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::elicitation;
@@ -25,6 +26,8 @@ const UNNAMED_CLIENT: &str = "acp";
 const WRITE_TOOL: &str = "write";
 const CONTENT_FIELD: &str = "content";
 const APPEND_FIELD: &str = "append";
+const MCP_SERVERS_FIELD: &str = "mcpServers";
+const TYPE_FIELD: &str = "type";
 /// What separates a cut-off reply from the note history adds after it.
 const CUT_NOTE_SEPARATOR: &str = "\n\n";
 const CUTTERS: [Cutter; 2] = [Cutter::User, Cutter::Parent];
@@ -48,7 +51,7 @@ const FILE_TOOLS: &[&str] = &[
 /// Zed renders tool output as markdown, so bare text loses its newlines.
 /// We wrap it in a backtick fence (longer than any run inside the text)
 /// to keep the original formatting.
-fn fenced(text: &str) -> String {
+pub(crate) fn fenced(text: &str) -> String {
     let longest_backtick_run = text
         .split(|c: char| c != '`')
         .map(str::len)
@@ -215,28 +218,53 @@ fn proposed_diff(tool: &str, raw_input: &Value, file: Option<&FileContext>) -> O
     Some(Diff::new(file.path.clone(), new_text).old_text(file.old_text.clone()))
 }
 
-/// File locations the tool call touches, per ACP "Following the Agent". The
-/// client expects absolute paths, so `~` and relative paths are resolved
-/// against the session's home and cwd.
+/// Where in a file a call is at, as its input says.
+pub(crate) struct FileSpot {
+    pub path: PathBuf,
+    /// 1-based.
+    pub line: Option<u32>,
+}
+
+/// A file change a finished call reports.
+pub(crate) struct FileChange<'a> {
+    pub path: &'a Path,
+    /// `None` when the call created the file.
+    pub old_text: Option<&'a str>,
+    pub new_text: &'a str,
+}
+
+/// File locations the tool call touches, per ACP "Following the Agent". v1
+/// lines are 0-based.
 fn tool_locations(
     tool: &str,
     raw_input: Option<&serde_json::Value>,
     cwd: &Path,
     home: Option<&Path>,
 ) -> Vec<ToolCallLocation> {
+    input_spot(tool, raw_input, cwd, home)
+        .map(|spot| location(spot.path, spot.line.map(|line| line - 1)))
+        .into_iter()
+        .collect()
+}
+
+/// The file a file tool's input names. The client expects absolute paths,
+/// so `~` and relative paths are resolved against the session's home and
+/// cwd.
+pub(crate) fn input_spot(
+    tool: &str,
+    raw_input: Option<&serde_json::Value>,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Option<FileSpot> {
     if !FILE_TOOLS.contains(&tool) {
-        return Vec::new();
+        return None;
     }
-    let Some(raw) = raw_input else {
-        return Vec::new();
-    };
-    let Some(path) = input_path(raw) else {
-        return Vec::new();
-    };
-    let Some(resolved) = resolve_path(path, cwd, home) else {
-        return Vec::new();
-    };
-    vec![location(resolved, input_line(tool, raw))]
+    let raw = raw_input?;
+    let path = resolve_path(input_path(raw)?, cwd, home)?;
+    Some(FileSpot {
+        path,
+        line: input_line(tool, raw),
+    })
 }
 
 /// The target file: `path`, or its schema alias `file_path` when the model
@@ -268,18 +296,23 @@ fn resolve_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
     })
 }
 
-/// The line a tool call focuses on, when its input says so. ACP `line` is
-/// 0-based (Zed uses it as a buffer row), but tool inputs are 1-based.
+/// The 1-based line a tool call focuses on, when its input says so. v1
+/// `line` is 0-based (Zed uses it as a buffer row), v2's is 1-based.
 fn input_line(tool: &str, raw_input: &serde_json::Value) -> Option<u32> {
     let key = match tool {
         "read" => "offset",
         "edit_lines" => "start",
-        // insert_lines writes *after* `line`, so the new text's 0-based row
-        // is the raw value itself, and 0 (insert at the top) is valid.
-        "insert_lines" => return raw_input.get("line").and_then(as_number),
+        // insert_lines writes *after* `line`, so the new text starts on the
+        // next one, and 0 (insert at the top) is valid.
+        "insert_lines" => {
+            return raw_input
+                .get("line")
+                .and_then(as_number)
+                .and_then(|line| line.checked_add(1));
+        }
         _ => return None,
     };
-    raw_input.get(key).and_then(as_line).map(|l| l - 1)
+    raw_input.get(key).and_then(as_line)
 }
 
 fn as_line(v: &serde_json::Value) -> Option<u32> {
@@ -313,15 +346,44 @@ fn done_locations(
     cwd: &Path,
     home: Option<&Path>,
 ) -> Vec<ToolCallLocation> {
+    written_path(call, failed, cwd, home)
+        .map(|resolved| location(resolved, None))
+        .into_iter()
+        .collect()
+}
+
+/// What a finished call other than a file tool wrote.
+pub(crate) fn written_path(
+    call: &HostToolCall,
+    failed: bool,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
     if failed || FILE_TOOLS.contains(&call.tool.as_str()) {
-        return Vec::new();
+        return None;
     }
     call.written_path
         .as_deref()
         .and_then(Path::to_str)
         .and_then(|path| resolve_path(path, cwd, home))
-        .map(|resolved| vec![location(resolved, None)])
-        .unwrap_or_default()
+}
+
+/// An empty old text reads as a file the call created.
+pub(crate) fn file_change(content: Option<&ToolContent>) -> Option<FileChange<'_>> {
+    let Some(ToolContent::Diff {
+        path,
+        old_text,
+        new_text,
+        ..
+    }) = content
+    else {
+        return None;
+    };
+    Some(FileChange {
+        path,
+        old_text: old_text.as_deref().filter(|old| !old.is_empty()),
+        new_text,
+    })
 }
 
 fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
@@ -336,22 +398,18 @@ fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpd
         .as_ref()
         .map_or("", |output| output.text.as_str());
 
-    let content = match call
-        .output
-        .as_ref()
-        .and_then(|output| output.content.as_ref())
-    {
-        Some(ToolContent::Diff {
-            path,
-            old_text,
-            new_text,
-            ..
-        }) => {
-            let old_text = old_text.clone().filter(|old| !old.is_empty());
-            let diff = Diff::new(path.clone(), new_text.clone()).old_text(old_text);
+    let change = file_change(
+        call.output
+            .as_ref()
+            .and_then(|output| output.content.as_ref()),
+    );
+    let content = match change {
+        Some(change) => {
+            let diff = Diff::new(change.path, change.new_text)
+                .old_text(change.old_text.map(str::to_owned));
             vec![ToolCallContent::Diff(diff)]
         }
-        _ if text.is_empty() => Vec::new(),
+        None if text.is_empty() => Vec::new(),
         _ => vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
             TextContent::new(fenced(text)),
         )))],
@@ -489,7 +547,7 @@ fn replay_assistant(
 
 /// The reply as the user saw it stream. The note telling the model its reply
 /// was cut short stays in history for the model and out of the replay.
-fn as_streamed(text: &str) -> &str {
+pub(crate) fn as_streamed(text: &str) -> &str {
     CUTTERS
         .into_iter()
         .find_map(|cutter| {
@@ -532,7 +590,7 @@ fn replay_tool_result(id: &str, content: &str, is_error: bool) -> SessionUpdate 
     ))
 }
 
-fn mime_type(media: &ImageMediaType) -> &'static str {
+pub(crate) fn mime_type(media: &ImageMediaType) -> &'static str {
     match media {
         ImageMediaType::Png => "image/png",
         ImageMediaType::Jpeg => "image/jpeg",
@@ -636,6 +694,33 @@ pub fn mcp_servers(servers: &[McpServer]) -> Vec<McpServerConfig> {
         .collect()
 }
 
+/// Since schema 1.22, a server whose fields don't fit its `type` is refused,
+/// where older schemas read it as stdio. Such an entry loses its `type`
+/// here, so it still opens as the stdio server it was before.
+pub fn lenient_mcp_servers(mut params: Value) -> Value {
+    let Some(servers) = params
+        .get_mut(MCP_SERVERS_FIELD)
+        .and_then(Value::as_array_mut)
+    else {
+        return params;
+    };
+    for server in servers {
+        if McpServer::deserialize(&*server).is_ok() {
+            continue;
+        }
+        let Some(entry) = server.as_object() else {
+            continue;
+        };
+        let mut untyped = entry.clone();
+        untyped.remove(TYPE_FIELD);
+        let untyped = Value::Object(untyped);
+        if McpServer::deserialize(&untyped).is_ok() {
+            *server = untyped;
+        }
+    }
+    params
+}
+
 fn headers(headers: &[HttpHeader]) -> Vec<NameValue> {
     headers
         .iter()
@@ -677,6 +762,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use agent_client_protocol_schema::v1::NewSessionRequest;
     use maki_protocol::{ProjectAnswers, ToolCallId as HostToolCallId, ToolOutput};
     use maki_providers::ImageSource;
     use serde_json::json;
@@ -697,6 +783,9 @@ mod tests {
     const NEW_TEXT: &str = "fn main() { run() }\n";
     const APPENDED_TEXT: &str = "fn main() {}\nfn main() { run() }\n";
     const CONTEXT_WINDOW: u32 = 200_000;
+    const MCP_NAME: &str = "docs";
+    const MCP_COMMAND: &str = "/bin/docs-mcp";
+    const MCP_URL: &str = "https://docs.example.com/mcp";
     const MONITOR_NOTE: &str = "[monitor] build failed";
     const NOTICE_LINE: &str = "Background agent finished: find auth";
     const PROMPT: &str = "what changed";
@@ -1237,5 +1326,16 @@ mod tests {
         assert_eq!(subscriber.client.kind, ClientKind::Acp);
         assert!(subscriber.asks.permission);
         assert_eq!(subscriber.asks.question, form);
+    }
+
+    #[test_case(json!({"type": "http", "name": MCP_NAME, "command": MCP_COMMAND, "args": [], "env": []}), true ; "unreadable_http_opens_as_stdio")]
+    #[test_case(json!({"type": "sse", "name": MCP_NAME, "command": MCP_COMMAND, "args": [], "env": []}), true ; "unreadable_sse_opens_as_stdio")]
+    #[test_case(json!({"type": "http", "name": MCP_NAME, "url": MCP_URL, "headers": []}), false ; "http_stays_http")]
+    fn an_mcp_server_older_schemas_read_still_opens(server: Value, stdio: bool) {
+        let params = lenient_mcp_servers(json!({"cwd": CWD, "mcpServers": [server]}));
+        let request: NewSessionRequest = serde_json::from_value(params).unwrap();
+        let servers = mcp_servers(&request.mcp_servers);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(matches!(servers[0], McpServerConfig::Stdio { .. }), stdio);
     }
 }

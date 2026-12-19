@@ -12,7 +12,7 @@ use crate::event::{
 };
 use crate::ids::{AskId, MessageId, RunId, SessionId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
-use crate::ui::{Hint, Keymap, Segment};
+use crate::ui::{Hint, Keymap, Segment, StyledLine};
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
 /// `SessionView::apply` took `event`, so `view` holds the state the event
@@ -85,9 +85,29 @@ pub struct Chunk {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallState {
     pub call: ToolCall,
-    /// The last `ToolBodyPatch::Plain`.
-    pub body: Option<String>,
+    /// Its `ToolBodyPatch`es folded, once one came.
+    pub body: Option<CallBody>,
     pub movable: bool,
+}
+
+/// A call's rendered body, as `ToolBodyPatch::Replace` says it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CallBody {
+    pub head: u32,
+    pub lines: Vec<StyledLine>,
+}
+
+impl CallBody {
+    fn patch(&mut self, patch: &ToolBodyPatch) {
+        match patch {
+            ToolBodyPatch::Append { lines } => self.lines.extend_from_slice(lines),
+            ToolBodyPatch::Replace { head, lines } => {
+                self.head = *head;
+                self.lines.clone_from(lines);
+            }
+            ToolBodyPatch::Unknown(_) => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,12 +318,9 @@ impl ThreadView {
                     );
                 }
             },
-            SessionEvent::ToolBody {
-                call,
-                body: ToolBodyPatch::Plain { text },
-            } => {
+            SessionEvent::ToolBody { call, body } => {
                 if let Some(state) = self.calls.get_mut(call) {
-                    state.body = Some(text.clone());
+                    state.body.get_or_insert_default().patch(body);
                 }
             }
             SessionEvent::ToolMovable { call, movable } => {
@@ -375,6 +392,7 @@ impl ThreadView {
 #[cfg(all(test, feature = "testing"))]
 mod tests {
     use std::collections::HashSet;
+    use std::iter::once;
     use std::path::PathBuf;
 
     use futures::executor::block_on;
@@ -387,7 +405,7 @@ mod tests {
     use crate::{
         AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, DropReason, EndReason,
         EventStream, HostInfo, QueueItemId, QueuedWork, ResumePoint, Seq, SessionApi, SessionInfo,
-        SubscribeRequest, Subscriber, Subscription, TokenUsage, UiSupport,
+        SpanStyle, StyledSpan, SubscribeRequest, Subscriber, Subscription, TokenUsage, UiSupport,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -406,6 +424,8 @@ mod tests {
     const FINAL_INPUT: u64 = 1_500;
     const ITEM: &str = "q-1";
     const OTHER_ITEM: &str = "q-2";
+    const COMMAND_LINE: &str = "$ cargo test";
+    const OUTPUT_LINE: &str = "running 3 tests";
 
     fn fold(events: &[Sequenced]) -> SessionView {
         let mut view = SessionView::default();
@@ -505,6 +525,48 @@ mod tests {
         view.apply(&at(None, closing));
         assert_eq!(status(&view, None), ToolStatus::Error);
         assert_eq!(status(&view, Some(&child)), ToolStatus::Pending);
+    }
+
+    fn line(text: &str) -> StyledLine {
+        StyledLine {
+            spans: vec![StyledSpan {
+                text: text.into(),
+                style: SpanStyle::Default,
+            }],
+        }
+    }
+
+    fn body(patch: ToolBodyPatch) -> SessionEvent {
+        SessionEvent::ToolBody {
+            call: ToolCallId(CALL.into()),
+            body: patch,
+        }
+    }
+
+    #[test_case(
+        &[ToolBodyPatch::Replace { head: 1, lines: vec![line(COMMAND_LINE)] }, ToolBodyPatch::Append { lines: vec![line(OUTPUT_LINE)] }],
+        1, &[COMMAND_LINE, OUTPUT_LINE]
+        ; "append_extends_the_replaced_body"
+    )]
+    #[test_case(
+        &[ToolBodyPatch::Append { lines: vec![line(COMMAND_LINE)] }, ToolBodyPatch::Replace { head: 0, lines: vec![line(OUTPUT_LINE)] }],
+        0, &[OUTPUT_LINE]
+        ; "replace_drops_what_came_before"
+    )]
+    fn body_patches_fold_into_the_call(patches: &[ToolBodyPatch], head: u32, lines: &[&str]) {
+        let events: Vec<Sequenced> = once(call(ToolStatus::Running))
+            .chain(patches.iter().cloned().map(body))
+            .map(|event| at(None, event))
+            .collect();
+        let view = fold(&events);
+        let folded = view.root.calls[&ToolCallId(CALL.into())].body.clone();
+        assert_eq!(
+            folded,
+            Some(CallBody {
+                head,
+                lines: lines.iter().map(|text| line(text)).collect(),
+            })
+        );
     }
 
     #[test]

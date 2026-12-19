@@ -12,17 +12,19 @@ use std::path::PathBuf;
 
 use maki_agent::types::{TodoItem, TodoPriority, TodoStatus};
 use maki_agent::{
-    AgentEvent, DoneReason as AgentDoneReason, EndReason as ControlEnd, GrepFileEntry,
+    AgentEvent, BufWatch, DoneReason as AgentDoneReason, EndReason as ControlEnd, GrepFileEntry,
     GrepLine as AgentGrepLine, InstructionBlock, PartStatus, RunOrigin, RunTotals, SessionControl,
+    SnapshotLine, SpanColor as AgentSpanColor, SpanStyle as AgentSpanStyle,
     SteerKind as AgentSteerKind, SubagentInfo, ToolDoneEvent, ToolOutput as AgentToolOutput,
-    ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent,
+    ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker,
 };
 use maki_protocol::{
     ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, GrepFile,
     GrepLine, Image, InstructionFile, MessageId, Origin, PlanEntry, PlanPriority, PlanStatus,
-    QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId, SessionTotals, SteerKind,
-    Subagent, SubagentEnd, SubagentOptions, SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId,
-    ToolContent, ToolOutput, ToolPart, ToolStatus,
+    QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId, SessionTotals, SpanColor,
+    SpanStyle, SteerKind, StyledLine, StyledSpan, Subagent, SubagentEnd, SubagentOptions,
+    SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId, ToolContent, ToolOutput, ToolPart,
+    ToolStatus,
 };
 use maki_providers::{Message, RequestOptions, Role};
 
@@ -30,6 +32,7 @@ use maki_providers::{Message, RequestOptions, Role};
 /// above it, so every child the projection sees is one of the root's.
 const TOP_LEVEL_DEPTH: u8 = 1;
 const MODEL_SPEC_SEPARATOR: &str = "/";
+const LINE_SEPARATOR: char = '\n';
 
 /// One fact the host learned, fed in the order it learned them.
 #[derive(Debug)]
@@ -86,6 +89,9 @@ pub struct Projection<M> {
     root: Stream,
     /// By the `tool_use` id of the call that opened them.
     subagents: HashMap<String, SubagentSession>,
+    /// Every live tool buffer wakes it, so a call that writes while nothing
+    /// else happens still reaches the clients.
+    waker: UiWaker,
 }
 
 /// What one session of the tree is in the middle of.
@@ -99,6 +105,9 @@ struct Stream {
     /// Calls still open, and moved ones, which can still change. Keyed per
     /// session, since a child repeats its parent's ids.
     calls: HashMap<String, ToolCall>,
+    /// The bodies of the calls in `calls`, and of any that reported one
+    /// since the last sample.
+    bodies: HashMap<String, Body>,
     /// The session's spend so far. The root's counts its descendants' too.
     totals: SessionTotals,
 }
@@ -117,6 +126,76 @@ impl Stream {
         self.message
             .get_or_insert_with(|| MessageId(mint()))
             .clone()
+    }
+
+    /// What each live buffer gained since the last look. A call that left
+    /// `calls` gets this last look and is forgotten, so its next body
+    /// starts with a `Replace`.
+    fn sample(&mut self) -> Vec<SessionEvent> {
+        let events: Vec<SessionEvent> = self
+            .bodies
+            .iter_mut()
+            .filter_map(|(id, body)| Some(tool_body(id, body.sample()?)))
+            .collect();
+        let calls = &self.calls;
+        self.bodies.retain(|id, _| calls.contains_key(id));
+        events
+    }
+
+    fn body(&mut self, id: &str) -> &mut Body {
+        self.bodies.entry(id.to_owned()).or_default()
+    }
+}
+
+/// What the clients were last sent of a call's body, and the live buffer
+/// it streams from.
+#[derive(Default)]
+struct Body {
+    /// `None` until a patch went, so the first one is a `Replace`.
+    sent: Option<SentBody>,
+    live: Option<BufWatch>,
+}
+
+/// A copy, not the buffer's `Arc`: holding that would make every append to
+/// the buffer clone it whole.
+struct SentBody {
+    head: usize,
+    lines: Vec<SnapshotLine>,
+}
+
+impl Body {
+    fn sample(&mut self) -> Option<ToolBodyPatch> {
+        let snapshot = self.live.as_mut()?.changed()?;
+        self.update(snapshot.head, &snapshot.lines)
+    }
+
+    /// `Append` when `lines` only add to what was sent, `None` when they
+    /// add nothing.
+    fn update(&mut self, head: usize, lines: &[SnapshotLine]) -> Option<ToolBodyPatch> {
+        match &mut self.sent {
+            Some(sent) if sent.head == head && lines.starts_with(&sent.lines) => {
+                let added = &lines[sent.lines.len()..];
+                if added.is_empty() {
+                    return None;
+                }
+                sent.lines.extend_from_slice(added);
+                Some(ToolBodyPatch::Append {
+                    lines: added.iter().map(styled_line).collect(),
+                })
+            }
+            _ => Some(self.replace(head, lines)),
+        }
+    }
+
+    fn replace(&mut self, head: usize, lines: &[SnapshotLine]) -> ToolBodyPatch {
+        self.sent = Some(SentBody {
+            head,
+            lines: lines.to_vec(),
+        });
+        ToolBodyPatch::Replace {
+            head: saturate(head),
+            lines: lines.iter().map(styled_line).collect(),
+        }
     }
 }
 
@@ -200,6 +279,7 @@ impl<M: FnMut() -> String> Projection<M> {
                 ..Stream::default()
             },
             subagents: HashMap::new(),
+            waker: UiWaker::default(),
         }
     }
 
@@ -218,7 +298,10 @@ impl<M: FnMut() -> String> Projection<M> {
         &self.root.totals
     }
 
+    /// Live tool buffers are sampled on every input, so what a call wrote
+    /// lands before what happened next.
     pub fn project(&mut self, input: Input<'_>) -> Vec<Projected> {
+        let mut projected = self.sample();
         let mut out = Out::default();
         let session = match input {
             Input::Agent { event, subagent } => {
@@ -244,7 +327,36 @@ impl<M: FnMut() -> String> Projection<M> {
                 None
             }
         };
-        self.stamp(session, out)
+        projected.extend(self.stamp(session, out));
+        projected
+    }
+
+    /// Resolves once a live tool buffer changed. Many changes before the
+    /// next look wake it once, so a chatty call costs one sample per look
+    /// and not one per line.
+    pub async fn changed(&self) {
+        self.waker.woken().await;
+    }
+
+    /// What the live tool buffers gained since the last input or sample.
+    pub fn sample(&mut self) -> Vec<Projected> {
+        let mut projected: Vec<Projected> = self
+            .root
+            .sample()
+            .into_iter()
+            .map(|event| Projected {
+                origin: None,
+                event,
+            })
+            .collect();
+        for subagent in self.subagents.values_mut() {
+            let events = subagent.stream.sample();
+            projected.extend(events.into_iter().map(|event| Projected {
+                origin: Some(subagent.announced.origin.clone()),
+                event,
+            }));
+        }
+        projected
     }
 
     fn agent(&mut self, event: AgentEvent, session: Option<&str>, out: &mut Out) {
@@ -297,10 +409,17 @@ impl<M: FnMut() -> String> Projection<M> {
                 call.raw_input = raw_input;
                 out.push(SessionEvent::ToolCall { call: call.clone() });
             }
-            AgentEvent::ToolOutput { id, content } => out.push(SessionEvent::ToolBody {
-                call: ToolCallId(id),
-                body: ToolBodyPatch::Plain { text: content },
-            }),
+            // The whole output so far, unstyled.
+            AgentEvent::ToolOutput { id, content } => {
+                let lines: Vec<SnapshotLine> = content
+                    .split(LINE_SEPARATOR)
+                    .map(|line| SnapshotLine::plain(line.to_owned()))
+                    .collect();
+                let body = self.stream(session).0.body(&id);
+                if let Some(patch) = body.update(0, &lines) {
+                    out.push(tool_body(&id, patch));
+                }
+            }
             AgentEvent::ToolDone(done) => self.tool_done(*done, session, out),
             AgentEvent::ToolMovable { id, movable } => out.push(SessionEvent::ToolMovable {
                 call: ToolCallId(id),
@@ -437,18 +556,27 @@ impl<M: FnMut() -> String> Projection<M> {
                 id,
                 snapshot,
                 theme_gen: _,
-            } => out.push(SessionEvent::ToolBody {
-                call: ToolCallId(id),
-                body: ToolBodyPatch::Plain {
-                    text: snapshot.text(),
-                },
-            }),
+            } => {
+                let patch = self
+                    .stream(session)
+                    .0
+                    .body(&id)
+                    .replace(snapshot.head, &snapshot.lines);
+                out.push(tool_body(&id, patch));
+            }
             // Styled, and `ToolCall::summary` carries the plain header until
             // WP9's styled ops.
             AgentEvent::ToolHeaderSnapshot { .. } => {}
-            // A shared buffer is a pointer. The host samples it into
-            // `ToolBody` (WP9).
-            AgentEvent::LiveToolBuf { .. } => {}
+            // A shared buffer is a pointer, sampled into `ToolBody` patches
+            // now, on every later input and whenever it wakes the host.
+            AgentEvent::LiveToolBuf { id, body: buf } => {
+                buf.wake_on_change(&self.waker);
+                let body = self.stream(session).0.body(&id);
+                body.live = Some(BufWatch::new(buf));
+                if let Some(patch) = body.sample() {
+                    out.push(tool_body(&id, patch));
+                }
+            }
             AgentEvent::PromptProgress {
                 processed,
                 total,
@@ -762,6 +890,51 @@ fn opens_run(event: &AgentEvent, root: bool) -> bool {
     }
 }
 
+fn tool_body(id: &str, body: ToolBodyPatch) -> SessionEvent {
+    SessionEvent::ToolBody {
+        call: ToolCallId(id.to_owned()),
+        body,
+    }
+}
+
+fn styled_line(line: &SnapshotLine) -> StyledLine {
+    StyledLine {
+        spans: line
+            .spans
+            .iter()
+            .map(|span| StyledSpan {
+                text: span.text.clone(),
+                style: span_style(&span.style),
+            })
+            .collect(),
+    }
+}
+
+fn span_style(style: &AgentSpanStyle) -> SpanStyle {
+    match style {
+        AgentSpanStyle::Default => SpanStyle::Default,
+        AgentSpanStyle::Named(name) => SpanStyle::Named { name: name.clone() },
+        AgentSpanStyle::Inline(inline) => SpanStyle::Inline {
+            fg: inline.fg.map(span_color),
+            bg: inline.bg.map(span_color),
+            bold: inline.bold,
+            italic: inline.italic,
+            underline: inline.underline,
+            dim: inline.dim,
+            strikethrough: inline.strikethrough,
+            reversed: inline.reversed,
+        },
+    }
+}
+
+fn span_color(color: AgentSpanColor) -> SpanColor {
+    match color {
+        AgentSpanColor::Rgb((r, g, b)) => SpanColor::Rgb { r, g, b },
+        AgentSpanColor::Ansi(index) => SpanColor::Ansi { index },
+        AgentSpanColor::Default(_) => SpanColor::Terminal,
+    }
+}
+
 fn is_open(call: &ToolCall) -> bool {
     matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
 }
@@ -983,6 +1156,7 @@ mod tests {
     use std::sync::Arc;
     use std::{env, fs};
 
+    use futures::FutureExt;
     use maki_agent::types::tool_results;
     use maki_agent::{
         BufferSnapshot, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, SharedBuf,
@@ -1047,6 +1221,11 @@ mod tests {
     const CACHED: u32 = 5;
     const DURATION_MS: u64 = 3_000;
     const IMAGE_DATA: &str = "iVBORw0KGgo=";
+    const OUTPUT_FIRST: &str = "Compiling maki";
+    const OUTPUT_NEXT: &str = "Finished dev";
+    const OUTPUT_LAST: &str = "Running tests";
+    const NOT_WOKEN: &str = "a change to a live buffer wakes the host";
+    const WOKEN_PER_LINE: &str = "changes before a look wake the host once";
 
     const RUN_STARTED: &str = "run_started";
     const RUN_ENDED: &str = "run_ended";
@@ -1543,6 +1722,101 @@ mod tests {
         assert_eq!(
             kinds(&projection.project(root(event).input(&explorer))),
             expected
+        );
+    }
+
+    fn output(content: &str) -> Step {
+        root(AgentEvent::ToolOutput {
+            id: CALL.into(),
+            content: content.into(),
+        })
+    }
+
+    fn bodies(projected: &[Projected]) -> Vec<ToolBodyPatch> {
+        projected
+            .iter()
+            .filter_map(|projected| match &projected.event {
+                SessionEvent::ToolBody { body, .. } => Some(body.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn plain_lines(lines: &[&str]) -> Vec<StyledLine> {
+        lines
+            .iter()
+            .map(|text| StyledLine {
+                spans: vec![StyledSpan {
+                    text: (*text).into(),
+                    style: SpanStyle::Default,
+                }],
+            })
+            .collect()
+    }
+
+    fn replaced(lines: &[&str]) -> ToolBodyPatch {
+        ToolBodyPatch::Replace {
+            head: 0,
+            lines: plain_lines(lines),
+        }
+    }
+
+    fn appended_lines(lines: &[&str]) -> ToolBodyPatch {
+        ToolBodyPatch::Append {
+            lines: plain_lines(lines),
+        }
+    }
+
+    fn grown() -> String {
+        [OUTPUT_FIRST, OUTPUT_NEXT].join(LINE_END)
+    }
+
+    #[test_case(
+        vec![output(OUTPUT_FIRST), output(&grown()), output(&grown()), output(OUTPUT_NEXT)],
+        vec![replaced(&[OUTPUT_FIRST]), appended_lines(&[OUTPUT_NEXT]), replaced(&[OUTPUT_NEXT])]
+        ; "appends_while_it_only_grows"
+    )]
+    #[test_case(
+        vec![output(OUTPUT_FIRST), root(tool_done(finished(CALL, TOOL, FILE_TEXT))), output(&grown())],
+        vec![replaced(&[OUTPUT_FIRST]), replaced(&[OUTPUT_FIRST, OUTPUT_NEXT])]
+        ; "starts_over_once_its_call_ended"
+    )]
+    fn tool_output_patches_the_body(steps: Vec<Step>, expected: Vec<ToolBodyPatch>) {
+        let started = vec![Step::Started, root(start(CALL, TOOL))];
+        let projected = project_all(started.into_iter().chain(steps).collect());
+        assert_eq!(bodies(&projected), expected);
+    }
+
+    /// Like a long, chatty bash: the buffer grows while the agent says
+    /// nothing else.
+    #[test]
+    fn a_live_buffer_streams_without_other_input() {
+        let explorer = explorer();
+        let mut projection = projection();
+        let buf = Arc::new(SharedBuf::default());
+        buf.append(SnapshotLine::plain(OUTPUT_FIRST.into()));
+        let live = AgentEvent::LiveToolBuf {
+            id: CALL.into(),
+            body: Arc::clone(&buf),
+        };
+        let mut projected = Vec::new();
+        for step in [Step::Started, root(start(CALL, TOOL)), root(live)] {
+            projected.extend(projection.project(step.input(&explorer)));
+        }
+        buf.append(SnapshotLine::plain(OUTPUT_NEXT.into()));
+        buf.append(SnapshotLine::plain(OUTPUT_LAST.into()));
+        assert!(projection.changed().now_or_never().is_some(), "{NOT_WOKEN}");
+        assert!(projection.changed().now_or_never().is_none(), "{WOKEN_PER_LINE}");
+        projected.extend(projection.sample());
+        buf.set_lines(vec![SnapshotLine::plain(OUTPUT_NEXT.into())]);
+        projected.extend(projection.project(root(AgentEvent::Nudge).input(&explorer)));
+        assert_eq!(
+            bodies(&projected),
+            [
+                replaced(&[OUTPUT_FIRST]),
+                appended_lines(&[OUTPUT_NEXT, OUTPUT_LAST]),
+                replaced(&[OUTPUT_NEXT]),
+            ]
         );
     }
 

@@ -1,0 +1,2218 @@
+//! `SessionEvent` to ACP v2 `session/update` and back, one [`Encoder`] per
+//! connection and root session. The encoder reads the connection's
+//! `SessionView`, so what it restates (the session state, the config) is the
+//! fold's (decision 11), never a copy of its own.
+//!
+//! A peer that advertises [`EVENTS_CAPABILITY`] gets every event, losslessly:
+//! - An event v2 has updates for goes as those updates, filled as a plain
+//!   peer gets them, with the event in the `_meta` of the last one. What the
+//!   standard fields carry exactly (a chunk's text and message id) is left
+//!   out of the `_meta`, see `carried`. A call's upsert keeps the event
+//!   under [`CALL_KEY`] and a body patch under [`BODY_KEY`], since a later
+//!   upsert's `_meta` patches the stored one key by key.
+//! - Any other event goes as a `_sh.maki/<type>` update holding its fields.
+//! - The notification's `_meta` holds the event's `seq`, `by` and `origin`.
+//!   A descendant's events go to its own session id, and each names its
+//!   origin, so a decoder that never saw the `Subagent` still places it.
+//!
+//! A plain peer gets the standard updates alone, plus what v2 says through
+//! state it never sees: the session state around asks, the usage gauge, the
+//! messages a subagent was sent and answered with, and the transcript a
+//! `HistoryReset` leaves.
+//!
+//! An ask is answered through a request, which a plain peer gets in place
+//! of the event. The frontend puts each [`Wire::Ask`] to a client that can
+//! answer its kind, and withdraws it on [`Wire::CancelAsk`] with
+//! `$/cancel_request`.
+
+use std::collections::{HashMap, HashSet};
+use std::iter::once;
+use std::path::{Path, PathBuf};
+
+use agent_client_protocol_schema::MaybeUndefined;
+use agent_client_protocol_schema::v2::{
+    AbsolutePath, AgentMessage, AgentThought, AvailableCommand, AvailableCommandInput,
+    AvailableCommandsUpdate, BackgroundToolCall, BackgroundWork, Command as AcpCommand,
+    CompactionStatus, CompactionUpdate, ConfigOptionUpdate, ContentBlock, ContentChunk, Cost,
+    CumulativeUsage, Diff, DiffChange, DiffFileType, Error as AcpError, ErrorStopReason,
+    IdleStateUpdate, ImageContent, Meta, Notice, NoticeSeverity, OtherSessionUpdate,
+    PlanEntry as AcpPlanEntry, PlanEntryPriority, PlanEntryStatus, PlanItems, PlanUpdate,
+    PlanUpdateContent, ReplayComplete, RequiresActionStateUpdate, RunningStateUpdate,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionId as AcpSessionId, SessionInfoUpdate, SessionMessage, SessionUpdate, StateUpdate,
+    StopReason as AcpStopReason, SubagentUpdate, Terminal, TerminalExitStatus, TerminalOutput,
+    TerminalOutputChunk, TerminalUpdate, TextCommandInput, TokenUsage as AcpTokenUsage,
+    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
+    UpdateSessionNotification, Usage as AcpUsage, UsageUpdate, UserMessage,
+};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use maki_agent::tools::ToolRegistry;
+use maki_protocol::{
+    Ask, AskId, ChunkKind, CommandInfo, CommittedMessage, CompactionStage, DoneReason, MessageId,
+    ModelInfo, Origin, PlanEntry, PlanPriority, PlanStatus, RunOutcome, Seq, Sequenced,
+    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, StyledLine, SubagentEnd,
+    SubagentStatus, SubscriptionId, TokenUsage, ToolBodyPatch, ToolCall, ToolCallId, ToolOutput,
+    ToolStatus,
+};
+use maki_providers::{ContentBlock as MsgBlock, Message, Role};
+use serde_json::{Map, Value};
+use similar::Algorithm;
+use similar::udiff::unified_diff;
+use thiserror::Error;
+use tracing::warn;
+
+use crate::connection::INTERNAL_ERROR;
+use crate::methods::{MODE_BUILD, MODE_PLAN, MODEL_CONFIG_ID, mode_id};
+use crate::translate::{
+    FileChange, as_streamed, fenced, file_change, input_spot, mime_type, written_path,
+};
+
+/// The capability `_meta` entry of a peer that reads this codec's
+/// extensions, valued with the version it reads (decision 1).
+pub const EVENTS_CAPABILITY: &str = "sh.maki/events";
+pub const EVENTS_VERSION: u64 = 1;
+/// Where a standard update carries its event for a maki peer.
+pub const EVENT_KEY: &str = "sh.maki/event";
+/// Where a call's upsert carries its `ToolCall` event, the call's whole state.
+pub const CALL_KEY: &str = "sh.maki/call";
+/// Where an update carries its `ToolBody` event, a patch to the call's body.
+pub const BODY_KEY: &str = "sh.maki/body";
+const SEQ_KEY: &str = "sh.maki/seq";
+const BY_KEY: &str = "sh.maki/by";
+const ORIGIN_KEY: &str = "sh.maki/origin";
+/// The `sessionUpdate` of an event v2 has no update for, before its type,
+/// and of a value v2 has no name for.
+const EXTENSION_PREFIX: &str = "_sh.maki/";
+const TYPE: &str = "type";
+const SESSION_ID: &str = "sessionId";
+const UPDATE: &str = "update";
+const UPDATE_KIND: &str = "sessionUpdate";
+const META: &str = "_meta";
+const MESSAGE_ID: &str = "messageId";
+const CONTENT: &str = "content";
+const TEXT: &str = "text";
+const MESSAGE_CHUNK: &str = "message_chunk";
+const TOOL_CALL: &str = "tool_call";
+const TOOL_BODY: &str = "tool_body";
+const MESSAGE_FIELD: &str = "message";
+const DELTA_FIELD: &str = "delta";
+const CHUNK_CARRIED: &[(&str, &[&str])] = &[
+    (MESSAGE_FIELD, &[MESSAGE_ID]),
+    (DELTA_FIELD, &[CONTENT, TEXT]),
+];
+/// The session has one todo list, and v2 names each plan.
+const PLAN_ID: &str = "todo";
+const COMPACTION_PREFIX: &str = "compaction-";
+const PROMPT_SUFFIX: &str = "prompt";
+const SUMMARY_SUFFIX: &str = "summary";
+/// Its output streams to a v2 terminal named by the call's id.
+const BASH_TOOL: &str = "bash";
+const COMMAND_FIELD: &str = "command";
+const TERMINAL_NEWLINE: &str = "\r\n";
+const PATCH_CONTEXT: usize = 3;
+const DEV_NULL: &str = "/dev/null";
+const NEW_FILE_MODE: &str = "new file mode 100644\n";
+/// Model pricing is quoted in US dollars.
+const CURRENCY: &str = "USD";
+/// What a value this build cannot name reads as.
+const UNKNOWN: &str = "unknown";
+const MODE_CONFIG: &str = "mode";
+const YOLO_CONFIG: &str = "yolo";
+const MODEL_NAME: &str = "Model";
+const MODE_NAME: &str = "Mode";
+const YOLO_NAME: &str = "Yolo";
+const MODES: [(&str, &str); 2] = [(MODE_BUILD, "Build"), (MODE_PLAN, "Plan")];
+
+/// What the client said it reads, in its capability `_meta`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Peer {
+    /// Gets every event, losslessly.
+    Maki,
+    /// Gets the standard updates, and loses what they cannot say.
+    #[default]
+    Plain,
+}
+
+impl Peer {
+    pub fn from_capabilities(meta: Option<&Meta>) -> Self {
+        let version = meta
+            .and_then(|meta| meta.get(EVENTS_CAPABILITY))
+            .and_then(Value::as_u64);
+        match version {
+            Some(version) if version >= EVENTS_VERSION => Self::Maki,
+            _ => Self::Plain,
+        }
+    }
+}
+
+/// The capability `_meta` that tells a peer this side reads and writes the
+/// codec's extensions.
+pub fn advertised() -> Meta {
+    Meta::from_iter([(EVENTS_CAPABILITY.to_owned(), EVENTS_VERSION.into())])
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wire {
+    Update(Box<UpdateSessionNotification>),
+    /// For the frontend to put to the client, if the client can answer it.
+    Ask {
+        id: AskId,
+        ask: Ask,
+    },
+    /// Another client or the host resolved the ask, so the request the
+    /// frontend made for it goes with `$/cancel_request`.
+    CancelAsk(AskId),
+}
+
+/// What a committed message went to a plain peer as, so a `HistoryReset`
+/// that cuts it can blank it.
+enum Upserted {
+    Nothing,
+    User,
+    Agent { thought: bool },
+}
+
+struct SentMessage {
+    id: MessageId,
+    upserted: Upserted,
+}
+
+pub struct Encoder {
+    root: SessionId,
+    /// The connection's own, so an ask it answered is not cancelled on it.
+    subscription: SubscriptionId,
+    peer: Peer,
+    /// What relative paths in calls resolve against.
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+    /// Per session, the `seq` of the compaction start still open, which
+    /// names the compaction.
+    compactions: HashMap<SessionId, Seq>,
+    /// Plain peers only: per session, every committed message in order.
+    transcripts: HashMap<SessionId, Vec<SentMessage>>,
+    /// Plain peers only: the `session_message` ids already sent.
+    relayed: HashSet<String>,
+}
+
+impl Encoder {
+    pub fn new(
+        root: SessionId,
+        subscription: SubscriptionId,
+        peer: Peer,
+        cwd: PathBuf,
+        home: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            root,
+            subscription,
+            peer,
+            cwd,
+            home,
+            compactions: HashMap::new(),
+            transcripts: HashMap::new(),
+            relayed: HashSet::new(),
+        }
+    }
+
+    /// `view` is the connection's, with `sequenced` already applied.
+    pub fn encode(&mut self, view: &SessionView, sequenced: &Sequenced) -> Vec<Wire> {
+        let Sequenced {
+            seq,
+            origin,
+            by,
+            event,
+        } = sequenced;
+        let session = origin
+            .as_ref()
+            .map_or(&self.root, |origin| &origin.child)
+            .clone();
+        // TODO(WP16): plugin UI that waits on an answer may move to
+        // `_sh.maki/ui/*` requests. Until then a `Ui` goes to a maki peer as
+        // an extension update and to a plain one not at all.
+        let standard = self.standard(view, &session, *seq, origin.as_ref(), event);
+        let mut wire: Vec<Wire> = match self.peer {
+            Peer::Maki => {
+                let meta = sequence_meta(*seq, origin.as_ref(), by.as_ref());
+                maki_updates(event, standard)
+                    .into_iter()
+                    .map(|update| notification(&session, update, Some(meta.clone())))
+                    .collect()
+            }
+            Peer::Plain => {
+                let derived = self.fallback(view, &session, event, &standard);
+                standard
+                    .into_iter()
+                    .map(|update| (session.clone(), update))
+                    .chain(derived)
+                    .map(|(session, update)| notification(&session, update, None))
+                    .collect()
+            }
+        };
+        match event {
+            SessionEvent::Ask { id, ask } => wire.push(Wire::Ask {
+                id: id.clone(),
+                ask: ask.clone(),
+            }),
+            SessionEvent::AskResolved { id, .. } if by.as_ref() != Some(&self.subscription) => {
+                wire.push(Wire::CancelAsk(id.clone()));
+            }
+            _ => {}
+        }
+        wire
+    }
+
+    /// The updates a plain peer gets for the event.
+    fn standard(
+        &mut self,
+        view: &SessionView,
+        session: &SessionId,
+        seq: Seq,
+        origin: Option<&Origin>,
+        event: &SessionEvent,
+    ) -> Vec<SessionUpdate> {
+        let root = origin.is_none();
+        let update = match event {
+            SessionEvent::RunStarted { .. } if root => SessionUpdate::StateUpdate(root_state(view)),
+            SessionEvent::RunStarted { .. } => {
+                SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new()))
+            }
+            SessionEvent::RunEnded { outcome, .. } => {
+                let mut idle = IdleStateUpdate::new().stop_reason(stop_reason(outcome));
+                if root {
+                    idle = idle.background(background(view));
+                }
+                SessionUpdate::StateUpdate(StateUpdate::Idle(idle))
+            }
+            SessionEvent::MessageChunk {
+                message,
+                kind,
+                delta,
+            } => match message_chunk(message, kind, delta) {
+                Some(update) => update,
+                None => return Vec::new(),
+            },
+            SessionEvent::MessageCommitted(committed) => return message_upserts(committed),
+            SessionEvent::ToolCall { call } => return self.tool_call(call),
+            SessionEvent::ToolBody { call, body } => return tool_body(view, origin, call, body),
+            SessionEvent::Retry { message, .. } => notice(NoticeSeverity::Warning, message, None),
+            SessionEvent::Observation { text, detail, .. } => {
+                notice(NoticeSeverity::Info, text, detail.clone())
+            }
+            SessionEvent::Notice { text } => notice(NoticeSeverity::Info, text, None),
+            SessionEvent::Background { .. } if root => SessionUpdate::StateUpdate(root_state(view)),
+            SessionEvent::Usage { model, turn, .. } => SessionUpdate::TokenUsage(
+                AcpTokenUsage::new(usage(&turn.usage)).model(model.clone()),
+            ),
+            SessionEvent::Plan { entries } => plan(entries),
+            SessionEvent::Config { config } => config_update(config, &view.models),
+            SessionEvent::Models { models } => match &view.config {
+                Some(config) => config_update(config, models),
+                None => return Vec::new(),
+            },
+            SessionEvent::Commands { commands } => available_commands(commands),
+            SessionEvent::Title { title } => {
+                SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(title.clone()))
+            }
+            SessionEvent::Subagent {
+                origin,
+                name,
+                ended,
+                ..
+            } => subagent_update(origin, name, ended.as_ref()),
+            SessionEvent::Compaction { stage } => match self.compaction(session, seq, stage) {
+                Some(update) => update,
+                None => return Vec::new(),
+            },
+            SessionEvent::ReplayComplete => SessionUpdate::ReplayComplete(ReplayComplete::new()),
+            _ => return Vec::new(),
+        };
+        vec![update]
+    }
+
+    /// What a plain peer cannot work out from the standard updates alone.
+    fn fallback(
+        &mut self,
+        view: &SessionView,
+        session: &SessionId,
+        event: &SessionEvent,
+        standard: &[SessionUpdate],
+    ) -> Vec<(SessionId, SessionUpdate)> {
+        let updates = match event {
+            SessionEvent::MessageCommitted(committed) => {
+                self.transcripts
+                    .entry(session.clone())
+                    .or_default()
+                    .push(SentMessage {
+                        id: committed.id.clone(),
+                        upserted: upserted(standard),
+                    });
+                Vec::new()
+            }
+            SessionEvent::HistoryReset {
+                keep_through,
+                messages,
+            } => self.replay(session, keep_through.as_ref(), messages),
+            // Only foreground work waits on an ask, so an idle session stays
+            // idle (v2 "Session States").
+            SessionEvent::Ask { .. } | SessionEvent::AskResolved { .. } if root_running(view) => {
+                return vec![(
+                    self.root.clone(),
+                    SessionUpdate::StateUpdate(root_state(view)),
+                )];
+            }
+            SessionEvent::Usage {
+                totals,
+                context_size,
+                context_window,
+                ..
+            } => vec![usage_update(totals, *context_size, *context_window)],
+            SessionEvent::Subagent {
+                origin,
+                prompt,
+                ended,
+                ..
+            } => self.subagent_messages(session, origin, prompt.as_deref(), ended.as_ref()),
+            _ => Vec::new(),
+        };
+        updates
+            .into_iter()
+            .map(|update| (session.clone(), update))
+            .collect()
+    }
+
+    /// The call's whole state. Its content is the output once it ended, and
+    /// left to its body until then. A `bash` call's body is a terminal.
+    fn tool_call(&self, call: &ToolCall) -> Vec<SessionUpdate> {
+        let id = &call.id.0;
+        let bash = call.tool == BASH_TOOL;
+        let mut update = ToolCallUpdate::new(id.clone())
+            .name(call.tool.clone())
+            .title(call.summary.clone().unwrap_or_else(|| call.tool.clone()))
+            .kind(tool_kind(&call.tool))
+            .raw_input(call.raw_input.clone());
+        if let Some(status) = tool_status(&call.status) {
+            update = update.status(status);
+        }
+        let terminal = (bash && (call.output.is_none() || call.backgrounded))
+            .then(|| ToolCallContent::from(Terminal::new(id.clone())));
+        let output = call.output.as_ref();
+        if terminal.is_some() || output.is_some() {
+            let shown = output.map(|output| self.output_content(output));
+            update = update.content(
+                terminal
+                    .into_iter()
+                    .chain(shown.into_iter().flatten())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if let Some(text) = output
+            .map(|output| &output.text)
+            .filter(|text| !text.is_empty())
+        {
+            update = update.raw_output(Value::String(text.clone()));
+        }
+        let locations = self.locations(call);
+        if !locations.is_empty() {
+            update = update.locations(locations);
+        }
+        let update = SessionUpdate::ToolCallUpdate(update);
+        if !bash {
+            return vec![update];
+        }
+        vec![SessionUpdate::TerminalUpdate(self.terminal(call)), update]
+    }
+
+    /// As v1 shows it: a diff for a file change, else the text fenced.
+    fn output_content(&self, output: &ToolOutput) -> Vec<ToolCallContent> {
+        if let Some(change) = file_change(output.content.as_ref()) {
+            return vec![ToolCallContent::from(self.diff(&change))];
+        }
+        if output.text.is_empty() {
+            return Vec::new();
+        }
+        vec![ToolCallContent::from(fenced(&output.text))]
+    }
+
+    fn diff(&self, change: &FileChange<'_>) -> Diff {
+        let path = self.cwd.join(change.path);
+        let operation = match change.old_text {
+            Some(_) => DiffChange::modify(path.clone()),
+            None => DiffChange::add(path.clone()),
+        };
+        Diff::patch(
+            git_patch(&path, change.old_text, change.new_text),
+            vec![operation.file_type(DiffFileType::Text)],
+        )
+    }
+
+    /// The file a file tool's input names, with its 1-based line, or what
+    /// another tool wrote once it ended.
+    fn locations(&self, call: &ToolCall) -> Vec<ToolCallLocation> {
+        let home = self.home.as_deref();
+        let failed = !matches!(call.status, ToolStatus::Done);
+        input_spot(&call.tool, call.raw_input.as_ref(), &self.cwd, home)
+            .map(|spot| ToolCallLocation::new(spot.path).line(spot.line))
+            .or_else(|| written_path(call, failed, &self.cwd, home).map(ToolCallLocation::new))
+            .into_iter()
+            .collect()
+    }
+
+    /// A moved call's command runs on, so only an ended call in place has
+    /// exited.
+    fn terminal(&self, call: &ToolCall) -> TerminalUpdate {
+        let mut terminal =
+            TerminalUpdate::new(call.id.0.clone()).cwd(AbsolutePath::new(self.cwd.clone()));
+        if let Some(command) = call
+            .raw_input
+            .as_ref()
+            .and_then(|input| input.get(COMMAND_FIELD))
+            .and_then(Value::as_str)
+        {
+            terminal = terminal.command(command);
+        }
+        if call.output.is_some() && !call.backgrounded {
+            terminal = terminal.exit_status(TerminalExitStatus::new());
+        }
+        terminal
+    }
+
+    /// Named by the `seq` of its start, which every replay of the log
+    /// repeats. A connection that resumed past the start names the end by
+    /// its own `seq`.
+    fn compaction(
+        &mut self,
+        session: &SessionId,
+        seq: Seq,
+        stage: &CompactionStage,
+    ) -> Option<SessionUpdate> {
+        let (started, status) = match stage {
+            CompactionStage::Started { .. } => {
+                self.compactions.insert(session.clone(), seq);
+                (seq, CompactionStatus::InProgress)
+            }
+            CompactionStage::Done { .. } => (
+                self.compactions.remove(session).unwrap_or(seq),
+                CompactionStatus::Completed,
+            ),
+            CompactionStage::Unknown(_) => return None,
+        };
+        let mut update =
+            CompactionUpdate::new(format!("{COMPACTION_PREFIX}{}", started.0)).status(status);
+        if let CompactionStage::Done { summary, .. } = stage {
+            update = update.summary(vec![ContentBlock::from(summary.clone())]);
+        }
+        Some(SessionUpdate::CompactionUpdate(update))
+    }
+
+    /// v2 upserts messages by id and cannot drop one, so a message the reset
+    /// cut is sent again empty, and what it sends is upserted.
+    fn replay(
+        &mut self,
+        session: &SessionId,
+        keep_through: Option<&MessageId>,
+        messages: &[CommittedMessage],
+    ) -> Vec<SessionUpdate> {
+        let transcript = self.transcripts.entry(session.clone()).or_default();
+        let kept = keep_through
+            .and_then(|id| transcript.iter().position(|sent| sent.id == *id))
+            .map_or(0, |last| last + 1);
+        let cut = transcript.split_off(kept);
+        let upserts: Vec<Vec<SessionUpdate>> = messages.iter().map(message_upserts).collect();
+        transcript.extend(
+            messages
+                .iter()
+                .zip(&upserts)
+                .map(|(committed, updates)| SentMessage {
+                    id: committed.id.clone(),
+                    upserted: upserted(updates),
+                }),
+        );
+        let resent: HashSet<&MessageId> = messages.iter().map(|committed| &committed.id).collect();
+        cut.iter()
+            .filter(|gone| !resent.contains(&gone.id))
+            .flat_map(blanked)
+            .chain(upserts.into_iter().flatten())
+            .collect()
+    }
+
+    /// The prompt a subagent was sent and the summary it answered with, as
+    /// messages between its parent and it, each sent once.
+    fn subagent_messages(
+        &mut self,
+        parent: &SessionId,
+        origin: &Origin,
+        prompt: Option<&str>,
+        ended: Option<&SubagentEnd>,
+    ) -> Vec<SessionUpdate> {
+        let child = &origin.child;
+        let sent = prompt.map(|text| (format!("{child}/{PROMPT_SUFFIX}"), parent, child, text));
+        let answered = ended
+            .and_then(|end| end.summary.as_deref())
+            .map(|text| (format!("{child}/{SUMMARY_SUFFIX}"), child, parent, text));
+        sent.into_iter()
+            .chain(answered)
+            .filter(|(id, ..)| self.relayed.insert(id.clone()))
+            .map(|(id, sender, recipient, text)| {
+                SessionUpdate::SessionMessage(
+                    SessionMessage::new(id)
+                        .sender_session_id(AcpSessionId::new(sender.0.clone()))
+                        .recipient_session_id(AcpSessionId::new(recipient.0.clone()))
+                        .content(vec![ContentBlock::from(text.to_owned())]),
+                )
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("the session update has no `{0}`")]
+    Missing(&'static str),
+    #[error("an update for session {0}, which names no origin of it")]
+    UnknownSession(String),
+    #[error("malformed maki event: {0}")]
+    Malformed(#[from] serde_json::Error),
+}
+
+/// Reads a maki host's `session/update`s back into the events they carry.
+pub struct Decoder {
+    root: SessionId,
+}
+
+impl Decoder {
+    pub fn new(root: SessionId) -> Self {
+        Self { root }
+    }
+
+    /// The event the params of a `session/update` carry. `None` for an
+    /// update that carries none, like the first of an event's several.
+    pub fn decode(&self, params: &Value) -> Result<Option<Sequenced>, DecodeError> {
+        let update = params.get(UPDATE).ok_or(DecodeError::Missing(UPDATE))?;
+        let Some(fields) = event_fields(update)? else {
+            return Ok(None);
+        };
+        let event: SessionEvent = serde_json::from_value(Value::Object(fields))?;
+        let session = params
+            .get(SESSION_ID)
+            .and_then(Value::as_str)
+            .ok_or(DecodeError::Missing(SESSION_ID))?;
+        let meta = params.get(META);
+        let origin = self.origin(session, meta)?;
+        let seq = meta
+            .and_then(|meta| meta.get(SEQ_KEY))
+            .and_then(Value::as_u64)
+            .ok_or(DecodeError::Missing(SEQ_KEY))?;
+        let by = meta
+            .and_then(|meta| meta.get(BY_KEY))
+            .and_then(Value::as_str)
+            .map(|by| SubscriptionId(by.to_owned()));
+        Ok(Some(Sequenced {
+            seq: Seq(seq),
+            origin,
+            by,
+            event,
+        }))
+    }
+
+    fn origin(&self, session: &str, meta: Option<&Value>) -> Result<Option<Origin>, DecodeError> {
+        if session == self.root.0 {
+            return Ok(None);
+        }
+        let unknown = || DecodeError::UnknownSession(session.to_owned());
+        let origin = meta
+            .and_then(|meta| meta.get(ORIGIN_KEY))
+            .ok_or_else(unknown)?;
+        let origin: Origin = serde_json::from_value(origin.clone())?;
+        if origin.child.0 != session {
+            return Err(unknown());
+        }
+        Ok(Some(origin))
+    }
+}
+
+fn event_fields(update: &Value) -> Result<Option<Map<String, Value>>, DecodeError> {
+    let kind = update
+        .get(UPDATE_KIND)
+        .and_then(Value::as_str)
+        .ok_or(DecodeError::Missing(UPDATE_KIND))?;
+    if let Some(tag) = kind.strip_prefix(EXTENSION_PREFIX) {
+        let mut fields = update.as_object().cloned().unwrap_or_default();
+        fields.remove(UPDATE_KIND);
+        fields.insert(TYPE.to_owned(), tag.into());
+        return Ok(Some(fields));
+    }
+    let carried_event = update.get(META).and_then(|meta| {
+        [EVENT_KEY, CALL_KEY, BODY_KEY]
+            .into_iter()
+            .find_map(|key| meta.get(key))
+    });
+    let Some(Value::Object(carried_event)) = carried_event else {
+        return Ok(None);
+    };
+    let mut fields = carried_event.clone();
+    for &(field, path) in carried(fields.get(TYPE).and_then(Value::as_str)) {
+        let value = path
+            .iter()
+            .try_fold(update, |value, key| value.get(*key))
+            .ok_or(DecodeError::Missing(field))?;
+        fields.insert(field.to_owned(), value.clone());
+    }
+    Ok(Some(fields))
+}
+
+/// Event fields a standard update carries exactly, which its `_meta` leaves
+/// out: each field of the event with this tag, and its path in the update.
+fn carried(tag: Option<&str>) -> &'static [(&'static str, &'static [&'static str])] {
+    match tag {
+        Some(MESSAGE_CHUNK) => CHUNK_CARRIED,
+        _ => &[],
+    }
+}
+
+/// The standard updates with the event in the last one's `_meta`, or the
+/// event as an extension update when there are none.
+fn maki_updates(event: &SessionEvent, mut standard: Vec<SessionUpdate>) -> Vec<SessionUpdate> {
+    let mut fields = match serde_json::to_value(event) {
+        Ok(Value::Object(fields)) => fields,
+        Ok(other) => {
+            warn!(event = %other, "an event that is no JSON object has no v2 update");
+            return standard;
+        }
+        Err(e) => {
+            warn!(error = %e, "an event that cannot be encoded has no v2 update");
+            return standard;
+        }
+    };
+    if standard.is_empty() {
+        let Some(Value::String(tag)) = fields.remove(TYPE) else {
+            warn!("an event with no type has no v2 update");
+            return standard;
+        };
+        let other = OtherSessionUpdate::new(
+            format!("{EXTENSION_PREFIX}{tag}"),
+            fields.into_iter().collect(),
+        );
+        return vec![SessionUpdate::Other(other)];
+    }
+    let tag = fields.get(TYPE).and_then(Value::as_str);
+    let key = match tag {
+        Some(TOOL_CALL) => CALL_KEY,
+        Some(TOOL_BODY) => BODY_KEY,
+        _ => EVENT_KEY,
+    };
+    for &(field, _) in carried(tag) {
+        fields.remove(field);
+    }
+    if let Some(last) = standard.last_mut() {
+        set_meta(
+            last,
+            Meta::from_iter([(key.to_owned(), Value::Object(fields))]),
+        );
+    }
+    standard
+}
+
+/// Every update [`Encoder::standard`] can end with needs an arm here, or a
+/// maki peer loses its event.
+fn set_meta(update: &mut SessionUpdate, meta: Meta) {
+    match update {
+        SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::AgentThoughtChunk(chunk) => {
+            chunk.meta = Some(meta);
+        }
+        SessionUpdate::UserMessage(message) => message.meta = MaybeUndefined::Value(meta),
+        SessionUpdate::AgentMessage(message) => message.meta = MaybeUndefined::Value(meta),
+        SessionUpdate::AgentThought(thought) => thought.meta = MaybeUndefined::Value(meta),
+        SessionUpdate::StateUpdate(StateUpdate::Running(state)) => state.meta = Some(meta),
+        SessionUpdate::StateUpdate(StateUpdate::Idle(state)) => state.meta = Some(meta),
+        SessionUpdate::StateUpdate(StateUpdate::RequiresAction(state)) => state.meta = Some(meta),
+        SessionUpdate::ToolCallUpdate(call) => call.meta = MaybeUndefined::Value(meta),
+        SessionUpdate::TerminalUpdate(terminal) => terminal.meta = MaybeUndefined::Value(meta),
+        SessionUpdate::TerminalOutputChunk(chunk) => chunk.meta = Some(meta),
+        SessionUpdate::PlanUpdate(plan) => plan.meta = Some(meta),
+        SessionUpdate::AvailableCommandsUpdate(commands) => commands.meta = Some(meta),
+        SessionUpdate::ConfigOptionUpdate(config) => config.meta = Some(meta),
+        SessionUpdate::SessionInfoUpdate(info) => info.meta = MaybeUndefined::Value(meta),
+        SessionUpdate::Notice(notice) => notice.meta = Some(meta),
+        SessionUpdate::CompactionUpdate(compaction) => {
+            compaction.meta = MaybeUndefined::Value(meta);
+        }
+        SessionUpdate::ReplayComplete(replay) => replay.meta = Some(meta),
+        SessionUpdate::SubagentUpdate(subagent) => subagent.meta = MaybeUndefined::Value(meta),
+        SessionUpdate::TokenUsage(usage) => usage.meta = Some(meta),
+        _ => warn!("a standard update with no room for its maki event"),
+    }
+}
+
+fn notification(session: &SessionId, update: SessionUpdate, meta: Option<Meta>) -> Wire {
+    Wire::Update(Box::new(
+        UpdateSessionNotification::new(session.0.clone(), update).meta(meta),
+    ))
+}
+
+fn sequence_meta(seq: Seq, origin: Option<&Origin>, by: Option<&SubscriptionId>) -> Meta {
+    let mut meta = Meta::from_iter([(SEQ_KEY.to_owned(), seq.0.into())]);
+    if let Some(by) = by {
+        meta.insert(BY_KEY.to_owned(), by.0.clone().into());
+    }
+    match origin.map(serde_json::to_value) {
+        Some(Ok(origin)) => {
+            meta.insert(ORIGIN_KEY.to_owned(), origin);
+        }
+        Some(Err(e)) => warn!(error = %e, "an origin that cannot be encoded"),
+        None => {}
+    }
+    meta
+}
+
+fn root_running(view: &SessionView) -> bool {
+    view.root.runs.last().is_some_and(|run| run.ended.is_none())
+}
+
+/// The root's foreground state. An ask blocks it only while it runs, and
+/// only if the ask is not one of background work.
+fn root_state(view: &SessionView) -> StateUpdate {
+    let background = background(view);
+    if !root_running(view) {
+        StateUpdate::Idle(IdleStateUpdate::new().background(background))
+    } else if view
+        .asks
+        .iter()
+        .any(|pending| blocks_foreground(view, &pending.ask))
+    {
+        StateUpdate::RequiresAction(RequiresActionStateUpdate::new().background(background))
+    } else {
+        StateUpdate::Running(RunningStateUpdate::new().background(background))
+    }
+}
+
+fn blocks_foreground(view: &SessionView, ask: &Ask) -> bool {
+    let call = match ask {
+        Ask::Permission(permission) if permission.origin.is_none() => Some(&permission.tool_call),
+        Ask::Question { tool_call, .. } => tool_call.as_ref(),
+        _ => None,
+    };
+    !call.is_some_and(|call| view.background.iter().any(|task| task.call == *call))
+}
+
+fn background(view: &SessionView) -> Vec<BackgroundWork> {
+    view.background
+        .iter()
+        .map(|task| BackgroundWork::ToolCall(BackgroundToolCall::new(task.call.0.clone())))
+        .collect()
+}
+
+fn message_chunk(message: &MessageId, kind: &ChunkKind, delta: &str) -> Option<SessionUpdate> {
+    let chunk = || ContentChunk::new(ContentBlock::from(delta.to_owned()), message.0.clone());
+    match kind {
+        ChunkKind::Text | ChunkKind::Progress => Some(SessionUpdate::AgentMessageChunk(chunk())),
+        ChunkKind::Thinking => Some(SessionUpdate::AgentThoughtChunk(chunk())),
+        ChunkKind::Unknown(_) => None,
+    }
+}
+
+/// A prompt or a reply, as the user saw it stream: a reply's thoughts and
+/// its words, each under the message's id. Host text, like tool results,
+/// has no v2 message.
+fn message_upserts(committed: &CommittedMessage) -> Vec<SessionUpdate> {
+    let CommittedMessage { id, message } = committed;
+    match message.role {
+        Role::User if message.is_from_host() => Vec::new(),
+        Role::User => {
+            let content = user_content(message);
+            if content.is_empty() {
+                return Vec::new();
+            }
+            vec![SessionUpdate::UserMessage(
+                UserMessage::new(id.0.clone()).content(content),
+            )]
+        }
+        Role::Assistant => {
+            let (thoughts, words) = assistant_content(message);
+            let thought = (!thoughts.is_empty()).then(|| {
+                SessionUpdate::AgentThought(AgentThought::new(id.0.clone()).content(thoughts))
+            });
+            thought
+                .into_iter()
+                .chain(once(SessionUpdate::AgentMessage(
+                    AgentMessage::new(id.0.clone()).content(words),
+                )))
+                .collect()
+        }
+    }
+}
+
+fn user_content(message: &Message) -> Vec<ContentBlock> {
+    let text = message
+        .user_text()
+        .map(|text| ContentBlock::from(text.to_owned()));
+    let images = message.content.iter().filter_map(|block| match block {
+        MsgBlock::Image { source } => Some(ContentBlock::Image(ImageContent::new(
+            source.data.to_string(),
+            mime_type(&source.media_type),
+        ))),
+        _ => None,
+    });
+    text.into_iter().chain(images).collect()
+}
+
+/// A progress note streams as words, other thinking as thoughts.
+fn assistant_content(message: &Message) -> (Vec<ContentBlock>, Vec<ContentBlock>) {
+    let mut thoughts = Vec::new();
+    let mut words = Vec::new();
+    for block in &message.content {
+        match block {
+            MsgBlock::Text { text } => words.push(ContentBlock::from(as_streamed(text).to_owned())),
+            MsgBlock::Thinking {
+                thinking,
+                progress_update: true,
+                ..
+            } => words.push(ContentBlock::from(thinking.clone())),
+            MsgBlock::Thinking { thinking, .. } => {
+                thoughts.push(ContentBlock::from(thinking.clone()));
+            }
+            _ => {}
+        }
+    }
+    (thoughts, words)
+}
+
+fn upserted(updates: &[SessionUpdate]) -> Upserted {
+    let thought = updates
+        .iter()
+        .any(|update| matches!(update, SessionUpdate::AgentThought(_)));
+    match updates.last() {
+        Some(SessionUpdate::UserMessage(_)) => Upserted::User,
+        Some(SessionUpdate::AgentMessage(_)) => Upserted::Agent { thought },
+        _ => Upserted::Nothing,
+    }
+}
+
+fn blanked(sent: &SentMessage) -> Vec<SessionUpdate> {
+    let id = &sent.id.0;
+    match sent.upserted {
+        Upserted::Nothing => Vec::new(),
+        Upserted::User => vec![SessionUpdate::UserMessage(
+            UserMessage::new(id.clone()).content(Vec::new()),
+        )],
+        Upserted::Agent { thought } => thought
+            .then(|| SessionUpdate::AgentThought(AgentThought::new(id.clone()).content(Vec::new())))
+            .into_iter()
+            .chain(once(SessionUpdate::AgentMessage(
+                AgentMessage::new(id.clone()).content(Vec::new()),
+            )))
+            .collect(),
+    }
+}
+
+/// A `bash` body streams to its terminal. Any other body is the call's
+/// content, fenced whole as v1 fences output, until the call ends and its
+/// output takes over.
+fn tool_body(
+    view: &SessionView,
+    origin: Option<&Origin>,
+    call: &ToolCallId,
+    body: &ToolBodyPatch,
+) -> Vec<SessionUpdate> {
+    let state = view
+        .thread(origin)
+        .and_then(|thread| thread.calls.get(call));
+    if state.is_some_and(|state| state.call.tool == BASH_TOOL) {
+        return terminal_output(call, body).into_iter().collect();
+    }
+    let Some(folded) = state
+        .filter(|state| state.call.output.is_none())
+        .and_then(|state| state.body.as_ref())
+    else {
+        return Vec::new();
+    };
+    let content = vec![ToolCallContent::from(fenced(&plain_text(&folded.lines)))];
+    vec![SessionUpdate::ToolCallUpdate(
+        ToolCallUpdate::new(call.0.clone()).content(content),
+    )]
+}
+
+/// The terminal shows the output, so a body's head (the command) stays out.
+fn terminal_output(call: &ToolCallId, body: &ToolBodyPatch) -> Option<SessionUpdate> {
+    match body {
+        ToolBodyPatch::Append { lines } => Some(SessionUpdate::TerminalOutputChunk(
+            TerminalOutputChunk::new(call.0.clone(), terminal_bytes(lines)),
+        )),
+        ToolBodyPatch::Replace { head, lines } => {
+            let head = usize::try_from(*head).unwrap_or(usize::MAX);
+            let output = lines.get(head..).unwrap_or_default();
+            Some(SessionUpdate::TerminalUpdate(
+                TerminalUpdate::new(call.0.clone())
+                    .output(TerminalOutput::new(terminal_bytes(output))),
+            ))
+        }
+        ToolBodyPatch::Unknown(_) => None,
+    }
+}
+
+fn terminal_bytes(lines: &[StyledLine]) -> String {
+    let mut text = String::new();
+    for line in lines {
+        for span in &line.spans {
+            text.push_str(&span.text);
+        }
+        text.push_str(TERMINAL_NEWLINE);
+    }
+    STANDARD.encode(text)
+}
+
+fn plain_text(lines: &[StyledLine]) -> String {
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        for span in &line.spans {
+            text.push_str(&span.text);
+        }
+    }
+    text
+}
+
+/// What `git diff` would print for the change.
+fn git_patch(path: &Path, old_text: Option<&str>, new_text: &str) -> String {
+    let shown = path.to_string_lossy();
+    let shown = shown.trim_start_matches('/');
+    let old_name = match old_text {
+        Some(_) => format!("a/{shown}"),
+        None => DEV_NULL.to_owned(),
+    };
+    let new_name = format!("b/{shown}");
+    let hunks = unified_diff(
+        Algorithm::Myers,
+        old_text.unwrap_or_default(),
+        new_text,
+        PATCH_CONTEXT,
+        Some((old_name.as_str(), new_name.as_str())),
+    );
+    let mut patch = format!("diff --git a/{shown} b/{shown}\n");
+    if old_text.is_none() {
+        patch.push_str(NEW_FILE_MODE);
+    }
+    patch.push_str(&hunks);
+    patch
+}
+
+fn tool_kind(tool: &str) -> ToolKind {
+    ToolRegistry::global()
+        .get(tool)
+        .and_then(|entry| entry.tool.tool_kind().map(str::to_owned))
+        .and_then(|kind| serde_json::from_value(Value::String(kind)).ok())
+        .unwrap_or(ToolKind::Other)
+}
+
+fn tool_status(status: &ToolStatus) -> Option<ToolCallStatus> {
+    Some(match status {
+        ToolStatus::Pending => ToolCallStatus::Pending,
+        ToolStatus::Running => ToolCallStatus::InProgress,
+        ToolStatus::Done => ToolCallStatus::Completed,
+        ToolStatus::Error => ToolCallStatus::Failed,
+        ToolStatus::Cancelled => ToolCallStatus::Cancelled,
+        ToolStatus::Unknown(_) => return None,
+    })
+}
+
+fn stop_reason(outcome: &RunOutcome) -> AcpStopReason {
+    match outcome {
+        RunOutcome::Done { reason, .. } => done_reason(reason),
+        RunOutcome::Error { message, .. } => AcpStopReason::Error(
+            ErrorStopReason::new().error(AcpError::new(INTERNAL_ERROR, message.clone())),
+        ),
+        RunOutcome::Unknown(_) => AcpStopReason::EndTurn,
+    }
+}
+
+/// As v1 maps them (`translate::stop_reason`), but a dropped prompt: v2
+/// keeps `refusal` for the model declining, and the turn simply ended.
+fn done_reason(reason: &DoneReason) -> AcpStopReason {
+    match reason {
+        DoneReason::MaxTokens => AcpStopReason::MaxTokens,
+        DoneReason::MaxTurns | DoneReason::MaxBudget => AcpStopReason::MaxTurnRequests,
+        DoneReason::Cancelled => AcpStopReason::Cancelled,
+        DoneReason::EndTurn
+        | DoneReason::Compact
+        | DoneReason::Dropped
+        | DoneReason::Unknown(_) => AcpStopReason::EndTurn,
+    }
+}
+
+fn notice(severity: NoticeSeverity, title: &str, description: Option<String>) -> SessionUpdate {
+    SessionUpdate::Notice(Notice::new(severity, title.to_owned()).description(description))
+}
+
+fn usage(tokens: &TokenUsage) -> AcpUsage {
+    let input = tokens
+        .input
+        .saturating_add(tokens.cache_read)
+        .saturating_add(tokens.cache_creation);
+    AcpUsage::new(input.saturating_add(tokens.output))
+        .input_tokens(input)
+        .output_tokens(tokens.output)
+        .cached_read_tokens(tokens.cache_read)
+        .cached_write_tokens(tokens.cache_creation)
+}
+
+fn usage_update(
+    totals: &SessionTotals,
+    context_size: Option<u32>,
+    context_window: u32,
+) -> SessionUpdate {
+    let mut update = UsageUpdate::new()
+        .size(u64::from(context_window))
+        .cumulative_usage(CumulativeUsage::new(usage(&totals.usage)));
+    if let Some(size) = context_size {
+        update = update.used(u64::from(size));
+    }
+    if let Some(cost) = totals.cost {
+        update = update.cost(Cost::new(cost, CURRENCY));
+    }
+    SessionUpdate::UsageUpdate(update)
+}
+
+fn plan(entries: &[PlanEntry]) -> SessionUpdate {
+    let entries = entries
+        .iter()
+        .map(|entry| {
+            AcpPlanEntry::new(
+                entry.content.clone(),
+                plan_priority(&entry.priority),
+                plan_status(&entry.status),
+            )
+        })
+        .collect();
+    SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::Items(PlanItems::new(
+        PLAN_ID, entries,
+    ))))
+}
+
+fn plan_status(status: &PlanStatus) -> PlanEntryStatus {
+    match status {
+        PlanStatus::Pending => PlanEntryStatus::Pending,
+        PlanStatus::InProgress => PlanEntryStatus::InProgress,
+        PlanStatus::Completed => PlanEntryStatus::Completed,
+        PlanStatus::Cancelled => PlanEntryStatus::Cancelled,
+        PlanStatus::Unknown(raw) => PlanEntryStatus::Other(extension_value(raw)),
+    }
+}
+
+fn plan_priority(priority: &PlanPriority) -> PlanEntryPriority {
+    match priority {
+        PlanPriority::High => PlanEntryPriority::High,
+        PlanPriority::Medium => PlanEntryPriority::Medium,
+        PlanPriority::Low => PlanEntryPriority::Low,
+        PlanPriority::Unknown(raw) => PlanEntryPriority::Other(extension_value(raw)),
+    }
+}
+
+/// A value of a newer host, named as an extension: v2 reserves the names
+/// that do not start with `_` for its own future values.
+fn extension_value(raw: &Value) -> String {
+    format!("{EXTENSION_PREFIX}{}", raw.as_str().unwrap_or(UNKNOWN))
+}
+
+/// The options `session/set_config_option` takes: the model among those the
+/// session offers, the mode, and yolo.
+fn config_update(config: &SessionConfig, models: &[ModelInfo]) -> SessionUpdate {
+    let mut specs: Vec<SessionConfigSelectOption> = models
+        .iter()
+        .map(|model| select_option(&model.spec))
+        .collect();
+    if !models.iter().any(|model| model.spec == config.model) {
+        specs.insert(0, select_option(&config.model));
+    }
+    let modes: Vec<SessionConfigSelectOption> = MODES
+        .iter()
+        .map(|&(id, name)| SessionConfigSelectOption::new(id, name))
+        .collect();
+    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(vec![
+        SessionConfigOption::select(MODEL_CONFIG_ID, MODEL_NAME, config.model.clone(), specs)
+            .category(SessionConfigOptionCategory::Model),
+        SessionConfigOption::select(MODE_CONFIG, MODE_NAME, mode_id(Some(&config.mode)), modes)
+            .category(SessionConfigOptionCategory::Mode),
+        SessionConfigOption::boolean(YOLO_CONFIG, YOLO_NAME, config.yolo),
+    ]))
+}
+
+fn select_option(value: &str) -> SessionConfigSelectOption {
+    SessionConfigSelectOption::new(value.to_owned(), value.to_owned())
+}
+
+fn available_commands(commands: &[CommandInfo]) -> SessionUpdate {
+    let available = commands
+        .iter()
+        .map(|command| {
+            let input = command
+                .hint
+                .clone()
+                .map(|hint| AvailableCommandInput::Text(TextCommandInput::new(hint)));
+            AvailableCommand::Command(
+                AcpCommand::new(command.name.clone(), command.description.clone()).input(input),
+            )
+        })
+        .collect();
+    SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(available))
+}
+
+/// The prompt it was sent goes as a `session_message`, not a description.
+fn subagent_update(origin: &Origin, name: &str, ended: Option<&SubagentEnd>) -> SessionUpdate {
+    let state = match ended {
+        None => StateUpdate::Running(RunningStateUpdate::new()),
+        Some(end) => {
+            StateUpdate::Idle(IdleStateUpdate::new().stop_reason(subagent_stop(&end.status)))
+        }
+    };
+    SessionUpdate::SubagentUpdate(
+        SubagentUpdate::new(origin.child.0.clone())
+            .title(name.to_owned())
+            .state(state),
+    )
+}
+
+fn subagent_stop(status: &SubagentStatus) -> AcpStopReason {
+    match status {
+        SubagentStatus::Cancelled => AcpStopReason::Cancelled,
+        SubagentStatus::Error => AcpStopReason::Error(ErrorStopReason::new()),
+        SubagentStatus::Done | SubagentStatus::Unknown(_) => AcpStopReason::EndTurn,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use maki_protocol::testing::fixtures::{Fixture, load};
+    use maki_protocol::{
+        AskResolver, BackgroundTask, BtwId, BtwUpdate, BufId, DropReason, EndReason, Failure, Hint,
+        KeyHint, Keymap, McpServer, McpStatus, Mode, QueueItem, QueueItemId, QueuedWork, RunCause,
+        RunId, Segment, SpanStyle, SteerKind, StopReason, StyledSpan, SubagentOptions, TaskEnd,
+        ToolContent, ToolInfo, UiRequest,
+    };
+    use maki_providers::{ImageMediaType, ImageSource};
+    use serde_json::json;
+    use strum::VariantNames;
+    use test_case::test_case;
+
+    use super::*;
+
+    const ROOT: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
+    const CHILD: &str = "3n1JkqdKt4wRBXkNUyC5Ew";
+    const OWN: &str = "s-own";
+    const OTHER: &str = "s-other";
+    const RUN: &str = "r-1";
+    const CALL: &str = "toolu_01";
+    const MESSAGE: &str = "m-1";
+    const REPLY_MESSAGE: &str = "m-2";
+    const ITEM: &str = "q-1";
+    const ASK: &str = "a-1";
+    const BTW: &str = "b-1";
+    const TEXT: &str = "hello";
+    const NEXT_TEXT: &str = "world";
+    const REPLY: &str = "hi there";
+    const THOUGHT: &str = "they greeted me";
+    const TOOL: &str = "bash";
+    const GREP_TOOL: &str = "grep";
+    const READ_TOOL: &str = "read";
+    const INSERT_TOOL: &str = "insert_lines";
+    const AGENT: &str = "explore";
+    const MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const THINKING: &str = "high";
+    const STYLE: &str = "keyword";
+    const KEY: &str = "<C-g>";
+    const PLUGIN: &str = "git";
+    const CWD: &str = "/work";
+    const HOME: &str = "/home/user";
+    const PATH: &str = "/work/src/main.rs";
+    const RELATIVE_PATH: &str = "src/main.rs";
+    const OLD_TEXT: &str = "fn main() {}\n";
+    const NEW_TEXT: &str = "fn main() { run() }\n";
+    const FENCED_TEXT: &str = "```\nhello\n```";
+    const FENCED_BODY: &str = "```\nhello\nworld\n```";
+    const TERMINAL_TEXT: &str = "world\r\n";
+    const GIT_HEADER: &str = "diff --git a/work/src/main.rs b/work/src/main.rs\n--- a/work/src/main.rs\n+++ b/work/src/main.rs\n";
+    const IMAGE_DATA: &str = "iVBORw0KGgo=";
+    const FUTURE_TAG: &str = "from_a_newer_host";
+    const FUTURE_PLAN_VALUE: &str = "_sh.maki/from_a_newer_host";
+    const FUTURE_FIELD: &str = "field";
+    const STARTED_AT: u64 = 1_700_000_000_000;
+    const CONTEXT_WINDOW: u32 = 200_000;
+    const SEQ: Seq = Seq(7);
+    const CHILD_SEQ: Seq = Seq(8);
+    const LATER_SEQ: Seq = Seq(9);
+    /// No event is sent as `unknown`.
+    const NOT_UPDATES: &[&str] = &["unknown"];
+    const MAKI_MARK: &str = "sh.maki";
+    const UI_UPDATE: &str = "_sh.maki/ui";
+    const STATE_UPDATE: &str = "state_update";
+    const REQUIRES_ACTION: &str = "requires_action";
+    const RUNNING: &str = "running";
+    const IDLE: &str = "idle";
+    const END_TURN: &str = "end_turn";
+    const TOKEN_USAGE: &str = "token_usage";
+    const USAGE_UPDATE: &str = "usage_update";
+    const USER_MESSAGE: &str = "user_message";
+    const AGENT_MESSAGE: &str = "agent_message";
+    const AGENT_THOUGHT: &str = "agent_thought";
+    const SUBAGENT_UPDATE: &str = "subagent_update";
+    const SESSION_MESSAGE: &str = "session_message";
+    const TOOL_CALL_UPDATE: &str = "tool_call_update";
+    const TERMINAL_UPDATE: &str = "terminal_update";
+    const TERMINAL_OUTPUT_CHUNK: &str = "terminal_output_chunk";
+    const COMPACTION_UPDATE: &str = "compaction_update";
+    const DIFF_CONTENT: &str = "diff";
+    const TERMINAL_CONTENT: &str = "terminal";
+    const IMAGE_BLOCK: &str = "image";
+    const TEXT_BLOCK: &str = "text";
+    const KIND_POINTER: &str = "/update/sessionUpdate";
+    const STATE_POINTER: &str = "/update/state";
+    const STOP_REASON_POINTER: &str = "/update/stopReason";
+    const MESSAGE_POINTER: &str = "/update/messageId";
+    const CONTENT_POINTER: &str = "/update/content";
+    const CONTENT_TYPE_POINTER: &str = "/update/content/0/type";
+    const CONTENT_TEXT_POINTER: &str = "/update/content/0/content/text";
+    const PATCH_POINTER: &str = "/update/content/0/patch/text";
+    const RAW_OUTPUT_POINTER: &str = "/update/rawOutput";
+    const LOCATION_PATH_POINTER: &str = "/update/locations/0/path";
+    const LOCATION_LINE_POINTER: &str = "/update/locations/0/line";
+    const TERMINAL_DATA_POINTER: &str = "/update/data";
+    const DESCRIPTION_POINTER: &str = "/update/description";
+    const COMPACTION_ID_POINTER: &str = "/update/compactionId";
+    const PLAN_STATUS_POINTER: &str = "/update/plan/entries/0/status";
+    const PLAN_PRIORITY_POINTER: &str = "/update/plan/entries/0/priority";
+    const UPDATE_META_POINTER: &str = "/update/_meta";
+    const PATH_FIELD: &str = "path";
+    const OFFSET_FIELD: &str = "offset";
+    const LINE_FIELD: &str = "line";
+    const READ_OFFSET: u32 = 5;
+
+    fn root() -> SessionId {
+        SessionId(ROOT.into())
+    }
+
+    fn own() -> SubscriptionId {
+        SubscriptionId(OWN.into())
+    }
+
+    fn other() -> SubscriptionId {
+        SubscriptionId(OTHER.into())
+    }
+
+    fn call() -> ToolCallId {
+        ToolCallId(CALL.into())
+    }
+
+    fn message() -> MessageId {
+        MessageId(MESSAGE.into())
+    }
+
+    fn item() -> QueueItemId {
+        QueueItemId(ITEM.into())
+    }
+
+    fn ask_id() -> AskId {
+        AskId(ASK.into())
+    }
+
+    fn child_origin() -> Origin {
+        Origin {
+            parent_tool_call: call(),
+            child: SessionId(CHILD.into()),
+            depth: 1,
+        }
+    }
+
+    fn totals() -> SessionTotals {
+        SessionTotals {
+            usage: TokenUsage {
+                input: 100,
+                output: 20,
+                cache_creation: 5,
+                cache_read: 50,
+            },
+            cost: Some(0.25),
+            list_cost: Some(0.5),
+        }
+    }
+
+    fn line(text: &str) -> StyledLine {
+        StyledLine {
+            spans: vec![StyledSpan {
+                text: text.into(),
+                style: SpanStyle::Named { name: STYLE.into() },
+            }],
+        }
+    }
+
+    fn user(id: &str, text: &str) -> CommittedMessage {
+        CommittedMessage {
+            id: MessageId(id.into()),
+            message: Message::user(text.into()),
+        }
+    }
+
+    fn assistant(id: &str, text: &str) -> CommittedMessage {
+        CommittedMessage {
+            id: MessageId(id.into()),
+            message: Message {
+                role: Role::Assistant,
+                content: vec![MsgBlock::Text { text: text.into() }],
+                ..Message::default()
+            },
+        }
+    }
+
+    fn thinking_assistant(id: &str) -> CommittedMessage {
+        let mut committed = assistant(id, REPLY);
+        committed.message.content.insert(
+            0,
+            MsgBlock::Thinking {
+                thinking: THOUGHT.into(),
+                signature: None,
+                reasoning_id: None,
+                progress_update: false,
+            },
+        );
+        committed
+    }
+
+    fn user_with_image(id: &str) -> CommittedMessage {
+        let mut committed = user(id, TEXT);
+        committed.message.content.push(MsgBlock::Image {
+            source: ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA)),
+        });
+        committed
+    }
+
+    fn plugin_ask() -> Ask {
+        Ask::Plugin {
+            plugin: TOOL.into(),
+            payload: json!({ TEXT: TEXT }),
+        }
+    }
+
+    /// Asked by the call, like the `question` tool.
+    fn call_ask() -> Ask {
+        Ask::Question {
+            questions: Vec::new(),
+            tool_call: Some(call()),
+        }
+    }
+
+    fn subagent(ended: Option<SubagentEnd>) -> SessionEvent {
+        SessionEvent::Subagent {
+            origin: child_origin(),
+            name: AGENT.into(),
+            prompt: Some(TEXT.into()),
+            model: Some(MODEL.into()),
+            parent_call: Some(call()),
+            options: Some(SubagentOptions {
+                thinking: THINKING.into(),
+                fast: true,
+            }),
+            started_at: STARTED_AT,
+            context_tokens: Some(1000),
+            ended,
+        }
+    }
+
+    fn usage_event() -> SessionEvent {
+        SessionEvent::Usage {
+            message: message(),
+            model: MODEL.into(),
+            turn: totals(),
+            totals: totals(),
+            context_size: Some(1000),
+            context_window: CONTEXT_WINDOW,
+            stop_reason: Some(StopReason::ToolUse),
+        }
+    }
+
+    fn run_started() -> SessionEvent {
+        SessionEvent::RunStarted {
+            run: RunId(RUN.into()),
+            cause: RunCause::Prompt {
+                items: vec![item()],
+            },
+        }
+    }
+
+    fn run_ended(reason: DoneReason) -> SessionEvent {
+        SessionEvent::RunEnded {
+            run: RunId(RUN.into()),
+            outcome: RunOutcome::Done {
+                reason,
+                num_turns: 3,
+            },
+            totals: totals(),
+        }
+    }
+
+    fn tool_call(tool: &str, raw_input: Option<Value>, output: Option<ToolOutput>) -> SessionEvent {
+        SessionEvent::ToolCall {
+            call: ToolCall {
+                id: call(),
+                tool: tool.into(),
+                status: if output.is_some() {
+                    ToolStatus::Done
+                } else {
+                    ToolStatus::Running
+                },
+                summary: Some(TEXT.into()),
+                raw_input,
+                annotation: None,
+                allowed_by: None,
+                written_path: None,
+                backgrounded: false,
+                parts: Vec::new(),
+                output,
+            },
+        }
+    }
+
+    fn body(patch: ToolBodyPatch) -> SessionEvent {
+        SessionEvent::ToolBody {
+            call: call(),
+            body: patch,
+        }
+    }
+
+    fn background_task() -> BackgroundTask {
+        BackgroundTask {
+            call: call(),
+            tool: TOOL.into(),
+            name: TEXT.into(),
+            status: ToolStatus::Running,
+            started_at: STARTED_AT,
+        }
+    }
+
+    fn compaction_started() -> SessionEvent {
+        SessionEvent::Compaction {
+            stage: CompactionStage::Started { auto: true },
+        }
+    }
+
+    fn compaction_done() -> SessionEvent {
+        SessionEvent::Compaction {
+            stage: CompactionStage::Done {
+                context_size_before: 150_000,
+                context_size_after: 20_000,
+                context_window: CONTEXT_WINDOW,
+                summary: TEXT.into(),
+                duration_ms: 1500,
+                plugin: None,
+            },
+        }
+    }
+
+    fn at(origin: Option<Origin>, by: Option<SubscriptionId>, event: SessionEvent) -> Sequenced {
+        Sequenced {
+            seq: SEQ,
+            origin,
+            by,
+            event,
+        }
+    }
+
+    /// A connection: its view of the session and its encoder.
+    struct Wired {
+        view: SessionView,
+        encoder: Encoder,
+    }
+
+    impl Wired {
+        fn new(peer: Peer) -> Self {
+            Self {
+                view: SessionView::default(),
+                encoder: Encoder::new(root(), own(), peer, CWD.into(), Some(HOME.into())),
+            }
+        }
+
+        fn send(&mut self, sequenced: &Sequenced) -> Vec<Wire> {
+            self.view.apply(sequenced);
+            self.encoder.encode(&self.view, sequenced)
+        }
+
+        fn event(&mut self, event: SessionEvent) -> Vec<Value> {
+            updates(&self.send(&at(None, None, event)))
+        }
+
+        fn event_at(&mut self, seq: Seq, origin: Option<Origin>, event: SessionEvent) -> Value {
+            let sequenced = Sequenced {
+                seq,
+                origin,
+                by: None,
+                event,
+            };
+            updates(&self.send(&sequenced)).remove(0)
+        }
+    }
+
+    /// At least one of every event, and one of each way an event maps.
+    fn examples() -> Vec<SessionEvent> {
+        vec![
+            run_started(),
+            run_ended(DoneReason::MaxTurns),
+            SessionEvent::RunEnded {
+                run: RunId(RUN.into()),
+                outcome: RunOutcome::Error {
+                    message: TEXT.into(),
+                    auth: true,
+                },
+                totals: totals(),
+            },
+            SessionEvent::MessageChunk {
+                message: message(),
+                kind: ChunkKind::Text,
+                delta: TEXT.into(),
+            },
+            SessionEvent::MessageChunk {
+                message: message(),
+                kind: ChunkKind::Thinking,
+                delta: TEXT.into(),
+            },
+            SessionEvent::MessageChunk {
+                message: message(),
+                kind: ChunkKind::Progress,
+                delta: TEXT.into(),
+            },
+            SessionEvent::MessageChunk {
+                message: message(),
+                kind: ChunkKind::Unknown(json!(FUTURE_TAG)),
+                delta: TEXT.into(),
+            },
+            SessionEvent::MessageCommitted(user(MESSAGE, TEXT)),
+            SessionEvent::MessageCommitted(thinking_assistant(REPLY_MESSAGE)),
+            tool_call(GREP_TOOL, Some(json!({ TEXT: TEXT })), None),
+            body(ToolBodyPatch::Replace {
+                head: 1,
+                lines: vec![line(TEXT), line(TEXT)],
+            }),
+            body(ToolBodyPatch::Append {
+                lines: vec![line(TEXT)],
+            }),
+            body(ToolBodyPatch::Unknown(json!({ TYPE: FUTURE_TAG }))),
+            tool_call(
+                GREP_TOOL,
+                Some(json!({ TEXT: TEXT })),
+                Some(ToolOutput {
+                    text: TEXT.into(),
+                    content: None,
+                }),
+            ),
+            tool_call(TOOL, Some(json!({ COMMAND_FIELD: TEXT })), None),
+            body(ToolBodyPatch::Append {
+                lines: vec![line(TEXT)],
+            }),
+            body(ToolBodyPatch::Replace {
+                head: 1,
+                lines: vec![line(TEXT), line(TEXT)],
+            }),
+            SessionEvent::ToolMovable {
+                call: call(),
+                movable: true,
+            },
+            SessionEvent::Ask {
+                id: ask_id(),
+                ask: plugin_ask(),
+            },
+            SessionEvent::AskResolved {
+                id: ask_id(),
+                by: AskResolver::Answered,
+            },
+            SessionEvent::Retry {
+                attempt: 1,
+                delay_ms: 500,
+                message: TEXT.into(),
+            },
+            SessionEvent::Steered {
+                kind: SteerKind::Continued,
+                text: TEXT.into(),
+                item: Some(item()),
+            },
+            SessionEvent::Observation {
+                text: TEXT.into(),
+                detail: Some(TEXT.into()),
+                markdown: true,
+                end: Some(TaskEnd::Finished),
+            },
+            SessionEvent::PromptProgress {
+                processed: 10,
+                total: 20,
+                cache: 5,
+            },
+            SessionEvent::Background {
+                tasks: vec![background_task()],
+            },
+            SessionEvent::Queue {
+                items: vec![QueueItem {
+                    id: item(),
+                    by: Some(own()),
+                    work: QueuedWork::Compact { instructions: None },
+                }],
+            },
+            SessionEvent::ItemDropped {
+                item: item(),
+                reason: DropReason::Failed {
+                    message: TEXT.into(),
+                },
+            },
+            usage_event(),
+            SessionEvent::Notice { text: TEXT.into() },
+            SessionEvent::Plan {
+                entries: vec![PlanEntry {
+                    content: TEXT.into(),
+                    status: PlanStatus::InProgress,
+                    priority: PlanPriority::High,
+                }],
+            },
+            SessionEvent::Models {
+                models: vec![ModelInfo { spec: MODEL.into() }],
+            },
+            SessionEvent::Config {
+                config: SessionConfig {
+                    model: MODEL.into(),
+                    mode: Mode::Build,
+                    thinking: Some(THINKING.into()),
+                    fast: false,
+                    yolo: true,
+                    workflow: false,
+                    context_window: None,
+                },
+            },
+            SessionEvent::Models {
+                models: vec![ModelInfo { spec: MODEL.into() }],
+            },
+            SessionEvent::Commands {
+                commands: vec![CommandInfo {
+                    name: TOOL.into(),
+                    description: TEXT.into(),
+                    hint: Some(TEXT.into()),
+                    ..CommandInfo::default()
+                }],
+            },
+            SessionEvent::Keymaps {
+                keymaps: vec![Keymap {
+                    id: 4,
+                    key: KEY.into(),
+                    mode: TEXT.into(),
+                    buf: Some(BufId(1)),
+                    plugin: PLUGIN.into(),
+                    desc: TEXT.into(),
+                }],
+            },
+            SessionEvent::Hints {
+                hints: vec![Hint {
+                    plugin: PLUGIN.into(),
+                    session: None,
+                    keys: vec![KeyHint {
+                        key: KEY.into(),
+                        label: TEXT.into(),
+                    }],
+                }],
+                segments: vec![Segment {
+                    plugin: PLUGIN.into(),
+                    id: TEXT.into(),
+                    session: Some(root()),
+                    text: TEXT.into(),
+                    style: STYLE.into(),
+                }],
+            },
+            SessionEvent::Title { title: TEXT.into() },
+            SessionEvent::Draft { text: TEXT.into() },
+            SessionEvent::Mcp {
+                servers: vec![McpServer {
+                    name: TOOL.into(),
+                    status: McpStatus::Connected { tools: 3 },
+                }],
+            },
+            SessionEvent::Btw {
+                id: BtwId(BTW.into()),
+                update: BtwUpdate::Chunk {
+                    kind: ChunkKind::Text,
+                    delta: TEXT.into(),
+                },
+            },
+            SessionEvent::Clients {
+                clients: Vec::new(),
+            },
+            SessionEvent::Tools {
+                tools: vec![ToolInfo { name: TOOL.into() }],
+            },
+            subagent(Some(SubagentEnd {
+                status: SubagentStatus::Done,
+                summary: Some(REPLY.into()),
+            })),
+            compaction_started(),
+            compaction_done(),
+            SessionEvent::HistoryReset {
+                keep_through: Some(message()),
+                messages: vec![user(REPLY_MESSAGE, REPLY)],
+            },
+            SessionEvent::ReplayComplete,
+            SessionEvent::Ui {
+                request: UiRequest::Flash { text: TEXT.into() },
+            },
+            SessionEvent::SessionEnded {
+                reason: EndReason::Failed,
+                failure: Some(Failure {
+                    message: TEXT.into(),
+                    auth: false,
+                }),
+                totals: totals(),
+            },
+            SessionEvent::Unknown(json!({ TYPE: FUTURE_TAG, FUTURE_FIELD: TEXT })),
+        ]
+    }
+
+    fn updates(wire: &[Wire]) -> Vec<Value> {
+        wire.iter()
+            .filter_map(|wire| match wire {
+                Wire::Update(notification) => Some(serde_json::to_value(notification).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn kinds(updates: &[Value]) -> Vec<&str> {
+        updates
+            .iter()
+            .filter_map(|update| update.pointer(KIND_POINTER)?.as_str())
+            .collect()
+    }
+
+    fn states(updates: &[Value]) -> Vec<&str> {
+        updates
+            .iter()
+            .filter(|update| update.pointer(KIND_POINTER) == Some(&json!(STATE_UPDATE)))
+            .filter_map(|update| update.pointer(STATE_POINTER)?.as_str())
+            .collect()
+    }
+
+    fn round_trip(wired: &mut Wired, decoder: &Decoder, sequenced: &Sequenced) -> Vec<Sequenced> {
+        updates(&wired.send(sequenced))
+            .iter()
+            .filter_map(|params| decoder.decode(params).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_examples_cover_every_event() {
+        let covered: BTreeSet<String> = examples()
+            .iter()
+            .filter_map(|event| {
+                serde_json::to_value(event).unwrap()[TYPE]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        let missing: Vec<&str> = SessionEvent::VARIANTS
+            .iter()
+            .copied()
+            .filter(|name| !NOT_UPDATES.contains(name) && !covered.contains(*name))
+            .collect();
+        assert_eq!(missing, Vec::<&str>::new());
+    }
+
+    /// No `Subagent` announces the child first: each of its events names
+    /// its origin, as one does to a decoder that resumed past the
+    /// announcement.
+    #[test_case(None ; "root")]
+    #[test_case(Some(child_origin()) ; "subagent")]
+    fn every_event_round_trips_for_a_maki_peer(origin: Option<Origin>) {
+        let mut wired = Wired::new(Peer::Maki);
+        let decoder = Decoder::new(root());
+        for event in examples() {
+            let sequenced = at(origin.clone(), Some(other()), event);
+            assert_eq!(round_trip(&mut wired, &decoder, &sequenced), [sequenced]);
+        }
+    }
+
+    #[test_case(Fixture::BackgroundWake ; "background_wake")]
+    #[test_case(Fixture::Subagent ; "subagent")]
+    #[test_case(Fixture::RetryMidStream ; "retry_mid_stream")]
+    #[test_case(Fixture::Cancel ; "cancel")]
+    fn a_recorded_session_round_trips_for_a_maki_peer(fixture: Fixture) {
+        let log = load(fixture);
+        let mut wired = Wired::new(Peer::Maki);
+        let decoder = Decoder::new(root());
+        let decoded: Vec<Sequenced> = log
+            .iter()
+            .flat_map(|sequenced| round_trip(&mut wired, &decoder, sequenced))
+            .collect();
+        assert_eq!(decoded, log);
+    }
+
+    #[test]
+    fn a_child_update_without_its_origin_is_refused() {
+        let mut wired = Wired::new(Peer::Maki);
+        let event = at(
+            Some(child_origin()),
+            None,
+            SessionEvent::Notice { text: TEXT.into() },
+        );
+        let mut params = updates(&wired.send(&event)).remove(0);
+        params[META].as_object_mut().unwrap().remove(ORIGIN_KEY);
+        assert!(matches!(
+            Decoder::new(root()).decode(&params),
+            Err(DecodeError::UnknownSession(session)) if session == CHILD
+        ));
+    }
+
+    #[test]
+    fn a_body_patch_never_overwrites_the_call_in_meta() {
+        let mut wired = Wired::new(Peer::Maki);
+        let upsert = wired.event(tool_call(GREP_TOOL, None, None)).remove(0);
+        let patch = wired
+            .event(body(ToolBodyPatch::Replace {
+                head: 0,
+                lines: vec![line(TEXT)],
+            }))
+            .remove(0);
+        let keys = |update: &Value| -> Vec<String> {
+            update
+                .pointer(UPDATE_META_POINTER)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            kinds(&[upsert.clone(), patch.clone()]),
+            [TOOL_CALL_UPDATE, TOOL_CALL_UPDATE]
+        );
+        assert_eq!(keys(&upsert), [CALL_KEY]);
+        assert_eq!(keys(&patch), [BODY_KEY]);
+    }
+
+    #[test]
+    fn a_plain_peer_never_sees_a_maki_extension() {
+        let mut wired = Wired::new(Peer::Plain);
+        for event in examples() {
+            for update in updates(&wired.send(&at(None, Some(other()), event))) {
+                assert!(!update.to_string().contains(MAKI_MARK), "{update}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_reaches_a_plain_peer_as_what_it_changed() {
+        let mut wired = Wired::new(Peer::Plain);
+        for committed in [user(MESSAGE, TEXT), assistant(REPLY_MESSAGE, REPLY)] {
+            wired.event(SessionEvent::MessageCommitted(committed));
+        }
+        let reset = SessionEvent::HistoryReset {
+            keep_through: Some(message()),
+            messages: Vec::new(),
+        };
+
+        let replayed = wired.event(reset);
+
+        let told: Vec<Value> = replayed
+            .iter()
+            .map(|update| {
+                json!([
+                    update.pointer(KIND_POINTER),
+                    update.pointer(MESSAGE_POINTER),
+                    update.pointer(CONTENT_POINTER),
+                ])
+            })
+            .collect();
+        assert_eq!(told, [json!([AGENT_MESSAGE, REPLY_MESSAGE, []])]);
+    }
+
+    #[test]
+    fn a_replay_keeps_thoughts_and_images() {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(SessionEvent::MessageCommitted(thinking_assistant(MESSAGE)));
+        let reset = SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: vec![thinking_assistant(REPLY_MESSAGE), user_with_image(MESSAGE)],
+        };
+
+        let replayed = wired.event(reset);
+
+        assert_eq!(
+            kinds(&replayed),
+            [AGENT_THOUGHT, AGENT_MESSAGE, USER_MESSAGE]
+        );
+        let blocks = replayed[2].pointer(CONTENT_POINTER).unwrap();
+        assert_eq!(blocks[0][TYPE], json!(TEXT_BLOCK));
+        assert_eq!(blocks[1][TYPE], json!(IMAGE_BLOCK));
+    }
+
+    #[test_case(false, &[], &[], &[] ; "idle_stays_idle")]
+    #[test_case(true, &[], &[REQUIRES_ACTION], &[RUNNING] ; "a_running_session_waits")]
+    #[test_case(true, &[background_task()], &[RUNNING], &[RUNNING] ; "background_work_waits_alone")]
+    fn a_plain_peer_hears_what_an_ask_blocks(
+        running: bool,
+        tasks: &[BackgroundTask],
+        asked: &[&str],
+        resolved: &[&str],
+    ) {
+        let mut wired = Wired::new(Peer::Plain);
+        if running {
+            wired.event(run_started());
+        }
+        wired.event(SessionEvent::Background {
+            tasks: tasks.to_vec(),
+        });
+        let asked_updates = wired.event(SessionEvent::Ask {
+            id: ask_id(),
+            ask: call_ask(),
+        });
+        let resolved_updates = wired.event(SessionEvent::AskResolved {
+            id: ask_id(),
+            by: AskResolver::Answered,
+        });
+        assert_eq!(states(&asked_updates), asked);
+        assert_eq!(states(&resolved_updates), resolved);
+    }
+
+    #[test]
+    fn an_ask_left_when_the_run_ends_leaves_the_session_idle() {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(run_started());
+        wired.event(SessionEvent::Ask {
+            id: ask_id(),
+            ask: call_ask(),
+        });
+        let ended = wired.event(run_ended(DoneReason::EndTurn));
+        assert_eq!(states(&ended), [IDLE]);
+        assert_eq!(states(&wired.event(run_started())), [REQUIRES_ACTION]);
+    }
+
+    #[test_case(other(), true ; "another_client_answered")]
+    #[test_case(own(), false ; "this_client_answered")]
+    fn an_ask_is_put_and_withdrawn_once_another_answered(
+        answered_by: SubscriptionId,
+        cancelled: bool,
+    ) {
+        let mut wired = Wired::new(Peer::Plain);
+        let asked = wired.send(&at(
+            None,
+            None,
+            SessionEvent::Ask {
+                id: ask_id(),
+                ask: plugin_ask(),
+            },
+        ));
+        let resolved = wired.send(&at(
+            None,
+            Some(answered_by),
+            SessionEvent::AskResolved {
+                id: ask_id(),
+                by: AskResolver::Answered,
+            },
+        ));
+        assert!(asked.contains(&Wire::Ask {
+            id: ask_id(),
+            ask: plugin_ask(),
+        }));
+        assert_eq!(resolved.contains(&Wire::CancelAsk(ask_id())), cancelled);
+    }
+
+    #[test]
+    fn a_plain_peer_hears_a_turn_and_the_gauge() {
+        let mut wired = Wired::new(Peer::Plain);
+        assert_eq!(
+            kinds(&wired.event(usage_event())),
+            [TOKEN_USAGE, USAGE_UPDATE]
+        );
+    }
+
+    #[test]
+    fn a_plain_peer_hears_what_a_subagent_was_sent_once() {
+        let mut wired = Wired::new(Peer::Plain);
+        let announced = wired.event(subagent(None));
+        let again = wired.event(subagent(None));
+        assert_eq!(kinds(&announced), [SUBAGENT_UPDATE, SESSION_MESSAGE]);
+        assert_eq!(kinds(&again), [SUBAGENT_UPDATE]);
+        assert_eq!(announced[0].pointer(DESCRIPTION_POINTER), None);
+    }
+
+    #[test_case(Peer::Maki, &[UI_UPDATE] ; "maki")]
+    #[test_case(Peer::Plain, &[] ; "plain")]
+    fn plugin_ui_reaches_a_maki_peer_alone(peer: Peer, expected: &[&str]) {
+        let mut wired = Wired::new(peer);
+        let ui = SessionEvent::Ui {
+            request: UiRequest::Flash { text: TEXT.into() },
+        };
+        assert_eq!(kinds(&wired.event(ui)), expected);
+    }
+
+    #[test]
+    fn a_finished_edit_is_a_diff() {
+        let output = ToolOutput {
+            text: TEXT.into(),
+            content: Some(ToolContent::Diff {
+                path: PATH.into(),
+                old_text: Some(OLD_TEXT.into()),
+                new_text: NEW_TEXT.into(),
+                summary: TEXT.into(),
+            }),
+        };
+        let mut wired = Wired::new(Peer::Plain);
+        let update = wired
+            .event(tool_call(GREP_TOOL, None, Some(output)))
+            .remove(0);
+        assert_eq!(
+            update.pointer(CONTENT_TYPE_POINTER),
+            Some(&json!(DIFF_CONTENT))
+        );
+        let patch = update
+            .pointer(PATCH_POINTER)
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(patch.starts_with(GIT_HEADER), "{patch}");
+        assert_eq!(update.pointer(RAW_OUTPUT_POINTER), Some(&json!(TEXT)));
+    }
+
+    #[test]
+    fn finished_output_is_fenced() {
+        let output = ToolOutput {
+            text: TEXT.into(),
+            content: None,
+        };
+        let mut wired = Wired::new(Peer::Plain);
+        let update = wired
+            .event(tool_call(GREP_TOOL, None, Some(output)))
+            .remove(0);
+        assert_eq!(
+            update.pointer(CONTENT_TEXT_POINTER),
+            Some(&json!(FENCED_TEXT))
+        );
+        assert_eq!(update.pointer(RAW_OUTPUT_POINTER), Some(&json!(TEXT)));
+    }
+
+    #[test_case(READ_TOOL, json!({ PATH_FIELD: RELATIVE_PATH, OFFSET_FIELD: READ_OFFSET }), Some(READ_OFFSET) ; "read_offset")]
+    #[test_case(INSERT_TOOL, json!({ PATH_FIELD: PATH, LINE_FIELD: 0 }), Some(1) ; "insert_at_the_top")]
+    #[test_case(READ_TOOL, json!({ PATH_FIELD: PATH }), None ; "no_line")]
+    fn a_file_tool_is_located_by_its_input(tool: &str, input: Value, line: Option<u32>) {
+        let mut wired = Wired::new(Peer::Plain);
+        let update = wired.event(tool_call(tool, Some(input), None)).remove(0);
+        assert_eq!(update.pointer(LOCATION_PATH_POINTER), Some(&json!(PATH)));
+        assert_eq!(
+            update.pointer(LOCATION_LINE_POINTER),
+            line.map(|line| json!(line)).as_ref()
+        );
+    }
+
+    #[test]
+    fn bash_output_streams_to_a_terminal() {
+        let mut wired = Wired::new(Peer::Plain);
+        let started = wired.event(tool_call(TOOL, Some(json!({ COMMAND_FIELD: TEXT })), None));
+        let appended = wired.event(body(ToolBodyPatch::Append {
+            lines: vec![line(NEXT_TEXT)],
+        }));
+        assert_eq!(kinds(&started), [TERMINAL_UPDATE, TOOL_CALL_UPDATE]);
+        assert_eq!(
+            started[1].pointer(CONTENT_TYPE_POINTER),
+            Some(&json!(TERMINAL_CONTENT))
+        );
+        assert_eq!(kinds(&appended), [TERMINAL_OUTPUT_CHUNK]);
+        assert_eq!(
+            appended[0].pointer(TERMINAL_DATA_POINTER),
+            Some(&json!(STANDARD.encode(TERMINAL_TEXT)))
+        );
+    }
+
+    #[test]
+    fn an_appended_body_is_the_whole_body_fenced() {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(tool_call(GREP_TOOL, None, None));
+        wired.event(body(ToolBodyPatch::Replace {
+            head: 0,
+            lines: vec![line(TEXT)],
+        }));
+        let appended = wired.event(body(ToolBodyPatch::Append {
+            lines: vec![line(NEXT_TEXT)],
+        }));
+        assert_eq!(kinds(&appended), [TOOL_CALL_UPDATE]);
+        assert_eq!(
+            appended[0]
+                .pointer(CONTENT_POINTER)
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            appended[0].pointer(CONTENT_TEXT_POINTER),
+            Some(&json!(FENCED_BODY))
+        );
+    }
+
+    #[test]
+    fn a_compaction_is_named_by_its_start() {
+        let mut wired = Wired::new(Peer::Plain);
+        let started = wired.event_at(SEQ, None, compaction_started());
+        let child_started = wired.event_at(CHILD_SEQ, Some(child_origin()), compaction_started());
+        let done = wired.event_at(LATER_SEQ, None, compaction_done());
+        let ids = [&started, &child_started, &done]
+            .map(|update| update.pointer(COMPACTION_ID_POINTER).cloned());
+        assert_eq!(
+            ids,
+            [
+                Some(json!(format!("{COMPACTION_PREFIX}{}", SEQ.0))),
+                Some(json!(format!("{COMPACTION_PREFIX}{}", CHILD_SEQ.0))),
+                Some(json!(format!("{COMPACTION_PREFIX}{}", SEQ.0))),
+            ]
+        );
+        assert_eq!(kinds(&[done]), [COMPACTION_UPDATE]);
+    }
+
+    #[test]
+    fn a_compaction_resumed_past_its_start_is_named_by_its_end() {
+        let mut wired = Wired::new(Peer::Plain);
+        let done = wired.event_at(LATER_SEQ, None, compaction_done());
+        assert_eq!(
+            done.pointer(COMPACTION_ID_POINTER),
+            Some(&json!(format!("{COMPACTION_PREFIX}{}", LATER_SEQ.0)))
+        );
+    }
+
+    #[test]
+    fn a_plan_value_from_a_newer_host_is_an_extension() {
+        let mut wired = Wired::new(Peer::Plain);
+        let plan = SessionEvent::Plan {
+            entries: vec![PlanEntry {
+                content: TEXT.into(),
+                status: PlanStatus::Unknown(json!(FUTURE_TAG)),
+                priority: PlanPriority::Unknown(json!(FUTURE_TAG)),
+            }],
+        };
+        let update = wired.event(plan).remove(0);
+        assert_eq!(
+            update.pointer(PLAN_STATUS_POINTER),
+            Some(&json!(FUTURE_PLAN_VALUE))
+        );
+        assert_eq!(
+            update.pointer(PLAN_PRIORITY_POINTER),
+            Some(&json!(FUTURE_PLAN_VALUE))
+        );
+    }
+
+    #[test]
+    fn a_dropped_prompt_ends_the_turn() {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(run_started());
+        let ended = wired.event(run_ended(DoneReason::Dropped)).remove(0);
+        assert_eq!(ended.pointer(STOP_REASON_POINTER), Some(&json!(END_TURN)));
+    }
+
+    #[test_case(Some(Value::Object(advertised())), Peer::Maki ; "advertised")]
+    #[test_case(Some(json!({ EVENTS_CAPABILITY: 0 })), Peer::Plain ; "older_than_any_version")]
+    #[test_case(Some(json!({ EVENTS_CAPABILITY: TEXT })), Peer::Plain ; "not_a_version")]
+    #[test_case(None, Peer::Plain ; "not_advertised")]
+    fn a_peer_reads_extensions_once_it_advertises_them(meta: Option<Value>, peer: Peer) {
+        let meta: Option<Meta> = meta.map(|meta| serde_json::from_value(meta).unwrap());
+        assert_eq!(Peer::from_capabilities(meta.as_ref()), peer);
+    }
+}

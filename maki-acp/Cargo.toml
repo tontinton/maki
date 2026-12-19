@@ -12,22 +12,31 @@ maki-protocol = { workspace = true }
 maki-providers = { workspace = true }
 maki-server = { workspace = true }
 maki-storage = { workspace = true }
-agent-client-protocol-schema = { workspace = true }
+agent-client-protocol-schema = { workspace = true, features = [
+    "unstable_protocol_v2",
+    "unstable_session_fork",
+    "unstable_session_cursors",
+    "unstable_token_usage",
+] }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 jiff = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+similar = { workspace = true }
 tracing = { workspace = true }
 color-eyre = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+maki-protocol = { workspace = true, features = ["testing"] }
 maki-server = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
+strum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 test-case = { workspace = true }
 

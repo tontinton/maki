@@ -325,7 +325,8 @@ impl Driver {
     /// and a question whose call already ended is seen as ended. A dropped
     /// stream starts its grace before any request is taken. Deadlines come
     /// after requests, so an answer that arrives with its `deny_after` still
-    /// wins. The end comes last, once the session said everything.
+    /// wins. A live tool body comes after them all, so a chatty call can't
+    /// starve them. The end comes last, once the session said everything.
     pub(super) async fn run(mut self) {
         while !(self.events_ended && matches!(self.lifecycle, Lifecycle::Finished)) {
             let deadline = self.next_deadline();
@@ -354,6 +355,10 @@ impl Driver {
                     }
                 },
                 () = until(deadline) => self.on_deadline(),
+                () = self.projection.changed() => {
+                    let projected = self.projection.sample();
+                    self.publish_projected(projected, None);
+                }
                 // Dropping the track writes the full bill, now that nothing
                 // spends any more.
                 _track = finished(&mut self.lifecycle) => self.lifecycle = Lifecycle::Finished,

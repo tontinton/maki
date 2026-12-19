@@ -7,6 +7,7 @@ mod pump;
 pub mod router;
 pub mod server;
 pub mod translate;
+pub mod v2;
 
 pub use router::RELAYED_ENV;
 

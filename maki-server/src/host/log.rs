@@ -619,7 +619,10 @@ impl Prefix {
                     origin,
                     SessionEvent::ToolBody {
                         call: state.call.id.clone(),
-                        body: ToolBodyPatch::Plain { text: body.clone() },
+                        body: ToolBodyPatch::Replace {
+                            head: body.head,
+                            lines: body.lines.clone(),
+                        },
                     },
                 );
             }

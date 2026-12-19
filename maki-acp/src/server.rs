@@ -1,7 +1,8 @@
 //! ACP v1 on stdio, as a client of the process's own [`LocalHost`]. Sessions
 //! of the launch folder run here, those of other folders in a worker per
 //! folder through the [`Router`]. What the client sees of a session is its
-//! pump's translation of the host's events.
+//! pump's translation of the host's events. A client whose `initialize` asks
+//! for v2 is served by [`crate::v2`] instead, once `v2::V2_ENABLED`.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -50,6 +51,7 @@ use crate::connection::{
 };
 use crate::pump::{self, PendingPrompt, PumpParams, SharedPrompt, command_key, encode, rpc_error};
 use crate::router::{ClientHandler, Owner, Protocol, Router};
+use crate::v2::{self, Negotiated};
 use crate::{AcpParams, methods, translate};
 
 const CLIENT_PEER: &str = "the ACP client";
@@ -305,14 +307,15 @@ async fn serve_on(
             host: Arc::downgrade(&host),
             subscriber: Arc::clone(&subscriber),
         };
-        Front {
+        let v1 = Front {
             relay: relay_router.handler(local),
             router: relay_router,
             inbox,
             sessions: Arc::clone(&sessions),
             launch_dir,
             relay_enabled: relay,
-        }
+        };
+        Negotiated::new(v1, v2::Front::default())
     });
     let router = router.ok_or_else(|| eyre!(NO_ROUTER))?;
     let mut server = Server {
@@ -416,7 +419,7 @@ impl Server {
     }
 
     async fn new_session(&mut self, params: Value) -> Result<(Value, Opened), RpcError> {
-        let request: NewSessionRequest = parse(params)?;
+        let request: NewSessionRequest = parse(translate::lenient_mcp_servers(params))?;
         let open = OpenSession::New {
             id: None,
             cwd: request.cwd,
@@ -436,7 +439,7 @@ impl Server {
     /// run goes on and the client gets the history again. Any other session
     /// is opened anew, after a close still winding down for it.
     async fn load_session(&mut self, params: Value) -> Result<(Value, Opened), RpcError> {
-        let request: LoadSessionRequest = parse(params)?;
+        let request: LoadSessionRequest = parse(translate::lenient_mcp_servers(params))?;
         let named = request.session_id;
         if let Some(teardown) = self.closing.remove(&named) {
             let _ = teardown.await;
@@ -786,6 +789,9 @@ mod tests {
     /// The first request the agent makes of this client.
     const FIRST_AGENT_REQUEST: u64 = 0;
     const PROTOCOL_VERSION: u64 = 1;
+    const V2_PROTOCOL_VERSION: u64 = 2;
+    const CLIENT_NAME: &str = "test-client";
+    const CLIENT_VERSION: &str = "0.1.0";
     const USER_TEXT: &str = "Tidy up the notes";
     const OTHER_TEXT: &str = "Another client's prompt";
     const REPLY: &str = "Tidied.";
@@ -827,6 +833,18 @@ mod tests {
 
     impl Agent {
         async fn start(script: Vec<Turn>) -> Self {
+            let mut agent = Self::spawn(script);
+            let initialize = json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {}});
+            let seen = agent.call(INITIALIZE_ID, INITIALIZE, initialize).await;
+            assert_eq!(
+                answer(&seen).pointer(RESULT_VERSION),
+                Some(&json!(PROTOCOL_VERSION))
+            );
+            agent
+        }
+
+        /// Serving, with no `initialize` sent yet.
+        fn spawn(script: Vec<Turn>) -> Self {
             let state = TempDir::new().unwrap();
             let cwd = TempDir::new().unwrap();
             // Custom commands come off the user's own disk.
@@ -852,20 +870,13 @@ mod tests {
                 home: None,
             };
             let (reader, writer, peer) = pipe();
-            let mut agent = Self {
+            Self {
                 peer,
                 host: weak,
                 served: tokio::spawn(serve_on(service, reader, writer)),
                 cwd,
                 _state: state,
-            };
-            let initialize = json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {}});
-            let seen = agent.call(INITIALIZE_ID, INITIALIZE, initialize).await;
-            assert_eq!(
-                answer(&seen).pointer(RESULT_VERSION),
-                Some(&json!(PROTOCOL_VERSION))
-            );
-            agent
+            }
         }
 
         /// What the agent sent up to its answer to `id`, which comes last.
@@ -984,6 +995,25 @@ mod tests {
             .rev()
             .find(|message| message.pointer(UPDATE_KIND) == Some(&json!(USAGE_UPDATE)))?
             .pointer(UPDATE_USED)
+    }
+
+    #[tokio::test]
+    async fn an_initialize_asking_for_v2_is_answered_in_the_newest_version_served() {
+        let mut agent = Agent::spawn(Vec::new());
+        let initialize = json!({
+            "protocolVersion": V2_PROTOCOL_VERSION,
+            "info": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
+        });
+
+        let seen = agent.call(INITIALIZE_ID, INITIALIZE, initialize).await;
+
+        let served = if v2::V2_ENABLED {
+            V2_PROTOCOL_VERSION
+        } else {
+            PROTOCOL_VERSION
+        };
+        assert_eq!(answer(&seen).pointer(RESULT_VERSION), Some(&json!(served)));
+        agent.finish().await;
     }
 
     #[tokio::test]

@@ -47,7 +47,7 @@ pub use ui::{
     UiRequest, UiSupport, Viewport,
 };
 pub use view::{
-    CallState, Chunk, ContextFill, Encoder, PendingAsk, RunEnd, RunRecord, SessionView,
+    CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, RunEnd, RunRecord, SessionView,
     StreamingMessage, Subagent, ThreadView,
 };
 
@@ -621,7 +621,7 @@ mod tests {
                         }),
                     },
                 },
-                SessionEvent::ToolBody { call: call(), body: ToolBodyPatch::Plain { text: TEXT.into() } },
+                SessionEvent::ToolBody { call: call(), body: ToolBodyPatch::Replace { head: 1, lines: vec![styled_line()] } },
                 SessionEvent::ToolMovable { call: call(), movable: true },
                 SessionEvent::Ask {
                     id: ask_id(),
@@ -790,7 +790,10 @@ mod tests {
                 ToolStatus::Error,
                 ToolStatus::Cancelled,
             ],
-            ToolBodyPatch as "tool_body_patch" => [ToolBodyPatch::Plain { text: TEXT.into() }],
+            ToolBodyPatch as "tool_body_patch" => [
+                ToolBodyPatch::Append { lines: vec![styled_line()] },
+                ToolBodyPatch::Replace { head: 1, lines: vec![styled_line()] },
+            ],
             SteerKind as "steer_kind" => [
                 SteerKind::MessageRewritten,
                 SteerKind::MessageDropped,

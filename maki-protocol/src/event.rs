@@ -12,7 +12,7 @@ use crate::ids::{
 };
 use crate::open_enum::open_enum;
 use crate::session::{SessionTotals, Subscriber};
-use crate::ui::{Hint, Keymap, Segment, UiRequest};
+use crate::ui::{Hint, Keymap, Segment, StyledLine, UiRequest};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sequenced {
@@ -492,13 +492,19 @@ pub enum ToolStatus {
     Unknown(Value),
 }
 
-/// A change to a call's rendered body. WP9 adds the styled `Append`/`Replace` ops.
+/// A change to a call's rendered body, the ops of the agent's live tool
+/// buffer. Lines name theme styles, never resolved colors, and carry no
+/// width: each client wraps them for its own screen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ToolBodyPatch {
-    /// The whole output so far, unstyled.
-    Plain { text: String },
+    /// Lines after the body's last one.
+    Append { lines: Vec<StyledLine> },
+    /// The whole body. Its first `head` lines say what the call is about,
+    /// like the command above a bash output, and are all a call moved to
+    /// the background keeps in its row.
+    Replace { head: u32, lines: Vec<StyledLine> },
     #[serde(skip)]
     Unknown(Value),
 }

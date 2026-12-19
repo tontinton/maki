@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::ops::AddAssign;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -961,9 +961,10 @@ impl AgentEvent {
     }
 }
 
-/// Wakes the UI loop so a change made on another thread is painted now, not on
-/// the loop's next timed poll. Wakes pile up into one until the loop looks, so
-/// a plugin writing in a tight loop costs one frame, not one per write.
+/// Wakes a loop, the UI's or a session host's, so a change made on another
+/// thread shows now, not on the loop's next timed poll. Wakes pile up into one
+/// until the loop looks, so a plugin writing in a tight loop costs one frame,
+/// not one per write.
 #[derive(Clone, Default)]
 pub struct UiWaker(Arc<Notify>);
 
@@ -990,10 +991,10 @@ pub struct SharedBuf {
     /// Never marks anything seen, so a watch cloned from it sees the buf's
     /// content once a write happened, and nothing on an untouched buf.
     unseen: watch::Receiver<BufferSnapshot>,
-    /// Only a buffer shown in a plugin window gets one, since the UI reads
-    /// those on a tick. A tool body is repainted by the agent events that
-    /// carry it.
-    waker: OnceLock<UiWaker>,
+    /// The loops that read this buffer when it changes: the UI for a plugin
+    /// window that shows it, and the session host for a tool body it streams
+    /// to its clients.
+    wakers: Mutex<Vec<UiWaker>>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Opaque click handler owned by the Lua layer. It lives on the buffer
     /// itself, not on any one handle, so every handle wrapping this buf,
@@ -1008,7 +1009,7 @@ impl SharedBuf {
         Self {
             committed,
             unseen,
-            waker: OnceLock::new(),
+            wakers: Mutex::default(),
             on_change: Mutex::new(None),
             click: Mutex::new(None),
             notifying: AtomicBool::new(false),
@@ -1041,14 +1042,16 @@ impl SharedBuf {
         *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// There is one waker per process, so the first window to show the buffer
-    /// sets it for good.
+    /// Adding the same waker twice is a no-op.
     pub fn wake_on_change(&self, waker: &UiWaker) {
-        let _ = self.waker.set(waker.clone());
+        let mut wakers = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if !wakers.iter().any(|known| Arc::ptr_eq(&known.0, &waker.0)) {
+            wakers.push(waker.clone());
+        }
     }
 
     fn notify_change(&self) {
-        if let Some(waker) = self.waker.get() {
+        for waker in self.wakers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             waker.wake();
         }
         if self.notifying.swap(true, Ordering::AcqRel) {
@@ -2051,6 +2054,17 @@ mod tests {
             assert_eq!(watch.changed().unwrap().text(), "a\nb");
             assert!(watch.changed().is_none());
         }
+    }
+
+    #[test]
+    fn every_waker_hears_a_change() {
+        let buf = SharedBuf::new();
+        let (ui, host) = (UiWaker::default(), UiWaker::default());
+        buf.wake_on_change(&ui);
+        buf.wake_on_change(&host);
+        buf.append(line("a"));
+        assert!(ui.take_wake());
+        assert!(host.take_wake());
     }
 
     #[test]
