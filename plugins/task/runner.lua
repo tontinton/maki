@@ -44,9 +44,9 @@ local opts = maki.api.register_options({
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
   live = { default = true, desc = "Show what the subagent is doing on the task row while it runs." },
   live_lines = {
-    default = 4,
+    default = 3,
     min = 1,
-    desc = "Lines of recent calls and live activity the card shows while the subagent runs, at most 12.",
+    desc = "Rows of the newest steps (tool calls and the text the model wrote) the card shows while the subagent runs, in a batch too. At most 12.",
   },
   allow_background = {
     default = true,

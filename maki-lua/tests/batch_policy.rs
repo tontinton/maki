@@ -1374,8 +1374,8 @@ fn a_failed_subagent_keeps_its_reason_when_folded() {
     assert_eq!(line_texts(&lines), expected);
 }
 
-/// A running child's buf: an older line, then its now line, each followed by
-/// a blank. When clicked it returns the row the click reached.
+/// A running child's buf with the lines @LINES@, after @ON_TASK@ ran. When
+/// clicked it returns the row the click reached.
 const STREAMER_CHILD_SRC: &str = r#"
 do
   local stubbed = maki.agent.call_tool
@@ -1388,13 +1388,24 @@ do
       buf:on("click", function(ev)
         cb(ev.row)
       end)
-      buf:set_lines({ "@OLD@", "", "@NOW@", "" })
+      buf:set_lines(@LINES@)
+      @ON_TASK@
       opts.on_live_buf(buf)
     end)
     return "@CLICKED@" .. row
   end
 end
 "#;
+
+fn streamer_src(lines: &str, on_task: &str) -> String {
+    STREAMER_CHILD_SRC
+        .replace("@LINES@", lines)
+        .replace("@ON_TASK@", on_task)
+        .replace("@STREAMER@", STREAMER_TOOL)
+        .replace("@OLD@", STREAM_OLD_LINE)
+        .replace("@NOW@", STREAM_NOW_LINE)
+        .replace("@CLICKED@", CLICKED_PREFIX)
+}
 
 fn poll_lines(body: &SharedBuf, what: &str, ready: impl Fn(&[String]) -> bool) -> Vec<String> {
     poll_until(what, || {
@@ -1412,11 +1423,7 @@ fn poll_lines(body: &SharedBuf, what: &str, ready: impl Fn(&[String]) -> bool) -
 /// report comes back.
 #[test]
 fn live_batch_folds_finished_children_until_every_child_settles() {
-    let src = STREAMER_CHILD_SRC
-        .replace("@STREAMER@", STREAMER_TOOL)
-        .replace("@OLD@", STREAM_OLD_LINE)
-        .replace("@NOW@", STREAM_NOW_LINE)
-        .replace("@CLICKED@", CLICKED_PREFIX);
+    let src = streamer_src(r#"{ "@OLD@", "", "@NOW@", "" }"#, "");
     let (reg, host) = load_batch_host_with(&src);
     let (event_tx, mut events) = unbounded_channel();
     let event_tx = EventSender::new(event_tx, 0);
@@ -1514,6 +1521,48 @@ fn live_batch_folds_finished_children_until_every_child_settles() {
         ]
     );
 }
+/// A running subagent's card already keeps only the rows
+/// `plugins.task.live_lines` asks for, so the board shows all of them, and a
+/// click on one reaches its own row in the card.
+#[test]
+fn a_running_subagent_shows_its_whole_card() {
+    const CLICKED_BATCH_ROW: usize = 3;
+    const CLICKED_CARD_ROW: usize = 2;
+    let src = streamer_src(
+        r#"{ "@OLD@", "@NOW@" }"#,
+        r#"opts.on_task("streamer-task")"#,
+    );
+    let (reg, host) = load_batch_host_with(&src);
+    let (event_tx, mut events) = unbounded_channel();
+    let event_tx = EventSender::new(event_tx, 0);
+    let call = thread::spawn(move || {
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
+        let input = batch_input(json!([{ "tool": STREAMER_TOOL, "parameters": {} }]));
+        exec_with_ctx(&reg, BATCH_TOOL, input, &ctx).map(output_text)
+    });
+    let body = recv_live_buf(&mut events);
+    let now_line = body_line(STREAM_NOW_LINE);
+    let board = poll_lines(&body, "the card never reached the board", |l| {
+        l.contains(&now_line)
+    });
+    assert_eq!(
+        board,
+        [
+            child_header(RUNNING_ICON, STREAMER_TOOL),
+            body_line(STREAM_OLD_LINE),
+            now_line,
+        ]
+    );
+
+    host.event_handle()
+        .request_click(BATCH_ID.to_owned(), CLICKED_BATCH_ROW);
+    let output = call.join().expect("batch thread").expect("batch ok");
+    assert!(
+        output.contains(&format!("{CLICKED_PREFIX}{CLICKED_CARD_ROW}")),
+        "{output}"
+    );
+}
+
 /// Regression: an edit child's body must show the code change (old lines
 /// in `diff_old`, new lines in `diff_new`), not the llm summary. Runs the
 /// real edit and batch plugins. The extensionless path outside any real

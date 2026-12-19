@@ -1955,17 +1955,17 @@ result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
 With `view`, maki draws a live card of the run into that buffer, in the
-same marks as the chat's own tool rows: the latest tool calls, and while no
-call runs, what the subagent does instead. The card shows `thinking` from
-the moment the run starts until its first call. A call shows once it
-starts, not while the model still writes its input. A retry or the first
-line of the text it writes takes a line of its own. A step that runs 10
-seconds or more shows
-how long it has run. Each line is cut to 72 columns, so it fits one row
-even inside a batch. Show the card on the tool call's row with
+same marks as the chat's own tool rows. It shows the newest steps of the
+run in the order they happened: each tool call, and the first line of each
+text the model wrote, cut with an ellipsis when it is too long. A call shows
+once it starts, not while the model still writes its input. Before the
+first step the card shows `thinking`, and a retry shows under the steps
+while it lasts. A call or a wait that runs 10 seconds or more shows how
+long it has run. Each line is cut to 72 columns, so it fits one row even
+inside a batch. Show the card on the tool call's row with
 `ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
 so the row stays empty until the card has something to show. Pass the same
-buffer to the next prompt to keep its calls. Every run leaves its last
+buffer to the next prompt to keep its steps. Every run leaves its last
 frame in the buffer, a failed or cancelled one with its unfinished calls
 marked cancelled. So return the answer as the tool reply's `body`: it
 takes the row over from the card in one step.
@@ -1975,8 +1975,8 @@ takes the row over from the card in one step.
 - `{message}` (`string`) User message to send.
 - `{opts?}` (`table?`) Optional fields:
   - `view` (`Buf?`) buffer from `maki.ui.buf` to draw the live card into.
-  - `lines` (`integer?`) lines the card shows, shared by the tool calls and
-    the line for what the subagent does now. Clamped to 1 to 12. Default: 4.
+  - `lines` (`integer?`) lines the card shows, shared by the steps and the
+    line for a wait. Clamped to 1 to 12. Default: 3.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the

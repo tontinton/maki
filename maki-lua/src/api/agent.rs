@@ -2018,17 +2018,17 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// session, or the end of the task that opened it, stops such calls.
 ///
 /// With `view`, maki draws a live card of the run into that buffer, in the
-/// same marks as the chat's own tool rows: the latest tool calls, and while no
-/// call runs, what the subagent does instead. The card shows `thinking` from
-/// the moment the run starts until its first call. A call shows once it
-/// starts, not while the model still writes its input. A retry or the first
-/// line of the text it writes takes a line of its own. A step that runs 10
-/// seconds or more shows
-/// how long it has run. Each line is cut to 72 columns, so it fits one row
-/// even inside a batch. Show the card on the tool call's row with
+/// same marks as the chat's own tool rows. It shows the newest steps of the
+/// run in the order they happened: each tool call, and the first line of each
+/// text the model wrote, cut with an ellipsis when it is too long. A call shows
+/// once it starts, not while the model still writes its input. Before the
+/// first step the card shows `thinking`, and a retry shows under the steps
+/// while it lasts. A call or a wait that runs 10 seconds or more shows how
+/// long it has run. Each line is cut to 72 columns, so it fits one row even
+/// inside a batch. Show the card on the tool call's row with
 /// `ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
 /// so the row stays empty until the card has something to show. Pass the same
-/// buffer to the next prompt to keep its calls. Every run leaves its last
+/// buffer to the next prompt to keep its steps. Every run leaves its last
 /// frame in the buffer, a failed or cancelled one with its unfinished calls
 /// marked cancelled. So return the answer as the tool reply's `body`: it
 /// takes the row over from the card in one step.
@@ -2036,8 +2036,8 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// @param message string User message to send.
 /// @param opts table? Optional fields:
 ///   `view` (Buf?) - buffer from `maki.ui.buf` to draw the live card into.
-///   `lines` (integer?) - lines the card shows, shared by the tool calls and
-///     the line for what the subagent does now. Clamped to 1 to 12. Default: 4.
+///   `lines` (integer?) - lines the card shows, shared by the steps and the
+///     line for a wait. Clamped to 1 to 12. Default: 3.
 /// @return (table?, string?) Result table on success, or `(nil, err)` on
 /// failure. A run cut short after streaming some text hands you both: the
 /// error and a `{ text = <what it streamed> }` table. `"cancelled"` means the
@@ -2385,7 +2385,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::api::card::{RUNNING_MARK, STYLE_TOOL};
+    use crate::api::card::{RUNNING_MARK, STYLE_TOOL, TEXT_MARK};
     use crate::api::task::create_task_table;
     use crate::background::{NO_RUNNING_SUBAGENT, NONE_RUNNING};
     use crate::runtime::{TaskCell, TaskScope};
@@ -3735,6 +3735,10 @@ mod tests {
         format!("{RUNNING_MARK}{}", streamed_line(turn).trim_end())
     }
 
+    fn written_text(turn: usize) -> String {
+        format!("{TEXT_MARK}{}", streamed_line(turn).trim_end())
+    }
+
     fn hanging_provider(
         ctx: &mut ToolContext,
     ) -> (UnboundedReceiver<usize>, UnboundedSender<&'static str>) {
@@ -3767,7 +3771,7 @@ mod tests {
         assert_eq!(text.as_deref(), Some(FIRST_REPLY));
         assert_eq!(
             shown(&buf),
-            [card_text(1)],
+            [written_text(1)],
             "the card stays until the reply's body takes the row"
         );
         assert_eq!(buf.take().head, 0, "a finished card holds no head");
@@ -3784,6 +3788,7 @@ mod tests {
         let sess = native_session(&lua, &ctx).await;
         let buf = Arc::new(SharedBuf::new());
 
+        let mut written = Vec::new();
         for turn in 1..=2 {
             let painted = async {
                 assert_eq!(streamed.recv().await, Some(turn));
@@ -3795,13 +3800,16 @@ mod tests {
             )
             .await;
 
+            let mut live = written.clone();
+            live.push(card_text(turn));
+            assert_eq!(shown(&buf), live, "a drop paints nothing itself");
+            owed_paints(&lua).paint();
+            written.push(written_text(turn));
             assert_eq!(
                 shown(&buf),
-                [card_text(turn)],
-                "a drop paints nothing itself"
+                written,
+                "an ending keeps the text without its spinner"
             );
-            owed_paints(&lua).paint();
-            assert!(shown(&buf).is_empty(), "an ending drops the now line");
         }
     }
 

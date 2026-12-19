@@ -279,6 +279,15 @@ local function now_row(body)
   return nil
 end
 
+local function first_row(body)
+  for row = 1, #body do
+    if not is_blank(body[row]) then
+      return row
+    end
+  end
+  return nil
+end
+
 -- Cuts inside the span that crosses {cols} and drops the ones after it, so
 -- every span left keeps its style, the way card.rs clips its rows.
 local function clipped(line, cols)
@@ -356,20 +365,29 @@ local function is_subagent(c)
   return c.task_id ~= nil or c.subagent == true
 end
 
--- A folded child gets one row at most, cut to one screen line, so six busy
--- children still fit a screen: a running child shows what it does now, and
--- a child that failed on its own shows why. Any other child shows just its
--- header until a click opens it. Returns the rows, the now row's place in
--- the child buf, and whether the whole body is drawn.
+-- A folded child shows few rows, each cut to one screen line, so six busy
+-- children still fit a screen. A running subagent shows its whole card,
+-- which keeps only as many rows as `plugins.task.live_lines` asks. Any
+-- other running child shows what it does now, and a child that failed on
+-- its own shows why. The rest show just their header until a click opens
+-- them. Returns the rows, the first row's place in the child buf while it
+-- runs, and whether the whole body is drawn.
 local function child_rows(c, folds)
   local body = c.buf and child_body_lines(c) or {}
   if not folds or c.open then
     return body, nil, true
   end
   local running = c.status == STATUS.RUNNING
-  local row = (running or (c.status == STATUS.ERROR and not c.stopped)) and now_row(body)
-  local rows = row and { clipped(body[row], #BODY_INDENT + BOARD_ROW_COLS) } or {}
-  return rows, running and row or nil, false
+  local last = (running or (c.status == STATUS.ERROR and not c.stopped)) and now_row(body)
+  if not last then
+    return {}, nil, false
+  end
+  local first = running and is_subagent(c) and first_row(body) or last
+  local rows = {}
+  for row = first, last do
+    rows[#rows + 1] = clipped(body[row], #BODY_INDENT + BOARD_ROW_COLS)
+  end
+  return rows, running and first or nil, false
 end
 
 -- Lines and click ranges come out of the same pass, so the row -> child
@@ -561,7 +579,8 @@ end
 
 -- Forward the click to the child's own buf so its real toggle logic
 -- runs. A row inside a child's range becomes that child's buffer row, and
--- a folded running child only shows its now row, so that is where it lands.
+-- a folded running child shows only its newest rows, so a click counts from
+-- the first of them.
 -- Row 0 (the header, or the expand replay on restore) and unmapped rows
 -- go to every child drawn in full, since a cut one would toggle out of
 -- sight. A finished child that folds opens on any click and folds again on
@@ -575,7 +594,7 @@ function Batch:route_click(row)
       if r.folds and TERMINAL[c.status] and (not r.full or child_row == 0) then
         c.open = not c.open
       elseif c.buf then
-        c.buf:click({ row = child_row > 0 and r.now or child_row })
+        c.buf:click({ row = child_row > 0 and r.now and r.now + child_row - 1 or child_row })
       end
       return
     end

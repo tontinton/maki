@@ -25,7 +25,7 @@ use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::TableExt;
 
 const MIN_LINES: usize = 1;
-pub(crate) const DEFAULT_LINES: usize = 4;
+pub(crate) const DEFAULT_LINES: usize = 3;
 const MAX_LINES: usize = 12;
 const VIEW_OPT: &str = "view";
 const LINES_OPT: &str = "lines";
@@ -48,6 +48,9 @@ const TIMER_FROM_SECS: u64 = 10;
 /// a spinner-styled span, so a running row leads with a spinner.
 pub(crate) const RUNNING_MARK: &str = "· ";
 pub const FINISHED_MARK: &str = "● ";
+/// Text the model wrote carries no mark once written, as in the chat, but
+/// keeps the column so it lines up with the calls.
+pub(crate) const TEXT_MARK: &str = "  ";
 /// A tool row's prefix is its name and this, as in the chat (`bash> `).
 const TOOL_PROMPT: &str = ">";
 const HEADER_GAP: &str = " ";
@@ -392,54 +395,67 @@ impl FirstLine {
     }
 }
 
-/// What the subagent does between its calls.
-enum Doing {
-    Thinking,
-    Retrying {
-        attempt: u32,
-        message: String,
+/// One row of what the subagent did, in the order it did it.
+enum Step {
+    Call(Call),
+    /// The first line of some text the model wrote, or of a note.
+    Text {
+        line: FirstLine,
+        writing: bool,
     },
-    /// A line no later text extends: a note, or the text of a finished turn.
-    Noting(FirstLine),
-    Writing(FirstLine),
+}
+
+impl Step {
+    /// Text shows only once it has words, so markdown that opens it never
+    /// takes a row of its own.
+    fn shown(&self) -> bool {
+        match self {
+            Self::Call(_) => true,
+            Self::Text { line, .. } => !line.shown().is_empty(),
+        }
+    }
+
+    fn line(&self, at: Instant) -> SnapshotLine {
+        match self {
+            Self::Call(call) => call.line(at),
+            Self::Text { line, writing } => {
+                let mark = if *writing {
+                    span(RUNNING_MARK, STYLE_SPINNER)
+                } else {
+                    span(TEXT_MARK, STYLE_TOOL)
+                };
+                let mut head = vec![mark, span(line.shown(), STYLE_TOOL)];
+                if line.cut {
+                    head.push(span(ELLIPSIS, STYLE_TOOL));
+                }
+                fitted(head, Vec::new())
+            }
+        }
+    }
+}
+
+/// What the subagent waits on, under its steps while it lasts.
+enum Waiting {
+    Thinking,
+    Retrying { attempt: u32, message: String },
 }
 
 struct Now {
-    doing: Doing,
+    waiting: Waiting,
     since: Instant,
 }
 
 impl Now {
-    fn new(doing: Doing) -> Self {
-        Self {
-            doing,
-            since: Instant::now(),
-        }
-    }
-
-    fn has_words(&self) -> bool {
-        match &self.doing {
-            Doing::Noting(line) | Doing::Writing(line) => !line.shown().is_empty(),
-            Doing::Thinking | Doing::Retrying { .. } => true,
-        }
-    }
-
     /// The retry's attempt trails with the timer, so a long reason never
     /// hides which attempt this is.
     fn line(&self, at: Instant) -> SnapshotLine {
         let mut head = vec![span(RUNNING_MARK, STYLE_SPINNER)];
         let mut trailing = Vec::new();
-        match &self.doing {
-            Doing::Thinking => head.push(span(THINKING, STYLE_THINKING)),
-            Doing::Retrying { attempt, message } => {
+        match &self.waiting {
+            Waiting::Thinking => head.push(span(THINKING, STYLE_THINKING)),
+            Waiting::Retrying { attempt, message } => {
                 head.push(span(message.as_str(), STYLE_ERROR_TEXT));
                 trailing.push(span(format!("{RETRYING}{attempt}{RETRY_END}"), STYLE_DIM));
-            }
-            Doing::Noting(line) | Doing::Writing(line) => {
-                head.push(span(line.shown(), STYLE_TOOL));
-                if line.cut {
-                    head.push(span(ELLIPSIS, STYLE_TOOL));
-                }
             }
         }
         trailing.extend(timer(self.since, at));
@@ -450,9 +466,9 @@ impl Now {
 /// One card of a session: what it saw, and the buffer it paints.
 pub(crate) struct Card {
     buf: Arc<SharedBuf>,
-    /// Rows the card shows: the newest calls, then what the subagent does now.
+    /// Rows the card shows: the newest steps, then what the subagent waits on.
     lines: usize,
-    calls: VecDeque<Call>,
+    steps: VecDeque<Step>,
     now: Option<Now>,
     /// The buffer holds this card's frame instead of the plugin's own, so an
     /// ending must paint over it even with nothing left to show.
@@ -467,7 +483,7 @@ impl Card {
         Self {
             buf: view.buf,
             lines: view.lines,
-            calls: VecDeque::new(),
+            steps: VecDeque::new(),
             now: None,
             painted: false,
             dirty: false,
@@ -477,7 +493,7 @@ impl Card {
     }
 
     /// A nudge prompt hands over the same buffer again and should keep the
-    /// calls the last prompt showed. Another buffer starts afresh.
+    /// steps the last prompt showed. Another buffer starts afresh.
     pub(crate) fn for_view(slot: &mut Option<Card>, view: View, owed: OwedPaints) -> &mut Card {
         let card = match slot.take() {
             Some(mut card) if Arc::ptr_eq(&card.buf, &view.buf) => {
@@ -495,45 +511,68 @@ impl Card {
         // Runs before this prompt paints, so a frame owed by the prompt we
         // replace can never land on top of the new run.
         self.owed.paint();
-        self.now_doing(Doing::Thinking);
+        self.wait_on(Waiting::Thinking);
     }
 
     fn apply(&mut self, activity: SessionActivity) {
+        if !matches!(activity, SessionActivity::Text(_)) {
+            self.stop_writing();
+        }
         match activity {
-            SessionActivity::Text(piece) => match &mut self.now {
-                Some(Now {
-                    doing: Doing::Writing(line),
-                    ..
-                }) => self.dirty |= line.push(&piece),
-                _ => self.now_doing(Doing::Writing(FirstLine::of(&piece))),
-            },
+            SessionActivity::Text(piece) => {
+                self.dirty |= self.now.take().is_some();
+                match self.steps.back_mut() {
+                    Some(Step::Text {
+                        line,
+                        writing: true,
+                    }) => self.dirty |= line.push(&piece),
+                    _ => self.push_step(Step::Text {
+                        line: FirstLine::of(&piece),
+                        writing: true,
+                    }),
+                }
+            }
             SessionActivity::Thinking => {
                 if !matches!(
                     self.now,
                     Some(Now {
-                        doing: Doing::Thinking,
+                        waiting: Waiting::Thinking,
                         ..
                     })
                 ) {
-                    self.now_doing(Doing::Thinking);
+                    self.wait_on(Waiting::Thinking);
                 }
             }
-            SessionActivity::Note(text) => self.now_doing(Doing::Noting(FirstLine::of(&text))),
-            SessionActivity::Retry { attempt, message } => {
-                self.now_doing(Doing::Retrying { attempt, message });
+            SessionActivity::Note(text) => {
+                self.now = None;
+                self.push_step(Step::Text {
+                    line: FirstLine::of(&text),
+                    writing: false,
+                });
             }
-            SessionActivity::ToolStart { id, tool, header } => self.start_call(id, tool, header),
+            SessionActivity::Retry { attempt, message } => {
+                self.wait_on(Waiting::Retrying { attempt, message });
+            }
+            SessionActivity::ToolStart { id, tool, header } => {
+                self.now = None;
+                self.push_step(Step::Call(Call {
+                    id,
+                    tool,
+                    header,
+                    state: CallState::Running,
+                    started: Instant::now(),
+                }));
+            }
             SessionActivity::ToolHeader { id, header } => {
-                if let Some(call) = self.calls.iter_mut().rfind(|call| call.id == id) {
+                if let Some(call) = self.call(&id) {
                     call.header = header;
                     self.dirty = true;
                 }
             }
             SessionActivity::ToolDone { id, ok } => {
                 if let Some(call) = self
-                    .calls
-                    .iter_mut()
-                    .rfind(|call| call.id == id && call.state == CallState::Running)
+                    .call(&id)
+                    .filter(|call| call.state == CallState::Running)
                 {
                     call.state = if ok {
                         CallState::Done
@@ -543,51 +582,52 @@ impl Card {
                     self.dirty = true;
                 }
             }
-            // The turn's text keeps its row until the next step takes it, so
-            // the card holds its height up to the reply.
-            SessionActivity::TurnDone => match self.now.take() {
-                Some(Now {
-                    doing: Doing::Writing(line) | Doing::Noting(line),
-                    since,
-                }) => {
-                    self.now = Some(Now {
-                        doing: Doing::Noting(line),
-                        since,
-                    });
-                }
-                Some(_) => self.dirty = true,
-                None => {}
-            },
+            SessionActivity::TurnDone => self.dirty |= self.now.take().is_some(),
         }
     }
 
-    fn start_call(&mut self, id: String, tool: Arc<str>, header: Vec<SnapshotSpan>) {
-        self.now = None;
-        self.dirty = true;
-        if self.calls.len() == MAX_LINES {
-            self.calls.pop_front();
+    fn push_step(&mut self, step: Step) {
+        if self.steps.len() == MAX_LINES {
+            self.steps.pop_front();
         }
-        self.calls.push_back(Call {
-            id,
-            tool,
-            header,
-            state: CallState::Running,
-            started: Instant::now(),
-        });
+        self.steps.push_back(step);
+        self.dirty = true;
+    }
+
+    fn call(&mut self, id: &str) -> Option<&mut Call> {
+        self.steps.iter_mut().rev().find_map(|step| match step {
+            Step::Call(call) if call.id == id => Some(call),
+            _ => None,
+        })
+    }
+
+    /// Text ends when anything else happens, and its spinner goes with it.
+    fn stop_writing(&mut self) {
+        if let Some(Step::Text { writing, .. }) = self.steps.back_mut()
+            && *writing
+        {
+            *writing = false;
+            self.dirty = true;
+        }
     }
 
     /// A run that ends early never finishes its calls: the chat marks such
     /// rows cancelled too.
     fn cut_running_calls(&mut self) {
-        for call in &mut self.calls {
-            if call.state == CallState::Running {
+        for step in &mut self.steps {
+            if let Step::Call(call) = step
+                && call.state == CallState::Running
+            {
                 call.state = CallState::Cancelled;
             }
         }
     }
 
-    fn now_doing(&mut self, doing: Doing) {
-        self.now = Some(Now::new(doing));
+    fn wait_on(&mut self, waiting: Waiting) {
+        self.now = Some(Now {
+            waiting,
+            since: Instant::now(),
+        });
         self.dirty = true;
     }
 
@@ -626,6 +666,7 @@ impl Card {
                 }
             }
             None => {
+                self.stop_writing();
                 self.dirty = false;
                 if !self.quiet() {
                     self.frame().hand_back();
@@ -644,56 +685,51 @@ impl Card {
 
     fn end(&mut self) -> Option<Frame> {
         self.now = None;
-        self.dirty = false;
+        self.stop_writing();
         self.cut_running_calls();
+        self.dirty = false;
         // A card that never showed anything leaves the buffer to the plugin,
         // whose own frame says more than an empty card would.
         (!self.quiet()).then(|| self.frame())
     }
 
     fn quiet(&self) -> bool {
-        !self.painted && self.calls.is_empty() && self.shown_now().is_none()
+        !self.painted && self.shown_steps().next().is_none() && self.shown_now().is_none()
     }
 
-    fn between_calls(&self) -> bool {
-        self.calls
-            .iter()
-            .all(|call| call.state != CallState::Running)
-    }
-
-    /// What the subagent does now shows only between calls, and only once it
-    /// has words. Thinking shows only before the first call: after one, the
-    /// newest call's row says what the subagent works on.
+    /// Thinking shows only before the first step: after one, the newest
+    /// step says what the subagent works on. A retry always shows.
     fn shown_now(&self) -> Option<&Now> {
-        self.now.as_ref().filter(|now| {
-            self.between_calls()
-                && now.has_words()
-                && !(matches!(now.doing, Doing::Thinking) && !self.calls.is_empty())
+        self.now.as_ref().filter(|now| match now.waiting {
+            Waiting::Thinking => !self.steps.iter().any(Step::shown),
+            Waiting::Retrying { .. } => true,
         })
     }
 
-    fn shown_calls(&self) -> impl Iterator<Item = &Call> + '_ {
+    fn shown_steps(&self) -> impl Iterator<Item = &Step> + '_ {
         let room = self
             .lines
             .saturating_sub(usize::from(self.shown_now().is_some()));
-        self.calls
-            .iter()
-            .skip(self.calls.len().saturating_sub(room))
+        let shown = self.steps.iter().filter(|step| step.shown());
+        let hidden = shown.clone().count().saturating_sub(room);
+        shown.skip(hidden)
     }
 
     /// When each shown step that may need a timer began.
     fn timed_steps(&self) -> impl Iterator<Item = Instant> + '_ {
-        self.shown_calls()
-            .filter(|call| call.state == CallState::Running)
-            .map(|call| call.started)
+        self.shown_steps()
+            .filter_map(|step| match step {
+                Step::Call(call) if call.state == CallState::Running => Some(call.started),
+                _ => None,
+            })
             .chain(self.shown_now().map(|now| now.since))
     }
 
     fn frame(&self) -> Frame {
         let at = Instant::now();
         let lines = self
-            .shown_calls()
-            .map(|call| call.line(at))
+            .shown_steps()
+            .map(|step| step.line(at))
             .chain(self.shown_now().map(|now| now.line(at)))
             .collect();
         Frame {
@@ -898,6 +934,7 @@ mod tests {
     const MCP_TOOL: &str = "mcp__figma__save";
     const CALL_ID: &str = "call";
     const ID: &str = "ls";
+    const OTHER_ID: &str = "cd";
     const ATTEMPT: u32 = 2;
     const RETRY_REASON: &str = "529 overloaded";
     const RETRY_BODY: &str = "{\"type\":\"error\"}";
@@ -971,6 +1008,10 @@ mod tests {
 
     fn now_row(text: &str) -> String {
         format!("{RUNNING_MARK}{text}")
+    }
+
+    fn written(text: &str) -> String {
+        format!("{TEXT_MARK}{text}")
     }
 
     fn last_row(card: &Card) -> SnapshotLine {
@@ -1138,7 +1179,7 @@ mod tests {
     #[test_case(&["*", "*Bold"], "Bold" ; "emphasis_split_across_pieces")]
     #[test_case(&["1", "2. step"], "step" ; "a_list_number_split_across_pieces")]
     #[test_case(&["3.5 seconds"], "3.5 seconds" ; "a_number_that_is_no_list_marker")]
-    fn the_now_line_shows_the_first_line_with_words(pieces: &[&str], shown: &str) {
+    fn text_shows_its_first_line_with_words(pieces: &[&str], shown: &str) {
         let mut card = card(DEFAULT_LINES);
         for piece in pieces {
             text(&mut card, piece);
@@ -1149,18 +1190,39 @@ mod tests {
         );
     }
 
-    #[test_case(vec![SessionActivity::Thinking, SessionActivity::Text(REPLY.into())], REPLY ; "text_after_thinking")]
-    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::Thinking], THINKING ; "thinking_after_text")]
-    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::Note(UPDATE.into())], UPDATE ; "a_note_replaces_the_text")]
-    #[test_case(vec![SessionActivity::Note(UPDATE.into()), SessionActivity::Text(REPLY.into())], REPLY ; "text_after_a_note_starts_a_new_segment")]
-    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::TurnDone], REPLY ; "a_finished_turn_keeps_its_text")]
-    #[test_case(vec![SessionActivity::Text(UPDATE.into()), SessionActivity::TurnDone, SessionActivity::Text(REPLY.into())], REPLY ; "text_after_a_turn_starts_a_new_segment")]
-    fn the_newest_activity_holds_the_now_line(activities: Vec<SessionActivity>, shown: &str) {
+    #[test_case(vec![SessionActivity::Thinking, SessionActivity::Text(REPLY.into())], vec![now_row(REPLY)] ; "text_after_thinking")]
+    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::Thinking], vec![written(REPLY)] ; "thinking_after_text")]
+    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::Note(UPDATE.into())], vec![written(REPLY), written(UPDATE)] ; "a_note_after_the_text")]
+    #[test_case(vec![SessionActivity::Note(UPDATE.into()), SessionActivity::Text(REPLY.into())], vec![written(UPDATE), now_row(REPLY)] ; "text_after_a_note")]
+    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::TurnDone], vec![written(REPLY)] ; "a_finished_turn_keeps_its_text")]
+    #[test_case(vec![SessionActivity::Text(UPDATE.into()), SessionActivity::TurnDone, SessionActivity::Text(REPLY.into())], vec![written(UPDATE), now_row(REPLY)] ; "text_after_a_turn")]
+    #[test_case(vec![SessionActivity::Text("\n## ".into())], Vec::new() ; "text_without_words_takes_no_row")]
+    fn steps_show_in_the_order_they_happened(activities: Vec<SessionActivity>, rows: Vec<String>) {
         let mut card = card(DEFAULT_LINES);
         for activity in activities {
             card.apply(activity);
         }
-        assert_eq!(frame_text(&card), [now_row(shown)]);
+        assert_eq!(frame_text(&card), rows);
+    }
+
+    #[test]
+    fn text_then_its_calls_keep_the_newest_rows() {
+        let mut card = card(DEFAULT_LINES);
+        text(&mut card, UPDATE);
+        card.apply(SessionActivity::TurnDone);
+        text(&mut card, REPLY);
+        card.apply(SessionActivity::TurnDone);
+        start(&mut card, ID);
+        done(&mut card, ID, true);
+        start(&mut card, OTHER_ID);
+        assert_eq!(
+            frame_text(&card),
+            [
+                written(REPLY),
+                row(FINISHED_MARK, ID),
+                row(RUNNING_MARK, OTHER_ID)
+            ]
+        );
     }
 
     #[test]
@@ -1263,23 +1325,14 @@ mod tests {
         );
     }
 
-    #[test_case(|card| { start(card, ID); done(card, ID, true); } ; "a_call")]
+    #[test_case(|card| start(card, ID) ; "a_call")]
+    #[test_case(|card| card.apply(SessionActivity::Thinking) ; "thinking")]
     #[test_case(|card| { card.end(); } ; "the_end_of_the_run")]
-    fn the_now_line_goes_with(clear: fn(&mut Card)) {
+    fn written_text_keeps_its_row_without_its_spinner(next: fn(&mut Card)) {
         let mut card = card(DEFAULT_LINES);
         text(&mut card, REPLY);
-        clear(&mut card);
-        assert!(!frame_text(&card).contains(&now_row(REPLY)));
-    }
-
-    #[test]
-    fn the_now_line_waits_for_the_running_calls() {
-        let mut card = card(DEFAULT_LINES);
-        start(&mut card, ID);
-        text(&mut card, REPLY);
-        assert_eq!(frame_text(&card), [row(RUNNING_MARK, ID)]);
-        done(&mut card, ID, true);
-        assert_eq!(frame_text(&card), [row(FINISHED_MARK, ID), now_row(REPLY)]);
+        next(&mut card);
+        assert_eq!(frame_text(&card)[0], written(REPLY));
     }
 
     #[test_case("x", LINE_COLS - RUNNING_MARK.width(), false ; "a_full_row")]
@@ -1296,12 +1349,8 @@ mod tests {
         let cols = display_cols(&row);
         assert!(cols <= LINE_COLS, "{cols} columns");
         assert_eq!(row.ends_with(ELLIPSIS), cut);
-        let Some(Now {
-            doing: Doing::Writing(line),
-            ..
-        }) = &card.now
-        else {
-            panic!("the text is not the now line");
+        let Some(Step::Text { line, .. }) = card.steps.back() else {
+            panic!("the text is not a step");
         };
         assert!(line.text.len() <= TEXT_CLIP_BYTES + unit.len());
     }
@@ -1380,17 +1429,20 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_ending_drops_the_now_line() {
+    fn a_bad_ending_keeps_the_text_after_its_calls() {
         let mut card = card(DEFAULT_LINES);
         start(&mut card, ID);
         done(&mut card, ID, true);
         text(&mut card, REPLY);
         card.finish(Some(Ending::Failed));
-        assert_eq!(buf_text(&card.buf), [row(FINISHED_MARK, ID)]);
+        assert_eq!(
+            buf_text(&card.buf),
+            [row(FINISHED_MARK, ID), written(REPLY)]
+        );
     }
 
     #[test_case(|card| { start(card, ID); card.paint(); done(card, ID, true); card.apply(SessionActivity::TurnDone); }, None, vec![row(FINISHED_MARK, ID)] ; "a_good_run_paints_its_last_change_for_the_reply_to_replace")]
-    #[test_case(|card| { card.start(); text(card, REPLY); card.paint(); card.apply(SessionActivity::TurnDone); }, None, vec![now_row(REPLY)] ; "a_good_run_keeps_its_written_line")]
+    #[test_case(|card| { card.start(); text(card, REPLY); card.paint(); card.apply(SessionActivity::TurnDone); }, None, vec![written(REPLY)] ; "a_good_run_keeps_its_written_line")]
     #[test_case(|card| { card.start(); card.paint(); card.apply(SessionActivity::TurnDone); }, None, Vec::new() ; "a_turn_that_only_thought_leaves_no_line")]
     #[test_case(|_| (), None, vec![PLUGIN_FRAME.to_owned()] ; "a_quiet_good_run_touches_nothing")]
     #[test_case(|_| (), Some(Ending::Failed), vec![PLUGIN_FRAME.to_owned()] ; "a_quiet_bad_run_touches_nothing")]
