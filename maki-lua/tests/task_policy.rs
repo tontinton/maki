@@ -27,7 +27,7 @@ use maki_providers::{
     StopReason, StreamResponse, TokenUsage,
 };
 use maki_storage::id::SessionRef;
-use serde_json::{Value, json};
+use serde_json::{Deserializer, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const TASK_PLUGIN: &str = "task";
@@ -752,9 +752,10 @@ fn bodies_of(events: &mut UnboundedReceiver<Envelope>, call_id: &str) -> Vec<Str
 }
 
 /// A failure leaves a checkpoint and tells the model how to resume it ahead
-/// of the reason. A stop was on purpose and leaves none. The row shows why,
-/// and never the hint. It must show the reply's whole last line, or the host
-/// would write it all again below.
+/// of the reason, with a call that works when copied as is. A stop was on
+/// purpose and leaves none. The row shows why, and never the hint. It must
+/// show the reply's whole last line, or the host would write it all again
+/// below.
 #[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}"), true ; "a_failure")]
 #[test_case::test_case(SCENARIO_STOPPED, STOPPED_REPLY.to_owned(), false ; "a_stop")]
 #[test_case::test_case(SCENARIO_LONG_PARTIAL, format!("{SUB_AGENT_INTERRUPTED_PREFIX}{CANCELLED_ERR}"), true ; "a_last_line_past_the_line_cap")]
@@ -777,13 +778,16 @@ fn only_a_failure_offers_the_model_a_resume(scenario: &str, reason: String, resu
     );
     assert!(!body.contains(RESUME_LEAD), "{body}");
 
+    let resume = match reply.strip_prefix(RESUME_LEAD) {
+        Some(hint) => Deserializer::from_str(hint)
+            .into_iter::<Value>()
+            .next()
+            .expect("the hint opens with a task call")
+            .unwrap(),
+        None => json!({ "resume": scenario, "description": "resume", "prompt": CONTINUE_PROMPT }),
+    };
     let (resumed, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
-    let (again, _) = done_text(&exec(
-        &reg,
-        TASK_TOOL,
-        json!({ "resume": scenario, "description": "resume", "prompt": CONTINUE_PROMPT }),
-        &resumed,
-    ));
+    let (again, _) = done_text(&exec(&reg, TASK_TOOL, resume, &resumed));
     assert_eq!(again.contains(NO_CHECKPOINT), !resumable, "{again}");
     if resumable {
         assert_eq!(probe(&reg)["prompts"][1], json!(CONTINUE_PROMPT));

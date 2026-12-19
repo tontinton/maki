@@ -30,7 +30,9 @@ local FOREGROUND_NOTE = ToolView.FOREGROUND_LEAD .. "%s). Ran in the foreground.
 local failed = {}
 local CONTINUE = "Continue the original task from where you stopped."
 local RESUME_HINT = ToolView.RESUME_LEAD
-  .. '{"resume":%q, "description":"resume","prompt":"new instructions"}. `description` is ignored; use `prompt` for new instructions.'
+  .. '{"resume":%q,"description":"resume","prompt":"'
+  .. CONTINUE
+  .. '"}. `prompt` can carry new instructions instead.'
 local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
 
 maki.api.create_autocmd("SessionEnd", {
