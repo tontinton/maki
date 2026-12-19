@@ -1,7 +1,7 @@
 use super::{BackgroundBadge, BackgroundOutcome, DisplayMessage, ToolStatus};
 
 use super::code_view;
-use crate::animation::{SPINNER_FRAME, spinner_str};
+use crate::animation::spinner_str;
 use crate::theme;
 use code_view::RenderLimits;
 use code_view::SectionFlags;
@@ -350,12 +350,6 @@ pub fn outcome_glyph(outcome: BackgroundOutcome) -> Span<'static> {
     Span::styled(finished_glyph(indicator), finished_style(indicator))
 }
 
-/// A moved task may run for hours, so its spinners step once a second with
-/// its clock instead of repainting at the spinner rate.
-pub(crate) fn moved_spinner(secs: u64) -> &'static str {
-    spinner_str(u128::from(secs) * SPINNER_FRAME.as_millis())
-}
-
 #[derive(Clone, Copy)]
 enum Indicator {
     InProgress,
@@ -363,8 +357,7 @@ enum Indicator {
     Error,
     Cancelled,
     /// Still running in the background, with the clock's start and the
-    /// second it shows, read once so the header and the spinners agree.
-    /// `None` after a restore.
+    /// second it shows. `None` after a restore.
     Moved(Option<(Instant, u64)>),
 }
 
@@ -404,7 +397,7 @@ impl Indicator {
     fn spinner(self, live_frame: &'static str) -> Option<&'static str> {
         match self {
             Self::InProgress => Some(live_frame),
-            Self::Moved(clock) => clock.map(|(_, secs)| moved_spinner(secs)),
+            Self::Moved(clock) => clock.map(|_| live_frame),
             Self::Success | Self::Error | Self::Cancelled => None,
         }
     }
@@ -2302,22 +2295,15 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_row_spins_on_its_clock_under_a_still_gutter() {
+    fn a_moved_row_spins_under_a_still_gutter() {
         let started_at = Instant::now().checked_sub(Duration::from_secs(MOVED_SECS));
         let tl = moved_spinner_lines(started_at, None);
 
-        let shown_secs = tl.elapsed.as_ref().expect("a ticking clock").shown_secs;
         assert_eq!(tl.spinner_lines, vec![MOVED_SPINNER]);
         let spinner = &tl.lines[MOVED_SPINNER.0].spans[MOVED_SPINNER.1];
-        assert_eq!(spinner.content, moved_spinner(shown_secs));
         assert_eq!(spinner.style, theme::current().spinner);
         assert_eq!(tl.gutter.content, BACKGROUND_INDICATOR);
         assert!(!tl.gutter_spins);
-    }
-
-    #[test]
-    fn moved_spinner_steps_one_frame_per_second() {
-        assert_ne!(moved_spinner(MOVED_SECS), moved_spinner(MOVED_SECS + 1));
     }
 
     #[test_case(None,                               SPINNER_PLACEHOLDER, |t| t.tool_dim   ; "restored_holds_its_dim_placeholder")]

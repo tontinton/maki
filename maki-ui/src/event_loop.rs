@@ -86,7 +86,7 @@ use crate::components::{Action, ExitRequest};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
-use crate::repaint::{Dirty, IDLE_POLL};
+use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, OpenSession};
 
 use crate::storage_writer::StorageWriter;
@@ -1144,6 +1144,12 @@ impl<'t> EventLoop<'t> {
         // The first frame always paints. After that only a poller, an event or
         // an animation tick owes another.
         let mut dirty = Dirty::YES;
+        // Every streamed token of every subagent is an event, so painting per
+        // event would scale with how many of them stream. A frame owed sooner
+        // than `FRAME_BUDGET` after the last one waits out the rest, and the
+        // events meanwhile land in it. A keypress never waits.
+        let mut last_paint: Option<Instant> = None;
+        let mut input_owed = false;
         let result = loop {
             dirty |= self.tick();
             match self.drain_channels().await {
@@ -1154,10 +1160,15 @@ impl<'t> EventLoop<'t> {
             for rt in &self.sessions {
                 rt.handles.publish_chat_settings(&rt.app);
             }
-            if dirty.take()
-                && let Err(e) = self.paint()
-            {
-                break Err(e);
+            let paint_in = last_paint.map_or(Duration::ZERO, |at| {
+                FRAME_BUDGET.saturating_sub(at.elapsed())
+            });
+            if (input_owed || paint_in.is_zero()) && dirty.take() {
+                if let Err(e) = self.paint() {
+                    break Err(e);
+                }
+                last_paint = Some(Instant::now());
+                input_owed = false;
             }
 
             if let Some(i) = self.sessions.iter().position(|rt| {
@@ -1183,11 +1194,16 @@ impl<'t> EventLoop<'t> {
             // Sleeping a whole frame instead of a fraction of one is what
             // makes a spinner cost 12 paints a second instead of 62.
             let cadence = self.sessions[self.focused].app.cadence();
-            match self.next_wake(cadence.frame().unwrap_or(IDLE_POLL)).await {
+            let mut wait = cadence.frame().unwrap_or(IDLE_POLL);
+            if dirty != Dirty::NO {
+                wait = wait.min(paint_in);
+            }
+            match self.next_wake(wait).await {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
                 Some(wake) => {
                     dirty = Dirty::YES;
+                    input_owed |= matches!(wake, Wake::Input(_));
                     if let Err(e) = self.handle_wake(wake) {
                         break Err(e);
                     }

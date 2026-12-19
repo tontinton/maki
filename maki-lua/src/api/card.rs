@@ -54,8 +54,6 @@ const HEADER_GAP: &str = " ";
 const TIMER_GAP: &str = "  ";
 /// A word, not a tool prompt, since thinking calls no tool.
 const THINKING: &str = "thinking";
-/// Joins thinking onto the row of the call it follows.
-const TAIL_SEP: &str = " · ";
 /// Worded like the status bar's retry banner, without its countdown.
 const RETRYING: &str = " · retrying (#";
 const RETRY_END: &str = ")";
@@ -85,12 +83,6 @@ pub(crate) enum SessionActivity {
         attempt: u32,
         message: String,
     },
-    /// The model has begun writing a call's input, so the call is not drawn
-    /// yet. The chat shows such a call as a running row already.
-    ToolPending {
-        id: String,
-        tool: Arc<str>,
-    },
     ToolStart {
         id: String,
         tool: Arc<str>,
@@ -118,10 +110,6 @@ impl SessionActivity {
             } => Self::Retry {
                 attempt: *attempt,
                 message: message.lines().next().unwrap_or_default().to_owned(),
-            },
-            AgentEvent::ToolPending { id, name } => Self::ToolPending {
-                id: id.clone(),
-                tool: Arc::from(name.as_str()),
             },
             AgentEvent::ToolStart(start) => Self::ToolStart {
                 id: start.id.clone(),
@@ -323,9 +311,7 @@ struct Call {
 }
 
 impl Call {
-    /// Thinking after the newest call trails its row instead of taking one,
-    /// so the last line still names what the subagent works on.
-    fn line(&self, at: Instant, thinking: Option<&Now>) -> SnapshotLine {
+    fn line(&self, at: Instant) -> SnapshotLine {
         let (mark, style) = match self.state {
             CallState::Running => (RUNNING_MARK, STYLE_SPINNER),
             CallState::Done => (FINISHED_MARK, STYLE_SUCCESS),
@@ -344,12 +330,9 @@ impl Call {
             STYLE_PREFIX,
         ));
         head.extend(self.header.iter().cloned());
-        let trailing = match thinking {
-            Some(now) => now.tail(at),
-            None if self.state == CallState::Running => {
-                timer(self.started, at).into_iter().collect()
-            }
-            None => Vec::new(),
+        let trailing = match self.state {
+            CallState::Running => timer(self.started, at).into_iter().collect(),
+            _ => Vec::new(),
         };
         fitted(head, trailing)
     }
@@ -462,12 +445,6 @@ impl Now {
         trailing.extend(timer(self.since, at));
         fitted(head, trailing)
     }
-
-    fn tail(&self, at: Instant) -> Vec<SnapshotSpan> {
-        let mut tail = vec![span(TAIL_SEP, STYLE_DIM), span(THINKING, STYLE_THINKING)];
-        tail.extend(timer(self.since, at));
-        tail
-    }
 }
 
 /// One card of a session: what it saw, and the buffer it paints.
@@ -543,10 +520,8 @@ impl Card {
             }
             SessionActivity::Note(text) => self.now_doing(Doing::Noting(FirstLine::of(&text))),
             SessionActivity::Retry { attempt, message } => {
-                self.cut_running_calls();
                 self.now_doing(Doing::Retrying { attempt, message });
             }
-            SessionActivity::ToolPending { id, tool } => self.start_call(id, tool, Vec::new()),
             SessionActivity::ToolStart { id, tool, header } => self.start_call(id, tool, header),
             SessionActivity::ToolHeader { id, header } => {
                 if let Some(call) = self.calls.iter_mut().rfind(|call| call.id == id) {
@@ -566,11 +541,6 @@ impl Card {
                         CallState::Failed
                     };
                     self.dirty = true;
-                    // The model's next token can be a long wait, and the
-                    // card should show it waits and for how long.
-                    if self.now.is_none() && self.between_calls() {
-                        self.now_doing(Doing::Thinking);
-                    }
                 }
             }
             // The turn's text keeps its row until the next step takes it, so
@@ -591,20 +561,9 @@ impl Card {
         }
     }
 
-    /// A call announced while pending keeps its row and its timer when it
-    /// starts, so the step counts from when the model began writing it.
     fn start_call(&mut self, id: String, tool: Arc<str>, header: Vec<SnapshotSpan>) {
         self.now = None;
         self.dirty = true;
-        if let Some(call) = self
-            .calls
-            .iter_mut()
-            .rfind(|call| call.id == id && call.state == CallState::Running)
-        {
-            call.tool = tool;
-            call.header = header;
-            return;
-        }
         if self.calls.len() == MAX_LINES {
             self.calls.pop_front();
         }
@@ -617,8 +576,8 @@ impl Card {
         });
     }
 
-    /// A retry restarts the stream, so a call it was still writing never
-    /// starts: the chat marks such rows cancelled too.
+    /// A run that ends early never finishes its calls: the chat marks such
+    /// rows cancelled too.
     fn cut_running_calls(&mut self) {
         for call in &mut self.calls {
             if call.state == CallState::Running {
@@ -703,25 +662,17 @@ impl Card {
     }
 
     /// What the subagent does now shows only between calls, and only once it
-    /// has words.
-    fn doing(&self) -> Option<&Now> {
-        self.now
-            .as_ref()
-            .filter(|now| self.between_calls() && now.has_words())
-    }
-
-    /// Thinking once there are calls, which goes on the newest call's row.
-    fn tail(&self) -> Option<&Now> {
-        self.doing()
-            .filter(|now| matches!(now.doing, Doing::Thinking) && !self.calls.is_empty())
-    }
-
-    /// What the subagent does now, on a row of its own.
+    /// has words. Thinking shows only before the first call: after one, the
+    /// newest call's row says what the subagent works on.
     fn shown_now(&self) -> Option<&Now> {
-        self.doing().filter(|_| self.tail().is_none())
+        self.now.as_ref().filter(|now| {
+            self.between_calls()
+                && now.has_words()
+                && !(matches!(now.doing, Doing::Thinking) && !self.calls.is_empty())
+        })
     }
 
-    fn shown_calls(&self) -> impl ExactSizeIterator<Item = &Call> + '_ {
+    fn shown_calls(&self) -> impl Iterator<Item = &Call> + '_ {
         let room = self
             .lines
             .saturating_sub(usize::from(self.shown_now().is_some()));
@@ -735,17 +686,14 @@ impl Card {
         self.shown_calls()
             .filter(|call| call.state == CallState::Running)
             .map(|call| call.started)
-            .chain(self.doing().map(|now| now.since))
+            .chain(self.shown_now().map(|now| now.since))
     }
 
     fn frame(&self) -> Frame {
         let at = Instant::now();
-        let tail = self.tail();
-        let calls = self.shown_calls();
-        let newest = calls.len().saturating_sub(1);
-        let lines = calls
-            .enumerate()
-            .map(|(row, call)| call.line(at, tail.filter(|_| row == newest)))
+        let lines = self
+            .shown_calls()
+            .map(|call| call.line(at))
             .chain(self.shown_now().map(|now| now.line(at)))
             .collect();
         Frame {
@@ -950,7 +898,6 @@ mod tests {
     const MCP_TOOL: &str = "mcp__figma__save";
     const CALL_ID: &str = "call";
     const ID: &str = "ls";
-    const OTHER_ID: &str = "cd";
     const ATTEMPT: u32 = 2;
     const RETRY_REASON: &str = "529 overloaded";
     const RETRY_BODY: &str = "{\"type\":\"error\"}";
@@ -1026,10 +973,6 @@ mod tests {
         format!("{RUNNING_MARK}{text}")
     }
 
-    fn trailed(id: &str) -> String {
-        format!("{}{TAIL_SEP}{THINKING}", row(FINISHED_MARK, id))
-    }
-
     fn last_row(card: &Card) -> SnapshotLine {
         card.frame().lines.pop().expect("the card shows no row")
     }
@@ -1061,29 +1004,22 @@ mod tests {
         );
     }
 
+    /// Its input still streams, so it has no header yet, and a row for it
+    /// would only blank the call before it until it starts.
     #[test]
-    fn a_pending_call_shows_its_tool_and_keeps_its_row_once_it_starts() {
-        let mut card = card(DEFAULT_LINES);
-        text(&mut card, REPLY);
-        card.apply(SessionActivity::ToolPending {
+    fn a_pending_call_waits_for_its_start() {
+        let pending = AgentEvent::ToolPending {
             id: ID.into(),
-            tool: TOOL.into(),
-        });
-        assert_eq!(
-            frame_text(&card),
-            [format!("{RUNNING_MARK}{TOOL}{TOOL_PROMPT}")]
-        );
-        start(&mut card, ID);
-        assert_eq!(frame_text(&card), [row(RUNNING_MARK, ID)]);
+            name: TOOL.into(),
+        };
+        assert_eq!(SessionActivity::of(&pending), None);
     }
 
     #[test]
-    fn a_retry_cancels_the_call_it_cut_off_and_shows_itself() {
+    fn a_retry_shows_itself_under_the_calls() {
         let mut card = card(DEFAULT_LINES);
-        card.apply(SessionActivity::ToolPending {
-            id: ID.into(),
-            tool: TOOL.into(),
-        });
+        start(&mut card, ID);
+        done(&mut card, ID, true);
         card.apply(SessionActivity::Retry {
             attempt: ATTEMPT,
             message: RETRY_REASON.into(),
@@ -1091,7 +1027,7 @@ mod tests {
         assert_eq!(
             frame_text(&card),
             [
-                format!("{FINISHED_MARK}{TOOL}{TOOL_PROMPT}"),
+                row(FINISHED_MARK, ID),
                 now_row(&format!("{RETRY_REASON}{RETRYING}{ATTEMPT}{RETRY_END}")),
             ]
         );
@@ -1256,40 +1192,16 @@ mod tests {
         );
     }
 
+    /// A thinking row or tail under a finished call read as the call itself
+    /// thinking, and its clock repainted the card every second.
     #[test]
-    fn thinking_trails_the_newest_call_row() {
-        let mut card = card(DEFAULT_LINES);
-        start(&mut card, OTHER_ID);
-        done(&mut card, OTHER_ID, true);
-        start(&mut card, ID);
-        done(&mut card, ID, false);
-        assert_eq!(
-            frame_text(&card),
-            [row(FINISHED_MARK, OTHER_ID), trailed(ID)]
-        );
-        assert!(
-            styles(&last_row(&card))
-                .ends_with(&[(TAIL_SEP, STYLE_DIM), (THINKING, STYLE_THINKING)])
-        );
-    }
-
-    /// While a sibling still runs, nobody waits on the model yet. Counting
-    /// from the first call's end would claim a wait 20 seconds long here.
-    #[tokio::test(start_paused = true)]
-    async fn the_last_call_finishing_starts_the_thinking_clock() {
+    fn thinking_after_a_call_leaves_the_card_to_the_call() {
         let mut card = card(DEFAULT_LINES);
         start(&mut card, ID);
-        start(&mut card, OTHER_ID);
         done(&mut card, ID, true);
-        sleep(Duration::from_secs(TIMER_FROM_SECS)).await;
-        done(&mut card, OTHER_ID, true);
-        sleep(Duration::from_secs(TIMER_FROM_SECS)).await;
         card.apply(SessionActivity::Thinking);
-        assert!(
-            text_of(&last_row(&card)).ends_with(&timer_of(TIMER_FROM_SECS)),
-            "{:?}",
-            frame_text(&card)
-        );
+        assert_eq!(frame_text(&card), [row(FINISHED_MARK, ID)]);
+        assert_eq!(card.timed_steps().count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1394,7 +1306,7 @@ mod tests {
         assert!(line.text.len() <= TEXT_CLIP_BYTES + unit.len());
     }
 
-    #[test_case(SessionActivity::Thinking, vec![row(FINISHED_MARK, "0"), trailed("1")] ; "thinking_leaves_the_rows_to_calls")]
+    #[test_case(SessionActivity::Thinking, vec![row(FINISHED_MARK, "0"), row(FINISHED_MARK, "1")] ; "thinking_leaves_the_rows_to_calls")]
     #[test_case(SessionActivity::Text(REPLY.into()), vec![row(FINISHED_MARK, "1"), now_row(REPLY)] ; "a_written_line_takes_the_oldest_row")]
     fn the_card_shows_its_newest_rows(activity: SessionActivity, rows: Vec<String>) {
         let mut card = card(2);
@@ -1408,7 +1320,6 @@ mod tests {
 
     #[test_case(|card| start(card, ID) ; "a_running_call")]
     #[test_case(|card| card.apply(SessionActivity::Thinking) ; "the_now_line")]
-    #[test_case(|card| { start(card, ID); done(card, ID, true); } ; "the_thinking_tail")]
     #[tokio::test(start_paused = true)]
     async fn a_step_shows_its_timer_from_ten_seconds_on(begin: fn(&mut Card)) {
         let mut card = card(DEFAULT_LINES);
@@ -1521,7 +1432,7 @@ mod tests {
         card.start();
         assert_eq!(card.lines, 2, "the new prompt's room counts");
         card.paint();
-        assert_eq!(buf_text(&card.buf), [trailed(ID)]);
+        assert_eq!(buf_text(&card.buf), [row(FINISHED_MARK, ID)]);
 
         let other = View {
             buf: Arc::new(SharedBuf::new()),

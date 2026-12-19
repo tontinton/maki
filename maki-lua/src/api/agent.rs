@@ -2020,9 +2020,10 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// With `view`, maki draws a live card of the run into that buffer, in the
 /// same marks as the chat's own tool rows: the latest tool calls, and while no
 /// call runs, what the subagent does instead. The card shows `thinking` from
-/// the moment the run starts. Once there are calls, thinking trails the newest
-/// call's row (`· thinking`), and a retry or the first line of the text it
-/// writes takes a line of its own. A step that runs 10 seconds or more shows
+/// the moment the run starts until its first call. A call shows once it
+/// starts, not while the model still writes its input. A retry or the first
+/// line of the text it writes takes a line of its own. A step that runs 10
+/// seconds or more shows
 /// how long it has run. Each line is cut to 72 columns, so it fits one row
 /// even inside a batch. Show the card on the tool call's row with
 /// `ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
@@ -3621,10 +3622,6 @@ mod tests {
             feed,
             [
                 SessionActivity::Text(PARTIAL_TEXT.into()),
-                SessionActivity::ToolPending {
-                    id: CALL_ID.into(),
-                    tool: ASKING_TOOL.into(),
-                },
                 SessionActivity::ToolStart {
                     id: CALL_ID.into(),
                     tool: ASKING_TOOL.into(),
