@@ -5660,7 +5660,7 @@ been sent so far, tool calls and results included. Read only.
 Each message has the same shape as in the session file:
 
 ```text
-{ role = "user" | "assistant", kind, facts?, display_text?, receipts?, settles?, partial?, created_at?, content = { blocks } }
+{ role = "user" | "assistant", kind, facts?, display_text?, receipts?, settles?, partial?, created_at?, message_id?, content = { blocks } }
 ```
 
 `kind` is `"turn"` for something the user or the model said,
@@ -5676,6 +5676,8 @@ notice that answered one, with `end` one of `"finished"`, `"failed"`,
 that answered one piece early, like one call of a moved batch, and left
 the receipt open. `created_at` is when the message was appended, in epoch
 milliseconds, and nil for messages saved before the field existed.
+`message_id` is the id Maki gives the message. It stays the same when the
+session reopens, and is nil when the message has none.
 `content` lists blocks:
 
 ```text

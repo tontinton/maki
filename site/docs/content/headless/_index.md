@@ -86,7 +86,7 @@ each other's turns. A second process that resumes a busy session with `-c` or
 `-r` exits before it sends any request:
 
 ```
-session <id> is open in another maki process
+session <id> is open in another maki process (pid <pid>)
   --fork-session  work on a copy of it
   or drop -c/-r to start a new session here
 ```
@@ -177,7 +177,7 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 
 The exit code is 130 after SIGINT and 143 after SIGTERM, as a shell reports a process the signal killed. A second signal exits at once, without stopping the work.
 
-In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each still gets an `error_during_execution` result.
+In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each still gets an `error_during_execution` result, except one that joined a run, which shares that run's result.
 
 ## Claude Code Compatibility
 
@@ -216,7 +216,7 @@ your orchestrator                     maki --print --input-format stream-json
 
 Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent, and outbound messages match the Claude Code SDK shape. Sessions, tools and permissions work as in the TUI.
 
-Each `user` message gets one result, in the order you sent them. The `init` message lists the session's commands in `slash_commands`, as does the `initialize` response. Its `apiKeySource` is `ANTHROPIC_API_KEY` when an `anthropic/` model takes its key from that variable, and `none` otherwise.
+Results come in the order you sent the messages. A `user` message sent while a run is going, in the same mode, joins that run after its current turn, and the run's one result answers both. The `init` message lists the session's commands in `slash_commands`, as does the `initialize` response. Its `apiKeySource` is `ANTHROPIC_API_KEY` when an `anthropic/` model takes its key from that variable, and `none` otherwise.
 
 SDK-only flags (`--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path).
 

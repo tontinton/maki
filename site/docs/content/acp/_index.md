@@ -107,8 +107,8 @@ Moves are on by default. `maki --background-timeout 0 acp` turns them off, and o
 
 A v2 client also gets:
 
-- **Queued prompts.** A prompt sent while the session is busy waits its turn. It is answered once queued, with its `messageId`. A retry with the same `idempotencyKey` gets the same answer, and `$/cancel_request` takes a waiting prompt off the queue.
-- **Resume and fork.** `session/resume` replays the session from the start, or from the `seq` the client last saw. `session/fork` copies a session up to a message.
+- **Queued prompts.** A prompt sent while the session is busy is queued and answered at once with its `messageId`. If it comes from the same client in the same mode, it joins the running prompt after the current turn. Otherwise it waits its turn. A retry with the same `idempotencyKey` gets the same answer, and `$/cancel_request` takes a waiting prompt off the queue.
+- **Resume and fork.** `session/resume` sends the current state of a session. With `replayFrom` it replays the session from the start, and a Maki client can instead replay from the `seq` it last saw. `session/fork` copies a session up to the cursor the client names, or up to its latest point when it names none. A fork never splits a tool call from its result, so a cursor between the two is refused, and a fork without one leaves out a call still waiting for its result.
 - **Finer cancel.** `tool_call/cancel` and `terminal/cancel` stop one call, and `session/cancel` on a subagent's session stops that subagent.
 - **Session state.** The editor sees when a session runs and when it is idle, with the `stopReason` and token usage of each turn.
 - **Config options.** Model and mode, plus yolo as an on/off switch.
@@ -117,13 +117,13 @@ A v2 client also gets:
 
 A v2 client that supports URL elicitation gets the providers Maki can sign in to (OpenAI and xAI) as `authMethods`. `auth/login` sends the sign-in page back as a URL elicitation tied to that request, and `elicitation/complete` follows once the login ends. Declining the page gives the login up. The credentials stay on the machine that runs Maki.
 
-Over stdio, the login opens a browser page with a local callback, or shows a device code when you reached the machine over SSH or it runs in a container. A client on another machine always gets a device code, because its browser cannot reach a callback on the host.
+The login opens a browser page with a local callback. It shows a device code instead when you reached the machine over SSH, or Maki runs in WSL or a container.
 
 Only one login per provider runs at a time. A second `auth/login` for it fails until the first ends.
 
 A session that needs a login shows the same page, tied to the session. Opening it answers nothing. The login finishes when the provider confirms it, or when a Maki client pastes the code with `_sh.maki/auth/code`.
 
-`auth/logout` in v2 names no provider. A Maki client names one in `_meta`, as `"sh.maki/provider": "openai"`. Any other client signs out only of the providers it signed in to on the same connection.
+`auth/logout` in v2 names no provider. A Maki client names one in `_meta`, as `"sh.maki/provider": "openai"`. Without it, the client signs out only of the providers it signed in to on the same connection.
 
 ### Maki extensions
 
@@ -131,7 +131,7 @@ Maki's own clients get methods that ACP has no standard for. A client gets them 
 
 | Method | Key | What it does |
 |---|---|---|
-| `_sh.maki/steer` | `steer` | Sends a prompt that cuts into the running turn |
+| `_sh.maki/steer` | `steer` | Sends a prompt that joins the running prompt after the current turn, or runs next when the session is idle |
 | `_sh.maki/queue/move` | `queue_move` | Moves the waiting prompt `messageId` right before the waiting prompt `beforeMessageId`, or to the end when that is left out, so prompts no longer run in the order received |
 | `_sh.maki/subagent/send` | `subagent_send` | Sends a prompt to a running subagent, where its session offers it |
 | `_sh.maki/tool/background` | `background` | Moves a running tool call to the background |
