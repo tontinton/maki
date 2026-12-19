@@ -212,6 +212,21 @@ maki.setup({
 
 `paths` is a list of globs matched against the project root, empty by default. `prompt` is a bool, `true` by default. Setting it to `false` drops the startup card and leaves the folder restricted unless a `paths` entry matches. [Folder Trust](/docs/folder-trust/#trust-policy) covers glob syntax and which run modes apply the policy.
 
+### `serve`
+
+Where `maki serve` listens and when it stops by itself. Read from the global `~/.config/maki/init.lua` only, since a project file that could move the socket would send clients to a daemon of its choosing:
+
+```lua
+maki.setup({
+    serve = {
+        socket = "~/.local/state/maki-serve/serve.sock",
+        idle_timeout = "8h",
+    },
+})
+```
+
+`socket` is an absolute path, `~/` allowed. Unset, it is `$XDG_RUNTIME_DIR/maki/serve.sock`. Maki never falls back to a shared directory like `/tmp`, so where `XDG_RUNTIME_DIR` is unset, as on macOS, `maki serve` needs this. The directory must be yours and closed to everyone else (mode `700`), and Maki creates it that way if it is missing. `idle_timeout` is a duration like `"30m"` or `"8h"`. Once the daemon has had no client and no session for that long, it stops. Unset, it runs until `maki serve stop`. While it runs, the daemon holds a lock file beside the socket, `serve.sock.lock` for `serve.sock`. The daemon, `maki serve status|stop|restart` and `maki session list` run only the global `init.lua` to read this, with no plugins and with `--no-plugins` too, so they always agree on the socket.
+
 ### `instructions`
 
 Which instruction files Maki loads from each project directory. Read from the global `~/.config/maki/init.lua` only, since a project file that could pick its own instructions would be trusting itself.

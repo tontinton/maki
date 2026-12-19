@@ -557,6 +557,9 @@ anchored next to a message, so the codec maps `cursorId` and `anchor` one to one
   live source forks from its own copy, with the history its clients were told, which
   may be ahead of storage. Any other source forks from storage. `cwd` defaults to where
   the source runs or ran.
+- `OpenSession::Fork` may propose the fork's `id`. An older host ignores it, so a
+  client that proposes one checks the id it gets back, and deletes the fork the host
+  made under its own.
 - `Rewind` answers with a `HistoryReset` that keeps the history up to the cursor and
   carries no messages.
 
@@ -922,3 +925,105 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   folder's worker is the daemon's job (WP13).
 - Later versions add methods and fields under the same rules as the types. An unknown
   method gets `-32601`, which reads as `ApiError::Unsupported`.
+
+## 27. The daemon
+
+**Decision.** `maki serve` is a supervisor that runs no session itself. It serves the
+native wire (decision 26) on a unix socket to maki clients only, one connection per
+client, and runs every session in a worker per canonical project folder: a `maki acp`
+that speaks the native wire on its stdio, driven through a single-connection
+`RemoteHost`.
+
+**Why.** Plugins, `init.lua`, `.env`, the process cwd and trust are per folder, so a
+session must run in its folder's process. A `SessionApi` supervisor gets several
+clients, subscriptions, ordering and backpressure from the native frontend and
+`RemoteHost` as they are. A JSON relay would have to rewrite stream tags per client.
+
+**Consequences.**
+- **Socket.** `serve.socket` from the global `init.lua`, else
+  `$XDG_RUNTIME_DIR/maki/serve.sock`, never a shared directory like `/tmp`. Its
+  directory, made 0700 if missing, must be the user's, closed to others and no link.
+  The socket is 0600. The daemon checks each peer's uid by `SO_PEERCRED` before
+  reading from it. A client refuses a socket or directory another user owns or can
+  reach, and a daemon whose `SO_PEERCRED` is another user's.
+- **Lock.** While it runs the daemon holds an `flock` on the lock beside its socket,
+  so a second daemon never replaces a live one's socket. The lock is named after the
+  socket's whole file name (`serve.sock.lock` for `serve.sock`), so it is never the
+  socket and no two sockets share one. At exit the daemon removes the socket only if
+  its device and inode are still the ones it bound.
+- **Config.** The daemon and its clients read only the global `init.lua`, with
+  `--no-plugins` too, in a Lua VM that loads no plugin and is gone before the daemon
+  serves. No project file, `.env` or plugin decides where clients connect or what the
+  daemon's env holds, and `maki session list` loads no plugin to find the socket.
+- **Workers.** A worker runs a fixed command line (`acp --login-site remote
+  --ask-trust`) in its folder, in a process group of its own, with the env `maki serve`
+  started with, taken before it read any config. The daemon is started on that env
+  alone. What a client sends reaches only the session it opens.
+- **Stopping a worker.** One that outlives its grace at a shutdown or a restart gets
+  SIGTERM first. The MCP servers, jobs and shells it started each called `setsid`, so
+  a signal to its group misses them, but its SIGTERM handling has each child's guard
+  kill that child's group. Its own group gets SIGKILL after a short grace.
+- **Version skew.** A worker of another version than the daemon's is refused with
+  `Incompatible`, naming both and asking for `maki serve restart`. Its folder stays
+  refused until the daemon restarts, rather than each call starting a worker to refuse.
+- **Idle workers.** A worker that runs no session and serves no call for 30s is let
+  go, giving back its process and descriptors. Accepting backs off after an error like
+  running out of descriptors.
+- **Logins.** Every daemon client's login site is `Remote`, and a relay passes its own
+  site to the children it spawns. The daemon loads no plugin, so it signs in only to
+  the built-in providers. A plugin provider's login goes to the worker of the folder
+  `LoginRequest::cwd` names, started if need be. ACP's `auth/login` names no session,
+  so the v2 frontend sends the folder its connection's sessions share, if they share
+  one. Without a folder a login is refused, naming the folders, once two folders ever
+  offered the provider while the daemon ran, so it never lands on whichever happens to
+  run. Otherwise it goes to the one listed folder that offers it now, never one being
+  let go. A logout names no folder and follows the same rule.
+- **Plugin login hooks.** This replaces the last consequence of decision 9. A plugin
+  provider's `login` hook reaches the user only through the `LoginUi` it is handed, the
+  terminal at `maki auth login` or a client's page and pastes, so a host offers it like
+  a built-in login.
+- **Trust ask.** A worker says in `HostInfo::trusted` the trust it chose at its start.
+  Its session in a folder that ships gated files nobody answered for raises
+  `Ask::Trust` before anything else and runs nothing until it is answered, so an
+  answer never cuts a run. The answer is recorded against the question as asked, and
+  only while the folder still has no answer, so a stale yes never overturns a later
+  `Never`. Once one session of the worker got its answer, the others' trust asks are
+  withdrawn and no new one is raised. Every session of the worker hears that answer,
+  one opened before the folder shipped a gated file included. The ask holds side
+  questions (`Btw`) like runs, since they call the model. It comes before any run, so
+  its session stays `Idle`, as `RequiresAction` means a run waits on an ask, while
+  `needs_input` still tells every client and `maki session list` it needs input.
+- **Trust change.** A worker never changes its trust. An acked trust answer, and every
+  open and subscribe, compare the store with the trust the folder's worker chose, and
+  a worker that differs is let go. That covers an answer that moved the trust, a
+  `maki trust` change and an answer given while the worker started. The worker saves
+  and ends its sessions, their streams end without `SessionEnded`, and each session
+  resumes in a new worker on its next open or subscribe.
+- **Queues across a trust change.** An answer that moved the trust holds every queue
+  of the worker for good, so nothing runs under the trust being replaced. A host saves
+  no queue, so before letting the worker go the daemon waits for the commands already
+  on their way to it, then takes each queued item out with `QueueRemove`. Only what
+  the worker gave up moves: an item it kept went to a run and must not run again. Once
+  the worker is gone the daemon resumes those sessions in the new worker and resends
+  what it took under the original `CommandKey`s, by a subscription of its own that it
+  then detaches. Until then that work counts as busy and never idle, so no drain or
+  idle stop drops it. A session that ran nothing was never stored, so the new worker
+  opens it anew under its id with the `StartConfig` it first opened with. A worker
+  being let go refuses commands, and its clients' streams end before the daemon's
+  removals, which they must not read as their prompts dropped.
+- **Worker crash.** A worker that dies fails its calls in flight with an error naming
+  its folder, from its exit status and stderr tail. Its sessions list as `Unreachable`
+  (decision 20) until the next subscribe or open resumes them in a new worker, with
+  the policy and MCP servers they opened with.
+- **Forks.** A fork runs in its target folder's worker, which forks from storage when
+  the source is live in another folder's worker, so a fork always runs on its own
+  folder's stack.
+- **Listing and closing.** `list` is storage with a live mark from each worker. The
+  daemon closes or deletes a session no worker runs as a host would. A subscription is
+  forgotten once its client drops the stream, unless a rebind made another stream
+  current.
+- **Control.** `maki/serve/status` and `maki/serve/stop { drain }` share the client
+  connection. A drain opens no session for a client and stops the daemon once no
+  session is `Running` or `RequiresAction` and no held work waits for its new worker,
+  so an unanswered trust ask never holds it. `serve.idle_timeout` stops a daemon that
+  had no client, no session in a worker and no held work for that long.

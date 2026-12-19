@@ -92,6 +92,11 @@ pub struct LoginProvider {
 pub struct LoginRequest {
     /// A `LoginProvider::id`. Any other is `RejectCode::InvalidValue`.
     pub provider: String,
+    /// The folder whose plugins sign in to `provider`, for a host that runs
+    /// several folders' plugins apart, like `maki serve`. `None` leaves it
+    /// to the host, which refuses when more than one folder offers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 
 /// Where the user signing in sits, which decides how the provider reaches
@@ -313,6 +318,11 @@ pub struct HostInfo {
     /// whole messages.
     #[serde(default = "message_format")]
     pub message_format: u32,
+    /// Whether the host loaded the project config of the folder it started
+    /// in, which it keeps for good (decision 10). Said by a host that runs
+    /// one folder, like a `maki serve` worker. `None` from any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
 impl Default for HostInfo {
@@ -322,6 +332,7 @@ impl Default for HostInfo {
             features: BTreeMap::new(),
             logins: Vec::new(),
             message_format: message_format(),
+            trusted: None,
         }
     }
 }

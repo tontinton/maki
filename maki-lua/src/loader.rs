@@ -2,6 +2,7 @@ use maki_agent::UiWaker;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -78,6 +79,8 @@ pub const TRUST_SCOPE_WARNING: &str =
     "trust is only read from the global init.lua; ignoring the trust table in";
 pub const INSTRUCTIONS_SCOPE_WARNING: &str =
     "instructions is only read from the global init.lua; ignoring the instructions table in";
+pub const SERVE_SCOPE_WARNING: &str =
+    "serve is only read from the global init.lua; ignoring the serve table in";
 
 /// How far user `init.lua` may reach. `--no-plugins` turns it off, and a
 /// project folder nobody vouched for stops at the global file.
@@ -502,11 +505,16 @@ impl PluginHost {
             // this point and a hard error would brick the folder the user
             // just trusted over an ignored setting.
             if !global {
-                if std::mem::take(&mut raw.trust).is_set() {
+                if mem::take(&mut raw.trust).is_set() {
                     warnings.push(format!("{TRUST_SCOPE_WARNING} {owner}"));
                 }
-                if std::mem::take(&mut raw.instructions).is_set() {
+                if mem::take(&mut raw.instructions).is_set() {
                     warnings.push(format!("{INSTRUCTIONS_SCOPE_WARNING} {owner}"));
+                }
+                // A project that moved the socket would send clients to a
+                // daemon of its choosing.
+                if mem::take(&mut raw.serve).is_set() {
+                    warnings.push(format!("{SERVE_SCOPE_WARNING} {owner}"));
                 }
             }
             match merged {
@@ -2470,6 +2478,46 @@ mod tests {
             warnings
                 .iter()
                 .any(|warning| warning.starts_with(INSTRUCTIONS_SCOPE_WARNING)
+                    && warning.contains(ConfigScope::Project.label())),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn project_scope_cannot_set_serve() {
+        const GLOBAL_SOCKET: &str = "/run/user/maki.sock";
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global");
+        fs::create_dir_all(dir.path().join(".maki")).unwrap();
+        fs::create_dir(&global).unwrap();
+        fs::write(
+            global.join("init.lua"),
+            format!("maki.setup({{ serve = {{ socket = \"{GLOBAL_SOCKET}\" }} }})"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".maki/init.lua"),
+            "maki.setup({ serve = { socket = \"/tmp/elsewhere.sock\", idle_timeout = \"1s\" } })",
+        )
+        .unwrap();
+
+        let mut warnings = Vec::new();
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let merged = host
+            .load_init_files_from_dir(
+                InitFiles::GlobalAndProject(dir.path().join(".maki/init.lua")),
+                Some(global),
+                &mut warnings,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(merged.serve.socket.as_deref(), Some(GLOBAL_SOCKET));
+        assert_eq!(merged.serve.idle_timeout, None);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.starts_with(SERVE_SCOPE_WARNING)
                     && warning.contains(ConfigScope::Project.label())),
             "{warnings:?}"
         );

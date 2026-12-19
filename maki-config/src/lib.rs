@@ -576,6 +576,12 @@ pub enum ConfigError {
         #[source]
         source: globset::Error,
     },
+    #[error("invalid config: serve.socket must be an absolute path, got {0:?}")]
+    RelativeSocket(String),
+    #[error(
+        "invalid config: serve.idle_timeout must be a duration like \"30m\" or \"8h\", got {0:?}"
+    )]
+    IdleTimeout(String),
 }
 
 fn check(
@@ -677,6 +683,8 @@ pub struct RawConfig {
     #[merge(nested)]
     pub trust: TrustFileConfig,
     #[merge(nested)]
+    pub serve: ServeFileConfig,
+    #[merge(nested)]
     pub instructions: InstructionsFileConfig,
     #[merge(nested)]
     pub telemetry: TelemetryConfig,
@@ -724,6 +732,7 @@ impl RawConfig {
             storage: StorageConfig::from_file(self.storage),
             net: NetConfig::from_file(self.net),
             trust: TrustConfig::from_file(self.trust)?,
+            serve: ServeConfig::from_file(self.serve)?,
             telemetry: self.telemetry,
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::from_plugins_and_packages(self.plugins, packages),
@@ -973,6 +982,62 @@ impl TrustFileConfig {
     /// allowed to set it can warn about exactly the configs that tried.
     pub fn is_set(&self) -> bool {
         self.paths.is_some() || self.prompt.is_some()
+    }
+}
+
+/// Where `maki serve` listens and when it stops by itself. Only the global
+/// `init.lua` may set this: a project that could move the socket would point
+/// every client at a daemon of its choosing.
+#[derive(Deserialize, Default, Debug, Merge)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServeFileConfig {
+    pub socket: Option<String>,
+    pub idle_timeout: Option<String>,
+}
+
+impl ServeFileConfig {
+    /// Whether the file mentioned `serve` at all, so the scope that may not
+    /// set it can warn about exactly the configs that tried.
+    pub fn is_set(&self) -> bool {
+        self.socket.is_some() || self.idle_timeout.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ServeConfig {
+    /// `None` is `$XDG_RUNTIME_DIR/maki/serve.sock`.
+    pub socket: Option<PathBuf>,
+    /// How long the daemon stays up with no client and no session. `None`
+    /// keeps it up until it is stopped.
+    pub idle_timeout: Option<Duration>,
+}
+
+impl ServeConfig {
+    pub fn from_file(f: ServeFileConfig) -> Result<Self, ConfigError> {
+        let socket = f
+            .socket
+            .map(|socket| {
+                let path = PathBuf::from(expand_home(&socket));
+                path.is_absolute()
+                    .then_some(path)
+                    .ok_or(ConfigError::RelativeSocket(socket))
+            })
+            .transpose()?;
+        let idle_timeout = f
+            .idle_timeout
+            .map(|timeout| {
+                timeout
+                    .parse::<SignedDuration>()
+                    .ok()
+                    .and_then(|parsed| Duration::try_from(parsed).ok())
+                    .filter(|parsed| !parsed.is_zero())
+                    .ok_or(ConfigError::IdleTimeout(timeout))
+            })
+            .transpose()?;
+        Ok(Self {
+            socket,
+            idle_timeout,
+        })
     }
 }
 
@@ -1342,6 +1407,7 @@ pub struct Config {
     pub storage: StorageConfig,
     pub net: NetConfig,
     pub trust: TrustConfig,
+    pub serve: ServeConfig,
     pub telemetry: TelemetryConfig,
     pub permissions: PermissionsConfig,
     pub plugins: PluginsConfig,
@@ -1835,7 +1901,7 @@ impl Default for StorageConfig {
 }
 
 impl StorageConfig {
-    fn from_file(f: StorageFileConfig) -> Self {
+    pub fn from_file(f: StorageFileConfig) -> Self {
         Self {
             max_log_bytes: f.max_log_bytes_mb.unwrap_or(DEFAULT_MAX_LOG_BYTES_MB) * 1024 * 1024,
             max_log_files: f.max_log_files.unwrap_or(DEFAULT_MAX_LOG_FILES),
@@ -3244,6 +3310,21 @@ mod tests {
         assert!(toml::from_str::<RawConfig>(line).is_err());
     }
 
+    #[test_case("", ServeConfig::default() ; "unset_stays_up_in_the_runtime_dir")]
+    #[test_case("[serve]\nsocket = \"/run/maki.sock\"\nidle_timeout = \"30m\"", ServeConfig { socket: Some("/run/maki.sock".into()), idle_timeout: Some(Duration::from_secs(30 * 60)) } ; "both")]
+    fn serve_deserialize(lines: &str, expected: ServeConfig) {
+        let raw: RawConfig = toml::from_str(lines).unwrap();
+        assert_eq!(raw.into_config(&[]).unwrap().serve, expected);
+    }
+
+    #[test_case("[serve]\nsocket = \"maki.sock\"" ; "relative_socket")]
+    #[test_case("[serve]\nidle_timeout = \"0s\"" ; "zero_timeout")]
+    #[test_case("[serve]\nidle_timeout = \"soon\"" ; "not_a_duration")]
+    fn serve_rejects(lines: &str) {
+        let raw: RawConfig = toml::from_str(lines).unwrap();
+        assert!(raw.into_config(&[]).is_err());
+    }
+
     #[test]
     fn notifications_reject_unknown_value() {
         let result: Result<RawConfig, _> = toml::from_str("[ui]\nnotifications = \"desktop\"\n");
@@ -3867,6 +3948,7 @@ mod tests {
             storage: StorageConfig::default(),
             net: NetConfig::default(),
             trust: TrustConfig::default(),
+            serve: ServeConfig::default(),
             telemetry: TelemetryConfig::default(),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),

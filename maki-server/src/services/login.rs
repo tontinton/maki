@@ -45,19 +45,34 @@ pub trait Logins: Send + Sync {
 /// through the client's page and pastes, as a built-in login does.
 pub struct OAuthLogins {
     storage: StateDir,
+    /// Off in a process that runs no folder's plugins, like `maki serve`,
+    /// which leaves those logins to the folder's worker.
+    hooks: bool,
 }
 
 impl OAuthLogins {
     pub fn new(storage: StateDir) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            hooks: true,
+        }
     }
-}
 
-fn hooked(slug: &str) -> bool {
-    !BUILTIN.contains(&slug)
-        && plugin::auth_providers()
-            .iter()
-            .any(|(hooked, _)| hooked == slug)
+    /// Only the built-in providers, whatever plugin this process saw.
+    pub fn builtin(storage: StateDir) -> Self {
+        Self {
+            storage,
+            hooks: false,
+        }
+    }
+
+    fn hooked(&self, slug: &str) -> bool {
+        self.hooks
+            && !BUILTIN.contains(&slug)
+            && plugin::auth_providers()
+                .iter()
+                .any(|(hooked, _)| hooked == slug)
+    }
 }
 
 #[async_trait]
@@ -68,7 +83,7 @@ impl Logins for OAuthLogins {
             .map(|(id, name)| (id.to_owned(), name.to_owned()));
         let hooked = plugin::auth_providers()
             .into_iter()
-            .filter(|(slug, _)| !BUILTIN.contains(&slug.as_str()));
+            .filter(|(slug, _)| self.hooks && !BUILTIN.contains(&slug.as_str()));
         builtin
             .chain(hooked)
             .map(|(id, name)| LoginProvider { id, name })
@@ -79,7 +94,7 @@ impl Logins for OAuthLogins {
         let signed_in = match provider {
             OPENAI => openai_auth::login_with(&self.storage, &*ui).await,
             XAI => xai_auth::login_with(&self.storage, &*ui).await,
-            slug if hooked(slug) => plugin::login(slug, ui).await,
+            slug if self.hooked(slug) => plugin::login(slug, ui).await,
             _ => return Err(no_login(provider)),
         };
         signed_in.map_err(|e| login_failed(&e))
@@ -91,7 +106,7 @@ impl Logins for OAuthLogins {
         let forgot = match provider {
             OPENAI => openai_auth::forget(&self.storage).map(drop),
             XAI => xai_auth::forget(&self.storage).map(drop),
-            slug if hooked(slug) => {
+            slug if self.hooked(slug) => {
                 let unattended: Arc<dyn LoginUi> = Arc::new(Unattended);
                 let hook = plugin::logout(slug, unattended).await;
                 let forgot = forget_plugin_login(&self.storage, slug).await;
@@ -160,7 +175,7 @@ impl HostLogins {
     /// Answers once the user has a page to go to, or once the login ended
     /// when it needed nobody.
     pub async fn start(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
-        let LoginRequest { provider } = req;
+        let LoginRequest { provider, .. } = req;
         if !self
             .providers()
             .iter()
@@ -309,6 +324,7 @@ mod tests {
     fn request(provider: &str) -> LoginRequest {
         LoginRequest {
             provider: provider.into(),
+            cwd: None,
         }
     }
 

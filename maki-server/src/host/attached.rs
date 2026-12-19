@@ -212,6 +212,7 @@ impl AttachingHost {
             context_cap: config.context_window,
             carried: None,
             project_answers,
+            trust: None,
             settings: host.params.settings.clone(),
             lua: None,
             plugin_ui: None,

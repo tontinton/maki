@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -7,11 +8,13 @@ use std::path::Path;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, bail, eyre};
+use serde::Serialize;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use maki_agent::Transcript;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::store_new;
+use maki_protocol::LiveState;
 use maki_storage::id::MakiId;
 use maki_storage::paths;
 use maki_storage::sessions::{SessionClaim, SessionSummary};
@@ -44,8 +47,33 @@ const LIVE_SESSION_NOTICE: &str = "session is open in a running maki; exported a
 const INVALID_TRANSCRIPT: &str = "invalid transcript";
 const CONTINUE_HINT: &str = "continue with: maki -r";
 const NOT_FOUND: &str = "not found";
+const NEEDS_INPUT_MARK: &str = "[needs input]";
+const RUNNING_MARK: &str = "[running]";
+const WAITING_MARK: &str = "[waiting]";
+const UNREACHABLE_MARK: &str = "[unreachable]";
+const LIVE_MARK: &str = "[live]";
 
-pub fn list(global: bool, json: bool, storage: &StateDir) -> Result<()> {
+/// What `maki serve` says of the sessions it runs, by id.
+pub type LiveSessions = HashMap<MakiId, Live>;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Live {
+    pub state: LiveState,
+    /// An ask waits and no attached client can answer it.
+    pub needs_input: bool,
+}
+
+/// A stored session as `--json` prints it, with what the daemon says of it
+/// when it runs there.
+#[derive(Serialize)]
+struct Listed<'a> {
+    #[serde(flatten)]
+    summary: &'a SessionSummary,
+    #[serde(flatten)]
+    live: Option<&'a Live>,
+}
+
+pub fn list(global: bool, json: bool, storage: &StateDir, live: &LiveSessions) -> Result<()> {
     let summaries = if global {
         AppSession::list_all(storage)
     } else {
@@ -55,9 +83,16 @@ pub fn list(global: bool, json: bool, storage: &StateDir) -> Result<()> {
     .context("list sessions")?;
 
     if json {
+        let listed: Vec<Listed> = summaries
+            .iter()
+            .map(|summary| Listed {
+                summary,
+                live: live.get(&summary.id),
+            })
+            .collect();
         println!(
             "{}",
-            serde_json::to_string(&summaries).context("serialize session summaries")?
+            serde_json::to_string(&listed).context("serialize session summaries")?
         );
         return Ok(());
     }
@@ -70,9 +105,36 @@ pub fn list(global: bool, json: bool, storage: &StateDir) -> Result<()> {
         }
         return Ok(());
     }
-    let table = render_table(&summaries, now_epoch(), terminal_budget());
+    let table = render_table(&marked(summaries, live), now_epoch(), terminal_budget());
     print!("{table}");
     Ok(())
+}
+
+/// Titles of the sessions the daemon runs lead with what they do, so one
+/// waiting for an answer stands out.
+fn marked(summaries: Vec<SessionSummary>, live: &LiveSessions) -> Vec<SessionSummary> {
+    summaries
+        .into_iter()
+        .map(|summary| match live.get(&summary.id) {
+            Some(live) => SessionSummary {
+                title: format!("{} {}", mark(live), summary.title),
+                ..summary
+            },
+            None => summary,
+        })
+        .collect()
+}
+
+fn mark(live: &Live) -> &'static str {
+    if live.needs_input {
+        return NEEDS_INPUT_MARK;
+    }
+    match live.state {
+        LiveState::Running => RUNNING_MARK,
+        LiveState::RequiresAction => WAITING_MARK,
+        LiveState::Unreachable => UNREACHABLE_MARK,
+        LiveState::Idle | LiveState::Unknown(_) => LIVE_MARK,
+    }
 }
 
 pub fn delete(session_id: &str, force: bool, storage: &StateDir) -> Result<()> {
@@ -314,6 +376,9 @@ mod tests {
     const IMPORT_CWD: &str = "/imported";
     const MODEL: &str = "anthropic/claude-opus-5";
     const PROMPT: &str = "fix the bug";
+    const TITLE: &str = "waiting on a permission";
+    const NEEDS_INPUT_FIELD: &str = "needs_input";
+    const TITLE_FIELD: &str = "title";
     const NEWER_FORMAT_VERSION: u32 = u32::MAX;
     const NOT_JSON: &str = "{ not json";
     const TABLE_NOW: u64 = 1_000_000;
@@ -495,6 +560,39 @@ mod tests {
             })
             .collect();
         insta::assert_snapshot!(snapshot, render_table(&summaries, TABLE_NOW, budget));
+    }
+
+    #[test_case(LiveState::Running, true, NEEDS_INPUT_MARK ; "needs_input_wins")]
+    #[test_case(LiveState::Running, false, RUNNING_MARK ; "running")]
+    #[test_case(LiveState::Unreachable, false, UNREACHABLE_MARK ; "dead_worker")]
+    fn a_live_session_is_marked(state: LiveState, needs_input: bool, expected: &str) {
+        let stored = summary(TITLE, ORIGIN_CWD, 0);
+        let id = stored.id;
+        let live = LiveSessions::from([(id, Live { state, needs_input })]);
+        let quiet = summary(TITLE, ORIGIN_CWD, 0);
+
+        let marked = marked(vec![stored, quiet], &live);
+
+        assert_eq!(marked[0].title, format!("{expected} {TITLE}"));
+        assert_eq!(marked[1].title, TITLE);
+    }
+
+    #[test]
+    fn json_lists_needs_input_of_a_live_session() {
+        let stored = summary(TITLE, ORIGIN_CWD, 0);
+        let live = Live {
+            state: LiveState::RequiresAction,
+            needs_input: true,
+        };
+        let listed = Listed {
+            summary: &stored,
+            live: Some(&live),
+        };
+
+        let json = serde_json::to_value(&listed).unwrap();
+
+        assert_eq!(json[NEEDS_INPUT_FIELD], true);
+        assert_eq!(json[TITLE_FIELD], TITLE);
     }
 
     #[test]

@@ -104,6 +104,8 @@ pub(crate) type Sessions = Arc<Mutex<HashMap<HostSessionId, Session>>>;
 pub(crate) struct Session {
     pump: AbortOnDropHandle<()>,
     state: Shared,
+    /// Where the host runs it, which a login of this connection is for.
+    cwd: PathBuf,
 }
 
 impl Session {
@@ -133,6 +135,7 @@ impl Held for Sessions {
 struct Opened {
     params: PumpParams,
     events: EventStream,
+    cwd: PathBuf,
 }
 
 /// What a client opening a session is told of what came before.
@@ -433,7 +436,7 @@ impl Server {
             .await?;
         let replaced = self.sessions().remove(&sid);
         let (state, rebind, draining) = match replaced {
-            Some(Session { pump, state }) => {
+            Some(Session { pump, state, .. }) => {
                 let rebind = lock(&state).live.take();
                 (state, rebind, Some(pump))
             }
@@ -596,7 +599,11 @@ impl Server {
             encoder,
             state,
         };
-        Ok(Opened { params, events })
+        Ok(Opened {
+            params,
+            events,
+            cwd: info.cwd.clone(),
+        })
     }
 
     /// An open that failed past its subscribe lets the subscription go, so
@@ -612,12 +619,17 @@ impl Server {
     }
 
     fn install(&mut self, opened: Opened) {
-        let Opened { params, events } = opened;
+        let Opened {
+            params,
+            events,
+            cwd,
+        } = opened;
         let sid = params.session.clone();
         let state = Arc::clone(&params.state);
         let session = Session {
             pump: pump::spawn(params, events),
             state,
+            cwd,
         };
         self.sessions().insert(sid, session);
     }
@@ -852,10 +864,22 @@ impl Server {
 
     fn login(&mut self, params: Value, responder: Responder) {
         let opens_pages = self.opens_pages();
+        let cwd = self.login_folder();
         self.signing_in.retain(|login| !login.is_finished());
-        if let Some(login) = self.logins.login(params, opens_pages, responder) {
+        if let Some(login) = self.logins.login(params, opens_pages, cwd, responder) {
             self.signing_in.push(login);
         }
+    }
+
+    /// ACP's `auth/login` names no session, so a login is for the folder
+    /// every session of this connection runs in, when they share one. A
+    /// host that loads each folder's plugins apart then signs in with that
+    /// folder's.
+    fn login_folder(&self) -> Option<PathBuf> {
+        let sessions = self.sessions();
+        let mut folders = sessions.values().map(|session| &session.cwd);
+        let first = folders.next()?;
+        folders.all(|cwd| cwd == first).then(|| first.clone())
     }
 
     /// Only the extensions this client was offered, see [`extensions`].

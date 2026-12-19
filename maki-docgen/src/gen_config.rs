@@ -264,6 +264,40 @@ fn write_trust_section(out: &mut String) {
     .unwrap();
 }
 
+/// Both values are strings the `ConfigValue` table cannot describe, so this
+/// section is prose like `trust`.
+fn write_serve_section(out: &mut String) {
+    writeln!(out, "### `serve`\n").unwrap();
+    writeln!(
+        out,
+        "Where `maki serve` listens and when it stops by itself. Read from \
+         the global `~/.config/maki/init.lua` only, since a project file that \
+         could move the socket would send clients to a daemon of its choosing:\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "```lua\nmaki.setup({{\n    serve = {{\n        socket = \"~/.local/state/maki-serve/serve.sock\",\n        idle_timeout = \"8h\",\n    }},\n}})\n```\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "`socket` is an absolute path, `~/` allowed. Unset, it is \
+         `$XDG_RUNTIME_DIR/maki/serve.sock`. Maki never falls back to a shared \
+         directory like `/tmp`, so where `XDG_RUNTIME_DIR` is unset, as on \
+         macOS, `maki serve` needs this. The directory must be yours and closed \
+         to everyone else (mode `700`), and Maki creates it that way if it is \
+         missing. `idle_timeout` is a duration like `\"30m\"` or `\"8h\"`. Once \
+         the daemon has had no client and no session for that long, it stops. \
+         Unset, it runs until `maki serve stop`. While it runs, the daemon \
+         holds a lock file beside the socket, `serve.sock.lock` for `serve.sock`. \
+         The daemon, `maki serve status|stop|restart` and `maki session list` \
+         run only the global `init.lua` to read this, with no plugins and with \
+         `--no-plugins` too, so they always agree on the socket.\n"
+    )
+    .unwrap();
+}
+
 /// `files` is a list of file names and `overrides` a list of tables, which
 /// the `ConfigValue` table cannot describe, so these sections are prose like
 /// `trust`.
@@ -445,6 +479,7 @@ All fields are optional. Typos in field names cause an error right away.
     write_section(&mut out, "[storage]", StorageConfig::FIELDS);
     write_net_section(&mut out);
     write_trust_section(&mut out);
+    write_serve_section(&mut out);
     write_instructions_section(&mut out);
     write_telemetry_section(&mut out);
 

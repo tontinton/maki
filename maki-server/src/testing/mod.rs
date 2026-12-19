@@ -9,6 +9,7 @@ mod suite;
 mod tools;
 mod ui;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,8 +31,9 @@ pub use provider::{ScriptedProvider, Turn};
 pub use suite::{Case, Watch, body_lines, chatty_call, guarded_call};
 pub use tools::{CHATTY_LINE_GAP, chatty_line};
 
-use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest};
+use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest, TrustGate};
 use crate::services::login::Logins;
+use crate::services::trust::{self, AskTrust};
 
 /// The one model spec the scripted policy refuses.
 pub const EXCLUDED_MODEL: &str = "scripted/excluded-model";
@@ -61,6 +63,24 @@ pub fn scripted_host(script: Vec<Turn>, settings: HostSettings) -> (Arc<LocalHos
     (Arc::new(host), state)
 }
 
+/// [`local_host`] as `maki serve` starts a worker in `cwd`: it says the
+/// trust it started with, and each session in a folder nobody answered for
+/// asks whether to trust it first.
+pub fn asking_trust_host(provider: ScriptedProvider, storage: StateDir, cwd: &Path) -> LocalHost {
+    let trusted = project::resolve(&storage, cwd, TrustMode::Consult)
+        .project_config
+        .is_trusted();
+    let stack = ScriptedStack {
+        ask_trust: Some((storage.clone(), AskTrust::new(trusted))),
+        ..ScriptedStack::new(provider)
+    };
+    LocalHost::new(HostParams {
+        plugin_ui: Some(ui::plugin_ui()),
+        trusted: Some(trusted),
+        ..HostParams::new(Arc::new(stack), storage)
+    })
+}
+
 /// Every session on the scripted model with default config, trusted for
 /// the session only. Its model policy refuses [`EXCLUDED_MODEL`], and it
 /// signs in through [`ScriptedLogins`].
@@ -68,6 +88,9 @@ pub struct ScriptedStack {
     provider: ScriptedProvider,
     registry: Arc<ToolRegistry>,
     model_policy: Arc<ModelPolicy>,
+    /// Set for a worker that asks for its folder's trust, with the store
+    /// that keeps the answer.
+    ask_trust: Option<(StateDir, AskTrust)>,
 }
 
 impl ScriptedStack {
@@ -77,6 +100,7 @@ impl ScriptedStack {
             provider,
             registry: tools::registry(),
             model_policy: Arc::new(policy),
+            ask_trust: None,
         }
     }
 }
@@ -123,5 +147,10 @@ impl SessionFactory for ScriptedStack {
 
     fn logins(&self) -> Option<Arc<dyn Logins>> {
         Some(Arc::new(ScriptedLogins))
+    }
+
+    fn trust_gate(&self, cwd: &Path) -> Option<TrustGate> {
+        let (storage, asking) = self.ask_trust.as_ref()?;
+        Some(trust::trust_gate(cwd, storage, TrustMode::Consult, asking))
     }
 }

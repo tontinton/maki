@@ -10,7 +10,7 @@
 mod contract;
 mod frontend;
 
-pub(crate) use frontend::frontend;
+pub(crate) use frontend::{Native, frontend};
 
 use maki_protocol::{
     ApiError, Command, CommandKey, LogEpoch, LoginPage, SessionId, SessionSummary,

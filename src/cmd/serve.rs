@@ -1,0 +1,325 @@
+//! `maki serve`: starts the daemon in the background, or runs it here with
+//! `--foreground`, and `status`, `stop` and `restart` reach the running one.
+
+use std::env;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use color_eyre::Result;
+use color_eyre::eyre::{Context, bail};
+use maki_acp::daemon::{self, DaemonParams, SocketError, Status};
+use maki_agent::tools::ToolRegistry;
+use maki_config::{ServeConfig, StorageConfig, TelemetryConfig};
+use maki_lua::{InitFiles, Interaction, PluginHost};
+use maki_protocol::{ListFilter, SessionApi};
+use maki_server::HostSettings;
+use maki_storage::id::MakiId;
+use maki_storage::{StateDir, now_epoch, paths};
+use rustix::process::setsid;
+use tokio::time::{Instant, sleep};
+use tracing::debug;
+
+use super::session::{Live, LiveSessions};
+use crate::bootstrap::report_warnings;
+use crate::cli::ServeAction;
+use crate::interrupt::Interrupt;
+use crate::setup;
+
+const SERVE_COMMAND: &str = "serve";
+const FOREGROUND_FLAG: &str = "--foreground";
+/// Where the daemon runs, so it holds no folder of the user's open and
+/// reads no project's config.
+const ROOT: &str = "/";
+const LOG_FILE: &str = "serve.log";
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const START_POLL: Duration = Duration::from_millis(100);
+const LOG_TAIL_LINES: usize = 20;
+const NO_EXECUTABLE: &str = "find the maki executable";
+const NOT_RUNNING: &str = "maki serve is not running";
+const ALREADY_RUNNING: &str = "maki serve already runs on";
+const LISTENING: &str = "maki serve listening on";
+const EXITED: &str = "maki serve exited while starting";
+const NOT_STARTED: &str = "maki serve did not start listening within";
+const DRAINING: &str = "waiting for every run to finish";
+const STOPPED: &str = "maki serve stopped";
+const NO_PID: &str = "-";
+const TRUSTED: &str = "trusted";
+const RESTRICTED: &str = "restricted";
+const RETIRING: &str = ", restarting";
+const DRAINING_STATE: &str = ", draining";
+
+/// What the daemon and its clients read of the config: the global init.lua
+/// alone. A project's files, its `.env` and every plugin stay out, so no
+/// folder decides where clients connect or what the daemon's env holds.
+struct ServeSettings {
+    serve: ServeConfig,
+    storage: StorageConfig,
+    telemetry: TelemetryConfig,
+}
+
+pub async fn run(action: Option<ServeAction>, foreground: bool, no_jit: bool) -> Result<()> {
+    // Before anything reads config, so the daemon, and every worker it
+    // starts, gets the env this process started with and nothing a config
+    // load set since.
+    let launch_env: Vec<(OsString, OsString)> = env::vars_os().collect();
+    if foreground && action.is_none() {
+        return run_here(launch_env, no_jit).await;
+    }
+    let socket = daemon::socket_path(serve_config(no_jit).await?.serve.socket.as_deref())?;
+    match action {
+        None => start(&socket, &launch_env).await,
+        Some(ServeAction::Status) => status(&socket).await,
+        Some(ServeAction::Stop { drain }) => stop(&socket, drain).await,
+        Some(ServeAction::Restart { drain }) => {
+            stop(&socket, drain).await?;
+            start(&socket, &launch_env).await
+        }
+    }
+}
+
+/// The sessions the daemon runs, for `maki session list`: in this folder,
+/// or everywhere with `global`. Empty when no daemon runs.
+pub async fn live_sessions(no_jit: bool, global: bool) -> Result<LiveSessions> {
+    let configured = serve_config(no_jit).await?.serve.socket;
+    let socket = match daemon::socket_path(configured.as_deref()) {
+        Ok(socket) => socket,
+        Err(SocketError::NoRuntimeDir) => return Ok(LiveSessions::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let feed_capacity = HostSettings::default().feed_capacity;
+    let Some(host) = daemon::remote(&socket, feed_capacity).await? else {
+        return Ok(LiveSessions::default());
+    };
+    let filter = ListFilter {
+        cwd: (!global).then(env::current_dir).transpose()?,
+        live_only: true,
+    };
+    let listed = host.list(filter).await?;
+    Ok(listed
+        .into_iter()
+        .filter_map(|summary| {
+            let id = summary.id.0.parse::<MakiId>().ok()?;
+            let live = Live {
+                state: summary.state?,
+                needs_input: summary.needs_input,
+            };
+            Some((id, live))
+        })
+        .collect())
+}
+
+/// Runs the global init.lua in a Lua VM of its own that loads no plugin,
+/// opens no provider registration and is gone before this returns. Read
+/// whatever flags a process ran with, `--no-plugins` included, so the
+/// daemon and every client agree on the socket.
+async fn serve_config(no_jit: bool) -> Result<ServeSettings> {
+    let host = PluginHost::start(Arc::new(ToolRegistry::new()), Interaction::None, !no_jit)
+        .context("initialize lua")?;
+    let mut warnings = Vec::new();
+    let raw = host
+        .load_init_files(InitFiles::Global, &mut warnings)
+        .context("load the global init.lua")?
+        .unwrap_or_default();
+    drop(host);
+    report_warnings(warnings);
+    Ok(ServeSettings {
+        serve: ServeConfig::from_file(raw.serve).context("invalid config")?,
+        storage: StorageConfig::from_file(raw.storage),
+        telemetry: raw.telemetry,
+    })
+}
+
+/// The daemon itself, on `launch_env`, which its workers get too.
+async fn run_here(launch_env: Vec<(OsString, OsString)>, no_jit: bool) -> Result<()> {
+    let executable = env::current_exe().context(NO_EXECUTABLE)?;
+    // Leaving the terminal's session outlives the terminal and an ssh logout.
+    // One a shell runs as its own job, like `--foreground` by hand, leads its
+    // process group already, which `setsid` refuses, and stays as asked.
+    if let Err(error) = setsid() {
+        debug!(%error, "maki serve stays in the terminal's session");
+    }
+    env::set_current_dir(ROOT).with_context(|| format!("enter {ROOT}"))?;
+    let settings = serve_config(no_jit).await?;
+    setup::init_logging(&settings.storage, Path::new(ROOT));
+    setup::init_telemetry(&settings.telemetry);
+    setup::install_panic_log_hook();
+    let socket = daemon::socket_path(settings.serve.socket.as_deref())?;
+    let storage = StateDir::resolve().context("resolve state directory")?;
+    let interrupt = Interrupt::install();
+    daemon::serve(DaemonParams {
+        socket,
+        storage,
+        executable,
+        worker_env: launch_env,
+        idle_timeout: settings.serve.idle_timeout,
+        feed_capacity: HostSettings::default().feed_capacity,
+        stop: interrupt.stop(),
+    })
+    .await?;
+    interrupt.exit_if_caught();
+    Ok(())
+}
+
+/// Starts the daemon with a fixed command line in the background, and
+/// waits until it listens. Its stderr goes to a log, whose tail explains a
+/// start that failed.
+async fn start(socket: &Path, launch_env: &[(OsString, OsString)]) -> Result<()> {
+    if running(socket).await? {
+        println!("{ALREADY_RUNNING} {}", socket.display());
+        return Ok(());
+    }
+    let log = paths::logs_dir()
+        .context("find the logs directory")?
+        .join(LOG_FILE);
+    let output = File::create(&log).with_context(|| format!("create {}", log.display()))?;
+    let executable = env::current_exe().context(NO_EXECUTABLE)?;
+    let mut child = daemon_command(&executable, launch_env)
+        .stderr(output)
+        .spawn()
+        .context("start maki serve")?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    while Instant::now() < deadline {
+        if running(socket).await? {
+            println!("{LISTENING} {}", socket.display());
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait().context("wait for maki serve")? {
+            bail!("{EXITED} ({status}):\n{}", log_tail(&log));
+        }
+        sleep(START_POLL).await;
+    }
+    bail!(
+        "{NOT_STARTED} {}s, see {}",
+        START_TIMEOUT.as_secs(),
+        log.display()
+    )
+}
+
+/// Exactly `launch_env`, never this process's env as it is now.
+fn daemon_command(executable: &Path, launch_env: &[(OsString, OsString)]) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .args([SERVE_COMMAND, FOREGROUND_FLAG])
+        .current_dir(ROOT)
+        .env_clear()
+        .envs(launch_env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+async fn running(socket: &Path) -> Result<bool> {
+    match daemon::connect(socket).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.is_absent() => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn status(socket: &Path) -> Result<()> {
+    if !running(socket).await? {
+        bail!(NOT_RUNNING);
+    }
+    let status = daemon::status(socket).await?;
+    print!("{}", render_status(&status, now_epoch()));
+    Ok(())
+}
+
+async fn stop(socket: &Path, drain: bool) -> Result<()> {
+    if !running(socket).await? {
+        println!("{NOT_RUNNING}");
+        return Ok(());
+    }
+    if drain {
+        println!("{DRAINING}");
+    }
+    daemon::stop(socket, drain).await?;
+    println!("{STOPPED}");
+    Ok(())
+}
+
+fn render_status(status: &Status, now: u64) -> String {
+    let mut out = String::new();
+    let draining = if status.draining { DRAINING_STATE } else { "" };
+    let _ = writeln!(
+        out,
+        "maki serve {} (pid {}) on {}, up {}s, {} client(s){draining}",
+        status.version,
+        status.pid,
+        status.socket.display(),
+        now.saturating_sub(status.started_at),
+        status.clients,
+    );
+    for worker in &status.workers {
+        let pid = worker
+            .pid
+            .map_or_else(|| NO_PID.to_owned(), |pid| pid.to_string());
+        let trust = if worker.trusted { TRUSTED } else { RESTRICTED };
+        let retiring = if worker.retiring { RETIRING } else { "" };
+        let _ = writeln!(
+            out,
+            "  {}  pid {pid}, {} session(s), {trust}{retiring}",
+            paths::tilde(&worker.folder),
+            worker.sessions,
+        );
+    }
+    out
+}
+
+fn log_tail(log: &Path) -> String {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(LOG_TAIL_LINES)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use maki_config::PROJECT_DIR;
+    use maki_config::project::{self, TrustMode, TrustQuestion};
+    use maki_providers::test_support::isolated_home;
+    use maki_storage::trusted_folders::CanonicalFolder;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const PROJECT_VAR: &str = "MAKI_TEST_PROJECT_ENV";
+    const PROJECT_ENV: &str = "MAKI_TEST_PROJECT_ENV=from the project\n";
+    const ENV_FILE: &str = ".env";
+    const GIT_DIR: &str = ".git";
+    const EXECUTABLE: &str = "/opt/maki/bin/maki";
+    const NOT_TRUSTED: &str = "the project must be trusted, or no config load reads its .env";
+    const LEAKED: &str = "a project's .env reached the daemon";
+
+    /// From a trusted project, whose `.env` a full config load would set,
+    /// the daemon and its workers still get the env `maki serve` started
+    /// with.
+    #[tokio::test]
+    async fn a_project_env_never_reaches_the_daemon_or_its_workers() {
+        let _home = isolated_home();
+        let project = TempDir::new().unwrap();
+        fs::create_dir(project.path().join(GIT_DIR)).unwrap();
+        fs::create_dir(project.path().join(PROJECT_DIR)).unwrap();
+        fs::write(project.path().join(PROJECT_DIR).join(ENV_FILE), PROJECT_ENV).unwrap();
+        let storage = StateDir::resolve().unwrap();
+        let folder = CanonicalFolder::resolve(project.path()).unwrap();
+        project::grant(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
+        let decision = project::resolve(&storage, project.path(), TrustMode::Consult);
+        assert!(decision.project_config.is_trusted(), "{NOT_TRUSTED}");
+        env::set_current_dir(project.path()).unwrap();
+        let launch_env: Vec<(OsString, OsString)> = env::vars_os().collect();
+
+        serve_config(true).await.unwrap();
+
+        assert!(env::var_os(PROJECT_VAR).is_none(), "{LEAKED}");
+        let daemon = daemon_command(Path::new(EXECUTABLE), &launch_env);
+        assert!(
+            daemon.get_envs().all(|(key, _)| key != PROJECT_VAR),
+            "{LEAKED}"
+        );
+    }
+}

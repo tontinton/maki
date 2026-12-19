@@ -13,10 +13,10 @@ mod log;
 mod tap;
 mod ui;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -29,11 +29,11 @@ use maki_agent::{
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, EndReason,
-    HostInfo, ListFilter, LiveState, LoginFlow, LoginRequest, LoginSite, McpServerConfig, Mode,
-    OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi, SessionId,
-    SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber,
-    Subscription, SubscriptionId, UiRequest, feature,
+    ApiError, Ask, AskAnswer, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
+    EndReason, HostInfo, ListFilter, LiveState, LoginFlow, LoginProvider, LoginRequest, LoginSite,
+    McpServerConfig, Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint,
+    SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{
@@ -46,7 +46,7 @@ use maki_storage::plans::new_plan_path;
 use maki_storage::sessions::{SessionClaim, SessionError, StoredThinking, StoredTokenUsage};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task;
 
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
@@ -60,6 +60,7 @@ use crate::persist::StorageWriter;
 use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
 use crate::services::login::{HostLogins, Logins};
+use crate::services::trust::FolderAnswer;
 use crate::services::{mcp, trust};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -139,6 +140,57 @@ pub trait SessionFactory: Send + Sync {
     fn logins(&self) -> Option<Arc<dyn Logins>> {
         None
     }
+
+    /// How a session opened in `cwd` waits on its folder's trust, `None` in
+    /// a process that never asks (decision 10). It reads the trust store, so
+    /// the host calls it off the runtime.
+    fn trust_gate(&self, _cwd: &Path) -> Option<TrustGate> {
+        None
+    }
+}
+
+/// A session of a process that asks for its folder's trust. The session
+/// runs nothing while its ask waits, or after an answer that restarts the
+/// process, so the restart cuts no run and whoever restarts it can hand its
+/// whole queue to the new process.
+pub struct TrustGate {
+    /// `None` when the folder needs no answer as the session opens. The
+    /// session still hears `settled`, since a gated file added later may
+    /// get another session asked.
+    pub ask: Option<TrustAsk>,
+    /// Leaves `Awaited` once any session of the folder got its answer,
+    /// which withdraws this one's ask.
+    pub settled: watch::Receiver<FolderAnswer>,
+}
+
+/// A session's `Ask::Trust` and what records its answer. The answer is the
+/// folder's, so it lands in the trust store and never in the session. A
+/// dismissal, or `unattended_asks` running out, comes as
+/// `AskAnswer::Dismissed`.
+pub struct TrustAsk {
+    pub ask: Ask,
+    pub apply: Box<dyn FnOnce(AskAnswer) + Send>,
+}
+
+/// What a host with these parts does, as [`LocalHost`] says it. A relay
+/// of such hosts says the same.
+pub fn host_info(plugin_ui: bool, logins: Vec<LoginProvider>) -> HostInfo {
+    let ui = plugin_ui.then_some(feature::UI);
+    let login = (!logins.is_empty()).then_some(feature::LOGIN);
+    let features: BTreeMap<String, u32> = FEATURES
+        .iter()
+        .copied()
+        .chain(ui)
+        .chain(login)
+        .map(|key| (key.to_owned(), FEATURE_VERSION))
+        .collect();
+    HostInfo {
+        version: VERSION.into(),
+        features,
+        logins,
+        message_format: LOG_FORMAT_VERSION,
+        trusted: None,
+    }
 }
 
 /// One session to set up. The host owns ids, claims and transcripts, and
@@ -161,6 +213,8 @@ pub struct HostParams {
     /// plugin commands, since none could run.
     pub plugin_ui: Option<PluginUi>,
     pub settings: HostSettings,
+    /// What [`HostInfo::trusted`] says.
+    pub trusted: Option<bool>,
 }
 
 impl HostParams {
@@ -173,6 +227,7 @@ impl HostParams {
             lua: None,
             plugin_ui: None,
             settings: HostSettings::default(),
+            trusted: None,
         }
     }
 
@@ -616,25 +671,15 @@ impl LocalHost {
             ui.hub
                 .bind(Arc::downgrade(&registry), Arc::downgrade(&ui.events));
         }
-        let ui = params.plugin_ui.as_ref().map(|_| feature::UI);
         let logins = params.factory.logins().map(HostLogins::new);
         let providers = logins
             .as_ref()
             .map(HostLogins::providers)
             .unwrap_or_default();
-        let login = (!providers.is_empty()).then_some(feature::LOGIN);
         Self {
             info: HostInfo {
-                version: VERSION.into(),
-                features: FEATURES
-                    .iter()
-                    .copied()
-                    .chain(ui)
-                    .chain(login)
-                    .map(|key| (key.to_owned(), FEATURE_VERSION))
-                    .collect(),
-                logins: providers,
-                message_format: LOG_FORMAT_VERSION,
+                trusted: params.trusted,
+                ..host_info(params.plugin_ui.is_some(), providers)
             },
             params,
             registry,
@@ -819,6 +864,11 @@ impl LocalHost {
             let storage = self.params.storage.clone();
             blocking(move || trust::project_answers(&project, &cwd, &storage)).await?
         };
+        let trust = {
+            let factory = Arc::clone(&self.params.factory);
+            let cwd = cwd.clone();
+            blocking(move || factory.trust_gate(&cwd)).await?
+        };
         let (raise, raised) = unbounded_channel();
         if matches!(policy.questions, QuestionMode::Ask) {
             setup.local_tools =
@@ -845,6 +895,7 @@ impl LocalHost {
             context_cap,
             carried,
             project_answers,
+            trust,
             settings: self.params.settings.clone(),
             lua: self.params.lua.clone(),
             plugin_ui: self.params.plugin_ui.clone(),

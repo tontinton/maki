@@ -484,6 +484,7 @@ async fn a_login_runs_where_the_transport_says() {
 
     let request = LoginRequest {
         provider: LOGIN_PROVIDER.into(),
+        cwd: None,
     };
     let LoginFlow { page, paste, done } = remote
         .login(request, LoginSite::Local)

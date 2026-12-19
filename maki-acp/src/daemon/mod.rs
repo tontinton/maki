@@ -1,0 +1,390 @@
+//! `maki serve`: one daemon per user that keeps sessions running with no
+//! client attached. Clients connect on a unix socket only their user can
+//! reach ([`socket`]) and speak the native wire (decision 26) to a
+//! [`Supervisor`], which runs every session in a worker per project folder.
+//! Each connection is one client with its own subscriptions, and its login
+//! site is always remote: the daemon cannot know where the user sits.
+//!
+//! Workers start from the daemon alone: a fixed command line and the env
+//! the daemon started with. What a client asks for travels in its requests
+//! and reaches only the session it opens.
+//!
+//! Besides the `SessionApi` methods a connection takes `maki/serve/status`
+//! and `maki/serve/stop`, which `maki serve status|stop|restart` send.
+
+mod socket;
+mod supervisor;
+#[cfg(test)]
+mod tests;
+
+pub use socket::{SocketError, connect, socket_path};
+pub use supervisor::{Supervisor, WorkerStatus};
+
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use color_eyre::eyre::Context;
+use maki_agent::CancelToken;
+use maki_protocol::{ApiError, LoginSite, SessionApi};
+use maki_storage::StateDir;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::UnixStream;
+use tokio::process::Command;
+use tokio::time::{interval, sleep};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::connection::{Connection, Handler, Notification, Request, RpcError};
+use crate::front::{INITIALIZE, parse};
+use crate::native;
+use crate::pump::encode;
+use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
+use crate::router::{LOGIN_SITE_FLAG, REMOTE_SITE, Spawner, child_command, spawn};
+
+/// The `maki acp` flag that has a worker's sessions ask their client
+/// whether to trust the folder (decision 10).
+const ASK_TRUST_FLAG: &str = "--ask-trust";
+/// What every worker runs, whoever asked for it. Its clients are remote,
+/// and its sessions ask for trust.
+pub const WORKER_ARGS: [&str; 4] = ["acp", LOGIN_SITE_FLAG, REMOTE_SITE, ASK_TRUST_FLAG];
+pub const STATUS: &str = "maki/serve/status";
+pub const STOP: &str = "maki/serve/stop";
+const CLIENT_PEER: &str = "a maki serve client";
+const DAEMON_PEER: &str = "maki serve";
+const STOPPING: &str = "maki serve is stopping";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const NOT_A_MAKI_CLIENT: &str =
+    "maki serve only takes maki clients on its session api. For an ACP client, run `maki acp`";
+/// How often a draining daemon looks for runs still going.
+const DRAIN_POLL: Duration = Duration::from_secs(1);
+/// How often an idle daemon checks whether its idle timeout ran out.
+const IDLE_POLL: Duration = Duration::from_secs(10);
+/// How long accepting rests after it failed, like on running out of file
+/// descriptors, so the loop does not spin while workers let theirs go.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+/// A worker leads a group of its own: `setpgid(0, 0)`.
+const OWN_PROCESS_GROUP: i32 = 0;
+
+pub struct DaemonParams {
+    pub socket: PathBuf,
+    pub storage: StateDir,
+    /// What every worker runs. Resolved once at start, so a worker never
+    /// runs a deleted file. An update on disk reaches the next worker, which
+    /// is refused for its other version until `maki serve restart`.
+    pub executable: PathBuf,
+    /// Every worker's env: the daemon's own, taken before it read any
+    /// config, and never a client's.
+    pub worker_env: Vec<(OsString, OsString)>,
+    /// Stops once this long passed with no client connected and no session
+    /// running. `None` runs until stopped.
+    pub idle_timeout: Option<Duration>,
+    pub feed_capacity: usize,
+    /// Stops at once, like a signal.
+    pub stop: CancelToken,
+}
+
+/// What `maki/serve/status` answers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub pid: u32,
+    pub version: String,
+    pub socket: PathBuf,
+    /// Epoch seconds.
+    pub started_at: u64,
+    pub clients: usize,
+    pub draining: bool,
+    pub workers: Vec<WorkerStatus>,
+}
+
+/// `maki/serve/stop`. A drain opens no session from now on and stops once
+/// no run is in flight or waits on an ask.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Stop {
+    #[serde(default)]
+    pub drain: bool,
+}
+
+struct Daemon {
+    supervisor: Arc<Supervisor>,
+    socket: PathBuf,
+    started_at: u64,
+    clients: AtomicUsize,
+    stopping: CancellationToken,
+}
+
+/// Serves until stopped, idle for `idle_timeout`, or asked to stop. Every
+/// worker closes its sessions before this returns, which saves them.
+pub async fn serve(params: DaemonParams) -> color_eyre::Result<()> {
+    let DaemonParams {
+        socket,
+        storage,
+        executable,
+        worker_env,
+        idle_timeout,
+        feed_capacity,
+        stop,
+    } = params;
+    let bound = socket::listen(&socket).await?;
+    let supervisor = Supervisor::new(
+        worker_spawner(executable, worker_env),
+        storage,
+        feed_capacity,
+    );
+    let daemon = Arc::new(Daemon {
+        supervisor: Arc::new(supervisor),
+        socket: socket.clone(),
+        started_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or_default(),
+        clients: AtomicUsize::new(0),
+        stopping: CancellationToken::new(),
+    });
+    info!(socket = %socket.display(), pid = process::id(), "maki serve listening");
+    if let Some(limit) = idle_timeout {
+        tokio::spawn(Arc::clone(&daemon).stop_when_idle(limit));
+    }
+    let own = socket::own_uid();
+    loop {
+        tokio::select! {
+            () = daemon.stopping.cancelled() => break,
+            () = stop.cancelled() => break,
+            accepted = bound.listener.accept() => match accepted {
+                Ok((stream, _)) => daemon.admit(stream, own),
+                Err(e) => {
+                    warn!(error = %e, backoff = ?ACCEPT_BACKOFF, "maki serve could not accept a connection");
+                    sleep(ACCEPT_BACKOFF).await;
+                }
+            },
+        }
+    }
+    daemon.stopping.cancel();
+    // The lock goes last, so no new daemon resumes a session this one's
+    // workers still save.
+    daemon.supervisor.shutdown().await;
+    drop(bound);
+    info!("maki serve stopped");
+    Ok(())
+}
+
+impl Daemon {
+    /// Every connection is checked by `SO_PEERCRED` before a byte of it is
+    /// read: the socket's mode already keeps others out, and this holds
+    /// even where a platform ignores that mode.
+    fn admit(self: &Arc<Self>, stream: UnixStream, own: u32) {
+        let checked = stream
+            .peer_cred()
+            .map_err(|e| e.to_string())
+            .and_then(|cred| socket::check_peer(cred.uid(), own).map_err(|e| e.to_string()));
+        if let Err(error) = checked {
+            warn!(%error, "maki serve refused a connection");
+            return;
+        }
+        tokio::spawn(Arc::clone(self).serve_client(stream));
+    }
+
+    /// Until the client's input ended and it got every answer it is owed.
+    /// Its streams are only dropped then, never detached (decision 4).
+    async fn serve_client(self: Arc<Self>, stream: UnixStream) {
+        self.clients.fetch_add(1, Ordering::AcqRel);
+        let (reader, writer) = stream.into_split();
+        let host: Arc<dyn SessionApi> = self.supervisor.clone();
+        let daemon = Arc::downgrade(&self);
+        let mut native_writer = None;
+        let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
+            let (native, writer) = native::frontend(host, LoginSite::Remote, conn.clone());
+            native_writer = Some(writer);
+            Front { native, daemon }
+        });
+        if let Some(writer) = native_writer {
+            writer.run().await;
+        }
+        conn.close_and_flush().await;
+        self.clients.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn status(&self) -> Status {
+        Status {
+            pid: process::id(),
+            version: VERSION.into(),
+            socket: self.socket.clone(),
+            started_at: self.started_at,
+            clients: self.clients.load(Ordering::Acquire),
+            draining: self.supervisor.draining(),
+            workers: self.supervisor.workers(),
+        }
+    }
+
+    /// Apart from accepting, so a slow worker's list never holds a client
+    /// back.
+    async fn stop_when_idle(self: Arc<Self>, limit: Duration) {
+        let mut checks = interval(IDLE_POLL);
+        let mut idle_since: Option<Instant> = None;
+        loop {
+            tokio::select! {
+                () = self.stopping.cancelled() => return,
+                _ = checks.tick() => {}
+            }
+            let idle = self.clients.load(Ordering::Acquire) == 0 && self.supervisor.idle().await;
+            idle_since = idle.then(|| idle_since.unwrap_or_else(Instant::now));
+            if idle_since.is_some_and(|since| since.elapsed() >= limit) {
+                info!(timeout = ?limit, "maki serve idle, stopping");
+                self.stopping.cancel();
+                return;
+            }
+        }
+    }
+
+    /// Answered before the daemon stops, so the client hears it.
+    fn stop(self: Arc<Self>, stop: Stop) {
+        if !stop.drain {
+            self.stopping.cancel();
+            return;
+        }
+        self.supervisor.drain();
+        tokio::spawn(async move {
+            while self.supervisor.busy().await {
+                sleep(DRAIN_POLL).await;
+            }
+            info!("maki serve drained");
+            self.stopping.cancel();
+        });
+    }
+}
+
+/// One client connection: the native wire, and the daemon's own methods.
+struct Front {
+    native: native::Native,
+    daemon: Weak<Daemon>,
+}
+
+impl Handler for Front {
+    fn request(&self, request: Request) -> Option<Request> {
+        match request.method.as_str() {
+            INITIALIZE if !native::offered(&request.params) => {
+                let refused = ApiError::Incompatible {
+                    message: NOT_A_MAKI_CLIENT.into(),
+                };
+                request.respond(Err(native::rpc_error(&refused)));
+                None
+            }
+            STATUS | STOP => {
+                match self.daemon.upgrade() {
+                    None => request.respond(Err(RpcError::internal(STOPPING))),
+                    Some(daemon) if request.method == STATUS => {
+                        request.respond(encode(daemon.status()));
+                    }
+                    Some(daemon) => match parse::<Stop>(request.params.clone()) {
+                        Ok(stop) => {
+                            request.respond(Ok(json!({})));
+                            daemon.stop(stop);
+                        }
+                        Err(e) => request.respond(Err(e)),
+                    },
+                }
+                None
+            }
+            _ => self.native.request(request),
+        }
+    }
+
+    fn notification(&self, notification: Notification) {
+        self.native.notification(notification);
+    }
+
+    fn output_ended(&self) {
+        self.native.output_ended();
+    }
+
+    fn closed(&self, error: &RpcError) {
+        self.native.closed(error);
+    }
+}
+
+fn worker_spawner(executable: PathBuf, worker_env: Vec<(OsString, OsString)>) -> Spawner {
+    Box::new(move |folder: &Path| spawn(worker_command(&executable, folder, &worker_env)))
+}
+
+/// In a process group of its own, which a shutdown that runs out of
+/// patience kills once SIGTERM had the worker stop the children it put in
+/// sessions of their own.
+fn worker_command(
+    executable: &Path,
+    folder: &Path,
+    worker_env: &[(OsString, OsString)],
+) -> Command {
+    let mut command = child_command(
+        executable,
+        &WORKER_ARGS.map(OsString::from),
+        folder,
+        worker_env,
+    );
+    command.process_group(OWN_PROCESS_GROUP);
+    command
+}
+
+/// Dials the daemon behind `socket`, after the checks every client makes.
+pub struct SocketDialer(pub PathBuf);
+
+#[async_trait]
+impl Dialer for SocketDialer {
+    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+        let stream = socket::connect(&self.0).await.map_err(io::Error::other)?;
+        let (reader, writer) = stream.into_split();
+        Ok((Box::new(reader), Box::new(writer)))
+    }
+}
+
+/// The daemon as a `SessionApi`, or `None` when none runs there.
+pub async fn remote(socket: &Path, feed_capacity: usize) -> color_eyre::Result<Option<RemoteHost>> {
+    match socket::connect(socket).await {
+        Ok(_) => {}
+        Err(e) if e.is_absent() => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let dialer: Arc<dyn Dialer> = Arc::new(SocketDialer(socket.to_path_buf()));
+    let host = RemoteHost::connect(dialer, feed_capacity).await?;
+    Ok(Some(host))
+}
+
+/// What the daemon behind `socket` says of itself.
+pub async fn status(socket: &Path) -> color_eyre::Result<Status> {
+    let conn = control(socket).await?;
+    let answer = conn.request(STATUS, json!({})).await.context(STATUS)?;
+    conn.close();
+    Ok(serde_json::from_value(answer)?)
+}
+
+/// Asks the daemon to stop, and waits until it has: its connections end
+/// once it exits.
+pub async fn stop(socket: &Path, drain: bool) -> color_eyre::Result<()> {
+    let conn = control(socket).await?;
+    let stop = serde_json::to_value(Stop { drain })?;
+    conn.request(STOP, stop).await.context(STOP)?;
+    conn.closed().await;
+    Ok(())
+}
+
+async fn control(socket: &Path) -> color_eyre::Result<Connection> {
+    let stream = socket::connect(socket).await?;
+    let (reader, writer) = stream.into_split();
+    let conn = Connection::new(DAEMON_PEER, reader, writer, |_| Quiet);
+    let answer = conn
+        .request(INITIALIZE, native::initialize())
+        .await
+        .context(INITIALIZE)?;
+    native::check_initialized(&answer, DAEMON_PEER)?;
+    Ok(conn)
+}
+
+/// A control connection takes nothing from the daemon but answers.
+struct Quiet;
+
+impl Handler for Quiet {}

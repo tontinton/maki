@@ -597,6 +597,7 @@ mod tests {
             features: BTreeMap::from([(FEATURE.into(), 1)]),
             logins: vec![login_provider()],
             message_format: 3,
+            trusted: Some(true),
         }
     }
 
@@ -1144,7 +1145,10 @@ mod tests {
             SubagentEnd => [subagent_end(), SubagentEnd { summary: None, ..subagent_end() }],
             Failure => [failure()],
             LoginProvider => [login_provider()],
-            LoginRequest => [LoginRequest { provider: LOGIN_PROVIDER.into() }],
+            LoginRequest => [
+                LoginRequest { provider: LOGIN_PROVIDER.into(), cwd: Some(CWD.into()) },
+                LoginRequest { provider: LOGIN_PROVIDER.into(), cwd: None },
+            ],
             LoginPage => [login_page(), LoginPage { code: None, ..login_page() }],
             StartConfig => [start_config(), StartConfig::default()],
             NameValue => [name_value(KEY)],
@@ -1154,7 +1158,10 @@ mod tests {
             ],
             ResumePoint => [resume_point()],
             SessionInfo => [session_info(), SessionInfo { history_cwd: None, ..session_info() }],
-            HostInfo => [host_info(), HostInfo { logins: Vec::new(), ..host_info() }],
+            HostInfo => [
+                host_info(),
+                HostInfo { logins: Vec::new(), trusted: None, ..host_info() },
+            ],
             ListFilter => [list_filter(), ListFilter::default()],
             SessionSummary => [
                 session_summary(),

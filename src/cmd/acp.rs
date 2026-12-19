@@ -7,25 +7,37 @@ use maki_acp::{AcpParams, RELAYED_ENV};
 use maki_agent::CancelToken;
 use maki_protocol::LoginSite;
 use maki_server::services::mcp::McpStartup;
-use maki_server::{HostParams, HostSettings, LuaHost};
+use maki_server::services::trust::AskTrust;
+use maki_server::{HostParams, HostSettings, LuaHost, StackFactory};
 
 use crate::bootstrap::{Bootstrap, Mode};
 use crate::cli::Cli;
 
-pub async fn run(cli: Cli) -> Result<()> {
+/// `login_site` is where the clients sit, as the process that spawned this
+/// one says: over stdio the user sits at this machine or reached it over
+/// ssh, which the provider's login tells by itself, and a daemon's worker
+/// serves remote clients. `ask_trust` is set by the daemon, which restarts
+/// the worker once an answer changed the folder's trust, and reads the
+/// trust it started with from its `HostInfo`.
+pub async fn run(cli: Cli, login_site: LoginSite, ask_trust: bool) -> Result<()> {
     // Taken before any `.env` loads, so a child for another folder never sees this one's.
     let child_env = env::vars_os().collect();
     let relay = env::var_os(RELAYED_ENV).is_none();
     let Bootstrap {
         launch,
+        trust,
         stack,
         teardown,
         interrupt,
         ..
     } = Bootstrap::start(cli, Mode::Acp).await?;
     let interrupt = interrupt.expect("ACP catches signals at startup");
+    let trusted = trust.project_config.is_trusted();
     // The session's own close stops it.
-    let factory = stack.session_factory(&launch, McpStartup::Background, CancelToken::none());
+    let factory = StackFactory {
+        ask_trust: ask_trust.then(|| AskTrust::new(trusted)),
+        ..stack.session_factory(&launch, McpStartup::Background, CancelToken::none())
+    };
     let host = HostParams {
         lua: Some(LuaHost::shared(stack.plugin_host.event_handle())),
         settings: HostSettings {
@@ -33,6 +45,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             custom_commands: !launch.cli.no_commands,
             ..HostSettings::default()
         },
+        trusted: ask_trust.then_some(trusted),
         ..HostParams::new(Arc::new(factory), launch.storage.clone())
     };
     maki_acp::run(AcpParams {
@@ -41,9 +54,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         child_env,
         relay,
         background: launch.cli.background_wait().is_some(),
-        // Over stdio the user sits at this machine, or reached it over ssh,
-        // which the provider's login tells by itself.
-        login_site: LoginSite::Local,
+        login_site,
         stop: interrupt.stop(),
     })
     .await?;

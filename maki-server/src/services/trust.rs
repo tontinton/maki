@@ -1,10 +1,43 @@
 use std::path::Path;
 
-use maki_config::project::{self, TrustAnswer, TrustMode, TrustState, policy_grant};
+use maki_config::project::{
+    self, GatedFile, TrustAnswer, TrustMode, TrustQuestion, TrustState, policy_grant,
+};
 use maki_config::{ProjectConfig, TrustConfig};
-use maki_protocol::ProjectAnswers;
+use maki_protocol::{Ask, AskAnswer, ProjectAnswers, TrustAnswer as AskedTrust};
 use maki_storage::StateDir;
+use tokio::sync::watch;
 use tracing::{info, warn};
+
+use crate::host::{TrustAsk, TrustGate};
+
+/// How a process's folder trust ask ended, shared by all its sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderAnswer {
+    Awaited,
+    /// The process still runs under the trust the store holds.
+    Kept,
+    /// The store no longer holds the trust the process started with, so
+    /// its sessions run nothing until whoever runs it restarts it.
+    Moved,
+}
+
+/// How a daemon's worker asks for its folder's trust (decision 10).
+#[derive(Clone)]
+pub struct AskTrust {
+    /// What the process started with and keeps.
+    pub trusted: bool,
+    pub answered: watch::Sender<FolderAnswer>,
+}
+
+impl AskTrust {
+    pub fn new(trusted: bool) -> Self {
+        Self {
+            trusted,
+            answered: watch::Sender::new(FolderAnswer::Awaited),
+        }
+    }
+}
 
 /// Permissions, where a saved answer lands, and MCP config follow the
 /// session's folder and its own trust decision. Nothing asks here, so the
@@ -28,6 +61,92 @@ pub fn session_project_config(
         warn!(%warning, "project configuration trust warning");
     }
     decision.project_config
+}
+
+/// How a session in `cwd` waits on its folder's trust. `asking` is the
+/// process's: once any session answered, the others' asks are withdrawn
+/// and no new one is raised, so the user is asked once. An answer that
+/// moved the folder's trust off the process's holds every session's
+/// queue, one that raised no ask included, so nothing runs under the trust
+/// about to be replaced.
+pub fn trust_gate(cwd: &Path, storage: &StateDir, mode: TrustMode, asking: &AskTrust) -> TrustGate {
+    TrustGate {
+        ask: trust_ask(cwd, storage, mode, asking),
+        settled: asking.answered.subscribe(),
+    }
+}
+
+/// The trust ask of a session in `cwd`, while the folder ships gated files
+/// nobody answered for. The answer is recorded against the question as it
+/// was asked, so a file added meanwhile is never trusted unseen. It only
+/// changes the store: the process that asked keeps the trust it started
+/// with, and whoever runs it restarts it (decision 10).
+fn trust_ask(
+    cwd: &Path,
+    storage: &StateDir,
+    mode: TrustMode,
+    asking: &AskTrust,
+) -> Option<TrustAsk> {
+    if *asking.answered.borrow() != FolderAnswer::Awaited {
+        return None;
+    }
+    let question = project::resolve(storage, cwd, mode)
+        .state
+        .unanswered()?
+        .clone();
+    let ask = Ask::Trust {
+        path: question.folder.path().to_path_buf(),
+        present: file_names(&question.present),
+        added: file_names(&question.added),
+    };
+    let (storage, cwd) = (storage.clone(), cwd.to_path_buf());
+    let AskTrust { trusted, answered } = asking.clone();
+    let apply = move |answer: AskAnswer| {
+        let AskAnswer::Trust { answer } = answer else {
+            return;
+        };
+        record(&storage, &question, &answer);
+        // As the daemon reads it, so the process holds exactly when the
+        // daemon is about to restart it.
+        let now = project::resolve(&storage, &cwd, TrustMode::Consult)
+            .project_config
+            .is_trusted();
+        answered.send_replace(match now == trusted {
+            true => FolderAnswer::Kept,
+            false => FolderAnswer::Moved,
+        });
+    };
+    Some(TrustAsk {
+        ask,
+        apply: Box::new(apply),
+    })
+}
+
+/// Only while the folder still waits for an answer, as the card's answer
+/// does: a stale yes must not overturn a `Never` given since.
+fn record(storage: &StateDir, question: &TrustQuestion, answer: &AskedTrust) {
+    let folder = question.folder.path();
+    let state = project::resolve(storage, folder, TrustMode::Consult).state;
+    if state.unanswered().is_none() {
+        info!(folder = %folder.display(), ?answer, "the folder was answered for since, keeping that answer");
+        return;
+    }
+    let recorded = match answer {
+        AskedTrust::Trust => project::grant(storage, question),
+        AskedTrust::Never => project::deny(storage, question),
+        _ => return,
+    };
+    match recorded {
+        Ok(()) => info!(folder = %folder.display(), ?answer, "trust answer recorded"),
+        Err(error) => warn!(folder = %folder.display(), %error, "trust answer not recorded"),
+    }
+}
+
+fn file_names(files: &[GatedFile]) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| file.file_name().to_owned())
+        .collect()
 }
 
 /// Where the project-wide answers of a session's permissions land, as the
@@ -64,6 +183,9 @@ mod tests {
     const POLICY_MATCH_GLOB: &str = "**";
     const POLICY_MISS_GLOB: &str = "/nowhere/*";
     const GATED_INIT_SOURCE: &str = "return {}";
+    const NOT_ASKED: &str = "a gated folder nobody answered for is asked about";
+    const NEVER_OVERTURNED: &str = "a later Never must survive a stale answer";
+    const ASKED_UNGATED: &str = "a folder that ships nothing gated is asked about";
 
     /// The client picks the session cwd, so that folder's stored trust decides
     /// whether its `.maki` may widen permissions. Its deny rules need no trust:
@@ -166,6 +288,75 @@ mod tests {
         std::fs::create_dir(project.join(".git")).unwrap();
         std::fs::create_dir(project.join(".maki")).unwrap();
         std::fs::write(project.join(".maki/init.lua"), GATED_INIT_SOURCE).unwrap();
+    }
+
+    fn trust(answer: AskedTrust) -> AskAnswer {
+        AskAnswer::Trust { answer }
+    }
+
+    /// A `Never` given while the ask waited stands, as the card's guard
+    /// keeps it against a policy grant.
+    #[test]
+    fn a_stale_yes_keeps_a_later_never() {
+        let state = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        gated_project(project.path());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let asking = AskTrust::new(false);
+        let gate = trust_gate(project.path(), &storage, TrustMode::Consult, &asking);
+        let asked = gate.ask.expect(NOT_ASKED);
+        let folder = CanonicalFolder::resolve(project.path()).unwrap();
+        project::deny(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
+
+        (asked.apply)(trust(AskedTrust::Trust));
+
+        assert_eq!(
+            TrustedFolders::new(&storage).status(&folder).unwrap(),
+            TrustStatus::Rejected,
+            "{NEVER_OVERTURNED}"
+        );
+        assert_eq!(*gate.settled.borrow(), FolderAnswer::Kept);
+    }
+
+    /// One answer settles the folder for every session of the process, a
+    /// dismissal settles only its own. Only a yes moves an untrusted
+    /// process's folder off its trust.
+    #[test_case(trust(AskedTrust::NotNow), FolderAnswer::Kept ; "an_answer_that_keeps_the_trust")]
+    #[test_case(trust(AskedTrust::Trust), FolderAnswer::Moved ; "an_answer_that_moves_it")]
+    #[test_case(AskAnswer::Dismissed, FolderAnswer::Awaited ; "a_dismissal")]
+    fn an_answer_settles_the_folder_for_every_session(answer: AskAnswer, expected: FolderAnswer) {
+        let state = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        gated_project(project.path());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let asking = AskTrust::new(false);
+        let gate = || trust_gate(project.path(), &storage, TrustMode::Consult, &asking);
+        let first = gate().ask.expect(NOT_ASKED);
+        let second = gate();
+        assert!(second.ask.is_some(), "{NOT_ASKED}");
+
+        (first.apply)(answer);
+
+        assert_eq!(*second.settled.borrow(), expected);
+        assert_eq!(gate().ask.is_none(), expected != FolderAnswer::Awaited);
+    }
+
+    /// A session opened before the folder shipped anything gated raised no
+    /// ask, and still holds once another session's yes moved the trust.
+    #[test]
+    fn a_session_that_raised_no_ask_hears_the_answer() {
+        let state = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let asking = AskTrust::new(false);
+        let gate = || trust_gate(project.path(), &storage, TrustMode::Consult, &asking);
+        let vacant = gate();
+        assert!(vacant.ask.is_none(), "{ASKED_UNGATED}");
+        gated_project(project.path());
+
+        (gate().ask.expect(NOT_ASKED).apply)(trust(AskedTrust::Trust));
+
+        assert_eq!(*vacant.settled.borrow(), FolderAnswer::Moved);
     }
 
     fn trust_policy(pattern: &str) -> TrustConfig {

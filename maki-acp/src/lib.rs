@@ -1,5 +1,7 @@
 pub mod commands;
 pub mod connection;
+#[cfg(unix)]
+pub mod daemon;
 pub mod elicitation;
 mod front;
 pub mod methods;

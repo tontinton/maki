@@ -1,0 +1,14 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Stop the daemon. Its sessions are saved and resume where they left off
+
+Usage: maki serve stop [OPTIONS]
+
+Options:
+      --drain
+          First let every run finish, opening no new session meanwhile
+
+  -h, --help
+          Print help

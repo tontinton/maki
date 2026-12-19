@@ -6,6 +6,7 @@
 //! form.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::Error as AcpError;
@@ -112,11 +113,13 @@ impl Logins {
 
     /// Runs one `auth/login` off the dispatch loop, which a login may hold
     /// for minutes. A `$/cancel_request`, or the connection's end, gives it
-    /// up. `None` when it was answered at once.
+    /// up. `None` when it was answered at once. `cwd` is the folder whose
+    /// plugins sign in, when the connection's sessions name one.
     pub(super) fn login(
         &self,
         params: Value,
         opens_pages: bool,
+        cwd: Option<PathBuf>,
         responder: Responder,
     ) -> Option<AbortOnDropHandle<()>> {
         let (provider, scope) = match self.request(params, opens_pages, &responder) {
@@ -134,7 +137,7 @@ impl Logins {
         Some(AbortOnDropHandle::new(tokio::spawn(async move {
             let answer = tokio::select! {
                 Ok(()) = cancelled => return,
-                answer = logins.sign_in(provider, scope) => answer,
+                answer = logins.sign_in(provider, cwd, scope) => answer,
             };
             responder.respond(answer);
         })))
@@ -169,9 +172,15 @@ impl Logins {
         Ok((provider, scope))
     }
 
-    async fn sign_in(&self, provider: String, scope: RequestId) -> Result<Value, RpcError> {
+    async fn sign_in(
+        &self,
+        provider: String,
+        cwd: Option<PathBuf>,
+        scope: RequestId,
+    ) -> Result<Value, RpcError> {
         let request = LoginRequest {
             provider: provider.clone(),
+            cwd,
         };
         let flow = self
             .host

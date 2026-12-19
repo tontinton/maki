@@ -751,6 +751,7 @@ expression: catalog()
         }
       ],
       "message_format": 3,
+      "trusted": true,
       "version": "0.8.0"
     },
     {
@@ -841,6 +842,10 @@ expression: catalog()
     }
   ],
   "LoginRequest": [
+    {
+      "cwd": "/work",
+      "provider": "openai"
+    },
     {
       "provider": "openai"
     }
@@ -1814,6 +1819,7 @@ expression: catalog()
           }
         ],
         "message_format": 3,
+        "trusted": true,
         "version": "0.8.0"
       },
       "id": "3n1JkqdKt4wRBXkNUyC5Ev"
@@ -1831,6 +1837,7 @@ expression: catalog()
           }
         ],
         "message_format": 3,
+        "trusted": true,
         "version": "0.8.0"
       },
       "id": "3n1JkqdKt4wRBXkNUyC5Ev"

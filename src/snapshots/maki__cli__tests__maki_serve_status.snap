@@ -1,0 +1,11 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Show whether the daemon runs, and the project workers it runs
+
+Usage: maki serve status
+
+Options:
+  -h, --help
+          Print help

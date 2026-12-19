@@ -10,6 +10,7 @@ use thiserror::Error;
 use maki_agent::HostPrompt;
 use maki_agent::tools::{all_builtin_tool_names, is_builtin_tool};
 use maki_config::AgentConfig;
+use maki_protocol::LoginSite;
 
 use crate::print::OutputFormat;
 
@@ -68,6 +69,24 @@ pub enum PromptVariant {
     System,
     Research,
     General,
+}
+
+/// Where a `maki acp`'s clients sit. Only the process that spawns it knows,
+/// so it is a hidden flag that process sets.
+#[derive(Clone, Copy, ValueEnum, Default, PartialEq, Eq, Debug)]
+pub enum LoginSiteArg {
+    #[default]
+    Local,
+    Remote,
+}
+
+impl From<LoginSiteArg> for LoginSite {
+    fn from(site: LoginSiteArg) -> Self {
+        match site {
+            LoginSiteArg::Local => Self::Local,
+            LoginSiteArg::Remote => Self::Remote,
+        }
+    }
 }
 
 #[derive(Clone, ValueEnum, Default)]
@@ -445,6 +464,28 @@ pub enum Command {
         /// Skip all permission prompts
         #[arg(long)]
         yolo: bool,
+        /// Where the clients sit, set by the process that spawned this one.
+        /// The last one given wins, so a relay's own copy never clashes.
+        #[arg(
+            long,
+            hide = true,
+            value_enum,
+            default_value_t,
+            overrides_with = "login_site"
+        )]
+        login_site: LoginSiteArg,
+        /// Each session asks its client whether to trust a folder nobody
+        /// answered for, as `maki serve`'s workers do
+        #[arg(long, hide = true)]
+        ask_trust: bool,
+    },
+    /// Keep sessions running in a background daemon that maki clients attach to
+    Serve {
+        #[command(subcommand)]
+        action: Option<ServeAction>,
+        /// Run the daemon here instead of in the background, as a service manager expects
+        #[arg(long)]
+        foreground: bool,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt(PromptArgs),
@@ -474,6 +515,24 @@ pub struct PromptArgs {
     /// With --tools: show only tool names, one per line
     #[arg(long, requires = "tools")]
     pub names: bool,
+}
+
+#[derive(Subcommand)]
+pub enum ServeAction {
+    /// Show whether the daemon runs, and the project workers it runs
+    Status,
+    /// Stop the daemon. Its sessions are saved and resume where they left off
+    Stop {
+        /// First let every run finish, opening no new session meanwhile
+        #[arg(long)]
+        drain: bool,
+    },
+    /// Stop the daemon and start it again, with the current config and binary
+    Restart {
+        /// First let every run finish, opening no new session meanwhile
+        #[arg(long)]
+        drain: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -592,6 +651,9 @@ fn normalize_tool_name(name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use clap::{ArgAction, Command as ClapCommand, CommandFactory};
+    #[cfg(unix)]
+    use maki_acp::daemon::WORKER_ARGS;
+    use maki_acp::router::{LOCAL_SITE, LOGIN_SITE_FLAG, REMOTE_SITE};
     use test_case::test_case;
 
     use super::*;
@@ -600,6 +662,7 @@ mod tests {
     const GENERATED_HELP: &str = "help";
     const APPEND: &str = "You review the auth module only.";
     const REPLACE: &str = "You are a reviewer.";
+    const NOT_ACP: &str = "the command line did not parse as `maki acp`";
     /// Visible flags `Cli::scoped_flags` leaves out: every run path reads them
     /// where they mean something, or they only shape output.
     const UNGUARDED_FLAGS: &[&str] = &[
@@ -693,6 +756,33 @@ mod tests {
             cli.background_wait(),
             expected_secs.map(Duration::from_secs)
         );
+    }
+
+    #[test_case(&["acp"], LoginSiteArg::Local ; "stdio_is_local")]
+    #[test_case(&["acp", LOGIN_SITE_FLAG, REMOTE_SITE], LoginSiteArg::Remote ; "set_by_the_parent")]
+    #[test_case(&["acp", LOGIN_SITE_FLAG, REMOTE_SITE, LOGIN_SITE_FLAG, LOCAL_SITE], LoginSiteArg::Local ; "the_parent_names_it_last")]
+    fn a_child_takes_its_parent_login_site(args: &[&str], expected: LoginSiteArg) {
+        let Some(Command::Acp { login_site, .. }) = parse(args).command else {
+            panic!("{NOT_ACP}");
+        };
+        assert_eq!(login_site, expected);
+    }
+
+    /// The daemon spawns its workers with this command line, so it must
+    /// stay one this build reads.
+    #[cfg(unix)]
+    #[test]
+    fn the_daemon_worker_command_line_parses() {
+        let Some(Command::Acp {
+            login_site,
+            ask_trust,
+            ..
+        }) = parse(&WORKER_ARGS).command
+        else {
+            panic!("{NOT_ACP}");
+        };
+        assert_eq!(login_site, LoginSiteArg::Remote);
+        assert!(ask_trust);
     }
 
     #[test]

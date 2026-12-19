@@ -1,0 +1,20 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Keep sessions running in a background daemon that maki clients attach to
+
+Usage: maki serve [OPTIONS] [COMMAND]
+
+Commands:
+  status   Show whether the daemon runs, and the project workers it runs
+  stop     Stop the daemon. Its sessions are saved and resume where they left off
+  restart  Stop the daemon and start it again, with the current config and binary
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --foreground
+          Run the daemon here instead of in the background, as a service manager expects
+
+  -h, --help
+          Print help

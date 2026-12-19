@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures::future::{AbortHandle, Abortable, BoxFuture, join, join_all};
+use maki_protocol::LoginSite;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child as Process, Command};
@@ -46,7 +47,13 @@ use crate::connection::{
 
 /// Set in every child's env. A process that sees it runs every session itself.
 pub const RELAYED_ENV: &str = "MAKI_ACP_RELAYED";
-const RELAYED_VALUE: &str = "1";
+pub(crate) const RELAYED_VALUE: &str = "1";
+/// Tells a child where its clients sit, which only the process that spawned
+/// it knows (decision 9). Hidden from users, and named by the parent last,
+/// so it wins over any copy among the arguments the child inherits.
+pub const LOGIN_SITE_FLAG: &str = "--login-site";
+pub const LOCAL_SITE: &str = "local";
+pub const REMOTE_SITE: &str = "remote";
 const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
 const SESSION_LOAD: &str = "session/load";
@@ -246,13 +253,26 @@ pub struct Router {
 
 impl Router {
     /// Workers run the current executable with this process's arguments and
-    /// exactly `child_env`.
+    /// exactly `child_env`, and serve their clients from `login_site` as
+    /// this process does.
     pub fn new(
         protocol: Protocol,
         client: Connection,
         child_env: Vec<(OsString, OsString)>,
+        login_site: LoginSite,
     ) -> Self {
-        let spawner = Box::new(move |folder: &Path| spawn_process(folder, &child_env));
+        let spawner = Box::new(move |folder: &Path| {
+            let args: Vec<OsString> = env::args_os()
+                .skip(1)
+                .chain([LOGIN_SITE_FLAG.into(), site_arg(login_site).into()])
+                .collect();
+            spawn(child_command(
+                &env::current_exe()?,
+                &args,
+                folder,
+                &child_env,
+            ))
+        });
         Self::with_spawner(protocol, client, spawner)
     }
 
@@ -492,25 +512,15 @@ impl Shared {
         {
             return Ok(id);
         }
-        let ChildIo {
+        let Supervised {
             stdin,
             stdout,
-            stderr,
+            exit,
             process,
-        } = (self.spawner)(folder)?;
+            ..
+        } = supervise((self.spawner)(folder)?);
         state.last_worker += 1;
         let id = WorkerId(state.last_worker);
-        let stderr_tail = tokio::spawn(copy_stderr(stderr));
-        let (status_tx, status_rx) = oneshot::channel();
-        let supervisor = tokio::spawn(report_exit(process, status_tx));
-        let exit = async move {
-            let status = timeout(EXIT_GRACE, status_rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_else(|| CLOSED_OUTPUT.to_owned());
-            with_stderr_tail(status, stderr_tail).await
-        };
         let shared = Arc::downgrade(self);
         let conn = Connection::with_exit(agent_name(folder), stdout, stdin, exit, |_| {
             WorkerHandler { shared, worker: id }
@@ -529,7 +539,7 @@ impl Shared {
                 conn,
                 queued: Some(Vec::new()),
                 dead: false,
-                _supervisor: AbortOnDropHandle::new(supervisor),
+                _supervisor: process,
             },
         );
         info!(worker = id.0, folder = %folder.display(), "started acp worker");
@@ -758,6 +768,47 @@ async fn await_initialize(
     }
 }
 
+/// A child's pipes, with what its exit says and what owns it.
+pub(crate) struct Supervised {
+    pub(crate) stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    pub(crate) stdout: Box<dyn AsyncRead + Send + Unpin>,
+    /// Why it went away: its exit status and its last lines of stderr.
+    pub(crate) exit: BoxFuture<'static, String>,
+    pub(crate) pid: Option<u32>,
+    /// Dropping it kills the process.
+    pub(crate) process: AbortOnDropHandle<()>,
+}
+
+/// Copies the child's stderr to ours and waits on its exit, so a child that
+/// dies says why.
+pub(crate) fn supervise(child: ChildIo) -> Supervised {
+    let ChildIo {
+        stdin,
+        stdout,
+        stderr,
+        process,
+    } = child;
+    let pid = process.as_ref().and_then(Process::id);
+    let stderr_tail = tokio::spawn(copy_stderr(stderr));
+    let (status_tx, status_rx) = oneshot::channel();
+    let supervisor = tokio::spawn(report_exit(process, status_tx));
+    let exit = async move {
+        let status = timeout(EXIT_GRACE, status_rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| CLOSED_OUTPUT.to_owned());
+        with_stderr_tail(status, stderr_tail).await
+    };
+    Supervised {
+        stdin,
+        stdout,
+        exit: Box::pin(exit),
+        pid,
+        process: AbortOnDropHandle::new(supervisor),
+    }
+}
+
 /// Owns the process, so aborting it kills the worker.
 async fn report_exit(process: Option<Process>, status_tx: oneshot::Sender<String>) {
     let Some(mut process) = process else {
@@ -839,18 +890,15 @@ pub struct ChildIo {
     pub process: Option<Process>,
 }
 
-fn spawn_process(folder: &Path, child_env: &[(OsString, OsString)]) -> io::Result<ChildIo> {
-    let mut process = Command::new(env::current_exe()?)
-        .args(env::args_os().skip(1))
-        .current_dir(folder)
-        .env_clear()
-        .envs(child_env.iter().map(|(key, value)| (key, value)))
-        .env(RELAYED_ENV, RELAYED_VALUE)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+fn site_arg(site: LoginSite) -> &'static str {
+    match site {
+        LoginSite::Local => LOCAL_SITE,
+        LoginSite::Remote => REMOTE_SITE,
+    }
+}
+
+pub(crate) fn spawn(mut command: Command) -> io::Result<ChildIo> {
+    let mut process = command.spawn()?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (
         process.stdin.take(),
         process.stdout.take(),
@@ -864,6 +912,29 @@ fn spawn_process(folder: &Path, child_env: &[(OsString, OsString)]) -> io::Resul
         stderr: Box::new(stderr),
         process: Some(process),
     })
+}
+
+/// Runs `program` in `folder` with exactly `args` and `child_env`, never
+/// anything of this process's own env, and marked relayed so it never
+/// relays further.
+pub(crate) fn child_command(
+    program: &Path,
+    args: &[OsString],
+    folder: &Path,
+    child_env: &[(OsString, OsString)],
+) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(folder)
+        .env_clear()
+        .envs(child_env.iter().map(|(key, value)| (key, value)))
+        .env(RELAYED_ENV, RELAYED_VALUE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
 }
 
 async fn with_stderr_tail(reason: String, stderr_tail: JoinHandle<Vec<String>>) -> String {
@@ -919,7 +990,7 @@ fn strip_ansi(line: &str) -> String {
     plain
 }
 
-fn agent_name(folder: &Path) -> String {
+pub(crate) fn agent_name(folder: &Path) -> String {
     format!("{AGENT_FOR} {}", folder.display())
 }
 

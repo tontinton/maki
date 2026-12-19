@@ -238,8 +238,8 @@ pub(crate) async fn serve_on(
     let (v2_inbox, v2_incoming) = unbounded_channel();
     let mut built = None;
     let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
-        let v1_router = Router::new(Protocol::V1, conn.clone(), child_env.clone());
-        let v2_router = Router::new(Protocol::V2, conn.clone(), child_env);
+        let v1_router = Router::new(Protocol::V1, conn.clone(), child_env.clone(), login_site);
+        let v2_router = Router::new(Protocol::V2, conn.clone(), child_env, login_site);
         let (native_front, native_writer) =
             native::frontend(Arc::clone(&host), login_site, conn.clone());
         built = Some((v1_router.clone(), v2_router.clone(), native_writer));

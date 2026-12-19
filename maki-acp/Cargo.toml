@@ -34,6 +34,9 @@ tracing = { workspace = true }
 color-eyre = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 insta = { workspace = true }
 maki-protocol = { workspace = true, features = ["testing"] }

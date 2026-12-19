@@ -15,6 +15,7 @@ Commands:
   update    Update maki to the latest version
   rollback  Rollback to the previous version
   acp       Run as an ACP (Agent Client Protocol) server over stdio
+  serve     Keep sessions running in a background daemon that maki clients attach to
   prompt    Show the rendered system prompt or tool definitions
   migrate   Data migration utilities
   trust     Manage projects that may load automatic shared project configuration

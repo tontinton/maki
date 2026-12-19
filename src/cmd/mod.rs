@@ -1,5 +1,7 @@
 mod acp;
 mod migrate;
+#[cfg(unix)]
+mod serve;
 mod session;
 mod subcmd;
 mod tui;
@@ -8,16 +10,25 @@ use std::env;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
+#[cfg(not(unix))]
+use color_eyre::eyre::bail;
 
 use maki_storage::StateDir;
 
+use self::session::LiveSessions;
 use crate::bootstrap::{self, report_warnings, subcommand_stack};
-use crate::cli::{AuthAction, Cli, Command, McpAction, MigrateAction, SessionAction, TrustAction};
+use crate::cli::{
+    AuthAction, Cli, Command, McpAction, MigrateAction, ServeAction, SessionAction, TrustAction,
+};
 use crate::project_trust;
 use crate::update;
 
 const CWD_GONE_MSG: &str =
     "the current directory no longer exists. cd somewhere else and try again";
+#[cfg(not(unix))]
+const SERVE_UNIX_ONLY: &str = "maki serve runs on unix only";
+#[cfg(unix)]
+const DAEMON_UNREACHABLE: &str = "warning: cannot ask maki serve which sessions it runs";
 
 pub async fn dispatch(mut cli: Cli) -> Result<()> {
     env::current_dir().context(CWD_GONE_MSG)?;
@@ -63,7 +74,10 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Session { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
-                SessionAction::List { global, json } => session::list(global, json, &storage)?,
+                SessionAction::List { global, json } => {
+                    let live = live_sessions(&cli, global).await;
+                    session::list(global, json, &storage, &live)?
+                }
                 SessionAction::Delete { session_id, force } => {
                     session::delete(&session_id, force, &storage)?
                 }
@@ -88,11 +102,19 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Rollback) => {
             update::rollback().map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
         }
-        Some(Command::Acp { model, yolo }) => {
+        Some(Command::Acp {
+            model,
+            yolo,
+            login_site,
+            ask_trust,
+        }) => {
             // ACP reads its own `--model` and `--yolo`, never the top-level ones.
             cli.model = model;
             cli.yolo = yolo;
-            acp::run(cli).await?;
+            acp::run(cli, login_site.into(), ask_trust).await?;
+        }
+        Some(Command::Serve { action, foreground }) => {
+            serve(action, foreground, &cli).await?;
         }
         Some(Command::Migrate { action }) => match action {
             MigrateAction::Xdg => migrate::xdg()?,
@@ -131,4 +153,33 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn serve(action: Option<ServeAction>, foreground: bool, cli: &Cli) -> Result<()> {
+    serve::run(action, foreground, cli.no_jit).await
+}
+
+#[cfg(not(unix))]
+async fn serve(_action: Option<ServeAction>, _foreground: bool, _cli: &Cli) -> Result<()> {
+    bail!(SERVE_UNIX_ONLY)
+}
+
+/// What `maki serve` says of the sessions it runs, for `maki session list`.
+/// Empty when no daemon runs. One that cannot be reached safely is reported
+/// and left out, so the list still shows what is stored.
+#[cfg(unix)]
+async fn live_sessions(cli: &Cli, global: bool) -> LiveSessions {
+    match serve::live_sessions(cli.no_jit, global).await {
+        Ok(live) => live,
+        Err(e) => {
+            eprintln!("{DAEMON_UNREACHABLE}: {e:#}");
+            LiveSessions::default()
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn live_sessions(_cli: &Cli, _global: bool) -> LiveSessions {
+    LiveSessions::default()
 }

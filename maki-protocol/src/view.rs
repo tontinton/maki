@@ -215,13 +215,14 @@ impl SessionView {
         }
     }
 
+    /// An ask outside any run, like the folder's trust, leaves the session
+    /// idle: no run waits on it. `SessionSummary::needs_input` still flags it.
     pub fn state(&self) -> LiveState {
-        if !self.asks.is_empty() {
-            LiveState::RequiresAction
-        } else if self.root.runs.last().is_some_and(|run| run.ended.is_none()) {
-            LiveState::Running
-        } else {
-            LiveState::Idle
+        let running = self.root.runs.last().is_some_and(|run| run.ended.is_none());
+        match (running, self.asks.is_empty()) {
+            (true, false) => LiveState::RequiresAction,
+            (true, true) => LiveState::Running,
+            (false, _) => LiveState::Idle,
         }
     }
 
@@ -413,6 +414,7 @@ mod tests {
 
     use futures::executor::block_on;
     use futures::{FutureExt, StreamExt};
+    use serde_json::Value;
     use test_case::test_case;
 
     use super::*;
@@ -444,6 +446,8 @@ mod tests {
     const COMMAND_LINE: &str = "$ cargo test";
     const OUTPUT_LINE: &str = "running 3 tests";
     const STEERED_TEXT: &str = "and the docs too";
+    const ASK: &str = "a-1";
+    const PLUGIN: &str = "review";
 
     fn fold(events: &[Sequenced]) -> SessionView {
         let mut view = SessionView::default();
@@ -741,6 +745,33 @@ mod tests {
         for message in streamed {
             assert!(committed.contains(message), "{message} was never committed");
         }
+    }
+
+    /// Only a run can wait on an ask. A trust ask comes before any run, so it
+    /// keeps the session idle and a drain never waits for it.
+    #[test_case(false, LiveState::Idle ; "outside_a_run")]
+    #[test_case(true, LiveState::RequiresAction ; "while_a_run_waits")]
+    fn an_ask_requires_action_only_while_a_run_waits_on_it(running: bool, state: LiveState) {
+        let started = SessionEvent::RunStarted {
+            run: RunId(RUN.into()),
+            cause: RunCause::Prompt {
+                items: vec![QueueItemId(ITEM.into())],
+            },
+        };
+        let raised = SessionEvent::Ask {
+            id: AskId(ASK.into()),
+            ask: Ask::Plugin {
+                plugin: PLUGIN.into(),
+                payload: Value::Null,
+            },
+        };
+        let log: Vec<_> = running
+            .then_some(started)
+            .into_iter()
+            .chain([raised])
+            .map(|event| at(None, event))
+            .collect();
+        assert_eq!(fold(&log).state(), state);
     }
 
     #[test_case(Fixture::BackgroundWake, woke_from_background ; "background_wake")]

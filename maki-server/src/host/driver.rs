@@ -39,9 +39,9 @@ use super::acks::{Acks, digest};
 use super::log::{EventLog, Gone};
 use super::ui::{PluginLists, PluginUi};
 use super::{
-    HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript,
-    agent_mode, chat_options, ended, internal, mint, not_subscribed, parse_thinking, rejected,
-    unknown, unsupported, with_plan_file,
+    HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
+    TrustGate, agent_mode, chat_options, ended, internal, mint, not_subscribed, parse_thinking,
+    rejected, unknown, unsupported, with_plan_file,
 };
 use crate::asks::{AskKind, AskRouter, Audience, RaisedQuestion, Waiter, answers, file_context};
 use crate::lua::LuaHost;
@@ -49,6 +49,7 @@ use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
 use crate::services::commands::{Attached, Queued, SessionCommands};
+use crate::services::trust::FolderAnswer;
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
 const ITEM_TAKEN: &str = "the run in flight already took the item";
@@ -63,6 +64,8 @@ const BTW_NOT_RUNNING: &str = "no side question of the session runs under this i
 const BTW_CANCELLED: &str = "the side question was cancelled";
 const BTW_RUNNING: &str = "a side question of the session already runs under this id";
 const NEVER_CONNECTED: &str = "the session ended before it connected to its model";
+const BTW_HELD_FOR_TRUST: &str =
+    "the session calls no model until its folder's trust is settled in this process";
 
 /// What a driver starts from, besides its runtime.
 pub(super) struct Opening {
@@ -89,6 +92,8 @@ pub(super) struct Opening {
     pub(super) carried: Option<Carried>,
     /// Trust is fixed for the frame (decision 10), so this is too.
     pub(super) project_answers: ProjectAnswers,
+    /// Raised before the session takes any input.
+    pub(super) trust: Option<TrustGate>,
     pub(super) settings: HostSettings,
     /// Hears of asks nobody attends.
     pub(super) lua: Option<LuaHost>,
@@ -211,6 +216,8 @@ pub(super) struct Driver {
     storage: StateDir,
     project_answers: ProjectAnswers,
     router: AskRouter,
+    /// How the folder's trust ask ended, in this session or another.
+    trust_settled: Option<watch::Receiver<FolderAnswer>>,
     raised: UnboundedReceiver<RaisedQuestion>,
     requests: UnboundedReceiver<Request>,
     requests_ended: bool,
@@ -300,6 +307,7 @@ impl Driver {
             context_cap,
             carried,
             project_answers,
+            trust,
             settings,
             lua,
             plugin_ui,
@@ -397,6 +405,7 @@ impl Driver {
             btws: Btws::default(),
             storage,
             project_answers,
+            trust_settled: trust.as_ref().map(|gate| gate.settled.clone()),
             raised,
             requests,
             requests_ended: false,
@@ -411,6 +420,11 @@ impl Driver {
             closers: Vec::new(),
         };
         driver.publish_plugin_lists();
+        if let Some(TrustAsk { ask, apply }) = trust.and_then(|gate| gate.ask)
+            && let Some(admitted) = driver.admit(AskKind::Trust, Waiter::Trust(apply))
+        {
+            driver.raise(ask, None, None, admitted);
+        }
         driver
     }
 
@@ -450,6 +464,11 @@ impl Driver {
                         self.stop(SessionEndReason::Shutdown, EndReason::Shutdown);
                     }
                 },
+                () = answered_elsewhere(self.trust_settled.as_mut()), if self.router.awaits_trust() => {
+                    let withdrawn = self.router.withdraw_trust();
+                    self.publish_withdrawn(withdrawn);
+                    self.dispatch();
+                }
                 () = until(deadline) => self.on_deadline(),
                 () = self.projection.changed() => {
                     let projected = self.projection.sample();
@@ -825,6 +844,16 @@ impl Driver {
             .filter(|record| record.ended.is_none())
     }
 
+    /// While the folder's trust ask waits, and for good once its answer
+    /// moved the folder off the trust this process keeps (decision 10).
+    fn held_for_trust(&self) -> bool {
+        self.router.awaits_trust()
+            || self
+                .trust_settled
+                .as_ref()
+                .is_some_and(|settled| *settled.borrow() == FolderAnswer::Moved)
+    }
+
     /// Hands the oldest queued item to the agent once it answered every
     /// input before, so a run's cause names exactly the items it runs. The
     /// prompts behind it that would share its run go with it, so a burst
@@ -832,6 +861,7 @@ impl Driver {
     /// that cannot run any more leaves the queue, and the next one goes.
     fn dispatch(&mut self) {
         while self.runtime().is_some_and(SessionRuntime::idle)
+            && !self.held_for_trust()
             && self.dispatched.is_none()
             && !self.root_running()
             && !self.log.view.queue.is_empty()
@@ -1157,6 +1187,7 @@ impl Driver {
             };
             self.log.publish(origin, None, resolved);
         }
+        self.dispatch();
     }
 
     /// The sender's own subscription attends as `attendance` and `asks` say
@@ -1293,6 +1324,7 @@ impl Driver {
                     resolver: AskResolver::Answered,
                 };
                 self.log.publish(origin, Some(by.clone()), resolved);
+                self.dispatch();
                 Ok(CommandAck::Accepted)
             }
             Command::Config { change } => self.configure(change, model, by),
@@ -1659,6 +1691,10 @@ impl Driver {
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
+        // It calls the model on the folder's stack, as a run would.
+        if self.held_for_trust() {
+            return Err(rejected(RejectCode::InvalidValue, BTW_HELD_FOR_TRUST));
+        }
         // Taking the id over would leave the running one unstoppable.
         if self.btws.running.contains_key(&id) {
             return Err(rejected(RejectCode::InvalidValue, BTW_RUNNING));
@@ -1926,6 +1962,21 @@ async fn until(deadline: Option<time::Instant>) {
     match deadline {
         Some(deadline) => sleep_until(deadline).await,
         None => pending().await,
+    }
+}
+
+/// Resolves once a session of the folder got its answer. A closed channel
+/// never fires: the process that would answer is gone.
+async fn answered_elsewhere(settled: Option<&mut watch::Receiver<FolderAnswer>>) {
+    let Some(settled) = settled else {
+        return pending().await;
+    };
+    if settled
+        .wait_for(|answer| *answer != FolderAnswer::Awaited)
+        .await
+        .is_err()
+    {
+        pending::<()>().await;
     }
 }
 

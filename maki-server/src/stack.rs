@@ -1,6 +1,7 @@
 //! The [`SessionFactory`] a process opens its own sessions with: `-p`, the
 //! SDK and ACP alike.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,10 +16,10 @@ use maki_providers::Timeouts;
 use maki_providers::model::Model;
 use maki_storage::StateDir;
 
-use crate::host::{SessionFactory, SetupRequest};
+use crate::host::{SessionFactory, SetupRequest, TrustGate};
 use crate::services::login::{Logins, OAuthLogins};
 use crate::services::mcp::{self, McpStartup};
-use crate::services::trust;
+use crate::services::trust::{self, AskTrust};
 
 /// The process's plugins, `init.lua` and model, under each session folder's
 /// own trust, permissions and MCP servers. A `-p` session's folder is the
@@ -42,6 +43,11 @@ pub struct StackFactory {
     /// Folders the global `init.lua` answered for in advance. Nothing asks
     /// here, so this is the only yes a folder with no stored decision gets.
     pub trust_policy: Arc<TrustConfig>,
+    /// `Some` has each session in a folder nobody answered for ask its
+    /// client whether to trust it, unless `trust.prompt` is off. Only a
+    /// daemon's worker asks: its client sits in front of a card, and the
+    /// daemon restarts it once the answer changed the folder's trust.
+    pub ask_trust: Option<AskTrust>,
     pub mcp: McpStartup,
     /// Stops every session, beside each one's own close.
     pub stop: CancelToken,
@@ -86,5 +92,18 @@ impl SessionFactory for StackFactory {
 
     fn logins(&self) -> Option<Arc<dyn Logins>> {
         Some(Arc::new(OAuthLogins::new(self.storage.clone())))
+    }
+
+    fn trust_gate(&self, cwd: &Path) -> Option<TrustGate> {
+        let asking = self
+            .ask_trust
+            .as_ref()
+            .filter(|_| self.trust_policy.prompt)?;
+        Some(trust::trust_gate(
+            cwd,
+            &self.storage,
+            self.trust_mode,
+            asking,
+        ))
     }
 }
