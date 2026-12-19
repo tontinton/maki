@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use maki_agent::SpanStyle;
 use maki_agent::UiWaker;
 use maki_agent::tools::compact_duration;
+use maki_agent::types::InlineStyle;
 use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_storage::id::{MakiId, MakiIdParseError};
@@ -54,6 +56,7 @@ const INPUT_DECORATE: &str = "input_decorate";
 const INPUT_SUBMIT: &str = "input_submit";
 const OPEN_WIN: &str = "open_win";
 const SET_STATUS_HINT: &str = "set_status_hint";
+const SET_THEME_STYLE: &str = "set_theme_style";
 const SESSION_OPT: &str = "session";
 const SINGLE_EDIT_KEYS: [&str; 3] = ["start", "stop", "text"];
 const NOT_A_LIST_ERR: &str = "is a list of tables, so wrap a single one in {}";
@@ -338,6 +341,27 @@ fn theme_color(lua: &Lua, name: String) -> LuaResult<mlua::Value> {
     Ok(mlua::Value::String(
         lua.create_string(segment_color_to_lua(color))?,
     ))
+}
+
+/// The running theme's `[palette]`: the names a theme file defines and the
+/// colours they stand for. A picker can offer the user's own colours first
+/// instead of a fixed list.
+///
+/// @return (table) Name to colour. Each value is the raw string the theme file
+///   spells, unresolved: "#rrggbb", an ANSI name or index, "default", or
+///   another palette key. Empty when the theme has no `[palette]`.
+/// @example
+/// for name, color in pairs(maki.ui.get_theme_palette()) do
+///   print(name, color)
+/// end
+#[lua_fn]
+fn get_theme_palette(lua: &Lua) -> LuaResult<mlua::Table> {
+    let palette = maki_highlight::ui_palette();
+    let tbl = lua.create_table_with_capacity(0, palette.len())?;
+    for (name, color) in palette.iter() {
+        tbl.raw_set(name.as_str(), color.as_str())?;
+    }
+    Ok(tbl)
 }
 
 /// Looks up a named style from the current theme. The names are the ones a span
@@ -1483,6 +1507,29 @@ pub(crate) const set_status_hint__doc: FnDoc = FnDoc {
     example: "maki.ui.set_status_hint({ {\"q\", \"quit\"}, {\"j\", \"down\"} })\n-- later, clear them:\nmaki.ui.set_status_hint(nil)\n\n-- Only in the tab of the session that is running a turn:\nmaki.api.create_autocmd(\"TurnStart\", {\n  callback = function(ev)\n    maki.ui.set_status_hint({ {\"Esc\", \"cancel\"} }, { session = ev.data.session_id })\n  end,\n})\nmaki.api.create_autocmd(\"TurnEnd\", {\n  callback = function(ev)\n    maki.ui.set_status_hint(nil, { session = ev.data.session_id })\n  end,\n})",
 };
 
+#[allow(non_upper_case_globals)]
+pub(crate) const set_theme_style__doc: FnDoc = FnDoc {
+    name: "set_theme_style",
+    args: "{name}, {style}",
+    desc: "Repaints one theme style, such as `\"separator\"` or `\"panel_border\"`, and keeps it painted across a theme switch. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `\"background\"`, is logged and ignored. Each call repaints the transcript, so do not call it for every frame.",
+    params: &[
+        ParamDoc {
+            name: "{name}",
+            ty: "string",
+            desc: "The `[ui]` key to paint, e.g. `\"separator\"` for the rule under the transcript and around the input box. A name the theme does not paint changes nothing.",
+        },
+        ParamDoc {
+            name: "{style}",
+            ty: "string|table|nil",
+            desc: "A theme style name like `\"error\"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.",
+        },
+    ],
+    returns: "",
+    guard: None,
+    value: false,
+    example: "maki.ui.set_theme_style(\"separator\", { fg = \"#ff79c6\" })\n-- back to the theme:\nmaki.ui.set_theme_style(\"separator\", nil)",
+};
+
 lua_table! {
     /// Functions for building interactive UI. Create buffers to hold
     /// content, open floating or split windows to display them, highlight
@@ -1502,7 +1549,7 @@ lua_table! {
     ///   Plugin actions still run.
     /// - `open_editor` returns -1.
     /// - `flash` writes to the log.
-    /// - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
+    /// - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape`, `set_theme_style` and `input_rules` have no effect.
     ///   `input_rules` still throws on a bad rule, so a plugin's tests catch it.
     ///
     /// ### Chat input
@@ -1653,12 +1700,25 @@ lua_table! {
     /// draft across chat switches, go away when the plugin unloads, and are
     /// not saved.
     extend "maki.ui" => pub(crate) fn add_ui_fns(), DOCS [
-        buf, theme_color, theme_style, highlight, markdown, humantime, terminal_size,
+        buf, theme_color, theme_style, get_theme_palette, highlight, markdown, humantime, terminal_size,
         display_width, truncate_text,
         manual set_mode, manual set_cursor_shape, manual flash, manual action, manual open_editor, manual open_win, manual set_status_hint,
-        manual set_window_title, manual input, manual input_rules, manual input_decorate,
+        manual set_theme_style, manual set_window_title, manual input, manual input_rules, manual input_decorate,
         manual input_edit, manual input_submit, manual chat_item, manual status_segment,
     ]
+}
+
+/// `nil`, `maki.NIL` and an empty table all clear the override. Anything else
+/// is a style the theme can paint.
+fn parse_theme_style(style: &mlua::Value) -> LuaResult<Option<SpanStyle>> {
+    if matches!(style, mlua::Value::Nil) || style.is_null() {
+        return Ok(None);
+    }
+    let parsed = crate::api::ui::buf::parse_style(style)?;
+    match parsed {
+        SpanStyle::Inline(inline) if inline == InlineStyle::default() => Ok(None),
+        other => Ok(Some(other)),
+    }
 }
 
 pub(crate) fn create_ui_table(
@@ -1696,6 +1756,25 @@ pub(crate) fn create_ui_table(
     input_decorate__register(&t, lua, ui_action_tx.clone(), Arc::clone(&plugin))?;
     input_rules__register(&t, lua, Arc::clone(&plugin))?;
     input_submit__register(&t, lua, ui_action_tx.clone(), reach)?;
+
+    let p = Arc::clone(&plugin);
+    let tx = ui_action_tx.clone();
+    t.set(
+        SET_THEME_STYLE,
+        lua.create_function(move |_lua, (name, style): (String, mlua::Value)| {
+            let style = parse_theme_style(&style)?;
+            let _ = ui_send(
+                tx.as_ref(),
+                UiAction::SetThemeStyle {
+                    plugin: Arc::clone(&p),
+                    name,
+                    style,
+                },
+            );
+            Ok(())
+        })?,
+    )?;
+
     open_win__register(&t, lua, ui_action_tx, Arc::clone(&plugin))?;
 
     let p = Arc::clone(&plugin);
@@ -1909,6 +1988,46 @@ mod tests {
 
     const MISSING_KEY: &str = "missing";
     const ORANGE_HEX: &str = "#ff8000";
+
+    #[test]
+    fn nil_and_maki_nil_clear_a_theme_style() {
+        assert!(parse_theme_style(&mlua::Value::Nil).unwrap().is_none());
+        assert!(parse_theme_style(&mlua::Value::NULL).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_empty_theme_style_table_clears() {
+        let lua = Lua::new();
+        let table = lua.create_table().unwrap();
+        assert!(
+            parse_theme_style(&mlua::Value::Table(table))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_filled_theme_style_table_is_kept() {
+        let lua = Lua::new();
+        let table = lua.create_table().unwrap();
+        table.raw_set("fg", "#ff0000").unwrap();
+        assert!(
+            parse_theme_style(&mlua::Value::Table(table))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn get_theme_palette_returns_the_published_map() {
+        maki_highlight::set_ui_palette(std::collections::HashMap::from([(
+            "cyan".into(),
+            "6".into(),
+        )]));
+        let lua = Lua::new();
+        let table = get_theme_palette(&lua).unwrap();
+        assert_eq!(table.get::<String>("cyan").unwrap(), "6");
+    }
 
     fn footer_entry(lua: &Lua, key: &str, label: &str) -> Table {
         let t = lua.create_table().unwrap();
