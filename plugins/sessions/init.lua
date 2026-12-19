@@ -570,10 +570,9 @@ maki.api.create_autocmd("SessionStatusChanged", {
 maki.api.register_command({
   name = "/sessions",
   description = "Browse and switch sessions",
+  key = "<C-p>",
   handler = open,
 })
-
-maki.keymap.set({ "n", "i" }, "<C-p>", open, { desc = "Browse sessions" })
 
 maki.api.register_command({
   name = "/rename",
