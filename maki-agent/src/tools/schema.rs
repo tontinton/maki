@@ -979,6 +979,80 @@ fn sanitize_object_schema(map: &mut serde_json::Map<String, Value>) {
     }
 }
 
+/// The one JSON type every literal of an `enum` (or the `const` value) can
+/// have, or `None` when they disagree or are not primitives.
+fn literal_type(map: &serde_json::Map<String, Value>) -> Option<&'static str> {
+    let values = match map.get("enum") {
+        Some(Value::Array(values)) if !values.is_empty() => values.as_slice(),
+        _ => std::slice::from_ref(map.get("const")?),
+    };
+    let mut inferred: Option<&'static str> = None;
+    for value in values {
+        let kind = match value {
+            Value::String(_) => "string",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            Value::Number(_) => "number",
+            _ => return None,
+        };
+        match inferred {
+            Some(prev) if prev != kind => {
+                let numeric = (prev == "integer" && kind == "number")
+                    || (prev == "number" && kind == "integer");
+                if !numeric {
+                    return None;
+                }
+                inferred = Some("number");
+            }
+            Some(_) => {}
+            None => inferred = Some(kind),
+        }
+    }
+    inferred
+}
+
+/// Fill in literal types throughout a union branch without applying the
+/// object cleanup: branches declare `required` for properties of the whole
+/// value, which the cleanup would filter out and collapse the branches.
+fn infer_literal_types(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            if map.get("type").is_none() {
+                if let Some(inferred) = literal_type(map) {
+                    map.insert("type".to_string(), json!(inferred));
+                }
+            }
+            if let Some(props) = map.get_mut("properties").and_then(Value::as_object_mut) {
+                for prop in props.values_mut() {
+                    infer_literal_types(prop);
+                }
+            }
+            if let Some(items) = map.get_mut("items") {
+                infer_literal_types(items);
+            }
+            if let Some(additional) = map.get_mut("additionalProperties") {
+                infer_literal_types(additional);
+            }
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if let Some(branches) = map.get_mut(key).and_then(Value::as_array_mut) {
+                    for branch in branches {
+                        infer_literal_types(branch);
+                    }
+                }
+            }
+            if let Some(not) = map.get_mut("not") {
+                infer_literal_types(not);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                infer_literal_types(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn sanitize_property_schema(schema: &mut Value) {
     match schema {
         Value::Object(map) => {
@@ -992,10 +1066,26 @@ fn sanitize_property_schema(schema: &mut Value) {
                     map.insert("type".to_string(), json!("array"));
                 }
                 sanitize_array_schema(map);
+            } else if type_str.is_none() {
+                // Gemini rejects a property schema without `type`. Some MCP
+                // servers emit a bare `{"enum": [...]}` (utoipa-derived
+                // enums), which OpenAI tolerates, so infer a type the literal
+                // values can only mean. A mixed enum stays typeless rather
+                // than guessing wrong.
+                if let Some(inferred) = literal_type(map) {
+                    map.insert("type".to_string(), json!(inferred));
+                }
             }
-            // Anything else (primitives, enums, type unions, anyOf/$ref, ...)
-            // is left untouched: OpenAI is called with strict:false, so
-            // unusual schemas pass and guessing only corrupts them.
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if let Some(branches) = map.get_mut(key).and_then(Value::as_array_mut) {
+                    for branch in branches {
+                        infer_literal_types(branch);
+                    }
+                }
+            }
+            // Anything else (type unions, $ref, ...) is left untouched:
+            // OpenAI is called with strict:false, so unusual schemas pass and
+            // guessing only corrupts them.
         }
         Value::Array(arr) => {
             for item in arr {
@@ -1788,12 +1878,88 @@ mod tests {
         assert_eq!(result, input);
     }
 
+    #[test_case(json!({"enum": ["wire_to_labels", "labels_to_wire"]}), json!({"type": "string", "enum": ["wire_to_labels", "labels_to_wire"]}) ; "string_enum")]
+    #[test_case(json!({"enum": [1, 2, 3]}), json!({"type": "integer", "enum": [1, 2, 3]}) ; "integer_enum")]
+    #[test_case(json!({"enum": [true, false]}), json!({"type": "boolean", "enum": [true, false]}) ; "boolean_enum")]
+    #[test_case(json!({"const": "fast"}), json!({"type": "string", "const": "fast"}) ; "string_const")]
+    fn sanitize_infers_type_for_typeless_literals(input: Value, expected: Value) {
+        let nested = json!({"type": "object", "properties": { ANY_PROP: input }});
+        let result = sanitize_tool_input_schema(nested);
+        assert_eq!(result["properties"][ANY_PROP], expected);
+    }
+
+    #[test]
+    fn sanitize_infers_type_inside_combinators() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "mode": {"anyOf": [{"enum": ["fast", "slow"]}, {"type": "boolean"}]}
+            }
+        });
+        let result = sanitize_tool_input_schema(input);
+        assert_eq!(
+            result["properties"]["mode"]["anyOf"],
+            json!([{"type": "string", "enum": ["fast", "slow"]}, {"type": "boolean"}])
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_oneof_branch_required_lists() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "oneOf": [
+                        {"type": "object", "required": ["path"]},
+                        {"type": "object", "required": ["url"]}
+                    ]
+                }
+            }
+        });
+        let result = sanitize_tool_input_schema(input.clone());
+        assert_eq!(result, input);
+    }
+
+    #[test]
+    fn sanitize_keeps_allof_extension_fields() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "allOf": [
+                        {"type": "object", "properties": {"base": {"type": "string"}}, "required": ["base"]},
+                        {"type": "object", "properties": {"extra": {"enum": ["a", "b"]}}}
+                    ]
+                }
+            }
+        });
+        let result = sanitize_tool_input_schema(input.clone());
+        assert_eq!(
+            result["properties"]["config"]["allOf"][1]["properties"]["extra"],
+            json!({"type": "string", "enum": ["a", "b"]})
+        );
+        assert_eq!(
+            result["properties"]["config"]["allOf"][0],
+            input["properties"]["config"]["allOf"][0]
+        );
+    }
+
+    #[test]
+    fn sanitize_leaves_mixed_enum_typeless() {
+        let input = json!({
+            "type": "object",
+            "properties": {"mode": {"enum": ["fast", 1]}}
+        });
+        let result = sanitize_tool_input_schema(input.clone());
+        assert_eq!(result, input);
+    }
+
     #[test]
     fn sanitize_leaves_nested_unrecognized_untouched() {
         let input = json!({
             "type": "object",
             "properties": {
-                "mode": {"enum": [1, 2, 3]},
+                "mode": {"enum": ["fast", 1]},
                 "name": {"type": ["string", "null"]},
                 "tags": {"items": {"type": "string"}}
             }
