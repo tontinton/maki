@@ -97,6 +97,13 @@ pub enum UiRequest {
     Cancel {
         call: UiCallId,
     },
+    /// The binding a `UiEvent::Keybind` named is done with `ticket`, and
+    /// every request its work made came before this. The client lets go of
+    /// the keys it held back since. Only the client that sent the ticket
+    /// gets it.
+    KeybindDone {
+        ticket: u64,
+    },
     #[serde(skip)]
     Unknown(Value),
 }
@@ -128,9 +135,9 @@ pub enum UiEvent {
         text: String,
     },
     /// The client matched `keymap`, an id from `SessionEvent::Keymaps`,
-    /// against a key. The host answers with the
-    /// binding's work, then lets the client go on with the keys typed after
-    /// `ticket`.
+    /// against a key, and holds the keys typed after it. The host answers
+    /// with the binding's work, then `UiRequest::KeybindDone` with the same
+    /// `ticket`, always, so the client never holds them for good.
     Keybind {
         ticket: u64,
         keymap: u64,
@@ -152,6 +159,9 @@ pub enum UiEvent {
 
 impl UiRequest {
     /// The question this request asks, which a client answers or refuses.
+    /// `None` for `Unknown`, and calls have no deadline, so a new call kind
+    /// needs its own `UiSupport` flag, `false` by default, or an older client
+    /// leaves its caller waiting for good (decision 23).
     pub fn call(&self) -> Option<UiCallId> {
         match self {
             Self::OpenEditor { call, .. } | Self::SaveView { call } => Some(*call),
@@ -172,7 +182,8 @@ pub struct UiSupport {
 
 impl UiSupport {
     /// Whether a subscriber with this support gets `request`. A flash or a
-    /// title needs nothing, since any client may show or skip it.
+    /// title needs nothing, since any client may show or skip it. Nor does
+    /// `KeybindDone`, which only goes to a client that sent a `Keybind`.
     pub fn renders(&self, request: &UiRequest) -> bool {
         match request {
             UiRequest::FloatOpen { .. }
@@ -185,7 +196,10 @@ impl UiSupport {
             | UiRequest::SaveView { .. }
             | UiRequest::RestoreView { .. }
             | UiRequest::Cancel { .. } => self.calls,
-            UiRequest::Flash { .. } | UiRequest::SetTitle { .. } | UiRequest::Unknown(_) => true,
+            UiRequest::Flash { .. }
+            | UiRequest::SetTitle { .. }
+            | UiRequest::KeybindDone { .. }
+            | UiRequest::Unknown(_) => true,
         }
     }
 }

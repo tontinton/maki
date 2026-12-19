@@ -18,7 +18,7 @@ use std::vec;
 
 use futures::Stream;
 use maki_protocol::{
-    Ask, AttachedClient, ContextFill, EndReason, LogEpoch, Origin, ResumePoint, Seq, Sequenced,
+    AttachedClient, ContextFill, EndReason, LogEpoch, Origin, ResumePoint, Seq, Sequenced,
     SessionEvent, SessionTotals, SessionView, Subscriber, Subscription, SubscriptionId, ThreadView,
     ToolBodyPatch, UiRequest,
 };
@@ -525,12 +525,8 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
         }
     }
     for pending in &view.asks {
-        let origin = match &pending.ask {
-            Ask::Permission(permission) => permission.origin.as_ref(),
-            _ => None,
-        };
         prefix.push(
-            origin,
+            pending.origin.as_ref(),
             SessionEvent::Ask {
                 id: pending.id.clone(),
                 ask: pending.ask.clone(),
@@ -602,7 +598,7 @@ impl Prefix {
                     SessionEvent::RunEnded {
                         run: record.run.clone(),
                         outcome: end.outcome.clone(),
-                        totals: end.totals.clone(),
+                        spent: end.spent.clone(),
                     },
                 );
             }

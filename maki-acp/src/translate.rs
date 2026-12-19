@@ -1168,7 +1168,6 @@ mod tests {
             raw_input,
             scopes: Vec::new(),
             reason: None,
-            origin: None,
             file_context: file,
             project_answers: ProjectAnswers::Saved,
         };

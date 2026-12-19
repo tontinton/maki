@@ -23,9 +23,9 @@ use tokio::task::unconstrained;
 use tracing::{debug, warn};
 
 use super::{
-    CLOSE, DELETE, DETACH, DROP, Detach, END, EVENT, Event, INFO, LIST, LOGIN, LOGIN_DONE,
-    LOGIN_PASTE, LOGOUT, Login, LoginId, Logout, OPEN, Paste, SEND, SUBSCRIBE, SendParams, Session,
-    StreamTag, Subscribe, Subscribed, Tagged, initialize, rpc_error,
+    CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, LOGIN, LOGIN_DONE,
+    LOGIN_PASTE, LOGOUT, Listed, Login, LoginId, Logout, OPEN, Paste, SEND, SUBSCRIBE, SendParams,
+    Session, StreamTag, Subscribe, Subscribed, Tagged, initialized, rpc_error,
 };
 use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
@@ -169,7 +169,10 @@ struct Open {
 impl Handler for Native {
     fn request(&self, request: Request) -> Option<Request> {
         match request.method.as_str() {
-            INITIALIZE => request.respond(Ok(initialize())),
+            INITIALIZE => {
+                let answer = initialized(&request.params);
+                request.respond(Ok(answer));
+            }
             INFO => request.respond(encode(self.host.info())),
             SEND => self.send(request),
             SUBSCRIBE => self.subscribe(request),
@@ -347,7 +350,7 @@ impl Native {
             if let Some(ended) = ended {
                 let _ = writes.send(Write::Answer {
                     responder,
-                    answer: answer(ended),
+                    answer: answer(ended.map(|()| Done {})),
                     drain: Drain::Nothing,
                 });
             }
@@ -466,10 +469,14 @@ async fn serve(
 ) -> Result<(Value, Drain), RpcError> {
     match method {
         OPEN => Ok((answer(host.open(parse(params)?).await)?, Drain::Nothing)),
-        LIST => Ok((answer(host.list(parse(params)?).await)?, Drain::Nothing)),
+        LIST => {
+            let listed = host.list(parse(params)?).await;
+            let listed = listed.map(|sessions| Listed { sessions });
+            Ok((answer(listed)?, Drain::Nothing))
+        }
         DETACH => {
             let Detach { subscription } = parse(params)?;
-            let detached = answer(host.detach(&subscription).await)?;
+            let detached = answer(host.detach(&subscription).await.map(|()| Done {}))?;
             Ok((detached, Drain::Subscription(subscription)))
         }
         CLOSE => {
@@ -479,12 +486,13 @@ async fn serve(
         }
         DELETE => {
             let Session { session } = parse(params)?;
-            let deleted = answer(host.delete(session.clone()).await)?;
+            let deleted = answer(host.delete(session.clone()).await.map(|()| Done {}))?;
             Ok((deleted, Drain::Session(session)))
         }
         LOGOUT => {
             let Logout { provider } = parse(params)?;
-            Ok((answer(host.logout(&provider).await)?, Drain::Nothing))
+            let logged_out = host.logout(&provider).await.map(|()| Done {});
+            Ok((answer(logged_out)?, Drain::Nothing))
         }
         _ => Err(RpcError::new(METHOD_NOT_FOUND, method)),
     }

@@ -33,8 +33,8 @@ pub struct SessionView {
     /// it lands in the root transcript.
     pub children: BTreeMap<SessionId, ThreadView>,
     pub subagents: BTreeMap<SessionId, Subagent>,
-    /// The whole tree's, oldest first: one router answers them all, and a
-    /// permission names its subagent in `PermissionAsk::origin`.
+    /// The whole tree's, oldest first: one router answers them all, and each
+    /// names the subagent that asked in `PendingAsk::origin`.
     pub asks: Vec<PendingAsk>,
     pub context: Option<ContextFill>,
     pub queue: Vec<QueueItem>,
@@ -124,13 +124,15 @@ pub struct RunRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunEnd {
     pub outcome: RunOutcome,
-    pub totals: SessionTotals,
+    pub spent: SessionTotals,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAsk {
     pub id: AskId,
     pub ask: Ask,
+    /// The `origin` of its `Ask` event, `None` for the root's.
+    pub origin: Option<Origin>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +162,7 @@ impl SessionView {
             SessionEvent::Ask { id, ask } => self.asks.push(PendingAsk {
                 id: id.clone(),
                 ask: ask.clone(),
+                origin: sequenced.origin.clone(),
             }),
             SessionEvent::AskResolved { id, .. } => self.asks.retain(|pending| pending.id != *id),
             SessionEvent::Subagent {
@@ -297,14 +300,14 @@ impl ThreadView {
             SessionEvent::RunEnded {
                 run,
                 outcome,
-                totals,
+                spent,
             } => {
                 self.streaming.clear();
                 self.fail_open_calls();
                 if let Some(record) = self.runs.iter_mut().rev().find(|record| record.run == *run) {
                     record.ended = Some(RunEnd {
                         outcome: outcome.clone(),
-                        totals: totals.clone(),
+                        spent: spent.clone(),
                     });
                 }
             }
@@ -512,7 +515,7 @@ mod tests {
                 reason: DoneReason::Cancelled,
                 num_turns: 0,
             },
-            totals: SessionTotals::default(),
+            spent: SessionTotals::default(),
         }
     }
 

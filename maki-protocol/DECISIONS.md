@@ -128,6 +128,11 @@ answering policies.
   `Attend`, nor leaves its own run waiting on a permission it now allows. A
   reconnecting client sends its current attendance, so `RemoteHost` (WP11) remembers
   the last `Attend` it sent.
+- `Attendance` stays a unit enum (decision 19). A mode that allows only some tools
+  unasked, like an SDK `allowedTools`, is a sibling field `auto_allow_tools: Vec<String>`
+  (tool keys spelled as in config, empty by default) on `Subscriber` and
+  `Command::Attend`, never data on `AutoAllow`. It changes what `Attend` means, so it
+  comes with its own feature key (decision 22).
 
 ## 6. Tool set frozen per frame
 
@@ -270,13 +275,17 @@ Mutable host state kept beside the log drifts from what clients see.
   state instead.
 - No event restates what others imply. Running or idle follows from `RunStarted` and
   `RunEnded`, waiting on a person from `Ask` and `AskResolved`, the stop reason from
-  `RunOutcome`. There is no `State` event.
+  `RunOutcome`. There is no `State` event. Nor does an event restate its envelope: the
+  subagent an ask is from is the `Sequenced::origin` it came in, which the fold keeps
+  as `PendingAsk::origin`, and who answered is `Sequenced::by`.
 - `Usage` carries the turn's spend, its provider stop reason, and the cumulative
   `SessionTotals` of the session its origin names. The root's totals include every
   descendant's, summed by the host, and start from what a stored session spent. A fold
   keeps the last value per session and never adds. `SessionEnded` carries the final ones.
 - A stored session's spend shows from its first event. At open the host publishes a
   `Usage` whose turn spent nothing and whose totals carry it, so the prefix has it too.
+  `RunEnded::spent` is what that run spent, itself and what it spawned, never a
+  running total.
   It is priced at the model the session recorded, never the current one. The open does
   not wait on the catalog: a recorded model other than the current one is priced in the
   background, and a later `Usage` adds the cost. If no provider serves that model any
@@ -480,6 +489,11 @@ later run, which the agent's input-id watermark does today.
   landing it, it drops `Removed` instead of queueing again. Named by a remove and a
   cancel, it drops once, for the first. What was taken and named stays host-only
   (decision 11).
+- `QueueMove` names the item to go before, `None` for the end, never an index: an
+  index lands wrong once another client changed the queue in flight. Both items must
+  be queued in the same session, or it is refused with `ItemNotQueued`, as an unknown
+  item is. The run may have taken the one named `before`, since that still sits in the
+  queue until it lands.
 - Compactions never steer. Prompts that queue up behind a run without steering it go
   out together as one run, as the TUI batched them.
 - Every prompt commits its user message under its item, the one that drives a run and
@@ -521,6 +535,9 @@ anchored next to a message, so the codec maps `cursorId` and `anchor` one to one
   - The id is stored with the message, in `Message.message_id`. The agent's history
     names each message it adds, but only when a host hears its changes. The projection
     takes the id from the message and mints one only when none came.
+  - `CommittedMessage::id` is the authoritative one, and `message.message_id` always
+    equals it. Readers use `id`. `Message` serde is public API with its own rule, so it
+    is not changed to drop the copy.
   - A prompt's message is named by its queue item, so `QueueItemId == MessageId` and a
     client finds its prompt by the key it sent (`SessionInput::Keyed`).
   - A reply is named when it starts streaming (`AgentEvent::ReplyStarted`), so its
@@ -612,8 +629,8 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
 
 ## 22. Capabilities and refusals
 
-**Decision.** `SessionInfo.host` is `HostInfo { version, features }`, a map of feature
-name to version that mirrors the ACP capability `_meta` entries
+**Decision.** `SessionInfo.host` is `HostInfo { version, features, logins, message_format }`.
+`features` is a map of feature name to version that mirrors the ACP capability `_meta` entries
 `"sh.maki/<feature>": version`. A command the host does not know, or whose feature it
 lacks, gets `ApiError::Unsupported { feature }`. A well-formed command the host refuses
 gets `ApiError::Rejected { code, message }` with an open `RejectCode`.
@@ -636,6 +653,15 @@ tell a lost answer race from a bad cursor without parsing text.
   `EndInput`, cancelling a run, an item or all, and answering.
 - `RejectCode` is a bare string enum and stays one (decision 19). Details go in
   `message`.
+- A run or session that fails says what a client can do about it in
+  `Failure::kind`, an open `FailureKind`: `auth` (a new login fixes it) or `other`.
+  A kind joins only once the agent tells it apart. ACP maps `auth` to
+  `auth_required` and anything else, `Unknown` included, to an internal error.
+- An older host ignores a command field it does not know, without error. So a new
+  field that changes what a command means (not one that only adds detail) comes with
+  its own feature key, and a client sends it only to a host that lists that key.
+- On the native wire a host that lacks a whole method answers `-32601`, which reads as
+  `Unsupported` with the method's name (`maki/list`) as `feature` (decision 26).
 
 ## 23. Plugin UI is data the host owns
 
@@ -687,11 +713,18 @@ host). Both are plain data, with no shared buffer, channel or callback.
     and sends `Cancel { call }` to that client, so a late answer is dropped.
   - There is no deadline, because `$EDITOR` can rightly hold a call for minutes. A
     client that detaches fails the calls it was asked (WP10).
+  - So a new call kind sits behind a new `UiSupport` flag that defaults to `false`.
+    `UiRequest::call()` is `None` for a kind this build cannot name, so an older client
+    would neither answer nor refuse it, and its caller would wait for good.
 - **Keymaps.** A buffer-scoped keymap names the `BufId`, one per buffer however many
   handles wrap it, and reaches every window showing that buffer. Float events name the
   `WinId`. A key a client matches in the `Keymaps` snapshot goes back as
   `Keybind { ticket, keymap }`, and the host resolves the id. A binding removed in
-  between takes the key and does nothing.
+  between takes the key and does nothing. The client holds the keys typed after a
+  ticket until `KeybindDone { ticket }`, which the host sends to it after all the
+  binding's own requests, as the in-process TUI waits for `UiAction::KeybindDone`.
+  Until the host runs remote keybinds (WP16 commit 2), it answers each with
+  `KeybindDone` at once, as for a removed binding.
 - **Routing.** The host tags each request with the client that caused it
   (`Lineage.client` in maki-lua), through a keystroke, a command or a reply. A
   client's `UiEvent` comes as `Command::Ui` on its subscription, which names it.
@@ -785,23 +818,24 @@ that already came.
 ## 26. The native wire
 
 **Decision.** A maki peer asks for the native wire with capability `_meta`
-`"sh.maki/session_api": 1` in an `initialize` shaped as v2's. A host that serves it
-answers with the same entry. From then on the connection carries one JSON-RPC method per
-`SessionApi` call, and its params and result are the `maki-protocol` types:
+`"sh.maki/session_api": <version>` in an `initialize` shaped as v2's. A host that serves
+it answers with the same entry, naming the lower of the version asked and its own. From
+then on the connection carries one JSON-RPC method per `SessionApi` call, and its params
+and result are the `maki-protocol` types:
 
 | Method | Params | Result |
 |---|---|---|
 | `maki/info` | `{}` | `HostInfo` |
 | `maki/open` | `OpenSession` | `SessionInfo` |
-| `maki/list` | `ListFilter` | `[SessionSummary]` |
+| `maki/list` | `ListFilter` | `{ sessions: [SessionSummary] }` |
 | `maki/send` | `{ subscription, key, command }` | `CommandAck` |
 | `maki/subscribe` | `{ stream, request: SubscribeRequest }` | `{ id, epoch }` |
-| `maki/detach` | `{ subscription }` | `null` |
+| `maki/detach` | `{ subscription }` | `{}` |
 | `maki/close` | `{ session }` | `SessionTotals` |
-| `maki/delete` | `{ session }` | `null` |
+| `maki/delete` | `{ session }` | `{}` |
 | `maki/login` | `LoginRequest` | `{ login, page: LoginPage? }` |
-| `maki/login/done` | `{ login }` | `null`, once the login ended |
-| `maki/logout` | `{ provider }` | `null` |
+| `maki/login/done` | `{ login }` | `{}`, once the login ended |
+| `maki/logout` | `{ provider }` | `{}` |
 
 The client also sends the notifications `maki/login/paste { login, text }` and
 `maki/drop { stream }`. The host sends `maki/event { stream, sequenced }` and
@@ -810,15 +844,29 @@ The client also sends the notifications `maki/login/paste { login, text }` and
 **Why.** Nothing is mapped, so nothing is lost, and a type added to the protocol is on
 the wire at once. Open enums keep what one side cannot name (decision 2).
 
+Every result is an object, so it can grow, like a page cursor for `maki/list`. A client
+ignores the fields it does not know. `ListFilter` defaults every field, so `{}` lists all.
+
 **Consequences.**
+- **Versions.** `session_api` changes only for a break the append-only rule cannot carry.
+  A client takes only the version it speaks and refuses any other for good, naming it
+  ("the maki host speaks session api v2"), so a newer host is never misread as this one.
+  A host answers an older client in that client's version for as long as it keeps it.
+- **Message format.** `HostInfo::message_format` is the host's `LOG_FORMAT_VERSION`.
+  `Message` keeps its own rule (decision 18): `Role` and `MessageKind` have no `Unknown`,
+  and a new variant of either bumps the format. So `RemoteHost` refuses for good a host
+  whose format is newer than its own, naming both, rather than drop whole messages. A
+  host that omits the field reads as this build's format.
 - **Streams.** The client numbers each subscribe with a `stream`, unique on its
   connection, before the request goes out. So it can read the events that beat the
   answer, and a rebind that reuses a `SubscriptionId` never mixes in the old stream's
   last events. `maki/end` says the host ended the stream: a detach, `SessionEnded`, or a
   rebind that took it over.
 - **Errors.** A refusal of the host is code `-32001` with the whole `ApiError` as `data`,
-  so the client gets the very error back, an `Unknown` included. Anything else (no such
-  method, bad params, a lost connection) reads as `ApiError::Transport`.
+  so the client gets the very error back, an `Unknown` included. No such method
+  (`-32601`) is an older host, which a resend never changes, so it reads as
+  `ApiError::Unsupported` named by the method. Anything else (bad params, a lost
+  connection) reads as `ApiError::Transport`, which a caller may send again.
 - **Order.** One writer per connection writes all the host side owes. Before it answers
   a call, it writes the events already on the streams the call touched: the
   subscription's for `send` and `detach`, the session's for `close` and `delete`. So a
@@ -860,11 +908,13 @@ the wire at once. Open enums keep what one side cannot name (decision 2).
   answers `SessionExists`, the first one made the session, and a `Resume` of that id
   returns it.
 - **Reaching the host.** The dial, `initialize` and `maki/info` share one deadline. A
-  peer that answers without the native wire (ACP v1 or v2) is refused for good:
-  `RemoteHost` stops dialing, and every call fails with that error.
+  peer that answers without the native wire (ACP v1 or v2), with another session api
+  version, or with a newer `message_format` is refused for good with
+  `ApiError::Incompatible`, which no resend changes: `RemoteHost` stops dialing, and every
+  call fails with that error.
 - A caller that leaves `feed_capacity` live events unread loses its stream, and
   `RemoteHost` drops it on the host too (decision 21).
 - A native connection serves the host of its own process. Relaying a maki peer to another
   folder's worker is the daemon's job (WP13).
 - Later versions add methods and fields under the same rules as the types. An unknown
-  method gets `-32601`, which reads as `ApiError::Transport`.
+  method gets `-32601`, which reads as `ApiError::Unsupported`.

@@ -19,12 +19,12 @@ use maki_agent::{
     ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker,
 };
 use maki_protocol::{
-    ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, GrepFile,
-    GrepLine, Image, InstructionFile, MessageId, Origin, PlanEntry, PlanPriority, PlanStatus,
-    QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId, SessionTotals, SpanColor,
-    SpanStyle, SteerKind, StyledLine, StyledSpan, Subagent, SubagentEnd, SubagentOptions,
-    SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId, ToolContent, ToolOutput, ToolPart,
-    ToolStatus,
+    ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, FailureKind,
+    GrepFile, GrepLine, Image, InstructionFile, MessageId, Origin, PlanEntry, PlanPriority,
+    PlanStatus, QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId, SessionTotals,
+    SpanColor, SpanStyle, SteerKind, StyledLine, StyledSpan, Subagent, SubagentEnd,
+    SubagentOptions, SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId, ToolContent, ToolOutput,
+    ToolPart, ToolStatus,
 };
 use maki_providers::{Message, RequestOptions, Role};
 
@@ -517,7 +517,7 @@ impl<M: FnMut() -> String> Projection<M> {
                 totals,
             } => self.end_run(
                 session,
-                RunOutcome::Error { message, auth },
+                RunOutcome::Error(failure(message, auth)),
                 spent(totals),
                 out,
             ),
@@ -835,12 +835,12 @@ impl<M: FnMut() -> String> Projection<M> {
             out.push(SessionEvent::RunEnded {
                 run,
                 outcome,
-                totals,
+                spent: totals,
             });
-        } else if let RunOutcome::Error { message, auth } = outcome {
+        } else if let RunOutcome::Error(failure) = outcome {
             out.push(SessionEvent::SessionEnded {
                 reason: EndReason::Failed,
-                failure: Some(Failure { message, auth }),
+                failure: Some(failure),
                 totals: self.root.totals.clone(),
             });
         }
@@ -1128,6 +1128,15 @@ fn steer_kind(kind: AgentSteerKind) -> SteerKind {
         AgentSteerKind::CompactDeferred => SteerKind::CompactDeferred,
         AgentSteerKind::CompactContinued => SteerKind::CompactContinued,
     }
+}
+
+/// The agent tells only a rejected login apart from other failures.
+fn failure(message: String, auth: bool) -> Failure {
+    let kind = match auth {
+        true => FailureKind::Auth,
+        false => FailureKind::Other,
+    };
+    Failure { message, kind }
 }
 
 pub(crate) fn spent(totals: RunTotals) -> SessionTotals {
@@ -1448,6 +1457,13 @@ mod tests {
             message: ERROR_MESSAGE.into(),
             auth: true,
             totals: RunTotals::default(),
+        }
+    }
+
+    fn auth_failure() -> Failure {
+        Failure {
+            message: ERROR_MESSAGE.into(),
+            kind: FailureKind::Auth,
         }
     }
 
@@ -1862,8 +1878,8 @@ mod tests {
         &[RUN_STARTED, RUN_ENDED],
         SessionEvent::RunEnded {
             run: RunId(minted_id(1)),
-            outcome: RunOutcome::Error { message: ERROR_MESSAGE.into(), auth: true },
-            totals: SessionTotals::default(),
+            outcome: RunOutcome::Error(auth_failure()),
+            spent: SessionTotals::default(),
         } ; "startup_error_ends_the_dispatched_run"
     )]
     #[test_case(
@@ -1871,7 +1887,7 @@ mod tests {
         &[SESSION_ENDED],
         SessionEvent::SessionEnded {
             reason: EndReason::Failed,
-            failure: Some(Failure { message: ERROR_MESSAGE.into(), auth: true }),
+            failure: Some(auth_failure()),
             totals: SessionTotals::default(),
         } ; "error_with_no_run_ends_the_session"
     )]
@@ -1880,8 +1896,8 @@ mod tests {
         &[SUBAGENT, RUN_STARTED, RUN_ENDED],
         SessionEvent::RunEnded {
             run: RunId(minted_id(2)),
-            outcome: RunOutcome::Error { message: ERROR_MESSAGE.into(), auth: true },
-            totals: SessionTotals::default(),
+            outcome: RunOutcome::Error(auth_failure()),
+            spent: SessionTotals::default(),
         } ; "subagent_error_ends_its_run"
     )]
     fn errors_end_what_they_can(steps: Vec<Step>, expected_kinds: &[&str], last: SessionEvent) {

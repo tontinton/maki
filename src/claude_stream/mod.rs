@@ -459,8 +459,8 @@ impl ClaudeStream {
         } = mem::take(&mut self.run);
         if plugin_compaction {
             add(&mut self.carried, spent);
-            if let RunOutcome::Error { message, .. } = outcome {
-                self.notice(message);
+            if let RunOutcome::Error(failure) = outcome {
+                self.notice(&failure.message);
             }
             return;
         }
@@ -473,9 +473,12 @@ impl ClaudeStream {
                 *num_turns,
                 Some(reason.clone()),
             ),
-            RunOutcome::Error { message, .. } => {
-                (RESULT_ERROR_DURING_EXECUTION, message.clone(), 0, None)
-            }
+            RunOutcome::Error(failure) => (
+                RESULT_ERROR_DURING_EXECUTION,
+                failure.message.clone(),
+                0,
+                None,
+            ),
             RunOutcome::Unknown(_) => (RESULT_ERROR_DURING_EXECUTION, answer, 0, None),
         };
         self.settle(RunResult {
@@ -611,9 +614,9 @@ impl Encoder for ClaudeStream {
         let stamp = event.origin.as_ref();
         match &event.event {
             SessionEvent::RunStarted { cause, .. } if stamp.is_none() => self.run_started(cause),
-            SessionEvent::RunEnded {
-                outcome, totals, ..
-            } if stamp.is_none() => self.run_ended(outcome, totals),
+            SessionEvent::RunEnded { outcome, spent, .. } if stamp.is_none() => {
+                self.run_ended(outcome, spent)
+            }
             SessionEvent::ItemDropped { item, reason } => self.dropped(item, reason),
             SessionEvent::Subagent {
                 origin,
@@ -761,7 +764,7 @@ fn context_tokens(usage: &TokenUsage) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::{CompactionStage, EndReason, RejectCode, RunId, Seq};
+    use maki_protocol::{CompactionStage, EndReason, FailureKind, RejectCode, RunId, Seq};
     use test_case::test_case;
 
     use super::*;
@@ -829,7 +832,7 @@ mod tests {
         SessionEvent::RunEnded {
             run: RunId(RUN.into()),
             outcome,
-            totals: spent(input),
+            spent: spent(input),
         }
     }
 
@@ -1009,10 +1012,10 @@ mod tests {
         let mut events = vec![started(RunCause::Compact { item: item(RUN) })];
         events.extend(turn(SUMMARY));
         events.push(ended(
-            RunOutcome::Error {
+            RunOutcome::Error(Failure {
                 message: FAILED.into(),
-                auth: false,
-            },
+                kind: FailureKind::Other,
+            }),
             COMPACTION_INPUT,
         ));
         events.push(prompted(&[]));
@@ -1106,7 +1109,7 @@ mod tests {
                 reason: EndReason::Failed,
                 failure: Some(Failure {
                     message: FAILED.into(),
-                    auth: false,
+                    kind: FailureKind::Other,
                 }),
                 totals: SessionTotals::default(),
             }],

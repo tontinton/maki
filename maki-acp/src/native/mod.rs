@@ -13,17 +13,21 @@ mod frontend;
 pub(crate) use frontend::frontend;
 
 use maki_protocol::{
-    ApiError, Command, CommandKey, LogEpoch, LoginPage, SessionId, SubscribeRequest, SubscriptionId,
+    ApiError, Command, CommandKey, LogEpoch, LoginPage, SessionId, SessionSummary,
+    SubscribeRequest, SubscriptionId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::connection::RpcError;
+use crate::connection::{METHOD_NOT_FOUND, RpcError};
 
 /// The capability `_meta` key a maki peer selects the wire with, asked in
 /// `initialize` and answered by a host that serves it.
 const CAPABILITY: &str = "sh.maki/session_api";
+/// The one version this build speaks, raised only for a break the
+/// append-only rule cannot carry.
 const SESSION_API_VERSION: u64 = 1;
+const FIRST_SESSION_API_VERSION: u64 = 1;
 /// The ACP version a maki peer's `initialize` names, so a host that only
 /// speaks ACP still answers it, and says which version it picked.
 const ACP_VERSION: u64 = 2;
@@ -38,6 +42,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NOT_NATIVE: &str =
     "not maki's session API (`sh.maki/session_api`): it is no maki host, or an older one";
 const NO_VERSION: &str = "no protocol version";
+pub(crate) const UPGRADE: &str = "upgrade this maki to reach it";
+const SESSION_API: &str = "session api";
 
 pub(crate) const INFO: &str = "maki/info";
 pub(crate) const OPEN: &str = "maki/open";
@@ -101,6 +107,17 @@ pub(crate) struct Logout {
     pub(crate) provider: String,
 }
 
+/// The answer of a call that only ends, like `detach`. An object, so a
+/// later version can add to it and an older client still reads it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Done {}
+
+/// An object, so it can grow, like a page cursor, without breaking a client.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Listed {
+    pub(crate) sessions: Vec<SessionSummary>,
+}
+
 /// `LoginFlow` without its handles: `login` names it in [`LOGIN_PASTE`] and
 /// [`LOGIN_DONE`].
 #[derive(Serialize, Deserialize)]
@@ -135,42 +152,66 @@ pub(crate) struct Tagged {
     pub(crate) stream: StreamTag,
 }
 
-/// Whether a maki peer asks for the wire in its `initialize`.
-pub(crate) fn offered(initialize: &Value) -> bool {
+/// The session api version an `initialize` or its answer names.
+fn session_api(initialize: &Value) -> Option<u64> {
     initialize
         .get(CAPABILITIES_FIELD)
         .and_then(|capabilities| capabilities.get(META_FIELD))
         .and_then(|meta| meta.get(CAPABILITY))
         .and_then(Value::as_u64)
-        .is_some_and(|version| version >= SESSION_API_VERSION)
 }
 
-/// What a maki peer's `initialize` asks and a native host answers alike.
-/// Shaped as v2's, so an older maki serves it as ACP and answers with the
-/// version it picked.
+/// Whether a maki peer asks for the wire in its `initialize`, at any
+/// version: the host answers the one both speak.
+pub(crate) fn offered(initialize: &Value) -> bool {
+    session_api(initialize).is_some_and(|version| version >= FIRST_SESSION_API_VERSION)
+}
+
+/// What a maki peer's `initialize` asks. Shaped as v2's, so an older maki
+/// serves it as ACP and answers with the version it picked.
 pub(crate) fn initialize() -> Value {
+    initialize_at(SESSION_API_VERSION)
+}
+
+/// A native host's answer: the lower of the version asked and its own, so a
+/// newer host never speaks past what an older client knows.
+pub(crate) fn initialized(asked: &Value) -> Value {
+    let version =
+        session_api(asked).map_or(SESSION_API_VERSION, |asked| asked.min(SESSION_API_VERSION));
+    initialize_at(version)
+}
+
+fn initialize_at(session_api: u64) -> Value {
     json!({
         PROTOCOL_VERSION: ACP_VERSION,
         INFO_FIELD: { NAME_FIELD: AGENT_NAME, VERSION_FIELD: VERSION },
-        CAPABILITIES_FIELD: { META_FIELD: { CAPABILITY: SESSION_API_VERSION } },
+        CAPABILITIES_FIELD: { META_FIELD: { CAPABILITY: session_api } },
     })
 }
 
-/// Refuses a host whose answer serves ACP instead, naming what it offered.
+/// Takes only the version this build speaks. A host that serves ACP
+/// instead, or another session api version, is refused under what it
+/// offered.
 pub(crate) fn check_initialized(answer: &Value, peer: &str) -> Result<(), ApiError> {
-    if offered(answer) {
-        return Ok(());
-    }
-    let offered = answer
-        .get(PROTOCOL_VERSION)
-        .and_then(Value::as_u64)
-        .map_or_else(
-            || NO_VERSION.to_owned(),
-            |version| format!("ACP v{version}"),
-        );
-    Err(ApiError::Transport {
-        message: format!("{peer} offered {offered}, {NOT_NATIVE}"),
-    })
+    let message = match session_api(answer) {
+        Some(SESSION_API_VERSION) => return Ok(()),
+        Some(version) => {
+            format!(
+                "{peer} speaks {SESSION_API} v{version}, this maki v{SESSION_API_VERSION}, {UPGRADE}"
+            )
+        }
+        None => {
+            let offered = answer
+                .get(PROTOCOL_VERSION)
+                .and_then(Value::as_u64)
+                .map_or_else(
+                    || NO_VERSION.to_owned(),
+                    |version| format!("ACP v{version}"),
+                );
+            format!("{peer} offered {offered}, {NOT_NATIVE}")
+        }
+    };
+    Err(ApiError::Incompatible { message })
 }
 
 /// The `ApiError` whole in `data`, so the client gets the very one back.
@@ -182,13 +223,20 @@ pub(crate) fn rpc_error(error: &ApiError) -> RpcError {
     }
 }
 
-/// Anything but a host's refusal failed on the way, like a lost connection.
-pub(crate) fn api_error(error: RpcError) -> ApiError {
+/// A host without `method` is an older one, which no resend changes, so it
+/// is `Unsupported` under the method's name. Anything else but a host's
+/// refusal failed on the way, like a lost connection.
+pub(crate) fn api_error(method: &str, error: RpcError) -> ApiError {
     let RpcError {
         code,
         message,
         data,
     } = error;
+    if code == METHOD_NOT_FOUND {
+        return ApiError::Unsupported {
+            feature: method.to_owned(),
+        };
+    }
     data.filter(|_| code == API_ERROR)
         .and_then(|data| serde_json::from_value(data).ok())
         .unwrap_or(ApiError::Transport { message })
@@ -210,6 +258,7 @@ mod tests {
     const DETAIL_FIELD: &str = "detail";
     const V1_OFFERED: &str = "offered ACP v1";
     const V2_OFFERED: &str = "offered ACP v2";
+    const NEWER_SESSION_API: &str = "the host speaks session api";
 
     #[test_case(ApiError::Rejected { code: RejectCode::KeyReused, message: MESSAGE.into() } ; "rejected")]
     #[test_case(ApiError::Rejected { code: RejectCode::Unknown(json!(FUTURE_CODE)), message: MESSAGE.into() } ; "unknown_reject_code")]
@@ -217,14 +266,14 @@ mod tests {
     #[test_case(ApiError::NotSubscribed { subscription: SubscriptionId(MESSAGE.into()) } ; "not_subscribed")]
     #[test_case(ApiError::Unknown(json!({ TYPE_FIELD: FUTURE_CODE, DETAIL_FIELD: MESSAGE })) ; "unknown_error")]
     fn a_refusal_crosses_whole(error: ApiError) {
-        assert_eq!(api_error(rpc_error(&error)), error);
+        assert_eq!(api_error(LIST, rpc_error(&error)), error);
     }
 
     #[test]
     fn a_failure_on_the_way_is_transport() {
         let lost = RpcError::internal(MESSAGE);
         assert_eq!(
-            api_error(lost),
+            api_error(LIST, lost),
             ApiError::Transport {
                 message: MESSAGE.into()
             }
@@ -238,22 +287,41 @@ mod tests {
             message: MESSAGE.into(),
             data: serde_json::to_value(refusal).ok(),
         };
-        assert!(matches!(api_error(foreign), ApiError::Transport { .. }));
+        assert!(matches!(
+            api_error(LIST, foreign),
+            ApiError::Transport { .. }
+        ));
+    }
+
+    /// A resend never reaches a method the host lacks, so it is no
+    /// `Transport` failure a caller would retry.
+    #[test]
+    fn a_method_the_host_lacks_is_unsupported() {
+        let missing = RpcError::new(METHOD_NOT_FOUND, MESSAGE);
+        assert_eq!(
+            api_error(LIST, missing),
+            ApiError::Unsupported {
+                feature: LIST.into()
+            }
+        );
     }
 
     #[test_case(json!({ PROTOCOL_VERSION: 1 }), V1_OFFERED ; "v1")]
     #[test_case(json!({ PROTOCOL_VERSION: 2, CAPABILITIES_FIELD: {} }), V2_OFFERED ; "v2")]
     #[test_case(json!({}), NO_VERSION ; "nothing")]
+    #[test_case(initialize_at(SESSION_API_VERSION + 1), NEWER_SESSION_API ; "newer_session_api")]
     fn a_host_without_the_wire_is_named(answer: Value, named: &str) {
-        let Err(ApiError::Transport { message }) = check_initialized(&answer, PEER) else {
+        let Err(ApiError::Incompatible { message }) = check_initialized(&answer, PEER) else {
             panic!("{answer} was taken for the native wire");
         };
         assert!(message.contains(named), "{message}");
     }
 
-    #[test]
-    fn a_native_host_answers_what_a_maki_peer_asks() {
-        assert!(offered(&initialize()));
-        assert!(check_initialized(&initialize(), PEER).is_ok());
+    #[test_case(SESSION_API_VERSION ; "the_same")]
+    #[test_case(SESSION_API_VERSION + 1 ; "a_newer_client")]
+    fn a_native_host_answers_the_version_both_speak(asked: u64) {
+        let asked = initialize_at(asked);
+        assert!(offered(&asked));
+        assert!(check_initialized(&initialized(&asked), PEER).is_ok());
     }
 }

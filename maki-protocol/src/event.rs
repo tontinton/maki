@@ -62,8 +62,9 @@ pub enum SessionEvent {
     RunEnded {
         run: RunId,
         outcome: RunOutcome,
-        /// What the run spent.
-        totals: SessionTotals,
+        /// What this run spent, itself and everything it spawned. The
+        /// session's running totals are `Usage::totals`.
+        spent: SessionTotals,
     },
     /// Streamed text of the message the host will commit as `message`.
     MessageChunk {
@@ -93,9 +94,10 @@ pub enum SessionEvent {
         id: AskId,
         ask: Ask,
     },
+    /// Who answered is the envelope's `by` when `resolver` is `Answered`.
     AskResolved {
         id: AskId,
-        by: AskResolver,
+        resolver: AskResolver,
     },
     /// Drops the chunks streamed since the last commit, and fails the calls
     /// still pending or running, as `RunEnded` does.
@@ -298,11 +300,7 @@ pub enum RunOutcome {
         reason: DoneReason,
         num_turns: u32,
     },
-    Error {
-        message: String,
-        /// The provider rejected the credentials, so a re-login fixes it.
-        auth: bool,
-    },
+    Error(Failure),
     #[serde(skip)]
     Unknown(Value),
 }
@@ -376,6 +374,9 @@ pub enum ChunkKind {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommittedMessage {
+    /// The authoritative id. `message.message_id` holds the same one, since
+    /// history stores it there (decision 17), but `Message` serde is not
+    /// ours to change, so read this.
     pub id: MessageId,
     pub message: Message,
 }
@@ -787,11 +788,26 @@ pub enum EndReason {
     Unknown(Value),
 }
 
+/// Why a run or a session failed. `RunOutcome::Error` and
+/// `SessionEnded::failure` share it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Failure {
     pub message: String,
+    pub kind: FailureKind,
+}
+
+/// What a client can do about a failure. Only what the agent tells apart
+/// today, so a new kind is a variant an older client reads as `Unknown`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum FailureKind {
     /// The provider rejected the credentials, so a re-login fixes it.
-    pub auth: bool,
+    Auth,
+    /// Anything else. `Failure::message` says what.
+    Other,
+    #[serde(skip)]
+    Unknown(Value),
 }
 
 open_enum!(
@@ -814,5 +830,6 @@ open_enum!(
     PlanPriority,
     SubagentStatus,
     CompactionStage,
-    EndReason
+    EndReason,
+    FailureKind
 );

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::VariantNames;
 
-use crate::event::Origin;
 use crate::ids::ToolCallId;
 use crate::open_enum::open_enum;
 
@@ -47,7 +46,8 @@ pub enum Ask {
 }
 
 /// Boxed in [`Ask`] because it is several times larger than the other asks.
-/// The wire shape stays flat.
+/// The wire shape stays flat. The subagent that asked is the `origin` of
+/// the `Sequenced` it came in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionAsk {
     pub tool_call: ToolCallId,
@@ -56,7 +56,6 @@ pub struct PermissionAsk {
     pub scopes: Vec<String>,
     /// Why a plugin escalated the call to the user, if one did.
     pub reason: Option<String>,
-    pub origin: Option<Origin>,
     pub file_context: Option<FileContext>,
     /// Where an always-answer lands, which decides the options offered.
     pub project_answers: ProjectAnswers,

@@ -15,8 +15,8 @@ use agent_client_protocol_schema::v1::{
 use futures::StreamExt;
 use maki_protocol::{
     Ask, AskAnswer, AskId, ChunkKind, Command, CommandKey, DropReason, EventStream, Failure,
-    PermissionAsk, QueueItemId, RunCause, RunId, RunOutcome, Sequenced, SessionApi, SessionEvent,
-    SessionView, SubscriptionId, ToolStatus,
+    FailureKind, Origin, PermissionAsk, QueueItemId, RunCause, RunId, RunOutcome, Sequenced,
+    SessionApi, SessionEvent, SessionView, SubscriptionId, ToolStatus,
 };
 use maki_server::services::models::ModelCatalog;
 use maki_storage::id::MakiId;
@@ -113,7 +113,7 @@ impl Pump {
             self.params.view.commands.clone(),
         ));
         for pending in self.params.view.asks.clone() {
-            self.forward(pending.id, &pending.ask);
+            self.forward(pending.id, &pending.ask, pending.origin.as_ref());
         }
         let mut catalog_open = true;
         loop {
@@ -141,7 +141,7 @@ impl Pump {
         self.params.view.apply(&sequenced);
         let Sequenced { origin, event, .. } = sequenced;
         match event {
-            SessionEvent::Ask { id, ask } => self.forward(id, &ask),
+            SessionEvent::Ask { id, ask } => self.forward(id, &ask, origin.as_ref()),
             SessionEvent::AskResolved { id, .. } => {
                 self.asks.remove(&id);
             }
@@ -234,7 +234,7 @@ impl Pump {
             });
         match (answered, outcome) {
             (Some(prompt), outcome) => prompt.responder.respond(prompt_answer(outcome)),
-            (None, RunOutcome::Error { message, .. }) => self.notify(notice(message)),
+            (None, RunOutcome::Error(failure)) => self.notify(notice(&failure.message)),
             (None, _) => {}
         }
     }
@@ -258,7 +258,7 @@ impl Pump {
         let prompt = lock(&self.params.prompt).take();
         match (prompt, failure) {
             (Some(prompt), Some(failure)) => {
-                let error = prompt_error(&failure.message, failure.auth);
+                let error = prompt_error(failure);
                 prompt.responder.respond(Err(error));
             }
             (Some(prompt), None) => prompt.responder.respond(cancelled()),
@@ -268,10 +268,10 @@ impl Pump {
     }
 
     /// Only the kinds this client advertised are routed here.
-    fn forward(&mut self, id: AskId, ask: &Ask) {
+    fn forward(&mut self, id: AskId, ask: &Ask, origin: Option<&Origin>) {
         let (request, reading) = match ask {
             Ask::Permission(permission) => (
-                AgentRequest::RequestPermissionRequest(self.permission_request(permission)),
+                AgentRequest::RequestPermissionRequest(self.permission_request(permission, origin)),
                 Reading::Permission,
             ),
             Ask::Question {
@@ -310,7 +310,11 @@ impl Pump {
     /// A child's own tool call never reached the client, so its permission
     /// rides on the `task` call the client can see, titled with the
     /// subagent's name, and carries nothing of the child's call.
-    fn permission_request(&self, ask: &PermissionAsk) -> RequestPermissionRequest {
+    fn permission_request(
+        &self,
+        ask: &PermissionAsk,
+        origin: Option<&Origin>,
+    ) -> RequestPermissionRequest {
         let PumpParams {
             session,
             cwd,
@@ -319,7 +323,7 @@ impl Pump {
             ..
         } = &self.params;
         let scope = permissions::scope(ask);
-        let update = match &ask.origin {
+        let update = match origin {
             Some(origin) => {
                 let name = view
                     .subagents
@@ -423,22 +427,22 @@ pub(crate) fn rpc_error(error: AcpError) -> RpcError {
 
 /// Clients show `message`, not `data`, so a failure other than auth puts
 /// its own message there.
-pub(crate) fn prompt_error(message: &str, auth: bool) -> RpcError {
-    let mut error = if auth {
-        AcpError::auth_required()
-    } else {
-        AcpError::internal_error()
+pub(crate) fn prompt_error(failure: &Failure) -> RpcError {
+    let error = match failure.kind {
+        FailureKind::Auth => AcpError::auth_required(),
+        FailureKind::Other | FailureKind::Unknown(_) => {
+            let mut error = AcpError::internal_error();
+            error.message.clone_from(&failure.message);
+            error
+        }
     };
-    if !auth {
-        error.message = message.to_owned();
-    }
-    rpc_error(error.data(Value::String(message.to_owned())))
+    rpc_error(error.data(Value::String(failure.message.clone())))
 }
 
 fn prompt_answer(outcome: &RunOutcome) -> Result<Value, RpcError> {
     let reason = match outcome {
         RunOutcome::Done { reason, .. } => translate::stop_reason(reason),
-        RunOutcome::Error { message, auth } => return Err(prompt_error(message, *auth)),
+        RunOutcome::Error(failure) => return Err(prompt_error(failure)),
         RunOutcome::Unknown(_) => StopReason::EndTurn,
     };
     encode(PromptResponse::new(reason))
@@ -561,7 +565,7 @@ mod tests {
         let ended = SessionEvent::RunEnded {
             run,
             outcome,
-            totals: SessionTotals::default(),
+            spent: SessionTotals::default(),
         };
         for event in [started, ended] {
             assert!(pump.on_event(at(event)).is_continue());
@@ -604,10 +608,10 @@ mod tests {
     #[tokio::test]
     async fn a_failed_run_answers_its_prompt_with_the_failure() {
         let (mut pump, wait) = prompted().await;
-        let failed = RunOutcome::Error {
+        let failed = RunOutcome::Error(Failure {
             message: FAILURE.into(),
-            auth: false,
-        };
+            kind: FailureKind::Other,
+        });
 
         run(&mut pump, OUR_RUN, ours(), failed);
 

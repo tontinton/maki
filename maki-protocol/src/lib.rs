@@ -25,7 +25,7 @@ pub use command::{
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
-    CompactionStage, DoneReason, DropReason, EndReason, Failure, GrepFile, GrepLine,
+    CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, GrepFile, GrepLine,
     InstructionFile, McpServer, McpStatus, ModelInfo, Origin, PlanEntry, PlanPriority, PlanStatus,
     QueueItem, QueuedWork, RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, SteerKind,
     StopReason, SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall,
@@ -76,6 +76,7 @@ mod tests {
     const MESSAGE: &str = "m-1";
     const CALL: &str = "toolu_01";
     const ITEM: &str = "q-1";
+    const SECOND_ITEM: &str = "q-2";
     const ASK: &str = "a-1";
     const BTW: &str = "b-1";
     const RUN: &str = "r-1";
@@ -375,7 +376,6 @@ mod tests {
             raw_input: json!({ "command": TEXT }),
             scopes: vec![TEXT.into()],
             reason: Some(TEXT.into()),
-            origin: Some(origin()),
             file_context: Some(file_context()),
             project_answers: ProjectAnswers::SessionUntilTrusted,
         }
@@ -556,7 +556,7 @@ mod tests {
     fn failure() -> Failure {
         Failure {
             message: TEXT.into(),
-            auth: true,
+            kind: FailureKind::Auth,
         }
     }
 
@@ -596,6 +596,7 @@ mod tests {
             version: CLIENT_VERSION.into(),
             features: BTreeMap::from([(FEATURE.into(), 1)]),
             logins: vec![login_provider()],
+            message_format: 3,
         }
     }
 
@@ -701,6 +702,7 @@ mod tests {
                 ApiError::Rejected { code: RejectCode::AlreadyResolved, message: TEXT.into() },
                 ApiError::Unsupported { feature: TEXT.into() },
                 ApiError::Transport { message: TEXT.into() },
+                ApiError::Incompatible { message: TEXT.into() },
                 ApiError::Internal { message: TEXT.into() },
             ],
             RejectCode as "reject_code" => [
@@ -786,6 +788,7 @@ mod tests {
                 UiRequest::SaveView { call: UiCallId(2) },
                 UiRequest::RestoreView { scroll_top: 10 },
                 UiRequest::Cancel { call: UiCallId(2) },
+                UiRequest::KeybindDone { ticket: 9 },
             ],
             UiEvent as "ui_event" => [
                 UiEvent::Closed { win: WinId(3) },
@@ -841,7 +844,7 @@ mod tests {
             Command as "command" => [
                 Command::Prompt { input: input() },
                 Command::QueueRemove { item: item() },
-                Command::QueueMove { item: item(), to: 0 },
+                Command::QueueMove { item: item(), before: Some(QueueItemId(SECOND_ITEM.into())) },
                 Command::Steer { input: input() },
                 Command::EndInput,
                 Command::Cancel { target: CancelTarget::All },
@@ -890,7 +893,7 @@ mod tests {
                 SessionEvent::RunEnded {
                     run: run(),
                     outcome: RunOutcome::Done { reason: DoneReason::EndTurn, num_turns: 2 },
-                    totals: totals(),
+                    spent: totals(),
                 },
                 SessionEvent::MessageChunk { message: message(), kind: ChunkKind::Text, delta: TEXT.into() },
                 SessionEvent::MessageCommitted(committed()),
@@ -901,7 +904,7 @@ mod tests {
                     id: ask_id(),
                     ask: Ask::Trust { path: CWD.into(), present: vec![GATED_FILE.into()], added: Vec::new() },
                 },
-                SessionEvent::AskResolved { id: ask_id(), by: AskResolver::Timeout },
+                SessionEvent::AskResolved { id: ask_id(), resolver: AskResolver::Timeout },
                 SessionEvent::Retry { attempt: 1, delay_ms: 500, message: TEXT.into() },
                 SessionEvent::Steered { kind: SteerKind::Continued, text: TEXT.into(), item: Some(item()) },
                 SessionEvent::Observation {
@@ -975,7 +978,7 @@ mod tests {
             ],
             RunOutcome as "run_outcome" => [
                 RunOutcome::Done { reason: DoneReason::MaxTurns, num_turns: 3 },
-                RunOutcome::Error { message: TEXT.into(), auth: true },
+                RunOutcome::Error(failure()),
             ],
             DoneReason as "done_reason" => [
                 DoneReason::EndTurn,
@@ -1087,11 +1090,12 @@ mod tests {
                 EndReason::Replaced,
                 EndReason::Failed,
             ],
+            FailureKind as "failure_kind" => [FailureKind::Auth, FailureKind::Other],
         }
         structs {
             PermissionAsk => [
                 permission_ask(),
-                PermissionAsk { reason: None, origin: None, file_context: None, ..permission_ask() },
+                PermissionAsk { reason: None, file_context: None, ..permission_ask() },
             ],
             FileContext => [file_context(), FileContext { old_text: None, ..file_context() }],
             Question => [question()],
@@ -1150,7 +1154,7 @@ mod tests {
             ResumePoint => [resume_point()],
             SessionInfo => [session_info(), SessionInfo { history_cwd: None, ..session_info() }],
             HostInfo => [host_info(), HostInfo { logins: Vec::new(), ..host_info() }],
-            ListFilter => [list_filter(), ListFilter { cwd: None, ..list_filter() }],
+            ListFilter => [list_filter(), ListFilter::default()],
             SessionSummary => [
                 session_summary(),
                 SessionSummary { title: None, updated_at: None, state: None, ..session_summary() },

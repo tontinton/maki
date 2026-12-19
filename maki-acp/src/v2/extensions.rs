@@ -193,7 +193,8 @@ struct QueueMoveParams {
     session_id: String,
     /// The `messageId` the prompt was answered with, its item.
     message_id: String,
-    to: u32,
+    /// The queued prompt it goes right before, last when absent.
+    before_message_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -259,7 +260,7 @@ pub(super) fn call(method: &str, params: Value) -> Result<Call, RpcError> {
             let params: QueueMoveParams = parse(params)?;
             let command = Command::QueueMove {
                 item: QueueItemId(params.message_id),
-                to: params.to,
+                before: params.before_message_id.map(QueueItemId),
             };
             (params.session_id, command, done)
         }
@@ -370,6 +371,7 @@ mod tests {
     const CHILD: &str = "3n1JkqdKt4wRBXkNUyC5Ew";
     const CWD: &str = "/work";
     const ITEM: &str = "q-1";
+    const OTHER_ITEM: &str = "q-2";
     const CALL: &str = "toolu_01";
     const TEXT: &str = "what does this do";
     const COMMAND: &str = "ls";
@@ -568,7 +570,8 @@ mod tests {
         EXTENSIONS.iter().map(|extension| extension.key).collect()
     }
 
-    #[test_case(QUEUE_MOVE, json!({"messageId": ITEM, "to": 0}), Command::QueueMove { item: QueueItemId(ITEM.into()), to: 0 } ; "queue_move")]
+    #[test_case(QUEUE_MOVE, json!({"messageId": ITEM, "beforeMessageId": OTHER_ITEM}), Command::QueueMove { item: QueueItemId(ITEM.into()), before: Some(QueueItemId(OTHER_ITEM.into())) } ; "queue_move")]
+    #[test_case(QUEUE_MOVE, json!({"messageId": ITEM}), Command::QueueMove { item: QueueItemId(ITEM.into()), before: None } ; "queue_move_to_the_end")]
     #[test_case(SUBAGENT_SEND, json!({"sessionId": CHILD, "prompt": [{"type": "text", "text": TEXT}]}), Command::SubagentSend { child: HostSessionId(CHILD.into()), input: PromptInput { text: TEXT.into(), images: Vec::new() } } ; "subagent_send")]
     #[test_case(TOOL_BACKGROUND, json!({"toolCallId": CALL}), Command::Background { call: ToolCallId(CALL.into()) } ; "tool_background")]
     #[test_case(BTW, json!({"btwId": ITEM, "question": TEXT}), Command::Btw { id: BtwId(ITEM.into()), question: TEXT.into() } ; "btw")]

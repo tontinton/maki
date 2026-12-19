@@ -59,10 +59,10 @@ use base64::engine::general_purpose::STANDARD;
 use maki_agent::tools::ToolRegistry;
 use maki_protocol::{
     Ask, AskId, ChunkKind, CommandInfo, CommittedMessage, CompactionStage, Cursor, CursorSide,
-    DoneReason, HostInfo, MessageId, ModelInfo, Origin, PermissionAsk, PlanEntry, PlanPriority,
-    PlanStatus, RunOutcome, Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals,
-    SessionView, StyledLine, SubagentEnd, SubagentStatus, SubscriptionId, TokenUsage,
-    ToolBodyPatch, ToolCall, ToolCallId, ToolOutput, ToolStatus, feature,
+    DoneReason, FailureKind, HostInfo, MessageId, ModelInfo, Origin, PendingAsk, PermissionAsk,
+    PlanEntry, PlanPriority, PlanStatus, RunOutcome, Seq, Sequenced, SessionConfig, SessionEvent,
+    SessionId, SessionTotals, SessionView, StyledLine, SubagentEnd, SubagentStatus, SubscriptionId,
+    TokenUsage, ToolBodyPatch, ToolCall, ToolCallId, ToolOutput, ToolStatus, feature,
 };
 use maki_providers::{ContentBlock as MsgBlock, Message, Role};
 use serde_json::{Map, Value};
@@ -207,6 +207,8 @@ pub enum Wire {
     Ask {
         id: AskId,
         ask: Ask,
+        /// The subagent that asked, `None` for the root.
+        origin: Option<Origin>,
     },
     /// Another client or the host resolved the ask, so the request the
     /// frontend made for it goes with `$/cancel_request`.
@@ -331,6 +333,7 @@ impl Encoder {
             SessionEvent::Ask { id, ask } => wire.push(Wire::Ask {
                 id: id.clone(),
                 ask: ask.clone(),
+                origin: origin.clone(),
             }),
             SessionEvent::AskResolved { id, .. } if by.as_ref() != Some(&self.subscription) => {
                 wire.push(Wire::CancelAsk(id.clone()));
@@ -424,7 +427,7 @@ impl Encoder {
             // that closed the session stopped it (v2 `cancelled`).
             SessionEvent::SessionEnded { failure, .. } if root && root_running(view) => {
                 let reason = match failure {
-                    Some(failure) => error_stop(&failure.message, failure.auth),
+                    Some(failure) => error_stop(&failure.message, &failure.kind),
                     None => AcpStopReason::Cancelled,
                 };
                 SessionUpdate::StateUpdate(StateUpdate::Idle(
@@ -652,11 +655,16 @@ impl Encoder {
 
     /// The call a permission asks about, as its upsert shows it, so the
     /// client applies it like one.
-    pub fn permission_call(&self, view: &SessionView, ask: &PermissionAsk) -> ToolCallUpdate {
-        view.thread(ask.origin.as_ref())
+    pub fn permission_call(
+        &self,
+        view: &SessionView,
+        ask: &PermissionAsk,
+        origin: Option<&Origin>,
+    ) -> ToolCallUpdate {
+        view.thread(origin)
             .and_then(|thread| thread.calls.get(&ask.tool_call))
             .and_then(|state| {
-                self.tool_call(&state.call, ask.origin.is_none())
+                self.tool_call(&state.call, origin.is_none())
                     .into_iter()
                     .find_map(|update| match update {
                         SessionUpdate::ToolCallUpdate(call) => Some(call),
@@ -973,7 +981,7 @@ fn root_state(view: &SessionView) -> StateUpdate {
     } else if view
         .asks
         .iter()
-        .any(|pending| blocks_foreground(view, &pending.ask))
+        .any(|pending| blocks_foreground(view, pending))
     {
         StateUpdate::RequiresAction(RequiresActionStateUpdate::new().background(background))
     } else {
@@ -981,9 +989,9 @@ fn root_state(view: &SessionView) -> StateUpdate {
     }
 }
 
-fn blocks_foreground(view: &SessionView, ask: &Ask) -> bool {
-    let call = match ask {
-        Ask::Permission(permission) if permission.origin.is_none() => Some(&permission.tool_call),
+fn blocks_foreground(view: &SessionView, pending: &PendingAsk) -> bool {
+    let call = match &pending.ask {
+        Ask::Permission(permission) if pending.origin.is_none() => Some(&permission.tool_call),
         Ask::Question { tool_call, .. } => tool_call.as_ref(),
         _ => None,
     };
@@ -1224,16 +1232,17 @@ fn tool_status(status: &ToolStatus) -> Option<ToolCallStatus> {
 fn stop_reason(outcome: &RunOutcome) -> Option<AcpStopReason> {
     match outcome {
         RunOutcome::Done { reason, .. } => done_reason(reason),
-        RunOutcome::Error { message, auth } => Some(error_stop(message, *auth)),
+        RunOutcome::Error(failure) => Some(error_stop(&failure.message, &failure.kind)),
         RunOutcome::Unknown(_) => None,
     }
 }
 
-fn error_stop(message: &str, auth: bool) -> AcpStopReason {
-    let error = if auth {
-        AcpError::auth_required().data(Value::String(message.to_owned()))
-    } else {
-        AcpError::new(INTERNAL_ERROR, message.to_owned())
+fn error_stop(message: &str, kind: &FailureKind) -> AcpStopReason {
+    let error = match kind {
+        FailureKind::Auth => AcpError::auth_required().data(Value::String(message.to_owned())),
+        FailureKind::Other | FailureKind::Unknown(_) => {
+            AcpError::new(INTERNAL_ERROR, message.to_owned())
+        }
     };
     AcpStopReason::Error(ErrorStopReason::new().error(error))
 }
@@ -1477,9 +1486,10 @@ fn subagent_stop(end: &SubagentEnd) -> Option<AcpStopReason> {
     Some(match end.status {
         SubagentStatus::Done => AcpStopReason::EndTurn,
         SubagentStatus::Cancelled => AcpStopReason::Cancelled,
-        SubagentStatus::Error => {
-            error_stop(end.summary.as_deref().unwrap_or(SUBAGENT_FAILED), false)
-        }
+        SubagentStatus::Error => error_stop(
+            end.summary.as_deref().unwrap_or(SUBAGENT_FAILED),
+            &FailureKind::Other,
+        ),
         SubagentStatus::Unknown(_) => return None,
     })
 }
@@ -1774,7 +1784,7 @@ mod tests {
                 reason,
                 num_turns: 3,
             },
-            totals: totals(),
+            spent: totals(),
         }
     }
 
@@ -1897,11 +1907,11 @@ mod tests {
             run_ended(DoneReason::MaxTurns),
             SessionEvent::RunEnded {
                 run: RunId(RUN.into()),
-                outcome: RunOutcome::Error {
+                outcome: RunOutcome::Error(Failure {
                     message: TEXT.into(),
-                    auth: true,
-                },
-                totals: totals(),
+                    kind: FailureKind::Auth,
+                }),
+                spent: totals(),
             },
             SessionEvent::MessageChunk {
                 message: message(),
@@ -1960,7 +1970,7 @@ mod tests {
             },
             SessionEvent::AskResolved {
                 id: ask_id(),
-                by: AskResolver::Answered,
+                resolver: AskResolver::Answered,
             },
             SessionEvent::Retry {
                 attempt: 1,
@@ -2100,7 +2110,7 @@ mod tests {
                 reason: EndReason::Failed,
                 failure: Some(Failure {
                     message: TEXT.into(),
-                    auth: false,
+                    kind: FailureKind::Other,
                 }),
                 totals: totals(),
             },
@@ -2308,7 +2318,7 @@ mod tests {
         });
         let resolved_updates = wired.event(SessionEvent::AskResolved {
             id: ask_id(),
-            by: AskResolver::Answered,
+            resolver: AskResolver::Answered,
         });
         assert_eq!(states(&asked_updates), asked);
         assert_eq!(states(&resolved_updates), resolved);
@@ -2347,12 +2357,13 @@ mod tests {
             Some(answered_by),
             SessionEvent::AskResolved {
                 id: ask_id(),
-                by: AskResolver::Answered,
+                resolver: AskResolver::Answered,
             },
         ));
         assert!(asked.contains(&Wire::Ask {
             id: ask_id(),
             ask: plugin_ask(),
+            origin: None,
         }));
         assert_eq!(resolved.contains(&Wire::CancelAsk(ask_id())), cancelled);
     }
@@ -2717,7 +2728,7 @@ mod tests {
         let ended = SessionEvent::RunEnded {
             run: RunId(RUN.into()),
             outcome,
-            totals: totals(),
+            spent: totals(),
         };
 
         let idle = wired.event(ended).remove(0);
@@ -2726,18 +2737,19 @@ mod tests {
         assert_eq!(idle.pointer(STOP_REASON_POINTER), None);
     }
 
-    #[test_case(true, AUTH_REQUIRED ; "credentials")]
-    #[test_case(false, INTERNAL_ERROR ; "anything_else")]
-    fn a_failed_run_says_why(auth: bool, code: i32) {
+    #[test_case(FailureKind::Auth, AUTH_REQUIRED ; "credentials")]
+    #[test_case(FailureKind::Other, INTERNAL_ERROR ; "anything_else")]
+    #[test_case(FailureKind::Unknown(json!(FUTURE_TAG)), INTERNAL_ERROR ; "a_kind_from_the_future")]
+    fn a_failed_run_says_why(kind: FailureKind, code: i32) {
         let mut wired = Wired::new(Peer::Plain);
         wired.event(run_started());
         let ended = SessionEvent::RunEnded {
             run: RunId(RUN.into()),
-            outcome: RunOutcome::Error {
+            outcome: RunOutcome::Error(Failure {
                 message: TEXT.into(),
-                auth,
-            },
-            totals: totals(),
+                kind,
+            }),
+            spent: totals(),
         };
 
         let idle = wired.event(ended).remove(0);

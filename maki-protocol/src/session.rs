@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::BoxFuture;
-use maki_providers::TokenUsage as ProviderTokenUsage;
+use maki_providers::{LOG_FORMAT_VERSION, TokenUsage as ProviderTokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::VariantNames;
@@ -291,7 +291,7 @@ pub struct SessionInfo {
     pub host: HostInfo,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostInfo {
     pub version: String,
     /// [`feature`] key to version, as ACP capability `_meta` carries
@@ -301,6 +301,27 @@ pub struct HostInfo {
     /// What `SessionApi::login` signs in to, as ACP `authMethods` offers it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logins: Vec<LoginProvider>,
+    /// The `LOG_FORMAT_VERSION` of the `Message`s the host sends. `Role` and
+    /// `MessageKind` have no `Unknown`, and a new variant of either bumps it,
+    /// so a client refuses a host newer than itself instead of dropping
+    /// whole messages.
+    #[serde(default = "message_format")]
+    pub message_format: u32,
+}
+
+impl Default for HostInfo {
+    fn default() -> Self {
+        Self {
+            version: String::new(),
+            features: BTreeMap::new(),
+            logins: Vec::new(),
+            message_format: message_format(),
+        }
+    }
+}
+
+fn message_format() -> u32 {
+    LOG_FORMAT_VERSION
 }
 
 /// The keys of `HostInfo::features` and `ApiError::Unsupported` (decision
@@ -364,6 +385,7 @@ pub mod feature {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ListFilter {
     pub cwd: Option<PathBuf>,
     pub live_only: bool,
@@ -462,6 +484,10 @@ pub enum ApiError {
     Unsupported { feature: String },
     #[error("connection to the host failed: {message}")]
     Transport { message: String },
+    /// The peer is no host this build can work with, like one of a newer
+    /// wire or message format. Unlike `Transport`, no resend changes it.
+    #[error("incompatible host: {message}")]
+    Incompatible { message: String },
     #[error("host error: {message}")]
     Internal { message: String },
     #[error("host error: {0}")]

@@ -15,9 +15,10 @@ use agent_client_protocol_schema::v2::{
 };
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
-    ApiError, Ask, AskId, Attendance, DropReason, EventStream, LogEpoch, MessageId, PermissionAsk,
-    PromptInput, QueueItemId, ResumePoint, RunCause, RunOutcome, RunRecord, Seq, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, SubscriptionId,
+    ApiError, Ask, AskId, Attendance, DropReason, EventStream, LogEpoch, MessageId, Origin,
+    PermissionAsk, PromptInput, QueueItemId, ResumePoint, RunCause, RunOutcome, RunRecord, Seq,
+    Sequenced, SessionApi, SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber,
+    SubscriptionId,
 };
 use maki_providers::Role;
 use serde_json::Value;
@@ -351,7 +352,7 @@ fn answer(message: &MessageId) -> Result<Value, RpcError> {
 /// What the prompts of a run that ended this way fail with, if they do.
 fn run_error(outcome: &RunOutcome) -> Option<RpcError> {
     match outcome {
-        RunOutcome::Error { message, auth } => Some(prompt_error(message, *auth)),
+        RunOutcome::Error(failure) => Some(prompt_error(failure)),
         _ => None,
     }
 }
@@ -402,7 +403,7 @@ impl Pump {
             (state.view.asks.clone(), Arc::clone(&state.ack_check))
         };
         for pending in pending {
-            self.forward(pending.id, &pending.ask);
+            self.forward(pending.id, &pending.ask, pending.origin.as_ref());
         }
         ack_check.notify_one();
         loop {
@@ -479,7 +480,7 @@ impl Pump {
         for wire in wire {
             match wire {
                 Wire::Update(update) => send(&self.params.conn, &update),
-                Wire::Ask { id, ask } => self.forward(id, &ask),
+                Wire::Ask { id, ask, origin } => self.forward(id, &ask, origin.as_ref()),
                 // The resolved event already dropped its request, which
                 // withdraws it.
                 Wire::CancelAsk(_) => {}
@@ -581,12 +582,12 @@ impl Pump {
     }
 
     /// Only the kinds this client advertised are routed here.
-    fn forward(&mut self, id: AskId, ask: &Ask) {
+    fn forward(&mut self, id: AskId, ask: &Ask, origin: Option<&Origin>) {
         let session = &self.params.session;
         let (method, request, reading) = match ask {
             Ask::Permission(permission) => (
                 REQUEST_PERMISSION,
-                serde_json::to_value(self.permission_request(permission)),
+                serde_json::to_value(self.permission_request(permission, origin)),
                 Reading::Permission,
             ),
             // v2 reads the form v1 has, field for field.
@@ -657,15 +658,16 @@ impl Pump {
     }
 
     /// A child's permission goes to the child session, whose call it is.
-    fn permission_request(&self, ask: &PermissionAsk) -> RequestPermissionRequest {
-        let session = ask
-            .origin
-            .as_ref()
-            .map_or(&self.params.session, |origin| &origin.child);
+    fn permission_request(
+        &self,
+        ask: &PermissionAsk,
+        origin: Option<&Origin>,
+    ) -> RequestPermissionRequest {
+        let session = origin.map_or(&self.params.session, |origin| &origin.child);
         let call = self
             .params
             .encoder
-            .permission_call(&lock(&self.params.state).view, ask);
+            .permission_call(&lock(&self.params.state).view, ask, origin);
         RequestPermissionRequest::new(
             session.0.clone(),
             permissions::scope(ask),
@@ -791,7 +793,7 @@ mod tests {
                 reason: DoneReason::EndTurn,
                 num_turns: 1,
             },
-            totals: SessionTotals::default(),
+            spent: SessionTotals::default(),
         }
     }
 
@@ -958,7 +960,7 @@ mod tests {
                 by: by.map(|subscription| SubscriptionId(subscription.into())),
                 ..root(SessionEvent::AskResolved {
                     id: ask.clone(),
-                    by: resolver.clone(),
+                    resolver: resolver.clone(),
                 })
             };
             assert!(pump.on_event(resolved).is_continue());

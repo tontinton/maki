@@ -46,6 +46,7 @@ use crate::services::commands::{Attached, Queued, SessionCommands};
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
 const ITEM_TAKEN: &str = "the run in flight already took the item";
+const BEFORE_NOT_QUEUED: &str = "the item to move before is not queued";
 const CALL_NOT_RUNNING: &str = "no call of the session runs under this id";
 const SUBAGENT_NOT_RUNNING: &str = "no subagent of the session runs under this id";
 const NO_CONFIG: &str = "the session announced no config";
@@ -614,7 +615,7 @@ impl Driver {
         for (id, origin) in asks {
             let resolved = SessionEvent::AskResolved {
                 id,
-                by: AskResolver::Withdrawn,
+                resolver: AskResolver::Withdrawn,
             };
             self.log.publish(origin, None, resolved);
         }
@@ -1001,7 +1002,7 @@ impl Driver {
         for (id, origin) in self.router.expire() {
             let resolved = SessionEvent::AskResolved {
                 id,
-                by: AskResolver::Timeout,
+                resolver: AskResolver::Timeout,
             };
             self.log.publish(origin, None, resolved);
         }
@@ -1045,7 +1046,7 @@ impl Driver {
             for (id, origin) in self.router.allow_runs_of(by) {
                 let resolved = SessionEvent::AskResolved {
                     id,
-                    by: AskResolver::Answered,
+                    resolver: AskResolver::Answered,
                 };
                 self.log.publish(origin, Some(by.clone()), resolved);
             }
@@ -1128,7 +1129,7 @@ impl Driver {
                 self.unqueue(item, DropReason::Removed, by)?;
                 Ok(CommandAck::Accepted)
             }
-            Command::QueueMove { item, to } => self.requeue(&item, to, by),
+            Command::QueueMove { item, before } => self.requeue(&item, before.as_ref(), by),
             Command::EndInput => {
                 self.input_ended = true;
                 self.end_if_drained();
@@ -1139,7 +1140,7 @@ impl Driver {
                 let origin = self.router.answer(&ask, answer)?;
                 let resolved = SessionEvent::AskResolved {
                     id: ask,
-                    by: AskResolver::Answered,
+                    resolver: AskResolver::Answered,
                 };
                 self.log.publish(origin, Some(by.clone()), resolved);
                 Ok(CommandAck::Accepted)
@@ -1272,27 +1273,30 @@ impl Driver {
     }
 
     /// An item the run in flight took cannot move any more. It is refused,
-    /// and the run keeps it.
+    /// and the run keeps it. One the run took may still be `before`, since
+    /// it stays in the queue until it lands.
     fn requeue(
         &mut self,
         item: &QueueItemId,
-        to: u32,
+        before: Option<&QueueItemId>,
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         self.steering.withdraw();
         let mut items = self.log.view.queue.clone();
-        let from = items.iter().position(|queued| queued.id == *item);
-        let moved = match from {
+        let at = |id: &QueueItemId| items.iter().position(|queued| queued.id == *id);
+        let from = at(item);
+        let to = before.map_or(Some(items.len()), at);
+        let moved = match (from, to) {
             _ if self.steering.holds(item) => Err(rejected(RejectCode::ItemNotQueued, ITEM_TAKEN)),
-            Some(from) => {
+            (Some(from), Some(to)) => {
                 let moved = items.remove(from);
-                let to = usize::try_from(to).map_or(items.len(), |to| to.min(items.len()));
-                items.insert(to, moved);
+                items.insert(if to > from { to - 1 } else { to }, moved);
                 self.log
                     .publish(None, Some(by.clone()), SessionEvent::Queue { items });
                 Ok(CommandAck::Accepted)
             }
-            None => Err(rejected(RejectCode::ItemNotQueued, ITEM_NOT_QUEUED)),
+            (None, _) => Err(rejected(RejectCode::ItemNotQueued, ITEM_NOT_QUEUED)),
+            (Some(_), None) => Err(rejected(RejectCode::ItemNotQueued, BEFORE_NOT_QUEUED)),
         };
         self.offer_steering();
         moved
@@ -1541,7 +1545,6 @@ impl Driver {
             raw_input,
             scopes: request.scopes,
             reason: request.reason,
-            origin: origin.clone(),
             file_context,
             project_answers: self.project_answers.clone(),
         }));

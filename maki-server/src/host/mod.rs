@@ -30,7 +30,9 @@ use maki_protocol::{
     SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
-use maki_providers::{Message, TokenUsage as ProviderTokenUsage, settle_session};
+use maki_providers::{
+    LOG_FORMAT_VERSION, Message, TokenUsage as ProviderTokenUsage, settle_session,
+};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
@@ -460,6 +462,7 @@ impl LocalHost {
                     .map(|key| (key.to_owned(), FEATURE_VERSION))
                     .collect(),
                 logins: providers,
+                message_format: LOG_FORMAT_VERSION,
             },
             params,
             registry,

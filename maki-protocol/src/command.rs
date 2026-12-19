@@ -41,11 +41,14 @@ pub enum Command {
     QueueRemove {
         item: QueueItemId,
     },
-    /// Rejected like `QueueRemove`, an item the run took included. It never
-    /// cuts a run.
+    /// Puts `item` right before `before`, another item of this session's
+    /// queue, or last when `None`. Named by id, not index, so a move never
+    /// lands wrong when the queue changed in flight. Rejected like
+    /// `QueueRemove` when either item is not queued, an item the run took
+    /// included. It never cuts a run.
     QueueMove {
         item: QueueItemId,
-        to: u32,
+        before: Option<QueueItemId>,
     },
     /// Like `Prompt`, and it reaches the model now: the item queues behind
     /// earlier steers and ahead of the rest (`QueueItem::steer`), and joins

@@ -22,6 +22,7 @@ use maki_protocol::{
     SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
     Subscription, SubscriptionId, UiSupport,
 };
+use maki_providers::LOG_FORMAT_VERSION;
 use maki_server::every_case;
 use maki_server::services::models::ModelCatalog;
 use maki_server::testing::{
@@ -42,15 +43,18 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::frontend::OUTPUT_BUDGET;
 use super::{
-    DETACH, DROP, Detach, END, EVENT, Event, INFO, OPEN, PROTOCOL_VERSION, SEND, SUBSCRIBE,
-    StreamTag, Subscribe, Subscribed, Tagged, api_error, initialize, rpc_error,
+    DETACH, DROP, Detach, END, EVENT, Event, INFO, OPEN, PROTOCOL_VERSION, SEND,
+    SESSION_API_VERSION, SUBSCRIBE, StreamTag, Subscribe, Subscribed, Tagged, api_error,
+    check_initialized, initialize, initialize_at, rpc_error,
 };
 use crate::connection::test_support::{RawPeer, cancel_request, notification, pipe, request};
 use crate::connection::{
     ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, PARAMS, RESULT, RpcError, lock,
 };
 use crate::front::{self, INITIALIZE};
-use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost, TIMED_OUT};
+use crate::remote_host::{
+    DialedReader, DialedWriter, Dialer, NEWER_MESSAGES, RemoteHost, TIMED_OUT,
+};
 use crate::server::{Service, serve_on};
 
 const PIPE_CAPACITY: usize = 64 * 1024;
@@ -69,6 +73,8 @@ const FUTURE_EVENT: &str = "_sh.maki/from_a_newer_host";
 const FUTURE_FIELD: &str = "detail";
 const V1_OFFERED: &str = "offered ACP v1";
 const V2_OFFERED: &str = "offered ACP v2";
+const NEWER_SESSION_API: &str = "speaks session api";
+const PEER: &str = "the host";
 const CONNECT_FAILED: &str = "the remote host connects";
 const OPEN_FAILED: &str = "the session opens";
 const SUBSCRIBE_FAILED: &str = "the subscription is made";
@@ -83,6 +89,8 @@ const LOST_OR_REPEATED: &str = "an event was lost or repeated across the reconne
 const NOT_PASSED_ON: &str = "an event crossed the wire changed";
 const ACP_TAKEN: &str = "a host that only speaks ACP was taken for a maki host";
 const ANSWERED: &str = "a host that never answered was taken as connected";
+const NEWER_TAKEN: &str = "a host whose messages this build cannot read was taken";
+const NOT_SETTLED: &str = "the host did not answer the session api both speak";
 const SUBSCRIPTION: &str = "scripted-subscription";
 const EPOCH: &str = "scripted-epoch";
 const CAUGHT_UP: u64 = 7;
@@ -189,10 +197,14 @@ fn scripted<const N: usize>() -> (Arc<dyn Dialer>, [RawPeer; N]) {
 
 /// Answers a dial as a native host does.
 async fn greet(host: &mut RawPeer) {
+    greet_as(host, HostInfo::default()).await;
+}
+
+async fn greet_as(host: &mut RawPeer, info: HostInfo) {
     let initialize = expect(host, INITIALIZE).await;
     host.answer(&initialize, super::initialize()).await;
-    let info = expect(host, INFO).await;
-    host.answer(&info, to_value(HostInfo::default())).await;
+    let asked = expect(host, INFO).await;
+    host.answer(&asked, to_value(info)).await;
 }
 
 async fn expect(peer: &mut RawPeer, method: &str) -> Value {
@@ -300,11 +312,20 @@ async fn guarded<T>(test: impl Future<Output = T>) -> T {
     timeout(HANG_GUARD, test).await.expect(HUNG)
 }
 
-/// Answers a dial as a maki that only speaks ACP `version` does.
-async fn refuse(host: &mut RawPeer, version: u64) {
+/// Answers a dial's `initialize` as a peer the client cannot speak to.
+async fn refuse(host: &mut RawPeer, answer: Value) {
     let initialize = expect(host, INITIALIZE).await;
-    host.answer(&initialize, json!({ PROTOCOL_VERSION: version }))
-        .await;
+    host.answer(&initialize, answer).await;
+}
+
+/// What a maki that only speaks ACP `version` answers.
+fn acp(version: u64) -> Value {
+    json!({ PROTOCOL_VERSION: version })
+}
+
+/// What a maki host of a later, breaking session api answers.
+fn newer_session_api() -> Value {
+    initialize_at(SESSION_API_VERSION + 1)
 }
 
 /// One subscription, read through and folded.
@@ -614,35 +635,77 @@ async fn a_login_runs_where_the_transport_says() {
 }
 
 /// A maki that only speaks ACP answers a maki peer's `initialize` with
-/// the version it picked. It is refused under its name, and for good: met
-/// on a redial, it stops the redialing. Had the client dialed on, it would
-/// have found no host, and the call would fail with that instead.
-#[test_case(1, V1_OFFERED, false ; "v1_at_connect")]
-#[test_case(2, V2_OFFERED, false ; "v2_at_connect")]
-#[test_case(1, V1_OFFERED, true ; "v1_on_redial")]
-#[test_case(2, V2_OFFERED, true ; "v2_on_redial")]
+/// the version it picked, and a maki host of a later session api with that
+/// one. Either is refused under what it offered, and for good: met on a
+/// redial, it stops the redialing. Had the client dialed on, it would have
+/// found no host, and the call would fail with that instead.
+#[test_case(acp(1), V1_OFFERED, false ; "v1_at_connect")]
+#[test_case(acp(2), V2_OFFERED, false ; "v2_at_connect")]
+#[test_case(acp(1), V1_OFFERED, true ; "v1_on_redial")]
+#[test_case(acp(2), V2_OFFERED, true ; "v2_on_redial")]
+#[test_case(newer_session_api(), NEWER_SESSION_API, false ; "newer_session_api_at_connect")]
+#[test_case(newer_session_api(), NEWER_SESSION_API, true ; "newer_session_api_on_redial")]
 #[tokio::test(start_paused = true)]
-async fn a_host_that_only_speaks_acp_is_refused_for_good(
-    version: u64,
-    offered: &str,
-    on_redial: bool,
-) {
+async fn a_host_of_another_wire_is_refused_for_good(answer: Value, offered: &str, on_redial: bool) {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let connect = RemoteHost::connect(dialer, FEED_CAPACITY);
     let refused = match on_redial {
-        false => join(connect, refuse(&mut first, version)).await.0.err(),
+        false => join(connect, refuse(&mut first, answer)).await.0.err(),
         true => {
             let (remote, ()) = join(connect, greet(&mut first)).await;
             let remote = remote.expect(CONNECT_FAILED);
             drop(first);
-            guarded(refuse(&mut second, version)).await;
+            guarded(refuse(&mut second, answer)).await;
             guarded(remote.list(ListFilter::default())).await.err()
         }
     };
-    let Some(ApiError::Transport { message }) = refused else {
+    let Some(ApiError::Incompatible { message }) = refused else {
         panic!("{ACP_TAKEN}");
     };
     assert!(message.contains(offered), "{message}");
+}
+
+/// A host answers a client of a later session api with the version both
+/// speak, the lower one. That client then refuses it, but by name.
+#[tokio::test(start_paused = true)]
+async fn a_host_answers_the_session_api_both_speak() {
+    let cwd = TempDir::new().unwrap();
+    let (host, _state) = local_host(Vec::new(), HostSettings::default());
+    let (reader, writer, mut client) = pipe();
+    tokio::spawn(serve_on(
+        Pipes::new(host, cwd.path()).service(),
+        reader,
+        writer,
+    ));
+    client
+        .send(&request(json!(0), INITIALIZE, newer_session_api()))
+        .await;
+    let answer = client.recv().await;
+    assert!(
+        check_initialized(&answer[RESULT], PEER).is_ok(),
+        "{NOT_SETTLED}: {answer}"
+    );
+}
+
+/// `Role` and `MessageKind` have no `Unknown`, so a host that writes
+/// messages in a newer format is refused for good, naming both formats,
+/// rather than have whole messages dropped.
+#[tokio::test(start_paused = true)]
+async fn a_host_with_newer_messages_is_refused_for_good() {
+    let (dialer, [mut host]) = scripted::<1>();
+    let newer = HostInfo {
+        message_format: LOG_FORMAT_VERSION + 1,
+        ..HostInfo::default()
+    };
+    let connect = RemoteHost::connect(dialer, FEED_CAPACITY);
+    let (connected, ()) = guarded(join(connect, greet_as(&mut host, newer))).await;
+    let Err(ApiError::Incompatible { message }) = connected else {
+        panic!("{NEWER_TAKEN}");
+    };
+    assert!(message.contains(NEWER_MESSAGES), "{message}");
+    for format in [LOG_FORMAT_VERSION + 1, LOG_FORMAT_VERSION] {
+        assert!(message.contains(&format.to_string()), "{message}");
+    }
 }
 
 /// A peer that takes the connection and never answers is given up on once
@@ -856,7 +919,7 @@ async fn a_stream_dropped_while_subscribing_never_attaches() {
     };
     let refusal: RpcError = serde_json::from_value(answer[ERROR].clone()).expect(NOT_DETACHED);
     assert!(
-        matches!(api_error(refusal), ApiError::NotSubscribed { .. }),
+        matches!(api_error(DETACH, refusal), ApiError::NotSubscribed { .. }),
         "{NOT_DETACHED}"
     );
 }

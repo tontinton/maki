@@ -22,6 +22,7 @@ use maki_protocol::{
     SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
     Subscriber, Subscription, SubscriptionId,
 };
+use maki_providers::LOG_FORMAT_VERSION;
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -36,9 +37,9 @@ use tracing::{debug, warn};
 use crate::connection::{Connection, Handler, Notification, lock};
 use crate::front::INITIALIZE;
 use crate::native::{
-    self, CLOSE, DELETE, DETACH, DROP, Detach, END, EVENT, Event, INFO, LIST, LOGIN, LOGIN_DONE,
-    LOGIN_PASTE, LOGOUT, Login, LoginId, Logout, OPEN, Paste, SEND, SUBSCRIBE, SendParams, Session,
-    StreamTag, Subscribe, Subscribed, Tagged, api_error,
+    self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, LOGIN,
+    LOGIN_DONE, LOGIN_PASTE, LOGOUT, Listed, Login, LoginId, Logout, OPEN, Paste, SEND, SUBSCRIBE,
+    SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, UPGRADE, api_error,
 };
 
 const PEER: &str = "the maki host";
@@ -54,6 +55,7 @@ const REBIND_TIMEOUT: Duration = Duration::from_secs(10);
 const UNREADABLE: &str = "unreadable answer";
 const HOST_GONE: &str = "the connection to the host is gone";
 pub(crate) const TIMED_OUT: &str = "did not answer in time";
+pub(crate) const NEWER_MESSAGES: &str = "writes messages in a newer format";
 
 pub type DialedReader = Box<dyn AsyncRead + Send + Unpin>;
 pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
@@ -272,8 +274,8 @@ fn replay_complete(events: &[Sequenced]) -> Option<usize> {
 /// Why a dial gave no connection.
 enum Unreached {
     Lost(ApiError),
-    /// The peer is no maki host, or an older one, so dialing again changes
-    /// nothing.
+    /// The peer is no maki host, an older one, or one whose messages this
+    /// build cannot read, so dialing again changes nothing.
     Refused(ApiError),
 }
 
@@ -514,7 +516,7 @@ impl Shared {
                     let detach = Detach {
                         subscription: stray.id,
                     };
-                    if let Err(e) = call::<()>(conn, DETACH, &detach).await {
+                    if let Err(e) = call::<Done>(conn, DETACH, &detach).await {
                         debug!(stream, error = %e, "could not detach a stray subscription");
                     }
                 }
@@ -564,14 +566,26 @@ async fn reconnect(shared: &Arc<Shared>, dialer: &dyn Dialer) -> Result<Connecti
     }
 }
 
-/// Makes sure the peer serves the native wire, and learns what it does.
+/// Makes sure the peer serves the native wire, and learns what it does. A
+/// host whose `Message`s are newer than this build's is refused: `Role` and
+/// `MessageKind` have no `Unknown`, so whole messages would be dropped.
 async fn introduce(conn: &Connection) -> Result<HostInfo, Unreached> {
     let answer = conn
         .request(INITIALIZE, native::initialize())
         .await
-        .map_err(|e| Unreached::Lost(api_error(e)))?;
+        .map_err(|e| Unreached::Lost(api_error(INITIALIZE, e)))?;
     native::check_initialized(&answer, PEER).map_err(Unreached::Refused)?;
-    call(conn, INFO, Map::new()).await.map_err(Unreached::Lost)
+    let info: HostInfo = call(conn, INFO, Map::new())
+        .await
+        .map_err(Unreached::Lost)?;
+    if info.message_format > LOG_FORMAT_VERSION {
+        let found = info.message_format;
+        let message = format!(
+            "{PEER} {NEWER_MESSAGES} ({found}), this maki reads up to {LOG_FORMAT_VERSION}, {UPGRADE}"
+        );
+        return Err(Unreached::Refused(ApiError::Incompatible { message }));
+    }
+    Ok(info)
 }
 
 impl RemoteHost {
@@ -648,7 +662,8 @@ impl SessionApi for RemoteHost {
     }
 
     async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
-        self.call(LIST, filter).await
+        let Listed { sessions } = self.call(LIST, filter).await?;
+        Ok(sessions)
     }
 
     async fn send(
@@ -691,7 +706,7 @@ impl SessionApi for RemoteHost {
         let detach = Detach {
             subscription: sub.clone(),
         };
-        self.call(DETACH, detach).await
+        self.call::<Done>(DETACH, detach).await.map(drop)
     }
 
     async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError> {
@@ -699,7 +714,9 @@ impl SessionApi for RemoteHost {
     }
 
     async fn delete(&self, id: SessionId) -> Result<(), ApiError> {
-        self.call(DELETE, Session { session: id }).await
+        self.call::<Done>(DELETE, Session { session: id })
+            .await
+            .map(drop)
     }
 
     fn info(&self) -> HostInfo {
@@ -725,7 +742,9 @@ impl SessionApi for RemoteHost {
         Ok(LoginFlow {
             page,
             paste,
-            done: Box::pin(async move { done.await.map(|_| ()).map_err(api_error) }),
+            done: Box::pin(
+                async move { done.await.map(drop).map_err(|e| api_error(LOGIN_DONE, e)) },
+            ),
         })
     }
 
@@ -733,7 +752,7 @@ impl SessionApi for RemoteHost {
         let logout = Logout {
             provider: provider.to_owned(),
         };
-        self.call(LOGOUT, logout).await
+        self.call::<Done>(LOGOUT, logout).await.map(drop)
     }
 }
 
@@ -743,7 +762,10 @@ async fn call<T: DeserializeOwned>(
     params: impl Serialize,
 ) -> Result<T, ApiError> {
     let params = serde_json::to_value(params).map_err(|e| internal(&e))?;
-    let answer = conn.request(method, params).await.map_err(api_error)?;
+    let answer = conn
+        .request(method, params)
+        .await
+        .map_err(|e| api_error(method, e))?;
     serde_json::from_value(answer).map_err(|e| transport(&format!("{UNREADABLE} to {method}: {e}")))
 }
 

@@ -326,7 +326,22 @@ impl Floats {
             UiEvent::Dropped { call } => {
                 calls::refuse(call, from);
             }
-            other @ (UiEvent::Keybind { .. } | UiEvent::Unknown(_)) => {
+            // Spent like a key whose binding went away, so the client lets
+            // go of the keys it held behind it.
+            UiEvent::Keybind { ticket, keymap } => {
+                tracing::debug!(
+                    ticket,
+                    keymap,
+                    "keybind dropped: not run for remote clients yet"
+                );
+                // Tickets are numbered per client, so a release must never
+                // reach another one.
+                if let Some(from) = from {
+                    let done = UiRequest::KeybindDone { ticket };
+                    self.0.lock().route(UiTarget::Client(from.clone()), done);
+                }
+            }
+            other @ UiEvent::Unknown(_) => {
                 tracing::debug!(event = ?other, "ui event dropped: not taken by this host yet");
             }
         }
@@ -641,6 +656,8 @@ mod tests {
     const SECOND: &str = "second";
     const KEY: &str = "<C-n>";
     const CURSOR_ROW: u32 = 1;
+    const TICKET: u64 = 9;
+    const KEYMAP: u64 = 4;
 
     fn routed(rx: &mut UnboundedReceiver<Routed>) -> Routed {
         rx.try_recv().expect("expected a ui request")
@@ -906,6 +923,26 @@ mod tests {
                 key: KEY.into()
             }
         );
+    }
+
+    /// The host runs no remote keybinds yet, so it spends the key at once
+    /// rather than leave the client holding the keys typed after it.
+    #[test]
+    fn a_keybind_is_released_to_its_client() {
+        let (floats, mut ui) = Floats::recording();
+        let client = SubscriptionId(CLIENT.into());
+
+        floats.take_event(
+            Some(&client),
+            UiEvent::Keybind {
+                ticket: TICKET,
+                keymap: KEYMAP,
+            },
+        );
+
+        let released = routed(&mut ui);
+        assert_eq!(released.to, UiTarget::Client(client));
+        assert_eq!(released.request, UiRequest::KeybindDone { ticket: TICKET });
     }
 
     #[derive(Clone, Copy, Debug)]

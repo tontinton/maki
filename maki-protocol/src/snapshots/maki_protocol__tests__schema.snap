@@ -35,6 +35,10 @@ expression: catalog()
     },
     {
       "message": "hello",
+      "type": "incompatible"
+    },
+    {
+      "message": "hello",
       "type": "internal"
     }
   ],
@@ -43,11 +47,6 @@ expression: catalog()
       "file_context": {
         "old_text": "hello",
         "path": "/work/src/main.rs"
-      },
-      "origin": {
-        "child": "3n1JkqdKt4wRBXkNUyC5Ew",
-        "depth": 1,
-        "parent_tool_call": "toolu_01"
       },
       "project_answers": "session_until_trusted",
       "raw_input": {
@@ -296,8 +295,8 @@ expression: catalog()
       "type": "queue_remove"
     },
     {
+      "before": "q-2",
       "item": "q-1",
-      "to": 0,
       "type": "queue_move"
     },
     {
@@ -543,9 +542,13 @@ expression: catalog()
   ],
   "Failure": [
     {
-      "auth": true,
+      "kind": "auth",
       "message": "hello"
     }
+  ],
+  "FailureKind": [
+    "auth",
+    "other"
   ],
   "FileContext": [
     {
@@ -747,12 +750,14 @@ expression: catalog()
           "name": "OpenAI"
         }
       ],
+      "message_format": 3,
       "version": "0.8.0"
     },
     {
       "features": {
         "steer": 1
       },
+      "message_format": 3,
       "version": "0.8.0"
     }
   ],
@@ -805,7 +810,7 @@ expression: catalog()
     },
     {
       "cwd": null,
-      "live_only": true
+      "live_only": false
     }
   ],
   "LiveState": [
@@ -1054,11 +1059,6 @@ expression: catalog()
         "old_text": "hello",
         "path": "/work/src/main.rs"
       },
-      "origin": {
-        "child": "3n1JkqdKt4wRBXkNUyC5Ew",
-        "depth": 1,
-        "parent_tool_call": "toolu_01"
-      },
       "project_answers": "session_until_trusted",
       "raw_input": {
         "command": "hello"
@@ -1072,7 +1072,6 @@ expression: catalog()
     },
     {
       "file_context": null,
-      "origin": null,
       "project_answers": "session_until_trusted",
       "raw_input": {
         "command": "hello"
@@ -1272,7 +1271,7 @@ expression: catalog()
       "type": "done"
     },
     {
-      "auth": true,
+      "kind": "auth",
       "message": "hello",
       "type": "error"
     }
@@ -1360,7 +1359,7 @@ expression: catalog()
         "type": "done"
       },
       "run": "r-1",
-      "totals": {
+      "spent": {
         "cost": 0.25,
         "list_cost": 0.5,
         "usage": {
@@ -1464,10 +1463,10 @@ expression: catalog()
       "type": "ask"
     },
     {
-      "by": {
+      "id": "a-1",
+      "resolver": {
         "type": "timeout"
       },
-      "id": "a-1",
       "type": "ask_resolved"
     },
     {
@@ -1773,7 +1772,7 @@ expression: catalog()
     },
     {
       "failure": {
-        "auth": true,
+        "kind": "auth",
         "message": "hello"
       },
       "reason": "failed",
@@ -1814,6 +1813,7 @@ expression: catalog()
             "name": "OpenAI"
           }
         ],
+        "message_format": 3,
         "version": "0.8.0"
       },
       "id": "3n1JkqdKt4wRBXkNUyC5Ev"
@@ -1830,6 +1830,7 @@ expression: catalog()
             "name": "OpenAI"
           }
         ],
+        "message_format": 3,
         "version": "0.8.0"
       },
       "id": "3n1JkqdKt4wRBXkNUyC5Ev"
@@ -2449,6 +2450,10 @@ expression: catalog()
     {
       "call": 2,
       "type": "cancel"
+    },
+    {
+      "ticket": 9,
+      "type": "keybind_done"
     }
   ],
   "UiSupport": [

@@ -132,7 +132,7 @@ Maki's own clients get methods that ACP has no standard for. A client gets them 
 | Method | Key | What it does |
 |---|---|---|
 | `_sh.maki/steer` | `steer` | Sends a prompt that cuts into the running turn |
-| `_sh.maki/queue/move` | `queue_move` | Moves a waiting prompt to another place in the queue, so prompts no longer run in the order received |
+| `_sh.maki/queue/move` | `queue_move` | Moves the waiting prompt `messageId` right before the waiting prompt `beforeMessageId`, or to the end when that is left out, so prompts no longer run in the order received |
 | `_sh.maki/subagent/send` | `subagent_send` | Sends a prompt to a running subagent, where its session offers it |
 | `_sh.maki/tool/background` | `background` | Moves a running tool call to the background |
 | `_sh.maki/btw` | `btw` | Asks a side question, like `/btw` |
