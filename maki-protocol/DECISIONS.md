@@ -1008,7 +1008,10 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   what it took under the original `CommandKey`s, by a subscription of its own that it
   then detaches. Until then that work counts as busy and never idle, so no drain or
   idle stop drops it. A session that ran nothing was never stored, so the new worker
-  opens it anew under its id with the `StartConfig` it first opened with. A worker
+  opens it anew under its id with the `StartConfig` it first opened with. Every call
+  that resumes a session at once, the daemon's and any client's, shares one resume,
+  since a second open in the new worker would find the session claimed. That resume
+  waits until the old worker is gone and the session's claim is let go. A worker
   being let go refuses commands, and its clients' streams end before the daemon's
   removals, which they must not read as their prompts dropped.
 - **Worker crash.** A worker that dies fails its calls in flight with an error naming

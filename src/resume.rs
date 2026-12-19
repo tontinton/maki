@@ -514,9 +514,7 @@ mod tests {
             ..Default::default()
         };
         let claim = SessionClaim::acquire(id, storage).expect(CLAIMED);
-        session
-            .save(&claim, storage)
-            .expect(SAVED);
+        session.save(&claim, storage).expect(SAVED);
         session.id
     }
 
@@ -592,8 +590,8 @@ mod tests {
     fn a_fork_leaves_the_session_it_copied_free() {
         let (_dir, storage, cwd, stored) = storage_with_stored_session();
 
-        let resolved = resolve(&cli(&["--fork-session", "-c"], stored), &cwd, &storage)
-            .expect(RESOLVES);
+        let resolved =
+            resolve(&cli(&["--fork-session", "-c"], stored), &cwd, &storage).expect(RESOLVES);
 
         assert_ne!(resolved.id.id(), stored);
         SessionClaim::acquire(stored, &storage).expect(ORIGINAL_FREE);
@@ -631,8 +629,8 @@ mod tests {
     fn continue_without_history_is_fresh() {
         let (_dir, storage, cwd) = empty_storage();
 
-        let resolved = resolve(&cli(&["-c"], MakiId::generate()), &cwd, &storage)
-            .expect(MISSING_HISTORY_OK);
+        let resolved =
+            resolve(&cli(&["-c"], MakiId::generate()), &cwd, &storage).expect(MISSING_HISTORY_OK);
 
         assert_eq!(resolved.start_type, START_FRESH);
         assert!(resolved.session.is_none());
@@ -674,14 +672,8 @@ mod tests {
 
         let copy = StoredSession::load(resolved.id.id(), &storage).expect(COPY_ON_DISK);
         assert_eq!(copy.messages().len(), 1);
-        assert_eq!(
-            copy.cwd, FORK_CWD,
-            "{COPY_CWD}"
-        );
-        assert_eq!(
-            copy.token_usage.input, 0,
-            "{COPY_USAGE}"
-        );
+        assert_eq!(copy.cwd, FORK_CWD, "{COPY_CWD}");
+        assert_eq!(copy.token_usage.input, 0, "{COPY_USAGE}");
         let original = StoredSession::load(stored, &storage).expect(SURVIVED);
         assert_eq!(original.cwd, cwd, "{SURVIVED}");
         assert_eq!(

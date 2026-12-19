@@ -60,6 +60,12 @@ const KILL_GRACE: Duration = Duration::from_secs(5);
 /// How long a restart waits for the commands already on their way to the
 /// worker, whose items it must take along.
 const SENDS_WAIT: Duration = Duration::from_secs(10);
+/// How long a revive waits for the session's claim to be let go, which a
+/// worker may hold a while after its connection is gone. Past it the open
+/// goes ahead and names whoever still holds it.
+const CLAIM_WAIT: Duration = Duration::from_secs(5);
+/// A claim lock tells no one when it is let go, so it is asked again.
+const CLAIM_POLL: Duration = Duration::from_millis(20);
 /// Names the daemon's removals of what a let go worker still queued.
 const TAKE_KEY: &str = "maki-serve-take-";
 /// How long a worker runs no session before it is let go, which gives
@@ -90,6 +96,10 @@ struct WorkerId(u64);
 /// A folder's worker from its first call on, shared by every call that
 /// waits for it to start.
 type Starting = Shared<BoxFuture<'static, Result<Arc<Worker>, ApiError>>>;
+
+/// A session's revive, shared by every call that brings it back at once:
+/// two opens of it in one worker would collide on its claim.
+type Reviving = Starting;
 
 struct Worker {
     id: WorkerId,
@@ -243,6 +253,7 @@ struct State {
     /// Every worker that answered, until its process is gone.
     workers: HashMap<WorkerId, Arc<Worker>>,
     sessions: HashMap<SessionId, Placed>,
+    reviving: HashMap<SessionId, Reviving>,
     subscriptions: HashMap<SubscriptionId, Subscribed>,
     last_worker: u64,
     last_stream: u64,
@@ -521,17 +532,6 @@ impl Inner {
         moved
     }
 
-    /// Whether `worker` runs under the trust the store holds now. One that
-    /// does not is let go and waited out, so a new one can claim its
-    /// sessions.
-    async fn holds_trust(self: &Arc<Self>, worker: &Arc<Worker>) -> bool {
-        if !self.retire_if_trust_moved(worker).await {
-            return true;
-        }
-        worker.wound_down().await;
-        false
-    }
-
     /// The workers that ran no session and served no call for
     /// [`IDLE_WORKER_GRACE`], taken off their folder so nothing new reaches
     /// them. `idle_since` carries what earlier checks saw.
@@ -783,38 +783,83 @@ impl Inner {
     }
 
     /// The worker that runs `id`, bringing it back in a new one if its own
-    /// went away.
+    /// went away or no longer runs under the trust the store holds.
     async fn routed(
         self: &Arc<Self>,
         id: &SessionId,
         caller: Caller,
     ) -> Result<Arc<Worker>, ApiError> {
         match self.fate(id) {
-            Some(Fate::Live(worker)) => match self.holds_trust(&worker).await {
-                true => Ok(worker),
-                false => self.revive(id, caller).await,
+            Some(Fate::Live(worker)) => match self.retire_if_trust_moved(&worker).await {
+                false => Ok(worker),
+                true => self.revive(id, caller).await,
             },
             Some(Fate::Lost | Fate::Moving) => self.revive(id, caller).await,
             None => Err(self.unknown(id).await),
         }
     }
 
+    /// Joins the session's revive under way, or starts one. The daemon's
+    /// carry and a client back at once must not both open it. A drain
+    /// refuses a client here, and the revive itself serves both callers.
     async fn revive(
         self: &Arc<Self>,
         id: &SessionId,
         caller: Caller,
     ) -> Result<Arc<Worker>, ApiError> {
-        let (folder, policy, mcp_servers, config) = {
+        let reviving = {
+            let mut state = lock(&self.state);
+            if state.draining && caller == Caller::Client {
+                return Err(transport(DRAINING));
+            }
+            let inner = Arc::clone(self);
+            let session = id.clone();
+            state
+                .reviving
+                .entry(id.clone())
+                .or_insert_with(|| {
+                    async move {
+                        let revived = inner.bring_back(&session).await;
+                        lock(&inner.state).reviving.remove(&session);
+                        revived
+                    }
+                    .boxed()
+                    .shared()
+                })
+                .clone()
+        };
+        reviving.await
+    }
+
+    /// Opens the session in its folder's current worker, once the worker
+    /// it last ran on is gone and let go of its claim.
+    async fn bring_back(self: &Arc<Self>, id: &SessionId) -> Result<Arc<Worker>, ApiError> {
+        let (folder, policy, mcp_servers, config, last) = {
             let state = lock(&self.state);
             let placed = state.sessions.get(id).ok_or_else(|| ended(id))?;
+            // A caller that read its fate before the last revive ended.
+            if let Fate::Live(worker) = placed.fate.now()
+                && !worker.retiring.load(Ordering::Acquire)
+            {
+                return Ok(worker);
+            }
+            let last = match &placed.fate {
+                Fate::Live(worker) => Some(Arc::clone(worker)),
+                Fate::Lost | Fate::Moving => None,
+            };
             (
                 placed.folder.clone(),
                 placed.policy.clone(),
                 placed.mcp_servers.clone(),
                 placed.config.clone(),
+                last,
             )
         };
-        let worker = self.current_worker(&folder, caller).await?;
+        if let Some(last) = last {
+            last.wound_down().await;
+        }
+        self.claim_released(id).await;
+        let worker = self.current_worker(&folder, Caller::Daemon).await?;
         let resume = OpenSession::Resume {
             id: id.clone(),
             cwd: Some(folder.clone()),
@@ -834,8 +879,7 @@ impl Inner {
                     mcp_servers,
                 };
                 match worker.host.open(again).await {
-                    // The daemon carrying its held work and a client
-                    // brought it back at once, and the other was first.
+                    // A client's open of its id was first.
                     Ok(_)
                     | Err(ApiError::Rejected {
                         code: RejectCode::SessionExists,
@@ -853,6 +897,36 @@ impl Inner {
         }
         info!(session = %id, folder = %worker.folder.display(), "session resumed in a new worker");
         Ok(Arc::clone(&*worker))
+    }
+
+    /// A worker's connection may be gone before its process exits, or
+    /// before its sessions save and let go of their claims, and the next
+    /// worker would find the session open elsewhere.
+    async fn claim_released(&self, id: &SessionId) {
+        let Ok(reference) = session_ref(id) else {
+            return;
+        };
+        let session = reference.id();
+        let mut checks = interval(CLAIM_POLL);
+        let released = async {
+            loop {
+                checks.tick().await;
+                let storage = self.storage.clone();
+                let held = spawn_blocking(move || SessionClaim::is_held(session, &storage))
+                    .await
+                    .unwrap_or_default();
+                if !held {
+                    return;
+                }
+            }
+        };
+        if timeout(CLAIM_WAIT, released).await.is_err() {
+            warn!(
+                session = %id,
+                wait = ?CLAIM_WAIT,
+                "the session's claim is still held, opening it anyway"
+            );
+        }
     }
 
     /// Where a session runs that names no folder: where it runs now, or ran
@@ -1279,9 +1353,10 @@ impl SessionApi for Supervisor {
                 config,
                 mcp_servers,
             } => {
-                if let Some(Fate::Live(worker)) = inner.fate(&id)
-                    && inner.holds_trust(&worker).await
-                {
+                // One placed here comes back by the revive its other callers
+                // share, with the frame it first opened with (decision 6).
+                if inner.fate(&id).is_some() {
+                    let worker = inner.routed(&id, Caller::Client).await?;
                     let request = OpenSession::Resume {
                         id,
                         cwd,

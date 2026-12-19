@@ -105,6 +105,7 @@ const NOT_WAITED: &str = "the restart read the queue before a send in flight was
 const NOT_CARRIED: &str = "the held prompt did not reach the next worker under its key";
 const NOT_BUSY: &str = "held work did not keep the daemon busy";
 const NOT_HUNG_UP: &str = "the let go worker's input did not end";
+const REVIVED_TWICE: &str = "the session was opened again in the worker that revives it";
 
 /// Starts a real host behind `maki acp` for each folder, over pipes a test
 /// can cut like a crash.
@@ -303,6 +304,15 @@ fn to_value(value: impl Serialize) -> Value {
 /// back its stream.
 async fn serve_subscribe(worker: &mut RawPeer, id: &str, queue: Vec<QueueItem>) -> u64 {
     let asked = expect(worker, SUBSCRIBE).await;
+    answer_subscribe(worker, &asked, id, queue).await
+}
+
+async fn answer_subscribe(
+    worker: &mut RawPeer,
+    asked: &Value,
+    id: &str,
+    queue: Vec<QueueItem>,
+) -> u64 {
     let subscribe: Subscribe = serde_json::from_value(asked[PARAMS].clone()).unwrap();
     for event in [
         SessionEvent::Queue { items: queue },
@@ -324,7 +334,7 @@ async fn serve_subscribe(worker: &mut RawPeer, id: &str, queue: Vec<QueueItem>) 
         id: SubscriptionId(id.into()),
         epoch: LogEpoch(EPOCH.into()),
     };
-    worker.answer(&asked, to_value(subscribed)).await;
+    worker.answer(asked, to_value(subscribed)).await;
     subscribe.stream
 }
 
@@ -332,10 +342,14 @@ async fn serve_subscribe(worker: &mut RawPeer, id: &str, queue: Vec<QueueItem>) 
 /// has no stream left to drop.
 async fn serve_detach(worker: &mut RawPeer, stream: u64) {
     let asked = expect(worker, DETACH).await;
+    answer_detach(worker, &asked, stream).await;
+}
+
+async fn answer_detach(worker: &mut RawPeer, asked: &Value, stream: u64) {
     worker
         .send(&notification(END, to_value(Tagged { stream })))
         .await;
-    worker.answer(&asked, json!({})).await;
+    worker.answer(asked, json!({})).await;
 }
 
 /// The next command the worker is sent, still to be answered.
@@ -464,6 +478,80 @@ async fn serve_carry(workers: &mut UnboundedReceiver<(PathBuf, RawPeer)>) -> Raw
     worker.answer(&asked, to_value(queued(KEY))).await;
     serve_detach(&mut worker, stream).await;
     worker
+}
+
+/// [`trusted_since_open`] with [`PROMPT`] queued under [`KEY`], then a yes
+/// whose restart takes it, so the daemon holds it for the next worker.
+async fn held_by_restart(
+    supervisor: &Supervisor,
+    workers: &mut UnboundedReceiver<(PathBuf, RawPeer)>,
+    state: &TempDir,
+    folder: &Path,
+) {
+    let (mut old, client) = trusted_since_open(supervisor, workers, state, folder).await;
+    let queueing = async {
+        let (asked, _) = take_send(&mut old).await;
+        old.answer(&asked, to_value(queued(KEY))).await;
+    };
+    let sending = supervisor.send(&client.id, CommandKey(KEY.into()), prompt());
+    let (prompted, ()) = join(sending, queueing).await;
+    prompted.expect(NOT_QUEUED);
+    let answer = supervisor.send(
+        &client.id,
+        CommandKey(ANSWER_KEY.into()),
+        yes(AskId(ASK.into())),
+    );
+    let (answered, ()) = join(answer, serve_restart(&mut old, vec![queued_prompt()], true)).await;
+    answered.expect(NOT_ANSWERED);
+}
+
+/// Serves the next worker for the daemon's carry and a client back at
+/// once, until nothing more comes, and hands back each command it was
+/// sent. The open waits until the other caller is in too, so a second
+/// open of the session shows.
+async fn serve_carry_and_client(
+    workers: &mut UnboundedReceiver<(PathBuf, RawPeer)>,
+    session: &SessionId,
+) -> Vec<(CommandKey, Command)> {
+    let (folder, mut worker) = workers.recv().await.expect(NO_WORKER);
+    greet_as(&mut worker, this_build(Some(true))).await;
+    let open = expect(&mut worker, OPEN).await;
+    assert!(
+        timeout(QUIET, worker.recv()).await.is_err(),
+        "{REVIVED_TWICE}"
+    );
+    let info = SessionInfo {
+        id: session.clone(),
+        cwd: folder,
+        history_cwd: None,
+        host: HostInfo::default(),
+    };
+    worker.answer(&open, to_value(info)).await;
+    let (mut carrier, mut sent) = (None, Vec::new());
+    while let Ok(asked) = timeout(QUIET, worker.recv()).await {
+        match asked[METHOD].as_str() {
+            Some(SUBSCRIBE) => {
+                let subscribe: Subscribe = serde_json::from_value(asked[PARAMS].clone()).unwrap();
+                let by_client = subscribe.request.subscriber.client.name == CLIENT;
+                let id = if by_client { CLIENT_SUB } else { CARRIER_SUB };
+                let stream = answer_subscribe(&mut worker, &asked, id, Vec::new()).await;
+                if !by_client {
+                    carrier = Some(stream);
+                }
+            }
+            Some(SEND) => {
+                let params: SendParams = serde_json::from_value(asked[PARAMS].clone()).unwrap();
+                sent.push((params.key, params.command));
+                worker.answer(&asked, to_value(queued(KEY))).await;
+            }
+            Some(DETACH) => {
+                let stream = carrier.take().expect(NOT_CARRIED);
+                answer_detach(&mut worker, &asked, stream).await;
+            }
+            _ => panic!("{REVIVED_TWICE}: {asked}"),
+        }
+    }
+    sent
 }
 
 #[tokio::test]
@@ -871,26 +959,30 @@ async fn held_work_reaches_the_next_worker_with_no_client_back() {
     let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let (spawner, mut workers) = scripted_workers();
     let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
-    let (mut old, client) =
-        trusted_since_open(&supervisor, &mut workers, &state, folder.path()).await;
-    let queueing = async {
-        let (asked, _) = take_send(&mut old).await;
-        old.answer(&asked, to_value(queued(KEY))).await;
-    };
-    let sending = supervisor.send(&client.id, CommandKey(KEY.into()), prompt());
-    let (prompted, ()) = join(sending, queueing).await;
-    prompted.expect(NOT_QUEUED);
-    let answer = supervisor.send(
-        &client.id,
-        CommandKey(ANSWER_KEY.into()),
-        yes(AskId(ASK.into())),
-    );
-
-    let (answered, ()) = join(answer, serve_restart(&mut old, vec![queued_prompt()], true)).await;
-    answered.expect(NOT_ANSWERED);
-    drop((old, client));
+    held_by_restart(&supervisor, &mut workers, &state, folder.path()).await;
 
     assert!(supervisor.busy().await, "{NOT_BUSY}");
     assert!(!supervisor.idle().await, "{NOT_BUSY}");
     serve_carry(&mut workers).await;
+}
+
+/// A client back while the daemon carries held work joins the daemon's
+/// revive. Two opens of the session in the new worker would find the claim
+/// the first took, and the held prompt still goes there exactly once.
+#[tokio::test(start_paused = true)]
+async fn a_client_back_during_the_carry_joins_its_revive() {
+    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (spawner, mut workers) = scripted_workers();
+    let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
+    held_by_restart(&supervisor, &mut workers, &state, folder.path()).await;
+    let session = SessionId(SESSION.into());
+
+    let (subscribed, sent) = join(
+        supervisor.subscribe(subscribe_request(&session)),
+        serve_carry_and_client(&mut workers, &session),
+    )
+    .await;
+
+    subscribed.expect(SUBSCRIBE_FAILED);
+    assert_eq!(sent, [(CommandKey(KEY.into()), prompt())], "{NOT_CARRIED}");
 }
