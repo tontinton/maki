@@ -116,7 +116,7 @@ maki session list            # sessions for the current directory
 maki session list --global   # sessions from all projects
 maki session list --json     # machine-readable JSON array
 maki session delete <id>     # asks first, -f skips
-maki session export <id>     # JSON transcript to stdout
+maki session export <id>     # JSON transcript, ATIF with --format atif
 maki session import [FILE|-] # store a transcript, print the new id
 ```
 
@@ -124,7 +124,9 @@ Prints stored sessions as a table (id, title, project directory with `$HOME` col
 
 #### Export and import
 
-`export <SESSION_ID>` prints one JSON document to stdout. It reads the session without claiming it, so it also works for a session whose model this machine cannot run. When another maki has the session open, you get the session as last saved, and a notice on stderr says so.
+`export <SESSION_ID>` prints one JSON document to stdout. `--format atif` writes ATIF v2.0 trajectories instead, as NDJSON. It reads the session without claiming it, so it also works for a session whose model this machine cannot run. When another maki has the session open, you get the session as last saved, and a notice on stderr says so.
+
+`--output <PATH>` writes to a file instead of stdout. With `--atif-subagents split` or `--extract-media` it is required and must be a directory, because those modes write one file per subagent and image files beside the documents. Subagents stay inline in the root document by default, `--atif-subagents split` gives each its own file, and `off` leaves them out. `--include-system-prompt` adds the system prompt to the agent metadata, `--include-host-messages` adds observation and context-update messages as system steps, and `--extract-media` writes images under `images/` instead of placeholders.
 
 `import` reads the document from `FILE`, or from stdin when `FILE` is omitted or `-`. It stores the result as a new session in the current directory's project. It prints only the new id on stdout, so `id=$(maki session import < file.json)` works. Continue it with `maki -r <id>`.
 

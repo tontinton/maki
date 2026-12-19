@@ -10,6 +10,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use maki_agent::AtifOptions;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
 use maki_config::{Config, install_context_ceiling, load_env_files, load_permissions};
@@ -263,7 +264,26 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
                 SessionAction::Delete { session_id, force } => {
                     session::delete(&session_id, force, &storage)?
                 }
-                SessionAction::Export { session_id } => session::export(&session_id, &storage)?,
+                SessionAction::Export {
+                    session_id,
+                    format,
+                    output,
+                    atif_subagents,
+                    include_system_prompt,
+                    include_host_messages,
+                    extract_media,
+                } => session::export(
+                    &session_id,
+                    &storage,
+                    format,
+                    output.as_deref(),
+                    &AtifOptions {
+                        include_system_prompt,
+                        include_host_messages,
+                        extract_media,
+                        subagents: atif_subagents.into(),
+                    },
+                )?,
                 SessionAction::Import { file } => session::import(file.as_deref(), &storage)?,
             }
         }
