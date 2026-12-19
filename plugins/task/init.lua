@@ -239,10 +239,16 @@ local function restore(_input, output, is_error, ctx)
   if is_error then
     -- Older builds put the hint last. The failure body leaves it out, so the
     -- host would print the whole reply again below it. With no body, the
-    -- host prints it just once.
-    local last = output:match("([^\n]*)%s*$") or ""
-    if last:sub(1, #ToolView.RESUME_LEAD) == ToolView.RESUME_LEAD then
-      return nil
+    -- host prints it just once. A split, because an unanchored match for the
+    -- last line is quadratic in its length and can stall the shared VM.
+    local lines = maki.split(output, "\n")
+    for i = #lines, 1, -1 do
+      if lines[i]:find("%S") then
+        if lines[i]:sub(1, #ToolView.RESUME_LEAD) == ToolView.RESUME_LEAD then
+          return nil
+        end
+        break
+      end
     end
     return failure_body(output, ctx)
   end
