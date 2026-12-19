@@ -375,7 +375,9 @@ local function file_access(tools, schemas, ctx)
       if append and not can_append then
         return nil, OPEN_APPEND_UNSUPPORTED_ERR
       end
-      return tools.write({ path = path, content = content, append = append })
+      -- A script holds the file's real bytes, so its write lands exactly:
+      -- `exact` skips the write tool's trailing-newline preservation.
+      return tools.write({ path = path, content = content, append = append, exact = true })
     end
     files.mkdir = function(path, parents)
       local _, err = ctx:can_write(path)

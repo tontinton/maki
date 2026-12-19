@@ -381,6 +381,9 @@ fn run_on_file(
 
 #[test_case::test_case("text = open(path).read()\nwith open(path, 'w') as f:\n    f.write(text.upper())", "HELLO\n" ; "read_then_write")]
 #[test_case::test_case("with open(path, 'a') as f:\n    f.write('world\\n')\n    f.write('!')", "hello\nworld\n!" ; "append")]
+/// A script holds the file's real bytes, so its write lands exactly: `'x'`
+/// over "hello\n" leaves "x", not the "x\n" the model's write would keep.
+#[test_case::test_case("with open(path, 'w') as f:\n    f.write('x')", "x" ; "write_is_exact")]
 fn open_reads_and_writes_through_the_file_tools(code: &str, expected: &str) {
     let (out, content) = run_on_file(code, NO_POLICY, |_| {}, &[]);
     out.expect("open must be served");

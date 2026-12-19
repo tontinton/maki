@@ -60,6 +60,7 @@ Write content to a file, replacing existing content.
 |-----------|------|----------|-------------|
 | `append` | boolean | no | Add content to the end of the file instead of replacing it |
 | `content` | string | yes | The complete file content to write |
+| `exact` | boolean | no | Write `content` byte-for-byte, skipping the trailing-newline preservation. Callers that hold the file's real bytes set this, like the Python sandbox's `open()`. |
 | `path` | string | yes | Absolute path to the file |
 
 ### `edit` {#edit}
