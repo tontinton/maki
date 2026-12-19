@@ -675,6 +675,7 @@ mod tests {
                 },
                 OpenSession::Fork {
                     source: session(),
+                    id: None,
                     cwd: Some(CWD.into()),
                     at: Some(cursor()),
                     policy: policy(),

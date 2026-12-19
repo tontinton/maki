@@ -2081,6 +2081,7 @@ fn resume(session: &SessionId) -> OpenSession {
 fn fork(source: &SessionId, at: Option<Cursor>) -> OpenSession {
     OpenSession::Fork {
         source: source.clone(),
+        id: None,
         cwd: None,
         at,
         policy: policy(),

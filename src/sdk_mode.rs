@@ -31,7 +31,6 @@ use crate::claude_stream::{
     ClaudeStream, Frontend, HeadlessSession, INIT_SUBTYPE, MODEL_SPEC_SEPARATOR, Output, RunResult,
     WireUsage, add, claude_tool_name, model_id, since, stop_token, system, wire_uuid,
 };
-use crate::resume::Resolved;
 
 const CLIENT: &str = "maki-sdk";
 const BACKGROUND_USAGE_SUBTYPE: &str = "background_usage";
@@ -213,7 +212,7 @@ struct Sdk {
     input_open: bool,
 }
 
-pub async fn run(boot: &Bootstrap, resolved: Resolved) -> Result<()> {
+pub async fn run(boot: &Bootstrap) -> Result<()> {
     let cli = &boot.launch.cli;
     cli.warn_ignored_flags();
     let mode = PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo);
@@ -227,7 +226,7 @@ pub async fn run(boot: &Bootstrap, resolved: Resolved) -> Result<()> {
         },
         unattended_asks: boot.stack.config.unattended_asks,
     };
-    let session = HeadlessSession::open(boot, resolved, frontend).await?;
+    let session = HeadlessSession::open_local(boot, frontend).await?;
     let startup_model = session
         .view()
         .config

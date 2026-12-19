@@ -24,7 +24,6 @@ use crate::claude_stream::{
     ClaudeStream, Frontend, HeadlessSession, INIT_SUBTYPE, Output, RESULT_ERROR_DURING_EXECUTION,
     RESULT_SUCCESS, RunResult, WireUsage, current_model, maki_tool_name, stop_token, system,
 };
-use crate::resume::Resolved;
 
 const CLIENT: &str = "maki-print";
 const SESSION_LINE_PREFIX: &str = "session: ";
@@ -106,7 +105,7 @@ impl Verbose {
 
 /// `false` when the result is an error, which the process exits with, as
 /// Claude Code does.
-pub async fn run(boot: &Bootstrap, resolved: Resolved) -> Result<bool> {
+pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let cli = &boot.launch.cli;
     let Some(prompt) = read_prompt(cli.initial_prompt.clone(), &stop_token(boot)).await? else {
         return Ok(true);
@@ -120,7 +119,7 @@ pub async fn run(boot: &Bootstrap, resolved: Resolved) -> Result<bool> {
         // Nothing can attach to this process to answer one later.
         unattended_asks: UnattendedAsks::DenyAfter(Duration::ZERO),
     };
-    let mut session = HeadlessSession::open(boot, resolved, frontend).await?;
+    let mut session = HeadlessSession::open_local(boot, frontend).await?;
     let id = session.id().clone();
     let mut verbose = match cli.output_format {
         OutputFormat::StreamJson => Some(Verbose::StreamJson),

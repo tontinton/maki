@@ -59,29 +59,22 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
     let mode = if cli.print { Mode::Print } else { Mode::Tui };
     let boot = Bootstrap::start(cli, mode).await?;
 
-    // Resolved before the modes diverge, so `--print`, the SDK and the UI
-    // cannot pick different sessions, different ids or a different cwd to look
-    // in.
-    let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
-    let resolved = resume::resolve(&boot.launch.cli, &cwd_str, &boot.launch.storage)?;
-
+    // The headless modes resolve the session flags through the host they
+    // run on, with the same meaning (`resume::open`), and report the start
+    // once it opened the session, under the id it runs as.
     if boot.launch.cli.is_sdk_mode() {
-        sdk_mode::run(&boot, resolved)
-            .await
-            .context("run sdk mode")?;
+        sdk_mode::run(&boot).await.context("run sdk mode")?;
         finish_headless(boot);
     } else if boot.launch.cli.print {
-        let answered = print::run(&boot, resolved)
-            .await
-            .context("run print mode")?;
+        let answered = print::run(&boot).await.context("run print mode")?;
         finish_headless(boot);
         if !answered {
             maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
             std::process::exit(FAILED_RESULT_EXIT_CODE);
         }
     } else {
-        // The headless modes report the start once their host opened the
-        // session, under the id it runs as.
+        let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
+        let resolved = resume::resolve(&boot.launch.cli, &cwd_str, &boot.launch.storage)?;
         setup::report_session_start(resolved.start_type, Some(&resolved.id));
         run_ui(boot, resolved, &cwd_str, legacy_notice).await?;
     }

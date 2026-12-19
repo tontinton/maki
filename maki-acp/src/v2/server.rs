@@ -464,6 +464,7 @@ impl Server {
         let info = self
             .open(OpenSession::Fork {
                 source: host_id(&request.session_id),
+                id: None,
                 cwd: Some(request.cwd.0),
                 at,
                 policy: self.policy(),

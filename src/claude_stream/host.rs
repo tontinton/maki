@@ -1,18 +1,20 @@
-//! The session a headless run drives: one `LocalHost` session built from the
-//! startup stack, and the subscription it is driven through.
+//! The session a headless run drives: one session of a host, the process's
+//! own `LocalHost` built from the startup stack or one in another process,
+//! and the subscription it is driven through.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, Report, eyre};
+use color_eyre::eyre::Context;
 use futures::StreamExt;
 use maki_agent::CancelToken;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-    EventStream, ExcludedTools, OpenSession, Policy, QuestionMode, RejectCode, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionTotals, SessionView, StartConfig, SubscribeRequest,
-    Subscriber, SubscriptionId, UiSupport,
+    EventStream, ExcludedTools, Policy, QuestionMode, Sequenced, SessionApi, SessionEvent,
+    SessionId, SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber,
+    SubscriptionId, UiSupport,
 };
 use maki_server::services::mcp::McpStartup;
 use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
@@ -20,15 +22,13 @@ use maki_storage::id::MakiId;
 
 use super::{add, since};
 use crate::bootstrap::Bootstrap;
+use crate::cli::Cli;
 use crate::interrupt::Interrupt;
-use crate::resume::Resolved;
+use crate::resume::{self, Opened};
 use crate::setup;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OPEN_FAILED: &str = "open the session";
-/// `resume::resolve` checked the id, so only a race with another process
-/// gets here.
-const SESSION_ID_TAKEN: &str = "--session-id names a session that already exists";
 
 /// Who drives a headless session, and what it starts with.
 pub struct Frontend {
@@ -41,60 +41,38 @@ pub struct Frontend {
 }
 
 pub struct HeadlessSession {
-    host: LocalHost,
+    /// The host the session runs on, which a `--remote` run reaches in
+    /// another process.
+    host: Arc<dyn SessionApi>,
     id: SessionId,
     subscription: SubscriptionId,
     feed: Feed,
 }
 
 impl HeadlessSession {
-    /// Opens the session `resolved` names, here, and subscribes to it,
-    /// caught up.
-    pub async fn open(boot: &Bootstrap, resolved: Resolved, frontend: Frontend) -> Result<Self> {
-        let (launch, stack) = (&boot.launch, &boot.stack);
-        let factory = stack.session_factory(launch, McpStartup::Ready, stop_token(boot));
-        let host = LocalHost::new(HostParams {
-            lua: Some(LuaHost::sole(stack.plugin_host.event_handle())),
-            settings: HostSettings {
-                unattended_asks: frontend.unattended_asks,
-                custom_commands: !launch.cli.no_commands,
-                ..HostSettings::default()
-            },
-            ..HostParams::new(Arc::new(factory), launch.storage.clone())
-        });
+    /// Opens the session the run's flags name on a host of this process,
+    /// built from the startup stack.
+    pub async fn open_local(boot: &Bootstrap, frontend: Frontend) -> Result<Self> {
+        let host = local_host(boot, frontend.unattended_asks);
+        Self::open(host, &boot.launch.cli, &boot.launch.cwd, frontend).await
+    }
+
+    /// Opens the session `cli` names on `host` and subscribes to it, caught
+    /// up. `host` claims, reads and forks it, wherever it runs.
+    pub async fn open(
+        host: Arc<dyn SessionApi>,
+        cli: &Cli,
+        cwd: &Path,
+        frontend: Frontend,
+    ) -> Result<Self> {
         let policy = Policy {
-            background: background_after_input(launch.cli.background_wait()),
+            background: background_after_input(cli.background_wait()),
             questions: QuestionMode::Excluded,
             tools: ExcludedTools::default(),
         };
-        let start_type = resolved.start_type;
-        // The host claims and reads the session itself, so this run's claim
-        // goes before the open. A fork was already written under its new id.
-        let (resumed, claim) = resolved.into_resumed();
-        let id = SessionId(resumed.id.to_string());
-        let stored = resumed.session.is_some();
-        drop((resumed, claim));
-        let (config, cwd) = (frontend.config, launch.cwd.clone());
-        // Every id is concrete by now, so a new session runs under the one
-        // `resolved` reported. A stored one runs here, wherever it ran last.
-        let request = if stored {
-            OpenSession::Resume {
-                id: id.clone(),
-                cwd: Some(cwd),
-                policy,
-                config,
-                mcp_servers: Vec::new(),
-            }
-        } else {
-            OpenSession::New {
-                id: Some(id.clone()),
-                cwd,
-                policy,
-                config,
-                mcp_servers: Vec::new(),
-            }
-        };
-        let info = host.open(request).await.map_err(|e| open_error(e, &id))?;
+        let Opened { info, start_type } = resume::open(&*host, cli, cwd, policy, frontend.config)
+            .await
+            .context(OPEN_FAILED)?;
         setup::report_session_start(start_type, Some(&info.id));
         let client = ClientInfo {
             name: frontend.name.into(),
@@ -164,20 +142,20 @@ pub fn stop_token(boot: &Bootstrap) -> CancelToken {
         .map_or_else(CancelToken::none, Interrupt::stop)
 }
 
-fn open_error(error: ApiError, id: &SessionId) -> Report {
-    let report = match error {
-        ApiError::Rejected {
-            code: RejectCode::SessionExists,
-            ..
-        } => eyre!("{SESSION_ID_TAKEN}: {id}"),
-        // The message names the value, which the user passed.
-        ApiError::Rejected {
-            code: RejectCode::InvalidValue | RejectCode::UnknownModel,
-            message,
-        } => eyre!(message),
-        error => Report::new(error),
-    };
-    report.wrap_err(OPEN_FAILED)
+/// The process's own host for a headless run, which ends its sessions
+/// when the run lets it go.
+fn local_host(boot: &Bootstrap, unattended_asks: UnattendedAsks) -> Arc<dyn SessionApi> {
+    let (launch, stack) = (&boot.launch, &boot.stack);
+    let factory = stack.session_factory(launch, McpStartup::Ready, stop_token(boot));
+    Arc::new(LocalHost::new(HostParams {
+        lua: Some(LuaHost::sole(stack.plugin_host.event_handle())),
+        settings: HostSettings {
+            unattended_asks,
+            custom_commands: !launch.cli.no_commands,
+            ..HostSettings::default()
+        },
+        ..HostParams::new(Arc::new(factory), launch.storage.clone())
+    }))
 }
 
 /// `-p` and the SDK offer no `question` tool and settle login and trust

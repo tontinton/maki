@@ -703,13 +703,16 @@ impl LocalHost {
     }
 
     /// A fork of `source` as this host knows it: the history its live
-    /// session announced, or the stored one when none is open here.
+    /// session announced, or the stored one when none is open here. It
+    /// takes the id `id` proposes as a new session would.
     async fn fork(
         &self,
         source: &SessionId,
+        id: Option<SessionId>,
         cwd: Option<PathBuf>,
         at: Option<Cursor>,
     ) -> Result<(PathBuf, Resumed, SessionClaim), ApiError> {
+        let (Resumed { id: reference, .. }, claim) = self.claim_new(id).await?;
         let live = match self.live(source) {
             Some(hosted) => {
                 let transcript = request(&hosted.requests, source, |reply| Request::Transcript {
@@ -723,8 +726,9 @@ impl LocalHost {
         let storage = self.params.storage.clone();
         let source = source.clone();
         let (session, claim, cwd) =
-            blocking(move || fork_stored(&source, live, cwd, at.as_ref(), &storage)).await??;
-        let resumed = Resumed::stored(SessionRef::from(claim.id()), session);
+            blocking(move || fork_stored(&source, live, cwd, at.as_ref(), claim, &storage))
+                .await??;
+        let resumed = Resumed::stored(reference, session);
         Ok((cwd, resumed, claim))
     }
 
@@ -934,6 +938,7 @@ impl SessionApi for LocalHost {
             }
             OpenSession::Fork {
                 source,
+                id,
                 cwd,
                 at,
                 policy,
@@ -942,7 +947,7 @@ impl SessionApi for LocalHost {
             } => {
                 // Before the fork is written, so a refused one leaves none.
                 mcp::check(&mcp_servers)?;
-                let (cwd, resumed, claim) = self.fork(&source, cwd, at).await?;
+                let (cwd, resumed, claim) = self.fork(&source, id, cwd, at).await?;
                 Launch {
                     cwd,
                     resumed,
@@ -1155,6 +1160,7 @@ fn fork_stored(
     live: Option<(Transcript, PathBuf)>,
     cwd: Option<PathBuf>,
     at: Option<&Cursor>,
+    claim: SessionClaim,
     storage: &StateDir,
 ) -> Result<(StoredSession, SessionClaim, PathBuf), ApiError> {
     let source_id = session_ref(source)?.id();
@@ -1183,7 +1189,6 @@ fn fork_stored(
     };
     messages.truncate(cut_at(&messages, at)?);
     let cwd = cwd.unwrap_or(ran_in);
-    let claim = SessionClaim::fresh(storage);
     let mut fork = base
         .fork(claim.id(), &cwd.to_string_lossy(), storage)
         .map_err(|e| internal(&e))?;
@@ -1894,7 +1899,7 @@ mod tests {
 
     /// The ids of the history a fork of `source` starts with.
     async fn forked_ids(host: &LocalHost, source: &SessionId) -> Vec<Option<String>> {
-        let (_, resumed, _) = host.fork(source, None, None).await.unwrap();
+        let (_, resumed, _) = host.fork(source, None, None, None).await.unwrap();
         resumed
             .history
             .into_iter()
@@ -1967,7 +1972,9 @@ mod tests {
 
         let source = SessionId(stored.id.to_string());
         let ran_in = state.path().to_path_buf();
-        let (fork, ..) = fork_stored(&source, Some((live, ran_in)), None, None, &storage).unwrap();
+        let claim = SessionClaim::fresh(&storage);
+        let (fork, ..) =
+            fork_stored(&source, Some((live, ran_in)), None, None, claim, &storage).unwrap();
 
         assert_eq!(fork.messages(), messages.as_slice());
         assert!(fork.tool_outputs().contains_key(GUARDED_CALL));
