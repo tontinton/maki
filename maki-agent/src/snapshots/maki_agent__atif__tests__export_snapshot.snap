@@ -1,0 +1,443 @@
+---
+source: maki-agent/src/atif.rs
+expression: "records_with_pinned_time(&export.documents[0].1)"
+---
+[
+  {
+    "meta": {
+      "create_time": "2000-01-01T00:00:00Z",
+      "document_type": "trajectories",
+      "extensions": {
+        "sh.maki": {
+          "log_format": 3
+        }
+      },
+      "schema_version": "ATIF-v2.0"
+    },
+    "type": "meta"
+  },
+  {
+    "session": {
+      "end_time": "2023-11-14T22:15:00Z",
+      "start_time": "2023-11-14T22:13:20Z",
+      "title": "synthetic export"
+    },
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "session"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "trajectory": {
+      "agent": {
+        "model": {
+          "name": "gpt-test",
+          "provider": "openai"
+        },
+        "name": "maki",
+        "version": "0.8.2"
+      },
+      "end_time": "2023-11-14T22:15:00Z",
+      "environments": [
+        {
+          "cwd": "/project"
+        }
+      ],
+      "extensions": {
+        "sh.maki": {
+          "model_usage": {
+            "anthropic/claude-test": {
+              "cache_creation": 300,
+              "cache_read": 400,
+              "cost": 0.25,
+              "input": 800,
+              "output": 150
+            },
+            "openai/gpt-test": {
+              "cache_creation": 0,
+              "cache_read": 0,
+              "cost": 0.5,
+              "input": 200,
+              "output": 50
+            }
+          }
+        }
+      },
+      "final_metrics": {
+        "extensions": {
+          "sh.maki": {
+            "usage_scope": "session_and_descendants"
+          }
+        },
+        "total_cache_read_tokens": 400,
+        "total_cache_write_tokens": 300,
+        "total_cost_usd": 0.75,
+        "total_duration_ms": 100000.0,
+        "total_input_tokens": 1700,
+        "total_llm_calls": 3,
+        "total_output_tokens": 200,
+        "total_steps": 8
+      },
+      "first_step_id": 1,
+      "start_time": "2023-11-14T22:13:20Z",
+      "step_count": 8
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "trajectory"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "content": [
+        {
+          "text": "fix the bug",
+          "type": "text"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:21Z",
+      "source": "user",
+      "start_time": "2023-11-14T22:13:21Z",
+      "step_id": 1
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "actions": [
+        {
+          "action_id": "t1",
+          "arguments": {
+            "path": "/project/a.rs"
+          },
+          "canonical": {
+            "file_read": {
+              "path": "/project/a.rs"
+            },
+            "type": "file_read"
+          },
+          "end_time": "2023-11-14T22:13:23Z",
+          "executor": "environment",
+          "name": "read",
+          "output": [
+            {
+              "text": "fn main() {}",
+              "type": "text"
+            }
+          ],
+          "type": "tool"
+        },
+        {
+          "action_id": "t2",
+          "arguments": {
+            "command": "cargo test",
+            "workdir": "/project"
+          },
+          "canonical": {
+            "shell_command": {
+              "command": "cargo test",
+              "cwd": "/project"
+            },
+            "type": "shell_command"
+          },
+          "end_time": "2023-11-14T22:13:23Z",
+          "errored": true,
+          "executor": "environment",
+          "name": "bash",
+          "output": [
+            {
+              "text": "error: test failed",
+              "type": "text"
+            }
+          ],
+          "type": "tool"
+        }
+      ],
+      "content": [
+        {
+          "reasoning": {
+            "signature": "sig-1",
+            "text": "weigh the options"
+          },
+          "type": "reasoning"
+        },
+        {
+          "text": "reading two files",
+          "type": "text"
+        },
+        {
+          "action_id": "t1",
+          "type": "action"
+        },
+        {
+          "action_id": "t2",
+          "type": "action"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:23Z",
+      "source": "agent",
+      "start_time": "2023-11-14T22:13:22Z",
+      "step_id": 2,
+      "stop_reason": "tools"
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "content": [
+        {
+          "text": "model is now openai/gpt-test",
+          "type": "text"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:24Z",
+      "extensions": {
+        "sh.maki": {
+          "message_kind": "context_update"
+        }
+      },
+      "source": "system",
+      "start_time": "2023-11-14T22:13:24Z",
+      "step_id": 3
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "content": [
+        {
+          "text": "summarize the conversation",
+          "type": "text"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:25Z",
+      "source": "user",
+      "start_time": "2023-11-14T22:13:25Z",
+      "step_id": 4
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "compaction": {
+        "boundary": "replace",
+        "step_id_end": 5,
+        "step_id_start": 4,
+        "summary": "the bug was fixed"
+      },
+      "end_time": "2023-11-14T22:13:26Z",
+      "extensions": {
+        "sh.maki": {
+          "compaction": {
+            "plugin": "compaction"
+          }
+        }
+      },
+      "source": "system",
+      "start_time": "2023-11-14T22:13:26Z",
+      "step_id": 5
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "content": [
+        {
+          "text": "[image]",
+          "type": "text"
+        },
+        {
+          "text": "look at this",
+          "type": "text"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:27Z",
+      "extensions": {
+        "sh.maki": {
+          "images_dropped": 1
+        }
+      },
+      "source": "user",
+      "start_time": "2023-11-14T22:13:27Z",
+      "step_id": 6
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "content": [
+        {
+          "text": "done",
+          "type": "text"
+        },
+        {
+          "data": {
+            "id": "srv-1",
+            "type": "server_tool_use"
+          },
+          "type": "data"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:28Z",
+      "extensions": {
+        "sh.maki": {
+          "redacted_thinking": 1
+        }
+      },
+      "source": "agent",
+      "start_time": "2023-11-14T22:13:28Z",
+      "step_id": 7,
+      "stop_reason": "completed"
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "actions": [
+        {
+          "action_id": "t3",
+          "arguments": {
+            "description": "explore",
+            "prompt": "find the config",
+            "subagent_type": "explore"
+          },
+          "canonical": {
+            "subagent": {
+              "agent_name": "explore",
+              "trajectory_id": "t3"
+            },
+            "type": "subagent"
+          },
+          "end_time": "2023-11-14T22:13:30Z",
+          "executor": "client",
+          "name": "task",
+          "output": [
+            {
+              "text": "subagent finished",
+              "type": "text"
+            }
+          ],
+          "type": "tool"
+        }
+      ],
+      "content": [
+        {
+          "action_id": "t3",
+          "type": "action"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:30Z",
+      "source": "agent",
+      "start_time": "2023-11-14T22:13:29Z",
+      "step_id": 8,
+      "stop_reason": "tools"
+    },
+    "trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "trajectory": {
+      "agent": {
+        "model": {
+          "name": "claude-test",
+          "provider": "anthropic"
+        },
+        "name": "maki",
+        "version": "0.8.2"
+      },
+      "end_time": "2023-11-14T22:13:40Z",
+      "environments": [
+        {
+          "cwd": "/project"
+        }
+      ],
+      "final_metrics": {
+        "total_cost_usd": 0.5
+      },
+      "first_step_id": 1,
+      "parent_action_id": "t3",
+      "parent_reason": "subagent",
+      "parent_trajectory_id": "CNK1hV6GWoysH3KQMm5wu",
+      "start_time": "2023-11-14T22:13:30Z",
+      "step_count": 2
+    },
+    "trajectory_id": "t3",
+    "type": "trajectory"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "content": [
+        {
+          "text": "find the config",
+          "type": "text"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:31Z",
+      "source": "user",
+      "start_time": "2023-11-14T22:13:31Z",
+      "step_id": 1
+    },
+    "trajectory_id": "t3",
+    "type": "step"
+  },
+  {
+    "session_id": "CNK1hV6GWoysH3KQMm5wu",
+    "step": {
+      "actions": [
+        {
+          "action_id": "t4",
+          "arguments": {
+            "path": "/project/config.toml"
+          },
+          "canonical": {
+            "file_read": {
+              "path": "/project/config.toml"
+            },
+            "type": "file_read"
+          },
+          "end_time": "2023-11-14T22:13:33Z",
+          "executor": "environment",
+          "name": "read",
+          "output": [
+            {
+              "text": "key = value",
+              "type": "text"
+            }
+          ],
+          "type": "tool"
+        }
+      ],
+      "content": [
+        {
+          "text": "found it",
+          "type": "text"
+        },
+        {
+          "action_id": "t4",
+          "type": "action"
+        }
+      ],
+      "end_time": "2023-11-14T22:13:33Z",
+      "source": "agent",
+      "start_time": "2023-11-14T22:13:32Z",
+      "step_id": 2,
+      "stop_reason": "tools"
+    },
+    "trajectory_id": "t3",
+    "type": "step"
+  }
+]

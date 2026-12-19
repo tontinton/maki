@@ -1,0 +1,13 @@
+The JSON Schema files in this directory are vendored, unmodified, from the
+Agent Trajectory Interchange Format (ATIF) v2.0 specification:
+
+    https://github.com/harbor-framework/atif
+    spec/v2.0/schema/atif-record.schema.json
+    spec/v2.0/schema/common-defs.schema.json
+    spec/v2.0/schema/canonical-actions.schema.json
+
+Copyright Harbor Framework contributors.
+Licensed under the Apache License, Version 2.0.
+See https://www.apache.org/licenses/LICENSE-2.0 for the license text.
+
+They are used only by the ATIF export tests in maki-agent.

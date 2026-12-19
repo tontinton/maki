@@ -3,6 +3,8 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod agent;
+pub mod atif;
+pub use atif::{AtifExport, AtifMedia, AtifOptions, SubagentMode, to_atif};
 pub mod call_scope;
 pub mod cancel;
 pub mod child_guard;

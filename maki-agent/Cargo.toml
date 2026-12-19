@@ -42,6 +42,8 @@ url = { workspace = true }
 
 
 [dev-dependencies]
+insta = { workspace = true }
+jsonschema = { workspace = true }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

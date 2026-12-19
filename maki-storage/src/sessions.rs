@@ -34,7 +34,7 @@ const SESSION_VERSION: u32 = 1;
 /// v2 reader would skip. Bump it only when an older build would lose data
 /// reading the new shape. Additive changes (new fields, new block types) need
 /// no bump.
-const LOG_FORMAT_VERSION: u32 = 3;
+pub const LOG_FORMAT_VERSION: u32 = 3;
 /// v2 only nests `kind` differently, and messages still read that.
 const OLDEST_LOG_FORMAT_VERSION: u32 = 2;
 /// The refusal is all a user who rolled back across a format bump gets, so
