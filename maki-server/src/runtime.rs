@@ -6,13 +6,12 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::mem;
-use std::panic;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maki_agent::headless::{
-    self, AttachedHandle, AttachedParams, BackgroundMode as AgentBackground, Canceller, Connector,
+    self, AttachedParams, BackgroundMode as AgentBackground, BatchKey, Canceller, Connector,
     InteractiveHandle, InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop,
     no_prompt_slots,
 };
@@ -20,10 +19,13 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::{Persist, StoredSession};
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentInput, AgentMode, CancelTrigger, Envelope, ExtractedCommand, HistorySnapshot, InputId,
-    InterruptInput, InterruptSource, RunLedger, RunTracker, SessionEndReason, SessionEvents,
+    AgentEvent, AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand,
+    HistorySnapshot, InputId, InterruptInput, InterruptSource, RunLedger, RunOrigin, RunTracker,
+    SessionEndReason, SessionEvents,
 };
-use maki_protocol::{BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId};
+use maki_protocol::{
+    BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
+};
 use maki_providers::TokenUsage;
 use maki_providers::model::Model;
 use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionMeta};
@@ -71,27 +73,113 @@ pub(crate) struct SessionRuntime {
     /// no send from the agent fails, even once a frontend stopped reading.
     reader: JoinHandle<()>,
     lua: Option<LuaSession>,
-    writer: Arc<StorageWriter>,
+    /// `None` for an attached session, whose frontend still saves it.
+    writer: Option<Arc<StorageWriter>>,
     kept: Kept,
     steering: Arc<Steering>,
 }
 
+/// What prompts must agree on to share a run: the sender, whose attendance
+/// its asks follow, and the agent's [`BatchKey`].
+pub(crate) type JoinKey = (Option<SubscriptionId>, BatchKey);
+
+/// What a command an in-process frontend posted did before the host heard
+/// of it, see [`Steering::post`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Posted {
+    /// Nothing: it queues nothing, or it came through [`SessionApi`].
+    ///
+    /// [`SessionApi`]: maki_protocol::SessionApi
+    Aside,
+    /// The run in flight may take it at its next turn boundary already.
+    Offered,
+    /// The run may not take it, nor anything posted after it, before the
+    /// host heard of it.
+    Blocking,
+}
+
 /// What the run in flight may take at a turn boundary: the prompts the host
-/// offers it off the front of its queue. The queue stays the host's. A take
-/// only holds the items until the run says it landed each one, with a
-/// `QueueItemConsumed` per item in the order taken.
+/// offers it off the front of its queue, then those an in-process frontend
+/// posted since that join the run, so a prompt typed mid-run makes the
+/// run's next turn whether or not the host got to it first. The queue
+/// stays the host's. A take only holds the items until the run says it
+/// landed each one, with a `QueueItemConsumed` per item in the order taken.
 ///
 /// A host withdraws the offer before it reads what was taken, so nothing
-/// can be taken between the two.
+/// can be taken between the two, and replaces it in one step, so nothing
+/// posted in between joins the run ahead of what the host offers.
 #[derive(Default)]
 pub(crate) struct Steering(Mutex<Offer>);
 
 #[derive(Default)]
 struct Offer {
     offered: Vec<(QueueItemId, AgentInput)>,
-    /// Taken and not landed yet, oldest first, each with why it drops if
-    /// the run ends before it lands. `None` stays queued then.
-    taken: VecDeque<(QueueItemId, Option<DropReason>)>,
+    /// What a posted prompt must share to join the run before the host heard
+    /// of it. Set only while the offer holds all the run has not taken of
+    /// the queue.
+    joins: Option<JoinKey>,
+    /// Posted prompts the host has not heard of yet, in the order posted,
+    /// each under the key it joins under.
+    posted: VecDeque<(QueueItemId, JoinKey, AgentInput)>,
+    /// Posts the host has not heard of yet that the run may not take.
+    blocking: usize,
+    /// Taken and not landed yet, oldest first.
+    taken: VecDeque<Taken>,
+    /// The host takes nothing more off its queue.
+    closed: bool,
+}
+
+struct Taken {
+    item: QueueItemId,
+    /// Who posted it, for one the host had not heard of when it was taken.
+    by: Option<SubscriptionId>,
+    /// Why it drops if the run ends before it lands. `None` stays queued.
+    dropped: Option<DropReason>,
+}
+
+impl Offer {
+    fn holds(&self, item: &QueueItemId) -> bool {
+        self.taken.iter().any(|taken| taken.item == *item)
+    }
+
+    /// Whether a prompt posted under `key` joins the run before the host
+    /// heard of it: nothing posted before it waits on the host, and the
+    /// run takes all of the queue it has not taken already.
+    fn takes_posted(&self, key: &JoinKey) -> bool {
+        self.blocking == 0
+            && self.joins.as_ref() == Some(key)
+            && self.posted.iter().all(|(_, posted, _)| posted == key)
+    }
+
+    fn replace(&mut self, items: Vec<(QueueItemId, AgentInput)>, joins: Option<JoinKey>) {
+        self.offered = items
+            .into_iter()
+            .filter(|(item, _)| !self.holds(item))
+            .collect();
+        self.joins = joins;
+    }
+
+    fn withdraw(&mut self) {
+        self.offered.clear();
+        self.joins = None;
+    }
+
+    fn take(
+        &mut self,
+        item: QueueItemId,
+        by: Option<SubscriptionId>,
+        input: AgentInput,
+    ) -> InterruptInput {
+        self.taken.push_back(Taken {
+            item: item.clone(),
+            by,
+            dropped: None,
+        });
+        InterruptInput {
+            input,
+            key: Some(item.0),
+        }
+    }
 }
 
 impl Steering {
@@ -99,49 +187,141 @@ impl Steering {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replaces the offer. None of `items` may be held already.
-    pub(crate) fn offer(&self, items: Vec<(QueueItemId, AgentInput)>) {
-        self.offer_guard().offered = items;
+    /// Replaces the offer, leaving out what the run took since the host
+    /// read the queue. `joins` is what a posted prompt joins under, `None`
+    /// unless `items` is all of the queue the run has not taken.
+    pub(crate) fn offer(&self, items: Vec<(QueueItemId, AgentInput)>, joins: Option<JoinKey>) {
+        let mut offer = self.offer_guard();
+        if !offer.closed {
+            offer.replace(items, joins);
+        }
+    }
+
+    /// Hands work to the idle agent with `send` and offers what may join its
+    /// run, in one step, so the run finds the offer from its first turn
+    /// on. `None` once closed, when nothing is sent.
+    pub(crate) fn hand_over<T, E>(
+        &self,
+        items: Vec<(QueueItemId, AgentInput)>,
+        joins: Option<JoinKey>,
+        send: impl FnOnce() -> Result<T, E>,
+    ) -> Option<Result<T, E>> {
+        let mut offer = self.offer_guard();
+        if offer.closed {
+            return None;
+        }
+        let sent = send();
+        if sent.is_ok() {
+            offer.replace(items, joins);
+        }
+        Some(sent)
     }
 
     /// Nothing more is taken until the next offer.
     pub(crate) fn withdraw(&self) {
-        self.offer_guard().offered.clear();
+        self.offer_guard().withdraw();
+    }
+
+    /// The frontend is stopping the session: the run takes nothing more and
+    /// the host hands nothing over, so what is queued stays queued.
+    pub(crate) fn close(&self) {
+        let mut offer = self.offer_guard();
+        offer.closed = true;
+        offer.withdraw();
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.offer_guard().closed
+    }
+
+    /// An in-process frontend posts a command that queues `item` with
+    /// `send`, under the lock, so the posts the host has yet to hear of
+    /// keep the order they reach it in. A `prompt` that joins the run in
+    /// flight is offered at once. Returns what `send` did.
+    pub(crate) fn post(
+        &self,
+        item: QueueItemId,
+        prompt: Option<(JoinKey, AgentInput)>,
+        send: impl FnOnce(Posted) -> bool,
+    ) -> bool {
+        let mut offer = self.offer_guard();
+        let joining = prompt.filter(|(key, _)| offer.takes_posted(key));
+        let posted = match joining {
+            Some(_) => Posted::Offered,
+            None => Posted::Blocking,
+        };
+        if !send(posted) {
+            return false;
+        }
+        match joining {
+            Some((key, input)) => offer.posted.push_back((item, key, input)),
+            None => offer.blocking += 1,
+        }
+        true
+    }
+
+    /// The host heard of `item`, posted as [`Posted::Offered`]. One the run
+    /// has not taken stays offered, in its place behind the offer, unless
+    /// the run moved on, and then nothing posted joins until the next offer.
+    /// Returns whether the run holds it.
+    pub(crate) fn heard(&self, item: &QueueItemId) -> bool {
+        let mut offer = self.offer_guard();
+        let offer = &mut *offer;
+        let Some(at) = offer.posted.iter().position(|(posted, ..)| posted == item) else {
+            return offer.holds(item);
+        };
+        if let Some((item, key, input)) = offer.posted.remove(at) {
+            if at == 0 && offer.joins.as_ref() == Some(&key) {
+                offer.offered.push((item, input));
+            } else {
+                offer.joins = None;
+            }
+        }
+        false
+    }
+
+    /// The host heard of a post that was [`Posted::Blocking`]. Nothing
+    /// posted joins until the host offers again, with that post queued.
+    pub(crate) fn unblock(&self) {
+        let mut offer = self.offer_guard();
+        offer.blocking = offer.blocking.saturating_sub(1);
+        offer.joins = None;
     }
 
     /// Whether the run took `item` and has not landed it yet.
     pub(crate) fn holds(&self, item: &QueueItemId) -> bool {
-        self.offer_guard()
-            .taken
-            .iter()
-            .any(|(taken, _)| taken == item)
+        self.offer_guard().holds(item)
     }
 
     /// Drops `item` for `reason` as the run ends, if the run holds it and
     /// does not land it first. The first reason wins, so it drops once.
     pub(crate) fn cancel(&self, item: &QueueItemId, reason: DropReason) -> bool {
         let mut offer = self.offer_guard();
-        let Some((_, dropped)) = offer.taken.iter_mut().find(|(taken, _)| taken == item) else {
+        let Some(taken) = offer.taken.iter_mut().find(|taken| taken.item == *item) else {
             return false;
         };
-        dropped.get_or_insert(reason);
+        taken.dropped.get_or_insert(reason);
         true
     }
 
-    /// The item a `QueueItemConsumed` of the root says the run landed.
-    pub(crate) fn landed(&self) -> Option<QueueItemId> {
-        self.offer_guard().taken.pop_front().map(|(item, _)| item)
+    /// The item a `QueueItemConsumed` of the root says the run landed, with
+    /// who posted it when the host had not heard of it as it was taken.
+    pub(crate) fn landed(&self) -> Option<(QueueItemId, Option<SubscriptionId>)> {
+        self.offer_guard()
+            .taken
+            .pop_front()
+            .map(|taken| (taken.item, taken.by))
     }
 
     /// Once the run ended: what it took and never landed, which never ran,
     /// and must drop since a cancel named it.
     pub(crate) fn release(&self) -> Vec<(QueueItemId, DropReason)> {
         let mut offer = self.offer_guard();
-        offer.offered.clear();
+        offer.withdraw();
         offer
             .taken
             .drain(..)
-            .filter_map(|(item, dropped)| Some((item, dropped?)))
+            .filter_map(|taken| Some((taken.item, taken.dropped?)))
             .collect()
     }
 }
@@ -149,13 +329,18 @@ impl Steering {
 impl InterruptSource for Steering {
     fn poll(&self) -> Option<ExtractedCommand> {
         let mut offer = self.offer_guard();
+        let offer = &mut *offer;
         let mut inputs = Vec::new();
         for (item, input) in mem::take(&mut offer.offered) {
-            offer.taken.push_back((item.clone(), None));
-            inputs.push(InterruptInput {
-                input,
-                key: Some(item.0),
-            });
+            inputs.push(offer.take(item, None, input));
+        }
+        while offer
+            .posted
+            .front()
+            .is_some_and(|(_, key, _)| offer.joins.as_ref() == Some(key))
+            && let Some((item, (by, _), input)) = offer.posted.pop_front()
+        {
+            inputs.push(offer.take(item, by, input));
         }
         (!inputs.is_empty()).then_some(ExtractedCommand::Interrupt(inputs))
     }
@@ -229,7 +414,7 @@ impl SessionRuntime {
             interrupts: Some(Arc::clone(&steering) as Arc<dyn InterruptSource>),
         })
         .await;
-        let (reader, answered, events) = Reader::spawn(events, lua.clone());
+        let (reader, answered, events) = Reader::spawn(events, lua.clone(), false);
         (
             Self {
                 handle,
@@ -237,11 +422,43 @@ impl SessionRuntime {
                 answered,
                 reader,
                 lua,
-                writer,
+                writer: Some(writer),
                 kept,
                 steering,
             },
             events,
+        )
+    }
+
+    /// The session its frontend runs in process, see [`AttachedParams`].
+    /// Plugins hear of it through the frontend, and it speaks on the
+    /// frontend's stream: the frontend hands every event back through the
+    /// returned guard, which is all the reader reads, see
+    /// [`headless::spawn_attached`].
+    pub(crate) fn attach(params: AttachedParams) -> (Self, RuntimeEvents, EventStreamGuard) {
+        let (stop, token) = SessionStop::sharing_mailbox(&params.stop);
+        let steering = Arc::<Steering>::default();
+        let (handle, events, feed) = headless::spawn_attached(
+            AttachedParams {
+                stop: token,
+                ..params
+            },
+            Arc::clone(&steering) as Arc<dyn InterruptSource>,
+        );
+        let (reader, answered, events) = Reader::spawn(events, None, true);
+        (
+            Self {
+                handle,
+                stop,
+                answered,
+                reader,
+                lua: None,
+                writer: None,
+                kept: Kept::default(),
+                steering,
+            },
+            events,
+            feed,
         )
     }
 
@@ -280,6 +497,16 @@ impl SessionRuntime {
     /// The id the run that answers the input names in its `RunOrigin`.
     pub(crate) fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
         self.handle.input_tx.send(input)
+    }
+
+    /// [`Self::send`] under the frontend's own run {id}, see
+    /// [`headless::InputSender::send_as`].
+    pub(crate) fn send_as(
+        &self,
+        id: InputId,
+        input: impl Into<SessionInput>,
+    ) -> Result<InputId, SessionClosed> {
+        self.handle.input_tx.send_as(id, input).map(|()| id)
     }
 
     /// See [`headless::Canceller::cancel`]. Outlives the runtime, so a host
@@ -397,74 +624,14 @@ impl SessionRuntime {
         // Only now: ending the session for plugins stopped the background
         // work that still spent.
         drop(track);
+        let Some(writer) = writer else {
+            return;
+        };
         writer.flush().await;
         if let Some(writer) = Arc::into_inner(writer) {
             for unsaved in writer.shutdown(WRITER_DRAIN).await {
                 eprintln!("{SAVE_FAILED}{unsaved}");
             }
-        }
-    }
-}
-
-/// A session its frontend still keeps, see [`AttachedParams`]. Plugins hear
-/// of it through the frontend, and it speaks on the frontend's own stream.
-/// It offers only what such a session takes: the frontend names every run,
-/// picks the model through the seed's cell, and hands the mailbox on to its
-/// next session, so nothing here switches a model or closes the mailbox.
-pub struct AttachedRuntime {
-    handle: AttachedHandle,
-    /// Dropping it stops the session too.
-    stop: CancelTrigger,
-}
-
-impl AttachedRuntime {
-    /// Stopped by [`AttachedParams::stop`] as well.
-    pub fn spawn(params: AttachedParams) -> Self {
-        let (stop, token) = params.stop.child();
-        let handle = headless::spawn_attached(AttachedParams {
-            stop: token,
-            ..params
-        });
-        Self { handle, stop }
-    }
-
-    /// Where permission answers of the main agent go.
-    pub fn answer_tx(&self) -> &UnboundedSender<String> {
-        &self.handle.answer_tx
-    }
-
-    /// Cancels by the frontend's run ids, and outlives the runtime.
-    pub fn canceller(&self) -> Canceller {
-        self.handle.canceller.clone()
-    }
-
-    /// Sends {input} as the frontend's run {id}, which names the run that
-    /// answers it. Ids never go down, and inputs may share one.
-    pub fn send_as(
-        &self,
-        id: InputId,
-        input: impl Into<SessionInput>,
-    ) -> Result<(), SessionClosed> {
-        self.handle.input_tx.send_as(id, input)
-    }
-
-    /// Resolves once the session ended, by its stop or a panic.
-    pub async fn ended(&self) {
-        self.handle.ended.cancelled().await;
-    }
-
-    /// Stops the session, then waits for its run to wind down, never
-    /// bounded. A panic in the session carries on here.
-    pub async fn shut_down(self) {
-        let Self {
-            handle: AttachedHandle { task, .. },
-            stop,
-        } = self;
-        stop.cancel();
-        if let Err(e) = task.await
-            && e.is_panic()
-        {
-            panic::resume_unwind(e.into_panic());
         }
     }
 }
@@ -487,6 +654,9 @@ struct Reader {
     runs: RunTracker,
     lua: Option<LuaSession>,
     answered: watch::Sender<InputId>,
+    /// The session names every run by the input it answers, see
+    /// [`headless::spawn_attached`].
+    inputs_name_runs: bool,
     out: UnboundedSender<Envelope>,
 }
 
@@ -494,6 +664,7 @@ impl Reader {
     fn spawn(
         events: SessionEvents,
         lua: Option<LuaSession>,
+        inputs_name_runs: bool,
     ) -> (JoinHandle<()>, watch::Receiver<InputId>, RuntimeEvents) {
         let (answered, answered_rx) = watch::channel(0);
         let (out, out_rx) = unbounded_channel();
@@ -502,6 +673,7 @@ impl Reader {
             runs: RunTracker::default(),
             lua,
             answered,
+            inputs_name_runs,
             out,
         };
         (
@@ -524,10 +696,30 @@ impl Reader {
         if let Some(lua) = &self.lua {
             lua.observe(envelope, origin);
         }
-        if let Some(input) = envelope.answered_input(origin) {
-            self.answered.send_replace(input);
+        if let Some(input) = answered(self.inputs_name_runs, envelope, origin) {
+            self.answered
+                .send_modify(|answered| *answered = (*answered).max(input));
         }
     }
+}
+
+/// A session that names its runs by their inputs answers one with every
+/// root run's end, a plugin's request its host queued included, whose
+/// origin names no input.
+fn answered(
+    inputs_name_runs: bool,
+    envelope: &Envelope,
+    origin: Option<&RunOrigin>,
+) -> Option<InputId> {
+    if !inputs_name_runs {
+        return envelope.answered_input(origin);
+    }
+    let ends_run = envelope.subagent.is_none()
+        && matches!(
+            envelope.event,
+            AgentEvent::Done { .. } | AgentEvent::Error { .. }
+        );
+    ends_run.then_some(envelope.run_id)
 }
 
 impl RuntimeEvents {
@@ -568,6 +760,7 @@ fn excluded_tools(policy: &Policy) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::future::{pending, ready};
+    use std::iter;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Once};
 
@@ -683,6 +876,13 @@ maki.api.register_tool({
     const UNNAMED_DROPPED: &str = "a take no cancel named stays queued when its run ends";
     const NOT_DROPPED_ONCE: &str = "a cancelled take drops once, unless its run landed it";
     const NAMED_RELEASED: &str = "a remove leaves a take to the run that took it";
+    const POSTER: &str = "sub-tui";
+    const OTHER_POSTER: &str = "sub-acp";
+    const POSTED_LATE: &str = "a prompt posted mid-run joins the run's next turn, in order, once";
+    const POSTED_HELD: &str = "a post the run took is the run's when the host hears of it";
+    const JUMPED_AHEAD: &str = "nothing posted joins ahead of a post the run may not take";
+    const CLOSED_TAKEN: &str = "a closed host hands over and offers nothing";
+    const MOVED_PAST: &str = "a post the run moved past waits for the host's next offer";
 
     /// Fails its first request at once, then answers from its script.
     #[derive(Clone)]
@@ -1258,6 +1458,7 @@ maki.api.register_tool({
             runs: RunTracker::default(),
             lua: None,
             answered,
+            inputs_name_runs: false,
             out: unbounded_channel().0,
         };
         let run = |event| Envelope {
@@ -1307,16 +1508,20 @@ maki.api.register_tool({
         }
     }
 
+    fn landed(steering: &Steering) -> Option<QueueItemId> {
+        steering.landed().map(|(item, _)| item)
+    }
+
     #[test]
     fn a_take_holds_its_items_until_each_lands_in_order() {
         let steering = Steering::default();
-        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]));
+        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]), None);
 
         assert_eq!(taken(&steering), [FIRST_ITEM, SECOND_ITEM]);
         assert!(taken(&steering).is_empty(), "{TAKEN_TWICE}");
         let second = QueueItemId(SECOND_ITEM.into());
         assert!(steering.holds(&second));
-        assert_eq!(steering.landed(), Some(QueueItemId(FIRST_ITEM.into())));
+        assert_eq!(landed(&steering), Some(QueueItemId(FIRST_ITEM.into())));
         assert!(steering.release().is_empty(), "{UNNAMED_DROPPED}");
         assert!(!steering.holds(&second));
     }
@@ -1324,7 +1529,7 @@ maki.api.register_tool({
     #[test]
     fn a_withdrawn_offer_is_never_taken() {
         let steering = Steering::default();
-        steering.offer(offered(&[FIRST_ITEM]));
+        steering.offer(offered(&[FIRST_ITEM]), None);
         steering.withdraw();
         assert!(taken(&steering).is_empty(), "{WITHDRAWN_TAKEN}");
         assert!(!steering.cancel(&QueueItemId(FIRST_ITEM.into()), DropReason::Cancelled));
@@ -1336,7 +1541,7 @@ maki.api.register_tool({
     #[test_case(true, None ; "landed_after_all")]
     fn a_cancelled_take_drops_once_unless_it_lands(lands: bool, dropped: Option<DropReason>) {
         let steering = Steering::default();
-        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]));
+        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]), None);
         taken(&steering);
         let second = QueueItemId(SECOND_ITEM.into());
 
@@ -1354,13 +1559,94 @@ maki.api.register_tool({
     #[test]
     fn a_removed_take_stays_the_runs() {
         let steering = Steering::default();
-        steering.offer(offered(&[FIRST_ITEM]));
+        steering.offer(offered(&[FIRST_ITEM]), None);
         taken(&steering);
         let first = QueueItemId(FIRST_ITEM.into());
 
         assert!(steering.cancel(&first, DropReason::Removed));
         assert!(steering.holds(&first), "{NAMED_RELEASED}");
-        assert_eq!(steering.landed(), Some(first), "{NAMED_RELEASED}");
+        assert_eq!(landed(&steering), Some(first), "{NAMED_RELEASED}");
         assert!(steering.release().is_empty(), "{NAMED_RELEASED}");
+    }
+
+    fn join_key(by: &str) -> JoinKey {
+        let (_, input) = offered(&[FIRST_ITEM]).remove(0);
+        let key = headless::batch_key(&input).expect("a plain prompt joins runs");
+        (Some(SubscriptionId(by.into())), key)
+    }
+
+    /// Posts {item} as a prompt of {by}, and returns what it did.
+    fn post(steering: &Steering, item: &str, by: &str) -> Posted {
+        let (item, input) = offered(&[item]).remove(0);
+        let mut posted = Posted::Aside;
+        steering.post(item, Some((join_key(by), input)), |sent| {
+            posted = sent;
+            true
+        });
+        posted
+    }
+
+    /// What the frontend posts while the run is in flight makes the run's
+    /// next turn, whether or not the host heard of it first.
+    #[test_case(false ; "before_the_host_heard")]
+    #[test_case(true ; "after_the_host_heard")]
+    fn a_prompt_posted_mid_run_joins_its_next_turn(heard: bool) {
+        let steering = Steering::default();
+        steering.offer(Vec::new(), Some(join_key(POSTER)));
+        assert_eq!(post(&steering, FIRST_ITEM, POSTER), Posted::Offered);
+        assert_eq!(post(&steering, SECOND_ITEM, POSTER), Posted::Offered);
+        if heard {
+            assert!(!steering.heard(&QueueItemId(FIRST_ITEM.into())));
+            steering.offer(offered(&[FIRST_ITEM]), Some(join_key(POSTER)));
+        }
+
+        assert_eq!(taken(&steering), [FIRST_ITEM, SECOND_ITEM], "{POSTED_LATE}");
+        assert!(taken(&steering).is_empty(), "{POSTED_LATE}");
+        assert!(
+            steering.heard(&QueueItemId(SECOND_ITEM.into())),
+            "{POSTED_HELD}"
+        );
+        let poster = Some(SubscriptionId(POSTER.into()));
+        let landed = iter::from_fn(|| steering.landed()).last();
+        assert_eq!(landed, Some((QueueItemId(SECOND_ITEM.into()), poster)));
+    }
+
+    /// A post the run may not take, here another sender's, holds back the
+    /// posts after it until the host heard of it.
+    #[test]
+    fn a_post_the_run_may_not_take_holds_back_the_rest() {
+        let steering = Steering::default();
+        steering.offer(Vec::new(), Some(join_key(POSTER)));
+
+        assert_eq!(post(&steering, FIRST_ITEM, OTHER_POSTER), Posted::Blocking);
+        assert_eq!(post(&steering, SECOND_ITEM, POSTER), Posted::Blocking);
+        assert!(taken(&steering).is_empty(), "{JUMPED_AHEAD}");
+    }
+
+    #[test]
+    fn a_closed_host_hands_over_and_offers_nothing() {
+        let steering = Steering::default();
+        steering.close();
+
+        let handed = steering.hand_over(offered(&[FIRST_ITEM]), Some(join_key(POSTER)), || {
+            Ok::<(), ()>(())
+        });
+        assert!(handed.is_none(), "{CLOSED_TAKEN}");
+        assert_eq!(post(&steering, SECOND_ITEM, POSTER), Posted::Blocking);
+        assert!(taken(&steering).is_empty(), "{CLOSED_TAKEN}");
+    }
+
+    /// A cut withdraws the offer, so a post the host hears of after it is
+    /// left for the host to queue and offer again, ahead of later posts.
+    #[test]
+    fn a_post_the_run_moved_past_waits_for_the_next_offer() {
+        let steering = Steering::default();
+        steering.offer(Vec::new(), Some(join_key(POSTER)));
+        post(&steering, FIRST_ITEM, POSTER);
+        post(&steering, SECOND_ITEM, POSTER);
+        steering.withdraw();
+
+        assert!(!steering.heard(&QueueItemId(FIRST_ITEM.into())));
+        assert!(taken(&steering).is_empty(), "{MOVED_PAST}");
     }
 }

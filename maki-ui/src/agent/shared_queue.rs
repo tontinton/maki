@@ -1,23 +1,23 @@
-//! The tab's queue: what its panel shows, and what the tab's host hands its
-//! session runtime one run at a time. A runtime never holds a queue of its
-//! own: the run in flight takes what queues up behind it straight out of
-//! this one, so no item is ever both queued and taken.
-//!
-//! The host stops serving on teardown, or once the last [`QueueSender`] is
-//! gone and the change channel closes.
+//! The tab's queue as the tab shows it. The queue itself is the host's: the
+//! tab posts each change to the host as it is made, so the host applies
+//! them in the order made, and shows an item from the moment it is typed
+//! until the host's events say it ran, joined a run or dropped.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::iter;
+use std::collections::HashMap;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use maki_agent::headless::{self, Batch, BatchKey, Queued, SessionInput};
-use maki_agent::{
-    AgentInput, CompactRequest, CompactTrigger, ExtractedCommand, ImageSource, InterruptInput,
-    InterruptSource,
+use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
+use maki_protocol::{
+    ApiError, CancelTarget, Command, CommandAck, CommandKey, DropReason, Image, PromptInput,
+    QueueItemId, RunCause, RunId, SessionId, ToolCallId,
 };
+use maki_providers::provider::BoxFuture;
 use maki_server::persist::SteeredQueue;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use maki_server::{LocalInput, LocalSession, LocalWork};
+use maki_storage::id::MakiId;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
@@ -44,21 +44,10 @@ pub(crate) struct QueuedInput {
     pub(crate) input: AgentInput,
     pub(crate) run_id: u64,
     /// `true` when the UI already drew the bubble (immediate dispatch).
-    /// The agent then skips `QueueItemConsumed` so we don't draw it twice.
+    /// The run then skips `QueueItemConsumed`, so the bubble is not drawn twice.
     /// `false` when the user typed while the agent was busy: the UI waits
     /// for `QueueItemConsumed` before drawing.
     pub(crate) displayed: bool,
-}
-
-impl QueuedInput {
-    fn into_queued(self) -> Queued {
-        Queued {
-            text: self.text,
-            input: self.input,
-            shown: self.displayed,
-            key: None,
-        }
-    }
 }
 
 pub(crate) struct Compaction {
@@ -71,14 +60,21 @@ pub(crate) struct Compaction {
 }
 
 impl Compaction {
-    fn label(&self) -> Cow<'static, str> {
+    pub(crate) fn instructions(&self) -> Option<&str> {
         match &self.trigger {
-            CompactTrigger::Manual(Some(extra))
+            CompactTrigger::Manual(extra)
             | CompactTrigger::Requested(CompactRequest {
-                instructions: Some(extra),
+                instructions: extra,
                 ..
-            }) => Cow::Owned(format!("{COMPACT_LABEL} {extra}")),
-            _ => Cow::Borrowed(COMPACT_LABEL),
+            }) => extra.as_deref(),
+            CompactTrigger::Auto | CompactTrigger::Overflow => None,
+        }
+    }
+
+    fn label(&self) -> Cow<'static, str> {
+        match self.instructions() {
+            Some(extra) => Cow::Owned(format!("{COMPACT_LABEL} {extra}")),
+            None => Cow::Borrowed(COMPACT_LABEL),
         }
     }
 }
@@ -89,14 +85,76 @@ pub(crate) enum QueueItem {
 }
 
 impl QueueItem {
-    fn as_queue_entry(&self) -> QueueEntry<'static> {
+    /// The run the tab sent it under, which Esc cancels by.
+    pub(crate) fn run_id(&self) -> u64 {
         match self {
-            Self::Message(queued) => QueueEntry {
-                text: Cow::Owned(queued.text.clone()),
+            Self::Message(queued) => queued.run_id,
+            Self::Compact(compaction) => compaction.run_id,
+        }
+    }
+}
+
+/// A prompt the tab posted, and the host's answer to come.
+pub(crate) struct Posted {
+    pub(crate) item: QueueItemId,
+    pub(crate) ack: BoxFuture<'static, Result<CommandAck, ApiError>>,
+}
+
+/// What the panel shows of an item.
+enum Shown {
+    /// `displayed` ones already sit in the chat, so hiding them here stops
+    /// the panel from reserving a row the run is about to free, which used
+    /// to make the bubble hop up by one frame.
+    Message {
+        text: String,
+        displayed: bool,
+    },
+    Compact(Cow<'static, str>),
+}
+
+struct Entry {
+    item: QueueItemId,
+    run_id: u64,
+    shown: Shown,
+    /// The host listed it, so it leaving the host's queue means it left.
+    confirmed: bool,
+}
+
+impl Entry {
+    fn of(item: QueueItemId, queued: &QueueItem) -> Self {
+        let shown = match queued {
+            QueueItem::Message(message) => Shown::Message {
+                text: message.text.clone(),
+                displayed: message.displayed,
+            },
+            QueueItem::Compact(compaction) => Shown::Compact(compaction.label()),
+        };
+        Self {
+            item,
+            run_id: queued.run_id(),
+            shown,
+            confirmed: false,
+        }
+    }
+
+    fn visible_in_panel(&self) -> bool {
+        !matches!(
+            self.shown,
+            Shown::Message {
+                displayed: true,
+                ..
+            }
+        )
+    }
+
+    fn as_queue_entry(&self) -> QueueEntry<'static> {
+        match &self.shown {
+            Shown::Message { text, .. } => QueueEntry {
+                text: Cow::Owned(text.clone()),
                 color: theme::current().foreground,
             },
-            Self::Compact(compaction) => QueueEntry {
-                text: compaction.label(),
+            Shown::Compact(label) => QueueEntry {
+                text: label.clone(),
                 color: theme::current()
                     .queue
                     .fg
@@ -104,202 +162,210 @@ impl QueueItem {
             },
         }
     }
-
-    fn batch_key(&self) -> Option<BatchKey> {
-        match self {
-            Self::Message(queued) => headless::batch_key(&queued.input),
-            Self::Compact(_) => None,
-        }
-    }
-
-    fn into_message(self) -> Option<QueuedInput> {
-        match self {
-            Self::Message(queued) => Some(queued),
-            Self::Compact(_) => None,
-        }
-    }
-
-    /// The run the tab sent it under, which Esc cancels by.
-    fn run_id(&self) -> u64 {
-        match self {
-            Self::Message(queued) => queued.run_id,
-            Self::Compact(compaction) => compaction.run_id,
-        }
-    }
-
-    /// Immediate-dispatch messages already sit in the chat, so hiding them
-    /// here stops the panel from reserving a row the agent is about to free,
-    /// which used to make the bubble hop up by one frame.
-    fn visible_in_panel(&self) -> bool {
-        match self {
-            Self::Message(queued) => !queued.displayed,
-            Self::Compact(_) => true,
-        }
-    }
 }
 
-/// The items in order, with what decides which of them a run may take.
+/// The root run the host has open, and the items it runs.
+struct OpenRun {
+    run: RunId,
+    items: Vec<QueueItemId>,
+}
+
 #[derive(Default)]
 struct Entries {
-    items: VecDeque<QueueItem>,
-    /// Esc's line: what queued under it never runs, and it only rises.
+    items: Vec<Entry>,
+    /// What left the host's queue for a run that has not started yet, in
+    /// order. A session that ends before it starts leaves it queued.
+    handed: Vec<Entry>,
+    /// Esc's line: what the tab queues under it never goes out, and it
+    /// only rises.
     first_live: u64,
-    /// The run the runtime is on, which takes the front of the queue at its
-    /// next turn boundary unless Esc stopped it.
-    in_flight: Option<u64>,
-    /// The host stopped the runtime, which takes nothing from here on.
+    /// The host is stopping the session, which takes nothing more.
     withdrawn: bool,
+    /// The tab's run id of every item it posted that has not ended.
+    runs: HashMap<QueueItemId, u64>,
+    open: Option<OpenRun>,
+    /// A running subagent's child session, by the call that opened it.
+    subagents: HashMap<String, SessionId>,
+    /// The last run that ended, until the tab hears the queue drained or the
+    /// next run starts.
+    ended: Option<u64>,
 }
 
 impl Entries {
-    fn drop_cancelled(&mut self) {
-        let first_live = self.first_live;
-        self.items.retain(|item| item.run_id() >= first_live);
-    }
-
-    /// How many items at the front go out as one run. Plain messages typed
-    /// back to back under the same mode and workflow travel together, so the
-    /// whole burst costs one run and one request. Everything else travels
-    /// alone and keeps its place, since `/compact` rewrites the history the
-    /// later messages land in.
-    fn front_run(&self) -> usize {
-        let mut items = self.items.iter();
-        let Some(first) = items.next() else {
-            return 0;
-        };
-        let key = first.batch_key();
-        if key.is_none() {
-            return 1;
-        }
-        1 + items.take_while(|item| item.batch_key() == key).count()
-    }
-
-    /// Takes the front run out for the run in flight to steer on.
-    fn steer(&mut self) -> Option<ExtractedCommand> {
-        if self.withdrawn || self.in_flight? < self.first_live {
-            return None;
-        }
-        let len = self.front_run();
-        let mut run = self.items.drain(..len);
-        Some(match run.next()? {
-            QueueItem::Compact(compaction) => ExtractedCommand::Compact(compaction.trigger),
-            QueueItem::Message(first) => ExtractedCommand::Interrupt(
-                iter::once(first)
-                    .chain(run.filter_map(QueueItem::into_message))
-                    .map(|queued| InterruptInput::from(queued.input))
-                    .collect(),
-            ),
-        })
-    }
-
-    /// Takes the front run as the input that starts it and the id it goes
-    /// by: its newest item's, the only run the tab still follows. Nothing
-    /// while a run is in flight, since the runtime takes one at a time.
-    fn take_run(&mut self) -> Option<(u64, SessionInput)> {
-        if self.withdrawn || self.in_flight.is_some() {
-            return None;
-        }
-        let len = self.front_run();
-        let mut run: Vec<QueueItem> = self.items.drain(..len).collect();
-        let run_id = run.last()?.run_id();
-        let input = match run.pop()? {
-            QueueItem::Compact(Compaction {
-                trigger, workflow, ..
-            }) => SessionInput::Compaction { trigger, workflow },
-            QueueItem::Message(last) => SessionInput::Batch(Batch::of(
-                run.into_iter()
-                    .filter_map(QueueItem::into_message)
-                    .chain([last])
-                    .map(QueuedInput::into_queued)
-                    .collect(),
-            )?),
-        };
-        self.in_flight = Some(run_id);
-        Some((run_id, input))
-    }
-
     /// What the panel shows as messages is what the session keeps as queued.
     fn texts(&self) -> Vec<String> {
         self.items
             .iter()
-            .filter(|item| item.visible_in_panel())
-            .filter_map(|item| match item {
-                QueueItem::Message(queued) => Some(queued.text.clone()),
-                QueueItem::Compact(_) => None,
+            .filter(|entry| entry.visible_in_panel())
+            .filter_map(|entry| match &entry.shown {
+                Shown::Message { text, .. } => Some(text.clone()),
+                Shown::Compact(_) => None,
             })
             .collect()
     }
+
+    fn left(&mut self, item: &QueueItemId) {
+        self.items.retain(|entry| entry.item != *item);
+        self.handed.retain(|entry| entry.item != *item);
+    }
+
+    /// The tab's id of a run of `items`: its newest item's, the only run the
+    /// tab still follows. `None` for a run the host started on its own.
+    fn run_of(&self, items: &[QueueItemId]) -> Option<u64> {
+        items
+            .iter()
+            .filter_map(|item| self.runs.get(item))
+            .max()
+            .copied()
+    }
+
+    /// With no run left, the tab hears the queue drained, once per run that
+    /// ended. What the tab posted and the host has not listed yet still
+    /// counts, so that run's end is the one that drains.
+    fn drained(&mut self) -> Option<u64> {
+        if self.open.is_some() || !self.items.is_empty() || !self.handed.is_empty() {
+            return None;
+        }
+        self.ended.take()
+    }
+
+    /// Esc's line moves past {run_id}: what it covers leaves the panel, and
+    /// the host stops the run each item went to, unless that run's newest
+    /// item is above the line. A late Esc then stops nothing newer: an item
+    /// it covers that a newer run holds stays the run's, and one still
+    /// queued drops without cutting a newer run, which may have taken it.
+    fn cancel_through(&mut self, run_id: u64) -> Vec<Command> {
+        self.first_live = self.first_live.max(run_id.saturating_add(1));
+        let first_live = self.first_live;
+        self.items.retain(|entry| entry.run_id >= first_live);
+        let covers =
+            |items: &[QueueItemId]| self.run_of(items).is_none_or(|newest| newest < first_live);
+        let handed: Vec<QueueItemId> = self.handed.iter().map(|entry| entry.item.clone()).collect();
+        let handed_newer = !covers(&handed);
+        let open_newer = self.open.as_ref().is_some_and(|open| !covers(&open.items));
+        let newer = open_newer || handed_newer;
+        let mut commands: Vec<Command> = self
+            .open
+            .iter()
+            .filter(|_| !open_newer)
+            .map(|cut| Command::Cancel {
+                target: CancelTarget::Run {
+                    run: cut.run.clone(),
+                },
+            })
+            .collect();
+        for (item, _) in self.runs.iter().filter(|(_, run)| **run < first_live) {
+            let held = self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.items.contains(item))
+                || (handed_newer && handed.contains(item));
+            if held {
+                continue;
+            }
+            let item = item.clone();
+            commands.push(if newer {
+                Command::QueueRemove { item }
+            } else {
+                Command::Cancel {
+                    target: CancelTarget::Item { item },
+                }
+            });
+        }
+        commands
+    }
 }
 
-struct Shared(Mutex<Entries>);
+struct Shared {
+    entries: Mutex<Entries>,
+    /// `None` for a tab no host serves, which shows what it queues and
+    /// sends it nowhere.
+    host: Option<Arc<LocalSession>>,
+}
 
 impl Shared {
     fn entries(&self) -> MutexGuard<'_, Entries> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Every change goes through here, so nothing Esc cancelled stays.
-    fn update<T>(&self, change: impl FnOnce(&mut Entries) -> T) -> T {
-        let mut entries = self.entries();
-        let changed = change(&mut entries);
-        entries.drop_cancelled();
-        changed
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// The run in flight steers straight off the queue, under its lock, so what
-/// a run took is gone from the panel, the session file and `remove` the
-/// moment it is taken.
-impl InterruptSource for Shared {
-    fn poll(&self) -> Option<ExtractedCommand> {
-        self.entries().steer()
-    }
-}
-
-/// Under the same lock as [`InterruptSource::poll`], so no steer slips in
-/// between the withdrawal and the texts it returns.
+/// What the host keeps queued when it stops the session: the tab's view,
+/// and nothing typed after. The host hands nothing more to the session
+/// first, so nothing the view keeps queued runs after all.
 impl SteeredQueue for Shared {
     fn withdraw(&self) -> Vec<String> {
-        self.update(|entries| {
-            entries.withdrawn = true;
-            entries.texts()
-        })
+        if let Some(host) = &self.host {
+            host.withdraw();
+        }
+        let mut entries = self.entries();
+        entries.withdrawn = true;
+        entries.texts()
     }
 }
 
-/// The UI's end: what the panel shows and edits.
+/// The UI's end: what the panel shows, and every change the tab makes to
+/// its session's queue and runs, posted to the host as it is made.
 #[derive(Clone)]
-pub(crate) struct QueueSender {
+pub(crate) struct TabQueue {
     shared: Arc<Shared>,
-    changed: Sender<()>,
+    posted: UnboundedSender<Posted>,
 }
 
-/// The host's end, see [`super::host`].
-pub(crate) struct QueueReceiver {
+/// The end the tab's host keeps current from the session's events.
+pub(crate) struct QueueFeed {
     shared: Arc<Shared>,
 }
 
-pub(crate) fn queue() -> (QueueSender, QueueReceiver, Receiver<()>) {
-    let (changed, changed_rx) = channel(1);
-    let shared = Arc::new(Shared(Mutex::default()));
+pub(crate) fn queue(
+    host: Option<Arc<LocalSession>>,
+) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
+    let (posted, posted_rx) = unbounded_channel();
+    let shared = Arc::new(Shared {
+        entries: Mutex::default(),
+        host,
+    });
     (
-        QueueSender {
+        TabQueue {
             shared: Arc::clone(&shared),
-            changed,
+            posted,
         },
-        QueueReceiver { shared },
-        changed_rx,
+        QueueFeed { shared },
+        posted_rx,
     )
 }
 
-impl QueueSender {
-    pub(crate) fn push(&self, entry: QueueItem) {
-        self.shared.update(|entries| entries.items.push_back(entry));
-        let _ = self.changed.try_send(());
+impl TabQueue {
+    /// Shows at once and reaches the host before this returns, unless Esc
+    /// already covers its run or the session is stopping.
+    pub(crate) fn push(&self, queued: QueueItem) {
+        let key = mint_key();
+        let item = QueueItemId(key.0.clone());
+        {
+            let mut entries = self.shared.entries();
+            if entries.withdrawn || queued.run_id() < entries.first_live {
+                return;
+            }
+            entries.items.push(Entry::of(item.clone(), &queued));
+            entries.runs.insert(item.clone(), queued.run_id());
+        }
+        let Some(host) = &self.shared.host else {
+            return;
+        };
+        let (command, local) = command_of(queued);
+        let ack = Box::pin(host.post(key, command, Some(local)));
+        let _ = self.posted.send(Posted { item, ack });
     }
 
-    pub(crate) fn remove(&self, index: usize) -> Option<QueueItem> {
-        self.shared.update(|entries| entries.items.remove(index))
+    pub(crate) fn remove(&self, index: usize) -> bool {
+        let removed = {
+            let mut entries = self.shared.entries();
+            (index < entries.items.len()).then(|| entries.items.remove(index).item)
+        };
+        let Some(item) = removed else {
+            return false;
+        };
+        self.post(Command::QueueRemove { item });
+        true
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -311,15 +377,44 @@ impl QueueSender {
     }
 
     pub(crate) fn clear(&self) {
-        self.shared.update(|entries| entries.items.clear());
+        let removed = mem::take(&mut self.shared.entries().items);
+        for entry in removed {
+            self.post(Command::QueueRemove { item: entry.item });
+        }
     }
 
-    /// Esc on {run_id}: it and everything queued under it or before it
-    /// never run, and the run in flight takes nothing it covers.
+    /// Esc on {run_id}, a watermark on the tab's run ids: it and everything
+    /// queued under it or before it never run, the run they are in stops,
+    /// and a later Esc on an older run lets nothing back in. A run the host
+    /// started on its own, like a compaction a plugin asked for, stops too.
+    /// Nothing the line does not cover is touched, so a late Esc on a run
+    /// that ended leaves the live one alone.
     pub(crate) fn cancel_through(&self, run_id: u64) {
-        self.shared.update(|entries| {
-            entries.first_live = entries.first_live.max(run_id.saturating_add(1));
-        });
+        let commands = self.shared.entries().cancel_through(run_id);
+        for command in commands {
+            self.post(command);
+        }
+    }
+
+    /// Stops the subagent the call {tool_use_id} opened, or the call itself
+    /// before its subagent spoke.
+    pub(crate) fn cancel_subagent(&self, tool_use_id: String) {
+        let child = self.shared.entries().subagents.get(&tool_use_id).cloned();
+        let target = match child {
+            Some(child) => CancelTarget::Subagent { child },
+            None => CancelTarget::Tool {
+                call: ToolCallId(tool_use_id),
+            },
+        };
+        self.post(Command::Cancel { target });
+    }
+
+    /// For a command whose refusal changes nothing the tab shows: one that
+    /// names what already left, or a session that ended.
+    fn post(&self, command: Command) {
+        if let Some(host) = &self.shared.host {
+            drop(host.post(mint_key(), command, None));
+        }
     }
 
     pub(crate) fn text_messages(&self) -> Vec<String> {
@@ -331,7 +426,7 @@ impl QueueSender {
             .entries()
             .items
             .iter()
-            .filter(|item| item.visible_in_panel())
+            .filter(|entry| entry.visible_in_panel())
             .count()
     }
 
@@ -340,77 +435,164 @@ impl QueueSender {
             .entries()
             .items
             .iter()
-            .filter(|item| item.visible_in_panel())
-            .map(QueueItem::as_queue_entry)
+            .filter(|entry| entry.visible_in_panel())
+            .map(Entry::as_queue_entry)
             .collect()
     }
 }
 
-impl QueueReceiver {
-    /// What the run in flight steers on.
-    pub(super) fn interrupts(&self) -> Arc<dyn InterruptSource> {
-        Arc::clone(&self.shared) as Arc<dyn InterruptSource>
-    }
-
-    /// What the host withdraws from the runtime when it stops it.
+impl QueueFeed {
+    /// What the host withdraws as it stops the session.
     pub(super) fn steering(&self) -> Arc<dyn SteeredQueue> {
         Arc::clone(&self.shared) as Arc<dyn SteeredQueue>
     }
 
-    /// The next run, which is then the run in flight.
-    pub(super) fn take_run(&self) -> Option<(u64, SessionInput)> {
-        self.shared.update(Entries::take_run)
-    }
-
-    /// {run_id} ended and takes nothing more. Reports whether it was the run
-    /// in flight: a stray ending of any other run changes nothing.
-    pub(super) fn end_run(&self, run_id: u64) -> bool {
-        self.shared.update(|entries| {
-            let ended = entries.in_flight == Some(run_id);
-            if ended {
-                entries.in_flight = None;
-            }
-            ended
-        })
-    }
-
-    /// Runs `publish` under the queue lock if the queue is empty, so a drain
-    /// event can never interleave with a concurrent push. Reports whether it
-    /// ran.
-    pub(super) fn publish_if_empty(&self, publish: impl FnOnce()) -> bool {
-        let entries = self.shared.entries();
-        let empty = entries.items.is_empty();
-        if empty {
-            publish();
+    /// The host's queue now, in its order. An item it listed before and no
+    /// longer lists went to a run. One it never listed is still on its way,
+    /// and keeps its place behind.
+    pub(super) fn queued(&self, queued: &[QueueItemId]) {
+        let mut entries = self.shared.entries();
+        let (kept, handed): (Vec<Entry>, Vec<Entry>) = mem::take(&mut entries.items)
+            .into_iter()
+            .partition(|entry| !entry.confirmed || queued.contains(&entry.item));
+        entries.items = kept;
+        entries.handed.extend(handed);
+        for entry in &mut entries.items {
+            entry.confirmed |= queued.contains(&entry.item);
         }
-        empty
+        entries.items.sort_by_key(|entry| {
+            queued
+                .iter()
+                .position(|item| *item == entry.item)
+                .unwrap_or(queued.len())
+        });
+    }
+
+    /// One the session dropped as it ended never ran, so it stays queued for
+    /// the session file, the run it was handed to included, which never
+    /// started then. Returns the run whose drain this was waiting on.
+    pub(super) fn dropped(&self, item: &QueueItemId, reason: &DropReason) -> Option<u64> {
+        let mut entries = self.shared.entries();
+        if *reason != DropReason::SessionEnded {
+            entries.left(item);
+        } else if entries.handed.iter().any(|entry| entry.item == *item) {
+            let mut restored = mem::take(&mut entries.handed);
+            restored.append(&mut entries.items);
+            entries.items = restored;
+        }
+        entries.runs.remove(item);
+        entries.drained()
+    }
+
+    /// The host refused it, so it never runs. One refused as the session
+    /// ends stays queued like the rest.
+    pub(super) fn refused(&self, item: &QueueItemId, error: &ApiError) -> Option<u64> {
+        let reason = match error {
+            ApiError::Ended { .. } => DropReason::SessionEnded,
+            _ => DropReason::Removed,
+        };
+        self.dropped(item, &reason)
+    }
+
+    /// The open run took it at a turn boundary.
+    pub(super) fn steered(&self, item: QueueItemId) {
+        let mut entries = self.shared.entries();
+        entries.left(&item);
+        if let Some(open) = &mut entries.open {
+            open.items.push(item);
+        }
+    }
+
+    pub(super) fn run_started(&self, run: RunId, cause: RunCause) {
+        let items = match cause {
+            RunCause::Prompt { items } => items,
+            RunCause::Compact { item } => vec![item],
+            RunCause::Wake | RunCause::Unknown(_) => Vec::new(),
+        };
+        let mut entries = self.shared.entries();
+        entries.handed.retain(|entry| !items.contains(&entry.item));
+        entries.open = Some(OpenRun { run, items });
+        entries.ended = None;
+    }
+
+    /// Returns the run whose end drained the queue.
+    pub(super) fn run_ended(&self, run: &RunId) -> Option<u64> {
+        let mut entries = self.shared.entries();
+        let open = entries.open.take_if(|open| open.run == *run)?;
+        entries.ended = entries.run_of(&open.items);
+        for item in &open.items {
+            entries.runs.remove(item);
+        }
+        entries.drained()
+    }
+
+    pub(super) fn subagent(&self, call: String, child: Option<SessionId>) {
+        let mut entries = self.shared.entries();
+        match child {
+            Some(child) => entries.subagents.insert(call, child),
+            None => entries.subagents.remove(&call),
+        };
+    }
+}
+
+/// Keys name commands, so none is ever reused, across processes too: the
+/// host knows a prompt by the key it was queued under, after a reopen.
+pub(super) fn mint_key() -> CommandKey {
+    CommandKey(MakiId::generate().to_string())
+}
+
+/// The queue shows what the user typed. The agent runs what the tab built.
+fn command_of(queued: QueueItem) -> (Command, LocalWork) {
+    match queued {
+        QueueItem::Message(QueuedInput {
+            text,
+            input,
+            run_id,
+            displayed,
+        }) => (
+            Command::Prompt {
+                input: PromptInput {
+                    text,
+                    images: input.images.iter().map(Image::from).collect(),
+                },
+            },
+            LocalWork {
+                run: run_id,
+                input: LocalInput::Prompt {
+                    input,
+                    shown: displayed,
+                },
+            },
+        ),
+        QueueItem::Compact(compaction) => (
+            Command::Compact {
+                instructions: compaction.instructions().map(str::to_owned),
+            },
+            LocalWork {
+                run: compaction.run_id,
+                input: LocalInput::Compaction {
+                    trigger: compaction.trigger,
+                    workflow: compaction.workflow,
+                },
+            },
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::sync::Barrier;
-    use std::thread;
-
-    use maki_agent::{AgentMode, InputSource, McpPromptRef};
+    use maki_agent::InputSource;
+    use test_case::test_case;
 
     use super::*;
-    use test_case::test_case;
 
     const FIRST: &str = "first";
     const SECOND: &str = "second";
-    const THIRD: &str = "third";
-    const IN_FLIGHT: &str = "already running";
-    const PROMPT_NAME: &str = "server/review";
-    const PLAN_PATH: &str = "plan.md";
     const GUIDANCE: &str = "keep the failing test names";
-    const NOT_A_QUEUED_COMPACTION: &str = "expected the compaction as it was queued";
-    const NOTHING_TO_RUN: &str = "the queue holds a run";
-    const TAKEN_STAYS_QUEUED: &str = "what a run took must leave the queue as it is taken";
-    const STOPPED_RUN_STEERED: &str = "a run Esc stopped must take nothing";
-    const WITHDRAWN_TAKEN: &str = "a runtime the host stopped must take nothing from the queue";
     const RUN_ID: u64 = 4;
+    const SESSION: &str = "session-stopping";
+    const LATE_ESC_CUT: &str = "an Esc cut a run newer than its line";
+    const NOT_KEPT_ONCE: &str = "a message that never ran is kept queued exactly once";
 
     fn input(message: &str) -> AgentInput {
         AgentInput {
@@ -427,77 +609,38 @@ mod tests {
         }
     }
 
-    fn queued(text: &str, run_id: u64) -> QueuedInput {
-        QueuedInput {
+    fn message(text: &str, run_id: u64, displayed: bool) -> QueueItem {
+        QueueItem::Message(QueuedInput {
             text: text.into(),
             input: input(text),
             run_id,
-            displayed: false,
-        }
-    }
-
-    fn message(text: &str) -> QueueItem {
-        QueueItem::Message(queued(text, 0))
-    }
-
-    fn plan_message(text: &str) -> QueueItem {
-        let mut queued = queued(text, 0);
-        queued.input.mode = AgentMode::Plan(PLAN_PATH.into());
-        QueueItem::Message(queued)
-    }
-
-    fn workflow_message(text: &str) -> QueueItem {
-        let mut queued = queued(text, 0);
-        queued.input.workflow = true;
-        QueueItem::Message(queued)
-    }
-
-    fn prompt_message(text: &str) -> QueueItem {
-        let mut queued = queued(text, 0);
-        queued.input.prompt = Some(Box::new(McpPromptRef {
-            qualified_name: PROMPT_NAME.into(),
-            arguments: Default::default(),
-        }));
-        QueueItem::Message(queued)
-    }
-
-    fn compact(instructions: Option<&str>) -> QueueItem {
-        QueueItem::Compact(Compaction {
-            run_id: 0,
-            trigger: CompactTrigger::Manual(instructions.map(str::to_string)),
-            workflow: false,
+            displayed,
         })
     }
 
-    /// A queue whose host started a run under {run_id}, which steers on
-    /// what queues up behind it.
-    fn running(run_id: u64) -> (QueueSender, QueueReceiver) {
-        let (tx, rx, _changed) = queue();
-        tx.push(QueueItem::Message(queued(IN_FLIGHT, run_id)));
-        rx.take_run().expect(NOTHING_TO_RUN);
-        (tx, rx)
+    fn detached() -> (TabQueue, QueueFeed) {
+        let (tx, feed, _posted) = queue(None);
+        (tx, feed)
     }
 
-    /// The run in flight takes the queue run by run at its turn boundaries:
-    /// the texts of a burst of messages, or `/compact` on its own.
-    fn steered(rx: &QueueReceiver) -> Vec<Vec<String>> {
-        let interrupts = rx.interrupts();
-        iter::from_fn(|| interrupts.poll())
-            .map(|command| match command {
-                ExtractedCommand::Interrupt(inputs) => inputs
-                    .into_iter()
-                    .map(|taken| taken.input.message)
-                    .collect(),
-                ExtractedCommand::Compact(_) => vec![COMPACT_LABEL.into()],
-            })
+    fn items(tx: &TabQueue) -> Vec<QueueItemId> {
+        tx.shared
+            .entries()
+            .items
+            .iter()
+            .map(|entry| entry.item.clone())
             .collect()
     }
 
-    #[test_case(message(FIRST), true  ; "deferred_message_visible")]
-    #[test_case(QueueItem::Message(QueuedInput { displayed: true, ..queued(FIRST, 0) }), false ; "displayed_message_hidden")]
-    #[test_case(compact(None), true  ; "compact_visible")]
+    fn run() -> RunId {
+        RunId(MakiId::generate().to_string())
+    }
+
+    #[test_case(message(FIRST, 0, false), true ; "deferred_message_visible")]
+    #[test_case(message(FIRST, 0, true), false ; "displayed_message_hidden")]
+    #[test_case(QueueItem::Compact(Compaction { run_id: 0, trigger: CompactTrigger::Manual(None), workflow: false }), true ; "compact_visible")]
     fn panel_visibility(item: QueueItem, visible: bool) {
-        let (tx, _rx, _changed) = queue();
+        let (tx, _feed) = detached();
         tx.push(item);
         let expected = usize::from(visible);
         assert_eq!(tx.panel_len(), expected);
@@ -505,184 +648,153 @@ mod tests {
     }
 
     #[test]
-    fn nonempty_queue_does_not_publish_drain() {
-        let (tx, rx, _changed) = queue();
-        tx.push(message(FIRST));
-        let called = Cell::new(false);
-
-        assert!(!rx.publish_if_empty(|| called.set(true)));
-        assert!(!called.get());
-    }
-
-    #[test]
-    fn drain_publication_is_serialized_with_push() {
-        let (tx, rx, _changed) = queue();
-        let barrier = Arc::new(Barrier::new(2));
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let worker_barrier = Arc::clone(&barrier);
-        let worker_order = Arc::clone(&order);
-        let worker = thread::spawn(move || {
-            worker_barrier.wait();
-            tx.push(message(FIRST));
-            worker_order.lock().unwrap().push("push");
-        });
-
-        rx.publish_if_empty(|| {
-            barrier.wait();
-            order.lock().unwrap().push("drain");
-        });
-        worker.join().unwrap();
-
-        assert_eq!(*order.lock().unwrap(), ["drain", "push"]);
-    }
-
-    #[test_case(vec![message(FIRST), message(SECOND), message(THIRD)], vec![vec![FIRST, SECOND, THIRD]] ; "adjacent_messages_ride_together")]
-    #[test_case(vec![message(FIRST), compact(None), message(SECOND)], vec![vec![FIRST], vec![COMPACT_LABEL], vec![SECOND]] ; "compact_splits_the_drain_and_keeps_its_place")]
-    #[test_case(vec![message(FIRST), prompt_message(SECOND), message(THIRD)], vec![vec![FIRST], vec![SECOND], vec![THIRD]] ; "mcp_prompt_runs_alone")]
-    #[test_case(vec![message(FIRST)], vec![vec![FIRST]] ; "single_message_unchanged")]
-    #[test_case(vec![plan_message(FIRST), plan_message(SECOND)], vec![vec![FIRST, SECOND]] ; "one_mode_rides_together")]
-    #[test_case(vec![plan_message(FIRST), message(SECOND)], vec![vec![FIRST], vec![SECOND]] ; "mode_change_splits_the_drain")]
-    #[test_case(vec![message(FIRST), workflow_message(SECOND), message(THIRD)], vec![vec![FIRST], vec![SECOND], vec![THIRD]] ; "workflow_change_splits_the_drain")]
-    fn the_queue_goes_out_in_turns(items: Vec<QueueItem>, expected: Vec<Vec<&str>>) {
-        let (tx, rx) = running(0);
-        for item in items {
-            tx.push(item);
-        }
-
-        assert_eq!(steered(&rx), expected);
-        assert!(tx.is_empty(), "{TAKEN_STAYS_QUEUED}");
-    }
-
-    #[test_case(None, 2, Some(2) ; "nothing_cancelled")]
-    #[test_case(Some(1), 1, Some(2) ; "cancelled_message_dropped")]
-    #[test_case(Some(2), 0, None ; "whole_run_cancelled")]
-    fn a_run_goes_by_its_newest_id_past_what_esc_cancelled(
-        esc: Option<u64>,
-        left: usize,
-        expected: Option<u64>,
-    ) {
-        let (tx, rx, _changed) = queue();
-        tx.push(QueueItem::Message(queued(FIRST, 1)));
-        tx.push(QueueItem::Message(queued(SECOND, 2)));
-        if let Some(run_id) = esc {
-            tx.cancel_through(run_id);
-        }
-
-        assert_eq!(tx.len(), left);
-        assert_eq!(rx.take_run().map(|(run_id, _)| run_id), expected);
-    }
-
-    #[test]
-    fn a_queued_compaction_runs_with_the_workflow_it_was_asked_in() {
-        let (tx, rx, _changed) = queue();
-        tx.push(QueueItem::Compact(Compaction {
-            run_id: RUN_ID,
-            trigger: CompactTrigger::Manual(Some(GUIDANCE.into())),
-            workflow: true,
-        }));
-
-        let Some((
-            RUN_ID,
-            SessionInput::Compaction {
-                trigger: CompactTrigger::Manual(Some(guidance)),
-                workflow: true,
-            },
-        )) = rx.take_run()
-        else {
-            panic!("{NOT_A_QUEUED_COMPACTION}");
-        };
-        assert_eq!(guidance, GUIDANCE);
-    }
-
-    #[test]
-    fn an_idle_queue_is_not_steered_on() {
-        let (tx, rx, _changed) = queue();
-        tx.push(message(FIRST));
-
-        assert!(rx.interrupts().poll().is_none());
-    }
-
-    fn requested(deferred: bool) -> CompactTrigger {
-        CompactTrigger::Requested(CompactRequest {
-            instructions: Some(GUIDANCE.into()),
-            deferred,
-        })
-    }
-
-    /// The agent gets the trigger as queued: the guidance, and a plugin
-    /// request's defer bit, so a request deferred once is not deferred again.
-    #[test_case(|| CompactTrigger::Manual(Some(GUIDANCE.into())) ; "manual")]
-    #[test_case(|| requested(false) ; "requested")]
-    #[test_case(|| requested(true) ; "requested_deferred")]
-    fn a_steer_hands_the_queued_trigger_over(trigger: fn() -> CompactTrigger) {
-        let (tx, rx) = running(0);
+    fn a_compaction_shows_its_guidance() {
+        let (tx, _feed) = detached();
         tx.push(QueueItem::Compact(Compaction {
             run_id: 0,
-            trigger: trigger(),
+            trigger: CompactTrigger::Manual(Some(GUIDANCE.into())),
             workflow: false,
         }));
-
-        let Some(ExtractedCommand::Compact(taken)) = rx.interrupts().poll() else {
-            panic!("{NOT_A_QUEUED_COMPACTION}");
-        };
-        assert_eq!(taken, trigger());
+        assert_eq!(
+            tx.panel_entries()[0].text,
+            format!("{COMPACT_LABEL} {GUIDANCE}")
+        );
     }
 
+    /// Esc is a watermark: what it covers leaves the panel at once, and a
+    /// push under it is refused later too.
     #[test]
-    fn esc_on_the_run_in_flight_stops_it_steering() {
-        let (tx, rx) = running(1);
-        tx.push(QueueItem::Message(queued(SECOND, 2)));
+    fn esc_drops_what_it_covers_and_refuses_it_later() {
+        let (tx, _feed) = detached();
+        tx.push(message(FIRST, RUN_ID, false));
+        tx.push(message(SECOND, RUN_ID + 1, false));
 
-        tx.cancel_through(1);
+        tx.cancel_through(RUN_ID);
+        tx.push(message(FIRST, RUN_ID, false));
 
-        assert!(rx.interrupts().poll().is_none(), "{STOPPED_RUN_STEERED}");
         assert_eq!(tx.text_messages(), [SECOND]);
     }
 
-    /// The quit race: the host withdraws the queue as it stops the runtime,
-    /// so the run winding down takes none of it and no next run starts. What
-    /// the host keeps as queued is exactly what is left.
+    /// An item shows from the moment it is typed: before the host lists it,
+    /// and until the host's queue no longer does.
     #[test]
-    fn a_withdrawn_queue_offers_the_stopping_runtime_nothing() {
-        let (tx, rx) = running(RUN_ID);
-        tx.push(QueueItem::Message(queued(SECOND, RUN_ID + 1)));
+    fn an_item_shows_until_the_host_moves_it_on() {
+        let (tx, feed) = detached();
+        tx.push(message(FIRST, 0, false));
+        tx.push(message(SECOND, 0, false));
+        let posted = items(&tx);
 
-        let kept = rx.steering().withdraw();
+        feed.queued(&posted[..1]);
+        assert_eq!(tx.text_messages(), [FIRST, SECOND]);
 
-        assert!(rx.interrupts().poll().is_none(), "{WITHDRAWN_TAKEN}");
-        rx.end_run(RUN_ID);
-        assert!(rx.take_run().is_none(), "{WITHDRAWN_TAKEN}");
-        assert_eq!(kept, [SECOND]);
+        feed.queued(&[]);
+        assert_eq!(tx.text_messages(), [SECOND]);
+    }
+
+    /// The quit race: what the session dropped as it ended never ran, so the
+    /// file keeps it queued. Anything else that dropped is gone.
+    #[test_case(DropReason::SessionEnded, &[FIRST] ; "kept_when_the_session_ended")]
+    #[test_case(DropReason::Cancelled, &[] ; "gone_when_cancelled")]
+    fn a_dropped_item_stays_only_when_the_session_ended(reason: DropReason, kept: &[&str]) {
+        let (tx, feed) = detached();
+        tx.push(message(FIRST, 0, false));
+        let posted = items(&tx);
+        feed.queued(&posted);
+
+        let withdrawn = feed.steering().withdraw();
+        feed.dropped(&posted[0], &reason);
+        tx.push(message(SECOND, 0, false));
+
+        assert_eq!(withdrawn, [FIRST]);
         assert_eq!(tx.text_messages(), kept);
     }
 
-    #[test]
-    fn esc_drops_what_it_covers_from_the_steer() {
-        let (tx, rx) = running(2);
-        tx.push(QueueItem::Message(queued(FIRST, 1)));
-        tx.push(QueueItem::Message(queued(SECOND, 2)));
+    /// A run ends drained once nothing the tab queued is left, and it goes by
+    /// the tab's id of its newest item.
+    #[test_case(false, Some(RUN_ID + 1) ; "drains_when_nothing_is_left")]
+    #[test_case(true, None ; "waits_for_what_is_still_queued")]
+    fn a_run_drains_by_its_newest_item(queued_behind: bool, drained: Option<u64>) {
+        let (tx, feed) = detached();
+        tx.push(message(FIRST, RUN_ID, true));
+        tx.push(message(SECOND, RUN_ID + 1, true));
+        let posted = items(&tx);
+        feed.queued(&posted);
+        feed.queued(&[]);
+        if queued_behind {
+            tx.push(message(FIRST, RUN_ID + 1, false));
+        }
+        let run = run();
 
-        tx.cancel_through(1);
+        feed.run_started(run.clone(), RunCause::Prompt { items: posted });
 
-        assert_eq!(steered(&rx), [[SECOND]]);
+        assert_eq!(feed.run_ended(&run), drained);
     }
 
-    /// Only the ending of the run in flight frees the queue for the next
-    /// run. The ending of an older run, like one an earlier runtime was on,
-    /// changes nothing.
-    #[test_case(RUN_ID, None, Some(RUN_ID + 1) ; "its_own_ending_frees_the_queue")]
-    #[test_case(RUN_ID - 1, Some(FIRST), None ; "a_stray_ending_changes_nothing")]
-    fn the_queue_starts_one_run_at_a_time(
-        ended: u64,
-        steered_on: Option<&str>,
-        next_run: Option<u64>,
-    ) {
-        let (tx, rx) = running(RUN_ID);
-        tx.push(QueueItem::Message(queued(FIRST, RUN_ID + 1)));
+    /// The run each item went to stops only when Esc's line covers its
+    /// newest item: a late Esc on an older run leaves the newer one alone,
+    /// even with an older item of it in it.
+    #[test_case(RUN_ID, false ; "late_esc_leaves_the_newer_run")]
+    #[test_case(RUN_ID + 1, true ; "esc_on_the_run_stops_it")]
+    fn esc_stops_a_run_only_through_its_newest_item(esc: u64, stops: bool) {
+        let (tx, feed) = detached();
+        tx.push(message(FIRST, RUN_ID, false));
+        tx.push(message(SECOND, RUN_ID + 1, false));
+        let posted = items(&tx);
+        feed.queued(&posted);
+        feed.queued(&[]);
+        let run = run();
+        feed.run_started(run.clone(), RunCause::Prompt { items: posted });
 
-        assert_eq!(rx.end_run(ended), next_run.is_some());
-        assert_eq!(rx.take_run().map(|(run_id, _)| run_id), next_run);
-        let expected: Vec<Vec<&str>> = steered_on.into_iter().map(|text| vec![text]).collect();
-        assert_eq!(steered(&rx), expected);
+        let commands = tx.shared.entries().cancel_through(esc);
+
+        let cut = stops.then(|| Command::Cancel {
+            target: CancelTarget::Run { run },
+        });
+        assert_eq!(commands, Vec::from_iter(cut), "{LATE_ESC_CUT}");
+    }
+
+    /// An item the line covers that is still queued drops, but never by a
+    /// cancel that would cut the newer run, which may have taken it.
+    #[test]
+    fn a_late_esc_removes_what_is_queued_without_cutting() {
+        let (tx, feed) = detached();
+        tx.push(message(FIRST, RUN_ID + 1, true));
+        let running = items(&tx);
+        feed.queued(&running);
+        feed.queued(&[]);
+        feed.run_started(run(), RunCause::Prompt { items: running });
+        tx.push(message(SECOND, RUN_ID, false));
+        let queued = items(&tx);
+
+        let commands = tx.shared.entries().cancel_through(RUN_ID);
+
+        let item = queued[0].clone();
+        assert_eq!(commands, [Command::QueueRemove { item }], "{LATE_ESC_CUT}");
+    }
+
+    /// A message the host refuses as the session stops, or hands to a run
+    /// that never starts, never ran: the file keeps it queued, once.
+    #[test_case(false ; "refused_as_the_session_ends")]
+    #[test_case(true ; "handed_to_a_run_that_never_started")]
+    fn a_message_caught_by_the_stop_stays_queued_once(handed: bool) {
+        let (tx, feed) = detached();
+        tx.push(message(FIRST, RUN_ID, false));
+        let posted = items(&tx);
+        if handed {
+            feed.queued(&posted);
+            feed.queued(&[]);
+        }
+
+        feed.steering().withdraw();
+        if handed {
+            feed.dropped(&posted[0], &DropReason::SessionEnded);
+        } else {
+            let ended = ApiError::Ended {
+                session: SessionId(SESSION.into()),
+            };
+            feed.refused(&posted[0], &ended);
+        }
+
+        assert_eq!(feed.steering().withdraw(), [FIRST], "{NOT_KEPT_ONCE}");
     }
 }

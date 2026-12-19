@@ -49,6 +49,7 @@ use maki_providers::model_registry;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::{Provider, from_model};
 use maki_providers::{Message, Model, ModelTier};
+use maki_server::{HostParams, LocalHost};
 use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
@@ -516,6 +517,8 @@ struct SpawnCtx {
     model_policy: Arc<ModelPolicy>,
     trust: TrustState,
     host_prompt: Arc<HostPrompt>,
+    /// Every tab's session runs on it.
+    host: Arc<LocalHost>,
 }
 
 impl SpawnCtx {
@@ -549,6 +552,7 @@ impl SpawnCtx {
                 timeouts: self.timeouts,
                 model_policy: Arc::clone(&self.model_policy),
                 host_prompt: Arc::clone(&self.host_prompt),
+                host: Arc::clone(&self.host),
             },
         );
         let mut app = App::new(
@@ -1032,6 +1036,7 @@ impl<'t> EventLoop<'t> {
             .collect();
         let picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
         let ctx = SpawnCtx {
+            host: Arc::new(LocalHost::new(HostParams::attached(storage.clone()))),
             storage,
             config,
             ui_config,

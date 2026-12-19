@@ -4234,6 +4234,7 @@ dependencies = [
  "maki-lua",
  "maki-markdown",
  "maki-otel",
+ "maki-protocol",
  "maki-providers",
  "maki-server",
  "maki-storage",

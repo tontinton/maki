@@ -426,6 +426,15 @@ impl HostFacts {
         });
     }
 
+    /// Once the loop stopped, the queue as the host left it: a run that
+    /// ended between the withdrawal and the stop may have taken an item,
+    /// which then reached the transcript and must not stay queued too.
+    pub fn retake_queue(&self) {
+        if let Some(stopped) = lock(&self.stopped).as_mut() {
+            stopped.queue = self.queue.withdraw();
+        }
+    }
+
     /// Once the loop is stopping, every checkpoint is the one the host
     /// finishes when it stopped.
     fn hand_over(&self, handed: impl FnOnce() -> Handed) {

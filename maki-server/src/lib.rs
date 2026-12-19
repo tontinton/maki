@@ -12,8 +12,9 @@ mod stack;
 pub mod testing;
 
 pub use host::{
-    HostParams, HostSettings, LocalHost, PluginUi, SessionFactory, SetupRequest, UiEvents, UiHub,
+    AttachRequest, Attached, HostParams, HostSettings, LocalHost, LocalInput, LocalSession,
+    LocalWork, PluginUi, SessionFactory, SetupRequest, UiEvents, UiHub, duplicate,
 };
 pub use lua::LuaHost;
-pub use runtime::{AttachedRuntime, background_after_input};
+pub use runtime::background_after_input;
 pub use stack::StackFactory;

@@ -9,7 +9,7 @@ use maki_agent::{
 
 use super::{Action, App, Status};
 
-use crate::agent::shared_queue::{Compaction, QueueItem, QueueSender, QueuedInput};
+use crate::agent::shared_queue::{Compaction, QueueItem, QueuedInput, TabQueue};
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
 
@@ -27,12 +27,12 @@ pub(crate) enum SubmitOutcome {
 
 #[derive(Default)]
 pub(crate) struct MessageQueue {
-    shared: Option<QueueSender>,
+    shared: Option<TabQueue>,
     focus: Option<usize>,
 }
 
 impl MessageQueue {
-    pub(crate) fn set_shared(&mut self, shared: QueueSender) {
+    pub(crate) fn set_shared(&mut self, shared: TabQueue) {
         self.shared = Some(shared);
     }
 
@@ -46,7 +46,7 @@ impl MessageQueue {
 
     pub(crate) fn remove(&mut self, index: usize) {
         if let Some(ref shared) = self.shared
-            && shared.remove(index).is_some()
+            && shared.remove(index)
         {
             self.clamp_focus();
         }

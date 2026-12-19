@@ -642,7 +642,8 @@ pub struct InteractiveParams {
 /// (an ACP close). Dropping it stops the session too.
 pub struct SessionStop {
     trigger: CancelTrigger,
-    session_id: MakiId,
+    /// The mailbox the stop closes, `None` for one the session shares.
+    mailbox: Option<MakiId>,
 }
 
 impl SessionStop {
@@ -652,7 +653,20 @@ impl SessionStop {
         (
             Self {
                 trigger,
-                session_id,
+                mailbox: Some(session_id),
+            },
+            token,
+        )
+    }
+
+    /// [`Self::under`] for a session whose mailbox outlives it: a frontend
+    /// respawns under the same id, so the next session takes it on.
+    pub fn sharing_mailbox(parent: &CancelToken) -> (Self, CancelToken) {
+        let (trigger, token) = parent.child();
+        (
+            Self {
+                trigger,
+                mailbox: None,
             },
             token,
         )
@@ -662,7 +676,7 @@ impl SessionStop {
     /// this returns is refused, and the session checks its stop before its
     /// queue, so no requested compaction starts after a stop.
     pub fn stop(self) {
-        if let Ok(mailbox) = SessionMailbox::open(self.session_id) {
+        if let Some(mailbox) = self.mailbox.and_then(|id| SessionMailbox::open(id).ok()) {
             mailbox.close();
         }
         self.trigger.cancel();
@@ -1116,9 +1130,10 @@ pub fn no_prompt_slots() -> PromptSlots {
     })
 }
 
-/// A session its frontend still keeps: the frontend renders and saves the
-/// transcript, picks the model, reads the mailbox, and queues every run
-/// itself. The TUI, until it moves onto the host.
+/// A session a host runs for a frontend that still keeps part of it: the
+/// frontend renders and saves the transcript, picks the model and reads the
+/// mailbox, while the host queues, dispatches and cancels its runs. The
+/// TUI, until WP15 moves the rest onto the host.
 pub struct AttachedParams {
     /// Published already. Runs take the model cell, the permissions, the MCP
     /// session and the knobs off it.
@@ -1131,43 +1146,69 @@ pub struct AttachedParams {
     /// the background and a subagent a plugin adopted outlive their run, and
     /// a respawn too, so what they say must never hang off one session.
     pub events: UnboundedSender<Envelope>,
-    /// What a run may take at a turn boundary, out of the frontend's queue.
-    pub interrupts: Arc<dyn InterruptSource>,
-    /// The frontend stops a subagent here by its call id. Each run's end
-    /// stops what is left.
-    pub subagent_cancels: Arc<CancelMap<String>>,
+    /// Where the session's asks are answered: the frontend still answers
+    /// some itself, so it hands both ends in.
+    pub answer_tx: UnboundedSender<String>,
+    pub answers: UnboundedReceiver<String>,
     pub host_prompt: HostPrompt,
     pub prompt_slots: PromptSlots,
+    /// A session respawned after a login runs on the new credentials from
+    /// its first request on, so it reloads them before it takes any input.
+    pub reload_auth: bool,
+    /// The frontend's id of the session's first run. Once the session
+    /// ended, its last word on `events` is a [`AgentEvent::StreamClosed`]
+    /// under this id, which tells the frontend everything the session said
+    /// there came before.
+    pub runs_from: InputId,
     /// Ends the session, never a mere cancel. The session never closes the
     /// mailbox: a respawn under the same id shares it.
     pub stop: CancelToken,
 }
 
-/// An attached session takes no model or mode switch: the frontend picks
-/// through the seed's model cell, which runs follow mid-flight too, and
-/// keeps the mode itself.
-pub struct AttachedHandle {
-    pub input_tx: InputSender,
-    pub answer_tx: UnboundedSender<String>,
-    pub canceller: Canceller,
-    /// Fires once the session ended, a panic included.
-    pub ended: CancelToken,
-    pub task: AbortOnDropHandle<()>,
+/// Says a session's last word on its frontend's stream as it drops, so the
+/// word comes after everything else, a panic or an abort included.
+struct LastWord {
+    events: UnboundedSender<Envelope>,
+    run_id: InputId,
+}
+
+impl Drop for LastWord {
+    fn drop(&mut self) {
+        let _ = self.events.send(Envelope {
+            event: AgentEvent::StreamClosed,
+            subagent: None,
+            run_id: self.run_id,
+        });
+    }
 }
 
 /// The session runs on the frontend's mailbox, seed and stream, so it
-/// publishes nothing of its own. Every run is named by its input's id.
-pub fn spawn_attached(params: AttachedParams) -> AttachedHandle {
+/// publishes nothing of its own, and every run is named by its input's id,
+/// which the host takes from the frontend. It takes no model or mode
+/// switch: the frontend picks through the seed's model cell, which runs
+/// follow mid-flight too, and keeps the mode itself.
+///
+/// The session speaks on the frontend's stream, so its own [`SessionEvents`]
+/// carry only what the frontend hands back through the returned guard. They
+/// end once the frontend drops it: the frontend does so once the session's
+/// last word, see [`AttachedParams::runs_from`], came through after the rest,
+/// so the end never overtakes a copy still on its way.
+pub fn spawn_attached(
+    params: AttachedParams,
+    interrupts: Arc<dyn InterruptSource>,
+) -> (InteractiveHandle, SessionEvents, EventStreamGuard) {
     let AttachedParams {
         seed,
         mailbox,
         history,
         gauge,
         events,
-        interrupts,
-        subagent_cancels,
+        answer_tx,
+        answers,
         host_prompt,
         prompt_slots,
+        reload_auth,
+        runs_from,
         stop,
     } = params;
     let (
@@ -1178,13 +1219,26 @@ pub fn spawn_attached(params: AttachedParams) -> AttachedHandle {
             cancels: cancel_rx,
         },
     ) = input_channel();
-    let (answer_tx, answer_rx) = unbounded_channel::<String>();
-    let (alive, ended) = CancelToken::new();
-    // Not under `run_session`: the frontend's MCP outlives every session it
-    // spawns.
+    let (feed, session_events) = event_stream();
+    let subagent_cancels = Arc::new(CancelMap::new());
+    let handle_cancels = Arc::clone(&subagent_cancels);
+    let session_id = seed.session_id.clone();
+    let permissions = Arc::clone(&seed.permissions);
+    let handle_mailbox = mailbox.clone();
+    // Built out here, so a task dropped before it ever ran says it too.
+    let last_word = LastWord {
+        events: events.clone(),
+        run_id: runs_from,
+    };
+    // Without MCP: the frontend's outlives every session it spawns.
     let task = tokio::spawn(async move {
-        // Dropped with the body, so a panic fires it too.
-        let _alive = alive;
+        let _last_word = last_word;
+        if reload_auth {
+            let provider = Arc::clone(&seed.model_slot.load().provider);
+            if let Err(e) = provider.reload_auth().await {
+                warn!(error = %e, "failed to reload auth, continuing with existing credentials");
+            }
+        }
         let mut context = LiveContext {
             vars: template::env_vars(),
             instructions: agent::Instructions::default(),
@@ -1195,7 +1249,7 @@ pub fn spawn_attached(params: AttachedParams) -> AttachedHandle {
             host_prompt,
         };
         context.reload_instructions(Some(&*seed)).await;
-        Driver {
+        let track = Driver {
             session_id: seed.session_id.clone(),
             base_tx: EventSender::new(events, 0),
             inputs: Inputs {
@@ -1214,7 +1268,7 @@ pub fn spawn_attached(params: AttachedParams) -> AttachedHandle {
             context: Context::Live(Box::new(context)),
             mailbox,
             mcp: seed.mcp.clone(),
-            answers: Arc::new(Mutex::new(answer_rx)),
+            answers: Arc::new(Mutex::new(answers)),
             reauth: true,
             interrupts: Some(interrupts),
             subagent_cancels: Some(subagent_cancels),
@@ -1230,22 +1284,35 @@ pub fn spawn_attached(params: AttachedParams) -> AttachedHandle {
         }
         .run()
         .await;
+        SessionEnd { track, mcp: None }
     });
-    AttachedHandle {
-        input_tx,
-        answer_tx,
-        canceller,
-        ended,
-        task: AbortOnDropHandle::new(task),
-    }
+    (
+        InteractiveHandle {
+            tool_names: Vec::new(),
+            input_tx,
+            answer_tx,
+            canceller,
+            // Nobody reads them: the frontend switches through the seed.
+            model_tx: unbounded_channel().0,
+            mode_tx: unbounded_channel().0,
+            session_id,
+            permissions,
+            task: AbortOnDropHandle::new(task),
+            spend: Arc::default(),
+            subagent_cancels: handle_cancels,
+            mailbox: handle_mailbox,
+        },
+        session_events,
+        feed,
+    )
 }
 
 /// How a session names its runs on the event stream.
 enum RunIds {
     /// In the order they start, from 0.
     Sequence(u64),
-    /// By the input each answers, as the frontend named it, so the frontend
-    /// tells a run it follows from one it left.
+    /// By the input each answers, as the host named it after the frontend's
+    /// own runs, so the frontend tells a run it follows from one it left.
     Inputs,
 }
 

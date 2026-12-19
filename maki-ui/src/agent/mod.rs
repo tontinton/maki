@@ -2,28 +2,30 @@ mod host;
 pub(crate) mod model_slots;
 pub(crate) mod shared_queue;
 
+use std::env;
 use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::publish_live_history;
-use maki_agent::headless::{AttachedParams, Canceller, PromptSlots};
+use maki_agent::headless::{AttachedParams, PromptSlots};
 use maki_agent::mcp::McpSession;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::{
-    AgentConfig, AgentSeed, CancelMap, CancelToken, CancelTrigger, Envelope, History,
-    HistorySnapshot, HostPrompt, McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader,
-    SessionMailbox, SharedMessages, ToolOutputLines,
+    AgentConfig, AgentSeed, CancelToken, CancelTrigger, Envelope, History, HistorySnapshot,
+    HostPrompt, McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox,
+    SharedMessages, ToolOutputLines,
 };
 use maki_config::ModelPolicy;
 use maki_lua::EventHandle;
+use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, Subscriber, UiSupport};
 use maki_providers::provider::BoxFuture;
 use maki_providers::{ContextGauge, Message, Timeouts};
-use maki_server::AttachedRuntime;
 use maki_server::persist::HostFacts;
+use maki_server::{AttachRequest, Attached, LocalHost};
 use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
@@ -33,8 +35,11 @@ use crate::app::App;
 
 use self::host::{TabHost, TabStream};
 pub(crate) use self::model_slots::ModelSlots;
-pub(crate) use self::shared_queue::{QueueSender, QueuedMessage};
+pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 pub(crate) use maki_agent::ModelSlot;
+
+const CLIENT_NAME: &str = "maki";
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Why a tab's agent loop is replaced.
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +62,8 @@ pub(crate) struct AgentDeps {
     pub(crate) model_policy: Arc<ModelPolicy>,
     /// Main agent only, so it stays off [`AgentSeed`], which subagents see.
     pub(crate) host_prompt: Arc<HostPrompt>,
+    /// The host every tab's session runs on.
+    pub(crate) host: Arc<LocalHost>,
 }
 
 impl AgentDeps {
@@ -85,27 +92,28 @@ impl AgentDeps {
     }
 }
 
-/// Input channels (`answer_tx`, `queue`) are per-runtime, so an old one can
-/// never steal new input. The output channels are per-tab: `respawn` reuses
-/// them, so anyone still holding a sender (a Lua restore reply, a click, a
-/// call an old runtime moved to the background) can always deliver. Stale
-/// events are filtered by `run_id`, not by killing the channel.
+/// The tab's session on the host. What the tab asks of it (`queue`) goes
+/// out per session, so an old one can never take new input. The output
+/// channels are per-tab: `respawn` reuses them, so anyone still holding a
+/// sender (a Lua restore reply, a click, a call an old runtime moved to the
+/// background) can always deliver. Stale events are filtered by `run_id`,
+/// not by killing the channel.
 pub(crate) struct AgentHandles {
     pub(crate) agent_rx: UnboundedReceiver<Envelope>,
     pub(crate) agent_tx: UnboundedSender<Envelope>,
     /// What the runtimes say, which the serving host passes on to `agent_tx`.
     stream: TabStream,
+    /// Where the main chat answers its asks. A permission's answer reaches
+    /// the host as a command, see [`TabHost`], and the rest reach the agent
+    /// until every ask is a command.
     pub(crate) answer_tx: UnboundedSender<String>,
     pub(crate) history: SharedMessages,
     pub(crate) deps: AgentDeps,
-    pub(crate) queue: QueueSender,
-    /// Esc is a watermark on the runtime's inputs, which are the tab's run
-    /// ids: it stops the run in flight once the line passes it, as the queue
-    /// drops what queued under the line.
-    canceller: Canceller,
-    /// Ends the runtime, which Esc never does. Dropping it does too.
+    /// The tab's intents for the host: prompts, removals and Esc, which is
+    /// a watermark on the tab's run ids.
+    pub(crate) queue: TabQueue,
+    /// Ends the session, which Esc never does. Dropping it does too.
     teardown: CancelTrigger,
-    subagent_cancels: Arc<CancelMap<String>>,
     mailbox: SessionMailbox,
     /// What the host knows about the session it serves, which the tab's
     /// keeper stamps over the tab's own view on every checkpoint.
@@ -170,27 +178,24 @@ impl AgentHandles {
     }
 
     /// Esc: stops {run_id} and everything queued under it or before it. The
-    /// runtime lives on and takes the next run. The queue hears it first, so
-    /// the run it stops is offered nothing more by the time it hears.
+    /// session lives on and takes the next run.
     pub(crate) fn cancel_run(&self, run_id: u64) {
         self.queue.cancel_through(run_id);
-        self.canceller.cancel_through(run_id);
     }
 
     pub(crate) fn cancel_subagent(&self, tool_use_id: String) {
-        self.subagent_cancels.cancel(tool_use_id);
+        self.queue.cancel_subagent(tool_use_id);
     }
 
-    /// Respawn or shutdown: this runtime is done, whatever it was in the
+    /// Respawn or shutdown: this session is done, whatever it was in the
     /// middle of. What is still queued stays queued for the session file:
-    /// the host withdraws it before the loop hears the stop, so a loop
-    /// winding down takes none of it. The tab's checkpoints from here on are
-    /// the host's to finish once the loop stopped, see
+    /// once it is withdrawn the host hands nothing more to the session and
+    /// the tab sends nothing more. The tab's checkpoints from here on are
+    /// the host's to finish once the session ended, see
     /// [`HostFacts::settle`]: the host task ends only after that write.
     pub(crate) fn cancel_all(&self) {
         self.facts.withdraw_queue();
         self.teardown.handle().fire();
-        self.subagent_cancels.cancel_all();
     }
 
     pub(crate) fn send_mcp(&self, cmd: McpCommand) {
@@ -310,9 +315,10 @@ enum Spawned {
     },
 }
 
-/// The tab's runtime and the host that feeds it. The mirror, the mailbox
-/// and the seed are in place before this returns, so a checkpoint or a
-/// monitor never sees a session that is not there yet.
+/// The tab's runtime, attached to the host, and the task that serves the
+/// tab from it. The mirror, the mailbox and the seed are in place before
+/// this returns, so a checkpoint or a monitor never sees a session that is
+/// not there yet.
 fn spawn_agent_internal(
     (agent_tx, agent_rx): (UnboundedSender<Envelope>, UnboundedReceiver<Envelope>),
     stream: TabStream,
@@ -338,6 +344,7 @@ fn spawn_agent_internal(
     // empty one would wipe a resumed conversation from disk.
     let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
     publish_live_history(id.id(), &mirror);
+    let transcript = history.clone();
     let history = History::restored(history)
         .with_frame(frame)
         .with_mirror(Arc::clone(&mirror));
@@ -345,52 +352,54 @@ fn spawn_agent_internal(
     // The registry only holds the seed weakly, so plugins can reach it for
     // exactly as long as the runtime lives.
     let seed = mailbox.publish_seed(seed);
-    let provider = Arc::clone(&seed.model_slot.load().provider);
-    let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
-    let (queue, queue_rx, queue_changed) = shared_queue::queue();
+    let (teardown, stop) = CancelToken::new();
+    let (runtime_answers, answers) = unbounded_channel();
+    let (answer_tx, tab_answers) = unbounded_channel();
+    let Attached {
+        session,
+        events,
+        feed,
+    } = deps.host.attach(AttachRequest {
+        params: AttachedParams {
+            seed,
+            mailbox: mailbox.clone(),
+            history,
+            gauge: ContextGauge::restored(context_size),
+            events: stream.sender(),
+            answer_tx: runtime_answers.clone(),
+            answers,
+            host_prompt: HostPrompt::clone(&deps.host_prompt),
+            prompt_slots: lua_prompt_slots(lua_handle, id),
+            reload_auth,
+            runs_from,
+            stop: stop.clone(),
+        },
+        cwd: env::current_dir().unwrap_or_default(),
+        history: transcript,
+        title: None,
+        subscriber: tui_subscriber(),
+    });
+    let session = Arc::new(session);
+    let (queue, queue_feed, posted) = shared_queue::queue(Some(Arc::clone(&session)));
     let facts = HostFacts::new(
         mailbox.clone(),
-        queue_rx.steering(),
+        queue_feed.steering(),
         context_size,
         runs_from,
     );
-    let (teardown, stop) = CancelToken::new();
-    let runtime = AttachedRuntime::spawn(AttachedParams {
-        seed,
-        mailbox: mailbox.clone(),
-        history,
-        gauge: ContextGauge::restored(context_size),
-        events: stream.sender(),
-        interrupts: queue_rx.interrupts(),
-        subagent_cancels: Arc::clone(&subagent_cancels),
-        host_prompt: HostPrompt::clone(&deps.host_prompt),
-        prompt_slots: lua_prompt_slots(lua_handle, id),
-        stop: stop.clone(),
-    });
-    let answer_tx = runtime.answer_tx().clone();
-    let canceller = runtime.canceller();
+    stream.route(runs_from, feed, Arc::clone(&facts));
     let host = TabHost::new(
-        queue_rx,
-        queue_changed,
-        &stream,
-        agent_tx.clone(),
-        stop.clone(),
-        Arc::clone(&facts),
-        Arc::clone(&mirror),
+        (stream.clone(), agent_tx.clone()),
+        session,
+        (tab_answers, runtime_answers),
+        (Arc::clone(&facts), Arc::clone(&mirror)),
+        (queue_feed, posted),
+        runs_from,
     );
-    let mcp = deps.mcp_handle.clone();
-    let task = AbortOnDropHandle::new(tokio::spawn(async move {
-        // A runtime respawned after a login runs on the new credentials from
-        // its first request on, and the host takes nothing off the queue
-        // before that.
-        if reload_auth && let Err(e) = provider.reload_auth().await {
-            warn!(error = %e, "failed to reload auth, continuing with existing credentials");
-        }
-        if let Some(mcp) = mcp {
-            tokio::spawn(host::authenticate_mcp(mcp, stop));
-        }
-        host.serve(runtime).await;
-    }));
+    if let Some(mcp) = deps.mcp_handle.clone() {
+        tokio::spawn(host::authenticate_mcp(mcp, stop));
+    }
+    let task = AbortOnDropHandle::new(tokio::spawn(host.serve(events)));
 
     AgentHandles {
         agent_rx,
@@ -400,12 +409,29 @@ fn spawn_agent_internal(
         history: mirror,
         deps,
         queue,
-        canceller,
         teardown,
-        subagent_cancels,
         mailbox,
         facts,
         task,
+    }
+}
+
+/// The TUI attends every ask its runs raise, so none waits out
+/// `unattended_asks` while the user is there to answer it.
+fn tui_subscriber() -> Subscriber {
+    Subscriber {
+        attendance: Attendance::Interactive,
+        asks: AskKinds {
+            permission: true,
+            question: true,
+            ..AskKinds::default()
+        },
+        ui: UiSupport::default(),
+        client: ClientInfo {
+            name: CLIENT_NAME.into(),
+            version: CLIENT_VERSION.into(),
+            kind: ClientKind::Tui,
+        },
     }
 }
 
@@ -439,6 +465,8 @@ mod tests {
         AgentError, Model, ModelInfo, ProviderEvent, RequestOptions, StreamResponse, TaskEnd,
         ThinkingConfig,
     };
+    use maki_server::HostParams;
+    use maki_storage::StateDir;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -467,6 +495,9 @@ mod tests {
     const SEED_NOT_LIVE: &str = "the respawned loop publishes a seed for the app's session";
     const LOST_ID: &str = "toolu_lost_on_exit";
     const AGENT_PANIC: &str = "agent loop panicked";
+    const BEHIND_ENDED: &str = "a tab that fell behind the host lost its session";
+    /// No room for one live event, so every event drops the tab's stream.
+    const NO_FEED_ROOM: usize = 0;
 
     /// `auth_gate` parks a respawned loop in `reload_auth`, before it reads
     /// its queue, until the test drops the gate's sender.
@@ -523,19 +554,37 @@ mod tests {
         (handles, model_slot)
     }
 
+    /// Spawns the host's tasks, so it needs a runtime.
     fn test_deps() -> AgentDeps {
+        deps_on(host_params())
+    }
+
+    fn host_params() -> HostParams {
+        HostParams::attached(StateDir::from_path(env::temp_dir()))
+    }
+
+    fn deps_on(params: HostParams) -> AgentDeps {
         AgentDeps {
             mcp_handle: None,
             mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
             timeouts: Timeouts::default(),
             model_policy: Arc::new(ModelPolicy::default()),
             host_prompt: Arc::default(),
+            host: Arc::new(LocalHost::new(params)),
         }
     }
 
     fn spawn_on(
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         initial_history: Vec<Message>,
+    ) -> AgentHandles {
+        spawn_with(model_slot, initial_history, test_deps())
+    }
+
+    fn spawn_with(
+        model_slot: &Arc<ArcSwap<ModelSlot>>,
+        initial_history: Vec<Message>,
+        deps: AgentDeps,
     ) -> AgentHandles {
         let permissions = Arc::new(PermissionManager::new(
             PermissionsConfig::default(),
@@ -553,7 +602,7 @@ mod tests {
             ToolOutputLines::default(),
             &permissions,
             EventHandle::disconnected_for_test(),
-            test_deps(),
+            deps,
         )
     }
 
@@ -710,6 +759,24 @@ mod tests {
             MODEL_A,
             "a swap on one runtime's cell must not move another runtime's model"
         );
+    }
+
+    /// The host drops a subscriber that falls behind. That ends no session:
+    /// the tab's host subscribes again from where it was, and the tab hears
+    /// every run to its end.
+    #[test]
+    fn a_tab_that_falls_behind_keeps_its_session() {
+        let _runtime = enter_runtime();
+        let (provider, reported) = recorder();
+        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
+        let mut params = host_params();
+        params.settings.feed_capacity = NO_FEED_ROOM;
+        let mut handles = spawn_with(&cell, Vec::new(), deps_on(params));
+
+        drive_turn(&mut handles, &reported, 1, FIRST_PROMPT);
+        drive_turn(&mut handles, &reported, 2, SECOND_PROMPT);
+
+        assert!(!handles.is_finished(), "{BEHIND_ENDED}");
     }
 
     /// `respawn` hands the new loop the cell, not the model inside it. Captured
