@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use maki_protocol::{ApiError, LoginProvider, RejectCode};
 use maki_providers::{LoginPage, LoginSite, LoginUi};
@@ -28,7 +30,7 @@ impl Logins for ScriptedLogins {
             .collect()
     }
 
-    async fn login(&self, provider: &str, ui: &dyn LoginUi) -> Result<(), ApiError> {
+    async fn login(&self, provider: &str, ui: Arc<dyn LoginUi>) -> Result<(), ApiError> {
         if provider == SIGNED_IN_PROVIDER {
             return Ok(());
         }

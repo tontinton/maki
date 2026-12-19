@@ -33,6 +33,7 @@ use crate::{
 use super::catalog;
 use super::codec::{self, BodyHook, CodecOptions, RequestCtx};
 pub use super::codec::{EffortField, OpenAiWire, SessionCarrier, ThinkingWire};
+use super::oauth_loopback::LoginUi;
 use super::{
     KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, UNAUTHORIZED_STATUS, grant_refused,
 };
@@ -66,9 +67,14 @@ pub struct ProviderHooks {
     pub build_body: Option<Arc<dyn Hook<BodyInput, Value>>>,
     pub map_error: Option<Arc<dyn Hook<ApiError, Option<ApiError>>>>,
     pub fetch_usage: Option<Arc<dyn Hook<(), Option<ProviderUsage>>>>,
-    pub login: Option<Arc<dyn Hook<(), ()>>>,
-    pub logout: Option<Arc<dyn Hook<(), ()>>>,
+    pub login: Option<AccountHook>,
+    pub logout: Option<AccountHook>,
 }
+
+/// A provider's own `login` or `logout`, which reaches the user only through
+/// the [`LoginUi`] it is handed: a terminal for `maki auth login`, or a
+/// client's page and pastes for a login a host runs.
+pub type AccountHook = Arc<dyn Hook<Arc<dyn LoginUi>, ()>>;
 
 /// Why the auth hook is being asked for credentials. `Reload` only re-reads
 /// what is stored, after another maki process rotated it, so it spends no
@@ -1671,8 +1677,8 @@ pub fn owns_slug(slug: &str) -> bool {
 }
 
 /// The hook runs on the plugin host, so awaiting this from the host's own
-/// thread deadlocks: only the cli drives it.
-pub async fn login(slug: &str) -> Result<(), AgentError> {
+/// thread deadlocks. It reaches the user only through `ui`.
+pub async fn login(slug: &str, ui: Arc<dyn LoginUi>) -> Result<(), AgentError> {
     let entry = entry(slug).ok_or_else(|| unknown(slug))?;
     let hook = entry
         .hooks
@@ -1681,17 +1687,17 @@ pub async fn login(slug: &str) -> Result<(), AgentError> {
         .ok_or_else(|| AgentError::Config {
             message: format!("provider '{slug}' does not support login (uses API key)"),
         })?;
-    hook.call(()).await
+    hook.call(ui).await
 }
 
 /// Runs the `logout` hook, `false` when no registered provider defines one.
 /// Forgetting what maki stored never needs one, so the hook is only for what
 /// maki cannot do itself, like revoking a token upstream.
-pub async fn logout(slug: &str) -> Result<bool, AgentError> {
+pub async fn logout(slug: &str, ui: Arc<dyn LoginUi>) -> Result<bool, AgentError> {
     let Some(hook) = entry(slug).and_then(|entry| entry.hooks.logout.clone()) else {
         return Ok(false);
     };
-    hook.call(()).await?;
+    hook.call(ui).await?;
     Ok(true)
 }
 

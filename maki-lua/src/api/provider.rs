@@ -9,9 +9,9 @@ use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use maki_agent::cancel::CancelToken;
 use maki_lua_macro::{lua_fn, lua_table};
-use maki_providers::AgentError;
-use maki_providers::plugin::{self, Hook, ProviderDecl, ProviderHooks, Registration};
+use maki_providers::plugin::{self, AccountHook, Hook, ProviderDecl, ProviderHooks, Registration};
 use maki_providers::provider::{BoxFuture, Provider};
+use maki_providers::{AgentError, LoginPage, LoginSite, LoginUi};
 use maki_storage::StateDir;
 use maki_storage::auth::{
     delete_plugin_auth, load_plugin_auth_async, lock_credentials_async, save_plugin_auth,
@@ -59,6 +59,11 @@ const MAP_ERROR: &str = "map_error";
 const FETCH_USAGE: &str = "fetch_usage";
 const LOGIN: &str = "login";
 const LOGOUT: &str = "logout";
+const PRINT: &str = "print";
+const PROMPT: &str = "prompt";
+const OPEN_URL: &str = "open_url";
+const LABEL: &str = "label";
+const NO_PASTE: &str = "the login was given up before anything was pasted";
 
 const SLUG: &str = "slug";
 const BASE_URL: &str = "base_url";
@@ -234,43 +239,64 @@ where
     fn call(&self, input: In) -> BoxFuture<'_, Result<Out, AgentError>> {
         Box::pin(async move {
             let payload = serde_json::to_value(input)?;
-            let (reply, answer) = oneshot::channel();
-            // Fires when this future goes, answered or not: a caller that timed
-            // out or was cancelled takes the hook down with it.
-            let (_abandon, cancel) = CancelToken::new();
-            self.keys
-                .requests
-                .send(Request::CallProviderHook {
-                    hook: Arc::clone(&self.keys),
-                    slot: self.slot,
-                    payload,
-                    cancel,
-                    deadline: self.timeout.map(|limit| Instant::now() + limit),
-                    answer: Box::new(move |lua, returned| {
-                        let _ = reply.send(
-                            returned
-                                .map_err(HookFailure::Broken)
-                                .and_then(|returned| decode::<Out>(lua, returned)),
-                        );
-                    }),
-                })
-                .map_err(|_| AgentError::Channel)?;
-            let answered = async { answer.await.map_err(|_| AgentError::Channel) };
-            let value = match self.timeout {
-                Some(limit) => timeout(limit, answered)
-                    .await
-                    .unwrap_or_else(|_| Err(self.timed_out(limit)))?,
-                None => answered.await?,
-            };
-            value.map_err(|failure| match failure {
-                HookFailure::Reported(error) => error,
-                HookFailure::Broken(message) => AgentError::Config {
-                    message: format!(
-                        "provider '{}': {:?} hook failed: {message}",
-                        self.keys.slug, self.slot
-                    ),
-                },
+            self.ask(payload, None).await
+        })
+    }
+}
+
+/// A `login` or `logout`, which takes the way to the user rather than data.
+struct LuaAccountHook(LuaHook<(), ()>);
+
+impl Hook<Arc<dyn LoginUi>, ()> for LuaAccountHook {
+    fn call(&self, ui: Arc<dyn LoginUi>) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(self.0.ask(Value::Null, Some(ui)))
+    }
+}
+
+impl<In, Out> LuaHook<In, Out>
+where
+    Out: DeserializeOwned + Send + 'static,
+{
+    /// One call over the bridge. `ui` reaches the user, for the hooks that
+    /// talk to one.
+    async fn ask(&self, payload: Value, ui: Option<Arc<dyn LoginUi>>) -> Result<Out, AgentError> {
+        let (reply, answer) = oneshot::channel();
+        // Fires when this future goes, answered or not: a caller that timed
+        // out or was cancelled takes the hook down with it.
+        let (_abandon, cancel) = CancelToken::new();
+        self.keys
+            .requests
+            .send(Request::CallProviderHook {
+                hook: Arc::clone(&self.keys),
+                slot: self.slot,
+                payload,
+                cancel,
+                deadline: self.timeout.map(|limit| Instant::now() + limit),
+                ui,
+                answer: Box::new(move |lua, returned| {
+                    let _ = reply.send(
+                        returned
+                            .map_err(HookFailure::Broken)
+                            .and_then(|returned| decode::<Out>(lua, returned)),
+                    );
+                }),
             })
+            .map_err(|_| AgentError::Channel)?;
+        let answered = async { answer.await.map_err(|_| AgentError::Channel) };
+        let value = match self.timeout {
+            Some(limit) => timeout(limit, answered)
+                .await
+                .unwrap_or_else(|_| Err(self.timed_out(limit)))?,
+            None => answered.await?,
+        };
+        value.map_err(|failure| match failure {
+            HookFailure::Reported(error) => error,
+            HookFailure::Broken(message) => AgentError::Config {
+                message: format!(
+                    "provider '{}': {:?} hook failed: {message}",
+                    self.keys.slug, self.slot
+                ),
+            },
         })
     }
 }
@@ -366,6 +392,20 @@ where
     })
 }
 
+/// A `login` or `logout` hook, which waits on a person, so it has no
+/// deadline.
+fn account_hook(keys: &Arc<LuaHookKeys>, slot: HookSlot) -> Option<AccountHook> {
+    keys.keys.contains_key(&slot).then(|| {
+        let hook = LuaHook {
+            keys: Arc::clone(keys),
+            slot,
+            timeout: None,
+            _types: PhantomData,
+        };
+        Arc::new(LuaAccountHook(hook)) as AccountHook
+    })
+}
+
 /// Runs one hook call on the Lua thread, under the scope its caller set up:
 /// JSON in, Lua arguments, the Lua return value back out for [`decode`].
 ///
@@ -377,6 +417,7 @@ pub(crate) async fn run_hook(
     keys: &LuaHookKeys,
     slot: HookSlot,
     payload: Value,
+    ui: Option<Arc<dyn LoginUi>>,
 ) -> Result<HookReturn, String> {
     let Some(key) = keys.keys.get(&slot) else {
         return Err(format!("no lua function is registered for {slot:?}"));
@@ -384,7 +425,7 @@ pub(crate) async fn run_hook(
     let func: Function = lua.registry_value(key).map_err(|e| e.to_string())?;
     let spec = slot.spec();
     let template = spec.refines.and_then(|field| payload.get(field).cloned());
-    let args = call_args(lua, keys, spec, payload).map_err(|e| e.to_string())?;
+    let args = call_args(lua, keys, spec, payload, ui).map_err(|e| e.to_string())?;
     let (value, second) = func
         .call_async::<(LuaValue, LuaValue)>(args)
         .await
@@ -397,13 +438,16 @@ pub(crate) async fn run_hook(
     Ok(HookReturn::Value { value, template })
 }
 
+/// Only a slot that talks to the user gets `ui`, whatever its caller passed.
 fn call_args(
     lua: &Lua,
     keys: &LuaHookKeys,
     spec: SlotSpec,
     payload: Value,
+    ui: Option<Arc<dyn LoginUi>>,
 ) -> LuaResult<MultiValue> {
-    let mut args = vec![LuaValue::Table(hook_ctx(lua, keys, spec.terminal)?)];
+    let ui = ui.filter(|_| spec.terminal);
+    let mut args = vec![LuaValue::Table(hook_ctx(lua, keys, ui)?)];
     match payload {
         Value::Null => {}
         Value::Object(mut fields) if !spec.positional.is_empty() => {
@@ -421,10 +465,10 @@ fn call_args(
 /// The `ctx` every hook is handed first, read when the call starts: the origin
 /// and headers a request to the slug would carry right now, and a GET that
 /// sends exactly those.
-fn hook_ctx(lua: &Lua, keys: &LuaHookKeys, terminal: bool) -> LuaResult<Table> {
+fn hook_ctx(lua: &Lua, keys: &LuaHookKeys, ui: Option<Arc<dyn LoginUi>>) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
-    if terminal {
-        add_stdio(lua, &ctx)?;
+    if let Some(ui) = ui {
+        add_user_io(lua, &ctx, ui)?;
     }
     let base_url = plugin::effective_base_url(&keys.slug);
     let headers: Vec<(String, String)> = plugin::resolved_auth(&keys.slug)
@@ -522,27 +566,70 @@ async fn fetch_json(
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// What a login or logout adds to `ctx`. Stdio, because the one caller is the
-/// cli, which is exactly what the retired subprocess providers got by
-/// inheriting it.
+/// What a login or logout adds to `ctx`, through `ui`. At a terminal that is
+/// stdio, as the retired subprocess providers had by inheriting it. Anywhere
+/// else stdout is the client's wire, so `print` only says, `open_url` shows
+/// the client a page it can paste back on, and `prompt` reads that paste.
+fn add_user_io(lua: &Lua, ctx: &Table, ui: Arc<dyn LoginUi>) -> LuaResult<()> {
+    if ui.site() == LoginSite::Terminal {
+        return add_stdio(lua, ctx);
+    }
+    let says = Arc::clone(&ui);
+    ctx.set(
+        PRINT,
+        lua.create_function(move |_, text: String| {
+            says.say(&text);
+            Ok(())
+        })?,
+    )?;
+    let shows = Arc::clone(&ui);
+    ctx.set(
+        OPEN_URL,
+        lua.create_function(move |_, url: String| -> LuaResult<Pair<bool>> {
+            shows.show(LoginPage {
+                url,
+                code: None,
+                paste: true,
+            });
+            Ok((Some(true), None))
+        })?,
+    )?;
+    ctx.set(
+        PROMPT,
+        lua.create_async_function(move |_, opts: Table| {
+            let ui = Arc::clone(&ui);
+            async move {
+                let label: String = opts.get(LABEL).unwrap_or_default();
+                ui.say(&label);
+                let pasted: Pair<String> = match ui.paste().await {
+                    Some(line) => (Some(line.trim_end().to_owned()), None),
+                    None => (None, Some(NO_PASTE.to_owned())),
+                };
+                Ok(pasted)
+            }
+        })?,
+    )
+}
+
+/// What `ctx` reads and writes at `maki auth login`'s terminal.
 fn add_stdio(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     ctx.set(
-        "print",
+        PRINT,
         lua.create_function(|_, text: String| {
             println!("{text}");
             Ok(())
         })?,
     )?;
     ctx.set(
-        "prompt",
+        PROMPT,
         lua.create_async_function(|_, opts: Table| async move {
-            let label: String = opts.get("label").unwrap_or_default();
+            let label: String = opts.get(LABEL).unwrap_or_default();
             let secret = opts.opt::<bool>("secret")?.unwrap_or(false);
             Ok(read_answer(&label, secret).await)
         })?,
     )?;
     ctx.set(
-        "open_url",
+        OPEN_URL,
         lua.create_function(|_, url: String| -> LuaResult<Pair<bool>> {
             try_pair!(maki_providers::open_url(&url));
             Ok((Some(true), None))
@@ -883,9 +970,13 @@ fn usage_value(usage: &maki_providers::ProviderUsage) -> Result<Value, String> {
 ///            spend_microdollars = ... } } }` or nil. Only `label` is
 ///            required in a limit, and `by_model_today` is optional.
 ///   `login` (function) `function(ctx)`. Defining it lists the provider in
-///            `maki auth login`. This `ctx` also has `ctx.print(text)`,
+///            `maki auth login`, and among the logins a host offers its
+///            clients. This `ctx` also has `ctx.print(text)`,
 ///            `ctx.prompt({ label = ..., secret = ... })` and
-///            `ctx.open_url(url)`.
+///            `ctx.open_url(url)`. For a client of a host, like one of
+///            `maki serve`, `open_url` shows the client the page with a box
+///            to paste into, `prompt` reads what is pasted there, and
+///            `print` only logs, so open the page before you prompt.
 ///   `logout` (function) `function(ctx)`, run by `maki auth logout` before
 ///            Maki deletes the stored credentials itself. Only needed for
 ///            work Maki cannot do, such as revoking a token upstream.
@@ -950,8 +1041,8 @@ fn register(
                 build_body: hook(&keys, HookSlot::BuildBody, Some(REQUEST_HOOK_TIMEOUT)),
                 map_error: hook(&keys, HookSlot::MapError, Some(REQUEST_HOOK_TIMEOUT)),
                 fetch_usage: hook(&keys, HookSlot::FetchUsage, Some(SIDE_CALL_HOOK_TIMEOUT)),
-                login: hook(&keys, HookSlot::Login, None),
-                logout: hook(&keys, HookSlot::Logout, None),
+                login: account_hook(&keys, HookSlot::Login),
+                logout: account_hook(&keys, HookSlot::Logout),
             },
         },
         authority,
@@ -1212,9 +1303,11 @@ pub(crate) fn create_provider_namespace(
 
 #[cfg(test)]
 mod tests {
-    use maki_providers::ProviderUsage;
+    use std::sync::Mutex;
+
     use maki_providers::plugin::DeclAuthority;
     use maki_providers::test_support::isolated_home;
+    use maki_providers::{ProviderUsage, TerminalUi};
     use serde_json::json;
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1268,11 +1361,20 @@ mod tests {
         }
     }
 
+    /// Every call is handed a terminal, which only the slots that talk to
+    /// the user may keep.
     fn args_for(lua: &Lua, slot: HookSlot, payload: Value) -> Vec<LuaValue> {
-        call_args(lua, &keys_from(lua, []), slot.spec(), payload)
-            .unwrap()
-            .into_iter()
-            .collect()
+        let terminal: Arc<dyn LoginUi> = Arc::new(TerminalUi);
+        call_args(
+            lua,
+            &keys_from(lua, []),
+            slot.spec(),
+            payload,
+            Some(terminal),
+        )
+        .unwrap()
+        .into_iter()
+        .collect()
     }
 
     /// Every spec key names one slot and every slot is reachable by its key,
@@ -1335,8 +1437,8 @@ mod tests {
         assert_eq!(opts.get::<String>("thinking").unwrap(), "high");
     }
 
-    /// Every hook gets the same `ctx`, and only the two the cli runs can talk
-    /// to the terminal: anywhere else stdout belongs to the ui.
+    /// Every hook gets the same `ctx`, and only a login or a logout talks to
+    /// the user: anywhere else stdout belongs to the ui or the wire.
     #[test_case(HookSlot::Login, true ; "login")]
     #[test_case(HookSlot::Logout, true ; "logout")]
     #[test_case(HookSlot::ListModels, false ; "list_models")]
@@ -1355,6 +1457,72 @@ mod tests {
         }
     }
 
+    const SAID: &str = "signing you in";
+    const PAGE_URL: &str = "https://acme.example/device";
+    const PROMPT_LABEL: &str = "Paste the code: ";
+    const PASTED: &str = "ACME-1234";
+
+    /// A client of a host, away from any terminal.
+    #[derive(Default)]
+    struct ClientSide {
+        said: Mutex<Vec<String>>,
+        shown: Mutex<Vec<LoginPage>>,
+    }
+
+    impl LoginUi for ClientSide {
+        fn site(&self) -> LoginSite {
+            LoginSite::Remote
+        }
+
+        fn show(&self, page: LoginPage) {
+            self.shown.lock().unwrap().push(page);
+        }
+
+        fn say(&self, text: &str) {
+            self.said.lock().unwrap().push(text.to_owned());
+        }
+
+        fn paste(&self) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { Some(PASTED.to_owned()) })
+        }
+    }
+
+    /// Away from a terminal a login reaches its user only through the ui,
+    /// never stdout, which carries the client's wire: what it prints is
+    /// said, a page it opens is shown with a paste box, and a prompt reads
+    /// the next paste.
+    #[tokio::test]
+    async fn a_login_away_from_a_terminal_talks_through_its_ui() {
+        let lua = Lua::new();
+        let ui = Arc::new(ClientSide::default());
+        let handed: Arc<dyn LoginUi> = ui.clone();
+        let ctx = hook_ctx(&lua, &keys_from(&lua, []), Some(handed)).unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set(LABEL, PROMPT_LABEL).unwrap();
+
+        ctx.get::<Function>(PRINT)
+            .unwrap()
+            .call::<()>(SAID)
+            .unwrap();
+        ctx.get::<Function>(OPEN_URL)
+            .unwrap()
+            .call::<LuaValue>(PAGE_URL)
+            .unwrap();
+        let (pasted, error): (Option<String>, Option<String>) = ctx
+            .get::<Function>(PROMPT)
+            .unwrap()
+            .call_async(opts)
+            .await
+            .unwrap();
+
+        assert_eq!(pasted.as_deref(), Some(PASTED));
+        assert_eq!(error, None);
+        assert_eq!(*ui.said.lock().unwrap(), [SAID, PROMPT_LABEL]);
+        let shown = ui.shown.lock().unwrap();
+        assert_eq!(shown[0].url, PAGE_URL);
+        assert!(shown[0].paste);
+    }
+
     #[test]
     fn the_auth_hook_gets_its_purpose_after_ctx() {
         let lua = Lua::new();
@@ -1369,7 +1537,7 @@ mod tests {
     #[tokio::test]
     async fn get_json_refuses_a_target_that_is_neither_a_path_nor_a_url() {
         let lua = Lua::new();
-        let ctx = hook_ctx(&lua, &keys_from(&lua, []), false).unwrap();
+        let ctx = hook_ctx(&lua, &keys_from(&lua, []), None).unwrap();
         let get_json: Function = ctx.get(GET_JSON).unwrap();
 
         let error = get_json
@@ -1385,7 +1553,7 @@ mod tests {
     #[tokio::test]
     async fn get_json_without_an_origin_answers_with_an_error() {
         let lua = Lua::new();
-        let ctx = hook_ctx(&lua, &keys_from(&lua, []), false).unwrap();
+        let ctx = hook_ctx(&lua, &keys_from(&lua, []), None).unwrap();
         let get_json: Function = ctx.get(GET_JSON).unwrap();
 
         let (value, error): (LuaValue, AnyUserData) =
@@ -1424,7 +1592,7 @@ mod tests {
             MODEL_FIELD: "m-1",
         });
 
-        let returned = run_hook(&lua, &hooks, HookSlot::BuildBody, payload).await;
+        let returned = run_hook(&lua, &hooks, HookSlot::BuildBody, payload, None).await;
         let body: Value = decode(&lua, returned.unwrap()).unwrap();
 
         assert_eq!(
@@ -1503,7 +1671,7 @@ mod tests {
             else {
                 panic!("{HOOK_NEVER_CALLED}");
             };
-            answer(&lua, run_hook(&lua, &hook, slot, payload).await);
+            answer(&lua, run_hook(&lua, &hook, slot, payload, None).await);
         };
         tokio::join!(bridge.call(()), host).0
     }

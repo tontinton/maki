@@ -5255,9 +5255,13 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   spend_microdollars = ... } } }` or nil. Only `label` is
   required in a limit, and `by_model_today` is optional.
 - `login` (`function`) `function(ctx)`. Defining it lists the provider in
-  `maki auth login`. This `ctx` also has `ctx.print(text)`,
+  `maki auth login`, and among the logins a host offers its
+  clients. This `ctx` also has `ctx.print(text)`,
   `ctx.prompt({ label = ..., secret = ... })` and
-  `ctx.open_url(url)`.
+  `ctx.open_url(url)`. For a client of a host, like one of
+  `maki serve`, `open_url` shows the client the page with a box
+  to paste into, `prompt` reads what is pasted there, and
+  `print` only logs, so open the page before you prompt.
 - `logout` (`function`) `function(ctx)`, run by `maki auth logout` before
   Maki deletes the stored credentials itself. Only needed for
   work Maki cannot do, such as revoking a token upstream.

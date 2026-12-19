@@ -13,10 +13,11 @@ use maki_protocol::{
     ApiError, LoginFlow, LoginPage, LoginProvider, LoginRequest, LoginSite, RejectCode,
 };
 use maki_providers::{
-    AgentError, LoginPage as ProviderPage, LoginSite as ProviderSite, LoginUi, openai_auth,
+    AgentError, LoginPage as ProviderPage, LoginSite as ProviderSite, LoginUi, openai_auth, plugin,
     xai_auth,
 };
 use maki_storage::StateDir;
+use maki_storage::auth::{delete_plugin_auth, lock_credentials_async};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::oneshot;
 use tracing::debug;
@@ -25,6 +26,7 @@ const OPENAI: &str = "openai";
 const OPENAI_NAME: &str = "OpenAI";
 const XAI: &str = "xai";
 const XAI_NAME: &str = "xAI";
+const BUILTIN: [&str; 2] = [OPENAI, XAI];
 const NO_LOGIN: &str = "no login for this provider";
 const IN_PROGRESS: &str = "a login to this provider is already running";
 
@@ -33,12 +35,14 @@ const IN_PROGRESS: &str = "a login to this provider is already running";
 pub trait Logins: Send + Sync {
     fn providers(&self) -> Vec<LoginProvider>;
     /// Runs the whole login to `provider`, reaching the user through `ui`.
-    async fn login(&self, provider: &str, ui: &dyn LoginUi) -> Result<(), ApiError>;
+    /// Shared, since a plugin's login hook keeps it while it runs.
+    async fn login(&self, provider: &str, ui: Arc<dyn LoginUi>) -> Result<(), ApiError>;
     async fn logout(&self, provider: &str) -> Result<(), ApiError>;
 }
 
-/// The built-in OAuth providers. A plugin provider's login talks to a
-/// terminal, so it stays with `maki auth login`.
+/// The built-in OAuth providers, and every provider a plugin of this
+/// process registered with a `login` hook. The hook reaches the user only
+/// through the client's page and pastes, as a built-in login does.
 pub struct OAuthLogins {
     storage: StateDir,
 }
@@ -49,36 +53,88 @@ impl OAuthLogins {
     }
 }
 
+fn hooked(slug: &str) -> bool {
+    !BUILTIN.contains(&slug)
+        && plugin::auth_providers()
+            .iter()
+            .any(|(hooked, _)| hooked == slug)
+}
+
 #[async_trait]
 impl Logins for OAuthLogins {
     fn providers(&self) -> Vec<LoginProvider> {
-        [(OPENAI, OPENAI_NAME), (XAI, XAI_NAME)]
+        let builtin = [(OPENAI, OPENAI_NAME), (XAI, XAI_NAME)]
             .into_iter()
-            .map(|(id, name)| LoginProvider {
-                id: id.into(),
-                name: name.into(),
-            })
+            .map(|(id, name)| (id.to_owned(), name.to_owned()));
+        let hooked = plugin::auth_providers()
+            .into_iter()
+            .filter(|(slug, _)| !BUILTIN.contains(&slug.as_str()));
+        builtin
+            .chain(hooked)
+            .map(|(id, name)| LoginProvider { id, name })
             .collect()
     }
 
-    async fn login(&self, provider: &str, ui: &dyn LoginUi) -> Result<(), ApiError> {
+    async fn login(&self, provider: &str, ui: Arc<dyn LoginUi>) -> Result<(), ApiError> {
         let signed_in = match provider {
-            OPENAI => openai_auth::login_with(&self.storage, ui).await,
-            XAI => xai_auth::login_with(&self.storage, ui).await,
+            OPENAI => openai_auth::login_with(&self.storage, &*ui).await,
+            XAI => xai_auth::login_with(&self.storage, &*ui).await,
+            slug if hooked(slug) => plugin::login(slug, ui).await,
             _ => return Err(no_login(provider)),
         };
         signed_in.map_err(|e| login_failed(&e))
     }
 
+    /// A plugin's `logout` hook runs first, while a token it may revoke
+    /// upstream still exists. It has no one to talk to.
     async fn logout(&self, provider: &str) -> Result<(), ApiError> {
         let forgot = match provider {
-            OPENAI => openai_auth::forget(&self.storage),
-            XAI => xai_auth::forget(&self.storage),
+            OPENAI => openai_auth::forget(&self.storage).map(drop),
+            XAI => xai_auth::forget(&self.storage).map(drop),
+            slug if hooked(slug) => {
+                let unattended: Arc<dyn LoginUi> = Arc::new(Unattended);
+                let hook = plugin::logout(slug, unattended).await;
+                let forgot = forget_plugin_login(&self.storage, slug).await;
+                return hook.map(drop).and(forgot).map_err(|e| ApiError::Internal {
+                    message: e.to_string(),
+                });
+            }
             _ => return Err(no_login(provider)),
         };
-        forgot.map(drop).map_err(|e| ApiError::Internal {
+        forgot.map_err(|e| ApiError::Internal {
             message: e.to_string(),
         })
+    }
+}
+
+/// What a login hook stored for `slug`, under the lock every refresh takes.
+async fn forget_plugin_login(storage: &StateDir, slug: &str) -> Result<(), AgentError> {
+    let _lock = lock_credentials_async(storage, slug).await;
+    delete_plugin_auth(storage, slug)
+        .map(drop)
+        .map_err(|e| AgentError::Config {
+            message: e.to_string(),
+        })
+}
+
+/// A hook run with nobody to see it: it says nothing and reads no paste.
+struct Unattended;
+
+impl LoginUi for Unattended {
+    fn site(&self) -> ProviderSite {
+        ProviderSite::Remote
+    }
+
+    fn show(&self, page: ProviderPage) {
+        debug!(url = %page.url, "a logout hook showed a page nobody sees");
+    }
+
+    fn say(&self, text: &str) {
+        debug!(text, "logout progress");
+    }
+
+    fn paste(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(ready(None))
     }
 }
 
@@ -115,16 +171,16 @@ impl HostLogins {
         let claim = self.claim(&provider)?;
         let (paste, pasted) = unbounded();
         let (shown, page) = oneshot::channel();
-        let ui = ClientUi {
+        let ui: Arc<dyn LoginUi> = Arc::new(ClientUi {
             provider: provider.clone(),
             site: provider_site(site),
             shown: Mutex::new(Some(shown)),
             pasted: AsyncMutex::new(pasted),
-        };
+        });
         let logins = Arc::clone(&self.logins);
         let mut done: BoxFuture<'static, Result<(), ApiError>> = Box::pin(async move {
             let _claim = claim;
-            logins.login(&provider, &ui).await
+            logins.login(&provider, ui).await
         });
         let page = tokio::select! {
             biased;
