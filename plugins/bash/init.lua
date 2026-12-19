@@ -310,52 +310,53 @@ local COMPLEX_TYPES = {
   arithmetic_expansion = true,
 }
 
--- tree-sitter-bash leaves some substitutions as plain text: an indented line
--- in a heredoc body, and a backtick or `<(` inside `${...}`. Bash still runs
--- them, so for these two nodes we look at the text too. A false hit only
--- means one more prompt.
-local function has_text(text, needles)
-  for _, needle in ipairs(needles) do
-    if text:find(needle, 1, true) then
+-- tree-sitter-bash keeps some substitutions as plain text: an indented heredoc
+-- line, a backtick inside `${...}`, a `[[ =~ ]]` regex. Bash still runs them,
+-- so instead of chasing node types we check every leaf token's text and only
+-- trust the few places bash never expands. A false hit is one more prompt.
+local SUBSTITUTION_MARKERS = { "$(", "`", "<(", ">(" }
+
+local LITERAL_TYPES = {
+  raw_string = true,
+  ansi_c_string = true,
+  comment = true,
+}
+
+local function has_substitution_marker(text)
+  for _, marker in ipairs(SUBSTITUTION_MARKERS) do
+    if text:find(marker, 1, true) then
       return true
     end
   end
   return false
 end
 
-local HEREDOC_SUBSTITUTIONS = { "$(", "`" }
-local EXPANSION_SUBSTITUTIONS = { "$(", "`", "<(", ">(" }
-
 -- `<<'E'`, `<<"E"` and `<<\E` turn off expansion, so the body is only text.
-local function heredoc_expands(body, source)
-  local redirect = body:parent()
+local function is_quoted_heredoc_body(node, source)
+  if node:type() ~= "heredoc_body" then
+    return false
+  end
+  local redirect = node:parent()
   if not redirect then
-    return true
+    return false
   end
   for child in redirect:iter_children() do
     if child:type() == "heredoc_start" then
-      return not maki.treesitter.get_node_text(child, source):find("['\"\\]")
+      return maki.treesitter.get_node_text(child, source):find("['\"\\]") ~= nil
     end
   end
-  return true
+  return false
 end
 
 local function is_complex(node, source)
-  local kind = node:type()
-  if COMPLEX_TYPES[kind] then
+  if COMPLEX_TYPES[node:type()] then
     return true
   end
-  if kind == "heredoc_body" then
-    if
-      heredoc_expands(node, source)
-      and has_text(maki.treesitter.get_node_text(node, source), HEREDOC_SUBSTITUTIONS)
-    then
-      return true
-    end
-  elseif kind == "expansion" then
-    if has_text(maki.treesitter.get_node_text(node, source), EXPANSION_SUBSTITUTIONS) then
-      return true
-    end
+  if LITERAL_TYPES[node:type()] or is_quoted_heredoc_body(node, source) then
+    return false
+  end
+  if node:child_count() == 0 then
+    return has_substitution_marker(maki.treesitter.get_node_text(node, source))
   end
   for child in node:iter_children() do
     if is_complex(child, source) then

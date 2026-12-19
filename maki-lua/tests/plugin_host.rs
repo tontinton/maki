@@ -6358,8 +6358,8 @@ fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
 
 /// A command substitution the tree hides must still force a prompt, or an
 /// allow rule like `cat *` runs whatever is inside it. tree-sitter-bash keeps
-/// an indented heredoc line and a backtick or `<(` inside `${...}` as plain
-/// text, so those never show up as substitution nodes.
+/// an indented heredoc line, a backtick or `<(` inside `${...}` and a `[[ ]]`
+/// regex or pattern as plain text, so those never show up as substitution nodes.
 #[test_case::test_case("cat <<E\n $(touch m)\nE" ; "heredoc_indented_dollar_paren")]
 #[test_case::test_case("cat <<E\n\t$(touch m)\nE" ; "heredoc_tab_dollar_paren")]
 #[test_case::test_case("cat <<E\n `touch m`\nE" ; "heredoc_indented_backtick")]
@@ -6370,6 +6370,9 @@ fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
 #[test_case::test_case("echo ${x:-<(touch m)}" ; "expansion_process_substitution")]
 #[test_case::test_case("echo ${x:-${y:-`touch m`}}" ; "nested_expansion_backtick")]
 #[test_case::test_case("echo \"${x:-`touch m`}\"" ; "quoted_expansion_backtick")]
+#[test_case::test_case("[[ x =~ `touch m` ]]" ; "test_regex_backtick")]
+#[test_case::test_case("[[ x =~ (`touch m`) ]]" ; "test_regex_group_backtick")]
+#[test_case::test_case("[[ x = @(`touch m`) ]]" ; "test_pattern_extglob_backtick")]
 fn bash_permission_scopes_prompt_on_hidden_substitution(command: &str) {
     let (reg, _host) = builtins_host();
 
@@ -6383,12 +6386,17 @@ fn bash_permission_scopes_prompt_on_hidden_substitution(command: &str) {
     assert!(scopes.force_prompt, "command: {command:?}");
 }
 
-/// A quoted heredoc delimiter turns off expansion, so `$(` or a backtick in
-/// the body is just text and an allowed `cat` stays allowed.
+/// Bash never expands single-quoted strings, `$'...'`, comments or a heredoc
+/// with a quoted delimiter, so `$(` or a backtick there is just text and an
+/// allowed command stays allowed.
 #[test_case::test_case("cat <<'E'\n $(touch m) `x`\nE" ; "single_quoted_delimiter")]
 #[test_case::test_case("cat <<\"E\"\n $(touch m)\nE" ; "double_quoted_delimiter")]
 #[test_case::test_case("cat <<\\E\n `touch m`\nE" ; "escaped_delimiter")]
 #[test_case::test_case("echo ${x:-default}" ; "plain_expansion")]
+#[test_case::test_case("echo '$(touch m) `x`'" ; "single_quoted_string")]
+#[test_case::test_case("echo $'`touch m` <(x)'" ; "ansi_c_string")]
+#[test_case::test_case("echo hi # $(touch m)" ; "comment")]
+#[test_case::test_case("[[ x =~ ^a.*b$ ]]" ; "plain_test_regex")]
 fn bash_permission_scopes_literal_text_stays_allowed(command: &str) {
     let (reg, _host) = builtins_host();
 
