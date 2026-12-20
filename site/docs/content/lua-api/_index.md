@@ -246,6 +246,9 @@ call that scheduled it has ended or was cancelled, which is what a
 self-dismissing toast needs. For repeating work, use a
 `maki.async.sleep` loop inside `maki.async.spawn`.
 
+A callback that comes due while maki is still starting waits for the UI
+to come up, so it can ask the UI things. Without a UI it does not wait.
+
 You get back a handle. Its `:stop()` cancels a callback that has not
 fired yet, which is how you debounce: schedule, then stop and
 reschedule on every new event. An error raised by the callback is

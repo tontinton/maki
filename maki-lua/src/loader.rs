@@ -1063,7 +1063,11 @@ impl PluginHost {
     /// own. `None` once taken. The loop closes it when it stops draining, before
     /// teardown runs `SessionEnd`, so a handler is turned away at the send
     /// instead of parking on a reply that never comes.
+    ///
+    /// Taking it also releases the `maki.defer_fn` callbacks that came due
+    /// during startup.
     pub fn take_ui_action_rx(&mut self) -> Option<UnboundedReceiver<UiAction>> {
+        self.inner.ui_claimed.send_replace(true);
         self.inner.ui_action_rx.take()
     }
 
@@ -3025,6 +3029,31 @@ mod tests {
     const HELP_ANSWERED: &str = "true nil";
     const UI_NEVER_HEARD: &str = "the plugin never reached the UI";
     const HELP_NEVER_ASKED: &str = "the deferred action never asked the UI";
+    /// Parks the load long enough for a timer an earlier plugin set to come due.
+    const SLOW_LOAD: &str = "maki.async.sleep(20)";
+
+    fn next_ui_call(ui: &mut UnboundedReceiver<UiAction>) -> UiAction {
+        loop {
+            if let action @ (UiAction::Flash(_) | UiAction::Builtin { .. }) =
+                wait_next(ui, KEYBIND_TIMEOUT).expect(UI_NEVER_HEARD)
+            {
+                return action;
+            }
+        }
+    }
+
+    fn answer_help(ui: &mut UnboundedReceiver<UiAction>) {
+        let UiAction::Builtin {
+            action: BuiltinAction::Help,
+            reply_tx,
+            ..
+        } = next_ui_call(ui)
+        else {
+            panic!("{HELP_NEVER_ASKED}");
+        };
+        reply_tx.send(true).unwrap();
+        assert!(matches!(next_ui_call(ui), UiAction::Flash(msg) if msg == HELP_ANSWERED));
+    }
 
     /// The UI answers only after every plugin loaded, and startup waits for
     /// the load, so a round trip from a plugin's top level would hang maki.
@@ -3034,28 +3063,34 @@ mod tests {
         let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
         let mut ui = host.take_ui_action_rx().unwrap();
         host.load_source("early_ui", UI_CALLS_AT_LOAD).unwrap();
-        let mut next = || loop {
-            if let action @ (UiAction::Flash(_) | UiAction::Builtin { .. }) =
-                wait_next(&mut ui, KEYBIND_TIMEOUT).expect(UI_NEVER_HEARD)
-            {
-                break action;
-            }
-        };
 
         let refused = format!("nil {PLUGIN_LOADING_ERR}");
         for _ in 0..2 {
-            assert!(matches!(next(), UiAction::Flash(msg) if msg == refused));
+            assert!(matches!(next_ui_call(&mut ui), UiAction::Flash(msg) if msg == refused));
         }
-        let UiAction::Builtin {
-            action: BuiltinAction::Help,
-            reply_tx,
-            ..
-        } = next()
-        else {
-            panic!("{HELP_NEVER_ASKED}");
-        };
-        reply_tx.send(true).unwrap();
-        assert!(matches!(next(), UiAction::Flash(msg) if msg == HELP_ANSWERED));
+        answer_help(&mut ui);
+    }
+
+    /// Both ask the UI while plugins still load and nobody can answer. The
+    /// later loads must get past them, and the answer comes once the UI is up.
+    #[test_case("maki.defer_fn(ask, 0)" ; "timer")]
+    #[test_case("maki.async.spawn(ask)" ; "spawned_task")]
+    fn a_ui_roundtrip_from_startup_waits_for_the_ui_and_blocks_no_load(call: &str) {
+        let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let asking = format!(
+            r#"
+            local function ask()
+                local value, err = maki.ui.action("help")
+                maki.ui.flash(tostring(value) .. " " .. tostring(err))
+            end
+            {call}
+            "#
+        );
+        host.load_source("asking", &asking).unwrap();
+        host.load_source("slow", SLOW_LOAD).unwrap();
+        host.load_source("last", "").unwrap();
+
+        answer_help(&mut host.take_ui_action_rx().unwrap());
     }
 
     /// A buffer belongs to a task and the top level runs in none. The load
