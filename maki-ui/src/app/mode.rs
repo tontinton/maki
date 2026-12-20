@@ -211,12 +211,13 @@ impl App {
         self.effective_mode_style().fg.unwrap_or(Color::Reset)
     }
 
-    /// A theme or a plugin that sets `[ui] separator` paints it. Otherwise it
-    /// dims while the agent in front works, so a running task's tab reads
-    /// busy like a streaming main chat.
+    /// A theme or a plugin that sets `[ui] separator` paints it, even when
+    /// the paint resolves to nothing. Otherwise it dims while the agent in
+    /// front works, so a running task's tab reads busy like a streaming
+    /// main chat.
     pub(super) fn separator_style(&self) -> Style {
         let current = theme::current();
-        if current.separator != Style::default() {
+        if current.separator != Style::default() || theme::is_style_overridden("separator") {
             return current.separator;
         }
         if self.active_chat_working() {
@@ -280,5 +281,29 @@ mod separator_tests {
 
         app.status = Status::Streaming;
         assert_eq!(app.separator_style(), theme::current().input_border);
+    }
+
+    /// A paint that resolves to nothing still owns the name: the separator
+    /// stops following the mode colour instead of quietly falling back.
+    #[test]
+    fn an_empty_paint_still_wins_over_the_fallbacks() {
+        use maki_agent::types::{DefaultColor, InlineStyle};
+        use maki_agent::SpanColor;
+
+        let (_lock, mut app) = locked_clean_theme();
+        theme::set_style_override(
+            SEP_PLUGIN,
+            "separator",
+            Some(SpanStyle::Inline(InlineStyle {
+                fg: Some(SpanColor::Default(DefaultColor::Default)),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+
+        assert_eq!(app.separator_style(), Style::default());
+
+        app.status = Status::Streaming;
+        assert_eq!(app.separator_style(), Style::default());
     }
 }
