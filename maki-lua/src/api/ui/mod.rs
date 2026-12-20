@@ -1497,7 +1497,7 @@ fn set_status_hint(
 pub(crate) const set_theme_style__doc: FnDoc = FnDoc {
     name: "set_theme_style",
     args: "{name}, {style}",
-    desc: "Repaints one theme style, such as `\"separator\"` or `\"panel_border\"`, and keeps it painted across a theme switch. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `\"background\"`, is logged and ignored. Each call repaints the transcript, so do not call it for every frame.",
+    desc: "Repaints one theme style, such as `\"separator\"` or `\"panel_border\"`, and keeps it painted across a theme switch. The paint is process-global: like the theme itself, it shows in every tab and session. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `\"background\"`, answers `nil, err` and changes nothing. Each call repaints the transcript, so do not call it for every frame.",
     params: &[
         ParamDoc {
             name: "{name}",
