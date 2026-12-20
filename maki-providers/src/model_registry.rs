@@ -777,11 +777,14 @@ mod tests {
         );
     }
 
-    #[test_case(&["mbox", "nbox"], &[("zbox", "z"), ("abox", "a")], "abox/a" ; "declared_slug_first")]
-    #[test_case(&["nbox", "mbox"], &[("zbox", "z")], "mbox/m" ; "discovered_slug_first")]
+    #[test_case(&["mbox", "nbox"], &[("zbox", "z"), ("abox", "a")], None, "abox/a" ; "declared_slug_first")]
+    #[test_case(&["nbox", "mbox"], &[("zbox", "z")], None, "mbox/m" ; "discovered_slug_first")]
+    #[test_case(&["mbox"], &[("abox", "a")], Some("abox"), "mbox/m" ; "declared_opts_out")]
+    #[test_case(&["mbox"], &[("zbox", "z")], Some("mbox"), "zbox/z" ; "discovered_opts_out")]
     fn any_provider_walk_is_slug_ordered(
         discovered: &[&str],
         declared: &[(&str, &str)],
+        opted_out: Option<&str>,
         expected: &str,
     ) {
         let mut reg = ModelRegistry::default();
@@ -790,7 +793,7 @@ mod tests {
             reg.set_known_models(slug, tiered_models(&["m"], Some(ModelTier::Compaction)));
         }
         assert_eq!(
-            reg.resolve_tier(None, ModelTier::Compaction, |_| true),
+            reg.resolve_tier(None, ModelTier::Compaction, |slug| Some(slug) != opted_out),
             Some(expected.into())
         );
     }
