@@ -226,3 +226,56 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod separator_tests {
+    use super::*;
+    use crate::app::tests::test_app;
+    use crate::theme;
+    use maki_agent::SpanStyle;
+
+    const SEP_PLUGIN: &str = "separator_tests";
+    const SEP_NAMED_STYLE: &str = "error";
+
+    fn app_with_clean_theme() -> App {
+        theme::clear_style_overrides(SEP_PLUGIN);
+        theme::set(
+            theme::load_by_name(theme::BUNDLED_THEMES[0].name)
+                .expect("the bundled default theme must parse"),
+        );
+        test_app()
+    }
+
+    fn override_separator() {
+        theme::set_style_override(
+            SEP_PLUGIN,
+            "separator",
+            Some(SpanStyle::Named(SEP_NAMED_STYLE.into())),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_set_separator_wins_at_rest_and_while_working() {
+        let mut app = app_with_clean_theme();
+        override_separator();
+
+        let painted = theme::current().error;
+        assert_eq!(app.separator_style(), painted, "wins over the mode colour");
+
+        app.status = Status::Streaming;
+        assert_eq!(app.separator_style(), painted, "wins over the busy dim");
+
+        theme::clear_style_overrides(SEP_PLUGIN);
+    }
+
+    #[test]
+    fn an_unset_separator_follows_the_mode_and_the_busy_dim() {
+        let mut app = app_with_clean_theme();
+
+        assert_eq!(app.separator_style(), app.effective_mode_style());
+
+        app.status = Status::Streaming;
+        assert_eq!(app.separator_style(), theme::current().input_border);
+    }
+}
