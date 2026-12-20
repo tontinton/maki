@@ -22,6 +22,7 @@ use crate::{
 
 const RESPONSES_PATH: &str = "/responses";
 const FAILED_RESPONSE_STATUS: u16 = 500;
+const CONTENT_FILTER_REASON: &str = "content_filter";
 
 pub(crate) enum SystemChannel {
     Instructions,
@@ -512,7 +513,7 @@ pub(crate) async fn parse_sse(
                             StopReason::ToolUse
                         }
                     }
-                    "incomplete" => StopReason::MaxTokens,
+                    "incomplete" => incomplete_reason(&parsed),
                     _ => StopReason::EndTurn,
                 });
             }
@@ -521,7 +522,7 @@ pub(crate) async fn parse_sse(
                 if let Some(parsed_usage) = parse_usage(&parsed) {
                     usage = parsed_usage;
                 }
-                stop_reason = Some(StopReason::MaxTokens);
+                stop_reason = Some(incomplete_reason(&parsed));
             }
 
             "response.failed" => {
@@ -552,6 +553,13 @@ pub(crate) async fn parse_sse(
     }
 
     Ok(assistant_response(content_blocks, usage, stop_reason))
+}
+
+fn incomplete_reason(event: &Value) -> StopReason {
+    match event["response"]["incomplete_details"]["reason"].as_str() {
+        Some(CONTENT_FILTER_REASON) => StopReason::Refusal,
+        _ => StopReason::MaxTokens,
+    }
 }
 
 /// The usage a `response.completed` or `response.incomplete` event carries.
@@ -854,6 +862,20 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         assert!(
             matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "partial")
         );
+    }
+
+    #[tokio::test]
+    async fn parse_sse_content_filter_is_a_refusal() {
+        let sse = sse_event(
+            "response.incomplete",
+            &json!({"response": {
+                "status": "incomplete",
+                "incomplete_details": {"reason": CONTENT_FILTER_REASON},
+            }}),
+        );
+
+        let (resp, _) = run_sse(&sse).await;
+        assert_eq!(resp.unwrap().stop_reason, Some(StopReason::Refusal));
     }
 
     #[test]
