@@ -1053,6 +1053,7 @@ impl MessagesPanel {
     pub fn cadence(&self) -> Cadence {
         let smooth = self.streaming_text.is_animating()
             || self.accent.is_animating()
+            || self.cache.segments().iter().any(Segment::reveals_animating)
             || (self.streaming_thinking.is_animating()
                 && thinking::reveals_text(self.thinking_lines, self.live_thinking_expanded));
         Cadence::any([
@@ -1174,6 +1175,10 @@ impl MessagesPanel {
         self.resolve_scroll(has_selection);
         self.reflow_viewport(width);
         self.resolve_scroll(has_selection);
+        // After the reflow, whose rebuilds bake every reveal in full.
+        for seg in self.cache.segments_mut() {
+            seg.tick_reveals();
+        }
 
         let viewport = Rect::new(area.x, area.y, width, area.height);
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
@@ -1730,6 +1735,7 @@ impl MessagesPanel {
 
         let seg = self.cache.get_mut(seg_idx).unwrap();
         seg.update_with_reuse(tl, &self.hl_worker);
+        seg.sync_reveals(self.streaming_text.ms_per_char());
         seg.set_images(message_images(msg));
 
         if let Some(blocks) = instructions {
@@ -1752,6 +1758,7 @@ impl MessagesPanel {
                 self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_tool(id.clone());
                 seg.apply_highlight(tl, &self.hl_worker);
+                seg.sync_reveals(self.streaming_text.ms_per_char());
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);
                 self.cache.reserve_instructions(&id);

@@ -20,6 +20,7 @@ local BODY_INDENT = "  "
 local BOARD_ROW_COLS = 72
 local ELLIPSIS = "…"
 local RULE_CHAR = "─"
+local CHILD_RULE = { { RULE_CHAR:rep(#BODY_INDENT + BOARD_ROW_COLS), "dim" } }
 local ANNOTATION_SEP = " · "
 local MARKDOWN_FORMAT = "markdown"
 -- Same floor as the host's plain text path. Errors and tools without a view
@@ -398,14 +399,14 @@ end
 -- stays one for good: each result already came back as a notice, so
 -- unfolding would only repeat them and make the row jump. A batch that
 -- settled in place reads as a report, where only subagent children fold.
--- A blank line parts every two children, the way the chat parts its own
--- tool rows, so the spacing never shifts under the reader's eye.
+-- A rule parts every two children, so the spacing never shifts under the
+-- reader's eye. It lies outside every range, so a click on it does nothing.
 local function render_children(children, moved)
   local board = moved or any_running(children)
   local lines, ranges = {}, {}
   for i, c in ipairs(children) do
     if i > 1 then
-      lines[#lines + 1] = {}
+      lines[#lines + 1] = CHILD_RULE
     end
     local folds = board or is_subagent(c)
     local rows, now, full = child_rows(c, folds)
@@ -582,13 +583,22 @@ end
 -- runs. A row inside a child's range becomes that child's buffer row, and
 -- a folded running child shows only its newest rows, so a click counts from
 -- the first of them.
--- Row 0 (the header, or the expand replay on restore) and unmapped rows
--- go to every child drawn in full, since a cut one would toggle out of
--- sight. A finished child that folds opens on any click and folds again on
--- a click on its header. Clicks made while the batch runs are never
--- replayed, so the state keeps which children are open. Replayed clicks
--- then land on the layout they were measured against.
+-- Row 0 (the header, or the expand replay on restore) goes to every child
+-- drawn in full, since a cut one would toggle out of sight. A rule between
+-- children is in no range, so a click on it does nothing. A finished child
+-- that folds opens on any click and folds again on a click on its header.
+-- Clicks made while the batch runs are never replayed, so the state keeps
+-- which children are open. Replayed clicks then land on the layout they
+-- were measured against.
 function Batch:route_click(row)
+  if row < 1 then
+    for i, c in ipairs(self.children) do
+      if c.buf and self.ranges[i].full then
+        c.buf:click({ row = 0 })
+      end
+    end
+    return
+  end
   for i, r in ipairs(self.ranges) do
     if row >= r.first and row <= r.last then
       local c = self.children[i]
@@ -599,11 +609,6 @@ function Batch:route_click(row)
         c.buf:click({ row = child_row > 0 and r.now and r.now + child_row - 1 or child_row })
       end
       return
-    end
-  end
-  for i, c in ipairs(self.children) do
-    if c.buf and self.ranges[i].full then
-      c.buf:click({ row = 0 })
     end
   end
 end

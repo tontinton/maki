@@ -69,6 +69,8 @@ const SUBAGENT_ANSWER: &str = "s1\ns2\ns3";
 const PLAIN_OUTPUT: &str = "a1\na2";
 /// Mirrors batch's `BOARD_ROW_COLS`.
 const BOARD_ROW_COLS: usize = 72;
+/// Mirrors batch's `RULE_CHAR`, repeated into the `CHILD_RULE` row.
+const RULE_CHAR: &str = "─";
 const ELLIPSIS: &str = "…";
 const CHILD_USAGE: &str = "12.3k↑ 456↓ $0.123";
 /// Wildly generous vs the expected kill (one poll plus one
@@ -118,7 +120,7 @@ const STREAM_NOW_LINE: &str = "newest output";
 /// draws it second, right under the child's header.
 const STREAM_NOW_ROW: usize = 3;
 const BATCH_NOW_ROW: usize = 2;
-/// Batch header, first child's header, the blank parting the children.
+/// Batch header, first child's header, the rule parting the children.
 const SECOND_VIEWER_ROW: usize = 3;
 const CLICKED_PREFIX: &str = "clicked row ";
 const RUNNING_ICON: &str = "· ";
@@ -973,10 +975,10 @@ fn a_moved_batch_stays_a_board_once_settled() {
         line_texts(&lines),
         [
             child_header(FINISHED_ICON, OK_TOOL),
-            String::new(),
+            child_rule(),
             child_header(FINISHED_ICON, BOOM_TOOL),
             body_line(&cut),
-            String::new(),
+            child_rule(),
             child_header(FINISHED_ICON, STOPPED_TOOL),
         ]
     );
@@ -985,7 +987,7 @@ fn a_moved_batch_stays_a_board_once_settled() {
 /// A click opens a folded child and a click on its header folds it again,
 /// on a moved board and for a subagent in a settled report alike. The batch
 /// header reaches only children drawn in full, so a folded one never toggles
-/// out of sight and still opens collapsed. The blank line before it stays
+/// out of sight and still opens collapsed. The rule before it stays
 /// put, so the header stays where it was clicked.
 #[test_case(true, &[SECOND_VIEWER_ROW], true ; "a_click_opens_a_folded_board_child")]
 #[test_case(true, &[SECOND_VIEWER_ROW, SECOND_VIEWER_ROW], false ; "its_header_folds_the_board_child_again")]
@@ -1297,12 +1299,17 @@ fn body_line(text: &str) -> String {
     format!("{BODY_INDENT}{text}")
 }
 
-/// A blank line parts every pair of children, short ones included, on a
+/// The dim row batch's `CHILD_RULE` draws between two children.
+fn child_rule() -> String {
+    RULE_CHAR.repeat(BODY_INDENT.len() + BOARD_ROW_COLS)
+}
+
+/// A rule parts every pair of children, short ones included, on a
 /// board as in a settled report, so the spacing never changes as the batch
 /// settles or a child opens. Nothing ever trails the last child.
 #[test_case(false ; "in_a_settled_report")]
 #[test_case(true ; "on_a_board")]
-fn a_blank_line_parts_every_pair_of_children(moved: bool) {
+fn a_rule_parts_every_pair_of_children(moved: bool) {
     let outputs = ["a1", "b1", "c1"];
     let (_reg, host) = load_batch_host();
     let calls: Vec<Value> = outputs
@@ -1322,7 +1329,7 @@ fn a_blank_line_parts_every_pair_of_children(moved: bool) {
     let mut expected = Vec::new();
     for (i, output) in outputs.iter().enumerate() {
         if i > 0 {
-            expected.push(String::new());
+            expected.push(child_rule());
         }
         expected.push(child_header(FINISHED_ICON, OK_TOOL));
         if !moved {
@@ -1357,7 +1364,7 @@ fn a_settled_subagent_stays_folded_and_restores_folded() {
     let state = call.join().expect("batch thread");
     let expected = [
         child_header(FINISHED_ICON, SUBAGENT_TOOL),
-        String::new(),
+        child_rule(),
         child_header(FINISHED_ICON, OK_TOOL),
         body_line("ok:a"),
     ];
@@ -1389,7 +1396,7 @@ fn a_failed_subagent_keeps_its_reason_when_folded() {
     let expected: Vec<String> = [
         child_header(FINISHED_ICON, SUBAGENT_TOOL),
         body_line(BOOM_ERR),
-        String::new(),
+        child_rule(),
         child_header(FINISHED_ICON, OK_TOOL),
     ]
     .into_iter()
@@ -1478,9 +1485,9 @@ fn live_batch_folds_finished_children_until_every_child_settles() {
         [
             child_header(RUNNING_ICON, STREAMER_TOOL),
             now_line.clone(),
-            String::new(),
+            child_rule(),
             ok_header.clone(),
-            String::new(),
+            child_rule(),
             boom_header.clone(),
             body_line(BOOM_DETAIL),
         ]
@@ -1499,10 +1506,10 @@ fn live_batch_folds_finished_children_until_every_child_settles() {
         [
             child_header(RUNNING_ICON, STREAMER_TOOL),
             now_line,
-            String::new(),
+            child_rule(),
             ok_header.clone(),
             ok_line.clone(),
-            String::new(),
+            child_rule(),
             boom_header.clone(),
             body_line(BOOM_DETAIL),
         ]
@@ -1535,10 +1542,10 @@ fn live_batch_folds_finished_children_until_every_child_settles() {
         [
             streamer_done,
             body_line(&clicked),
-            String::new(),
+            child_rule(),
             ok_header,
             ok_line,
-            String::new(),
+            child_rule(),
             boom_header,
             body_line(BOOM_ERR),
             body_line(BOOM_DETAIL),
@@ -2115,9 +2122,9 @@ fn batch_moves_with_finished_results_inline_and_replies_with_the_late_children()
         line_texts(&snapshot_lines(&batch.body.take())),
         [
             child_header(FINISHED_ICON, OK_TOOL),
-            String::new(),
+            child_rule(),
             format!("{FINISHED_ICON}{HOOKED_TOOL}> early"),
-            String::new(),
+            child_rule(),
             format!("{FINISHED_ICON}{HOOKED_TOOL}> late"),
         ],
         "a moved batch stays a board once settled"

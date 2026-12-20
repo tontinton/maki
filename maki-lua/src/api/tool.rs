@@ -224,6 +224,7 @@ pub(crate) struct ToolMeta {
     pub(crate) mutable_path_field: Option<Arc<str>>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) start_annotation: Option<StartAnnotation>,
+    pub(crate) card_header: Option<Arc<str>>,
     pub(crate) examples: Option<Value>,
     pub(crate) background_only: BackgroundOnly,
 }
@@ -394,6 +395,7 @@ impl Tool for LuaTool {
             mutable_path_field: self.meta.mutable_path_field.clone(),
             timeout: self.meta.timeout,
             start_annotation: self.meta.start_annotation.clone(),
+            card_header: self.meta.card_header.clone(),
         }))
     }
 }
@@ -414,6 +416,7 @@ struct LuaToolInvocation {
     mutable_path_field: Option<Arc<str>>,
     timeout: Option<Duration>,
     start_annotation: Option<StartAnnotation>,
+    card_header: Option<Arc<str>>,
 }
 
 impl ToolInvocation for LuaToolInvocation {
@@ -464,6 +467,11 @@ impl ToolInvocation for LuaToolInvocation {
                 Some(format!("{n} {label}"))
             }
         }
+    }
+
+    fn card_header(&self) -> Option<String> {
+        let value = self.input.get(self.card_header.as_deref()?)?.as_str()?;
+        Some(value.lines().next()?.trim().to_owned())
     }
 
     fn start<'a>(&'a self, ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
@@ -830,6 +838,7 @@ fn register_prompt(
 ///   permission      (string|table) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the handler calls no guarded `maki` function and no other tool. Such a tool needs no grant and is free to hand to a session. It cannot have `permission_scopes` or `mutable_path`, and older maki versions refuse it, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
 ///   mutable_path    (string)   Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
 ///   start_annotation (string|table) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
+///   card_header     (string)   Schema field name (type: string) whose value, first line trimmed, a live subagent card shows for the call instead of the header.
 ///   needs_background (boolean) Offer the tool only to a model that can move a call to the background itself: the main agent of a session where background tasks are on. Default: false. A schema property can set the same key to hide just that (optional) parameter. The choice is made when the session's tool list is built, and a call that names a hidden parameter still validates.
 /// @return
 /// @example
@@ -1747,6 +1756,7 @@ fn register_tool_from_lua(
         ));
     }
     let mutable_path_field = require_schema_field(spec, "mutable_path", &schema_val)?;
+    let card_header = require_schema_field(spec, "card_header", &schema_val)?;
     let permission = parse_tool_permission(lua, spec, &name, &schema_val, permissions)?;
     if mutable_path_field.is_some() && matches!(permission, Some(DeclaredReach::Inert)) {
         return Err(mlua::Error::runtime(format!(
@@ -1810,6 +1820,7 @@ fn register_tool_from_lua(
                 mutable_path_field,
                 timeout,
                 start_annotation,
+                card_header,
                 examples,
                 background_only,
             },
@@ -2152,6 +2163,7 @@ mod tests {
     use crate::runtime::wake_or_fail;
 
     const BACKGROUND_PARAM: &str = "background";
+    const CARD_HEADER_FIELD: &str = "command";
     const DESCRIBED: &str = "described by the plugin";
     const NO_DESCRIBE_REQUEST: &str = "describe must ask the host before it is awaited";
 
@@ -2257,6 +2269,7 @@ mod tests {
             mutable_path_field: None,
             timeout: Some(Duration::from_secs(60)),
             start_annotation: None,
+            card_header: None,
             has_start_fn: false,
         }
     }
@@ -2269,6 +2282,18 @@ mod tests {
             ..invocation(input)
         };
         assert_eq!(inv.start_annotation(), expected);
+    }
+
+    #[test_case::test_case(serde_json::json!({"command": " ls -la "}),               Some("ls -la")       ; "present")]
+    #[test_case::test_case(serde_json::json!({}),                                    None                 ; "missing_field")]
+    #[test_case::test_case(serde_json::json!({"command": 3}),                        None                 ; "non_string")]
+    #[test_case::test_case(serde_json::json!({"command": "cargo test \\\n  --all"}), Some("cargo test \\") ; "multiline_gives_first_line")]
+    fn card_header_is_the_first_line_of_its_field(input: Value, expected: Option<&str>) {
+        let inv = LuaToolInvocation {
+            card_header: Some(Arc::from(CARD_HEADER_FIELD)),
+            ..invocation(input)
+        };
+        assert_eq!(inv.card_header().as_deref(), expected);
     }
 
     const DESCRIBE_CTX: DescriptionContext = DescriptionContext {
@@ -2334,6 +2359,7 @@ mod tests {
                 mutable_path_field: None,
                 timeout: Some(Duration::from_secs(60)),
                 start_annotation: None,
+                card_header: None,
                 examples: None,
                 background_only: BackgroundOnly::default(),
             },
@@ -2464,6 +2490,7 @@ mod tests {
             mutable_path_field: None,
             timeout: None,
             start_annotation: None,
+            card_header: None,
             has_start_fn: false,
         };
         let scopes = inv.permission_scopes().await.expect("should fallback");
@@ -2482,6 +2509,7 @@ mod tests {
             mutable_path_field: None,
             timeout: None,
             start_annotation: None,
+            card_header: None,
             has_start_fn: false,
         };
         std::thread::spawn(move || {
@@ -2506,6 +2534,7 @@ mod tests {
             mutable_path_field: None,
             timeout: None,
             start_annotation: None,
+            card_header: None,
             has_start_fn: false,
         };
         std::thread::spawn(move || {

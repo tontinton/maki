@@ -11,6 +11,7 @@ use crate::wrap;
 use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
     GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
+    reveal_style,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
@@ -119,6 +120,7 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
         id: id.into(),
         tool: tool.into(),
         summary: id.into(),
+        card_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -504,6 +506,7 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
         id: id.into(),
         tool: BASH_TOOL_NAME.into(),
         summary: code.into(),
+        card_header: None,
         annotation: None,
         input: Some(ToolInput::Code {
             language: "bash".into(),
@@ -1282,6 +1285,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         id: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         summary: "cmd".into(),
+        card_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -1378,6 +1382,7 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
         id: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
         summary: "grep pattern".into(),
+        card_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -3641,4 +3646,26 @@ fn tool_output_wraps_behind_the_gutter_and_copies_without_it() {
         copied.lines().all(|l| !l.starts_with(' ')),
         "copy kept the gutter: {copied:?}"
     );
+}
+
+const REVEAL_TOOL: &str = "reveal_tool";
+const REVEAL_TEXT: &str = "the card's newest thought";
+
+/// Typing a reveal wants smooth frames, and a row that ends shows it in full,
+/// so nothing keeps the loop busy.
+#[test]
+fn reveal_types_while_running_and_stops_once_done() {
+    let mut panel = panel_with_tools(&[(REVEAL_TOOL, BASH_TOOL_NAME)]);
+    panel.rebuild_line_cache();
+    let snapshot = BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine {
+        spans: vec![SnapshotSpan {
+            text: REVEAL_TEXT.into(),
+            style: reveal_style(1, "tool"),
+        }],
+    }]));
+    panel.tool_snapshot(REVEAL_TOOL, snapshot, None);
+    assert_eq!(panel.cadence(), Cadence::SMOOTH);
+
+    panel.tool_done(done(REVEAL_TOOL));
+    assert_eq!(panel.cadence(), Cadence::IDLE);
 }

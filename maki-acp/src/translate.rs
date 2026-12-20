@@ -725,6 +725,7 @@ mod tests {
             input: None,
             raw_input,
             output: None,
+            card_header: None,
         }
     }
 

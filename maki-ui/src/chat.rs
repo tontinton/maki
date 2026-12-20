@@ -1159,6 +1159,7 @@ mod tests {
             id: id.into(),
             tool: tool.into(),
             summary: String::new(),
+            card_header: None,
             annotation: None,
             input: None,
             raw_input: None,
