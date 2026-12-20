@@ -223,7 +223,7 @@ pub fn set_style_override(
         return Err(format!("{name} is not a style a theme can paint"));
     }
     if let Some(SpanStyle::Named(named)) = &style
-        && !STYLE_NAMES.contains(&named.as_str())
+        && !STYLE_FIELDS.contains(&named.as_str())
     {
         return Err(format!("{named} is not a style name"));
     }
@@ -1585,6 +1585,11 @@ scrollbar_thumb = { fg = "magenta", bg = "default" }
         assert!(set_style_override("a", "nope", Some(rgb(1))).is_err());
         assert!(
             set_style_override("a", "separator", Some(SpanStyle::Named("nope".into()))).is_err()
+        );
+        assert!(
+            set_style_override("a", "separator", Some(SpanStyle::Named("background".into())))
+                .is_err(),
+            "a bare color is not a style a theme can paint with"
         );
     }
 
