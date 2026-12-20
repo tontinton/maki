@@ -374,7 +374,7 @@ function M.stamp_file(path, spec, opts)
   if stamped == content then
     return true
   end
-  local ok, write_err = maki.fs.write(path, stamped)
+  local ok, write_err = maki.fs.atomic_write(path, stamped)
   if not ok then
     return false, write_err or "cannot write " .. path
   end
