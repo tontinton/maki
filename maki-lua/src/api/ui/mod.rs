@@ -2042,6 +2042,38 @@ mod tests {
         );
     }
 
+    /// The other two payload shapes reach the UI the way the inline one does:
+    /// the clear answers an empty style, the string form a named one.
+    #[tokio::test]
+    async fn set_theme_style_clears_with_an_empty_payload() {
+        let (lua, _tx, seen) = ui_answering(Ok(())).await;
+        let pair: (Option<bool>, Option<String>) = lua
+            .load(r#"return ui.set_theme_style("separator", nil)"#)
+            .eval_async()
+            .await
+            .unwrap();
+        assert_eq!(pair, (Some(true), None));
+        assert_eq!(sent_payload(&seen), ("separator".to_owned(), None));
+    }
+
+    #[tokio::test]
+    async fn set_theme_style_forwards_a_named_style() {
+        let (lua, _tx, seen) = ui_answering(Ok(())).await;
+        let pair: (Option<bool>, Option<String>) = lua
+            .load(r#"return ui.set_theme_style("separator", "error")"#)
+            .eval_async()
+            .await
+            .unwrap();
+        assert_eq!(pair, (Some(true), None));
+        assert_eq!(
+            sent_payload(&seen),
+            (
+                "separator".to_owned(),
+                Some(SpanStyle::Named("error".to_owned()))
+            )
+        );
+    }
+
     #[tokio::test]
     async fn set_theme_style_headless_is_a_documented_no_op_success() {
         let lua = Lua::new();
