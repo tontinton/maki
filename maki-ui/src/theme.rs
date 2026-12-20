@@ -1179,6 +1179,20 @@ fn brighten_toward(style: Style, from: Color, to: Color, t: f32) -> Style {
     }
 }
 
+/// Serializes tests that touch the crate-global THEME/BASE/STYLE_OVERRIDES,
+/// across every test module in the crate.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Drops every override, whatever plugin left it, so a test starts from the
+/// theme's own styles. Only for tests: a real unload clears per plugin.
+#[cfg(test)]
+pub(crate) fn clear_all_style_overrides_for_test() {
+    let mut overrides = overrides_lock();
+    overrides.clear();
+    patch_running_theme(&overrides);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1501,8 +1515,6 @@ scrollbar_thumb = { fg = "magenta", bg = "default" }
         assert!(!is_settable_style("nope"));
     }
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     fn lock() -> MutexGuard<'static, ()> {
         TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1513,7 +1525,6 @@ scrollbar_thumb = { fg = "magenta", bg = "default" }
             ..Default::default()
         })
     }
-
     #[test]
     fn a_cleared_override_gives_the_theme_value_back() {
         let _lock = lock();
@@ -1573,6 +1584,7 @@ scrollbar_thumb = { fg = "magenta", bg = "default" }
     #[test]
     fn an_override_survives_a_theme_switch() {
         let _lock = lock();
+        clear_all_style_overrides_for_test();
         set(dracula());
         set_style_override("plugin", "separator", Some(rgb(1))).unwrap();
         set_style_override("plugin", "error", Some(SpanStyle::Named("dim".into()))).unwrap();
