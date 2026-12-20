@@ -195,8 +195,8 @@ maki.api.register_tool({
     .. "- Notes are retrieved by tag; reuse the tags from your system prompt when they fit.\n"
     .. "- Save important context before compaction or to build up project knowledge.\n"
     .. "- Keep entries concise and current. Delete outdated information.\n"
-    .. "- `append` adds to a note without reading it back or resending what is on it; `write` condenses or replaces a note.\n"
-    .. "- Notes are plain files; `list` and `read` report the dir, so use the edit tool on `<dir>/<name>` for targeted changes.",
+    .. "- Notes are plain files, and `list` and `read` report the dir.\n"
+    .. "- To update a note, use `append` to add to the end without reading it first, or the `edit` tool on `<dir>/<name>` for targeted changes. `write` replaces the whole note and discards everything not in `content`, so reserve it for new notes and deliberate rewrites.",
 
   schema = {
     type = "object",
@@ -204,10 +204,10 @@ maki.api.register_tool({
       command = {
         type = "string",
         enum = { "list", "read", "write", "append", "delete" },
-        hint = "memory has no search. Use list or read with tags to find an entry, then write it back with the new content.",
+        hint = "memory has no search. Use list or read with tags to find an entry. To update it, use `append` or the `edit` tool on its file. `write` replaces the whole body.",
         description = "- `list`: tag-grouped index, no bodies; optional `tags`.\n"
           .. "- `read`: one body by `path`, or collated bodies by `tags`.\n"
-          .. "- `write`: create/overwrite `path` with `content`; optional `tags`.\n"
+          .. "- `write`: create `path` with `content`, or replace its whole body and discard what was there. Optional `tags`.\n"
           .. "- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.\n"
           .. "- `delete`: `path`.",
         required = true,
@@ -218,7 +218,7 @@ maki.api.register_tool({
       },
       content = {
         type = "string",
-        description = "Body for write or append. Tags go in `tags`. Never include frontmatter.",
+        description = "Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter.",
       },
       tags = {
         type = "array",
