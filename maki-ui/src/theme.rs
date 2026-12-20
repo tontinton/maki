@@ -1568,6 +1568,29 @@ scrollbar_thumb = { fg = "magenta", bg = "default" }
         assert_eq!(current().accent.fg, Some(Color::Rgb(2, 0, 0)));
     }
 
+    /// A theme switch re-applies overrides, so a paint survives it and a
+    /// `Named` one resolves against the new base.
+    #[test]
+    fn an_override_survives_a_theme_switch() {
+        let _lock = lock();
+        set(dracula());
+        set_style_override("plugin", "separator", Some(rgb(1))).unwrap();
+        set_style_override("plugin", "error", Some(SpanStyle::Named("dim".into()))).unwrap();
+
+        let zenburn = BUNDLED_THEMES
+            .iter()
+            .find(|e| e.name == ZENBURN)
+            .expect("zenburn theme must exist");
+        set(Theme::from_toml(zenburn.toml).unwrap());
+
+        assert_eq!(current().separator.fg, Some(Color::Rgb(1, 0, 0)));
+        assert_eq!(
+            current().error,
+            current().status_dim,
+            "a named style follows the new base"
+        );
+    }
+
     #[test]
     fn an_identical_override_does_not_publish() {
         let _lock = lock();
