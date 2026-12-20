@@ -269,6 +269,7 @@ pub struct CommandPalette {
     /// `Esc` closes the list but leaves this alone, so the palette stays shut
     /// until the text changes.
     synced_version: Option<u64>,
+    tracking_query: bool,
     selected: usize,
     scroll_offset: usize,
     filtered: Vec<Match>,
@@ -302,6 +303,7 @@ impl CommandPalette {
         let nucleo = Self::build_nucleo(&custom_commands, &prompts, &lua_commands);
         Self {
             synced_version: None,
+            tracking_query: false,
             selected: 0,
             scroll_offset: 0,
             filtered: Vec::new(),
@@ -436,14 +438,12 @@ impl CommandPalette {
     /// The box keeps one buffer for life and its version only climbs, so a
     /// version we have seen means text we already matched.
     fn follow(&mut self, input: &TextBuffer) {
-        let version = Some(input.version());
-        if self.synced_version != version {
-            self.synced_version = version;
-            self.sync(input.value());
+        let version = input.version();
+        let edited = self.synced_version.replace(version) != Some(version);
+        if !edited && !self.tracking_query {
+            return;
         }
-    }
 
-    fn sync(&mut self, input: &str) {
         let mcp_snap = self.mcp_reader.load();
         let lua_snap = self.lua_reader.load();
         if mcp_snap.generation != self.mcp_generation || lua_snap.generation != self.lua_generation
@@ -453,13 +453,18 @@ impl CommandPalette {
             self.lua_generation = lua_snap.generation;
             self.lua_commands = lua_snap.commands.clone();
             self.nucleo = Self::build_nucleo(&self.custom, &self.mcp_prompts, &self.lua_commands);
+        } else if !edited {
+            return;
         }
+        self.sync(input.value());
+    }
+
+    fn sync(&mut self, input: &str) {
         let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
-            self.filtered.clear();
-            self.current_arg_count = 0;
-            self.current_bang = false;
+            self.close();
             return;
         };
+        self.tracking_query = true;
 
         let parts: Vec<&str> = stripped.split_whitespace().collect();
         let raw_word = parts.first().copied().unwrap_or(stripped);
@@ -556,6 +561,7 @@ impl CommandPalette {
     }
 
     pub fn close(&mut self) {
+        self.tracking_query = false;
         self.filtered.clear();
         self.scroll_offset = 0;
         self.current_arg_count = 0;
@@ -1123,7 +1129,8 @@ mod tests {
         let reader = sample_prompts();
         let mut p = CommandPalette::new(Arc::from([]), reader, LuaCommandReader::empty());
 
-        p.sync("/");
+        let input = TextBuffer::new("/".into());
+        assert!(p.is_active(&input));
         let initial_count = p
             .filtered
             .iter()
@@ -1144,7 +1151,7 @@ mod tests {
         });
 
         p.mcp_reader = updated_reader;
-        p.sync("/");
+        assert!(p.is_active(&input));
 
         let updated_count = p
             .filtered
@@ -1340,7 +1347,8 @@ mod tests {
             max_args: 0,
         }]);
         let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
-        p.sync("/");
+        let input = TextBuffer::new("/".into());
+        assert!(p.is_active(&input));
         let initial_lua = p
             .filtered
             .iter()
@@ -1364,7 +1372,7 @@ mod tests {
                 max_args: 0,
             },
         ]);
-        p.sync("/");
+        assert!(p.is_active(&input));
         let updated_lua = p
             .filtered
             .iter()
@@ -1373,6 +1381,22 @@ mod tests {
         assert_eq!(updated_lua, 2);
         assert!(p.find_lua_command("/old").is_none());
         assert!(p.find_lua_command("/new1").is_some());
+    }
+
+    #[test]
+    fn unmatched_search_picks_up_lua_commands_until_dismissed() {
+        let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
+        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
+        let input = TextBuffer::new("/deploy".into());
+        assert!(!p.is_active(&input));
+
+        let commands = sample_lua_commands().load().commands.clone();
+        writer.publish(commands.clone());
+        assert_eq!(p.enter_target(&input).as_deref(), Some(input.value()));
+
+        p.handle_key(key(KeyCode::Esc), &input);
+        writer.publish(commands);
+        assert!(!p.is_active(&input));
     }
 
     #[test]
