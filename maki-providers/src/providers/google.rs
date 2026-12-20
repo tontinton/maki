@@ -629,7 +629,9 @@ async fn parse_sse(
                         thought_signature,
                         input_error: None,
                     });
-                    stop_reason = Some(StopReason::ToolUse);
+                    if stop_reason != Some(StopReason::Refusal) {
+                        stop_reason = Some(StopReason::ToolUse);
+                    }
                 } else if let Some(text) = part.text {
                     if part.thought.unwrap_or(false) {
                         if !text.is_empty() {
@@ -859,8 +861,9 @@ mod tests {
 
     #[test_case("STOP", StopReason::EndTurn ; "stop")]
     #[test_case("MAX_TOKENS", StopReason::MaxTokens ; "max_tokens")]
-    #[test_case("SAFETY", StopReason::EndTurn ; "safety")]
-    #[test_case("RECITATION", StopReason::EndTurn ; "recitation")]
+    #[test_case("SAFETY", StopReason::Refusal ; "safety")]
+    #[test_case("RECITATION", StopReason::Refusal ; "recitation")]
+    #[test_case("PROHIBITED_CONTENT", StopReason::Refusal ; "prohibited_content")]
     #[test_case("unknown", StopReason::EndTurn ; "unknown")]
     fn stop_reason_from_google(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_google(input), expected);
@@ -1152,13 +1155,18 @@ mod tests {
         ));
     }
 
+    #[test_case("STOP", StopReason::ToolUse   ; "stop")]
+    #[test_case("SAFETY", StopReason::Refusal ; "refused")]
     #[tokio::test]
-    async fn parse_sse_tool_call() {
-        let data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":15}}\n\n";
-        let response = sse_body(data);
+    async fn parse_sse_tool_call(finish_reason: &str, expected: StopReason) {
+        let payload = json!({"candidates": [{
+            "content": {"parts": [{"functionCall": {"name": "bash", "args": {"cmd": "ls"}}}]},
+            "finishReason": finish_reason,
+        }]});
+        let response = sse_body(format!("data: {payload}\n\n"));
         let (tx, _rx) = unbounded_channel();
         let result = parse_sse(response, &tx).await.unwrap();
-        assert_eq!(result.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(result.stop_reason, Some(expected));
         assert!(matches!(
             &result.message.content[0],
             ContentBlock::ToolUse { name, .. } if name == "bash"
