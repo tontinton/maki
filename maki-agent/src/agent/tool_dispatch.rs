@@ -935,6 +935,7 @@ async fn run_native_tool(
         input: None,
         raw_input: Some(input.clone()),
         output: invocation.start_output(ctx),
+        card_header: invocation.card_header(),
     };
     if origin.is_model() {
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
@@ -1070,6 +1071,7 @@ fn emit_raw_start(
         input: None,
         raw_input: Some(input.clone()),
         output: None,
+        card_header: None,
     };
     let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }

@@ -37,6 +37,7 @@ local EARLIER_DROPPED = "[%d earlier lines dropped]"
 local FULL_OUTPUT_PATTERN = "^(.*)\nFull output: ([^\n]+)$"
 local FULL_OUTPUT_LINE = "Full output: %s"
 local EXPIRE_BACKGROUND = { expire = "background" }
+local EXIT_ANNOTATION = "exit %d"
 -- A shell command a file tool does the same job as: only with these flags,
 -- never past `reject`, and only with `require` when it has one. Anything
 -- else stays in bash without a note, since the tool could not do it.
@@ -584,6 +585,7 @@ maki.api.register_tool({
   },
   permission = "run",
   start_annotation = { field = "timeout", kind = "timeout" },
+  card_header = "command",
   permission_scopes = function(input)
     local command: string? = input.command
     if not command or command:match("^%s*$") then
@@ -860,7 +862,12 @@ maki.api.register_tool({
       local reply = reply_text(llm_output)
       view:finish()
 
-      ctx:finish({ llm_output = reply, is_error = is_error, body = buf })
+      ctx:finish({
+        llm_output = reply,
+        is_error = is_error,
+        body = buf,
+        annotation = exit_code ~= 0 and EXIT_ANNOTATION:format(exit_code) or nil,
+      })
     end
 
     view:append({ { "Waiting for output...", "dim" } })

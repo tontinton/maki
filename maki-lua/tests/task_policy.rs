@@ -1036,6 +1036,14 @@ const LIVE_NAME: &str = "check the fixture";
 const LIVE_ANSWER: &str = "nothing to report";
 const FAULT_MSG: &str = "the model refused to answer";
 const FAULT_TOOL: &str = "the scripted model";
+/// Mirrors the card's `LINE_COLS`, the right edge a call's result slot is flush with.
+const CARD_COLS: usize = 72;
+/// What the slot of a finished `peek` row shows for its one-line output.
+const PEEK_ANNOTATION: &str = "1 line";
+/// Mirrors the card's `STATS_MARK`, which leads its stats row.
+const STATS_MARK: &str = "⋯ ";
+/// The stats row a run that ended badly leaves on top of its card.
+const CUT_SHORT_STATS: &str = "⋯ 2 turns · 1 call";
 
 /// A subagent tool that draws its own header, so a card showing it cannot be
 /// showing a name the host made up.
@@ -1124,6 +1132,14 @@ fn card_lines(buf: &SharedBuf) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// A finished `peek` row: its drawn header first, its annotation flush with
+/// the card's right edge.
+fn is_finished_peek_row(row: &str) -> bool {
+    row.starts_with(&format!("{FINISHED_MARK}{PEEK_ROW_PREFIX}{DRAWN_HEAD}"))
+        && row.ends_with(PEEK_ANNOTATION)
+        && row.chars().count() == CARD_COLS
+}
+
 fn peek_call() -> ContentBlock {
     ContentBlock::tool_use(SUB_CALL_ID, PEEK_TOOL, json!({ "target": PEEK_TARGET }))
 }
@@ -1151,10 +1167,12 @@ fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
     parked.wait_started();
     parked.release.send(()).unwrap();
     assert_eq!(reply_text(call.finish()), LIVE_ANSWER);
-    assert_eq!(
-        card_lines(&card).first().map(|(text, _)| text.clone()),
-        Some(format!("{FINISHED_MARK}{call_row}")),
-        "the card stays until the reply's body takes the row"
+    let last_frame = card_lines(&card);
+    assert!(
+        last_frame
+            .first()
+            .is_some_and(|(text, _)| is_finished_peek_row(text)),
+        "the card stays until the reply's body takes the row: {last_frame:?}"
     );
     assert_eq!(card.take().head, 0, "a finished card holds no head");
 }
@@ -1300,10 +1318,11 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
 /// A finished task hands its row one body, and the card keeps its last frame
 /// until that body takes the row. An answer's body is the answer alone, and a
 /// failure's keeps the card's last frame on top of why it failed, without the
-/// resume hint that only the model reads.
+/// resume hint that only the model reads. A fault before any call leaves no
+/// call row, at most the stats row, had the card painted its thinking first.
 #[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], true, LIVE_ANSWER ; "an_answer_takes_the_row")]
 #[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], true, FAULT_MSG ; "a_fault_keeps_the_card")]
-#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], false, FAULT_MSG ; "a_fault_before_any_frame_leaves_the_card_empty")]
+#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], false, FAULT_MSG ; "a_fault_before_any_call_leaves_no_call_row")]
 fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, verdict: &str) {
     let (reg, _host) = load_live_host();
     let chat = Chat::live();
@@ -1315,13 +1334,22 @@ fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, ver
     assert_eq!(failed, verdict == FAULT_MSG, "{reply}");
     assert!(reply.contains(verdict), "{reply}");
 
-    let shown = card_lines(&card);
-    let kept_call = card_kept.then(|| format!("{FINISHED_MARK}{PEEK_ROW_PREFIX}{DRAWN_HEAD}"));
-    assert_eq!(
-        shown.first().map(|(line, _)| line.clone()),
-        kept_call,
-        "{shown:?}"
-    );
+    let shown: Vec<String> = card_lines(&card)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
+    if card_kept {
+        if failed {
+            assert_eq!(shown.first().map(String::as_str), Some(CUT_SHORT_STATS));
+        }
+        let call_row = shown.get(usize::from(failed)).map_or("", String::as_str);
+        assert!(is_finished_peek_row(call_row), "{shown:?}");
+    } else {
+        assert!(
+            shown.iter().all(|row| row.starts_with(STATS_MARK)),
+            "{shown:?}"
+        );
+    }
 
     let bodies = bodies_of(&mut call.events, LIVE_CALL_ID);
     let [body] = bodies.as_slice() else {
@@ -1331,7 +1359,7 @@ fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, ver
         body.contains(verdict) && !body.contains(RESUME_LEAD),
         "{body}"
     );
-    if let Some(kept_call) = kept_call {
-        assert_eq!(body.starts_with(&kept_call), failed, "{body}");
+    if card_kept {
+        assert_eq!(body.starts_with(&shown.join("\n")), failed, "{body}");
     }
 }

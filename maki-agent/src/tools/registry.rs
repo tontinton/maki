@@ -246,6 +246,9 @@ pub trait ToolInvocation: Send + Sync {
     fn start_annotation(&self) -> Option<String> {
         None
     }
+    fn card_header(&self) -> Option<String> {
+        None
+    }
     fn start_output(&self, _ctx: &ToolContext) -> Option<ToolOutput> {
         None
     }

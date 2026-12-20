@@ -4,6 +4,8 @@ local shorten_path = require("maki.shorten_path")
 local output_limits = require("maki.output_limits")
 
 local NO_FILES_FOUND = "No files found"
+local FILE_COUNT_FMT = "%d files"
+local ONE_FILE = "1 file"
 
 local opts = maki.api.register_options(output_limits.extend({
   search_result_limit = { default = 100, min = 10, desc = "Max files the model sees per search." },
@@ -67,7 +69,7 @@ maki.api.register_tool({
     end
 
     if #files == 0 then
-      return { llm_output = NO_FILES_FOUND }
+      return { llm_output = NO_FILES_FOUND, annotation = FILE_COUNT_FMT:format(0) }
     end
 
     local lines = {}
@@ -90,6 +92,7 @@ maki.api.register_tool({
     return {
       llm_output = llm_output,
       body = buf,
+      annotation = #files == 1 and ONE_FILE or FILE_COUNT_FMT:format(#files),
     }
   end,
 })

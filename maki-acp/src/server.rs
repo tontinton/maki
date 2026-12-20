@@ -2135,6 +2135,7 @@ mod tests {
             input: None,
             raw_input: Some(serde_json::json!({"path": PUMP_CWD, "content": QUEUED_TEXT})),
             output: None,
+            card_header: None,
         }))
     }
 

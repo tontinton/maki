@@ -16,6 +16,7 @@ if Runner.allow_background then
 end
 
 local DEFAULT_OUTPUT_LINES = 3
+local STAT_SEP = " · "
 -- A task waiting for a slot has no subagent yet, so this is the one frame the
 -- plugin draws on the card itself.
 local WAIT_MARK = "○ "
@@ -67,13 +68,29 @@ local function output_lines(ctx)
   return (tol and tol.task) or DEFAULT_OUTPUT_LINES
 end
 
+local function counted(count, word)
+  return count .. " " .. word .. (count == 1 and "" or "s")
+end
+
+-- The answer replaces the card, so a dim line under it keeps the card's counts.
+local function stats_line(card)
+  local line = { { counted(card.turns, "turn") .. STAT_SEP .. counted(card.calls, "call"), "dim" } }
+  if card.failed > 0 then
+    line[2] = { STAT_SEP, "dim" }
+    line[3] = { card.failed .. " failed", "tool_error_dim" }
+  end
+  return line
+end
+
 -- Standalone runs render markdown on the Rust side (format = "markdown").
 -- This mirrors it for restore, batch children and a row that drew a card.
-local function result_body(output, ctx)
+-- Only a live run knows its {card} counts, so a restored body goes without.
+local function result_body(output, ctx, card)
   return ToolView.restore_markdown(output, false, {
     max_lines = output_lines(ctx),
     keep = "head",
     max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES,
+    footer = card and { stats_line(card) },
   })
 end
 
@@ -166,7 +183,7 @@ local function handler(input, ctx)
   -- idle VM.
   local foreground_note, permit
   local run_in_background = Runner.allow_background and input.background == true
-  local ok, out = pcall(function()
+  local ok, out, counts = pcall(function()
     -- A background task moves before it waits for a slot, so a full house
     -- never holds the model's turn. Once moved it still queues for a slot
     -- like any other task. A blocking task only gets its hook once it holds a
@@ -190,7 +207,11 @@ local function handler(input, ctx)
     if not run_in_background then
       ctx:on_background(receipt)
     end
+    -- Only the session's own frames take clicks, never the wait frame.
     if Runner.live then
+      card:on("click", function(ev)
+        sess:click_view(ev.row)
+      end)
       ctx:live_buf(card)
     end
     return Runner.run(sess, prepared, card)
@@ -225,7 +246,7 @@ local function handler(input, ctx)
   if out.is_error then
     out.body = failure_body(out.llm_output, ctx, card:get_lines())
   else
-    out.body = result_body(out.llm_output, ctx)
+    out.body = result_body(out.llm_output, ctx, counts)
   end
   if foreground_note then
     out.llm_output = foreground_note .. "\n\n" .. out.llm_output

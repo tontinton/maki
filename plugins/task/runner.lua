@@ -46,7 +46,7 @@ local opts = maki.api.register_options({
   live_lines = {
     default = 3,
     min = 1,
-    desc = "Rows of the newest steps (tool calls and the text the model wrote) the card shows while the subagent runs, in a batch too. At most 12.",
+    desc = "Rows of the newest steps (tool calls, thoughts and the text the model wrote) the card shows while the subagent runs, in a batch too, plus a stats row once they fill it. Click a row to expand it. At most 12.",
   },
   allow_background = {
     default = true,
@@ -277,7 +277,8 @@ function Runner.run(sess, prepared, card)
   if not capture and result.text == "" then
     return { llm_output = SUMMARY_MISSING_ERROR, is_error = true }
   end
-  return { llm_output = capture and maki.json.encode(capture.value) or result.text, format = "markdown" }
+  -- Also what the card counted, which the reply's body shows under the answer.
+  return { llm_output = capture and maki.json.encode(capture.value) or result.text, format = "markdown" }, result.card
 end
 
 return Runner

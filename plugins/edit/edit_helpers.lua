@@ -11,6 +11,7 @@ local STALE_HINT = "line numbers are stale, %s"
 local STALE_MOVED = "that text is at line %d, shift the range"
 local STALE_GONE = "read the file again"
 local EXPECT_IS_PREFIX = "`expect` is only the start of that line, pass all of it"
+local DIFF_STAT = "+%d -%d"
 
 -- A tie stays LF, so the answer never depends on which ending the file happens
 -- to show first.
@@ -181,14 +182,8 @@ function M.last_line_note(before, start_line, end_line)
   return string.format(LAST_LINE_NOTE, end_line, M.snippet(trim(split_lines(before)[end_line])))
 end
 
--- What the model needs to keep its line numbers right after an edit: every
--- line below the change moved by the same amount. Nothing when no line moved.
-function M.shift_note(before, after)
-  local old, new = split_lines(before), split_lines(after)
-  local delta = #new - #old
-  if delta == 0 then
-    return nil
-  end
+-- How many lines {old} and {new} share at the start, and then at the end.
+local function common_ends(old, new)
   local shortest = math.min(#old, #new)
   local head = 0
   while head < shortest and old[head + 1] == new[head + 1] do
@@ -198,6 +193,34 @@ function M.shift_note(before, after)
   while tail < shortest - head and old[#old - tail] == new[#new - tail] do
     tail += 1
   end
+  return head, tail
+end
+
+-- `+added -removed` lines over {blocks} of `old` and `new` text, each one
+-- applied `times` times (default 1). Lines both sides of a block share at
+-- either end are context the model quoted, not a change.
+function M.diff_stat(blocks)
+  local added, removed = 0, 0
+  for _, b in ipairs(blocks) do
+    local old = b.old == "" and {} or split_lines(b.old)
+    local new = b.new == "" and {} or split_lines(b.new)
+    local head, tail = common_ends(old, new)
+    local times = b.times or 1
+    added += (#new - head - tail) * times
+    removed += (#old - head - tail) * times
+  end
+  return DIFF_STAT:format(added, removed)
+end
+
+-- What the model needs to keep its line numbers right after an edit: every
+-- line below the change moved by the same amount. Nothing when no line moved.
+function M.shift_note(before, after)
+  local old, new = split_lines(before), split_lines(after)
+  local delta = #new - #old
+  if delta == 0 then
+    return nil
+  end
+  local _, tail = common_ends(old, new)
   if tail == 0 then
     return nil
   end

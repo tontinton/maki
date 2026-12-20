@@ -523,6 +523,7 @@ as in `start` and restore, it returns `(nil, err)`.
   - `permission` (`string|table`) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the handler calls no guarded `maki` function and no other tool. Such a tool needs no grant and is free to hand to a session. It cannot have `permission_scopes` or `mutable_path`, and older maki versions refuse it, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
   - `mutable_path` (`string`) Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
   - `start_annotation` (`string|table`) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
+  - `card_header` (`string`) Schema field name (type: string) whose value, first line trimmed, a live subagent card shows for the call instead of the header.
   - `needs_background` (`boolean`) Offer the tool only to a model that can move a call to the background itself: the main agent of a session where background tasks are on. Default: false. A schema property can set the same key to hide just that (optional) parameter. The choice is made when the session's tool list is built, and a call that names a hidden parameter still validates.
 
 **Example:**
@@ -1947,7 +1948,10 @@ kept across calls, so you can have a multi-turn conversation.
 The returned table has fields: `text` (string), `duration_ms` (integer),
 `input_tokens` (integer), `output_tokens` (integer). `text` is an empty
 string when the subagent produced no text block (e.g. it only called
-tools).
+tools). With `view` it also has `card`: what the card counted, as
+`{ turns, calls, failed }` (integers, `failed` the calls that failed).
+The counts cover every prompt drawn into that buffer, so after a nudge
+prompt on the same `view` they include the runs before it.
 
 A tool call the user moves to the background (Ctrl+B in the session's tab)
 keeps the prompt waiting. When the call finishes, the subagent gets its
@@ -1956,27 +1960,44 @@ session, or the end of the task that opened it, stops such calls.
 
 With `view`, maki draws a live card of the run into that buffer, in the
 same marks as the chat's own tool rows. It shows the newest steps of the
-run in the order they happened: each tool call, and the first line of each
-text the model wrote, cut with an ellipsis when it is too long. A call shows
-once it starts, not while the model still writes its input. Before the
+run in the order they happened, oldest on top:
+
+- A tool call, with its result on the right of the row: the tool's
+  annotation (a diff stat in color), `failed` or `cancelled`. The call
+  shows the tool's `card_header` field when the tool declares one, else
+  the header of its chat row. It shows once it starts, not while the
+  model still writes its input.
+- `∴` and the newest sentence of what the model thought, its conclusion
+  once it is done.
+- `›` and the first line of a text the model wrote, with how many lines
+  it has.
+
+Thoughts and texts type out like the chat's. Each line is cut with an
+ellipsis to 72 columns, so it fits one row even inside a batch. Before the
 first step the card shows `thinking`, and a retry shows under the steps
 while it lasts. A call or a wait that runs 10 seconds or more shows how
-long it has run. Each line is cut to 72 columns, so it fits one row even
-inside a batch. Show the card on the tool call's row with
-`ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
-so the row stays empty until the card has something to show. Pass the same
-buffer to the next prompt to keep its steps. Every run leaves its last
-frame in the buffer, a failed or cancelled one with its unfinished calls
-marked cancelled. So return the answer as the tool reply's `body`: it
-takes the row over from the card in one step.
+long it has run. Once the run has as many steps as `lines`, or it failed,
+a top row counts its turns and calls, the failed calls, and the steps
+above the window. The card keeps its last 24 steps. Forward the buffer's
+clicks with `sess:click_view(ev.row)` to let the user open a step or list
+them all.
+
+Show the card on the tool call's row with `ctx:live_buf()`. Make the
+buffer with `maki.ui.buf({ scratch = true })`, so the row stays empty until
+the card has something to show. Pass the same buffer to the next prompt to
+keep its steps. Every run leaves its last frame in the buffer, closed up,
+a failed or cancelled one with its unfinished calls marked cancelled. So
+return the answer as the tool reply's `body`: it takes the row over from
+the card in one step.
 
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
 - `{opts?}` (`table?`) Optional fields:
   - `view` (`Buf?`) buffer from `maki.ui.buf` to draw the live card into.
-  - `lines` (`integer?`) lines the card shows, shared by the steps and the
-    line for a wait. Clamped to 1 to 12. Default: 3.
+  - `lines` (`integer?`) steps the card shows, shared with the line for a
+    wait. The top row and an open step's details come on top. Clamped to 1
+    to 12. Default: 3.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the
@@ -2040,6 +2061,39 @@ local ok, err = sess:send("New finding: the bug is in parser.rs, focus there.")
 if not ok then maki.log.warn(err) end
 -- Stop a subagent heading the wrong way, mid tool call.
 sess:send("Stop, the bug is in lexer.rs, not parser.rs.", { interrupt = true })
+```
+
+---
+
+### `Session:click_view()` {#Session-click_view}
+
+```lua
+Session:click_view({row})
+```
+
+Pass a click on the live card to the running `:prompt()` that draws it.
+Call it from the `view` buffer's `"click"` handler with the event's `row`
+as is: 1 is the card's first line, and 0 (the tool row's header) opens
+nothing. A click on the top row, the one that counts turns and calls,
+lists every step the card kept, and a click on a step opens its details:
+the newest lines of a call's output, or the newest lines of a thought or a
+text. Opening a step closes the one open before, and a click on an open
+step or its details closes it. The card repaints at once. With no prompt
+running the click does nothing, since a finished run left its card
+collapsed.
+
+**Parameters:**
+
+- `{row}` (`integer`) Row of the click, `ev.row` of the buffer's click event.
+
+**Example:**
+
+```lua
+local view = maki.ui.buf({ scratch = true })
+view:on("click", function(ev)
+  sess:click_view(ev.row)
+end)
+local r, err = sess:prompt("Find the auth middleware", { view = view })
 ```
 
 ---
@@ -9718,7 +9772,8 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 -- one of the error constants above. The third result is true when the
 -- replaced span was matched by `context_aware`, the only fallback that
 -- forgives differing lines, so callers can warn about an edit made
--- against a file the model no longer saw correctly.
+-- against a file the model no longer saw correctly. The fourth is how many
+-- spans it replaced.
 function M.replace(content, old_string, new_string, replace_all)
 ```
 
@@ -10111,8 +10166,9 @@ function ToolView.line_nr_fmt(max_line_nr: number): string
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap. Lines are stored already cut,
--- so a run of huge lines costs no more than short ones while kept for expansion.
+-- max_line_bytes (optional) per-line byte cap, footer (optional) lines shown
+-- last, folded or not. Lines are stored already cut, so a run of huge lines
+-- costs no more than short ones while kept for expansion.
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.

@@ -47,7 +47,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::spawn_blocking;
 use tracing::info;
 
-use crate::api::card::{Card, Ending, Painter, SessionActivity, View, owed_paints};
+use crate::api::card::{Card, Painter, SessionActivity, View, owed_paints};
 use crate::api::model::stale_tier_err;
 use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
@@ -1305,7 +1305,7 @@ async fn session(
         Arc::clone(&subagent_info),
         done_tx,
         agent_ctx.live_sink.clone(),
-        Some(feed_tx),
+        Some(feed_tx.clone()),
     ));
 
     // The control owns the session's token and the map only a handle: the run
@@ -1466,6 +1466,7 @@ async fn session(
             card: None,
         })),
         cancellation,
+        clicks: feed_tx,
     })?;
     Ok((Some(sess), None))
 }
@@ -1896,6 +1897,9 @@ struct LuaSession {
     /// Kept outside the lock, which a running prompt holds for the whole run,
     /// so `send` and `close` still reach the session.
     cancellation: Arc<SessionCancellation>,
+    /// The card is the running prompt's, so a click reaches it through the
+    /// feed the prompt reads.
+    clicks: UnboundedSender<SessionActivity>,
 }
 
 struct SessionCancellation {
@@ -2010,7 +2014,10 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// The returned table has fields: `text` (string), `duration_ms` (integer),
 /// `input_tokens` (integer), `output_tokens` (integer). `text` is an empty
 /// string when the subagent produced no text block (e.g. it only called
-/// tools).
+/// tools). With `view` it also has `card`: what the card counted, as
+/// `{ turns, calls, failed }` (integers, `failed` the calls that failed).
+/// The counts cover every prompt drawn into that buffer, so after a nudge
+/// prompt on the same `view` they include the runs before it.
 ///
 /// A tool call the user moves to the background (Ctrl+B in the session's tab)
 /// keeps the prompt waiting. When the call finishes, the subagent gets its
@@ -2019,25 +2026,42 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 ///
 /// With `view`, maki draws a live card of the run into that buffer, in the
 /// same marks as the chat's own tool rows. It shows the newest steps of the
-/// run in the order they happened: each tool call, and the first line of each
-/// text the model wrote, cut with an ellipsis when it is too long. A call shows
-/// once it starts, not while the model still writes its input. Before the
+/// run in the order they happened, oldest on top:
+///
+/// - A tool call, with its result on the right of the row: the tool's
+///   annotation (a diff stat in color), `failed` or `cancelled`. The call
+///   shows the tool's `card_header` field when the tool declares one, else
+///   the header of its chat row. It shows once it starts, not while the
+///   model still writes its input.
+/// - `∴` and the newest sentence of what the model thought, its conclusion
+///   once it is done.
+/// - `›` and the first line of a text the model wrote, with how many lines
+///   it has.
+///
+/// Thoughts and texts type out like the chat's. Each line is cut with an
+/// ellipsis to 72 columns, so it fits one row even inside a batch. Before the
 /// first step the card shows `thinking`, and a retry shows under the steps
 /// while it lasts. A call or a wait that runs 10 seconds or more shows how
-/// long it has run. Each line is cut to 72 columns, so it fits one row even
-/// inside a batch. Show the card on the tool call's row with
-/// `ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
-/// so the row stays empty until the card has something to show. Pass the same
-/// buffer to the next prompt to keep its steps. Every run leaves its last
-/// frame in the buffer, a failed or cancelled one with its unfinished calls
-/// marked cancelled. So return the answer as the tool reply's `body`: it
-/// takes the row over from the card in one step.
+/// long it has run. Once the run has as many steps as `lines`, or it failed,
+/// a top row counts its turns and calls, the failed calls, and the steps
+/// above the window. The card keeps its last 24 steps. Forward the buffer's
+/// clicks with `sess:click_view(ev.row)` to let the user open a step or list
+/// them all.
+///
+/// Show the card on the tool call's row with `ctx:live_buf()`. Make the
+/// buffer with `maki.ui.buf({ scratch = true })`, so the row stays empty until
+/// the card has something to show. Pass the same buffer to the next prompt to
+/// keep its steps. Every run leaves its last frame in the buffer, closed up,
+/// a failed or cancelled one with its unfinished calls marked cancelled. So
+/// return the answer as the tool reply's `body`: it takes the row over from
+/// the card in one step.
 ///
 /// @param message string User message to send.
 /// @param opts table? Optional fields:
 ///   `view` (Buf?) - buffer from `maki.ui.buf` to draw the live card into.
-///   `lines` (integer?) - lines the card shows, shared by the steps and the
-///     line for a wait. Clamped to 1 to 12. Default: 3.
+///   `lines` (integer?) - steps the card shows, shared with the line for a
+///     wait. The top row and an open step's details come on top. Clamped to 1
+///     to 12. Default: 3.
 /// @return (table?, string?) Result table on success, or `(nil, err)` on
 /// failure. A run cut short after streaming some text hands you both: the
 /// error and a `{ text = <what it streamed> }` table. `"cancelled"` means the
@@ -2169,7 +2193,7 @@ async fn prompt(
     if turns.is_ok() && s.dones.caught_up().await.is_none() {
         tracing::warn!(name = %s.name, "subagent event relay stopped, live usage may lag");
     }
-    painter.finish(turns.as_ref().err().map(Ending::from));
+    let card = painter.finish(turns.is_ok());
     // Only this call's messages count: older turns may hold stale preamble
     // text.
     let mut replies = messages_since(&s.history, history_len)
@@ -2212,6 +2236,7 @@ async fn prompt(
     tbl.set("duration_ms", control.opened().elapsed().as_millis() as u64)?;
     tbl.set("input_tokens", usage.total_input())?;
     tbl.set("output_tokens", usage.output)?;
+    tbl.set("card", card)?;
     Ok((Some(tbl), None))
 }
 
@@ -2319,6 +2344,33 @@ async fn close(
     Ok(())
 }
 
+/// Pass a click on the live card to the running `:prompt()` that draws it.
+/// Call it from the `view` buffer's `"click"` handler with the event's `row`
+/// as is: 1 is the card's first line, and 0 (the tool row's header) opens
+/// nothing. A click on the top row, the one that counts turns and calls,
+/// lists every step the card kept, and a click on a step opens its details:
+/// the newest lines of a call's output, or the newest lines of a thought or a
+/// text. Opening a step closes the one open before, and a click on an open
+/// step or its details closes it. The card repaints at once. With no prompt
+/// running the click does nothing, since a finished run left its card
+/// collapsed.
+///
+/// @param row integer Row of the click, `ev.row` of the buffer's click event.
+/// @return
+/// @example
+/// local view = maki.ui.buf({ scratch = true })
+/// view:on("click", function(ev)
+///   sess:click_view(ev.row)
+/// end)
+/// local r, err = sess:prompt("Find the auth middleware", { view = view })
+#[lua_fn]
+fn click_view(_lua: &Lua, this: &LuaSession, row: usize) -> LuaResult<()> {
+    if this.inner.try_lock().is_err() {
+        let _ = this.clicks.send(SessionActivity::Click(row));
+    }
+    Ok(())
+}
+
 /// The task id of this session. A session opened by chat session id goes by
 /// this id in `maki.task.list()` and the `"TaskStopped"` event, so a plugin
 /// can tell which of those are its own.
@@ -2340,7 +2392,7 @@ lua_class! {
     /// Always call `:close()` when you are done, on error paths too. The
     /// garbage collector is a fallback that may never run while the VM sits
     /// idle, so a session you only drop can stay open for the rest of the run.
-    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, checkpoint, close, id]
+    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, click_view, checkpoint, close, id]
 }
 
 /// Weak Lua ref avoids a reference cycle when the session is stored in userdata.
@@ -2385,7 +2437,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::api::card::{RUNNING_MARK, STYLE_TOOL, TEXT_MARK};
+    use crate::api::card::{DETAIL_GUTTER, OutputTail, STATS_MARK, STYLE_TOOL, TEXT_MARK};
     use crate::api::task::create_task_table;
     use crate::background::{NO_RUNNING_SUBAGENT, NONE_RUNNING};
     use crate::runtime::{TaskCell, TaskScope};
@@ -3558,6 +3610,7 @@ mod tests {
                 input: None,
                 raw_input: None,
                 output: None,
+                card_header: None,
             }))),
             own(AgentEvent::ToolOutput {
                 id: CALL_ID.into(),
@@ -3629,10 +3682,17 @@ mod tests {
                         text: CALL_SUMMARY.into(),
                         style: SpanStyle::Named(STYLE_TOOL.into()),
                     }],
+                    pinned: false,
+                },
+                SessionActivity::ToolOutput {
+                    id: CALL_ID.into(),
+                    tail: OutputTail::of(TOOL_OUTPUT),
                 },
                 SessionActivity::ToolDone {
                     id: CALL_ID.into(),
                     ok: true,
+                    annotation: ToolOutput::Plain(TOOL_OUTPUT.into()).annotation(),
+                    tail: OutputTail::of(TOOL_OUTPUT),
                 },
                 SessionActivity::TurnDone,
             ]
@@ -3667,19 +3727,18 @@ mod tests {
         lua: &Lua,
         sess: &AnyUserData,
         buf: &Arc<SharedBuf>,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<Table>, Option<String>) {
         let opts = lua.create_table().unwrap();
         opts.set("view", BufHandle::foreign(Arc::clone(buf)))
             .unwrap();
-        let (tbl, error) = prompt(
+        prompt(
             lua.clone(),
             sess.borrow().unwrap(),
             SESSION_PROMPT.into(),
             Some(opts),
         )
         .await
-        .unwrap();
-        (tbl.map(|tbl| tbl.get("text").unwrap()), error)
+        .unwrap()
     }
 
     /// Streams one line per turn, then waits for the reply the test sends, so a
@@ -3732,11 +3791,11 @@ mod tests {
     }
 
     fn card_text(turn: usize) -> String {
-        format!("{RUNNING_MARK}{}", streamed_line(turn).trim_end())
+        format!("{TEXT_MARK}{}", streamed_line(turn).trim_end())
     }
 
-    fn written_text(turn: usize) -> String {
-        format!("{TEXT_MARK}{}", streamed_line(turn).trim_end())
+    fn detail_text(turn: usize) -> String {
+        format!("{DETAIL_GUTTER}{}", streamed_line(turn).trim_end())
     }
 
     fn hanging_provider(
@@ -3760,19 +3819,25 @@ mod tests {
         let sess = native_session(&lua, &ctx).await;
         let buf = Arc::new(SharedBuf::new());
 
-        let ((text, error), ()) = futures::future::join(prompt_card(&lua, &sess, &buf), async {
+        let ((tbl, error), ()) = futures::future::join(prompt_card(&lua, &sess, &buf), async {
             assert_eq!(streamed.recv().await, Some(1));
             shown_until(&buf, |lines| lines == [card_text(1)]).await;
+            click_view(&lua, &sess.borrow::<LuaSession>().unwrap(), 1).unwrap();
+            shown_until(&buf, |lines| lines == [card_text(1), detail_text(1)]).await;
             replies.send(FIRST_REPLY).unwrap();
         })
         .await;
 
         assert_eq!(error, None);
-        assert_eq!(text.as_deref(), Some(FIRST_REPLY));
+        let tbl = tbl.unwrap();
+        assert_eq!(tbl.get::<String>("text").unwrap(), FIRST_REPLY);
+        let counted: Table = tbl.get("card").unwrap();
+        let counts = ["turns", "calls", "failed"].map(|key| counted.get::<usize>(key).unwrap());
+        assert_eq!(counts, [1, 0, 0], "what the card counted comes back");
         assert_eq!(
             shown(&buf),
-            [written_text(1)],
-            "the card stays until the reply's body takes the row"
+            [card_text(1)],
+            "the card stays, closed up, until the reply's body takes the row"
         );
         assert_eq!(buf.take().head, 0, "a finished card holds no head");
     }
@@ -3800,16 +3865,15 @@ mod tests {
             )
             .await;
 
-            let mut live = written.clone();
-            live.push(card_text(turn));
-            assert_eq!(shown(&buf), live, "a drop paints nothing itself");
+            written.push(card_text(turn));
+            assert_eq!(shown(&buf), written, "a drop paints nothing itself");
             owed_paints(&lua).paint();
-            written.push(written_text(turn));
-            assert_eq!(
-                shown(&buf),
-                written,
-                "an ending keeps the text without its spinner"
+            let left = shown(&buf);
+            assert!(
+                left[0].starts_with(STATS_MARK),
+                "a cut run counts how far it got: {left:?}"
             );
+            assert_eq!(left[1..], written);
         }
     }
 

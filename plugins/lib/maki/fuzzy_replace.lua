@@ -518,7 +518,8 @@ end
 -- one of the error constants above. The third result is true when the
 -- replaced span was matched by `context_aware`, the only fallback that
 -- forgives differing lines, so callers can warn about an edit made
--- against a file the model no longer saw correctly.
+-- against a file the model no longer saw correctly. The fourth is how many
+-- spans it replaced.
 function M.replace(content, old_string, new_string, replace_all)
   if old_string == "" then
     return nil, M.EMPTY_OLD_STRING
@@ -536,7 +537,7 @@ function M.replace(content, old_string, new_string, replace_all)
           if all_start_a_line(content, at) then
             text = reindent(matched, find, replacement)
           end
-          return splice(content, at, #matched, text)
+          return splice(content, at, #matched, text), #at
         end
       end
     end
@@ -544,24 +545,24 @@ function M.replace(content, old_string, new_string, replace_all)
   end
 
   for _, r in ipairs(REPLACERS) do
-    local res = try_match(r(content, old_string), old_string, new_string)
+    local res, count = try_match(r(content, old_string), old_string, new_string)
     if res then
-      return res, nil, false
+      return res, nil, false, count
     end
   end
 
   local unescaped = unescape(old_string)
   if unescaped ~= old_string then
-    local res = try_match(escape_normalized(content, unescaped), unescaped, unescape(new_string))
+    local res, count = try_match(escape_normalized(content, unescaped), unescaped, unescape(new_string))
     if res then
-      return res, nil, false
+      return res, nil, false, count
     end
   end
 
   for _, r in ipairs(LATE_REPLACERS) do
-    local res = try_match(r(content, old_string), old_string, new_string)
+    local res, count = try_match(r(content, old_string), old_string, new_string)
     if res then
-      return res, nil, r == context_aware
+      return res, nil, r == context_aware, count
     end
   end
 

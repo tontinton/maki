@@ -123,6 +123,7 @@ impl App {
                     id,
                     tool: "bash".into(),
                     summary: command.clone(),
+                    card_header: None,
                     annotation: None,
                     input: Some(ToolInput::Code {
                         language: "bash".into(),

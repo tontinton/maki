@@ -6,15 +6,17 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::iter;
 use std::mem;
+use std::ops::Range;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::{
-    AgentEvent, BufferSnapshot, CutShort, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle,
-    ToolStartEvent,
+    AgentEvent, BufferSnapshot, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, ToolStartEvent,
+    reveal_style,
 };
 use maki_providers::format_elapsed;
-use mlua::{Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{IntoLua, Lua, Result as LuaResult, Table, Value as LuaValue};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Duration, Instant, sleep_until};
@@ -27,42 +29,63 @@ use crate::api::util::convert::TableExt;
 const MIN_LINES: usize = 1;
 pub(crate) const DEFAULT_LINES: usize = 3;
 const MAX_LINES: usize = 12;
+/// Entries the card keeps for "all steps". Its counters go on past them.
+const HISTORY: usize = 24;
 const VIEW_OPT: &str = "view";
 const LINES_OPT: &str = "lines";
 const VIEW_TYPE_ERR: &str = "view must be a maki.ui.buf";
-/// Every repaint wakes the buffer's Lua watchers, so the card paints at most
-/// once this often. It matches how often the UI flushes shell output
-/// (`STREAM_FLUSH_INTERVAL` in maki-ui's `app/shell.rs`). maki-lua does not
-/// depend on maki-ui, so the two can't share one constant.
+/// Every repaint wakes the buffer's Lua watchers. As often as maki-ui flushes
+/// shell output (`STREAM_FLUSH_INTERVAL` in its `app/shell.rs`).
 const REFRESH: Duration = Duration::from_millis(100);
-/// Batch indents a child's card by 4 columns, so at this width each line
-/// still fits one row of an 80-column terminal.
+/// Batch indents a child's card by 4 columns, so each row still fits an
+/// 80-column terminal.
 const LINE_COLS: usize = 72;
-/// How much of a streamed line the card keeps: a row's worth even of 4-byte
-/// characters.
+/// A row's worth of a streamed line, even of 4-byte characters.
 const TEXT_CLIP_BYTES: usize = LINE_COLS * char::MAX_LEN_UTF8;
-/// A step quicker than this needs no timer to say it is slow.
+const TAIL_BYTES: usize = 4096;
+const OUTPUT_LINES: usize = 6;
+const PROSE_ROWS: usize = 8;
+/// A text's row key, then one per wrapped row of its tail, which wraps to at
+/// most one row per byte and one more.
+const PROSE_KEYS: u64 = TAIL_BYTES as u64 + 2;
 const TIMER_FROM_SECS: u64 = 10;
+const SLOT_GAP: usize = 2;
 
-/// The marks of the chat's tool rows and of batch's children. The UI animates
-/// a spinner-styled span, so a running row leads with a spinner.
-pub(crate) const RUNNING_MARK: &str = "· ";
+/// The chat's marks. The UI animates the spinner-styled running one.
+const RUNNING_MARK: &str = "· ";
 pub const FINISHED_MARK: &str = "● ";
-/// Text the model wrote carries no mark once written, as in the chat, but
-/// keeps the column so it lines up with the calls.
-pub(crate) const TEXT_MARK: &str = "  ";
-/// A tool row's prefix is its name and this, as in the chat (`bash> `).
+const THOUGHT_MARK: &str = "∴ ";
+pub(crate) const TEXT_MARK: &str = "› ";
 const TOOL_PROMPT: &str = ">";
 const HEADER_GAP: &str = " ";
 const TIMER_GAP: &str = "  ";
-/// A word, not a tool prompt, since thinking calls no tool.
 const THINKING: &str = "thinking";
-/// Worded like the status bar's retry banner, without its countdown.
 const RETRYING: &str = " · retrying (#";
 const RETRY_END: &str = ")";
 const ELLIPSIS: &str = "…";
-const MARKDOWN_MARKERS: [char; 4] = ['#', '>', '-', '*'];
+const MARKDOWN_MARKERS: [char; 6] = ['#', '>', '-', '*', '_', '`'];
 const LIST_NUMBER_ENDS: [char; 2] = ['.', ')'];
+const EMPHASIS_MARKS: [char; 2] = ['*', '_'];
+const CODE_MARK: char = '`';
+/// Followed by a space they end a sentence, as a newline does.
+const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
+const SPACE: char = ' ';
+pub(crate) const STATS_MARK: &str = "⋯ ";
+const ALL_STEPS: &str = "▾ all steps";
+const STAT_SEP: &str = " · ";
+const EARLIER: &str = " earlier";
+const TURN_WORDS: [&str; 2] = ["turn", "turns"];
+const CALL_WORDS: [&str; 2] = ["call", "calls"];
+const LINE_WORDS: [&str; 2] = ["line", "lines"];
+const EARLIER_LINE_WORDS: [&str; 2] = ["earlier line", "earlier lines"];
+const FAILED: &str = "failed";
+const CANCELLED: &str = "cancelled";
+const GAP_MARK: &str = "┄ ";
+const GAP_END: &str = " more ┄";
+const EVICTED_END: &str = " earlier · /tasks";
+pub(crate) const DETAIL_GUTTER: &str = "  │ ";
+const DIFF_ADDED: char = '+';
+const DIFF_REMOVED: char = '-';
 pub(crate) const STYLE_TOOL: &str = "tool";
 const STYLE_DIM: &str = "dim";
 const STYLE_SPINNER: &str = "spinner";
@@ -72,15 +95,20 @@ const STYLE_SUCCESS: &str = "tool_success";
 const STYLE_ERROR: &str = "tool_error";
 const STYLE_CANCELLED: &str = "tool_cancelled";
 const STYLE_ERROR_TEXT: &str = "error";
+const STYLE_ANNOTATION: &str = "tool_annotation";
+const STYLE_SUCCESS_DIM: &str = "tool_success_dim";
+const STYLE_ERROR_DIM: &str = "tool_error_dim";
 
-/// What a session did that its card shows. A call comes with the header its
-/// tool drew and never with its input, so a call that writes a big file does
-/// not copy that file into the feed.
+/// One counter for the whole process, so two cards merged into one batch
+/// board never share a reveal key.
+static REVEAL_KEYS: AtomicU64 = AtomicU64::new(0);
+
+/// What a session did that its card shows. A call never brings its input or
+/// its whole output, so a call that writes a big file does not copy it here.
 #[derive(Debug, PartialEq)]
 pub(crate) enum SessionActivity {
     Text(String),
-    Thinking,
-    /// A note the model wrote between calls.
+    Thinking(String),
     Note(String),
     Retry {
         attempt: u32,
@@ -90,23 +118,33 @@ pub(crate) enum SessionActivity {
         id: String,
         tool: Arc<str>,
         header: Vec<SnapshotSpan>,
+        /// The tool named what its card shows, so a redrawn header leaves it.
+        pinned: bool,
     },
     ToolHeader {
         id: String,
         header: Vec<SnapshotSpan>,
     },
+    ToolOutput {
+        id: String,
+        tail: OutputTail,
+    },
     ToolDone {
         id: String,
         ok: bool,
+        annotation: Option<String>,
+        tail: OutputTail,
     },
     TurnDone,
+    /// A click on the last frame, counted as `ev.row` is: 1 is its first line.
+    Click(usize),
 }
 
 impl SessionActivity {
     pub(crate) fn of(event: &AgentEvent) -> Option<Self> {
         Some(match event {
             AgentEvent::TextDelta { text } => Self::Text(text.clone()),
-            AgentEvent::ThinkingDelta { .. } => Self::Thinking,
+            AgentEvent::ThinkingDelta { text } => Self::Thinking(text.clone()),
             AgentEvent::ProgressUpdate { text } => Self::Note(text.clone()),
             AgentEvent::Retry {
                 attempt, message, ..
@@ -114,18 +152,42 @@ impl SessionActivity {
                 attempt: *attempt,
                 message: message.lines().next().unwrap_or_default().to_owned(),
             },
-            AgentEvent::ToolStart(start) => Self::ToolStart {
-                id: start.id.clone(),
-                tool: Arc::clone(&start.tool),
-                header: drawn_header(start),
-            },
+            AgentEvent::ToolStart(start) => {
+                let card_header = start
+                    .card_header
+                    .as_deref()
+                    .and_then(|header| header.lines().next())
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty());
+                Self::ToolStart {
+                    id: start.id.clone(),
+                    tool: Arc::clone(&start.tool),
+                    pinned: card_header.is_some(),
+                    header: card_header
+                        .map_or_else(|| drawn_header(start), |line| vec![span(line, STYLE_TOOL)]),
+                }
+            }
             AgentEvent::ToolHeaderSnapshot { id, snapshot, .. } => Self::ToolHeader {
                 id: id.clone(),
                 header: first_line(snapshot)?,
             },
+            AgentEvent::ToolOutput { id, content } => Self::ToolOutput {
+                id: id.clone(),
+                tail: OutputTail::of(content),
+            },
+            // A failed call's output annotation only counts the lines of its
+            // error, which says less than the word `failed`.
             AgentEvent::ToolDone(done) => Self::ToolDone {
                 id: done.id.clone(),
                 ok: !done.is_error,
+                annotation: done.annotation.clone().or_else(|| {
+                    if done.is_error {
+                        None
+                    } else {
+                        done.output.annotation()
+                    }
+                }),
+                tail: OutputTail::of(&done.output.as_display_text()),
             },
             AgentEvent::TurnComplete(_) => Self::TurnDone,
             _ => return None,
@@ -146,20 +208,37 @@ fn drawn_header(start: &ToolStartEvent) -> Vec<SnapshotSpan> {
         })
 }
 
+/// The UI animates every spinner-styled span, so a spinner the tool drew
+/// would keep spinning on the card after its call finished.
 fn first_line(snapshot: &BufferSnapshot) -> Option<Vec<SnapshotSpan>> {
     let line = snapshot.lines.first()?;
+    let held_still = |drawn: &SnapshotSpan| match &drawn.style {
+        SpanStyle::Named(style) if style == STYLE_SPINNER => span(drawn.text.clone(), STYLE_TOOL),
+        _ => drawn.clone(),
+    };
     line.spans
         .iter()
         .any(|span| !span.text.trim().is_empty())
         .then(|| line.spans.iter().map(held_still).collect())
 }
 
-/// The UI animates every spinner-styled span, so a spinner a tool drew in its
-/// header would keep spinning on the card after its call finished.
-fn held_still(drawn: &SnapshotSpan) -> SnapshotSpan {
-    match &drawn.style {
-        SpanStyle::Named(style) if style == STYLE_SPINNER => span(drawn.text.clone(), STYLE_TOOL),
-        _ => drawn.clone(),
+/// The last lines of a call's output, each cut to what a row can show.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct OutputTail {
+    lines: Vec<String>,
+    earlier: usize,
+}
+
+impl OutputTail {
+    pub(crate) fn of(output: &str) -> Self {
+        let output = output.trim_end();
+        let earlier = output.lines().count().saturating_sub(OUTPUT_LINES);
+        let lines = output
+            .lines()
+            .skip(earlier)
+            .map(|line| line[..line.floor_char_boundary(TEXT_CLIP_BYTES)].to_owned())
+            .collect();
+        Self { lines, earlier }
     }
 }
 
@@ -170,9 +249,23 @@ fn span(text: impl Into<String>, style: &str) -> SnapshotSpan {
     }
 }
 
-/// Measured cluster by cluster, the way the UI lays a row out, so measuring
-/// and cutting always agree. A whole-string width can differ, and a cut by
-/// characters can split an emoji from its selector or its joiner.
+fn revealed(text: impl Into<String>, key: u64, style: &str) -> SnapshotSpan {
+    SnapshotSpan {
+        text: text.into(),
+        style: reveal_style(key, style),
+    }
+}
+
+fn reveal_keys(count: u64) -> u64 {
+    REVEAL_KEYS.fetch_add(count, Ordering::Relaxed)
+}
+
+fn counted(count: usize, [one, many]: [&str; 2]) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// Cluster by cluster, as the UI lays a row out, so measuring and cutting
+/// agree and a cut never splits an emoji from its selector or its joiner.
 fn display_cols(text: &str) -> usize {
     text.graphemes(true).map(UnicodeWidthStr::width).sum()
 }
@@ -182,11 +275,22 @@ fn width(spans: &[SnapshotSpan]) -> usize {
 }
 
 /// One row of the card. The head gives way to what trails it, because the
-/// timer and the thinking tail are what tell a stuck step from a busy one.
+/// timer and the retry's attempt are what tell a stuck step from a busy one.
 fn fitted(mut head: Vec<SnapshotSpan>, trailing: Vec<SnapshotSpan>) -> SnapshotLine {
     clip_to(&mut head, LINE_COLS.saturating_sub(width(&trailing)));
     head.extend(trailing);
     SnapshotLine { spans: head }
+}
+
+/// A row with `slot` flush right, so the results of a column of calls line up.
+fn slotted(mut head: Vec<SnapshotSpan>, slot: Vec<SnapshotSpan>) -> SnapshotLine {
+    if !slot.is_empty() {
+        let slot_cols = width(&slot);
+        clip_to(&mut head, LINE_COLS.saturating_sub(slot_cols + SLOT_GAP));
+        let pad = LINE_COLS.saturating_sub(width(&head) + slot_cols);
+        head.push(span(HEADER_GAP.repeat(pad), STYLE_DIM));
+    }
+    fitted(head, slot)
 }
 
 /// Cuts inside the span that crosses `cols` and drops the ones after it, so
@@ -209,8 +313,7 @@ fn clip_to(spans: &mut Vec<SnapshotSpan>, cols: usize) {
         .count();
     spans.truncate(crossing + 1);
     let text = &mut spans[crossing].text;
-    let cut = cut_at(text, room);
-    text.truncate(cut);
+    text.truncate(cut_at(text, room));
     text.push_str(ELLIPSIS);
 }
 
@@ -225,8 +328,26 @@ fn cut_at(text: &str, room: usize) -> usize {
         .map_or(text.len(), |(at, _)| at)
 }
 
-/// What a line says without the markdown that opens it: headings, quotes,
-/// bullets, emphasis and list numbers.
+/// `text` word-wrapped to `cols`. A word wider than a row is cut.
+fn wrap(text: &str, cols: usize) -> Vec<&str> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim_end();
+        while display_cols(rest) > cols {
+            let cut = cut_at(rest, cols);
+            let (row, next) = match rest[..cut].rfind(SPACE) {
+                Some(space) if space > 0 => rest.split_at(space),
+                _ => rest.split_at(cut),
+            };
+            rows.push(row.trim_end());
+            rest = next.trim_start();
+        }
+        rows.push(rest);
+    }
+    rows
+}
+
+/// A line without the markdown that opens it, list numbers included.
 fn strip_markers(line: &str) -> &str {
     let mut rest = line;
     loop {
@@ -244,36 +365,88 @@ fn strip_markers(line: &str) -> &str {
     }
 }
 
-/// The timer of a step that has run long enough to show one.
-fn timer(since: Instant, at: Instant) -> Option<SnapshotSpan> {
-    let secs = at.saturating_duration_since(since).as_secs();
-    (secs >= TIMER_FROM_SECS)
-        .then(|| span(format!("{TIMER_GAP}{}", format_elapsed(secs)), STYLE_DIM))
-}
-
-/// When a step's timer next shows a new second, its first one included.
-fn next_tick(since: Instant, at: Instant) -> Instant {
-    let secs = at.saturating_duration_since(since).as_secs();
-    since + Duration::from_secs(secs.max(TIMER_FROM_SECS - 1) + 1)
-}
-
-/// How a run that did not end well ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Ending {
-    Failed,
-    Cancelled,
-}
-
-impl From<&CutShort> for Ending {
-    fn from(cut: &CutShort) -> Self {
-        match cut {
-            CutShort::Cancelled | CutShort::Ended(_) => Self::Cancelled,
-            CutShort::Failed(_) | CutShort::Dropped => Self::Failed,
+/// `text` without code marks and doubled emphasis marks. A lone emphasis mark
+/// at its end may pair with the next piece, so it waits, and what a growing
+/// text shows only ever grows.
+fn plain(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let marker = c == CODE_MARK
+            || EMPHASIS_MARKS.contains(&c)
+                && (chars.next_if_eq(&c).is_some() || chars.peek().is_none());
+        if !marker {
+            shown.push(c);
         }
     }
+    shown
 }
 
-/// The `view` and `lines` options of `:prompt()`.
+/// The last sentence with words in `text`, and the byte it starts at. Once a
+/// sentence ends the next one is still empty, so this stays on the one that
+/// ended until the next has words.
+fn last_sentence(text: &str) -> Option<(usize, &str)> {
+    let ends = text
+        .char_indices()
+        .filter(|&(at, c)| {
+            c == '\n'
+                || (SENTENCE_ENDS.contains(&c) && text[at + c.len_utf8()..].starts_with(SPACE))
+        })
+        .map(|(at, c)| at + c.len_utf8());
+    let mut start = 0;
+    let mut last = None;
+    for end in ends.chain(iter::once(text.len())) {
+        let sentence = strip_markers(text[start..end].trim_end());
+        if !sentence.is_empty() {
+            last = Some((start, sentence));
+        }
+        start = end;
+    }
+    last
+}
+
+fn timer(since: Instant, at: Instant) -> Option<String> {
+    let secs = at.saturating_duration_since(since).as_secs();
+    (secs >= TIMER_FROM_SECS).then(|| format_elapsed(secs))
+}
+
+/// A call's annotation, with the counts of a diff stat in their colors.
+fn annotated(annotation: &str) -> Vec<SnapshotSpan> {
+    let count = |word: &str| {
+        word.get(1..)
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    annotation
+        .split_inclusive(SPACE)
+        .map(|piece| {
+            let word = piece.trim_end();
+            let style = match word.chars().next() {
+                Some(DIFF_ADDED) if count(word) => STYLE_SUCCESS_DIM,
+                Some(DIFF_REMOVED) if count(word) => STYLE_ERROR_DIM,
+                _ => STYLE_ANNOTATION,
+            };
+            span(piece, style)
+        })
+        .collect()
+}
+
+/// An open entry's rows under a gutter, after a count of those left out.
+fn details(earlier: usize, rows: impl Iterator<Item = SnapshotSpan>) -> Vec<SnapshotLine> {
+    let count = (earlier > 0).then(|| {
+        let text = format!("{ELLIPSIS} {}", counted(earlier, EARLIER_LINE_WORDS));
+        span(text, STYLE_DIM)
+    });
+    count
+        .into_iter()
+        .chain(rows)
+        .map(|content| fitted(vec![span(DETAIL_GUTTER, STYLE_DIM), content], Vec::new()))
+        .collect()
+}
+
+fn note_line(text: String) -> SnapshotLine {
+    fitted(vec![span(text, STYLE_DIM)], Vec::new())
+}
+
 pub(crate) struct View {
     buf: Arc<SharedBuf>,
     lines: usize,
@@ -297,6 +470,26 @@ impl View {
     }
 }
 
+/// What the card counted, past the entries it let go of, over every prompt
+/// that shared it.
+#[derive(Clone, Default)]
+pub(crate) struct Stats {
+    turns: usize,
+    calls: usize,
+    failed: usize,
+}
+
+impl IntoLua for Stats {
+    fn into_lua(self, lua: &Lua) -> LuaResult<LuaValue> {
+        lua.create_table_from([
+            ("turns", self.turns),
+            ("calls", self.calls),
+            ("failed", self.failed),
+        ])?
+        .into_lua(lua)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallState {
     Running,
@@ -309,8 +502,11 @@ struct Call {
     id: String,
     tool: Arc<str>,
     header: Vec<SnapshotSpan>,
+    pinned: bool,
     state: CallState,
     started: Instant,
+    annotation: Option<String>,
+    tail: OutputTail,
 }
 
 impl Call {
@@ -326,122 +522,210 @@ impl Call {
         } else {
             HEADER_GAP
         };
-        let mut head = Vec::with_capacity(self.header.len() + 2);
-        head.push(span(mark, style));
-        head.push(span(
-            format!("{}{TOOL_PROMPT}{gap}", self.tool),
-            STYLE_PREFIX,
-        ));
-        head.extend(self.header.iter().cloned());
-        let trailing = match self.state {
-            CallState::Running => timer(self.started, at).into_iter().collect(),
-            _ => Vec::new(),
-        };
-        fitted(head, trailing)
+        let prefix = span(format!("{}{TOOL_PROMPT}{gap}", self.tool), STYLE_PREFIX);
+        let head = [span(mark, style), prefix]
+            .into_iter()
+            .chain(self.header.iter().cloned())
+            .collect();
+        slotted(head, self.slot(at))
+    }
+
+    fn slot(&self, at: Instant) -> Vec<SnapshotSpan> {
+        match self.state {
+            CallState::Running => timer(self.started, at)
+                .map(|timer| vec![span(timer, STYLE_DIM)])
+                .unwrap_or_default(),
+            CallState::Done => self
+                .annotation
+                .as_deref()
+                .map(annotated)
+                .unwrap_or_default(),
+            CallState::Failed => vec![span(
+                self.annotation.as_deref().unwrap_or(FAILED),
+                STYLE_ERROR_DIM,
+            )],
+            CallState::Cancelled => vec![span(CANCELLED, STYLE_CANCELLED)],
+        }
+    }
+
+    fn details(&self) -> Vec<SnapshotLine> {
+        let lines = self
+            .tail
+            .lines
+            .iter()
+            .map(|line| span(line.as_str(), STYLE_DIM));
+        details(self.tail.earlier, lines)
     }
 }
 
-/// The first line with words in some streamed text, without the markdown that
-/// opens it. Kept only up to [`TEXT_CLIP_BYTES`], so a long line never piles
-/// up in memory.
-#[derive(Default)]
-struct FirstLine {
+/// The newest [`TAIL_BYTES`] of a thought or a text, for its open rows.
+struct Prose {
     text: String,
-    complete: bool,
-    /// Combining marks take bytes but no columns, so a line cut by what the
-    /// card keeps may still fit its row and must say it was cut.
-    cut: bool,
+    /// Bytes cut off the front, so a place in `text` maps to one in the whole.
+    dropped: usize,
+    keys: u64,
 }
 
-impl FirstLine {
-    fn of(text: &str) -> Self {
-        let mut line = Self::default();
-        line.push(text);
-        line
+impl Default for Prose {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            dropped: 0,
+            keys: reveal_keys(PROSE_KEYS),
+        }
+    }
+}
+
+impl Prose {
+    fn push(&mut self, piece: &str) {
+        self.text.push_str(piece);
+        let excess = self.text.len().saturating_sub(TAIL_BYTES);
+        if excess > 0 {
+            let cut = self.text.ceil_char_boundary(excess);
+            self.text.drain(..cut);
+            self.dropped += cut;
+        }
     }
 
-    /// Whether the line the card shows may have changed.
-    fn push(&mut self, piece: &str) -> bool {
-        if self.complete {
-            return false;
+    /// A key per wrapped row, so each row types on as it grows.
+    fn details(&self, style: &str) -> Vec<SnapshotLine> {
+        let rows = wrap(
+            self.text.trim(),
+            LINE_COLS.saturating_sub(display_cols(DETAIL_GUTTER)),
+        );
+        let earlier = rows.len().saturating_sub(PROSE_ROWS);
+        let shown = (earlier..)
+            .zip(&rows[earlier..])
+            .map(|(at, row)| revealed(*row, self.keys + 1 + at as u64, style));
+        details(earlier, shown)
+    }
+}
+
+/// What the model thought, shown by its newest sentence: the one it is on
+/// while it thinks, its conclusion once it is done.
+#[derive(Default)]
+struct Thought {
+    prose: Prose,
+    /// Where the shown sentence starts in the whole thought, and its reveal
+    /// key. A new sentence takes a new key, so each key's text only grows.
+    sentence: Option<(usize, u64)>,
+}
+
+impl Thought {
+    fn push(&mut self, piece: &str) {
+        self.prose.push(piece);
+        let start = last_sentence(&self.prose.text).map(|(at, _)| self.prose.dropped + at);
+        if start != self.sentence.map(|(at, _)| at) {
+            self.sentence = start.map(|at| (at, reveal_keys(1)));
         }
-        let mut lines = piece.split('\n');
-        let mut changed = lines.next().is_some_and(|line| self.keep(line));
-        for line in lines {
-            if !self.text.is_empty() {
-                self.complete = true;
-                break;
+    }
+
+    fn line(&self) -> SnapshotLine {
+        let sentence = last_sentence(&self.prose.text).map_or("", |(_, sentence)| sentence);
+        let key = self.sentence.map_or(0, |(_, key)| key);
+        let head = vec![
+            span(THOUGHT_MARK, STYLE_THINKING),
+            revealed(plain(sentence), key, STYLE_THINKING),
+        ];
+        fitted(head, Vec::new())
+    }
+}
+
+/// Text the model wrote, or a note, shown by its first line with words.
+#[derive(Default)]
+struct Text {
+    prose: Prose,
+    /// The first line with words, without the markdown that opens it, which
+    /// goes as it arrives. Kept only up to [`TEXT_CLIP_BYTES`].
+    first: String,
+    first_done: bool,
+    newlines: usize,
+}
+
+impl Text {
+    fn push(&mut self, piece: &str) {
+        self.prose.push(piece);
+        self.newlines += piece.matches('\n').count();
+        for (at, line) in piece.split('\n').enumerate() {
+            if self.first_done || (at > 0 && !self.first.is_empty()) {
+                self.first_done = true;
+                return;
             }
-            changed |= self.keep(line);
+            let room = TEXT_CLIP_BYTES.saturating_sub(self.first.len());
+            self.first.push_str(&line[..line.ceil_char_boundary(room)]);
+            let markers = self.first.len() - strip_markers(&self.first).len();
+            self.first.replace_range(..markers, "");
         }
-        changed
     }
 
-    /// Markers are dropped as soon as they arrive, so `text` is empty until
-    /// the line has words.
-    fn keep(&mut self, piece: &str) -> bool {
-        let room = TEXT_CLIP_BYTES.saturating_sub(self.text.len());
-        let kept = &piece[..piece.ceil_char_boundary(room)];
-        let newly_cut = kept.len() < piece.len() && !self.cut;
-        self.cut |= newly_cut;
-        self.text.push_str(kept);
-        let markers = self.text.len() - strip_markers(&self.text).len();
-        self.text.replace_range(..markers, "");
-        !kept.is_empty() || newly_cut
+    fn lines(&self) -> usize {
+        self.newlines + usize::from(!self.prose.text.ends_with('\n'))
     }
 
-    fn shown(&self) -> &str {
-        self.text.trim_end()
+    fn line(&self) -> SnapshotLine {
+        let mut head = vec![
+            span(TEXT_MARK, STYLE_PREFIX),
+            revealed(plain(self.first.trim_end()), self.prose.keys, STYLE_TOOL),
+        ];
+        // Combining marks take bytes but no columns, so a line cut by what
+        // the card keeps may still fit its row and must say it was cut.
+        if self.first.len() >= TEXT_CLIP_BYTES {
+            head.push(span(ELLIPSIS, STYLE_TOOL));
+        }
+        let lines = self.lines();
+        let slot = (lines > 1).then(|| span(counted(lines, LINE_WORDS), STYLE_DIM));
+        slotted(head, slot.into_iter().collect())
     }
 }
 
-/// One row of what the subagent did, in the order it did it.
-enum Step {
+enum Entry {
     Call(Call),
-    /// The first line of some text the model wrote, or of a note.
-    Text {
-        line: FirstLine,
-        writing: bool,
-    },
+    Thought(Thought),
+    Text(Text),
 }
 
-impl Step {
-    /// Text shows only once it has words, so markdown that opens it never
-    /// takes a row of its own.
+impl Entry {
+    /// Whether a thought or a text of that kind took the piece.
+    fn take(&mut self, piece: &str, thought: bool) -> bool {
+        match self {
+            Self::Thought(newest) if thought => newest.push(piece),
+            Self::Text(newest) if !thought => newest.push(piece),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Text and thoughts show only once they have words, so markdown that
+    /// opens them never takes a row of its own.
     fn shown(&self) -> bool {
         match self {
             Self::Call(_) => true,
-            Self::Text { line, .. } => !line.shown().is_empty(),
+            Self::Thought(thought) => thought.sentence.is_some(),
+            Self::Text(text) => !text.first.is_empty(),
         }
     }
 
     fn line(&self, at: Instant) -> SnapshotLine {
         match self {
             Self::Call(call) => call.line(at),
-            Self::Text { line, writing } => {
-                let mark = if *writing {
-                    span(RUNNING_MARK, STYLE_SPINNER)
-                } else {
-                    span(TEXT_MARK, STYLE_TOOL)
-                };
-                let mut head = vec![mark, span(line.shown(), STYLE_TOOL)];
-                if line.cut {
-                    head.push(span(ELLIPSIS, STYLE_TOOL));
-                }
-                fitted(head, Vec::new())
-            }
+            Self::Thought(thought) => thought.line(),
+            Self::Text(text) => text.line(),
+        }
+    }
+
+    fn details(&self) -> Vec<SnapshotLine> {
+        match self {
+            Self::Call(call) => call.details(),
+            Self::Thought(thought) => thought.prose.details(STYLE_THINKING),
+            Self::Text(text) => text.prose.details(STYLE_TOOL),
         }
     }
 }
 
-/// What the subagent waits on, under its steps while it lasts.
-enum Waiting {
-    Thinking,
-    Retrying { attempt: u32, message: String },
-}
-
+/// What the subagent waits on, under its steps while it lasts: the model, or
+/// a retry's attempt and reason.
 struct Now {
-    waiting: Waiting,
+    retry: Option<(u32, String)>,
     since: Instant,
 }
 
@@ -451,30 +735,61 @@ impl Now {
     fn line(&self, at: Instant) -> SnapshotLine {
         let mut head = vec![span(RUNNING_MARK, STYLE_SPINNER)];
         let mut trailing = Vec::new();
-        match &self.waiting {
-            Waiting::Thinking => head.push(span(THINKING, STYLE_THINKING)),
-            Waiting::Retrying { attempt, message } => {
+        match &self.retry {
+            None => head.push(span(THINKING, STYLE_THINKING)),
+            Some((attempt, message)) => {
                 head.push(span(message.as_str(), STYLE_ERROR_TEXT));
                 trailing.push(span(format!("{RETRYING}{attempt}{RETRY_END}"), STYLE_DIM));
             }
         }
-        trailing.extend(timer(self.since, at));
+        trailing.extend(
+            timer(self.since, at).map(|timer| span(format!("{TIMER_GAP}{timer}"), STYLE_DIM)),
+        );
         fitted(head, trailing)
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RunState {
+    #[default]
+    Running,
+    Done,
+    CutShort,
+}
+
+/// What a click on a row opens.
+#[derive(Clone, Copy)]
+enum Target {
+    Stats,
+    /// An entry by its place among every entry the card took in.
+    Entry(usize),
+}
+
+type Row = (SnapshotLine, Option<Target>);
+
 /// One card of a session: what it saw, and the buffer it paints.
+#[derive(Default)]
 pub(crate) struct Card {
     buf: Arc<SharedBuf>,
-    /// Rows the card shows: the newest steps, then what the subagent waits on.
+    /// Entries the window shows, shared with the line for a wait.
     lines: usize,
-    steps: VecDeque<Step>,
+    entries: VecDeque<Entry>,
+    /// Entries let go of to keep [`HISTORY`]. An entry's number is this plus
+    /// its place in `entries`.
+    evicted: usize,
+    stats: Stats,
+    run: RunState,
+    /// The newest entry takes the next delta of its kind.
+    streaming: bool,
     now: Option<Now>,
+    open: Option<usize>,
+    all: bool,
+    targets: Vec<Option<Target>>,
     /// The buffer holds this card's frame instead of the plugin's own, so an
     /// ending must paint over it even with nothing left to show.
     painted: bool,
     dirty: bool,
-    next_paint: Instant,
+    last_paint: Option<Instant>,
     owed: OwedPaints,
 }
 
@@ -483,12 +798,8 @@ impl Card {
         Self {
             buf: view.buf,
             lines: view.lines,
-            steps: VecDeque::new(),
-            now: None,
-            painted: false,
-            dirty: false,
-            next_paint: Instant::now(),
             owed,
+            ..Self::default()
         }
     }
 
@@ -505,188 +816,238 @@ impl Card {
         slot.insert(card)
     }
 
-    /// The run waits on the model from its first moment, so the card says so
-    /// at once instead of growing a row when the first token lands.
+    /// The card says it waits on the model at once, instead of growing a row
+    /// when the first token lands. A frame owed by the prompt we replace
+    /// paints first, so it never lands on top of the new run.
     fn start(&mut self) {
-        // Runs before this prompt paints, so a frame owed by the prompt we
-        // replace can never land on top of the new run.
         self.owed.paint();
-        self.wait_on(Waiting::Thinking);
+        self.run = RunState::Running;
+        self.wait_on(None);
     }
 
     fn apply(&mut self, activity: SessionActivity) {
-        if !matches!(activity, SessionActivity::Text(_)) {
-            self.stop_writing();
-        }
+        let streams = matches!(
+            activity,
+            SessionActivity::Text(_) | SessionActivity::Thinking(_)
+        );
         match activity {
-            SessionActivity::Text(piece) => {
-                self.dirty |= self.now.take().is_some();
-                match self.steps.back_mut() {
-                    Some(Step::Text {
-                        line,
-                        writing: true,
-                    }) => self.dirty |= line.push(&piece),
-                    _ => self.push_step(Step::Text {
-                        line: FirstLine::of(&piece),
-                        writing: true,
-                    }),
-                }
-            }
-            SessionActivity::Thinking => {
-                if !matches!(
-                    self.now,
-                    Some(Now {
-                        waiting: Waiting::Thinking,
-                        ..
-                    })
-                ) {
-                    self.wait_on(Waiting::Thinking);
-                }
-            }
+            SessionActivity::Click(row) => return self.click(row),
+            SessionActivity::Text(piece) => self.stream(&piece, false),
+            SessionActivity::Thinking(piece) => self.stream(&piece, true),
             SessionActivity::Note(text) => {
                 self.now = None;
-                self.push_step(Step::Text {
-                    line: FirstLine::of(&text),
-                    writing: false,
-                });
+                self.streaming = false;
+                self.stream(&text, false);
             }
             SessionActivity::Retry { attempt, message } => {
-                self.wait_on(Waiting::Retrying { attempt, message });
+                self.wait_on(Some((attempt, message)));
             }
-            SessionActivity::ToolStart { id, tool, header } => {
+            SessionActivity::ToolStart {
+                id,
+                tool,
+                header,
+                pinned,
+            } => {
                 self.now = None;
-                self.push_step(Step::Call(Call {
+                self.stats.calls += 1;
+                self.push_entry(Entry::Call(Call {
                     id,
                     tool,
                     header,
+                    pinned,
                     state: CallState::Running,
                     started: Instant::now(),
+                    annotation: None,
+                    tail: OutputTail::default(),
                 }));
             }
             SessionActivity::ToolHeader { id, header } => {
-                if let Some(call) = self.call(&id) {
+                if let Some((_, call)) = self.call(&id).filter(|(_, call)| !call.pinned) {
                     call.header = header;
                     self.dirty = true;
                 }
             }
-            SessionActivity::ToolDone { id, ok } => {
-                if let Some(call) = self
-                    .call(&id)
-                    .filter(|call| call.state == CallState::Running)
-                {
+            SessionActivity::ToolOutput { id, tail } => {
+                let open = self.open;
+                if let Some((number, call)) = self.running_call(&id) {
+                    call.tail = tail;
+                    self.dirty |= open == Some(number);
+                }
+            }
+            SessionActivity::ToolDone {
+                id,
+                ok,
+                annotation,
+                tail,
+            } => {
+                if let Some((_, call)) = self.running_call(&id) {
                     call.state = if ok {
                         CallState::Done
                     } else {
                         CallState::Failed
                     };
+                    call.annotation = annotation;
+                    call.tail = tail;
+                    self.stats.failed += usize::from(!ok);
                     self.dirty = true;
                 }
             }
-            SessionActivity::TurnDone => self.dirty |= self.now.take().is_some(),
+            SessionActivity::TurnDone => {
+                self.stats.turns += 1;
+                self.now = None;
+                self.dirty = true;
+            }
         }
+        self.streaming = streams;
     }
 
-    fn push_step(&mut self, step: Step) {
-        if self.steps.len() == MAX_LINES {
-            self.steps.pop_front();
+    /// The model answered, so the retry it waited on is over. A piece repaints
+    /// only when it changed the newest row, or the newest entry is open.
+    fn stream(&mut self, piece: &str, thought: bool) {
+        if self.now.as_ref().is_some_and(|now| now.retry.is_some()) {
+            self.now = None;
+            self.dirty = true;
         }
-        self.steps.push_back(step);
+        let open = self
+            .open
+            .is_some_and(|open| open + 1 == self.evicted + self.entries.len());
+        if self.streaming
+            && let Some(newest) = self.entries.back_mut()
+        {
+            let at = Instant::now();
+            let shown = newest.line(at);
+            if newest.take(piece, thought) {
+                self.dirty |= open || newest.line(at) != shown;
+                return;
+            }
+        }
+        let mut entry = if thought {
+            Entry::Thought(Thought::default())
+        } else {
+            Entry::Text(Text::default())
+        };
+        entry.take(piece, thought);
+        self.push_entry(entry);
+    }
+
+    /// Repaints at once, since the user waits on what the click opens.
+    fn click(&mut self, row: usize) {
+        let Some(target) = row
+            .checked_sub(1)
+            .and_then(|at| self.targets.get(at).copied().flatten())
+        else {
+            return;
+        };
+        match target {
+            Target::Stats => self.all = !self.all,
+            Target::Entry(number) => self.open = (self.open != Some(number)).then_some(number),
+        }
+        self.dirty = true;
+        self.last_paint = None;
+    }
+
+    /// An entry that never got words is over once another comes, so only the
+    /// newest entry can lack a row.
+    fn push_entry(&mut self, entry: Entry) {
+        if self.entries.back().is_some_and(|newest| !newest.shown()) {
+            self.entries.pop_back();
+        }
+        if self.entries.len() == HISTORY {
+            self.entries.pop_front();
+            self.evicted += 1;
+        }
+        self.entries.push_back(entry);
         self.dirty = true;
     }
 
-    fn call(&mut self, id: &str) -> Option<&mut Call> {
-        self.steps.iter_mut().rev().find_map(|step| match step {
-            Step::Call(call) if call.id == id => Some(call),
-            _ => None,
-        })
+    fn call(&mut self, id: &str) -> Option<(usize, &mut Call)> {
+        let evicted = self.evicted;
+        self.entries
+            .iter_mut()
+            .enumerate()
+            .rev()
+            .find_map(|(index, entry)| match entry {
+                Entry::Call(call) if call.id == id => Some((evicted + index, call)),
+                _ => None,
+            })
     }
 
-    /// Text ends when anything else happens, and its spinner goes with it.
-    fn stop_writing(&mut self) {
-        if let Some(Step::Text { writing, .. }) = self.steps.back_mut()
-            && *writing
-        {
-            *writing = false;
-            self.dirty = true;
-        }
+    fn running_call(&mut self, id: &str) -> Option<(usize, &mut Call)> {
+        self.call(id)
+            .filter(|(_, call)| call.state == CallState::Running)
     }
 
-    /// A run that ends early never finishes its calls: the chat marks such
-    /// rows cancelled too.
-    fn cut_running_calls(&mut self) {
-        for step in &mut self.steps {
-            if let Step::Call(call) = step
-                && call.state == CallState::Running
-            {
-                call.state = CallState::Cancelled;
-            }
-        }
-    }
-
-    fn wait_on(&mut self, waiting: Waiting) {
+    fn wait_on(&mut self, retry: Option<(u32, String)>) {
         self.now = Some(Now {
-            waiting,
+            retry,
             since: Instant::now(),
         });
         self.dirty = true;
     }
 
-    /// A change paints at once, unless the last frame was less than
-    /// [`REFRESH`] ago. Then it waits out the rest, and whatever else changes
-    /// meanwhile lands in the same frame. A timer on the card also paints each
-    /// new second it shows.
+    /// A change paints at once, or [`REFRESH`] after the last frame, which
+    /// gathers what else changes meanwhile. A timer paints each new second.
     fn due(&self) -> Option<Instant> {
         let at = Instant::now();
-        let ticks = self.timed_steps().map(|since| next_tick(since, at));
-        self.dirty
-            .then_some(self.next_paint)
-            .into_iter()
-            .chain(ticks)
-            .min()
+        let ticks = self.timed().map(|since| {
+            let secs = at.saturating_duration_since(since).as_secs();
+            since + Duration::from_secs(secs.max(TIMER_FROM_SECS - 1) + 1)
+        });
+        let paint = self.last_paint.map_or(at, |painted| painted + REFRESH);
+        self.dirty.then_some(paint).into_iter().chain(ticks).min()
     }
 
     fn paint(&mut self) {
         self.dirty = false;
-        self.next_paint = Instant::now() + REFRESH;
+        self.last_paint = Some(Instant::now());
         if !self.quiet() {
             self.painted = true;
             self.frame().paint();
         }
     }
 
-    /// Every run leaves its card on the row, to show what the subagent did. A
-    /// good run's reply then swaps its `body` in for the card in one step,
-    /// where emptying the card first would flash an empty row. A good run
-    /// repaints even with nothing new, so a moved row lets go of its head.
-    fn finish(&mut self, ending: Option<Ending>) {
-        match ending {
-            Some(_) => {
-                if let Some(frame) = self.end() {
-                    frame.paint();
-                }
-            }
-            None => {
-                self.stop_writing();
-                self.dirty = false;
-                if !self.quiet() {
-                    self.frame().hand_back();
-                }
-            }
+    /// Every run leaves its card on the row for the reply's `body` to replace
+    /// in one step, where emptying it first would flash an empty row. A good
+    /// run lets go of the head, since a moved row's answer comes as a notice.
+    fn finish(&mut self, ok: bool) {
+        if let Some(Frame { buf, lines }) = self.end(ok) {
+            let head = if ok { 0 } else { lines.len() };
+            buf.set_lines_with_head(lines, head);
         }
     }
 
     /// Called from a `Drop`, which may run inside a GC sweep. See
     /// [`OwedPaints`] for why the frame must wait.
     fn abandon(&mut self) {
-        if let Some(frame) = self.end() {
+        if let Some(frame) = self.end(false) {
             self.owed.owe(frame);
         }
     }
 
-    fn end(&mut self) -> Option<Frame> {
+    /// The frame a run leaves behind is collapsed, so a failed run's body and
+    /// the next prompt start from the plain card. A run cut short never
+    /// finishes its calls, and the chat marks such rows cancelled too. The
+    /// turn it was cut in counts, though it never completed.
+    fn end(&mut self, ok: bool) -> Option<Frame> {
+        if !ok {
+            for entry in &mut self.entries {
+                if let Entry::Call(call) = entry
+                    && call.state == CallState::Running
+                {
+                    call.state = CallState::Cancelled;
+                }
+            }
+            self.stats.turns += 1;
+        }
+        self.run = if ok {
+            RunState::Done
+        } else {
+            RunState::CutShort
+        };
         self.now = None;
-        self.stop_writing();
-        self.cut_running_calls();
+        self.streaming = false;
+        self.open = None;
+        self.all = false;
         self.dirty = false;
         // A card that never showed anything leaves the buffer to the plugin,
         // whose own frame says more than an empty card would.
@@ -694,44 +1055,116 @@ impl Card {
     }
 
     fn quiet(&self) -> bool {
-        !self.painted && self.shown_steps().next().is_none() && self.shown_now().is_none()
+        !self.painted && self.kept() == 0 && self.shown_now().is_none()
     }
 
-    /// Thinking shows only before the first step: after one, the newest
-    /// step says what the subagent works on. A retry always shows.
+    /// Entries with a row: all but a newest one without words.
+    fn kept(&self) -> usize {
+        let wordless = self.entries.back().is_some_and(|newest| !newest.shown());
+        self.entries.len() - usize::from(wordless)
+    }
+
+    /// Thinking shows only before the first entry: after one, the newest
+    /// entry says what the subagent works on. A retry always shows.
     fn shown_now(&self) -> Option<&Now> {
-        self.now.as_ref().filter(|now| match now.waiting {
-            Waiting::Thinking => !self.steps.iter().any(Step::shown),
-            Waiting::Retrying { .. } => true,
-        })
+        self.now
+            .as_ref()
+            .filter(|now| now.retry.is_some() || self.kept() == 0)
     }
 
-    fn shown_steps(&self) -> impl Iterator<Item = &Step> + '_ {
+    /// The entries shown, by place in `entries`: all kept ones, or the newest
+    /// under the open entry when it slid out of them.
+    fn window(&self) -> (Option<usize>, Range<usize>) {
+        let kept = self.kept();
+        if self.all {
+            return (None, 0..kept);
+        }
         let room = self
             .lines
             .saturating_sub(usize::from(self.shown_now().is_some()));
-        let shown = self.steps.iter().filter(|step| step.shown());
-        let hidden = shown.clone().count().saturating_sub(room);
-        shown.skip(hidden)
+        let first = kept.saturating_sub(room);
+        let pinned = self
+            .open
+            .and_then(|open| open.checked_sub(self.evicted))
+            .filter(|&index| index < first);
+        (pinned, first..kept)
     }
 
-    /// When each shown step that may need a timer began.
-    fn timed_steps(&self) -> impl Iterator<Item = Instant> + '_ {
-        self.shown_steps()
-            .filter_map(|step| match step {
-                Step::Call(call) if call.state == CallState::Running => Some(call.started),
+    fn timed(&self) -> impl Iterator<Item = Instant> + '_ {
+        let (pinned, window) = self.window();
+        pinned
+            .into_iter()
+            .chain(window)
+            .filter_map(move |index| match &self.entries[index] {
+                Entry::Call(call) if call.state == CallState::Running => Some(call.started),
                 _ => None,
             })
             .chain(self.shown_now().map(|now| now.since))
     }
 
-    fn frame(&self) -> Frame {
+    /// The stats row shows once the window is full, so a short run reads as
+    /// just its steps.
+    fn layout(&self) -> Vec<Row> {
         let at = Instant::now();
-        let lines = self
-            .shown_steps()
-            .map(|step| step.line(at))
-            .chain(self.shown_now().map(|now| now.line(at)))
-            .collect();
+        let mut rows = Vec::new();
+        let (pinned, window) = self.window();
+        let total = self.evicted + self.kept();
+        if self.all || total >= self.lines || self.run == RunState::CutShort {
+            rows.push((self.stats_line(total - window.len()), Some(Target::Stats)));
+        }
+        if self.all && self.evicted > 0 {
+            let evicted = format!("{GAP_MARK}{}{EVICTED_END}", self.evicted);
+            rows.push((note_line(evicted), None));
+        }
+        if let Some(open) = pinned {
+            self.entry_rows(open, at, &mut rows);
+            let between = window.start - open - 1;
+            if between > 0 {
+                rows.push((note_line(format!("{GAP_MARK}{between}{GAP_END}")), None));
+            }
+        }
+        for index in window {
+            self.entry_rows(index, at, &mut rows);
+        }
+        rows.extend(self.shown_now().map(|now| (now.line(at), None)));
+        rows
+    }
+
+    fn entry_rows(&self, index: usize, at: Instant, rows: &mut Vec<Row>) {
+        let number = self.evicted + index;
+        let target = Some(Target::Entry(number));
+        let entry = &self.entries[index];
+        rows.push((entry.line(at), target));
+        if self.open == Some(number) {
+            rows.extend(entry.details().into_iter().map(|line| (line, target)));
+        }
+    }
+
+    fn stats_line(&self, earlier: usize) -> SnapshotLine {
+        let lead = if self.all {
+            format!("{ALL_STEPS}{STAT_SEP}")
+        } else if earlier > 0 {
+            format!("{STATS_MARK}{earlier}{EARLIER}{STAT_SEP}")
+        } else {
+            STATS_MARK.to_owned()
+        };
+        let stats = &self.stats;
+        let turns = match self.run {
+            RunState::Running => format!("{} {}", TURN_WORDS[0], stats.turns + 1),
+            RunState::Done | RunState::CutShort => counted(stats.turns, TURN_WORDS),
+        };
+        let calls = counted(stats.calls, CALL_WORDS);
+        let mut spans = vec![span(format!("{lead}{turns}{STAT_SEP}{calls}"), STYLE_DIM)];
+        if stats.failed > 0 {
+            spans.push(span(STAT_SEP, STYLE_DIM));
+            spans.push(span(format!("{} {FAILED}", stats.failed), STYLE_ERROR_DIM));
+        }
+        fitted(spans, Vec::new())
+    }
+
+    fn frame(&mut self) -> Frame {
+        let (lines, targets) = self.layout().into_iter().unzip();
+        self.targets = targets;
         Frame {
             buf: Arc::clone(&self.buf),
             lines,
@@ -750,12 +1183,6 @@ impl Frame {
     fn paint(self) {
         let head = self.lines.len();
         self.buf.set_lines_with_head(self.lines, head);
-    }
-
-    /// A moved row keeps no head of a finished card, since the answer reaches
-    /// the chat as a notice.
-    fn hand_back(self) {
-        self.buf.set_lines_with_head(self.lines, 0);
     }
 }
 
@@ -786,7 +1213,6 @@ impl OwedPaints {
         self.0.wake.notify_one();
     }
 
-    /// Only from the Lua thread, outside any GC sweep.
     pub(crate) fn paint(&self) {
         let frames = mem::take(&mut *self.frames());
         for frame in frames {
@@ -855,12 +1281,12 @@ impl<'a> Painter<'a> {
     }
 
     /// Takes in what the relay queued after the race, then paints how the run
-    /// ended.
-    pub(crate) fn finish(mut self, ending: Option<Ending>) {
+    /// ended. Gives back what the card counted.
+    pub(crate) fn finish(mut self, ok: bool) -> Option<Stats> {
         take_in(&mut self.card, waiting(self.feed));
-        if let Some(card) = self.card.take() {
-            card.finish(ending);
-        }
+        let card = self.card.take()?;
+        card.finish(ok);
+        Some(card.stats.clone())
     }
 }
 
@@ -870,7 +1296,6 @@ fn waiting(
     iter::from_fn(|| feed.try_recv().ok())
 }
 
-/// Drains the activities even without a card, so the feed never piles up.
 fn take_in(card: &mut Option<&mut Card>, activities: impl Iterator<Item = SessionActivity>) {
     for activity in activities {
         if let Some(card) = card.as_deref_mut() {
@@ -911,6 +1336,7 @@ pub(crate) mod test_support {
             id: BUSY_CALL.into(),
             tool: BUSY_CALL.into(),
             header: Vec::new(),
+            pinned: false,
         });
         let (_, feed) = unbounded_channel();
         Painter::new(Box::leak(Box::new(feed)), Some(card))
@@ -919,6 +1345,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use maki_agent::{ToolDoneEvent, ToolOutput, parse_reveal};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::time::sleep;
@@ -930,8 +1357,15 @@ mod tests {
     const DRAWN_STYLE: &str = "string";
     const UPDATE: &str = "Found the config loader, checking the callers next.";
     const REPLY: &str = "It reads init.lua";
+    const THOUGHT: &str = "The flag looks like an opt-out. Let me confirm it";
+    const THOUGHT_END: &str = "Let me confirm it";
     const TOOL: &str = "bash";
     const MCP_TOOL: &str = "mcp__figma__save";
+    const COMMAND: &str = "cargo test -p server";
+    const ANNOTATION: &str = "14 matches in 5 files";
+    const EXIT: &str = "exit 101";
+    /// What `ToolOutput::annotation` says of a one-line output.
+    const ONE_LINE: &str = "1 line";
     const CALL_ID: &str = "call";
     const ID: &str = "ls";
     const OTHER_ID: &str = "cd";
@@ -951,7 +1385,7 @@ mod tests {
         line.spans.iter().map(|span| span.text.as_str()).collect()
     }
 
-    fn frame_text(card: &Card) -> Vec<String> {
+    fn frame_text(card: &mut Card) -> Vec<String> {
         card.frame().lines.iter().map(text_of).collect()
     }
 
@@ -959,14 +1393,29 @@ mod tests {
         buf.read().iter().map(text_of).collect()
     }
 
-    fn styles(line: &SnapshotLine) -> Vec<(&str, &str)> {
-        line.spans
+    /// A revealed span reads as the style it is drawn in.
+    fn span_styles(spans: &[SnapshotSpan]) -> Vec<(&str, &str)> {
+        spans
             .iter()
             .map(|span| match &span.style {
-                SpanStyle::Named(style) => (span.text.as_str(), style.as_str()),
+                SpanStyle::Named(style) => (
+                    span.text.as_str(),
+                    parse_reveal(style).map_or(style.as_str(), |(_, drawn)| drawn),
+                ),
                 _ => (span.text.as_str(), ""),
             })
             .collect()
+    }
+
+    fn styles(line: &SnapshotLine) -> Vec<(&str, &str)> {
+        span_styles(&line.spans)
+    }
+
+    fn reveal_key(span: &SnapshotSpan) -> Option<u64> {
+        match &span.style {
+            SpanStyle::Named(style) => parse_reveal(style).map(|(key, _)| key),
+            _ => None,
+        }
     }
 
     fn paint_times(buf: &SharedBuf) -> Arc<Mutex<Vec<Instant>>> {
@@ -983,6 +1432,7 @@ mod tests {
             id: id.into(),
             tool: TOOL.into(),
             header: vec![span(id, STYLE_TOOL)],
+            pinned: false,
         }
     }
 
@@ -990,12 +1440,30 @@ mod tests {
         card.apply(tool_start(id));
     }
 
+    fn settled(id: &str, ok: bool, annotation: Option<&str>, output: &str) -> SessionActivity {
+        SessionActivity::ToolDone {
+            id: id.into(),
+            ok,
+            annotation: annotation.map(Into::into),
+            tail: OutputTail::of(output),
+        }
+    }
+
     fn done(card: &mut Card, id: &str, ok: bool) {
-        card.apply(SessionActivity::ToolDone { id: id.into(), ok });
+        card.apply(settled(id, ok, None, ""));
     }
 
     fn text(card: &mut Card, piece: &str) {
         card.apply(SessionActivity::Text(piece.into()));
+    }
+
+    fn think(card: &mut Card, piece: &str) {
+        card.apply(SessionActivity::Thinking(piece.into()));
+    }
+
+    fn click(card: &mut Card, row: usize) {
+        card.frame();
+        card.apply(SessionActivity::Click(row));
     }
 
     fn prefix() -> String {
@@ -1014,18 +1482,49 @@ mod tests {
         format!("{TEXT_MARK}{text}")
     }
 
-    fn last_row(card: &Card) -> SnapshotLine {
+    fn thought(text: &str) -> String {
+        format!("{THOUGHT_MARK}{text}")
+    }
+
+    fn detail_row(text: &str) -> String {
+        format!("{DETAIL_GUTTER}{text}")
+    }
+
+    fn slot_row(head: &str, slot: &str) -> String {
+        let pad = LINE_COLS - display_cols(head) - display_cols(slot);
+        format!("{head}{}{slot}", HEADER_GAP.repeat(pad))
+    }
+
+    fn cancelled_row(id: &str) -> String {
+        slot_row(&row(FINISHED_MARK, id), CANCELLED)
+    }
+
+    fn earlier(count: usize) -> String {
+        format!("{STATS_MARK}{count}{EARLIER}{STAT_SEP}")
+    }
+
+    fn stats(lead: &str, turn: usize, calls: usize) -> String {
+        let calls = counted(calls, CALL_WORDS);
+        format!("{lead}{} {turn}{STAT_SEP}{calls}", TURN_WORDS[0])
+    }
+
+    fn ended_stats(turns: usize, calls: usize) -> String {
+        let (turns, calls) = (counted(turns, TURN_WORDS), counted(calls, CALL_WORDS));
+        format!("{STATS_MARK}{turns}{STAT_SEP}{calls}")
+    }
+
+    fn last_row(card: &mut Card) -> SnapshotLine {
         card.frame().lines.pop().expect("the card shows no row")
     }
 
-    fn timer_of(secs: u64) -> String {
-        format!("{TIMER_GAP}{}", format_elapsed(secs))
+    fn numbered_lines(count: usize) -> Vec<String> {
+        (0..count).map(|line| format!("{REPLY} {line}")).collect()
     }
 
     #[test_case(|_| (), RUNNING_MARK, STYLE_SPINNER ; "running")]
     #[test_case(|card| done(card, ID, true), FINISHED_MARK, STYLE_SUCCESS ; "succeeded")]
     #[test_case(|card| done(card, ID, false), FINISHED_MARK, STYLE_ERROR ; "failed")]
-    #[test_case(|card| { card.end(); }, FINISHED_MARK, STYLE_CANCELLED ; "cut_off_by_the_run")]
+    #[test_case(|card| { card.end(false); }, FINISHED_MARK, STYLE_CANCELLED ; "cut_off_by_the_run")]
     fn a_call_row_leads_with_its_mark_then_its_tool_name(
         settle: fn(&mut Card),
         mark: &str,
@@ -1036,24 +1535,13 @@ mod tests {
         settle(&mut card);
         let prefix = prefix();
         assert_eq!(
-            styles(&card.frame().lines[0])[..3],
+            styles(&last_row(&mut card))[..3],
             [
                 (mark, style),
                 (prefix.as_str(), STYLE_PREFIX),
                 (ID, STYLE_TOOL)
             ]
         );
-    }
-
-    /// Its input still streams, so it has no header yet, and a row for it
-    /// would only blank the call before it until it starts.
-    #[test]
-    fn a_pending_call_waits_for_its_start() {
-        let pending = AgentEvent::ToolPending {
-            id: ID.into(),
-            name: TOOL.into(),
-        };
-        assert_eq!(SessionActivity::of(&pending), None);
     }
 
     #[test]
@@ -1065,17 +1553,23 @@ mod tests {
             attempt: ATTEMPT,
             message: RETRY_REASON.into(),
         });
+        let attempt = format!("{RETRYING}{ATTEMPT}{RETRY_END}");
+        let frame = card.frame();
+        assert_eq!(text_of(&frame.lines[0]), row(FINISHED_MARK, ID));
         assert_eq!(
-            frame_text(&card),
+            styles(&frame.lines[1]),
             [
-                row(FINISHED_MARK, ID),
-                now_row(&format!("{RETRY_REASON}{RETRYING}{ATTEMPT}{RETRY_END}")),
+                (RUNNING_MARK, STYLE_SPINNER),
+                (RETRY_REASON, STYLE_ERROR_TEXT),
+                (attempt.as_str(), STYLE_DIM)
             ]
         );
+        assert_eq!(card.timed().count(), 1, "only the retry keeps a timer");
+        text(&mut card, REPLY);
         assert_eq!(
-            card.timed_steps().count(),
-            1,
-            "only the retry keeps a timer"
+            frame_text(&mut card),
+            [row(FINISHED_MARK, ID), written(REPLY)],
+            "the answer ends the retry"
         );
     }
 
@@ -1086,14 +1580,19 @@ mod tests {
             id: ID.into(),
             tool: TOOL.into(),
             header: Vec::new(),
+            pinned: false,
         });
         assert_eq!(
-            frame_text(&card),
+            frame_text(&mut card),
             [format!("{RUNNING_MARK}{TOOL}{TOOL_PROMPT}")]
         );
     }
 
-    fn started(summary: &str, drawn: Option<SnapshotSpan>) -> ToolStartEvent {
+    fn started(
+        summary: &str,
+        drawn: Option<SnapshotSpan>,
+        card_header: Option<String>,
+    ) -> ToolStartEvent {
         ToolStartEvent {
             id: CALL_ID.into(),
             tool: MCP_TOOL.into(),
@@ -1105,16 +1604,20 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
+            card_header,
         }
     }
 
-    #[test_case(started(ID, Some(span(DRAWN, DRAWN_STYLE))), vec![span(DRAWN, DRAWN_STYLE)] ; "what_the_tool_drew")]
-    #[test_case(started(ID, Some(span(DRAWN, STYLE_SPINNER))), vec![span(DRAWN, STYLE_TOOL)] ; "a_drawn_spinner_holds_still")]
-    #[test_case(started(ID, Some(span(" ", DRAWN_STYLE))), vec![span(ID, STYLE_TOOL)] ; "the_summary_under_a_blank_drawing")]
-    #[test_case(started(" ", None), Vec::new() ; "nothing_when_neither")]
+    #[test_case(started(ID, Some(span(DRAWN, DRAWN_STYLE)), None), vec![span(DRAWN, DRAWN_STYLE)], false ; "what_the_tool_drew")]
+    #[test_case(started(ID, Some(span(DRAWN, STYLE_SPINNER)), None), vec![span(DRAWN, STYLE_TOOL)], false ; "a_drawn_spinner_holds_still")]
+    #[test_case(started(ID, Some(span(" ", DRAWN_STYLE)), None), vec![span(ID, STYLE_TOOL)], false ; "the_summary_under_a_blank_drawing")]
+    #[test_case(started(" ", None, None), Vec::new(), false ; "nothing_when_neither")]
+    #[test_case(started(ID, Some(span(DRAWN, DRAWN_STYLE)), Some(format!(" {COMMAND}\n{UPDATE}"))), vec![span(COMMAND, STYLE_TOOL)], true ; "the_first_line_of_its_card_header")]
+    #[test_case(started(ID, Some(span(DRAWN, DRAWN_STYLE)), Some(" ".into())), vec![span(DRAWN, DRAWN_STYLE)], false ; "the_drawing_under_a_blank_card_header")]
     fn a_call_shows_its_tool_name_and_the_header_its_row_shows(
         start: ToolStartEvent,
         header: Vec<SnapshotSpan>,
+        pinned: bool,
     ) {
         let event = AgentEvent::ToolStart(Box::new(start));
         assert_eq!(
@@ -1123,19 +1626,55 @@ mod tests {
                 id: CALL_ID.into(),
                 tool: MCP_TOOL.into(),
                 header,
+                pinned,
             })
         );
     }
 
-    #[test_case(AgentEvent::ThinkingDelta { text: UPDATE.into() }, SessionActivity::Thinking ; "thinking_without_its_text")]
-    #[test_case(AgentEvent::ProgressUpdate { text: UPDATE.into() }, SessionActivity::Note(UPDATE.into()) ; "a_note")]
-    #[test_case(
-        AgentEvent::Retry { attempt: ATTEMPT, message: format!("{RETRY_REASON}\n{RETRY_BODY}"), delay_ms: 0 },
-        SessionActivity::Retry { attempt: ATTEMPT, message: RETRY_REASON.into() }
-        ; "a_retry_with_the_first_line_of_its_reason"
-    )]
-    fn an_event_becomes_what_the_card_shows(event: AgentEvent, activity: SessionActivity) {
-        assert_eq!(SessionActivity::of(&event), Some(activity));
+    #[test]
+    fn a_retry_brings_the_first_line_of_its_reason() {
+        let retry = AgentEvent::Retry {
+            attempt: ATTEMPT,
+            message: format!("{RETRY_REASON}\n{RETRY_BODY}"),
+            delay_ms: 0,
+        };
+        assert_eq!(
+            SessionActivity::of(&retry),
+            Some(SessionActivity::Retry {
+                attempt: ATTEMPT,
+                message: RETRY_REASON.into()
+            })
+        );
+    }
+
+    #[test_case(false, None, Some(ONE_LINE) ; "a_good_call_falls_back_to_its_output")]
+    #[test_case(false, Some(ANNOTATION), Some(ANNOTATION) ; "the_tool_annotation_comes_first")]
+    #[test_case(true, None, None ; "a_failed_call_says_only_what_its_tool_said")]
+    #[test_case(true, Some(EXIT), Some(EXIT) ; "a_failed_call_with_an_annotation")]
+    fn a_finished_call_brings_its_annotation_and_output_tail(
+        is_error: bool,
+        annotation: Option<&str>,
+        expected: Option<&str>,
+    ) {
+        let mut finished = ToolDoneEvent::new(
+            ID.into(),
+            TOOL.into(),
+            ToolOutput::Plain(REPLY.into()),
+            is_error,
+        );
+        finished.annotation = annotation.map(Into::into);
+        assert_eq!(
+            SessionActivity::of(&AgentEvent::ToolDone(Box::new(finished))),
+            Some(settled(ID, !is_error, expected, REPLY))
+        );
+    }
+
+    #[test_case(String::new(), Vec::new(), 0 ; "no_output")]
+    #[test_case(format!("{REPLY}\n\n"), vec![REPLY.to_owned()], 0 ; "trailing_blank_lines_go")]
+    #[test_case(numbered_lines(OUTPUT_LINES + 4).join("\n"), numbered_lines(OUTPUT_LINES + 4)[4..].to_vec(), 4 ; "the_last_lines_of_a_long_output")]
+    #[test_case("→".repeat(TEXT_CLIP_BYTES), vec!["→".repeat(TEXT_CLIP_BYTES / "→".len())], 0 ; "a_long_line_is_clipped")]
+    fn an_output_tail_keeps_the_last_lines(output: String, lines: Vec<String>, earlier: usize) {
+        assert_eq!(OutputTail::of(&output), OutputTail { lines, earlier });
     }
 
     #[test]
@@ -1146,14 +1685,24 @@ mod tests {
             id: "elsewhere".into(),
             header: vec![span(DRAWN, DRAWN_STYLE)],
         });
+        card.apply(SessionActivity::ToolOutput {
+            id: "elsewhere".into(),
+            tail: OutputTail::of(REPLY),
+        });
         assert!(card.quiet());
         assert!(!card.dirty);
     }
 
-    #[test]
-    fn a_redrawn_header_keeps_the_tool_name_and_the_mark() {
+    #[test_case(false, DRAWN, DRAWN_STYLE ; "a_drawn_header_is_replaced")]
+    #[test_case(true, ID, STYLE_TOOL ; "a_card_header_stays")]
+    fn a_redrawn_header_keeps_the_tool_name_and_the_mark(pinned: bool, header: &str, style: &str) {
         let mut card = card(DEFAULT_LINES);
-        start(&mut card, ID);
+        card.apply(SessionActivity::ToolStart {
+            id: ID.into(),
+            tool: TOOL.into(),
+            header: vec![span(ID, STYLE_TOOL)],
+            pinned,
+        });
         done(&mut card, ID, true);
         card.apply(SessionActivity::ToolHeader {
             id: ID.into(),
@@ -1161,11 +1710,11 @@ mod tests {
         });
         let prefix = prefix();
         assert_eq!(
-            styles(&card.frame().lines[0])[..3],
+            styles(&last_row(&mut card))[..3],
             [
                 (FINISHED_MARK, STYLE_SUCCESS),
                 (prefix.as_str(), STYLE_PREFIX),
-                (DRAWN, DRAWN_STYLE)
+                (header, style)
             ]
         );
     }
@@ -1179,91 +1728,116 @@ mod tests {
     #[test_case(&["*", "*Bold"], "Bold" ; "emphasis_split_across_pieces")]
     #[test_case(&["1", "2. step"], "step" ; "a_list_number_split_across_pieces")]
     #[test_case(&["3.5 seconds"], "3.5 seconds" ; "a_number_that_is_no_list_marker")]
+    #[test_case(&["**Core impl:** `src/animation.rs`"], "Core impl: src/animation.rs" ; "inline_emphasis_and_code")]
+    #[test_case(&["a *", "*b*", "*"], "a b" ; "emphasis_marks_split_across_pieces")]
+    #[test_case(&["snake_case and 2 * 3"], "snake_case and 2 * 3" ; "lone_marks_stay")]
+    #[test_case(&["```\nfenced"], "fenced" ; "a_code_fence_has_no_words")]
     fn text_shows_its_first_line_with_words(pieces: &[&str], shown: &str) {
         let mut card = card(DEFAULT_LINES);
         for piece in pieces {
             text(&mut card, piece);
         }
         assert_eq!(
-            styles(&last_row(&card)),
-            [(RUNNING_MARK, STYLE_SPINNER), (shown, STYLE_TOOL)]
+            styles(&last_row(&mut card))[..2],
+            [(TEXT_MARK, STYLE_PREFIX), (shown, STYLE_TOOL)]
         );
     }
 
-    #[test_case(vec![SessionActivity::Thinking, SessionActivity::Text(REPLY.into())], vec![now_row(REPLY)] ; "text_after_thinking")]
-    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::Thinking], vec![written(REPLY)] ; "thinking_after_text")]
-    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::Note(UPDATE.into())], vec![written(REPLY), written(UPDATE)] ; "a_note_after_the_text")]
-    #[test_case(vec![SessionActivity::Note(UPDATE.into()), SessionActivity::Text(REPLY.into())], vec![written(UPDATE), now_row(REPLY)] ; "text_after_a_note")]
-    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::TurnDone], vec![written(REPLY)] ; "a_finished_turn_keeps_its_text")]
-    #[test_case(vec![SessionActivity::Text(UPDATE.into()), SessionActivity::TurnDone, SessionActivity::Text(REPLY.into())], vec![written(UPDATE), now_row(REPLY)] ; "text_after_a_turn")]
-    #[test_case(vec![SessionActivity::Text("\n## ".into())], Vec::new() ; "text_without_words_takes_no_row")]
-    fn steps_show_in_the_order_they_happened(activities: Vec<SessionActivity>, rows: Vec<String>) {
+    #[test]
+    fn a_text_of_more_lines_says_how_many() {
         let mut card = card(DEFAULT_LINES);
+        text(&mut card, &numbered_lines(3).join("\n"));
+        let first = numbered_lines(1).remove(0);
+        assert_eq!(
+            text_of(&last_row(&mut card)),
+            slot_row(&written(&first), &counted(3, LINE_WORDS))
+        );
+    }
+
+    #[test_case(vec![SessionActivity::Thinking(THOUGHT.into()), SessionActivity::Text(REPLY.into())], vec![thought(THOUGHT_END), written(REPLY)] ; "text_after_thinking")]
+    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::Thinking(THOUGHT.into())], vec![written(REPLY), thought(THOUGHT_END)] ; "thinking_after_text")]
+    #[test_case(vec![SessionActivity::Thinking(THOUGHT.into()), tool_start(ID), SessionActivity::Thinking(UPDATE.into())], vec![thought(THOUGHT_END), row(RUNNING_MARK, ID), thought(UPDATE)] ; "thoughts_around_a_call")]
+    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::Note(UPDATE.into())], vec![written(REPLY), written(UPDATE)] ; "a_note_after_the_text")]
+    #[test_case(vec![SessionActivity::Note(UPDATE.into()), SessionActivity::Text(REPLY.into())], vec![written(UPDATE), written(REPLY)] ; "text_after_a_note")]
+    #[test_case(vec![SessionActivity::Text(REPLY.into()), SessionActivity::TurnDone], vec![written(REPLY)] ; "a_finished_turn_keeps_its_text")]
+    #[test_case(vec![SessionActivity::Text(UPDATE.into()), SessionActivity::TurnDone, SessionActivity::Text(REPLY.into())], vec![written(UPDATE), written(REPLY)] ; "text_after_a_turn")]
+    #[test_case(vec![SessionActivity::Text("\n## ".into())], Vec::new() ; "text_without_words_takes_no_row")]
+    #[test_case(vec![SessionActivity::Thinking("\n ".into()), tool_start(ID)], vec![row(RUNNING_MARK, ID)] ; "a_thought_without_words_gives_its_place_up")]
+    fn entries_show_in_the_order_they_happened(
+        activities: Vec<SessionActivity>,
+        rows: Vec<String>,
+    ) {
+        let mut card = card(MAX_LINES);
         for activity in activities {
             card.apply(activity);
         }
-        assert_eq!(frame_text(&card), rows);
+        assert_eq!(frame_text(&mut card), rows);
     }
 
-    #[test]
-    fn text_then_its_calls_keep_the_newest_rows() {
+    #[test_case(&[THOUGHT], THOUGHT_END ; "the_newest_sentence")]
+    #[test_case(&["The flag looks", " right."], "The flag looks right." ; "a_sentence_across_pieces")]
+    #[test_case(&["Settled.", " Next"], "Next" ; "an_end_across_pieces")]
+    #[test_case(&["Settled.\n\n"], "Settled." ; "a_finished_thought_keeps_its_conclusion")]
+    #[test_case(&["Settled. ", "  "], "Settled." ; "a_blank_start_keeps_the_last_sentence")]
+    #[test_case(&["Why? Because! so"], "so" ; "questions_and_exclamations_end_too")]
+    #[test_case(&["**Plan**\nCheck it"], "Check it" ; "a_newline_ends_one")]
+    #[test_case(&["v1.2 works"], "v1.2 works" ; "a_dot_inside_a_word_ends_nothing")]
+    #[test_case(&["Use `", "Card::new`", " __now__"], "Use Card::new now" ; "inline_markdown")]
+    fn a_thought_shows_its_last_sentence_with_words(pieces: &[&str], shown: &str) {
         let mut card = card(DEFAULT_LINES);
-        text(&mut card, UPDATE);
-        card.apply(SessionActivity::TurnDone);
-        text(&mut card, REPLY);
-        card.apply(SessionActivity::TurnDone);
-        start(&mut card, ID);
-        done(&mut card, ID, true);
-        start(&mut card, OTHER_ID);
+        for piece in pieces {
+            think(&mut card, piece);
+        }
         assert_eq!(
-            frame_text(&card),
-            [
-                written(REPLY),
-                row(FINISHED_MARK, ID),
-                row(RUNNING_MARK, OTHER_ID)
-            ]
+            styles(&last_row(&mut card)),
+            [(THOUGHT_MARK, STYLE_THINKING), (shown, STYLE_THINKING)]
         );
     }
 
-    #[test]
-    fn a_retry_says_why_then_which_attempt() {
+    /// A reveal key's text must only grow, or the typewriter starts over.
+    #[test_case(think ; "a_thought")]
+    #[test_case(text ; "a_text")]
+    fn inline_markdown_never_shrinks_a_row_as_it_streams(write: fn(&mut Card, &str)) {
         let mut card = card(DEFAULT_LINES);
-        text(&mut card, REPLY);
-        card.apply(SessionActivity::Retry {
-            attempt: ATTEMPT,
-            message: RETRY_REASON.into(),
-        });
-        let attempt = format!("{RETRYING}{ATTEMPT}{RETRY_END}");
-        assert_eq!(
-            styles(&last_row(&card)),
-            [
-                (RUNNING_MARK, STYLE_SPINNER),
-                (RETRY_REASON, STYLE_ERROR_TEXT),
-                (attempt.as_str(), STYLE_DIM)
-            ]
-        );
+        let mut shown = String::new();
+        for piece in [
+            "Core ", "*", "*impl", "*", "*: `", "x", "`", " _", "_y_", "_",
+        ] {
+            write(&mut card, piece);
+            let now = last_row(&mut card).spans[1].text.clone();
+            assert!(now.starts_with(&shown), "{shown:?} became {now:?}");
+            shown = now;
+        }
+        assert_eq!(shown, "Core impl: x y");
     }
 
     #[test]
-    fn thinking_before_any_call_takes_its_own_row() {
+    fn a_sentence_keeps_its_reveal_key_while_it_grows() {
+        fn key_after(card: &mut Card, piece: &str) -> Option<u64> {
+            think(card, piece);
+            reveal_key(&last_row(card).spans[1])
+        }
         let mut card = card(DEFAULT_LINES);
-        card.apply(SessionActivity::Thinking);
+        let first = key_after(&mut card, "Let me");
+        assert!(first.is_some(), "the sentence types out");
+        assert_eq!(key_after(&mut card, " check."), first);
+        assert_ne!(
+            key_after(&mut card, " Then"),
+            first,
+            "a new sentence types anew"
+        );
+    }
+
+    #[test_case(|_| () ; "from_the_start")]
+    #[test_case(|card| think(card, "\n ") ; "through_a_thought_without_words")]
+    fn thinking_before_any_entry_takes_its_own_row(next: fn(&mut Card)) {
+        let mut card = card(DEFAULT_LINES);
+        card.start();
+        next(&mut card);
         assert_eq!(
-            styles(&last_row(&card)),
+            styles(&last_row(&mut card)),
             [(RUNNING_MARK, STYLE_SPINNER), (THINKING, STYLE_THINKING)]
         );
-    }
-
-    /// A thinking row or tail under a finished call read as the call itself
-    /// thinking, and its clock repainted the card every second.
-    #[test]
-    fn thinking_after_a_call_leaves_the_card_to_the_call() {
-        let mut card = card(DEFAULT_LINES);
-        start(&mut card, ID);
-        done(&mut card, ID, true);
-        card.apply(SessionActivity::Thinking);
-        assert_eq!(frame_text(&card), [row(FINISHED_MARK, ID)]);
-        assert_eq!(card.timed_steps().count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1277,12 +1851,17 @@ mod tests {
                 span(UPDATE.repeat(LINE_COLS), STYLE_TOOL),
                 span(REPLY, DRAWN_STYLE),
             ],
+            pinned: false,
         });
         sleep(Duration::from_secs(TIMER_FROM_SECS)).await;
-        let row = last_row(&card);
+        let row = last_row(&mut card);
         let text = text_of(&row);
+        let gap = HEADER_GAP.repeat(SLOT_GAP);
         assert!(
-            text.ends_with(&format!("{ELLIPSIS}{}", timer_of(TIMER_FROM_SECS))),
+            text.ends_with(&format!(
+                "{ELLIPSIS}{gap}{}",
+                format_elapsed(TIMER_FROM_SECS)
+            )),
             "{text}"
         );
         assert_eq!(display_cols(&text), LINE_COLS);
@@ -1294,6 +1873,7 @@ mod tests {
                 STYLE_PREFIX,
                 DRAWN_STYLE,
                 STYLE_TOOL,
+                STYLE_DIM,
                 STYLE_DIM
             ],
             "the cut span keeps its style and the span past it goes"
@@ -1308,8 +1888,9 @@ mod tests {
             id: ID.into(),
             tool: TOOL.into(),
             header: vec![span(emoji.repeat(LINE_COLS), STYLE_TOOL)],
+            pinned: false,
         });
-        let row = text_of(&last_row(&card));
+        let row = text_of(&last_row(&mut card));
         let kept = row
             .strip_prefix(&format!("{RUNNING_MARK}{}", prefix()))
             .and_then(|header| header.strip_suffix(ELLIPSIS))
@@ -1325,18 +1906,8 @@ mod tests {
         );
     }
 
-    #[test_case(|card| start(card, ID) ; "a_call")]
-    #[test_case(|card| card.apply(SessionActivity::Thinking) ; "thinking")]
-    #[test_case(|card| { card.end(); } ; "the_end_of_the_run")]
-    fn written_text_keeps_its_row_without_its_spinner(next: fn(&mut Card)) {
-        let mut card = card(DEFAULT_LINES);
-        text(&mut card, REPLY);
-        next(&mut card);
-        assert_eq!(frame_text(&card)[0], written(REPLY));
-    }
-
-    #[test_case("x", LINE_COLS - RUNNING_MARK.width(), false ; "a_full_row")]
-    #[test_case("x", LINE_COLS - RUNNING_MARK.width() + 1, true ; "one_past_the_row")]
+    #[test_case("x", LINE_COLS - TEXT_MARK.width(), false ; "a_full_row")]
+    #[test_case("x", LINE_COLS - TEXT_MARK.width() + 1, true ; "one_past_the_row")]
     #[test_case("界", LINE_COLS, true ; "wide_characters")]
     #[test_case("→", TEXT_CLIP_BYTES, true ; "past_what_the_card_keeps")]
     #[test_case("\u{e01}\u{e34}\u{e48}", TEXT_CLIP_BYTES, true ; "past_what_the_card_keeps_though_its_marks_fit_the_row")]
@@ -1345,41 +1916,222 @@ mod tests {
         for _ in 0..count {
             text(&mut card, unit);
         }
-        let row = text_of(&last_row(&card));
+        let row = text_of(&last_row(&mut card));
         let cols = display_cols(&row);
         assert!(cols <= LINE_COLS, "{cols} columns");
         assert_eq!(row.ends_with(ELLIPSIS), cut);
-        let Some(Step::Text { line, .. }) = card.steps.back() else {
-            panic!("the text is not a step");
+        let Some(Entry::Text(text)) = card.entries.back() else {
+            panic!("the text is not an entry");
         };
-        assert!(line.text.len() <= TEXT_CLIP_BYTES + unit.len());
+        assert!(text.first.len() <= TEXT_CLIP_BYTES + unit.len());
+        assert!(text.prose.text.len() <= TAIL_BYTES);
     }
 
-    #[test_case(SessionActivity::Thinking, vec![row(FINISHED_MARK, "0"), row(FINISHED_MARK, "1")] ; "thinking_leaves_the_rows_to_calls")]
-    #[test_case(SessionActivity::Text(REPLY.into()), vec![row(FINISHED_MARK, "1"), now_row(REPLY)] ; "a_written_line_takes_the_oldest_row")]
-    fn the_card_shows_its_newest_rows(activity: SessionActivity, rows: Vec<String>) {
-        let mut card = card(2);
-        for id in ["old", "0", "1"] {
-            start(&mut card, id);
-            done(&mut card, id, true);
+    #[test_case(|card| card.apply(settled(ID, true, Some(ANNOTATION), "")), ANNOTATION, STYLE_ANNOTATION ; "an_annotation")]
+    #[test_case(|card| done(card, ID, false), FAILED, STYLE_ERROR_DIM ; "a_failure")]
+    #[test_case(|card| card.apply(settled(ID, false, Some(EXIT), "")), EXIT, STYLE_ERROR_DIM ; "a_failure_with_its_annotation")]
+    #[test_case(|card| { card.end(false); }, CANCELLED, STYLE_CANCELLED ; "a_cancelled_call")]
+    fn a_result_sits_flush_right_in_its_style(settle: fn(&mut Card), slot: &str, style: &str) {
+        let mut card = card(DEFAULT_LINES);
+        start(&mut card, ID);
+        settle(&mut card);
+        let line = last_row(&mut card);
+        assert_eq!(text_of(&line), slot_row(&row(FINISHED_MARK, ID), slot));
+        assert_eq!(styles(&line).last().map(|(_, drawn)| *drawn), Some(style));
+    }
+
+    #[test_case("+12 -3", vec![("+12 ", STYLE_SUCCESS_DIM), ("-3", STYLE_ERROR_DIM)] ; "a_diff_stat")]
+    #[test_case("+12 lines", vec![("+12 ", STYLE_SUCCESS_DIM), ("lines", STYLE_ANNOTATION)] ; "added_lines")]
+    #[test_case("-x +", vec![("-x ", STYLE_ANNOTATION), ("+", STYLE_ANNOTATION)] ; "signs_without_counts")]
+    #[test_case("12 bytes", vec![("12 ", STYLE_ANNOTATION), ("bytes", STYLE_ANNOTATION)] ; "no_diff_stat")]
+    fn a_diff_stat_shows_its_counts_in_color(annotation: &str, expected: Vec<(&str, &str)>) {
+        assert_eq!(span_styles(&annotated(annotation)), expected);
+    }
+
+    #[test_case(DEFAULT_LINES - 1 => None ; "not_before_the_window_fills")]
+    #[test_case(DEFAULT_LINES => Some(stats(STATS_MARK, 1, DEFAULT_LINES)) ; "once_the_window_fills")]
+    #[test_case(DEFAULT_LINES + 1 => Some(stats(&earlier(1), 1, DEFAULT_LINES + 1)) ; "with_what_it_hides")]
+    fn the_stats_row_shows_once_the_window_fills(calls: usize) -> Option<String> {
+        let mut card = card(DEFAULT_LINES);
+        for call in 0..calls {
+            start(&mut card, &call.to_string());
         }
-        card.apply(activity);
-        assert_eq!(frame_text(&card), rows);
+        let rows = frame_text(&mut card);
+        assert_eq!(
+            rows.len(),
+            calls.min(DEFAULT_LINES) + usize::from(calls >= DEFAULT_LINES)
+        );
+        rows.into_iter()
+            .next()
+            .filter(|row| row.starts_with(STATS_MARK))
     }
 
-    #[test_case(|card| start(card, ID) ; "a_running_call")]
-    #[test_case(|card| card.apply(SessionActivity::Thinking) ; "the_now_line")]
+    #[test]
+    fn the_stats_row_counts_turns_and_failed_calls() {
+        let mut card = card(1);
+        start(&mut card, ID);
+        done(&mut card, ID, false);
+        card.apply(SessionActivity::TurnDone);
+        let failed = format!("1 {FAILED}");
+        let running = stats(STATS_MARK, 2, 1);
+        assert_eq!(
+            styles(&card.frame().lines[0]),
+            [
+                (running.as_str(), STYLE_DIM),
+                (STAT_SEP, STYLE_DIM),
+                (failed.as_str(), STYLE_ERROR_DIM)
+            ]
+        );
+        card.finish(true);
+        assert_eq!(
+            buf_text(&card.buf)[0],
+            format!("{}{STAT_SEP}{failed}", ended_stats(1, 1))
+        );
+    }
+
+    #[test_case(|_| (), Vec::new() ; "nothing_opens_by_itself")]
+    #[test_case(|card| click(card, 1), vec![detail_row(REPLY)] ; "an_entry_opens")]
+    #[test_case(|card| { click(card, 1); click(card, 2); }, Vec::new() ; "its_details_close_it")]
+    #[test_case(|card| { click(card, 1); click(card, 3); }, vec![detail_row(UPDATE)] ; "opening_one_closes_the_other")]
+    #[test_case(|card| click(card, 0), Vec::new() ; "the_tool_header_opens_nothing")]
+    #[test_case(|card| click(card, 3), Vec::new() ; "a_row_past_the_card_opens_nothing")]
+    fn a_click_opens_one_entry_at_a_time(clicks: fn(&mut Card), details: Vec<String>) {
+        let mut card = card(DEFAULT_LINES);
+        for (id, output) in [(ID, REPLY), (OTHER_ID, UPDATE)] {
+            start(&mut card, id);
+            card.apply(settled(id, true, None, output));
+        }
+        clicks(&mut card);
+        let opened: Vec<_> = frame_text(&mut card)
+            .into_iter()
+            .filter(|row| row.starts_with(DETAIL_GUTTER))
+            .collect();
+        assert_eq!(opened, details);
+    }
+
+    #[test]
+    fn an_open_call_shows_the_tail_of_its_output_as_it_runs() {
+        let lines = numbered_lines(OUTPUT_LINES + 2);
+        let mut card = card(DEFAULT_LINES);
+        start(&mut card, ID);
+        click(&mut card, 1);
+        card.dirty = false;
+        card.apply(SessionActivity::ToolOutput {
+            id: ID.into(),
+            tail: OutputTail::of(&lines.join("\n")),
+        });
+        assert!(card.dirty, "an open call repaints with its output");
+        let earlier = format!("{ELLIPSIS} {}", counted(2, EARLIER_LINE_WORDS));
+        let expected: Vec<_> = iter::once(row(RUNNING_MARK, ID))
+            .chain(iter::once(detail_row(&earlier)))
+            .chain(lines[2..].iter().map(|line| detail_row(line.as_str())))
+            .collect();
+        assert_eq!(frame_text(&mut card), expected);
+    }
+
+    #[test_case(think, STYLE_THINKING ; "a_thought")]
+    #[test_case(text, STYLE_TOOL ; "a_text")]
+    fn open_prose_shows_its_newest_rows_wrapped(write: fn(&mut Card, &str), style: &str) {
+        const WORDS: usize = 200;
+        let mut card = card(DEFAULT_LINES);
+        write(&mut card, &format!("{REPLY} ").repeat(WORDS));
+        click(&mut card, 1);
+        let frame = card.frame();
+        let details = &frame.lines[1..];
+        assert_eq!(
+            details.len(),
+            PROSE_ROWS + 1,
+            "the newest rows, after a count of the rest"
+        );
+        assert!(text_of(&details[0]).starts_with(&detail_row(ELLIPSIS)));
+        let keys: Vec<_> = details[1..]
+            .iter()
+            .map(|line| {
+                assert!(display_cols(&text_of(line)) <= LINE_COLS);
+                assert_eq!(styles(line)[1].1, style);
+                reveal_key(&line.spans[1]).expect("a wrapped row types out")
+            })
+            .collect();
+        assert!(
+            keys.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "{keys:?}"
+        );
+    }
+
+    #[test]
+    fn an_open_entry_that_slides_out_stays_pinned_above_the_window() {
+        let mut card = card(2);
+        start(&mut card, ID);
+        card.apply(settled(ID, true, None, REPLY));
+        click(&mut card, 1);
+        for id in ["0", "1", "2"] {
+            start(&mut card, id);
+        }
+        assert_eq!(
+            frame_text(&mut card),
+            [
+                stats(&earlier(2), 1, 4),
+                row(FINISHED_MARK, ID),
+                detail_row(REPLY),
+                format!("{GAP_MARK}1{GAP_END}"),
+                row(RUNNING_MARK, "1"),
+                row(RUNNING_MARK, "2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn all_steps_shows_every_kept_entry_and_counts_the_rest() {
+        const EVICTED: usize = 2;
+        let mut card = card(DEFAULT_LINES);
+        for call in 0..HISTORY + EVICTED {
+            start(&mut card, &call.to_string());
+        }
+        click(&mut card, 1);
+        let rows = frame_text(&mut card);
+        let lead = format!("{ALL_STEPS}{STAT_SEP}");
+        assert_eq!(
+            rows[..3],
+            [
+                stats(&lead, 1, HISTORY + EVICTED),
+                format!("{GAP_MARK}{EVICTED}{EVICTED_END}"),
+                row(RUNNING_MARK, &EVICTED.to_string()),
+            ]
+        );
+        assert_eq!(rows.len(), HISTORY + 2);
+        click(&mut card, 1);
+        assert_eq!(frame_text(&mut card).len(), DEFAULT_LINES + 1);
+    }
+
+    #[test]
+    fn an_ending_collapses_the_card() {
+        let mut card = card(DEFAULT_LINES);
+        start(&mut card, ID);
+        card.apply(settled(ID, true, None, REPLY));
+        click(&mut card, 1);
+        card.finish(false);
+        assert_eq!(
+            buf_text(&card.buf),
+            [ended_stats(1, 1), row(FINISHED_MARK, ID)]
+        );
+    }
+
+    #[test_case(|card| start(card, ID), "" ; "a_running_call")]
+    #[test_case(|card| card.start(), TIMER_GAP ; "the_now_line")]
     #[tokio::test(start_paused = true)]
-    async fn a_step_shows_its_timer_from_ten_seconds_on(begin: fn(&mut Card)) {
+    async fn a_step_shows_its_timer_from_ten_seconds_on(begin: fn(&mut Card), gap: &str) {
         let mut card = card(DEFAULT_LINES);
         begin(&mut card);
         sleep(Duration::from_secs(TIMER_FROM_SECS - 1)).await;
-        assert!(!text_of(&last_row(&card)).contains(TIMER_GAP));
+        assert_ne!(
+            styles(&last_row(&mut card)).last().map(|(_, style)| *style),
+            Some(STYLE_DIM)
+        );
 
         sleep(Duration::from_secs(1)).await;
-        let timer = timer_of(TIMER_FROM_SECS);
+        let timer = format!("{gap}{}", format_elapsed(TIMER_FROM_SECS));
         assert_eq!(
-            styles(&last_row(&card)).last(),
+            styles(&last_row(&mut card)).last(),
             Some(&(timer.as_str(), STYLE_DIM))
         );
     }
@@ -1409,55 +2161,40 @@ mod tests {
         assert_eq!(
             buf_text(&card.buf),
             [format!(
-                "{}{}",
+                "{}{TIMER_GAP}{}",
                 now_row(THINKING),
-                timer_of(TIMER_FROM_SECS + TICKS - 1)
+                format_elapsed(TIMER_FROM_SECS + TICKS - 1)
             )]
         );
     }
 
-    #[test_case(Ending::Failed ; "failed")]
-    #[test_case(Ending::Cancelled ; "cancelled")]
     #[tokio::test(start_paused = true)]
-    async fn a_bad_ending_freezes_the_card_without_its_timers(ending: Ending) {
+    async fn a_bad_ending_freezes_the_card_without_its_timers() {
         let mut card = card(DEFAULT_LINES);
         start(&mut card, ID);
         sleep(Duration::from_secs(TIMER_FROM_SECS)).await;
-        card.finish(Some(ending));
-        assert_eq!(buf_text(&card.buf), [row(FINISHED_MARK, ID)]);
+        text(&mut card, REPLY);
+        card.finish(false);
+        assert_eq!(
+            buf_text(&card.buf),
+            [ended_stats(1, 1), cancelled_row(ID), written(REPLY)]
+        );
         assert_eq!(card.due(), None, "a frozen card never ticks");
     }
 
-    #[test]
-    fn a_bad_ending_keeps_the_text_after_its_calls() {
-        let mut card = card(DEFAULT_LINES);
-        start(&mut card, ID);
-        done(&mut card, ID, true);
-        text(&mut card, REPLY);
-        card.finish(Some(Ending::Failed));
-        assert_eq!(
-            buf_text(&card.buf),
-            [row(FINISHED_MARK, ID), written(REPLY)]
-        );
-    }
-
-    #[test_case(|card| { start(card, ID); card.paint(); done(card, ID, true); card.apply(SessionActivity::TurnDone); }, None, vec![row(FINISHED_MARK, ID)] ; "a_good_run_paints_its_last_change_for_the_reply_to_replace")]
-    #[test_case(|card| { card.start(); text(card, REPLY); card.paint(); card.apply(SessionActivity::TurnDone); }, None, vec![written(REPLY)] ; "a_good_run_keeps_its_written_line")]
-    #[test_case(|card| { card.start(); card.paint(); card.apply(SessionActivity::TurnDone); }, None, Vec::new() ; "a_turn_that_only_thought_leaves_no_line")]
-    #[test_case(|_| (), None, vec![PLUGIN_FRAME.to_owned()] ; "a_quiet_good_run_touches_nothing")]
-    #[test_case(|_| (), Some(Ending::Failed), vec![PLUGIN_FRAME.to_owned()] ; "a_quiet_bad_run_touches_nothing")]
-    #[test_case(|card| card.start(), Some(Ending::Failed), vec![PLUGIN_FRAME.to_owned()] ; "a_run_that_never_painted_touches_nothing")]
-    #[test_case(|card| { card.start(); card.paint(); }, Some(Ending::Failed), Vec::new() ; "a_painted_now_line_goes_with_a_bad_run")]
-    fn a_finished_card_leaves_the_buffer(
-        run: fn(&mut Card),
-        ending: Option<Ending>,
-        left: Vec<String>,
-    ) {
+    #[test_case(|card| { start(card, ID); card.paint(); done(card, ID, true); card.apply(SessionActivity::TurnDone); }, true, vec![row(FINISHED_MARK, ID)] ; "a_good_run_paints_its_last_change_for_the_reply_to_replace")]
+    #[test_case(|card| { card.start(); text(card, REPLY); card.paint(); card.apply(SessionActivity::TurnDone); }, true, vec![written(REPLY)] ; "a_good_run_keeps_its_written_line")]
+    #[test_case(|card| { card.start(); card.paint(); card.apply(SessionActivity::TurnDone); }, true, Vec::new() ; "a_turn_that_only_thought_leaves_no_line")]
+    #[test_case(|_| (), true, vec![PLUGIN_FRAME.to_owned()] ; "a_quiet_good_run_touches_nothing")]
+    #[test_case(|_| (), false, vec![PLUGIN_FRAME.to_owned()] ; "a_quiet_bad_run_touches_nothing")]
+    #[test_case(|card| card.start(), false, vec![PLUGIN_FRAME.to_owned()] ; "a_run_that_never_painted_touches_nothing")]
+    #[test_case(|card| { card.start(); card.paint(); }, false, vec![ended_stats(1, 0)] ; "a_painted_bad_run_leaves_its_counts")]
+    fn a_finished_card_leaves_the_buffer(run: fn(&mut Card), ok: bool, left: Vec<String>) {
         let mut card = card(DEFAULT_LINES);
         card.buf
             .set_lines(vec![SnapshotLine::plain(PLUGIN_FRAME.into())]);
         run(&mut card);
-        card.finish(ending);
+        card.finish(ok);
         assert_eq!(buf_text(&card.buf), left);
     }
 
@@ -1465,7 +2202,7 @@ mod tests {
     fn every_line_of_the_card_is_head() {
         let mut card = card(DEFAULT_LINES);
         start(&mut card, ID);
-        card.apply(SessionActivity::Thinking);
+        think(&mut card, THOUGHT);
         card.paint();
         let snapshot = card.buf.take();
         assert_eq!(snapshot.head, snapshot.lines.len());
@@ -1477,14 +2214,14 @@ mod tests {
         let buf = Arc::clone(&slot.as_ref().unwrap().buf);
         let card = slot.as_mut().unwrap();
         start(card, ID);
-        card.finish(Some(Ending::Cancelled));
+        card.finish(false);
 
         let view = View { buf, lines: 2 };
         let card = Card::for_view(&mut slot, view, OwedPaints::default());
         card.start();
         assert_eq!(card.lines, 2, "the new prompt's room counts");
         card.paint();
-        assert_eq!(buf_text(&card.buf), [row(FINISHED_MARK, ID)]);
+        assert_eq!(buf_text(&card.buf), [cancelled_row(ID)]);
 
         let other = View {
             buf: Arc::new(SharedBuf::new()),
@@ -1503,7 +2240,7 @@ mod tests {
             "an abandoned card paints nothing itself"
         );
         card.start();
-        assert_eq!(buf_text(&card.buf), [row(FINISHED_MARK, ID)]);
+        assert_eq!(buf_text(&card.buf), [ended_stats(1, 1), cancelled_row(ID)]);
     }
 
     /// The run's opening frame paints at once, so the burst lands either
@@ -1518,12 +2255,7 @@ mod tests {
         let burst = async move {
             sleep(rest).await;
             relay.send(tool_start(ID)).unwrap();
-            relay
-                .send(SessionActivity::ToolDone {
-                    id: ID.into(),
-                    ok: true,
-                })
-                .unwrap();
+            relay.send(settled(ID, true, None, "")).unwrap();
             for piece in ["a", "b"] {
                 relay.send(SessionActivity::Text(piece.into())).unwrap();
             }
@@ -1539,6 +2271,34 @@ mod tests {
             *painted_at.lock().unwrap(),
             [started, started + rest + wait]
         );
-        assert_eq!(buf_text(&card.buf), [row(FINISHED_MARK, ID), now_row("ab")]);
+        assert_eq!(buf_text(&card.buf), [row(FINISHED_MARK, ID), written("ab")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_click_repaints_at_once() {
+        let mut card = card(DEFAULT_LINES);
+        start(&mut card, ID);
+        card.apply(settled(ID, true, None, REPLY));
+        let painted_at = paint_times(&card.buf);
+        let (relay, mut feed) = unbounded_channel();
+        let clicked = async move {
+            sleep(REFRESH / 2).await;
+            relay.send(SessionActivity::Click(1)).unwrap();
+            sleep(REFRESH).await;
+        };
+
+        let started = Instant::now();
+        let mut painter = Painter::new(&mut feed, Some(&mut card));
+        painter.race(clicked).await;
+        drop(painter);
+
+        assert_eq!(
+            *painted_at.lock().unwrap(),
+            [started, started + REFRESH / 2]
+        );
+        assert_eq!(
+            buf_text(&card.buf),
+            [row(FINISHED_MARK, ID), detail_row(REPLY)]
+        );
     }
 }

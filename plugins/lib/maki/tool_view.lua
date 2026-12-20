@@ -55,6 +55,7 @@ export type Opts = {
   max_expand_lines: number?,
   max_line_bytes: number?,
   width: number?,
+  footer: { Line }?,
 }
 type Buf = {
   set_lines: (self: Buf, lines: { Line }, opts: { head: number }?) -> (),
@@ -67,6 +68,7 @@ type Fields = {
   max_expand_lines: number,
   max_line_bytes: number?,
   header: { Line },
+  footer: { Line },
   ring: { Line },
   ring_start: number,
   ring_count: number,
@@ -171,8 +173,9 @@ end
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap. Lines are stored already cut,
--- so a run of huge lines costs no more than short ones while kept for expansion.
+-- max_line_bytes (optional) per-line byte cap, footer (optional) lines shown
+-- last, folded or not. Lines are stored already cut, so a run of huge lines
+-- costs no more than short ones while kept for expansion.
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.
@@ -184,6 +187,7 @@ function ToolView.new(buf: Buf, opts: Opts?): ToolView
     max_expand_lines = (opts and opts.max_expand_lines) or 2000,
     max_line_bytes = opts and opts.max_line_bytes,
     header = {},
+    footer = (opts and opts.footer) or {},
     ring = {},
     ring_start = 1,
     ring_count = 0,
@@ -341,6 +345,10 @@ function ToolView.flush(self: ToolView)
     if self.keep == "head" and notice then
       lines[#lines + 1] = truncate_line(notice, self.max_line_bytes)
     end
+  end
+
+  for _, line in ipairs(self.footer) do
+    lines[#lines + 1] = truncate_line(line, self.max_line_bytes)
   end
 
   -- The header says what runs, so a row that moved to the background keeps

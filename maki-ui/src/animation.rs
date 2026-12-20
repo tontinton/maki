@@ -118,6 +118,10 @@ impl Typewriter {
         &self.buffer
     }
 
+    pub fn ms_per_char(&self) -> u64 {
+        self.ms_per_char
+    }
+
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.reset_anim();
@@ -128,8 +132,7 @@ impl Typewriter {
         mem::take(&mut self.buffer)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_buffer(&mut self, text: &str) {
+    pub fn set_buffer(&mut self, text: &str) {
         self.buffer = text.into();
         let len = self.buffer.chars().count();
         self.visible_len = len;

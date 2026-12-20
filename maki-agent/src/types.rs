@@ -532,6 +532,9 @@ pub struct ToolStartEvent {
     pub input: Option<ToolInput>,
     pub raw_input: Option<serde_json::Value>,
     pub output: Option<ToolOutput>,
+    /// What a live card shows for the call in place of the header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_header: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1195,6 +1198,23 @@ impl SnapshotLine {
             }],
         }
     }
+}
+
+/// A named style `reveal:<key>:<style>` asks the UI to type the span out like
+/// streamed text, drawn in `<style>`. The key is the span's identity: the same
+/// key with longer text types on from where it was, a new key on a live row
+/// types from the start, and anything else shows at once.
+const REVEAL_PREFIX: &str = "reveal:";
+const REVEAL_SEP: char = ':';
+
+pub fn reveal_style(key: u64, style: &str) -> SpanStyle {
+    SpanStyle::Named(format!("{REVEAL_PREFIX}{key}{REVEAL_SEP}{style}"))
+}
+
+/// The key and the style a `reveal:` name carries.
+pub fn parse_reveal(name: &str) -> Option<(u64, &str)> {
+    let (key, style) = name.strip_prefix(REVEAL_PREFIX)?.split_once(REVEAL_SEP)?;
+    Some((key.parse().ok()?, style))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
