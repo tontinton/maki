@@ -81,9 +81,24 @@ maki.api.register_tool({
 
     local path = maki.fs.abspath(raw)
 
-    if ctx:config("attribution", true) and not input.append then
-      local spec = ctx:model_spec()
-      content = attribution.stamp(content, path, spec)
+    local attributed = false
+    local attr_mode = ctx:config("attribution", "off")
+    if
+      not input.append
+      and (attr_mode == "new" or attr_mode == "overwrite" or attr_mode == "touched")
+      and attribution.can_stamp(path)
+    then
+      local follow_symlinks = ctx:config("attribution_follow_symlinks", false) == true
+      local meta = maki.fs.metadata(path, { follow = follow_symlinks })
+      local is_blocked_symlink = not follow_symlinks and meta ~= nil and meta.is_symlink
+      if not is_blocked_symlink and (attr_mode ~= "new" or meta == nil) then
+        local spec = ctx:model_spec()
+        local stamped = attribution.stamp(content, path, spec)
+        if stamped ~= content then
+          content = stamped
+          attributed = true
+        end
+      end
     end
 
     local parent = maki.fs.dirname(path)
@@ -109,6 +124,9 @@ maki.api.register_tool({
       if meta then
         llm_output = string.format("%s (file now %d bytes)", llm_output, meta.size)
       end
+    end
+    if attributed then
+      llm_output = llm_output .. "; attribution header prepended"
     end
     local annotation = string.format("%d bytes", byte_count)
 

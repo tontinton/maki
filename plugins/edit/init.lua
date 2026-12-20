@@ -1,3 +1,4 @@
+local attribution = require("maki.attribution")
 local shorten_path = require("maki.shorten_path")
 local ToolView = require("maki.tool_view")
 local fuzzy_replace = require("maki.fuzzy_replace")
@@ -206,7 +207,7 @@ local function diff_restore(blocks_from)
   end
 end
 
-local function apply_edit(path, transform)
+local function apply_edit(path, ctx, transform)
   path = maki.fs.abspath(path)
 
   local before, read_err = maki.fs.read(path)
@@ -219,6 +220,20 @@ local function apply_edit(path, transform)
     return nil, transform_err
   end
 
+  local attributed = false
+  if ctx and ctx:config("attribution", "off") == "touched" and attribution.can_stamp(path) then
+    local follow_symlinks = ctx:config("attribution_follow_symlinks", false) == true
+    local meta = follow_symlinks and nil or maki.fs.metadata(path, { follow = false })
+    if not (meta and meta.is_symlink) then
+      local spec = ctx:model_spec()
+      local stamped = attribution.stamp(after, path, spec)
+      if stamped ~= after then
+        after = stamped
+        attributed = true
+      end
+    end
+  end
+
   local _, write_err = maki.fs.write(path, after)
   if write_err then
     return nil, "write error: " .. tostring(write_err)
@@ -228,13 +243,18 @@ local function apply_edit(path, transform)
     path = path,
     before = before,
     after = after,
+    attributed = attributed,
   }
 end
 
 local function diff_result(edit_result, summary)
   local shift = shift_note(edit_result.before, edit_result.after)
+  local llm_output = shift and summary .. "; " .. shift or summary
+  if edit_result.attributed then
+    llm_output = llm_output .. "; attribution header prepended"
+  end
   return {
-    llm_output = shift and summary .. "; " .. shift or summary,
+    llm_output = llm_output,
     diff_path = edit_result.path,
     diff_before = edit_result.before,
     diff_after = edit_result.after,
@@ -301,9 +321,9 @@ maki.api.register_tool({
     return { { old = input.old_string, new = input.new_string } }
   end),
 
-  handler = function(input)
+  handler = function(input, ctx)
     local approximate = false
-    local result, err = apply_edit(input.path, function(content)
+    local result, err = apply_edit(input.path, ctx, function(content)
       local replaced, replace_err, inexact =
         fuzzy_replace.replace(content, input.old_string, input.new_string, input.replace_all or false)
       approximate = inexact and true or false
@@ -375,14 +395,14 @@ register_tool_if(opts.multiedit, {
     return blocks
   end),
 
-  handler = function(input)
+  handler = function(input, ctx)
     local edits = input.edits
     if #edits == 0 then
       return { llm_output = "provide at least one edit", is_error = true }
     end
 
     local drifted = {}
-    local result, err = apply_edit(input.path, function(content)
+    local result, err = apply_edit(input.path, ctx, function(content)
       for i, edit in ipairs(edits) do
         local replaced, replace_err, inexact =
           fuzzy_replace.replace(content, edit.old_string, edit.new_string, edit.replace_all or false)
@@ -455,8 +475,8 @@ register_tool_if(opts.edit_lines, {
     return { { new = input.new_string, nr = input.start } }
   end),
 
-  handler = function(input)
-    local result, err = apply_edit(input.path, function(content)
+  handler = function(input, ctx)
+    local result, err = apply_edit(input.path, ctx, function(content)
       return replace_lines(content, input.start, input["end"], input.new_string, input.expect)
     end)
     if not result then
@@ -504,8 +524,8 @@ register_tool_if(opts.insert_lines, {
     return { { new = input.new_string, nr = input.line + 1 } }
   end),
 
-  handler = function(input)
-    local result, err = apply_edit(input.path, function(content)
+  handler = function(input, ctx)
+    local result, err = apply_edit(input.path, ctx, function(content)
       return insert_after(content, input.line, input.new_string)
     end)
     if not result then

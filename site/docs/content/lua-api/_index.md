@@ -3179,13 +3179,15 @@ print(("lines 101-%d of %d"):format(100 + #page.lines, page.total))
 ### `maki.fs.metadata()` {#maki-fs-metadata}
 
 ```lua
-maki.fs.metadata({path})
+maki.fs.metadata({path}, {opts?})
 ```
 
 Get metadata for the file or directory at {path}.
 Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
 and `mtime` (number, fractional seconds since the Unix epoch; absent when the
-filesystem does not report a modification time).
+filesystem does not report a modification time). With `{ follow = false }`,
+inspects the entry itself rather than following symlinks and includes
+`is_symlink` (boolean).
 If {path} does not exist, returns nil with no error.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
@@ -3193,6 +3195,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative path.
+- `{opts?}` (`table?`) Options table: `follow` (boolean, default true).
 
 **Returns:** (`table?`, `string?`) Metadata table, nil if missing, or nil plus an error message.
 
@@ -9681,16 +9684,22 @@ shown as full source, larger ones as their public interface.
 -- comment, and anything whose type maki does not know is returned untouched
 -- rather than risk corrupting it.
 
+--- Returns true when {path} has a known comment style and can be stamped.
+function M.can_stamp(path)
+
 --- Prepends an attribution header to {content} for the file at {path}, naming
---- {spec}. Returns {content} unchanged when it is empty, {spec} is missing, the
---- file type is unknown, or it already opens with an attribution header. A
---- shebang is kept, so the header lands below it.
+--- {spec}. Returns {content} unchanged when it is empty, {spec} is missing or
+--- unsafe, the file type is unknown, or it already opens with an attribution
+--- header. Protected leading constructs (UTF-8 BOM, shebang, PEP 263 cookie,
+--- `Dockerfile` `# syntax=`, XML declaration, closed YAML frontmatter, and CSS
+--- `@charset`) stay first so the header lands below them.
 function M.stamp(content, path, spec)
 
 --- Reads the file at {path}, stamps it, and writes it back. Returns true when
 --- the file is stamped or needs no stamp, or false plus the reason when it
---- cannot be read or written. Files of an unknown type stay untouched.
-function M.stamp_file(path, spec)
+--- cannot be read or written. Files of an unknown type stay untouched, and
+--- symlinks are skipped unless `{ follow_symlinks = true }` is passed.
+function M.stamp_file(path, spec, opts)
 ```
 
 ### `require("maki.color")`

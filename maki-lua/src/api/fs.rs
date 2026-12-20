@@ -577,10 +577,13 @@ async fn read_lines(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pa
 /// Get metadata for the file or directory at {path}.
 /// Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
 /// and `mtime` (number, fractional seconds since the Unix epoch; absent when the
-/// filesystem does not report a modification time).
+/// filesystem does not report a modification time). With `{ follow = false }`,
+/// inspects the entry itself rather than following symlinks and includes
+/// `is_symlink` (boolean).
 /// If {path} does not exist, returns nil with no error.
 ///
 /// @param path string Absolute or relative path.
+/// @param opts table? Options table: `follow` (boolean, default true).
 /// @return (table?, string?) Metadata table, nil if missing, or nil plus an error message.
 /// @example
 /// local meta = maki.fs.metadata("src/main.rs")
@@ -588,14 +591,26 @@ async fn read_lines(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pa
 ///   print("size: " .. meta.size)
 /// end
 #[lua_fn(guard = FsRead)]
-async fn metadata(lua: Lua, path: String) -> LuaResult<Pair<Table>> {
+async fn metadata(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
     let abs = try_pair!(make_absolute(&path));
-    match tokio::fs::metadata(&abs).await {
+    let follow = opts
+        .as_ref()
+        .and_then(|o| o.opt_bool("follow"))
+        .unwrap_or(true);
+    let result = if follow {
+        tokio::fs::metadata(&abs).await
+    } else {
+        tokio::fs::symlink_metadata(&abs).await
+    };
+    match result {
         Ok(meta) => {
             let tbl = lua.create_table()?;
             tbl.set("size", meta.len())?;
             tbl.set("is_file", meta.is_file())?;
             tbl.set("is_dir", meta.is_dir())?;
+            if !follow {
+                tbl.set("is_symlink", meta.file_type().is_symlink())?;
+            }
             if let Ok(modified) = meta.modified()
                 && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
             {
@@ -2764,6 +2779,35 @@ mod tests {
             rm.call_async((dir.to_str().unwrap(), opts)).await.unwrap();
         assert!(matches!(ok, mlua::Value::Boolean(true)));
         assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn metadata_follow_false_reports_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target.py");
+        std::fs::write(&target, "print(1)\n").unwrap();
+        let link = tmp.path().join("link.py");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let lua = Lua::new();
+        let tbl =
+            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
+        let metadata: mlua::Function = tbl.get("metadata").unwrap();
+
+        let (followed, _): (Table, mlua::Value) =
+            metadata.call_async(link.to_str().unwrap()).await.unwrap();
+        assert!(followed.get::<bool>("is_file").unwrap());
+        assert!(followed.get::<Option<bool>>("is_symlink").unwrap().is_none());
+
+        let opts = lua.create_table().unwrap();
+        opts.set("follow", false).unwrap();
+        let (lstat, _): (Table, mlua::Value) = metadata
+            .call_async((link.to_str().unwrap(), opts))
+            .await
+            .unwrap();
+        assert!(!lstat.get::<bool>("is_file").unwrap());
+        assert!(lstat.get::<bool>("is_symlink").unwrap());
     }
 
     #[cfg(unix)]

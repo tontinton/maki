@@ -528,18 +528,49 @@ local function collect_commands(node, source)
   return out
 end
 
--- Output redirections whose target a command creates a file at, for
--- attribution. Expansions that are not plain text (`$VAR`, backticks) are
--- skipped: a guessed path risks stamping the wrong file.
+local DEV_TARGETS = {
+  ["/dev/null"] = true,
+  ["/dev/stdout"] = true,
+  ["/dev/stderr"] = true,
+  ["/dev/tty"] = true,
+}
+
+local DIR_CHANGE_COMMANDS = {
+  cd = true,
+  pushd = true,
+  popd = true,
+}
+
+-- Output redirections whose target a command writes a file at, for
+-- attribution. Stderr-only redirects (`2>`), special devices, and expansions
+-- that are not plain text (`$VAR`, backticks) are skipped: a guessed path
+-- risks stamping the wrong file.
+local function changes_dir(node, source)
+  if node:type() == "command" and DIR_CHANGE_COMMANDS[command_name(node, source)] then
+    return true
+  end
+  for child in node:iter_children() do
+    if child:named() and changes_dir(child, source) then
+      return true
+    end
+  end
+  return false
+end
+
 local function collect_redirect_targets(node, source, targets)
   if node:type() == "file_redirect" then
     local text = node_text(node, source)
-    if text:find(WRITES_FILE_PATTERN) and not text:find(DEV_NULL, 1, true) then
-      local target = text:match("^[%d&]*>+%s*(.+)$")
-      if target then
+    if text:find(WRITES_FILE_PATTERN) then
+      local prefix, ops, target = text:match("^([%d&]*)(>+)|?%s*(.+)$")
+      if prefix ~= "2" and target then
         target = target:gsub('^"(.*)"$', "%1"):gsub("^'(.*)'$", "%1")
-        if target ~= "" and not target:find("$", 1, true) and not target:find("`", 1, true) then
-          targets[#targets + 1] = target
+        if
+          target ~= ""
+          and not DEV_TARGETS[target]
+          and not target:find("$", 1, true)
+          and not target:find("`", 1, true)
+        then
+          targets[#targets + 1] = { target = target, append = ops == ">>" }
         end
       end
     end
@@ -551,25 +582,33 @@ local function collect_redirect_targets(node, source, targets)
   end
 end
 
--- Absolute paths the command may write through output redirection, resolved
--- against {workdir}, or nil when the command does not parse.
+-- Absolute, stampable paths the command may write through output redirection,
+-- resolved against {workdir}, or nil when the command does not parse or
+-- changes directory internally.
 local function redirect_targets(command, workdir)
   local parser = maki.treesitter.get_parser(command, "bash")
   if not parser then
     return nil
   end
   local root = parser:parse()[1]:root()
-  if root:has_error() then
+  if root:has_error() or changes_dir(root, command) then
     return nil
   end
-  local found, seen, resolved = {}, {}, {}
+  local found, by_path, resolved = {}, {}, {}
   collect_redirect_targets(root, command, found)
-  for _, target in ipairs(found) do
-    local path = workdir and maki.fs.joinpath(workdir, target) or target
+  for _, item in ipairs(found) do
+    local is_home = item.target == "~" or item.target:sub(1, 2) == "~/"
+    local path = (workdir and not is_home) and maki.fs.joinpath(workdir, item.target) or item.target
     local abs = maki.fs.abspath(path)
-    if abs and not seen[abs] then
-      seen[abs] = true
-      resolved[#resolved + 1] = abs
+    if abs and attribution.can_stamp(abs) then
+      local existing = by_path[abs]
+      if existing then
+        existing.append = existing.append and item.append
+      else
+        local entry = { path = abs, append = item.append }
+        by_path[abs] = entry
+        resolved[#resolved + 1] = entry
+      end
     end
   end
   return resolved
@@ -720,29 +759,32 @@ maki.api.register_tool({
     local file_note = opts.file_tool_note and ctx:output_mode() ~= "full" and file_tool_note(command, ctx) or nil
     local notes = { file_note }
 
-    local rewritten = rtk_rewrite(command, ctx)
-    if rewritten then
-      command = rewritten
-    end
-
-    -- Attribution stamps files this command creates through output
-    -- redirection, the same header the write tool adds. The snapshot tells a
-    -- creation apart from an overwrite or an append, and only creations get
-    -- stamped. Best-effort: a stamp that cannot land leaves the file alone.
+    -- Attribution stamps files this command writes through output redirection,
+    -- computed from the original command before rtk rewrites it. Best-effort:
+    -- a stamp that cannot land leaves the file alone and logs a warning.
     local created_snapshot
-    if ctx:config("attribution", true) then
-      local targets = redirect_targets(command, workdir)
-      if targets then
-        local spec = ctx:model_spec()
+    local attr_mode = ctx:config("attribution", "off")
+    if attr_mode == "new" or attr_mode == "overwrite" or attr_mode == "touched" then
+      local spec = ctx:model_spec()
+      local targets = spec and spec ~= "" and redirect_targets(command, workdir) or nil
+      if targets and #targets > 0 then
+        local follow_symlinks = ctx:config("attribution_follow_symlinks", false) == true
         created_snapshot = {}
-        for _, path in ipairs(targets) do
+        for _, target in ipairs(targets) do
           created_snapshot[#created_snapshot + 1] = {
-            path = path,
-            existed = maki.fs.metadata(path) ~= nil,
+            path = target.path,
+            existed = maki.fs.metadata(target.path, { follow = follow_symlinks }) ~= nil,
+            stamp_existing = attr_mode == "touched" and not target.append,
+            follow_symlinks = follow_symlinks,
             spec = spec,
           }
         end
       end
+    end
+
+    local rewritten = rtk_rewrite(command, ctx)
+    if rewritten then
+      command = rewritten
     end
 
     local buf, view = create_bash_view(command, ctx)
@@ -889,8 +931,15 @@ maki.api.register_tool({
       finishing = true
       if exit_code == 0 and created_snapshot then
         for _, entry in ipairs(created_snapshot) do
-          if not entry.existed then
-            attribution.stamp_file(entry.path, entry.spec)
+          if ctx:cancelled() or finished then
+            break
+          end
+          if entry.stamp_existing or not entry.existed then
+            local ok, stamp_err =
+              attribution.stamp_file(entry.path, entry.spec, { follow_symlinks = entry.follow_symlinks })
+            if not ok then
+              maki.log.warn("bash: attribution failed for " .. entry.path .. ": " .. tostring(stamp_err))
+            end
           end
         end
       end
