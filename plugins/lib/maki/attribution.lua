@@ -229,4 +229,23 @@ function M.stamp(content, path, spec)
   return header .. "\n" .. content
 end
 
+--- Reads the file at {path}, stamps it, and writes it back. Returns true when
+--- the file is stamped or needs no stamp, or false plus the reason when it
+--- cannot be read or written. Files of an unknown type stay untouched.
+function M.stamp_file(path, spec)
+  local content, read_err = maki.fs.read(path)
+  if content == nil then
+    return false, read_err or "cannot read " .. path
+  end
+  local stamped = M.stamp(content, path, spec)
+  if stamped == content then
+    return true
+  end
+  local ok, write_err = maki.fs.write(path, stamped)
+  if not ok then
+    return false, write_err or "cannot write " .. path
+  end
+  return true
+end
+
 return M

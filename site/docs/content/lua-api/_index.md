@@ -9686,6 +9686,11 @@ shown as full source, larger ones as their public interface.
 --- file type is unknown, or it already opens with an attribution header. A
 --- shebang is kept, so the header lands below it.
 function M.stamp(content, path, spec)
+
+--- Reads the file at {path}, stamps it, and writes it back. Returns true when
+--- the file is stamped or needs no stamp, or false plus the reason when it
+--- cannot be read or written. Files of an unknown type stay untouched.
+function M.stamp_file(path, spec)
 ```
 
 ### `require("maki.color")`

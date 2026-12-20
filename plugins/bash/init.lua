@@ -1,6 +1,7 @@
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
 local partial = require("maki.partial")
+local attribution = require("maki.attribution")
 local bash_log = require("bash_log")
 
 local RTK_REWRITE_TIMEOUT_MS = 2000
@@ -527,6 +528,53 @@ local function collect_commands(node, source)
   return out
 end
 
+-- Output redirections whose target a command creates a file at, for
+-- attribution. Expansions that are not plain text (`$VAR`, backticks) are
+-- skipped: a guessed path risks stamping the wrong file.
+local function collect_redirect_targets(node, source, targets)
+  if node:type() == "file_redirect" then
+    local text = node_text(node, source)
+    if text:find(WRITES_FILE_PATTERN) and not text:find(DEV_NULL, 1, true) then
+      local target = text:match("^[%d&]*>+%s*(.+)$")
+      if target then
+        target = target:gsub('^"(.*)"$', "%1"):gsub("^'(.*)'$", "%1")
+        if target ~= "" and not target:find("$", 1, true) and not target:find("`", 1, true) then
+          targets[#targets + 1] = target
+        end
+      end
+    end
+  end
+  for child in node:iter_children() do
+    if child:named() then
+      collect_redirect_targets(child, source, targets)
+    end
+  end
+end
+
+-- Absolute paths the command may write through output redirection, resolved
+-- against {workdir}, or nil when the command does not parse.
+local function redirect_targets(command, workdir)
+  local parser = maki.treesitter.get_parser(command, "bash")
+  if not parser then
+    return nil
+  end
+  local root = parser:parse()[1]:root()
+  if root:has_error() then
+    return nil
+  end
+  local found, seen, resolved = {}, {}, {}
+  collect_redirect_targets(root, command, found)
+  for _, target in ipairs(found) do
+    local path = workdir and maki.fs.joinpath(workdir, target) or target
+    local abs = maki.fs.abspath(path)
+    if abs and not seen[abs] then
+      seen[abs] = true
+      resolved[#resolved + 1] = abs
+    end
+  end
+  return resolved
+end
+
 local description = [[Execute a bash command.
 Commands run in the session's working directory (see Environment) by default.
 
@@ -677,6 +725,26 @@ maki.api.register_tool({
       command = rewritten
     end
 
+    -- Attribution stamps files this command creates through output
+    -- redirection, the same header the write tool adds. The snapshot tells a
+    -- creation apart from an overwrite or an append, and only creations get
+    -- stamped. Best-effort: a stamp that cannot land leaves the file alone.
+    local created_snapshot
+    if ctx:config("attribution", true) then
+      local targets = redirect_targets(command, workdir)
+      if targets then
+        local spec = ctx:model_spec()
+        created_snapshot = {}
+        for _, path in ipairs(targets) do
+          created_snapshot[#created_snapshot + 1] = {
+            path = path,
+            existed = maki.fs.metadata(path) ~= nil,
+            spec = spec,
+          }
+        end
+      end
+    end
+
     local buf, view = create_bash_view(command, ctx)
 
     -- The reply comes from `collected` until the call moves to the
@@ -819,6 +887,13 @@ maki.api.register_tool({
       -- A stop landing while the log drains still has to answer for the
       -- call, so `finished` waits until the reply is on its way.
       finishing = true
+      if exit_code == 0 and created_snapshot then
+        for _, entry in ipairs(created_snapshot) do
+          if not entry.existed then
+            attribution.stamp_file(entry.path, entry.spec)
+          end
+        end
+      end
       if log then
         pcall(log.drain, log)
       end
