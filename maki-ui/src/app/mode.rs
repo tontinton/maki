@@ -233,17 +233,22 @@ mod separator_tests {
     use crate::app::tests::test_app;
     use crate::theme;
     use maki_agent::SpanStyle;
+    use std::sync::MutexGuard;
 
     const SEP_PLUGIN: &str = "separator_tests";
     const SEP_NAMED_STYLE: &str = "error";
 
-    fn app_with_clean_theme() -> App {
-        theme::clear_style_overrides(SEP_PLUGIN);
+    /// The theme and its overrides are crate-global, so these tests take the
+    /// same lock as the theme tests and start from no overrides at all.
+    fn locked_clean_theme() -> (MutexGuard<'static, ()>, App) {
+        let lock = theme::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        theme::clear_all_style_overrides_for_test();
         theme::set(
             theme::load_by_name(theme::BUNDLED_THEMES[0].name)
                 .expect("the bundled default theme must parse"),
         );
-        test_app()
+        let app = test_app();
+        (lock, app)
     }
 
     fn override_separator() {
@@ -257,7 +262,7 @@ mod separator_tests {
 
     #[test]
     fn a_set_separator_wins_at_rest_and_while_working() {
-        let mut app = app_with_clean_theme();
+        let (_lock, mut app) = locked_clean_theme();
         override_separator();
 
         let painted = theme::current().error;
@@ -265,13 +270,11 @@ mod separator_tests {
 
         app.status = Status::Streaming;
         assert_eq!(app.separator_style(), painted, "wins over the busy dim");
-
-        theme::clear_style_overrides(SEP_PLUGIN);
     }
 
     #[test]
     fn an_unset_separator_follows_the_mode_and_the_busy_dim() {
-        let mut app = app_with_clean_theme();
+        let (_lock, mut app) = locked_clean_theme();
 
         assert_eq!(app.separator_style(), app.effective_mode_style());
 
