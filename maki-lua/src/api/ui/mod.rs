@@ -20,8 +20,8 @@ use crate::api::keymap::{
 use crate::api::util::command::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
     HintEntry, HintWriter, InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit,
-    SegmentEntry, TextEdit, UiAction, WinCommand, WinEvent, ui_json_roundtrip, ui_roundtrip,
-    ui_send,
+    SegmentEntry, TextEdit, UiAction, WinCommand, WinEvent, NO_UI_ERR, ui_json_roundtrip,
+    ui_roundtrip, ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -1510,7 +1510,7 @@ pub(crate) const set_theme_style__doc: FnDoc = FnDoc {
             desc: "A theme style name like `\"error\"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.",
         },
     ],
-    returns: "",
+    returns: "(boolean) `true`, or `nil, err` when the theme refuses the name or the style.",
     guard: None,
     value: false,
     example: "maki.ui.set_theme_style(\"separator\", { fg = \"#ff79c6\" })\n-- back to the theme:\nmaki.ui.set_theme_style(\"separator\", nil)",
@@ -1535,8 +1535,10 @@ lua_table! {
     ///   Plugin actions still run.
     /// - `open_editor` returns -1.
     /// - `flash` writes to the log.
-    /// - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape`, `set_theme_style` and `input_rules` have no effect.
+    /// - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
     ///   `input_rules` still throws on a bad rule, so a plugin's tests catch it.
+    /// - `set_theme_style` answers `true` and paints nothing: there is no theme to
+    ///   override.
     /// - `get_theme_palette` returns an empty table: without a screen no theme
     ///   is loaded, so nothing publishes a palette.
     ///
@@ -1749,17 +1751,29 @@ pub(crate) fn create_ui_table(
     let tx = ui_action_tx.clone();
     t.set(
         SET_THEME_STYLE,
-        lua.create_function(move |_lua, (name, style): (String, mlua::Value)| {
-            let style = parse_theme_style(&style)?;
-            let _ = ui_send(
-                tx.as_ref(),
-                UiAction::SetThemeStyle {
+        lua.create_async_function(move |_lua, (name, style): (String, mlua::Value)| {
+            let p = Arc::clone(&p);
+            let tx = tx.clone();
+            async move {
+                let style = parse_theme_style(&style)?;
+                let reply = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::SetThemeStyle {
                     plugin: Arc::clone(&p),
                     name,
                     style,
-                },
-            );
-            Ok(())
+                    reply_tx,
+                })
+                .await;
+                // A missing UI is the documented headless no-op, so it stays a
+                // success; every other failure, a refused override included,
+                // reaches the caller as `(nil, err)`.
+                let reply = match reply {
+                    Ok(reply) => reply,
+                    Err(NO_UI_ERR) => return Ok((Some(true), None)),
+                    Err(e) => return Ok(err_pair(e)),
+                };
+                try_pair!(reply);
+                Ok((Some(true), None))
+            }
         })?,
     )?;
 
@@ -1953,6 +1967,55 @@ mod tests {
         let lua = Lua::new();
         let table = get_theme_palette(&lua).unwrap();
         assert_eq!(table.get::<String>("cyan").unwrap(), "6");
+    }
+
+    const REFUSED_STYLE: &str = "nope is not a style a theme can paint";
+
+    /// Stands in for the UI event loop: every `set_theme_style` action is
+    /// answered with {reply}, the way `theme::set_style_override` would.
+    async fn ui_answering(reply: Result<(), String>) -> (Lua, UnboundedSender<UiAction>) {
+        let (tx, mut rx) = unbounded_channel::<UiAction>();
+        std::thread::spawn(move || {
+            while let Some(UiAction::SetThemeStyle { reply_tx, .. }) = rx.blocking_recv() {
+                let _ = reply_tx.send(reply.clone());
+            }
+        });
+        let lua = Lua::new();
+        let reach = PluginReach::new(PluginPermissions::trusted());
+        let t = create_ui_table(&lua, Some(tx.clone()), Arc::from(INPUT_PLUGIN), reach).unwrap();
+        lua.globals().set("ui", t).unwrap();
+        (lua, tx)
+    }
+
+    async fn set_theme_style_pair(lua: &Lua) -> (Option<bool>, Option<String>) {
+        lua.load(r##"return ui.set_theme_style("separator", { fg = "#ff0000" })"##)
+            .eval_async()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_theme_style_answers_true_when_the_ui_takes_the_paint() {
+        let (lua, _tx) = ui_answering(Ok(())).await;
+        assert_eq!(set_theme_style_pair(&lua).await, (Some(true), None));
+    }
+
+    #[tokio::test]
+    async fn set_theme_style_surfaces_a_refusal_in_the_err_slot() {
+        let (lua, _tx) = ui_answering(Err(REFUSED_STYLE.to_owned())).await;
+        assert_eq!(
+            set_theme_style_pair(&lua).await,
+            (None, Some(REFUSED_STYLE.to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn set_theme_style_headless_is_a_documented_no_op_success() {
+        let lua = Lua::new();
+        let reach = PluginReach::new(PluginPermissions::trusted());
+        let t = create_ui_table(&lua, None, Arc::from(INPUT_PLUGIN), reach).unwrap();
+        lua.globals().set("ui", t).unwrap();
+        assert_eq!(set_theme_style_pair(&lua).await, (Some(true), None));
     }
 
     fn footer_entry(lua: &Lua, key: &str, label: &str) -> Table {

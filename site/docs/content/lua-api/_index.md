@@ -7843,8 +7843,10 @@ still work. The calls that need a screen behave like this:
   Plugin actions still run.
 - `open_editor` returns -1.
 - `flash` writes to the log.
-- `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape`, `set_theme_style` and `input_rules` have no effect.
+- `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
   `input_rules` still throws on a bad rule, so a plugin's tests catch it.
+- `set_theme_style` answers `true` and paints nothing: there is no theme to
+  override.
 - `get_theme_palette` returns an empty table: without a screen no theme
   is loaded, so nothing publishes a palette.
 
@@ -8575,6 +8577,8 @@ Repaints one theme style, such as `"separator"` or `"panel_border"`, and keeps i
 
 - `{name}` (`string`) The `[ui]` key to paint, e.g. `"separator"` for the rule under the transcript and around the input box. A name the theme does not paint changes nothing.
 - `{style}` (`string|table|nil`) A theme style name like `"error"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.
+
+**Returns:** (`boolean`) `true`, or `nil, err` when the theme refuses the name or the style.
 
 **Example:**
 

@@ -790,11 +790,13 @@ pub enum UiAction {
     },
     Flash(String),
     /// `maki.ui.set_theme_style`: `[ui] {name}` takes {style} until the plugin
-    /// clears it with `None` or unloads.
+    /// clears it with `None` or unloads. `reply_tx` answers the refusal a
+    /// bad name or style is, so the Lua caller sees it as `(nil, err)`.
     SetThemeStyle {
         plugin: Arc<str>,
         name: String,
         style: Option<SpanStyle>,
+        reply_tx: oneshot::Sender<Result<(), String>>,
     },
     SetWindowTitle(String),
     OpenEditor {

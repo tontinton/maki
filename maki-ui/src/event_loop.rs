@@ -1438,10 +1438,13 @@ impl<'t> EventLoop<'t> {
                 plugin,
                 name,
                 style,
+                reply_tx,
             } => {
-                if let Err(error) = crate::theme::set_style_override(&plugin, &name, style) {
+                let result = crate::theme::set_style_override(&plugin, &name, style);
+                if let Err(error) = &result {
                     warn!(%error, %name, %plugin, "failed to override a theme style");
                 }
+                let _ = reply_tx.send(result);
             }
             UiAction::SetWindowTitle(title) => {
                 if let Err(error) = terminal::set_window_title(&title) {
