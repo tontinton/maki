@@ -9672,6 +9672,22 @@ print(t.name) -- maki
 These ship inside maki; `require` them from any plugin. Small modules are
 shown as full source, larger ones as their public interface.
 
+### `require("maki.attribution")`
+
+```lua
+-- Stamps files maki writes with a one-line header naming the model that
+-- produced them, so generated code carries its own credit. The comment style
+-- follows the file's extension: a header lands only where the file can hold a
+-- comment, and anything whose type maki does not know is returned untouched
+-- rather than risk corrupting it.
+
+--- Prepends an attribution header to {content} for the file at {path}, naming
+--- {spec}. Returns {content} unchanged when it is empty, {spec} is missing, the
+--- file type is unknown, or it already opens with an attribution header. A
+--- shebang is kept, so the header lands below it.
+function M.stamp(content, path, spec)
+```
+
 ### `require("maki.color")`
 
 ```lua
