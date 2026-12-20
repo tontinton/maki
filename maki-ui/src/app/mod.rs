@@ -2697,6 +2697,7 @@ impl App {
             | self.btw_modal.poll()
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
+            | self.command_palette.refresh(&self.input_box.buffer)
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.usage_modal.poll(&self.usage_slot)

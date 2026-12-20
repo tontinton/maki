@@ -3,8 +3,11 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_agent::command::{COMPACT_DESCRIPTION, CustomCommand, PromptCommand};
-use maki_agent::{McpPromptInfo, McpSnapshotReader};
-use maki_lua::{LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach, SENDS_PROMPT};
+use maki_agent::{McpPromptInfo, McpSnapshot, McpSnapshotReader};
+use maki_lua::{
+    LuaCommandInfo, LuaCommandReader, LuaCommandSnapshot, Missing, Permission, PluginReach,
+    SENDS_PROMPT,
+};
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Nucleo, Utf32String};
 use ratatui::Frame;
@@ -14,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
 use crate::components::input::{COMMAND_PREFIX, sent_text};
+use crate::repaint::{Dirty, Watch};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
@@ -275,11 +279,9 @@ pub struct CommandPalette {
     filtered: Vec<Match>,
     custom: Arc<[CustomCommand]>,
     mcp_reader: McpSnapshotReader,
-    mcp_prompts: Vec<McpPromptInfo>,
-    mcp_generation: u64,
+    mcp: Watch<McpSnapshot>,
     lua_reader: LuaCommandReader,
-    lua_commands: Vec<LuaCommandInfo>,
-    lua_generation: u64,
+    lua: Watch<LuaCommandSnapshot>,
     nucleo: Nucleo<CommandItem>,
     matcher: Matcher,
     current_arg_count: usize,
@@ -292,15 +294,9 @@ impl CommandPalette {
         mcp_reader: McpSnapshotReader,
         lua_reader: LuaCommandReader,
     ) -> Self {
-        let snap = mcp_reader.load();
-        let mcp_generation = snap.generation;
-        let prompts = snap.prompts.clone();
-
-        let lua_snap = lua_reader.load();
-        let lua_generation = lua_snap.generation;
-        let lua_commands = lua_snap.commands.clone();
-
-        let nucleo = Self::build_nucleo(&custom_commands, &prompts, &lua_commands);
+        let mcp = mcp_reader.load_full();
+        let lua = Arc::clone(&lua_reader.load());
+        let nucleo = Self::build_nucleo(&custom_commands, &mcp.prompts, &lua.commands);
         Self {
             synced_version: None,
             tracking_query: false,
@@ -309,11 +305,9 @@ impl CommandPalette {
             filtered: Vec::new(),
             custom: custom_commands,
             mcp_reader,
-            mcp_prompts: prompts,
-            mcp_generation,
+            mcp: Watch::seeded(mcp),
             lua_reader,
-            lua_commands,
-            lua_generation,
+            lua: Watch::seeded(lua),
             nucleo,
             matcher: Matcher::new(Config::DEFAULT),
             current_arg_count: 0,
@@ -435,28 +429,28 @@ impl CommandPalette {
         self.selected = self.filtered.len();
     }
 
+    pub fn refresh(&mut self, input: &TextBuffer) -> Dirty {
+        let changed = self.mcp.poll(self.mcp_reader.load_full())
+            | self.lua.poll(Arc::clone(&self.lua_reader.load()));
+        if changed == Dirty::NO {
+            return Dirty::NO;
+        }
+        self.nucleo = Self::build_nucleo(&self.custom, self.mcp_prompts(), self.lua_commands());
+        if !self.tracking_query {
+            return Dirty::NO;
+        }
+        let was_open = self.is_open();
+        self.sync(input.value());
+        Dirty::from(was_open || self.is_open())
+    }
+
     /// The box keeps one buffer for life and its version only climbs, so a
     /// version we have seen means text we already matched.
     fn follow(&mut self, input: &TextBuffer) {
         let version = input.version();
-        let edited = self.synced_version.replace(version) != Some(version);
-        if !edited && !self.tracking_query {
-            return;
+        if self.synced_version.replace(version) != Some(version) {
+            self.sync(input.value());
         }
-
-        let mcp_snap = self.mcp_reader.load();
-        let lua_snap = self.lua_reader.load();
-        if mcp_snap.generation != self.mcp_generation || lua_snap.generation != self.lua_generation
-        {
-            self.mcp_generation = mcp_snap.generation;
-            self.mcp_prompts = mcp_snap.prompts.clone();
-            self.lua_generation = lua_snap.generation;
-            self.lua_commands = lua_snap.commands.clone();
-            self.nucleo = Self::build_nucleo(&self.custom, &self.mcp_prompts, &self.lua_commands);
-        } else if !edited {
-            return;
-        }
-        self.sync(input.value());
     }
 
     fn sync(&mut self, input: &str) {
@@ -607,8 +601,8 @@ impl CommandPalette {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.name.to_string(),
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).slash_name(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).slash_name(),
-            CommandType::Lua(i) => self.lua_commands[i].name.to_string(),
+            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts()[i]).slash_name(),
+            CommandType::Lua(i) => self.lua_commands()[i].name.to_string(),
         }
     }
 
@@ -616,8 +610,8 @@ impl CommandPalette {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.max_args > 0,
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).takes_args(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).takes_args(),
-            CommandType::Lua(i) => self.lua_commands[i].max_args > 0,
+            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts()[i]).takes_args(),
+            CommandType::Lua(i) => self.lua_commands()[i].max_args > 0,
         }
     }
 
@@ -625,8 +619,8 @@ impl CommandPalette {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.description,
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).description(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts[i]).description(),
-            CommandType::Lua(i) => &self.lua_commands[i].description,
+            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts()[i]).description(),
+            CommandType::Lua(i) => &self.lua_commands()[i].description,
         }
     }
 
@@ -649,7 +643,7 @@ impl CommandPalette {
     /// alias names one command on purpose, and a typo should report itself
     /// instead of running the closest neighbor.
     fn find_item(&self, name: &str) -> Option<CommandItem> {
-        Self::items(&self.custom, &self.mcp_prompts, &self.lua_commands)
+        Self::items(&self.custom, self.mcp_prompts(), self.lua_commands())
             .find(|item| item.name.eq_ignore_ascii_case(name))
     }
 
@@ -671,7 +665,7 @@ impl CommandPalette {
             CommandType::Custom(_) | CommandType::McpPrompt(_) => SUBMITS_PROMPT,
             CommandType::Lua(i) => {
                 return caller
-                    .first_missing(&self.lua_commands[i].reach)
+                    .first_missing(&self.lua_commands()[i].reach)
                     .map(|missing| missing.refusal(&item.name));
             }
         };
@@ -687,15 +681,19 @@ impl CommandPalette {
 
     pub fn find_mcp_prompt(&self, slash_name: &str) -> Option<&McpPromptInfo> {
         let name = slash_name.strip_prefix('/')?;
-        self.mcp_prompts.iter().find(|p| p.display_name == name)
+        self.mcp_prompts().iter().find(|p| p.display_name == name)
     }
 
     pub fn find_lua_command(&self, name: &str) -> Option<&LuaCommandInfo> {
-        self.lua_commands.iter().find(|c| c.name.as_ref() == name)
+        self.lua_commands().iter().find(|c| c.name.as_ref() == name)
+    }
+
+    fn mcp_prompts(&self) -> &[McpPromptInfo] {
+        self.mcp.get().map_or(&[], |s| &s.prompts)
     }
 
     pub fn lua_commands(&self) -> &[LuaCommandInfo] {
-        &self.lua_commands
+        self.lua.get().map_or(&[], |s| &s.commands)
     }
 
     pub fn view(
@@ -824,8 +822,9 @@ fn highlighted_spans<'a>(
 mod tests {
     use super::*;
     use crate::components::key;
+    use crate::repaint::expect::{OWED, QUIET};
+    use maki_agent::McpPromptArg;
     use maki_agent::command::COMPACT_NAME;
-    use maki_agent::{McpPromptArg, McpSnapshot};
     use maki_lua::PluginPermissions;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1151,7 +1150,8 @@ mod tests {
         });
 
         p.mcp_reader = updated_reader;
-        assert!(p.is_active(&input));
+        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
+        assert_eq!(p.refresh(&input), Dirty::NO, "{QUIET}");
 
         let updated_count = p
             .filtered
@@ -1171,7 +1171,7 @@ mod tests {
             .expect("Should have at least one MCP prompt");
         match &prompt.command_type {
             CommandType::McpPrompt(i) => {
-                assert_eq!(p.mcp_prompts[*i].display_name, "myserver:new-prompt");
+                assert_eq!(p.mcp_prompts()[*i].display_name, "myserver:new-prompt");
             }
             _ => panic!("Should have MCP prompt"),
         }
@@ -1337,7 +1337,7 @@ mod tests {
     }
 
     #[test]
-    fn lua_commands_update_on_generation_change() {
+    fn lua_commands_update_on_publish() {
         let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
         writer.publish(vec![LuaCommandInfo {
             name: Arc::from("/old"),
@@ -1372,7 +1372,7 @@ mod tests {
                 max_args: 0,
             },
         ]);
-        assert!(p.is_active(&input));
+        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
         let updated_lua = p
             .filtered
             .iter()
@@ -1392,11 +1392,30 @@ mod tests {
 
         let commands = sample_lua_commands().load().commands.clone();
         writer.publish(commands.clone());
+        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
         assert_eq!(p.enter_target(&input).as_deref(), Some(input.value()));
 
         p.handle_key(key(KeyCode::Esc), &input);
         writer.publish(commands);
+        assert_eq!(p.refresh(&input), Dirty::NO, "{QUIET}");
         assert!(!p.is_active(&input));
+    }
+
+    #[test]
+    fn enter_uses_the_checked_target_even_if_lua_publishes_an_exact_match() {
+        let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
+        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
+        let input = TextBuffer::new("/hel".into());
+        let checked = p.enter_target(&input).unwrap();
+        assert_eq!(checked, "/help");
+
+        let mut command = sample_lua_commands().load().commands[0].clone();
+        command.name = input.value().into();
+        writer.publish(vec![command]);
+        assert!(matches!(
+            p.handle_key(key(KeyCode::Enter), &input),
+            CommandAction::Execute(cmd) if cmd.name == checked
+        ));
     }
 
     #[test]
