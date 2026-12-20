@@ -1502,12 +1502,12 @@ pub(crate) const set_theme_style__doc: FnDoc = FnDoc {
         ParamDoc {
             name: "{name}",
             ty: "string",
-            desc: "The `[ui]` key to paint, e.g. `\"separator\"` for the rule under the transcript and around the input box. A name the theme does not paint changes nothing.",
+            desc: "The `[ui]` key to paint, e.g. `\"separator\"` for the rule under the transcript and around the input box. A name the theme cannot paint is refused with an error.",
         },
         ParamDoc {
             name: "{style}",
             ty: "string|table|nil",
-            desc: "A theme style name like `\"error\"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.",
+            desc: "A theme style name like `\"error\"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. A name resolves to the theme's own value for it, never to another plugin's override of that name. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.",
         },
     ],
     returns: "(boolean|nil, string|nil) `true`, or nil and an error when the theme refuses the name or the style.",
