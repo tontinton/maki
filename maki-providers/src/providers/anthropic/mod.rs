@@ -761,6 +761,7 @@ pub(crate) async fn parse_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::NOT_AN_OBJECT;
     use crate::test_support::{Canned, isolated_home, serve, sse_body, sse_event};
     use crate::{
         ContentBlock, EMPTY_RESPONSE_MARKER, InputTransformation, ProviderEvent, Role, StopReason,
@@ -1913,9 +1914,20 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
         }
     }
 
+    #[test_case("{broken", "line 1" ; "malformed_json")]
+    #[test_case("null", NOT_AN_OBJECT ; "json_null")]
     #[tokio::test]
-    async fn parse_sse_malformed_tool_json_keeps_the_error_for_dispatch() {
-        let sse_data = "\
+    async fn parse_sse_bad_tool_input_keeps_the_error_for_dispatch(
+        partial_json: &str,
+        error: &str,
+    ) {
+        let delta = json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": partial_json},
+        });
+        let sse_data = [
+            "\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\
 \n\
@@ -1923,13 +1935,17 @@ event: content_block_start\n\
 data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"read\"}}\n\
 \n\
 event: content_block_delta\n\
-data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{broken\"}}\n\
+data: ",
+            &delta.to_string(),
+            "\n\
 \n\
 event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
+        ]
+        .concat();
 
         let (tx, _rx) = unbounded_channel();
         let resp = parse_sse(
@@ -1945,7 +1961,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
         assert_eq!(tools[0].1, "read");
         assert_eq!(*tools[0].2, Value::Object(Default::default()));
         assert!(
-            tools[0].3.is_some_and(|e| e.contains("line 1")),
+            tools[0].3.is_some_and(|e| e.contains(error)),
             "input error: {:?}",
             tools[0].3
         );
