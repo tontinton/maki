@@ -139,14 +139,21 @@ local function cmd_write(path, content, tags, dir, ctx)
   if mkdir_err then
     return nil, "write error: " .. mkdir_err
   end
+  -- A replace reports both sizes, because the drop is the only cue the model
+  -- gets that the rewrite discarded content.
+  local existing = maki.fs.metadata(file_path)
   local ok, write_err = maki.fs.write(file_path, full)
   if not ok then
     return nil, "write error: " .. tostring(write_err)
   end
+  local head
+  if existing then
+    head = "replaced " .. path .. " (" .. existing.size .. " -> " .. #full .. " bytes, tags: "
+  else
+    head = "wrote " .. path .. " (tags: "
+  end
   return {
-    llm_output = "wrote "
-      .. path
-      .. " (tags: "
+    llm_output = head
       .. (#normalized > 0 and table.concat(normalized, ", ") or helpers.TAGS_FROM_STEM)
       .. ")"
       .. helpers.advisory_suffix(note, stripped, adopted),
