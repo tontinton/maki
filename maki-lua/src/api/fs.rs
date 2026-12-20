@@ -2798,7 +2798,12 @@ mod tests {
         let (followed, _): (Table, mlua::Value) =
             metadata.call_async(link.to_str().unwrap()).await.unwrap();
         assert!(followed.get::<bool>("is_file").unwrap());
-        assert!(followed.get::<Option<bool>>("is_symlink").unwrap().is_none());
+        assert!(
+            followed
+                .get::<Option<bool>>("is_symlink")
+                .unwrap()
+                .is_none()
+        );
 
         let opts = lua.create_table().unwrap();
         opts.set("follow", false).unwrap();
