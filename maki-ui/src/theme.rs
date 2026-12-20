@@ -255,6 +255,14 @@ pub fn set_style_override(
     Ok(())
 }
 
+/// Whether an override owns {name} right now. A paint that resolves to
+/// nothing still counts as set: only a name nobody owns falls back, so a
+/// style sentinelled on "is default" cannot tell an override from no
+/// override.
+pub(crate) fn is_style_overridden(name: &str) -> bool {
+    overrides_lock().contains_key(canonical_style_name(name).unwrap_or(name))
+}
+
 /// Drops every override a plugin left behind.
 pub fn clear_style_overrides(plugin: &str) {
     let mut overrides = overrides_lock();
