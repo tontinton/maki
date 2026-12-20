@@ -333,8 +333,13 @@ fn wrap(text: &str, cols: usize) -> Vec<&str> {
     let mut rows = Vec::new();
     for line in text.lines() {
         let mut rest = line.trim_end();
+        let first = rows.len();
         while display_cols(rest) > cols {
-            let cut = cut_at(rest, cols);
+            // A cluster wider than a row still takes one, or `rest` never shrinks.
+            let cut = match cut_at(rest, cols) {
+                0 => rest.graphemes(true).next().map_or(rest.len(), str::len),
+                cut => cut,
+            };
             let (row, next) = match rest[..cut].rfind(SPACE) {
                 Some(space) if space > 0 => rest.split_at(space),
                 _ => rest.split_at(cut),
@@ -342,7 +347,9 @@ fn wrap(text: &str, cols: usize) -> Vec<&str> {
             rows.push(row.trim_end());
             rest = next.trim_start();
         }
-        rows.push(rest);
+        if !rest.is_empty() || rows.len() == first {
+            rows.push(rest);
+        }
     }
     rows
 }
@@ -2027,6 +2034,17 @@ mod tests {
             .chain(lines[2..].iter().map(|line| detail_row(line.as_str())))
             .collect();
         assert_eq!(frame_text(&mut card), expected);
+    }
+
+    const WRAP_COLS: usize = 4;
+    /// Hangul lead jamo join into one grapheme cluster, here wider than a row.
+    const WIDE_CLUSTER: &str = "ᄀᄀᄀᄀᄀ";
+
+    #[test_case("ab cd ef", vec!["ab", "cd", "ef"] ; "words_break_at_spaces")]
+    #[test_case("abcdefgh", vec!["abcd", "efgh"] ; "a_long_word_is_cut")]
+    #[test_case(WIDE_CLUSTER, vec![WIDE_CLUSTER] ; "a_cluster_wider_than_a_row_takes_one")]
+    fn wrap_fits_rows_to_cols(text: &str, rows: Vec<&str>) {
+        assert_eq!(wrap(text, WRAP_COLS), rows);
     }
 
     #[test_case(think, STYLE_THINKING ; "a_thought")]
