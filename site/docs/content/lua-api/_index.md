@@ -7845,6 +7845,8 @@ still work. The calls that need a screen behave like this:
 - `flash` writes to the log.
 - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape`, `set_theme_style` and `input_rules` have no effect.
   `input_rules` still throws on a bad rule, so a plugin's tests catch it.
+- `get_theme_palette` returns an empty table: without a screen no theme
+  is loaded, so nothing publishes a palette.
 
 ### Chat input
 
