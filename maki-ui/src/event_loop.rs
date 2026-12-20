@@ -29,7 +29,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::{
     AgentConfig, AgentEvent, CancelToken, CompactTrigger, Envelope, HostPrompt, McpCommand,
-    McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
+    McpConfigErrors, McpHandle, SessionMailbox, SpanStyle, Transcript, UiWaker, mcp,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, PermissionRule, ProjectConfig, UiConfig};
@@ -958,6 +958,21 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
     }
 }
 
+/// The `UiAction::SetThemeStyle` arm on its own, so a test can run the hop
+/// from a plugin's call to the theme and the reply it waits for.
+pub(crate) fn apply_theme_style_override(
+    plugin: Arc<str>,
+    name: String,
+    style: Option<SpanStyle>,
+    reply_tx: oneshot::Sender<Result<(), String>>,
+) {
+    let result = crate::theme::set_style_override(&plugin, &name, style);
+    if let Err(error) = &result {
+        warn!(%error, %name, %plugin, "failed to override a theme style");
+    }
+    let _ = reply_tx.send(result);
+}
+
 impl<'t> EventLoop<'t> {
     pub(crate) async fn new(terminal: &'t mut Tui, params: EventLoopParams) -> Result<Self> {
         let EventLoopParams {
@@ -1439,13 +1454,7 @@ impl<'t> EventLoop<'t> {
                 name,
                 style,
                 reply_tx,
-            } => {
-                let result = crate::theme::set_style_override(&plugin, &name, style);
-                if let Err(error) = &result {
-                    warn!(%error, %name, %plugin, "failed to override a theme style");
-                }
-                let _ = reply_tx.send(result);
-            }
+            } => apply_theme_style_override(plugin, name, style, reply_tx),
             UiAction::SetWindowTitle(title) => {
                 if let Err(error) = terminal::set_window_title(&title) {
                     warn!(%error, "failed to set window title");
@@ -3545,4 +3554,48 @@ mod tests {
                 .is_ok_and(|next| next.is_none())
         );
     }
+}
+
+/// The one hop no other test covers: a plugin's `set_theme_style` action
+/// painting the theme and answering the caller waiting on the reply.
+#[test]
+fn a_set_theme_style_action_paints_the_theme_and_answers() {
+    use maki_agent::types::InlineStyle;
+    use maki_agent::SpanColor;
+
+    const PAINT_PLUGIN: &str = "paint";
+    const BAD_NAME: &str = "nope";
+
+    let _lock = crate::theme::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::theme::clear_all_style_overrides_for_test();
+    crate::theme::set(
+        crate::theme::load_by_name(crate::theme::BUNDLED_THEMES[0].name)
+            .expect("the bundled default theme must parse"),
+    );
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    apply_theme_style_override(
+        Arc::from(PAINT_PLUGIN),
+        "separator".to_owned(),
+        Some(SpanStyle::Inline(InlineStyle {
+            fg: Some(SpanColor::Rgb((1, 2, 3))),
+            ..Default::default()
+        })),
+        reply_tx,
+    );
+    assert_eq!(reply_rx.blocking_recv(), Ok(Ok(())));
+    assert_eq!(
+        crate::theme::current().separator.fg,
+        Some(ratatui::style::Color::Rgb(1, 2, 3))
+    );
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    apply_theme_style_override(
+        Arc::from(PAINT_PLUGIN),
+        BAD_NAME.to_owned(),
+        Some(SpanStyle::Default),
+        reply_tx,
+    );
+    let refusal = reply_rx.blocking_recv().unwrap().unwrap_err();
+    assert!(refusal.contains(BAD_NAME), "{refusal}");
 }
