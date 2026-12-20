@@ -261,6 +261,7 @@ struct CommandItem {
 }
 
 struct Match {
+    name: String,
     command_type: CommandType,
     indices: Vec<u32>,
 }
@@ -387,7 +388,7 @@ impl CommandPalette {
             },
             KeyCode::Tab => {
                 if let Some(item) = self.filtered.get(self.selected) {
-                    let mut text = self.item_name(item);
+                    let mut text = item.name.clone();
                     if self.current_bang {
                         text.push('!');
                     }
@@ -408,7 +409,7 @@ impl CommandPalette {
         if !self.is_active(input) {
             return None;
         }
-        self.filtered.get(self.selected).map(|m| self.item_name(m))
+        self.filtered.get(self.selected).map(|m| m.name.clone())
     }
 
     pub fn is_active(&mut self, input: &TextBuffer) -> bool {
@@ -440,7 +441,13 @@ impl CommandPalette {
             return Dirty::NO;
         }
         let was_open = self.is_open();
+        let selected = self.filtered.get(self.selected).map(|m| m.name.clone());
         self.sync(input.value());
+        if let Some(name) = selected
+            && let Some(index) = self.filtered.iter().position(|m| m.name == name)
+        {
+            self.selected = index;
+        }
         Dirty::from(was_open || self.is_open())
     }
 
@@ -484,7 +491,7 @@ impl CommandPalette {
         match self
             .filtered
             .iter()
-            .position(|item| self.item_name(item).eq_ignore_ascii_case(&typed))
+            .position(|item| item.name.eq_ignore_ascii_case(&typed))
         {
             // A full name beats any fuzzy neighbor, so `/model` cannot run
             // `/models`.
@@ -546,6 +553,7 @@ impl CommandPalette {
             };
 
             self.filtered.push(Match {
+                name: cmd_item.name.clone(),
                 command_type: cmd_item.command_type.clone(),
                 indices,
             });
@@ -597,15 +605,6 @@ impl CommandPalette {
         };
     }
 
-    fn item_name(&self, m: &Match) -> String {
-        match m.command_type {
-            CommandType::Builtin(cmd) => cmd.name.to_string(),
-            CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).slash_name(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts()[i]).slash_name(),
-            CommandType::Lua(i) => self.lua_commands()[i].name.to_string(),
-        }
-    }
-
     fn item_has_args(&self, m: &Match) -> bool {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.max_args > 0,
@@ -626,7 +625,7 @@ impl CommandPalette {
 
     fn confirm(&self, input: &str) -> Option<ParsedCommand> {
         let item = self.filtered.get(self.selected)?;
-        let name = self.item_name(item);
+        let name = item.name.clone();
         let args = sent_text(input)
             .strip_prefix('/')
             .and_then(|s| s.split_once(char::is_whitespace))
@@ -723,7 +722,7 @@ impl CommandPalette {
         const GAP: usize = 2;
         let max_name = filtered
             .iter()
-            .map(|item| self.item_name(item).len())
+            .map(|item| item.name.len())
             .max()
             .unwrap_or(0);
         let max_desc = filtered
@@ -747,7 +746,7 @@ impl CommandPalette {
             .enumerate()
             .map(|(row, m)| {
                 let i = start + row;
-                let name = self.item_name(m);
+                let name = &m.name;
                 let desc = self.item_description(m);
                 let selected = i == self.selected;
                 let name_pad = max_name - name.len() + GAP;
@@ -755,7 +754,7 @@ impl CommandPalette {
                 if selected {
                     let s = t.item_selected;
                     let highlighted_name =
-                        highlighted_spans(&name, &m.indices, s, t.item_match_selected);
+                        highlighted_spans(name, &m.indices, s, t.item_match_selected);
                     let mut spans = vec![Span::styled(" ".repeat(PAD), s)];
                     spans.extend(highlighted_name);
                     spans.push(Span::styled(" ".repeat(name_pad), s));
@@ -764,7 +763,7 @@ impl CommandPalette {
                     Line::from(spans)
                 } else {
                     let highlighted_name =
-                        highlighted_spans(&name, &m.indices, t.item, t.item_match);
+                        highlighted_spans(name, &m.indices, t.item, t.item_match);
                     let mut spans = vec![Span::raw(" ".repeat(PAD))];
                     spans.extend(highlighted_name);
                     spans.push(Span::raw(" ".repeat(name_pad)));
@@ -949,8 +948,7 @@ mod tests {
     fn sync_filters_on_first_word_only() {
         let p = synced("/cd ~/foo");
         assert!(p.is_open());
-        let name = p.item_name(&p.filtered[0]);
-        assert_eq!(name, "/cd");
+        assert_eq!(p.filtered[0].name, "/cd");
     }
 
     #[test_case("/help ", true      ; "zero_arg_help_with_space")]
@@ -1187,7 +1185,7 @@ mod tests {
         let matched = p
             .filtered
             .iter()
-            .find(|m| p.item_name(m) == expected_cmd)
+            .find(|m| m.name == expected_cmd)
             .unwrap_or_else(|| panic!("Should find {} for input {}", expected_cmd, input));
         // Should have some highlight indices
         assert!(
@@ -1271,7 +1269,7 @@ mod tests {
         let found = p
             .filtered
             .iter()
-            .any(|f| matches!(f.command_type, CommandType::Lua(_)) && p.item_name(f) == "/memory");
+            .any(|f| matches!(f.command_type, CommandType::Lua(_)) && f.name == "/memory");
         assert!(found);
     }
 
@@ -1315,13 +1313,8 @@ mod tests {
 
         palette.sync("/model");
 
-        assert_eq!(palette.item_name(&palette.filtered[0]), "/model");
-        assert!(
-            palette
-                .filtered
-                .iter()
-                .any(|item| palette.item_name(item) == "/models")
-        );
+        assert_eq!(palette.filtered[0].name, "/model");
+        assert!(palette.filtered.iter().any(|item| item.name == "/models"));
         palette.move_down();
         assert_eq!(palette.confirm("/model").unwrap().name, "/models");
     }
@@ -1402,6 +1395,18 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompts_arriving_above_the_selected_command_keep_it_highlighted() {
+        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), sample_lua_commands());
+        let input = TextBuffer::new("/".into());
+        p.handle_key(key(KeyCode::Up), &input);
+        let selected = p.enter_target(&input).unwrap();
+
+        p.mcp_reader = sample_prompts();
+        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
+        assert_eq!(p.enter_target(&input), Some(selected));
+    }
+
+    #[test]
     fn enter_uses_the_checked_target_even_if_lua_publishes_an_exact_match() {
         let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
         let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
@@ -1474,8 +1479,8 @@ mod tests {
         let mut p = synced_with_custom("/", many_custom(30));
         let last = p.filtered.len() - 1;
         p.selected = last;
-        let last_name = p.item_name(&p.filtered[last]).to_string();
-        let first_name = p.item_name(&p.filtered[0]).to_string();
+        let last_name = p.filtered[last].name.clone();
+        let first_name = p.filtered[0].name.clone();
 
         let text = render_rows(&mut p, 60, 10);
         assert!(
@@ -1499,7 +1504,7 @@ mod tests {
     fn view_keeps_the_window_when_selection_is_already_visible() {
         let mut p = synced_with_custom("/", many_custom(30));
         p.selected = 5;
-        let first_name = p.item_name(&p.filtered[0]).to_string();
+        let first_name = p.filtered[0].name.clone();
         let text = render_rows(&mut p, 60, 10);
         assert!(
             text.contains(&first_name),
@@ -1514,7 +1519,7 @@ mod tests {
         render_rows(&mut p, 60, 10);
 
         p.sync("/cmd0");
-        let first_name = p.item_name(&p.filtered[0]).to_string();
+        let first_name = p.filtered[0].name.clone();
         let text = render_rows(&mut p, 60, 20);
         assert!(
             text.contains(&first_name),
