@@ -57,14 +57,14 @@ Only you can move a subagent's call. Inside a subagent, `background = true`, `ct
 
 ## After a move
 
-The tool writes the receipt, and Maki adds a sentence with the task id. It tells the model to carry on or end its turn rather than poll, and to call `task_stop` if the task is no longer needed:
+The tool writes the receipt, and Maki adds a sentence with the task id. It tells the model not to poll or sleep for the result, since it arrives as a message in a later turn, and to call `task_stop` if the task is no longer needed:
 
 ```
 Running in the background. Last 3 lines:
 ...
 Full output: <path>
 
-Moved to the background by the user (task <id>). Its result arrives as a message. Do not poll or sleep for it: ...
+Moved to the background by the user (task <id>). Its result arrives as a message in a later turn, so ending your turn does not lose it. Do not poll or sleep for it: ...
 ```
 
 The call's row shrinks to one line, except a batch row, which keeps every child's status live. Click it to open the task tab, where the output streams. When the task ends, the row says how: `done`, `failed`, `cancelled`, or `lost` for a task that died with Maki.
