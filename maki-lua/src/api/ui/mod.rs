@@ -1510,7 +1510,7 @@ pub(crate) const set_theme_style__doc: FnDoc = FnDoc {
             desc: "A theme style name like `\"error\"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.",
         },
     ],
-    returns: "(boolean) `true`, or `nil, err` when the theme refuses the name or the style.",
+    returns: "(boolean|nil, string|nil) `true`, or nil and an error when the theme refuses the name or the style.",
     guard: None,
     value: false,
     example: "maki.ui.set_theme_style(\"separator\", { fg = \"#ff79c6\" })\n-- back to the theme:\nmaki.ui.set_theme_style(\"separator\", nil)",
