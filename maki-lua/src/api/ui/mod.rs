@@ -1914,6 +1914,7 @@ mod tests {
     use crate::api::util::convert::{REQUIRED_ERR, UNKNOWN_FIELD_ERR, lua_to_json};
     use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
     use crate::runtime::mark_loaded;
+    use maki_agent::SpanColor;
     use maki_highlight::StyledSegment;
     use mlua::Lua;
     use test_case::test_case;
@@ -1972,11 +1973,26 @@ mod tests {
     const REFUSED_STYLE: &str = "nope is not a style a theme can paint";
 
     /// Stands in for the UI event loop: every `set_theme_style` action is
-    /// answered with {reply}, the way `theme::set_style_override` would.
-    async fn ui_answering(reply: Result<(), String>) -> (Lua, UnboundedSender<UiAction>) {
+    /// answered with {reply}, the way `theme::set_style_override` would, and
+    /// the payload it received is recorded for the caller to check.
+    async fn ui_answering(
+        reply: Result<(), String>,
+    ) -> (
+        Lua,
+        UnboundedSender<UiAction>,
+        std::sync::mpsc::Receiver<(String, Option<SpanStyle>)>,
+    ) {
         let (tx, mut rx) = unbounded_channel::<UiAction>();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            while let Some(UiAction::SetThemeStyle { reply_tx, .. }) = rx.blocking_recv() {
+            while let Some(UiAction::SetThemeStyle {
+                name,
+                style,
+                reply_tx,
+                ..
+            }) = rx.blocking_recv()
+            {
+                let _ = seen_tx.send((name, style));
                 let _ = reply_tx.send(reply.clone());
             }
         });
@@ -1984,7 +2000,7 @@ mod tests {
         let reach = PluginReach::new(PluginPermissions::trusted());
         let t = create_ui_table(&lua, Some(tx.clone()), Arc::from(INPUT_PLUGIN), reach).unwrap();
         lua.globals().set("ui", t).unwrap();
-        (lua, tx)
+        (lua, tx, seen_rx)
     }
 
     async fn set_theme_style_pair(lua: &Lua) -> (Option<bool>, Option<String>) {
@@ -1994,15 +2010,32 @@ mod tests {
             .unwrap()
     }
 
+    /// The payload the UI received for the call every pair test makes.
+    fn sent_payload(
+        seen: &std::sync::mpsc::Receiver<(String, Option<SpanStyle>)>,
+    ) -> (String, Option<SpanStyle>) {
+        seen.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the UI saw the action")
+    }
+
     #[tokio::test]
     async fn set_theme_style_answers_true_when_the_ui_takes_the_paint() {
-        let (lua, _tx) = ui_answering(Ok(())).await;
+        let (lua, _tx, seen) = ui_answering(Ok(())).await;
         assert_eq!(set_theme_style_pair(&lua).await, (Some(true), None));
+        let (name, style) = sent_payload(&seen);
+        assert_eq!(name, "separator");
+        assert_eq!(
+            style,
+            Some(SpanStyle::Inline(InlineStyle {
+                fg: Some(SpanColor::Rgb((0xff, 0, 0))),
+                ..Default::default()
+            }))
+        );
     }
 
     #[tokio::test]
     async fn set_theme_style_surfaces_a_refusal_in_the_err_slot() {
-        let (lua, _tx) = ui_answering(Err(REFUSED_STYLE.to_owned())).await;
+        let (lua, _tx, _seen) = ui_answering(Err(REFUSED_STYLE.to_owned())).await;
         assert_eq!(
             set_theme_style_pair(&lua).await,
             (None, Some(REFUSED_STYLE.to_owned()))
