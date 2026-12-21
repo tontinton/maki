@@ -37,7 +37,7 @@ use tokio::task::{self, AbortHandle};
 use tokio::time::{self, sleep_until};
 
 use super::acks::{Acks, digest};
-use super::log::{EventLog, Gone};
+use super::log::{EventLog, Gone, now_ms};
 use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
@@ -587,6 +587,7 @@ impl Driver {
         let projected = self.projection.project(Input::Agent {
             event,
             subagent: child,
+            at: now_ms(),
         });
         self.publish_projected(projected, rewound_by.as_ref());
         if let Some((emptied, context_size)) = cut {
@@ -793,6 +794,7 @@ impl Driver {
                 totals: RunTotals::default(),
             },
             subagent: None,
+            at: now_ms(),
         });
         self.publish_projected(projected, None);
     }

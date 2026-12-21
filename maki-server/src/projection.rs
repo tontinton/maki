@@ -6,17 +6,20 @@
 //! The transcript comes from the history's own report of each change, so it
 //! is exactly what the agent keeps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use maki_agent::types::{TodoItem, TodoPriority, TodoStatus};
+use maki_agent::tools::is_timeout_annotation;
+use maki_agent::types::{TodoItem, TodoPriority, TodoStatus, append_annotation};
 use maki_agent::{
-    AgentEvent, BufWatch, DoneReason as AgentDoneReason, EndReason as ControlEnd, GrepFileEntry,
-    GrepLine as AgentGrepLine, InstructionBlock, PartStatus, RunOrigin, RunTotals, SessionControl,
-    SnapshotLine, SpanColor as AgentSpanColor, SpanStyle as AgentSpanStyle,
-    SteerKind as AgentSteerKind, SubagentInfo, ToolDoneEvent, ToolOutput as AgentToolOutput,
-    ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker,
+    AgentEvent, BufWatch, BufferSnapshot, DoneReason as AgentDoneReason, EndReason as ControlEnd,
+    GrepFileEntry, GrepLine as AgentGrepLine, InstructionBlock, PartStatus, RunOrigin, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SpanColor as AgentSpanColor,
+    SpanStyle as AgentSpanStyle, SteerKind as AgentSteerKind, SubagentInfo, ToolDoneEvent,
+    ToolOutput as AgentToolOutput, ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent,
+    UiWaker,
 };
 use maki_protocol::{
     ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, FailureKind,
@@ -35,6 +38,9 @@ const MODEL_SPEC_SEPARATOR: &str = "/";
 const LINE_SEPARATOR: char = '\n';
 const REWIND_MISSED: &str =
     "The rewind was skipped: the history changed before it landed, so pick the point again";
+const NUDGED: &str = "Model stalled after tool calls, nudging...";
+/// Per session, enough that a part report still on its way finds its call.
+const ENDED_CALLS_KEPT: usize = 16;
 
 /// One fact the host learned, fed in the order it learned them.
 #[derive(Debug)]
@@ -44,6 +50,8 @@ pub enum Input<'a> {
     Agent {
         event: AgentEvent,
         subagent: Option<Child<'a>>,
+        /// Epoch milliseconds the host took it in, by the host's clock.
+        at: u64,
     },
     /// The root agent started the run of work the host handed it, so the run
     /// names that work. The host feeds it in place of the agent's
@@ -106,7 +114,12 @@ struct Stream {
     auto_compact: bool,
     /// Calls still open, and moved ones, which can still change. Keyed per
     /// session, since a child repeats its parent's ids.
-    calls: HashMap<String, ToolCall>,
+    calls: HashMap<String, Call>,
+    /// The newest moved calls that ended with parts, oldest first. Their
+    /// last part report travels apart from their result and may come after
+    /// it. Nothing says which report is the last, so a newer call pushes the
+    /// oldest out.
+    ended: VecDeque<Call>,
     /// The bodies of the calls in `calls`, and of any that reported one
     /// since the last sample.
     bodies: HashMap<String, Body>,
@@ -119,7 +132,30 @@ impl Stream {
     /// never report back, as the view does on a `Retry` or `RunEnded`.
     fn drop_in_flight(&mut self) {
         self.message = None;
-        self.calls.retain(|_, call| !is_open(call));
+        self.calls.retain(|_, call| !is_open(&call.told));
+    }
+
+    fn call(&mut self, id: &str) -> Option<&mut Call> {
+        let Self { calls, ended, .. } = self;
+        calls
+            .get_mut(id)
+            .or_else(|| ended.iter_mut().rfind(|call| call.told.id.0 == id))
+    }
+
+    /// The call has its result, and only a moved one's parts can still
+    /// change.
+    fn end_call(&mut self, id: &str) {
+        let Some(call) = self
+            .calls
+            .remove(id)
+            .filter(|call| call.moved() && !call.told.parts.is_empty())
+        else {
+            return;
+        };
+        if self.ended.len() == ENDED_CALLS_KEPT {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(call);
     }
 
     /// The id `ReplyStarted` named. Without one, the first chunk of a
@@ -134,11 +170,17 @@ impl Stream {
     /// `calls` gets this last look and is forgotten, so its next body
     /// starts with a `Replace`.
     fn sample(&mut self) -> Vec<SessionEvent> {
-        let events: Vec<SessionEvent> = self
+        let mut events: Vec<SessionEvent> = self
             .bodies
             .iter_mut()
             .filter_map(|(id, body)| Some(tool_body(id, body.sample()?)))
             .collect();
+        let calls = self.calls.values_mut().chain(&mut self.ended);
+        events.extend(
+            calls
+                .filter(|call| call.moved())
+                .flat_map(Call::sample_parts),
+        );
         let calls = &self.calls;
         self.bodies.retain(|id, _| calls.contains_key(id));
         events
@@ -149,8 +191,91 @@ impl Stream {
     }
 }
 
-/// What the clients were last sent of a call's body, and the live buffer
-/// it streams from.
+/// A call as the clients were last told, and what they were not.
+struct Call {
+    told: ToolCall,
+    /// The annotation it started with. Each result adds its own note to it,
+    /// so a moved call's final one takes the place of its receipt's.
+    start_note: Option<String>,
+    /// The bodies of `told.parts` by part id. Only a moved call shows its
+    /// parts, so nothing is sent before the move.
+    parts: HashMap<String, Body>,
+}
+
+impl Call {
+    fn new(id: String, tool: String) -> Self {
+        Self {
+            told: ToolCall {
+                id: ToolCallId(id),
+                tool,
+                status: ToolStatus::Pending,
+                summary: None,
+                raw_input: None,
+                annotation: None,
+                allowed_by: None,
+                written_path: None,
+                backgrounded: false,
+                parts: Vec::new(),
+                output: None,
+                header: None,
+                duration_ms: None,
+                moved_at: None,
+                ended_at: None,
+            },
+            start_note: None,
+            parts: HashMap::new(),
+        }
+    }
+
+    fn event(&self) -> SessionEvent {
+        SessionEvent::ToolCall {
+            call: self.told.clone(),
+        }
+    }
+
+    /// Whether it ever moved, which its final result does not undo.
+    fn moved(&self) -> bool {
+        self.told.moved_at.is_some()
+    }
+
+    fn report_parts(&mut self, parts: Vec<AgentToolPart>) {
+        self.parts
+            .retain(|id, _| parts.iter().any(|part| part.id == *id));
+        for part in &parts {
+            if let Some(buf) = &part.body {
+                self.parts.entry(part.id.clone()).or_default().watch(buf);
+            }
+        }
+        self.told.parts = parts.into_iter().map(tool_part).collect();
+    }
+
+    /// From the move on, what a part writes wakes the host and goes out.
+    fn stream_parts(&mut self, waker: &UiWaker, out: &mut Out) {
+        for live in self.parts.values().filter_map(|body| body.live.as_ref()) {
+            live.buf().wake_on_change(waker);
+        }
+        for event in self.sample_parts() {
+            out.push(event);
+        }
+    }
+
+    fn sample_parts(&mut self) -> Vec<SessionEvent> {
+        let Self { told, parts, .. } = self;
+        told.parts
+            .iter()
+            .filter_map(|part| {
+                Some(SessionEvent::PartBody {
+                    call: told.id.clone(),
+                    part: part.id.clone(),
+                    body: parts.get_mut(&part.id)?.sample()?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// What the clients were last sent of a body, a call's or a part's, and the
+/// live buffer it streams from.
 #[derive(Default)]
 struct Body {
     /// `None` until a patch went, so the first one is a `Replace`.
@@ -166,6 +291,18 @@ struct SentBody {
 }
 
 impl Body {
+    /// Every part report names the buffer again, and the one watched already
+    /// keeps its place.
+    fn watch(&mut self, buf: &Arc<SharedBuf>) {
+        let watched = self
+            .live
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(live.buf(), buf));
+        if !watched {
+            self.live = Some(BufWatch::new(Arc::clone(buf)));
+        }
+    }
+
     fn sample(&mut self) -> Option<ToolBodyPatch> {
         let snapshot = self.live.as_mut()?.changed()?;
         self.update(snapshot.head, &snapshot.lines)
@@ -220,6 +357,7 @@ impl SubagentSession {
             started_at: announced.started_at,
             context_tokens: announced.context_tokens,
             ended: announced.ended.clone(),
+            plugin: announced.plugin.clone(),
         }
     }
 
@@ -242,6 +380,12 @@ impl SubagentSession {
             && let Some(opts) = info.opts
         {
             announced.options = Some(subagent_options(opts));
+            filled = true;
+        }
+        if announced.plugin.is_none()
+            && let Some(plugin) = &info.plugin
+        {
+            announced.plugin = Some(plugin.to_string());
             filled = true;
         }
         filled
@@ -306,7 +450,11 @@ impl<M: FnMut() -> String> Projection<M> {
         let mut projected = self.sample();
         let mut out = Out::default();
         let session = match input {
-            Input::Agent { event, subagent } => {
+            Input::Agent {
+                event,
+                subagent,
+                at,
+            } => {
                 let session = subagent
                     .as_ref()
                     .map(|child| child.info)
@@ -317,10 +465,10 @@ impl<M: FnMut() -> String> Projection<M> {
                         if matches!(event, AgentEvent::StreamClosed) {
                             self.close(child.info, &mut out);
                         } else {
-                            self.agent(event, session, &mut out);
+                            self.agent(event, at, session, &mut out);
                         }
                     }
-                    None => self.agent(event, session, &mut out),
+                    None => self.agent(event, at, session, &mut out),
                 }
                 session
             }
@@ -361,7 +509,7 @@ impl<M: FnMut() -> String> Projection<M> {
         projected
     }
 
-    fn agent(&mut self, event: AgentEvent, session: Option<&str>, out: &mut Out) {
+    fn agent(&mut self, event: AgentEvent, at: u64, session: Option<&str>, out: &mut Out) {
         if opens_run(&event, session.is_none()) {
             self.open_run(session, RunCause::Prompt { items: Vec::new() }, out);
         }
@@ -383,20 +531,20 @@ impl<M: FnMut() -> String> Projection<M> {
                 self.chunk(session, ChunkKind::Progress, text, out);
             }
             AgentEvent::ToolPending { id, name } => {
-                let call = new_call(id.clone(), name);
-                self.stream(session).0.calls.insert(id, call.clone());
-                out.push(SessionEvent::ToolCall { call });
+                let call = Call::new(id.clone(), name);
+                out.push(call.event());
+                self.stream(session).0.calls.insert(id, call);
             }
             AgentEvent::ToolStart(start) => {
-                // `render_header` is styled and `input` is `raw_input` typed:
-                // `summary` and `raw_input` carry both until WP9's styled ops.
+                // `input` is `raw_input` typed, and no tool starts with an
+                // `output`.
                 let ToolStartEvent {
                     id,
                     tool,
                     summary,
                     annotation,
                     raw_input,
-                    render_header: _,
+                    render_header,
                     input: _,
                     output: _,
                 } = *start;
@@ -404,13 +552,16 @@ impl<M: FnMut() -> String> Projection<M> {
                 let call = stream
                     .calls
                     .entry(id)
-                    .or_insert_with_key(|id| new_call(id.clone(), tool.to_string()));
-                call.tool = tool.to_string();
-                call.status = ToolStatus::Running;
-                call.summary = Some(summary);
-                call.annotation = annotation;
-                call.raw_input = raw_input;
-                out.push(SessionEvent::ToolCall { call: call.clone() });
+                    .or_insert_with_key(|id| Call::new(id.clone(), tool.to_string()));
+                call.start_note.clone_from(&annotation);
+                let told = &mut call.told;
+                told.tool = tool.to_string();
+                told.status = ToolStatus::Running;
+                told.summary = Some(summary);
+                told.header = render_header.as_ref().and_then(header_line);
+                told.annotation = annotation;
+                told.raw_input = raw_input;
+                out.push(call.event());
             }
             // The whole output so far, unstyled.
             AgentEvent::ToolOutput { id, content } => {
@@ -423,14 +574,12 @@ impl<M: FnMut() -> String> Projection<M> {
                     out.push(tool_body(&id, patch));
                 }
             }
-            AgentEvent::ToolDone(done) => self.tool_done(*done, session, out),
+            AgentEvent::ToolDone(done) => self.tool_done(*done, at, session, out),
             AgentEvent::ToolMovable { id, movable } => out.push(SessionEvent::ToolMovable {
                 call: ToolCallId(id),
                 movable,
             }),
-            AgentEvent::ToolParts { id, parts } => self.upsert(session, &id, out, |call| {
-                call.parts = parts.into_iter().map(tool_part).collect();
-            }),
+            AgentEvent::ToolParts { id, parts } => self.tool_parts(&id, parts, session, out),
             AgentEvent::TurnComplete(turn) => self.turn_complete(*turn, session, out),
             // `HistoryAppended` commits the results as history keeps them.
             AgentEvent::ToolResultsSubmitted { .. } => {}
@@ -536,13 +685,16 @@ impl<M: FnMut() -> String> Projection<M> {
             // its `AskId`.
             AgentEvent::PermissionRequest { .. } => {}
             AgentEvent::AllowedByPlugin { id, plugin } => {
-                self.upsert(session, &id, out, |call| call.allowed_by = Some(plugin));
+                self.upsert(session, &id, out, |call| {
+                    append_annotation(&mut call.allowed_by, &plugin);
+                });
             }
             // The host raises `Ask::Auth` with the provider and URL this
             // event lacks (decision 9).
             AgentEvent::AuthRequired => {}
-            // Wakes a frontend's loop and says nothing.
-            AgentEvent::Nudge => {}
+            AgentEvent::Nudge => out.push(SessionEvent::Notice {
+                text: NUDGED.into(),
+            }),
             AgentEvent::Notice { text } => out.push(SessionEvent::Notice { text }),
             // No `HistoryReset` follows, so the client that asked hears it
             // here, see the driver.
@@ -580,9 +732,11 @@ impl<M: FnMut() -> String> Projection<M> {
                     .replace(snapshot.head, &snapshot.lines);
                 out.push(tool_body(&id, patch));
             }
-            // Styled, and `ToolCall::summary` carries the plain header until
-            // WP9's styled ops.
-            AgentEvent::ToolHeaderSnapshot { .. } => {}
+            AgentEvent::ToolHeaderSnapshot {
+                id,
+                snapshot,
+                theme_gen: _,
+            } => self.tool_header(&id, &snapshot, session, out),
             // A shared buffer is a pointer, sampled into `ToolBody` patches
             // now, on every later input and whenever it wakes the host.
             AgentEvent::LiveToolBuf { id, body: buf } => {
@@ -659,6 +813,7 @@ impl<M: FnMut() -> String> Projection<M> {
                 started_at: child.started_at,
                 context_tokens: None,
                 ended: None,
+                plugin: info.plugin.as_deref().map(str::to_owned),
             },
             stream: Stream::default(),
         };
@@ -749,15 +904,61 @@ impl<M: FnMut() -> String> Projection<M> {
         out: &mut Out,
         change: impl FnOnce(&mut ToolCall),
     ) {
-        if let Some(call) = self.stream(session).0.calls.get_mut(id) {
-            change(call);
-            out.push(SessionEvent::ToolCall { call: call.clone() });
+        if let Some(call) = self.stream(session).0.call(id) {
+            change(&mut call.told);
+            out.push(call.event());
+        }
+    }
+
+    /// The header a reply came with. Most repeat the one the call started
+    /// with, which is no news.
+    fn tool_header(
+        &mut self,
+        id: &str,
+        snapshot: &BufferSnapshot,
+        session: Option<&str>,
+        out: &mut Out,
+    ) {
+        let Some(header) = header_line(snapshot) else {
+            return;
+        };
+        let summary = snapshot.first_line_text();
+        let Some(call) = self.stream(session).0.call(id) else {
+            return;
+        };
+        let told = &mut call.told;
+        if told.header.as_ref() == Some(&header) && told.summary.as_ref() == Some(&summary) {
+            return;
+        }
+        told.header = Some(header);
+        told.summary = Some(summary);
+        out.push(call.event());
+    }
+
+    /// The parts go out ahead of their bodies, since a view drops the body
+    /// of a part it does not know.
+    fn tool_parts(
+        &mut self,
+        id: &str,
+        parts: Vec<AgentToolPart>,
+        session: Option<&str>,
+        out: &mut Out,
+    ) {
+        let waker = self.waker.clone();
+        let Some(call) = self.stream(session).0.call(id) else {
+            return;
+        };
+        call.report_parts(parts);
+        out.push(call.event());
+        if call.moved() {
+            call.stream_parts(&waker, out);
         }
     }
 
     /// A moved call's output is its receipt, and the call stays known for
-    /// the parts it reports from the background.
-    fn tool_done(&mut self, done: ToolDoneEvent, session: Option<&str>, out: &mut Out) {
+    /// the parts it reports from the background. Its final result carries no
+    /// record, so the time the receipt measured stands.
+    fn tool_done(&mut self, done: ToolDoneEvent, at: u64, session: Option<&str>, out: &mut Out) {
         let written_path = done.written_path().map(PathBuf::from);
         let ToolDoneEvent {
             id,
@@ -769,28 +970,48 @@ impl<M: FnMut() -> String> Projection<M> {
             call: record,
             backgrounded,
         } = done;
+        let waker = self.waker.clone();
         let (stream, _) = self.stream(session);
-        let calls = &mut stream.calls;
-        let call = calls
+        let call = stream
+            .calls
             .entry(id.clone())
-            .or_insert_with_key(|id| new_call(id.clone(), tool.to_string()));
-        call.status = if is_error {
+            .or_insert_with_key(|id| Call::new(id.clone(), tool.to_string()));
+        let told = &mut call.told;
+        if backgrounded {
+            told.moved_at = Some(at);
+            // The move lifted its deadline.
+            if call
+                .start_note
+                .as_deref()
+                .is_some_and(is_timeout_annotation)
+            {
+                call.start_note = None;
+            }
+        } else if told.moved_at.is_some() {
+            told.ended_at = Some(at);
+        }
+        told.status = if is_error {
             ToolStatus::Error
         } else {
             ToolStatus::Done
         };
-        if annotation.is_some() {
-            call.annotation = annotation;
+        told.annotation.clone_from(&call.start_note);
+        if let Some(note) = annotation.or_else(|| output.annotation()) {
+            append_annotation(&mut told.annotation, &note);
         }
         if let Some(record) = record {
-            call.raw_input = Some(record.input);
+            let ran = u64::try_from(record.duration.as_millis());
+            told.duration_ms = Some(ran.unwrap_or(u64::MAX));
+            told.raw_input = Some(record.input);
         }
-        call.written_path = written_path;
-        call.backgrounded = backgrounded;
-        call.output = Some(tool_output(&output));
-        out.push(SessionEvent::ToolCall { call: call.clone() });
-        if !backgrounded {
-            calls.remove(&id);
+        told.written_path = written_path;
+        told.backgrounded = backgrounded;
+        told.output = Some(tool_output(&output));
+        out.push(call.event());
+        if backgrounded {
+            call.stream_parts(&waker, out);
+        } else {
+            stream.end_call(&id);
         }
     }
 
@@ -930,6 +1151,11 @@ fn tool_body(id: &str, body: ToolBodyPatch) -> SessionEvent {
     }
 }
 
+/// A row shows only the first line of a header.
+fn header_line(header: &BufferSnapshot) -> Option<StyledLine> {
+    header.lines.first().map(styled_line)
+}
+
 fn styled_line(line: &SnapshotLine) -> StyledLine {
     StyledLine {
         spans: line
@@ -972,26 +1198,23 @@ fn is_open(call: &ToolCall) -> bool {
     matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
 }
 
-fn new_call(id: String, tool: String) -> ToolCall {
-    ToolCall {
-        id: ToolCallId(id),
-        tool,
-        status: ToolStatus::Pending,
-        summary: None,
-        raw_input: None,
-        annotation: None,
-        allowed_by: None,
-        written_path: None,
-        backgrounded: false,
-        parts: Vec::new(),
-        output: None,
-    }
-}
-
+/// A text output keeps the instructions it loaded apart from its text. Any
+/// other kind says it all in `text`, and what a frontend renders in its
+/// content. Images beside a text output are only in the committed message.
 fn tool_output(output: &AgentToolOutput) -> ToolOutput {
+    let (text, instructions) = match output {
+        AgentToolOutput::Plain(out)
+        | AgentToolOutput::Markdown(out)
+        | AgentToolOutput::ReadDir(out) => {
+            let loaded = out.instructions.as_deref().map(instruction_files);
+            (out.text.clone(), loaded.unwrap_or_default())
+        }
+        _ => (output.as_text(), Vec::new()),
+    };
     ToolOutput {
-        text: output.as_text(),
+        text,
         content: tool_content(output),
+        instructions,
     }
 }
 
@@ -1110,7 +1333,7 @@ fn subagent_options(opts: RequestOptions) -> SubagentOptions {
     }
 }
 
-/// Its live buffer is a pointer, so the host streams it as `ToolBody` (WP9).
+/// Its live buffer is a pointer, streamed as `PartBody` once the call moved.
 fn tool_part(part: AgentToolPart) -> ToolPart {
     ToolPart {
         id: part.id,
@@ -1195,14 +1418,14 @@ fn add_cost(total: Option<f64>, more: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::time::Duration;
     use std::{env, fs};
 
     use futures::FutureExt;
-    use maki_agent::types::tool_results;
+    use maki_agent::types::{ANNOTATION_SEP, tool_results};
     use maki_agent::{
-        BufferSnapshot, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, SharedBuf,
-        TaskEnd, TextOutput, USER_CANCEL_MARKER,
+        CallRecord, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, TaskEnd,
+        TextOutput, USER_CANCEL_MARKER,
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
@@ -1226,6 +1449,13 @@ mod tests {
     const CALL: &str = "toolu_bash";
     const TOOL: &str = "bash";
     const SUMMARY: &str = "make";
+    const DONE_HEADER: &str = "make (exit 0)";
+    const TIMEOUT_NOTE: &str = "120s timeout";
+    const COUNT_NOTE: &str = "3 edits";
+    const DONE_NOTE: &str = "exit 0";
+    const LINE_COUNT: &str = "1 line";
+    const PART: &str = "1";
+    const OTHER_PART: &str = "2";
     const RECEIPT: &str = "moved to the background";
     const ANSWER: &str = "Started the build.";
     const WAKE_RESULT: &str = "make finished with exit code 0";
@@ -1233,10 +1463,14 @@ mod tests {
     const WOKEN_ANSWER: &str = "The build passed.";
     const TASK_CALL: &str = "toolu_task";
     const TASK_TOOL: &str = "task";
+    const TASK_PLUGIN: &str = "task_plugin";
     const SUBAGENT_NAME: &str = "explore";
     const SUBAGENT_PROMPT: &str = "find where auth is checked";
     const SUBAGENT_MODEL: &str = "anthropic/claude-haiku";
     const STARTED_AT: u64 = 1_765_000_000_000;
+    const MOVED_AT: u64 = STARTED_AT + 5_000;
+    const ENDED_AT: u64 = MOVED_AT + 60_000;
+    const LATE_AT: u64 = ENDED_AT + 1_000;
     const READ_CALL: &str = "toolu_read";
     const READ_TOOL: &str = "read";
     const FILE_PATH: &str = "src/auth.rs";
@@ -1250,6 +1484,7 @@ mod tests {
     const PARTIAL: &str = "Partial answer  ";
     const THOUGHT: &str = "thinking it over";
     const PLUGIN: &str = "guard";
+    const OTHER_PLUGIN: &str = "automode";
     const NOTICE: &str = "the date changed";
     const MODEL: &str = "claude-sonnet";
     const PROVIDER: &str = "anthropic";
@@ -1268,6 +1503,7 @@ mod tests {
     const OUTPUT_LAST: &str = "Running tests";
     const NOT_WOKEN: &str = "a change to a live buffer wakes the host";
     const WOKEN_PER_LINE: &str = "changes before a look wake the host once";
+    const WOKEN_UNMOVED: &str = "a part of a call that never moved wakes nobody";
 
     const RUN_STARTED: &str = "run_started";
     const RUN_ENDED: &str = "run_ended";
@@ -1275,6 +1511,7 @@ mod tests {
     const COMMITTED: &str = "message_committed";
     const HISTORY_RESET: &str = "history_reset";
     const NAMED_REPLY: &str = "reply-named-by-the-agent";
+    const PART_BODY: &str = "part_body";
     const USAGE: &str = "usage";
     const TOOL_CALL: &str = "tool_call";
     const TOOL_BODY: &str = "tool_body";
@@ -1312,6 +1549,7 @@ mod tests {
                 Self::Root(event) => Input::Agent {
                     event,
                     subagent: None,
+                    at: STARTED_AT,
                 },
                 Self::Child(event) => Input::Agent {
                     event,
@@ -1319,6 +1557,7 @@ mod tests {
                         info: explorer,
                         started_at: STARTED_AT,
                     }),
+                    at: STARTED_AT,
                 },
                 Self::Started => Input::Started {
                     cause: RunCause::Prompt {
@@ -1333,6 +1572,7 @@ mod tests {
                             info: explorer,
                             started_at: STARTED_AT,
                         }),
+                        at: STARTED_AT,
                     }
                 }
             }
@@ -1381,6 +1621,7 @@ mod tests {
             answer_tx: None,
             control: Arc::default(),
             parent_call: None,
+            plugin: Some(Arc::from(TASK_PLUGIN)),
         }
     }
 
@@ -1512,10 +1753,10 @@ mod tests {
         }))
     }
 
-    fn allowed(id: &str) -> AgentEvent {
+    fn allowed(id: &str, plugin: &str) -> AgentEvent {
         AgentEvent::AllowedByPlugin {
             id: id.into(),
-            plugin: PLUGIN.into(),
+            plugin: plugin.into(),
         }
     }
 
@@ -1753,15 +1994,15 @@ mod tests {
     #[test_case(retry(), &[RETRY] ; "retry")]
     #[test_case(auth_error(), &[RUN_ENDED] ; "error")]
     #[test_case(AgentEvent::PermissionRequest { id: CALL.into(), tool: ToolKey::Native(Arc::from(TOOL)), scopes: Vec::new(), reason: None }, &[] ; "permission_request")]
-    #[test_case(allowed(CALL), &[TOOL_CALL] ; "allowed_by_plugin")]
+    #[test_case(allowed(CALL, PLUGIN), &[TOOL_CALL] ; "allowed_by_plugin")]
     #[test_case(AgentEvent::AuthRequired, &[] ; "auth_required")]
-    #[test_case(AgentEvent::Nudge, &[] ; "nudge")]
+    #[test_case(AgentEvent::Nudge, &[NOTICE_KIND] ; "nudge")]
     #[test_case(AgentEvent::Notice { text: NOTICE.into() }, &[NOTICE_KIND] ; "notice")]
     #[test_case(AgentEvent::ObservationLine { text: OBSERVATION.into(), detail: None, markdown: false, end: Some(TaskEnd::Finished) }, &[OBSERVATION_KIND] ; "observation_line")]
     #[test_case(AgentEvent::Steered { kind: AgentSteerKind::Continued, text: PROMPT.into() }, &[STEERED] ; "steered")]
     #[test_case(AgentEvent::SubagentHistory { tool_use_id: TASK_CALL.into(), messages: Vec::new() }, &[] ; "subagent_history")]
     #[test_case(AgentEvent::ToolSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(FILE_TEXT.into()), theme_gen: None }, &[TOOL_BODY] ; "tool_snapshot")]
-    #[test_case(AgentEvent::ToolHeaderSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(SUMMARY.into()), theme_gen: None }, &[] ; "tool_header_snapshot")]
+    #[test_case(AgentEvent::ToolHeaderSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(SUMMARY.into()), theme_gen: None }, &[TOOL_CALL] ; "tool_header_snapshot")]
     #[test_case(AgentEvent::LiveToolBuf { id: CALL.into(), body: Arc::new(SharedBuf::default()) }, &[] ; "live_tool_buf")]
     #[test_case(AgentEvent::PromptProgress { processed: PROCESSED, total: TOTAL, cache: CACHED }, &[PROMPT_PROGRESS] ; "prompt_progress")]
     #[test_case(AgentEvent::StreamClosed, &[] ; "stream_closed")]
@@ -1876,6 +2117,335 @@ mod tests {
         );
     }
 
+    fn calls(projected: &[Projected]) -> Vec<&ToolCall> {
+        projected
+            .iter()
+            .filter_map(|projected| match &projected.event {
+                SessionEvent::ToolCall { call } => Some(call),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn started_as(header: &str, note: Option<&str>) -> Step {
+        root(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: CALL.into(),
+            tool: Arc::from(TOOL),
+            summary: header.into(),
+            render_header: Some(BufferSnapshot::plain_text(header.into())),
+            annotation: note.map(str::to_owned),
+            input: None,
+            raw_input: None,
+            output: None,
+        })))
+    }
+
+    #[test_case(SUMMARY, 1 ; "the_same_one_is_no_news")]
+    #[test_case(DONE_HEADER, 2 ; "a_new_one_is_told")]
+    fn a_reply_refreshes_the_header(reply: &str, told: usize) {
+        let lines = [reply, OUTPUT_FIRST].map(|line| SnapshotLine::plain(line.into()));
+        let replied = AgentEvent::ToolHeaderSnapshot {
+            id: CALL.into(),
+            snapshot: BufferSnapshot::from_arc(Arc::new(lines.into())),
+            theme_gen: None,
+        };
+        let projected = project_all(vec![
+            Step::Started,
+            started_as(SUMMARY, None),
+            root(replied),
+        ]);
+        let calls = calls(&projected);
+        assert_eq!(calls.len(), told);
+        let call = calls[told - 1];
+        assert_eq!(call.summary.as_deref(), Some(reply));
+        assert_eq!(call.header, plain_lines(&[reply]).pop());
+    }
+
+    fn noted(note: Option<&str>) -> ToolDoneEvent {
+        ToolDoneEvent {
+            annotation: note.map(str::to_owned),
+            ..finished(CALL, TOOL, FILE_TEXT)
+        }
+    }
+
+    fn receipt(done: ToolDoneEvent) -> ToolDoneEvent {
+        ToolDoneEvent {
+            backgrounded: true,
+            ..done
+        }
+    }
+
+    #[test_case(Some(TIMEOUT_NOTE), vec![noted(Some(DONE_NOTE))], &[TIMEOUT_NOTE, DONE_NOTE] ; "start_and_done")]
+    #[test_case(Some(TIMEOUT_NOTE), vec![noted(None)], &[TIMEOUT_NOTE, LINE_COUNT] ; "a_line_count_stands_in_for_a_done_note")]
+    #[test_case(None, vec![noted(None)], &[LINE_COUNT] ; "line_count_alone")]
+    #[test_case(Some(DONE_NOTE), vec![noted(Some(DONE_NOTE))], &[DONE_NOTE] ; "the_same_note_once")]
+    #[test_case(Some(COUNT_NOTE), vec![receipt(noted(Some(DONE_NOTE))), noted(None)], &[COUNT_NOTE, LINE_COUNT] ; "a_final_result_replaces_the_receipts_note")]
+    #[test_case(Some(TIMEOUT_NOTE), vec![receipt(noted(Some(DONE_NOTE)))], &[DONE_NOTE] ; "a_moved_call_has_no_timeout")]
+    #[test_case(Some(TIMEOUT_NOTE), vec![receipt(noted(Some(DONE_NOTE))), noted(None)], &[LINE_COUNT] ; "a_moved_call_that_ended_has_no_timeout")]
+    fn a_calls_notes_are_joined(start: Option<&str>, results: Vec<ToolDoneEvent>, notes: &[&str]) {
+        let results = results.into_iter().map(tool_done).map(root);
+        let steps = [Step::Started, started_as(SUMMARY, start)];
+        let projected = project_all(steps.into_iter().chain(results).collect());
+        let expected = notes.join(ANNOTATION_SEP);
+        let last = calls(&projected).pop().unwrap();
+        assert_eq!(last.annotation, Some(expected));
+    }
+
+    #[test_case(&[PLUGIN, OTHER_PLUGIN], &[PLUGIN, OTHER_PLUGIN] ; "several")]
+    #[test_case(&[PLUGIN, OTHER_PLUGIN, PLUGIN], &[PLUGIN, OTHER_PLUGIN] ; "each_once")]
+    fn a_call_names_every_plugin_that_allowed_it(plugins: &[&str], expected: &[&str]) {
+        let marks = plugins.iter().map(|plugin| root(allowed(CALL, plugin)));
+        let steps = [Step::Started, root(start(CALL, TOOL))];
+        let projected = project_all(steps.into_iter().chain(marks).collect());
+        let last = calls(&projected).pop().unwrap();
+        assert_eq!(last.allowed_by, Some(expected.join(ANNOTATION_SEP)));
+    }
+
+    fn part_report() -> AgentEvent {
+        AgentEvent::ToolParts {
+            id: CALL.into(),
+            parts: vec![part()],
+        }
+    }
+
+    #[test_case(
+        vec![(ENDED_AT, tool_done(noted(None)))],
+        &[(false, None, None)]
+        ; "never_moved"
+    )]
+    #[test_case(
+        vec![
+            (MOVED_AT, tool_done(receipt(noted(None)))),
+            (LATE_AT, part_report()),
+        ],
+        &[(true, Some(MOVED_AT), None), (true, Some(MOVED_AT), None)]
+        ; "still_in_the_background"
+    )]
+    #[test_case(
+        vec![
+            (STARTED_AT, part_report()),
+            (MOVED_AT, tool_done(receipt(noted(None)))),
+            (ENDED_AT, tool_done(noted(None))),
+            (LATE_AT, part_report()),
+        ],
+        &[
+            (false, None, None),
+            (true, Some(MOVED_AT), None),
+            (false, Some(MOVED_AT), Some(ENDED_AT)),
+            (false, Some(MOVED_AT), Some(ENDED_AT)),
+        ]
+        ; "ended"
+    )]
+    fn a_moved_call_says_when_it_moved_and_ended(
+        events: Vec<(u64, AgentEvent)>,
+        expected: &[(bool, Option<u64>, Option<u64>)],
+    ) {
+        let explorer = explorer();
+        let mut projection = projection();
+        projection.project(root(start(CALL, TOOL)).input(&explorer));
+        let projected: Vec<Projected> = events
+            .into_iter()
+            .flat_map(|(at, event)| {
+                projection.project(Input::Agent {
+                    event,
+                    subagent: None,
+                    at,
+                })
+            })
+            .collect();
+        let told: Vec<_> = calls(&projected)
+            .iter()
+            .map(|call| (call.backgrounded, call.moved_at, call.ended_at))
+            .collect();
+        assert_eq!(told, expected);
+    }
+
+    #[test]
+    fn a_moved_call_keeps_the_time_it_ran_before_the_move() {
+        let timed = ToolDoneEvent {
+            call: Some(Box::new(CallRecord {
+                input: json!({}),
+                duration: Duration::from_millis(DURATION_MS),
+            })),
+            ..receipt(noted(None))
+        };
+        let projected = project_all(vec![
+            Step::Started,
+            root(start(CALL, TOOL)),
+            root(tool_done(timed)),
+            root(tool_done(noted(None))),
+        ]);
+        let ran: Vec<Option<u64>> = calls(&projected)
+            .iter()
+            .map(|call| call.duration_ms)
+            .collect();
+        assert_eq!(ran, [None, Some(DURATION_MS), Some(DURATION_MS)]);
+    }
+
+    fn part_of(id: &str, status: PartStatus, body: Option<&Arc<SharedBuf>>) -> AgentToolPart {
+        AgentToolPart {
+            id: id.into(),
+            status,
+            body: body.cloned(),
+            ..part()
+        }
+    }
+
+    fn working(id: &str, body: &Arc<SharedBuf>) -> AgentToolPart {
+        part_of(id, PartStatus::Working, Some(body))
+    }
+
+    fn reported(call: &str, parts: Vec<AgentToolPart>) -> Step {
+        root(AgentEvent::ToolParts {
+            id: call.into(),
+            parts,
+        })
+    }
+
+    fn written(text: &str) -> Arc<SharedBuf> {
+        let buf = Arc::new(SharedBuf::default());
+        write_to(&buf, text);
+        buf
+    }
+
+    fn write_to(buf: &SharedBuf, text: &str) {
+        buf.append(SnapshotLine::plain(text.into()));
+    }
+
+    fn part_bodies(projected: &[Projected]) -> Vec<(&str, ToolBodyPatch)> {
+        projected
+            .iter()
+            .filter_map(|projected| match &projected.event {
+                SessionEvent::PartBody { part, body, .. } => Some((part.as_str(), body.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_part_streams_from_the_move_on() {
+        let explorer = explorer();
+        let mut projection = projection();
+        let buf = written(OUTPUT_FIRST);
+        let mut before = Vec::new();
+        for step in [
+            Step::Started,
+            root(start(CALL, TOOL)),
+            reported(CALL, vec![working(PART, &buf)]),
+        ] {
+            before.extend(projection.project(step.input(&explorer)));
+        }
+        write_to(&buf, OUTPUT_NEXT);
+        assert!(
+            projection.changed().now_or_never().is_none(),
+            "{WOKEN_UNMOVED}"
+        );
+        assert!(part_bodies(&before).is_empty(), "{before:?}");
+
+        let moved = root(tool_done(receipt(noted(None))));
+        let moved = projection.project(moved.input(&explorer));
+        write_to(&buf, OUTPUT_LAST);
+        assert!(projection.changed().now_or_never().is_some(), "{NOT_WOKEN}");
+        let grown = projection.sample();
+
+        assert_eq!(kinds(&moved), [TOOL_CALL, PART_BODY]);
+        assert_eq!(
+            part_bodies(&moved),
+            [(PART, replaced(&[OUTPUT_FIRST, OUTPUT_NEXT]))]
+        );
+        assert_eq!(
+            part_bodies(&grown),
+            [(PART, appended_lines(&[OUTPUT_LAST]))]
+        );
+    }
+
+    #[test]
+    fn a_part_dropped_and_listed_again_starts_over() {
+        let (buf, other) = (written(OUTPUT_FIRST), written(OUTPUT_NEXT));
+        let both = || vec![working(PART, &buf), working(OTHER_PART, &other)];
+        let projected = project_all(vec![
+            Step::Started,
+            root(start(CALL, TOOL)),
+            root(tool_done(receipt(noted(None)))),
+            reported(CALL, both()),
+            reported(CALL, vec![working(OTHER_PART, &other)]),
+            reported(CALL, both()),
+        ]);
+        assert_eq!(
+            part_bodies(&projected),
+            [
+                (PART, replaced(&[OUTPUT_FIRST])),
+                (OTHER_PART, replaced(&[OUTPUT_NEXT])),
+                (PART, replaced(&[OUTPUT_FIRST])),
+            ]
+        );
+    }
+
+    fn ended_moved_call(id: &str, parts: Vec<AgentToolPart>) -> Vec<Step> {
+        vec![
+            root(start(id, TOOL)),
+            reported(id, parts),
+            root(tool_done(receipt(finished(id, TOOL, RECEIPT)))),
+            root(tool_done(finished(id, TOOL, FILE_TEXT))),
+        ]
+    }
+
+    #[test]
+    fn a_part_report_after_the_final_result_still_lands() {
+        let buf = written(OUTPUT_FIRST);
+        let mut steps = ended_moved_call(CALL, vec![part_of(PART, PartStatus::Working, None)]);
+        steps.push(reported(
+            CALL,
+            vec![part_of(PART, PartStatus::Done, Some(&buf))],
+        ));
+        let projected = project_all(steps);
+        let last = calls(&projected).pop().unwrap();
+        assert_eq!(last.parts[0].status, ToolStatus::Done);
+        assert_eq!(last.output.as_ref().unwrap().text, FILE_TEXT);
+        assert_eq!(part_bodies(&projected), [(PART, replaced(&[OUTPUT_FIRST]))]);
+    }
+
+    #[test_case(ended_moved_call(CALL, Vec::new()) ; "a_moved_call_with_no_parts")]
+    #[test_case(vec![root(start(CALL, TOOL)), reported(CALL, vec![part()]), root(tool_done(noted(None)))] ; "a_call_that_never_moved")]
+    #[test_case(
+        (0..=ENDED_CALLS_KEPT)
+            .map(|nth| if nth == 0 { CALL.to_owned() } else { minted_id(nth as u32) })
+            .flat_map(|id| ended_moved_call(&id, vec![part()]))
+            .collect()
+        ; "one_pushed_out_by_newer_calls"
+    )]
+    fn a_part_report_of_a_forgotten_call_says_nothing(steps: Vec<Step>) {
+        let explorer = explorer();
+        let mut projection = projection();
+        for step in steps {
+            projection.project(step.input(&explorer));
+        }
+        let late = projection.project(reported(CALL, vec![part()]).input(&explorer));
+        assert!(late.is_empty(), "{late:?}");
+    }
+
+    #[test]
+    fn a_later_stamp_names_the_owner() {
+        let unowned = SubagentInfo {
+            plugin: None,
+            ..explorer()
+        };
+        let owned = explorer();
+        let mut projection = projection();
+        let projected: Vec<Projected> = [&unowned, &owned]
+            .into_iter()
+            .flat_map(|info| projection.project(child(text(SUBAGENT_ANSWER)).input(info)))
+            .collect();
+        let owners: Vec<Option<&str>> = projected
+            .iter()
+            .filter_map(|projected| match &projected.event {
+                SessionEvent::Subagent { plugin, .. } => Some(plugin.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(owners, [None, Some(TASK_PLUGIN)]);
+    }
+
     #[test_case(vec![Step::Started], RunCause::Prompt { items: vec![item()] } ; "started_work_names_its_items")]
     #[test_case(vec![root(prompt_run())], RunCause::Prompt { items: Vec::new() } ; "a_prompt_the_host_never_handed_over_names_none")]
     #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Woken { text: WAKE_RESULT.into() } })], RunCause::Wake ; "woken_is_a_wake")]
@@ -1987,7 +2557,7 @@ mod tests {
         }
         assert!(
             projection
-                .project(root(allowed(CALL)).input(&explorer))
+                .project(root(allowed(CALL, PLUGIN)).input(&explorer))
                 .is_empty()
         );
     }
@@ -1999,7 +2569,7 @@ mod tests {
             root(pending(CALL, TOOL)),
             child(pending(CALL, TOOL)),
             child(tool_done(finished(CALL, TOOL, FILE_TEXT))),
-            root(allowed(CALL)),
+            root(allowed(CALL, PLUGIN)),
         ]);
         let Some(SessionEvent::ToolCall { call }) =
             projected.last().map(|projected| &projected.event)
@@ -2153,6 +2723,43 @@ mod tests {
         let content = tool_output(&output).content;
         let tag = content.map(|content| tag_of(serde_json::to_value(content).unwrap()));
         assert_eq!(tag.as_deref(), expected);
+    }
+
+    fn instruction() -> InstructionBlock {
+        InstructionBlock {
+            path: FILE_PATH.into(),
+            content: FILE_TEXT.into(),
+        }
+    }
+
+    #[test_case(AgentToolOutput::Plain ; "plain")]
+    #[test_case(AgentToolOutput::Markdown ; "markdown")]
+    #[test_case(AgentToolOutput::ReadDir ; "read_dir")]
+    fn a_text_output_carries_its_instructions_apart(kind: fn(TextOutput) -> AgentToolOutput) {
+        let output = tool_output(&kind(TextOutput {
+            instructions: Some(vec![instruction()]),
+            ..TextOutput::from(ANSWER)
+        }));
+        assert_eq!(output.text, ANSWER);
+        assert_eq!(output.instructions, instruction_files(&[instruction()]));
+    }
+
+    #[test]
+    fn read_code_keeps_its_own_instructions() {
+        let output = tool_output(&AgentToolOutput::ReadCode {
+            path: FILE_PATH.into(),
+            start_line: 1,
+            lines: vec![ANSWER.into()],
+            total_lines: 1,
+            instructions: Some(vec![instruction()]),
+        });
+        assert!(output.instructions.is_empty());
+        assert!(output.text.contains(FILE_TEXT), "{output:?}");
+        assert!(matches!(
+            output.content,
+            Some(ToolContent::ReadCode { instructions, .. })
+                if instructions == instruction_files(&[instruction()])
+        ));
     }
 
     #[test_case(Fixture::BackgroundWake, background_wake_run() ; "background_wake")]

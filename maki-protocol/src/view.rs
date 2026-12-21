@@ -87,7 +87,21 @@ pub struct CallState {
     pub call: ToolCall,
     /// Its `ToolBodyPatch`es folded, once one came.
     pub body: Option<CallBody>,
+    /// Its parts' `PartBody` patches folded, by `ToolPart::id`. Only parts
+    /// `call.parts` lists have one.
+    pub part_bodies: BTreeMap<String, CallBody>,
     pub movable: bool,
+}
+
+impl CallState {
+    fn upsert(&mut self, call: &ToolCall) {
+        self.call.clone_from(call);
+        self.part_bodies.retain(|part, _| lists(call, part));
+    }
+}
+
+fn lists(call: &ToolCall, part: &str) -> bool {
+    call.parts.iter().any(|listed| listed.id == part)
 }
 
 /// A call's rendered body, as `ToolBodyPatch::Replace` says it.
@@ -153,6 +167,7 @@ pub struct Subagent {
     pub started_at: u64,
     pub context_tokens: Option<u32>,
     pub ended: Option<SubagentEnd>,
+    pub plugin: Option<String>,
 }
 
 impl SessionView {
@@ -175,6 +190,7 @@ impl SessionView {
                 started_at,
                 context_tokens,
                 ended,
+                plugin,
             } => {
                 self.subagents.insert(
                     origin.child.clone(),
@@ -188,6 +204,7 @@ impl SessionView {
                         started_at: *started_at,
                         context_tokens: *context_tokens,
                         ended: ended.clone(),
+                        plugin: plugin.clone(),
                     },
                 );
             }
@@ -323,13 +340,14 @@ impl ThreadView {
                 self.transcript.push(committed.clone());
             }
             SessionEvent::ToolCall { call } => match self.calls.get_mut(&call.id) {
-                Some(state) => state.call.clone_from(call),
+                Some(state) => state.upsert(call),
                 None => {
                     self.calls.insert(
                         call.id.clone(),
                         CallState {
                             call: call.clone(),
                             body: None,
+                            part_bodies: BTreeMap::new(),
                             movable: false,
                         },
                     );
@@ -338,6 +356,17 @@ impl ThreadView {
             SessionEvent::ToolBody { call, body } => {
                 if let Some(state) = self.calls.get_mut(call) {
                     state.body.get_or_insert_default().patch(body);
+                }
+            }
+            SessionEvent::PartBody { call, part, body } => {
+                if let Some(state) = self.calls.get_mut(call)
+                    && lists(&state.call, part)
+                {
+                    state
+                        .part_bodies
+                        .entry(part.clone())
+                        .or_default()
+                        .patch(body);
                 }
             }
             SessionEvent::ToolMovable { call, movable } => {
@@ -424,7 +453,7 @@ mod tests {
         AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, DropReason, EndReason,
         EventStream, HostInfo, QueueItemId, QueuedWork, ResumePoint, Seq, SessionApi, SessionInfo,
         SpanStyle, SteerKind, StyledSpan, SubscribeRequest, Subscriber, Subscription, TokenUsage,
-        UiSupport,
+        ToolPart, UiSupport,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -433,6 +462,8 @@ mod tests {
     const CLIENT: &str = "test";
     const CALL: &str = "toolu_01";
     const TOOL: &str = "bash";
+    const PART: &str = "1";
+    const OTHER_PART: &str = "2";
     const RUN: &str = "r-1";
     const MESSAGE: &str = "m-1";
     const MODEL: &str = "anthropic/claude-sonnet-4-5";
@@ -486,6 +517,10 @@ mod tests {
                 backgrounded: false,
                 parts: Vec::new(),
                 output: None,
+                header: None,
+                duration_ms: None,
+                moved_at: None,
+                ended_at: None,
             },
         }
     }
@@ -589,6 +624,78 @@ mod tests {
                 lines: lines.iter().map(|text| line(text)).collect(),
             })
         );
+    }
+
+    fn listing(parts: &[&str]) -> SessionEvent {
+        let SessionEvent::ToolCall { call } = call(ToolStatus::Done) else {
+            unreachable!("`call` builds a tool call");
+        };
+        SessionEvent::ToolCall {
+            call: ToolCall {
+                backgrounded: true,
+                parts: parts
+                    .iter()
+                    .map(|id| ToolPart {
+                        id: (*id).into(),
+                        name: TOOL.into(),
+                        tool: TOOL.into(),
+                        status: ToolStatus::Running,
+                    })
+                    .collect(),
+                ..call
+            },
+        }
+    }
+
+    fn part_body(part: &str, body: ToolBodyPatch) -> SessionEvent {
+        SessionEvent::PartBody {
+            call: ToolCallId(CALL.into()),
+            part: part.into(),
+            body,
+        }
+    }
+
+    fn started_part(part: &str) -> SessionEvent {
+        part_body(
+            part,
+            ToolBodyPatch::Replace {
+                head: 1,
+                lines: vec![line(COMMAND_LINE)],
+            },
+        )
+    }
+
+    #[test_case(vec![], &[PART, OTHER_PART] ; "kept_while_listed")]
+    #[test_case(vec![listing(&[OTHER_PART])], &[OTHER_PART] ; "dropped_with_its_part")]
+    #[test_case(vec![listing(&[]), started_part(PART)], &[] ; "ignored_for_a_part_not_listed")]
+    #[test_case(vec![listing(&[]), listing(&[PART])], &[] ; "gone_for_good_once_dropped")]
+    fn part_bodies_follow_the_listed_parts(then: Vec<SessionEvent>, expected: &[&str]) {
+        let both = [
+            listing(&[PART, OTHER_PART]),
+            started_part(PART),
+            started_part(OTHER_PART),
+        ];
+        let events: Vec<Sequenced> = both
+            .into_iter()
+            .chain(then)
+            .map(|event| at(None, event))
+            .collect();
+        let view = fold(&events);
+        let bodies = &view.root.calls[&ToolCallId(CALL.into())].part_bodies;
+        assert_eq!(bodies.keys().collect::<Vec<_>>(), expected);
+    }
+
+    /// An older client reads the event as `Unknown`, folds nothing from it
+    /// and hands it on as it came.
+    #[test]
+    fn a_part_body_changes_nothing_for_an_older_client() {
+        let raw = serde_json::to_value(started_part(PART)).unwrap();
+        let mut view = fold(&[at(None, listing(&[PART]))]);
+        let before = view.clone();
+        let read = SessionEvent::Unknown(raw.clone());
+        view.apply(&at(None, read.clone()));
+        assert_eq!(view, before);
+        assert_eq!(serde_json::to_value(read).unwrap(), raw);
     }
 
     #[test]

@@ -518,6 +518,7 @@ mod tests {
                     started_at: 0,
                     context_tokens: None,
                     ended: None,
+                    plugin: None,
                 },
             });
             // Told once folded, so the connection knows the child.

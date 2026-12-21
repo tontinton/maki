@@ -296,6 +296,7 @@ mod tests {
                 answer_tx: None,
                 control: Arc::default(),
                 parent_call: None,
+                plugin: None,
             }),
             run_id: 0,
         }

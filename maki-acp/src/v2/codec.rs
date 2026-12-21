@@ -10,7 +10,10 @@
 //!   out of the `_meta`, see `carried`. A call's upsert keeps the event
 //!   under [`CALL_KEY`] and a body patch under [`BODY_KEY`], since a later
 //!   upsert's `_meta` patches the stored one key by key.
-//! - Any other event goes as a `_sh.maki/<type>` update holding its fields.
+//!   What v2 has no field for, like a call's styled header, when it moved
+//!   or the plugin that owns a subagent, is in that event alone.
+//! - Any other event goes as a `_sh.maki/<type>` update holding its fields,
+//!   like the `PartBody` of a moved call, which v2 has no parts for.
 //! - The notification's `_meta` holds the event's `seq`, `by` and `origin`.
 //!   A descendant's events go to its own session id, and each names its
 //!   origin, so a decoder that never saw the `Subagent` still places it.
@@ -74,7 +77,7 @@ use tracing::warn;
 use crate::connection::INTERNAL_ERROR;
 use crate::methods::{MODE_BUILD, MODE_PLAN, MODEL_CONFIG_ID, mode_id};
 use crate::translate::{
-    FileChange, as_streamed, fenced, file_change, input_spot, mime_type, written_path,
+    FileChange, as_streamed, fenced, file_change, input_spot, mime_type, output_text, written_path,
 };
 use crate::v2::extensions;
 
@@ -522,11 +525,8 @@ impl Encoder {
                     .collect::<Vec<_>>(),
             );
         }
-        if let Some(text) = output
-            .map(|output| &output.text)
-            .filter(|text| !text.is_empty())
-        {
-            update = update.raw_output(Value::String(text.clone()));
+        if let Some(text) = output.map(output_text).filter(|text| !text.is_empty()) {
+            update = update.raw_output(Value::String(text.into_owned()));
         }
         let locations = self.locations(call);
         if !locations.is_empty() {
@@ -547,10 +547,11 @@ impl Encoder {
         if let Some(change) = file_change(output.content.as_ref()) {
             return vec![ToolCallContent::from(self.diff(&change))];
         }
-        if output.text.is_empty() {
+        let text = output_text(output);
+        if text.is_empty() {
             return Vec::new();
         }
-        vec![ToolCallContent::from(fenced(&output.text))]
+        vec![ToolCallContent::from(fenced(&text))]
     }
 
     fn diff(&self, change: &FileChange<'_>) -> Diff {
@@ -1502,9 +1503,9 @@ mod tests {
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskResolver, BackgroundTask, BtwId, BtwUpdate, BufId, DropReason, EndReason, Failure, Hint,
-        KeyHint, Keymap, McpServer, McpStatus, Mode, QueueItem, QueueItemId, QueuedWork, RunCause,
-        RunId, Segment, SpanStyle, SteerKind, StopReason, StyledSpan, SubagentOptions, TaskEnd,
-        ToolContent, ToolInfo, UiRequest,
+        InstructionFile, KeyHint, Keymap, McpServer, McpStatus, Mode, QueueItem, QueueItemId,
+        QueuedWork, RunCause, RunId, Segment, SpanStyle, SteerKind, StopReason, StyledSpan,
+        SubagentOptions, TaskEnd, ToolContent, ToolInfo, UiRequest,
     };
     use maki_providers::{ImageMediaType, ImageSource};
     use serde_json::json;
@@ -1553,6 +1554,14 @@ mod tests {
     const FUTURE_PLAN_VALUE: &str = "_sh.maki/from_a_newer_host";
     const FUTURE_FIELD: &str = "field";
     const STARTED_AT: u64 = 1_700_000_000_000;
+    const DURATION_MS: u64 = 1_500;
+    const MOVED_AT: u64 = STARTED_AT + DURATION_MS;
+    const ENDED_AT: u64 = MOVED_AT + DURATION_MS;
+    const PART: &str = "1";
+    const INSTRUCTIONS_PATH: &str = "docs/AGENTS.md";
+    const INSTRUCTIONS_TEXT: &str = "be brief";
+    const TEXT_WITH_INSTRUCTIONS: &str =
+        "hello\n\n---\nInstructions from: docs/AGENTS.md\nbe brief";
     const CONTEXT_WINDOW: u32 = 200_000;
     const SEQ: Seq = Seq(7);
     const CHILD_SEQ: Seq = Seq(8);
@@ -1561,6 +1570,7 @@ mod tests {
     const NOT_UPDATES: &[&str] = &["unknown"];
     const MAKI_MARK: &str = "sh.maki";
     const UI_UPDATE: &str = "_sh.maki/ui";
+    const PART_BODY_UPDATE: &str = "_sh.maki/part_body";
     const STATE_UPDATE: &str = "state_update";
     const REQUIRES_ACTION: &str = "requires_action";
     const RUNNING: &str = "running";
@@ -1753,6 +1763,7 @@ mod tests {
             started_at: STARTED_AT,
             context_tokens: Some(1000),
             ended,
+            plugin: Some(PLUGIN.into()),
         }
     }
 
@@ -1806,7 +1817,34 @@ mod tests {
                 backgrounded: false,
                 parts: Vec::new(),
                 output,
+                header: Some(line(TEXT)),
+                duration_ms: Some(DURATION_MS),
+                moved_at: Some(MOVED_AT),
+                ended_at: Some(ENDED_AT),
             },
+        }
+    }
+
+    fn output(text: &str, instructions: Vec<InstructionFile>) -> ToolOutput {
+        ToolOutput {
+            text: text.into(),
+            content: None,
+            instructions,
+        }
+    }
+
+    fn instructions() -> Vec<InstructionFile> {
+        vec![InstructionFile {
+            path: INSTRUCTIONS_PATH.into(),
+            content: INSTRUCTIONS_TEXT.into(),
+        }]
+    }
+
+    fn part_body(patch: ToolBodyPatch) -> SessionEvent {
+        SessionEvent::PartBody {
+            call: call(),
+            part: PART.into(),
+            body: patch,
         }
     }
 
@@ -1947,10 +1985,7 @@ mod tests {
             tool_call(
                 GREP_TOOL,
                 Some(json!({ TEXT: TEXT })),
-                Some(ToolOutput {
-                    text: TEXT.into(),
-                    content: None,
-                }),
+                Some(output(TEXT, instructions())),
             ),
             tool_call(TOOL, Some(json!({ COMMAND_FIELD: TEXT })), None),
             body(ToolBodyPatch::Append {
@@ -1959,6 +1994,13 @@ mod tests {
             body(ToolBodyPatch::Replace {
                 head: 1,
                 lines: vec![line(TEXT), line(TEXT)],
+            }),
+            part_body(ToolBodyPatch::Replace {
+                head: 1,
+                lines: vec![line(TEXT), line(TEXT)],
+            }),
+            part_body(ToolBodyPatch::Append {
+                lines: vec![line(TEXT)],
             }),
             SessionEvent::ToolMovable {
                 call: call(),
@@ -2407,6 +2449,7 @@ mod tests {
                 new_text: NEW_TEXT.into(),
                 summary: TEXT.into(),
             }),
+            ..output(TEXT, Vec::new())
         };
         let mut wired = Wired::new(Peer::Plain);
         let update = wired
@@ -2426,10 +2469,7 @@ mod tests {
 
     #[test]
     fn finished_output_is_fenced() {
-        let output = ToolOutput {
-            text: TEXT.into(),
-            content: None,
-        };
+        let output = output(TEXT, Vec::new());
         let mut wired = Wired::new(Peer::Plain);
         let update = wired
             .event(tool_call(GREP_TOOL, None, Some(output)))
@@ -2439,6 +2479,31 @@ mod tests {
             Some(&json!(FENCED_TEXT))
         );
         assert_eq!(update.pointer(RAW_OUTPUT_POINTER), Some(&json!(TEXT)));
+    }
+
+    /// A plain client knows no `instructions`, so its output reads as it did
+    /// when `text` held them.
+    #[test]
+    fn finished_output_ends_with_the_instructions_it_loaded() {
+        let told = |output| {
+            let mut wired = Wired::new(Peer::Plain);
+            wired.event(tool_call(READ_TOOL, None, Some(output)))
+        };
+        assert_eq!(
+            told(output(TEXT, instructions())),
+            told(output(TEXT_WITH_INSTRUCTIONS, Vec::new()))
+        );
+    }
+
+    #[test_case(Peer::Maki, &[PART_BODY_UPDATE] ; "maki")]
+    #[test_case(Peer::Plain, &[] ; "plain")]
+    fn a_part_body_reaches_a_maki_peer_alone(peer: Peer, expected: &[&str]) {
+        let mut wired = Wired::new(peer);
+        let patch = ToolBodyPatch::Replace {
+            head: 0,
+            lines: vec![line(TEXT)],
+        };
+        assert_eq!(kinds(&wired.event(part_body(patch))), expected);
     }
 
     #[test_case(READ_TOOL, json!({ PATH_FIELD: RELATIVE_PATH, OFFSET_FIELD: READ_OFFSET }), Some(READ_OFFSET) ; "read_offset")]
@@ -2633,10 +2698,7 @@ mod tests {
         let running = wired.event(tool_call(GREP_TOOL, None, None)).remove(0);
         assert_eq!(running.pointer(CANCEL_POINTER), Some(&json!({})));
 
-        let output = ToolOutput {
-            text: TEXT.into(),
-            content: None,
-        };
+        let output = output(TEXT, Vec::new());
         let done = wired
             .event(tool_call(GREP_TOOL, None, Some(output)))
             .remove(0);

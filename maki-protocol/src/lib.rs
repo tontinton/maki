@@ -424,6 +424,7 @@ mod tests {
                 new_text: TEXT.into(),
                 summary: TEXT.into(),
             }),
+            instructions: vec![instruction_file()],
         }
     }
 
@@ -440,6 +441,25 @@ mod tests {
             backgrounded: true,
             parts: vec![tool_part()],
             output: Some(tool_output()),
+            header: Some(styled_line()),
+            duration_ms: Some(1500),
+            moved_at: Some(1_700_000_000_000),
+            ended_at: Some(1_700_000_060_000),
+        }
+    }
+
+    fn subagent() -> SessionEvent {
+        SessionEvent::Subagent {
+            origin: origin(),
+            name: TOOL.into(),
+            prompt: Some(TEXT.into()),
+            model: Some(MODEL.into()),
+            parent_call: Some(call()),
+            options: Some(subagent_options()),
+            started_at: 1_700_000_000_000,
+            context_tokens: Some(1000),
+            ended: Some(subagent_end()),
+            plugin: Some(PLUGIN.into()),
         }
     }
 
@@ -901,6 +921,11 @@ mod tests {
                 SessionEvent::MessageCommitted(committed()),
                 SessionEvent::ToolCall { call: tool_call() },
                 SessionEvent::ToolBody { call: call(), body: ToolBodyPatch::Replace { head: 1, lines: vec![styled_line()] } },
+                SessionEvent::PartBody {
+                    call: call(),
+                    part: ITEM.into(),
+                    body: ToolBodyPatch::Append { lines: vec![styled_line()] },
+                },
                 SessionEvent::ToolMovable { call: call(), movable: true },
                 SessionEvent::Ask {
                     id: ask_id(),
@@ -952,17 +977,7 @@ mod tests {
                 SessionEvent::Clients { clients: vec![attached_client()] },
                 SessionEvent::Models { models: vec![ModelInfo { spec: MODEL.into() }] },
                 SessionEvent::Tools { tools: vec![ToolInfo { name: TOOL.into() }] },
-                SessionEvent::Subagent {
-                    origin: origin(),
-                    name: TOOL.into(),
-                    prompt: Some(TEXT.into()),
-                    model: Some(MODEL.into()),
-                    parent_call: Some(call()),
-                    options: Some(subagent_options()),
-                    started_at: 1_700_000_000_000,
-                    context_tokens: Some(1000),
-                    ended: Some(subagent_end()),
-                },
+                subagent(),
                 SessionEvent::Compaction { stage: CompactionStage::Started { auto: true } },
                 SessionEvent::HistoryReset { keep_through: Some(message()), messages: vec![committed()] },
                 SessionEvent::ReplayComplete,
@@ -1118,10 +1133,17 @@ mod tests {
                     allowed_by: None,
                     written_path: None,
                     output: None,
+                    header: None,
+                    duration_ms: None,
+                    moved_at: None,
+                    ended_at: None,
                     ..tool_call()
                 },
             ],
-            ToolOutput => [tool_output(), ToolOutput { content: None, ..tool_output() }],
+            ToolOutput => [
+                tool_output(),
+                ToolOutput { content: None, instructions: Vec::new(), ..tool_output() },
+            ],
             InstructionFile => [instruction_file()],
             GrepFile => [grep_file()],
             GrepLine => [grep_line()],
@@ -1206,6 +1228,28 @@ mod tests {
         assert_eq!(&decoded, value);
         assert_eq!(serde_json::to_value(&decoded).unwrap(), json);
         json
+    }
+
+    /// An older host sends none of `fields`. A newer build reads that and
+    /// writes it back unchanged.
+    fn reads_without<T: Serialize + DeserializeOwned + PartialEq + Debug>(
+        value: &T,
+        fields: &[&str],
+    ) {
+        let mut raw = serde_json::to_value(value).unwrap();
+        for field in fields {
+            let sent = raw.as_object_mut().and_then(|raw| raw.remove(*field));
+            assert!(sent.is_some(), "{field} is on the wire when set");
+        }
+        let decoded: T = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), raw);
+    }
+
+    #[test_case(|| reads_without(&tool_call(), &["header", "duration_ms", "moved_at", "ended_at"]) ; "tool_call")]
+    #[test_case(|| reads_without(&tool_output(), &["instructions"]) ; "tool_output")]
+    #[test_case(|| reads_without(&subagent(), &["plugin"]) ; "subagent")]
+    fn an_older_host_leaves_added_fields_out(check: fn()) {
+        check();
     }
 
     fn encoded<T: Examples>() -> Vec<Value> {

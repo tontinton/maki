@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::{
@@ -7,12 +8,13 @@ use agent_client_protocol_schema::v1::{
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use maki_agent::tools::ToolRegistry;
+use maki_agent::types::append_instruction_file;
 use maki_agent::{Cutter, DisplayItem, display_order};
 use maki_protocol::{
     AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, FileContext, Image,
     ImageMediaType as PromptMediaType, McpServerConfig, NameValue, PermissionAsk, PromptInput,
-    SessionSummary, Subscriber, TokenUsage, ToolCall as HostToolCall, ToolContent, ToolStatus,
-    UiSupport,
+    SessionSummary, Subscriber, TokenUsage, ToolCall as HostToolCall, ToolContent, ToolOutput,
+    ToolStatus, UiSupport,
 };
 use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
 use serde::Deserialize;
@@ -386,6 +388,19 @@ pub(crate) fn file_change(content: Option<&ToolContent>) -> Option<FileChange<'_
     })
 }
 
+/// The output as the model read it. A client that reads no maki extension
+/// has no other place for the instruction files.
+pub(crate) fn output_text(output: &ToolOutput) -> Cow<'_, str> {
+    if output.instructions.is_empty() {
+        return Cow::Borrowed(&output.text);
+    }
+    let mut text = output.text.clone();
+    for file in &output.instructions {
+        append_instruction_file(&mut text, &file.path.to_string_lossy(), &file.content);
+    }
+    Cow::Owned(text)
+}
+
 fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
     let failed = !matches!(call.status, ToolStatus::Done);
     let status = if failed {
@@ -393,10 +408,7 @@ fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpd
     } else {
         ToolCallStatus::Completed
     };
-    let text = call
-        .output
-        .as_ref()
-        .map_or("", |output| output.text.as_str());
+    let text = call.output.as_ref().map(output_text).unwrap_or_default();
 
     let change = file_change(
         call.output
@@ -411,13 +423,13 @@ fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpd
         }
         None if text.is_empty() => Vec::new(),
         _ => vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
-            TextContent::new(fenced(text)),
+            TextContent::new(fenced(&text)),
         )))],
     };
 
     let mut fields = ToolCallUpdateFields::new().status(status).content(content);
     if !text.is_empty() {
-        fields = fields.raw_output(Value::String(text.to_owned()));
+        fields = fields.raw_output(Value::String(text.into_owned()));
     }
 
     let locations = done_locations(call, failed, cwd, home);
@@ -767,7 +779,7 @@ mod tests {
     use std::sync::Arc;
 
     use agent_client_protocol_schema::v1::NewSessionRequest;
-    use maki_protocol::{ProjectAnswers, ToolCallId as HostToolCallId, ToolOutput};
+    use maki_protocol::{InstructionFile, ProjectAnswers, ToolCallId as HostToolCallId};
     use maki_providers::ImageSource;
     use serde_json::json;
     use test_case::test_case;
@@ -794,6 +806,11 @@ mod tests {
     const NOTICE_LINE: &str = "Background agent finished: find auth";
     const PROMPT: &str = "what changed";
     const REPLY: &str = "the build is green";
+    const READ_TOOL: &str = "read";
+    const INSTRUCTIONS_PATH: &str = "docs/AGENTS.md";
+    const INSTRUCTIONS_TEXT: &str = "be brief";
+    const REPLY_WITH_INSTRUCTIONS: &str =
+        "the build is green\n\n---\nInstructions from: docs/AGENTS.md\nbe brief";
     const CONTEXT_UPDATE_TEXT: &str = "<context-update>date: tomorrow</context-update>";
 
     #[test_case("1: mod render\n2: mod segment", "```\n1: mod render\n2: mod segment\n```" ; "plain_text_gets_default_fence")]
@@ -1000,6 +1017,10 @@ mod tests {
             backgrounded: false,
             parts: Vec::new(),
             output: None,
+            header: None,
+            duration_ms: None,
+            moved_at: None,
+            ended_at: None,
         }
     }
 
@@ -1056,6 +1077,7 @@ mod tests {
             output: Some(ToolOutput {
                 text: text.into(),
                 content: None,
+                instructions: Vec::new(),
             }),
             ..call(tool, status, None)
         }
@@ -1078,6 +1100,22 @@ mod tests {
         let done = done_call(tool, REPLY, failed, written);
         let json = update_json(&done, Some(&ToolStatus::Running)).unwrap();
         assert_eq!(json.get("locations").cloned(), expected);
+    }
+
+    /// A v1 client knows no `instructions`, so its output reads as it did
+    /// when `text` held them.
+    #[test]
+    fn done_output_ends_with_the_instructions_it_loaded() {
+        let mut apart = done_call(READ_TOOL, REPLY, false, None);
+        if let Some(output) = &mut apart.output {
+            output.instructions = vec![InstructionFile {
+                path: INSTRUCTIONS_PATH.into(),
+                content: INSTRUCTIONS_TEXT.into(),
+            }];
+        }
+        let joined = done_call(READ_TOOL, REPLY_WITH_INSTRUCTIONS, false, None);
+        let before = Some(&ToolStatus::Running);
+        assert_eq!(update_json(&apart, before), update_json(&joined, before));
     }
 
     #[test]

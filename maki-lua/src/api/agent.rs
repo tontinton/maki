@@ -1327,6 +1327,7 @@ async fn session(
         background: owner.is_some(),
         mailbox: SessionMailbox::register(MakiId::generate()),
         adoption,
+        plugin: Arc::clone(&plugin),
     });
     if let Some(session) = &agent_ctx.session_id {
         cancellation
@@ -1441,6 +1442,7 @@ async fn session(
             answer_tx: None,
             control: Arc::clone(&state.cancellation.control),
             parent_call: None,
+            plugin: Some(Arc::clone(&state.cancellation.plugin)),
         };
         state.upstream.open_task(info.clone());
         let _ = state.subagent_info.set(info);
@@ -1900,6 +1902,8 @@ struct SessionCancellation {
     /// whole life, so a later prompt still hears of a call an earlier one moved.
     mailbox: SessionMailbox,
     adoption: Option<Adoption>,
+    /// See [`SubagentInfo::plugin`].
+    plugin: Arc<str>,
 }
 
 impl SessionCancellation {
@@ -2096,6 +2100,7 @@ async fn prompt(
             answer_tx: s.answer_tx.take(),
             control: Arc::clone(control),
             parent_call: cancellation.parent_call(),
+            plugin: Some(Arc::clone(&cancellation.plugin)),
         });
     }
     // The run only reads the inbox after a turn, so a message sent while we
@@ -3112,6 +3117,7 @@ mod tests {
             answer_tx: None,
             control: Arc::default(),
             parent_call: None,
+            plugin: None,
         })
         .unwrap();
         info

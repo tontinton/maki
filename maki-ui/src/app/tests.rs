@@ -420,6 +420,7 @@ fn subagent_info_with_tx(
         answer_tx,
         control: Arc::default(),
         parent_call: None,
+        plugin: None,
     }
 }
 

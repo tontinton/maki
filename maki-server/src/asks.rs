@@ -672,6 +672,7 @@ mod tests {
             answer_tx: Some(answer_tx),
             control: Arc::default(),
             parent_call: None,
+            plugin: None,
         }
     }
 

@@ -85,6 +85,14 @@ pub enum SessionEvent {
         call: ToolCallId,
         body: ToolBodyPatch,
     },
+    /// A change to the body of one piece of a moved call, `part` being its
+    /// `ToolPart::id`. The first one for a part is a `Replace`. A piece the
+    /// call's `parts` no longer lists has no body.
+    PartBody {
+        call: ToolCallId,
+        part: String,
+        body: ToolBodyPatch,
+    },
     /// Whether `Command::Background` would move the call now.
     ToolMovable {
         call: ToolCallId,
@@ -238,6 +246,10 @@ pub enum SessionEvent {
         started_at: u64,
         context_tokens: Option<u32>,
         ended: Option<SubagentEnd>,
+        /// The plugin that opened it, its owner once the call it runs under
+        /// has a `moved_at`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin: Option<String>,
     },
     Compaction {
         stage: CompactionStage,
@@ -386,25 +398,55 @@ pub struct ToolCall {
     pub id: ToolCallId,
     pub tool: String,
     pub status: ToolStatus,
+    /// What the call is about, plain.
     pub summary: Option<String>,
     pub raw_input: Option<Value>,
+    /// The notes beside the header in one string: what the call started
+    /// with, then what its result says, like `120s timeout · 12 lines`. A
+    /// moved call has no deadline, so it loses its timeout.
     pub annotation: Option<String>,
     /// The plugin whose `permission.prompt` layer allowed the call unasked.
+    /// A call that runs others can have several, each once, joined with
+    /// ` · ` like `annotation`.
     pub allowed_by: Option<String>,
     pub written_path: Option<PathBuf>,
+    /// It moved to the background and still runs there. `moved_at` tells a
+    /// moved call that ended from one that never moved.
     pub backgrounded: bool,
     /// The pieces of a moved call, like the `bash` children of a `batch`.
     pub parts: Vec<ToolPart>,
     /// Set once the call ended.
     pub output: Option<ToolOutput>,
+    /// `summary` as the tool styled it, for a tool that did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<StyledLine>,
+    /// How long the call ran until its result, or until it moved to the
+    /// background. A moved call's final result leaves it as it was. The wait
+    /// for a permission answer counts too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// When the call moved to the background, in epoch milliseconds. Stays
+    /// once set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_at: Option<u64>,
+    /// When a moved call ended, in epoch milliseconds. `None` for a call that
+    /// never moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutput {
-    /// What the model read, so a frontend that knows no `content` loses nothing.
+    /// What the model read, less `instructions`, so a frontend that knows no
+    /// `content` still shows the result.
     pub text: String,
     /// A richer form of `text`, when the tool has one.
     pub content: Option<ToolContent>,
+    /// Instruction files the call loaded beside a text output, which the
+    /// model read after `text`. `ToolContent::ReadCode` carries its own, and
+    /// there `text` holds them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<InstructionFile>,
 }
 
 /// What a frontend renders and saves in place of `ToolOutput::text`.

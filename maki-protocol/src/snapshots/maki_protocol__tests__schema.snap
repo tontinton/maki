@@ -1400,7 +1400,21 @@ expression: catalog()
         "allowed_by": "notify",
         "annotation": "hello",
         "backgrounded": true,
+        "duration_ms": 1500,
+        "ended_at": 1700000060000,
+        "header": {
+          "spans": [
+            {
+              "style": {
+                "name": "keyword",
+                "type": "named"
+              },
+              "text": "hello"
+            }
+          ]
+        },
         "id": "toolu_01",
+        "moved_at": 1700000000000,
         "output": {
           "content": {
             "new_text": "hello",
@@ -1409,6 +1423,12 @@ expression: catalog()
             "summary": "hello",
             "type": "diff"
           },
+          "instructions": [
+            {
+              "content": "hello",
+              "path": "/work/src/main.rs"
+            }
+          ],
           "text": "hello"
         },
         "parts": [
@@ -1449,6 +1469,27 @@ expression: catalog()
       },
       "call": "toolu_01",
       "type": "tool_body"
+    },
+    {
+      "body": {
+        "lines": [
+          {
+            "spans": [
+              {
+                "style": {
+                  "name": "keyword",
+                  "type": "named"
+                },
+                "text": "hello"
+              }
+            ]
+          }
+        ],
+        "type": "append"
+      },
+      "call": "toolu_01",
+      "part": "q-1",
+      "type": "part_body"
     },
     {
       "call": "toolu_01",
@@ -1743,6 +1784,7 @@ expression: catalog()
         "parent_tool_call": "toolu_01"
       },
       "parent_call": "toolu_01",
+      "plugin": "notify",
       "prompt": "hello",
       "started_at": 1700000000000,
       "type": "subagent"
@@ -2127,7 +2169,21 @@ expression: catalog()
       "allowed_by": "notify",
       "annotation": "hello",
       "backgrounded": true,
+      "duration_ms": 1500,
+      "ended_at": 1700000060000,
+      "header": {
+        "spans": [
+          {
+            "style": {
+              "name": "keyword",
+              "type": "named"
+            },
+            "text": "hello"
+          }
+        ]
+      },
       "id": "toolu_01",
+      "moved_at": 1700000000000,
       "output": {
         "content": {
           "new_text": "hello",
@@ -2136,6 +2192,12 @@ expression: catalog()
           "summary": "hello",
           "type": "diff"
         },
+        "instructions": [
+          {
+            "content": "hello",
+            "path": "/work/src/main.rs"
+          }
+        ],
         "text": "hello"
       },
       "parts": [
@@ -2271,6 +2333,12 @@ expression: catalog()
         "summary": "hello",
         "type": "diff"
       },
+      "instructions": [
+        {
+          "content": "hello",
+          "path": "/work/src/main.rs"
+        }
+      ],
       "text": "hello"
     },
     {

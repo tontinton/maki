@@ -1190,3 +1190,69 @@ carry bytes.
   one to upgrade. A client shows `ApiError::Unsupported` as "`<feature>` is not
   supported by host v`<version>`" (`ApiError::describe`), keeping the error itself
   structured. ACP errors use it too, so an editor sees the host's version.
+
+## 29. A call says all its row shows
+
+**Decision.** What the TUI drew from agent events and no `SessionEvent` said is on the wire,
+so a client can draw a call's row, its task tabs and its subagents from the fold alone:
+- `ToolCall::header: Option<StyledLine>` is `summary` as the tool styled it.
+- `ToolCall::duration_ms: Option<u64>` is how long the call ran until its result, or until
+  it moved to the background.
+- `ToolCall::moved_at: Option<u64>` and `ToolCall::ended_at: Option<u64>` are when the call
+  moved and when a moved call ended, in epoch milliseconds by the host's clock.
+- `ToolOutput::instructions: Vec<InstructionFile>` is what a text output loaded beside its
+  text.
+- `SessionEvent::Subagent::plugin: Option<String>` is the plugin that opened the subagent.
+- `SessionEvent::PartBody { call, part, body: ToolBodyPatch }` is a change to the body of one
+  part of a moved call.
+
+This extends decision 18, whose `ToolOutput` had `text` and `content` alone. All of it is
+additive (decision 2): each field is left out when empty, and an older client reads
+`PartBody` as `Unknown` and folds nothing from it.
+
+**Why.** Until now a client had to guess these or go without. A row drawn from the fold
+would have lost its colors, its time, the files its call loaded and the tabs of its parts.
+
+**Consequences.**
+- **Text and instructions.** `text` leaves out what `instructions` carries. If `text` held
+  the files too, each client would have to strip a suffix the host built, and would show
+  them twice whenever it got that wrong. A client that knows no `instructions` shows less,
+  never something wrong. Only text outputs (plain, markdown, a folder listing) use the
+  field. `ToolContent::ReadCode` keeps its own `instructions`, and there `text` still ends
+  with them, since a client that reads the content never shows `text`.
+- On ACP, v1 and v2, the standard fields join the two again in the words the model read
+  (`maki_agent::types::append_instruction_file`), so what other clients see does not change.
+- **Images.** Images beside a text output are not on the call. A client reads them from the
+  committed message. A copy on the call would put each one twice in the retained log and in
+  the prefix, and would keep those that compaction freed. The message does not say which call
+  an image came from. A field can be added later but never removed, so that link waits for
+  its first reader, and it will be a reference, never a copy.
+- **Header.** Only its first line, which is all a row shows. A reply can bring a new one,
+  and `summary` follows it, so the two never disagree.
+- **Moved calls.** `backgrounded` means the call still runs in the background, so it is false
+  again once the call ended. `moved_at` stays on every later upsert, and tells a moved call
+  that ended from one that never moved. `ended_at` is for moved calls alone.
+- **Duration.** `duration_ms` counts the wait for a permission answer too. A moved call's
+  final result has no time of its own, so the one its receipt measured stands. A task's clock
+  starts `duration_ms` before `moved_at` and stops at `ended_at`.
+- **Annotation.** `annotation` is one string the host joins with ` · `: the note the call
+  started with, then its result's own note, or the count of its lines without one. A moved
+  call's final note takes the place of its receipt's, and its timeout note goes, since it has
+  no deadline left. `allowed_by` stays apart. It names every plugin that allowed the call,
+  each once, joined the same way.
+- **Part bodies.** A part has a row only under a call that moved, so nothing is sent before
+  the move. The first patch for a part is a `Replace`. The `ToolCall` that lists a part
+  comes before the part's body, and the fold keeps bodies only for the parts the last
+  `ToolCall` lists, so a part that left the list takes its body along. A part listed again
+  starts over with a `Replace`. The prefix sends each body whole.
+- **Late reports.** The last part report of a moved call can come after its final result, and
+  nothing marks it as the last. The host keeps the newest 16 ended calls with parts per
+  session for it, and an older one hears no more of its parts.
+- **Owner.** `plugin` is set from the subagent's first event, moved or not. A client shows it
+  as the owner once the call the subagent runs under has a `moved_at`, as `/tasks` does. It
+  stays the owner after that call ended.
+- **Nudge.** The host's push after a stalled turn is a `Notice`, since the prompt it adds to
+  the history is the model's alone.
+- On v2, `title` stays the plain `summary`. A maki client reads the header, the times and
+  the plugin in the event its update's `_meta` already carries, and gets each `PartBody` as
+  `_sh.maki/part_body`. Any other client gets neither, since v2 has no parts of a call.

@@ -144,11 +144,17 @@ pub struct InstructionBlock {
 
 fn append_instructions(out: &mut String, blocks: &[InstructionBlock]) {
     for block in blocks {
-        out.push_str("\n\n---\nInstructions from: ");
-        out.push_str(&block.path);
-        out.push('\n');
-        out.push_str(&block.content);
+        append_instruction_file(out, &block.path, &block.content);
     }
+}
+
+/// How the model reads an instruction file after a call's own text. Public
+/// for a host client that shows the two as one, like the model saw them.
+pub fn append_instruction_file(out: &mut String, path: &str, content: &str) {
+    out.push_str("\n\n---\nInstructions from: ");
+    out.push_str(path);
+    out.push('\n');
+    out.push_str(content);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -704,6 +710,22 @@ pub enum SessionEndReason {
 /// One spelling for the mark, whether the UI draws it on a row or
 /// `maki.agent.call_tool` hands it to a caller's `on_annotation`.
 pub const ALLOWED_BY: &str = "allowed by";
+
+/// Between the notes of one call's annotation.
+pub const ANNOTATION_SEP: &str = " · ";
+
+/// Skips a note the call already shows. A `code_execution` run sends the same
+/// "allowed by" mark for every call a plugin let through.
+pub fn append_annotation(annotation: &mut Option<String>, note: &str) {
+    match annotation {
+        Some(shown) if shown.split(ANNOTATION_SEP).any(|shown| shown == note) => {}
+        Some(shown) => {
+            shown.push_str(ANNOTATION_SEP);
+            shown.push_str(note);
+        }
+        None => *annotation = Some(note.to_owned()),
+    }
+}
 
 /// Spelled the way `maki.task.list()` spells a task's status, so a part reads
 /// like any other task.
@@ -1513,6 +1535,10 @@ pub struct SubagentInfo {
     /// `/tasks` lists the session under it.
     #[serde(skip)]
     pub parent_call: Option<String>,
+    /// The plugin that opened the session. `/tasks` names it as the owner
+    /// once the call the session runs under moved.
+    #[serde(skip)]
+    pub plugin: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]

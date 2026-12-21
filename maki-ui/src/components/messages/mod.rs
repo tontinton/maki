@@ -12,10 +12,10 @@ use self::scroll::Layout;
 use self::segment::{Segment, SegmentCache, body_width};
 
 use super::tool_display::{
-    MOVABLE_HINT, RenderCtx, RoleStyle, ToolLines, append_annotation, append_right_info,
-    assistant_style, build_instructions_lines, build_tool_lines, done_style, error_style,
-    format_timestamp_now, hint_columns, instructions_search_text, notice_style, outcome_glyph,
-    replace_header, search_text_for, thinking_style, truncate_to_header, user_style,
+    MOVABLE_HINT, RenderCtx, RoleStyle, ToolLines, append_right_info, assistant_style,
+    build_instructions_lines, build_tool_lines, done_style, error_style, format_timestamp_now,
+    hint_columns, instructions_search_text, notice_style, outcome_glyph, replace_header,
+    search_text_for, thinking_style, truncate_to_header, user_style,
 };
 use super::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER,
@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use super::scrollbar::{self, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
+use maki_agent::types::append_annotation;
 use maki_agent::{
     BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,

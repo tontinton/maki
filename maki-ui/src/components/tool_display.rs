@@ -8,7 +8,6 @@ use code_view::SectionFlags;
 use maki_config::{ClockFormat, ToolOutputLines};
 
 use std::borrow::Cow;
-use std::fmt::Write;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,6 +19,7 @@ use jiff::tz::TimeZone;
 
 use crate::markdown::{should_truncate, text_to_lines, truncate_output, truncation_notice};
 use maki_agent::tools::is_timeout_annotation;
+use maki_agent::types::ANNOTATION_SEP;
 use maki_agent::{
     BufferSnapshot, InstructionBlock, SnapshotSpan, SpanColor, SpanStyle, ToolInput, ToolOutput,
 };
@@ -53,7 +53,6 @@ pub(crate) const SPINNER_STYLE_NAME: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
 
 const CODE_OUTPUT_DIVIDER: &str = "────────────";
-const ANNOTATION_SEP: &str = " · ";
 /// Instruction blocks have no tool of their own, so they render under this name.
 const INSTRUCTIONS_TOOL: &str = "load";
 /// Stands in for a tool message whose role carries no name.
@@ -977,16 +976,6 @@ pub(crate) fn without_timeout(annotation: &str) -> Option<String> {
         .filter(|note| !is_timeout_annotation(note))
         .collect();
     (!kept.is_empty()).then(|| kept.join(ANNOTATION_SEP))
-}
-
-/// Skips a note the row already shows. A `code_execution` run sends the same
-/// "allowed by" mark for every call a plugin let through.
-pub(crate) fn append_annotation(ann: &mut Option<String>, note: &str) {
-    match ann {
-        Some(a) if a.split(ANNOTATION_SEP).any(|shown| shown == note) => {}
-        Some(a) => write!(a, "{ANNOTATION_SEP}{note}").unwrap(),
-        None => *ann = Some(note.to_owned()),
-    }
 }
 
 fn instructions_header(blocks: &[InstructionBlock]) -> (&str, Option<String>) {

@@ -18,9 +18,9 @@ use std::vec;
 
 use futures::Stream;
 use maki_protocol::{
-    AttachedClient, ContextFill, EndReason, LogEpoch, Origin, ResumePoint, Seq, Sequenced,
-    SessionEvent, SessionId, SessionTotals, SessionView, Subscriber, Subscription, SubscriptionId,
-    ThreadView, ToolBodyPatch, UiRequest,
+    AttachedClient, CallBody, ContextFill, EndReason, LogEpoch, Origin, ResumePoint, Seq,
+    Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subscriber, Subscription,
+    SubscriptionId, ThreadView, ToolBodyPatch, UiRequest,
 };
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tokio::time::Instant;
@@ -524,7 +524,7 @@ fn replay_complete(head: Seq) -> Arc<Sequenced> {
     })
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
@@ -666,6 +666,7 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
                 started_at: subagent.started_at,
                 context_tokens: subagent.context_tokens,
                 ended: subagent.ended.clone(),
+                plugin: subagent.plugin.clone(),
             },
         );
     }
@@ -684,6 +685,13 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
         );
     }
     prefix.events
+}
+
+fn whole(body: &CallBody) -> ToolBodyPatch {
+    ToolBodyPatch::Replace {
+        head: body.head,
+        lines: body.lines.clone(),
+    }
 }
 
 struct Prefix {
@@ -765,10 +773,17 @@ impl Prefix {
                     origin,
                     SessionEvent::ToolBody {
                         call: state.call.id.clone(),
-                        body: ToolBodyPatch::Replace {
-                            head: body.head,
-                            lines: body.lines.clone(),
-                        },
+                        body: whole(body),
+                    },
+                );
+            }
+            for (part, body) in &state.part_bodies {
+                self.push(
+                    origin,
+                    SessionEvent::PartBody {
+                        call: state.call.id.clone(),
+                        part: part.clone(),
+                        body: whole(body),
                     },
                 );
             }
@@ -813,9 +828,14 @@ impl Prefix {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::once;
+
     use futures::StreamExt;
     use maki_protocol::testing::fixtures::{Fixture, load};
-    use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, UiSupport};
+    use maki_protocol::{
+        AskKinds, Attendance, ClientInfo, ClientKind, SessionId, SpanStyle, StyledLine, StyledSpan,
+        ToolCall, ToolCallId, ToolPart, ToolStatus, UiSupport,
+    };
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::time;
@@ -824,6 +844,13 @@ mod tests {
 
     const CLIENT: &str = "log-tests";
     const TITLE: &str = "a title";
+    const CALL: &str = "toolu_01";
+    const CHILD: &str = "child";
+    const TOOL: &str = "batch";
+    const PART: &str = "1";
+    const OTHER_PART: &str = "2";
+    const DURATION_MS: u64 = 1_500;
+    const MOVED_AT: u64 = 1_765_000_000_000;
     const CAPACITY: usize = 4;
     const GRACE: Duration = Duration::from_secs(60);
     const TITLES: u64 = 6;
@@ -1090,5 +1117,107 @@ mod tests {
     fn the_prefix_folds_to_the_view_it_was_built_from(fixture: Fixture) {
         let view = fold(load(fixture));
         assert_eq!(fold(prefix(&view, Seq(0))), view);
+    }
+
+    fn plain(text: &str) -> StyledLine {
+        StyledLine {
+            spans: vec![StyledSpan {
+                text: text.into(),
+                style: SpanStyle::Default,
+            }],
+        }
+    }
+
+    fn moved_call() -> ToolCall {
+        ToolCall {
+            id: ToolCallId(CALL.into()),
+            tool: TOOL.into(),
+            status: ToolStatus::Done,
+            summary: Some(TITLE.into()),
+            raw_input: None,
+            annotation: None,
+            allowed_by: None,
+            written_path: None,
+            backgrounded: true,
+            parts: [PART, OTHER_PART]
+                .map(|id| ToolPart {
+                    id: id.into(),
+                    name: TITLE.into(),
+                    tool: TOOL.into(),
+                    status: ToolStatus::Running,
+                })
+                .into(),
+            output: None,
+            header: Some(plain(TITLE)),
+            duration_ms: Some(DURATION_MS),
+            moved_at: Some(MOVED_AT),
+            ended_at: None,
+        }
+    }
+
+    fn part_body(part: &str, body: ToolBodyPatch) -> SessionEvent {
+        SessionEvent::PartBody {
+            call: ToolCallId(CALL.into()),
+            part: part.into(),
+            body,
+        }
+    }
+
+    /// No recorded trajectory moves a call with parts, nor names a plugin.
+    #[test_case(None ; "of_the_root")]
+    #[test_case(Some(child()) ; "of_a_subagent")]
+    fn the_prefix_keeps_part_bodies_and_owners(origin: Option<Origin>) {
+        let announced = SessionEvent::Subagent {
+            origin: child(),
+            name: TITLE.into(),
+            prompt: None,
+            model: None,
+            parent_call: None,
+            options: None,
+            started_at: 0,
+            context_tokens: None,
+            ended: None,
+            plugin: Some(TOOL.into()),
+        };
+        let started = |part| {
+            part_body(
+                part,
+                ToolBodyPatch::Replace {
+                    head: 1,
+                    lines: vec![plain(TITLE)],
+                },
+            )
+        };
+        let grown = ToolBodyPatch::Append {
+            lines: vec![plain(TOOL)],
+        };
+        let of_call = [
+            SessionEvent::ToolCall { call: moved_call() },
+            started(PART),
+            started(OTHER_PART),
+            part_body(PART, grown),
+        ];
+        let events = once((None, announced))
+            .chain(of_call.map(|event| (origin.clone(), event)))
+            .map(|(origin, event)| Sequenced {
+                seq: Seq(0),
+                origin,
+                by: None,
+                event,
+            });
+
+        let view = fold(events);
+
+        let calls = &view.thread(origin.as_ref()).unwrap().calls;
+        assert_eq!(calls[&ToolCallId(CALL.into())].part_bodies.len(), 2);
+        assert_eq!(fold(prefix(&view, Seq(0))), view);
+    }
+
+    fn child() -> Origin {
+        Origin {
+            parent_tool_call: ToolCallId(CALL.into()),
+            child: SessionId(CHILD.into()),
+            depth: 1,
+        }
     }
 }

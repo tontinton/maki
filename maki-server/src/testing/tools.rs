@@ -168,6 +168,7 @@ impl ToolInvocation for DelegateCall {
                 answer_tx: self.answerable.then_some(answer_tx),
                 control: Arc::default(),
                 parent_call: None,
+                plugin: None,
             };
             let request = Envelope {
                 event: AgentEvent::PermissionRequest {
@@ -348,6 +349,7 @@ async fn hold_subagent(ctx: &ToolContext) -> Option<AgentInput> {
         answer_tx: None,
         control: Arc::clone(&control),
         parent_call: None,
+        plugin: None,
     };
     let stamped = |event| Envelope {
         event,
