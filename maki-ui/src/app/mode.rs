@@ -223,7 +223,7 @@ impl App {
         if self.active_chat_working() {
             current.input_border
         } else {
-            self.effective_mode_style()
+            Style::new().fg(self.effective_mode_color())
         }
     }
 }
@@ -277,10 +277,49 @@ mod separator_tests {
     fn an_unset_separator_follows_the_mode_and_the_busy_dim() {
         let (_lock, mut app) = locked_clean_theme();
 
-        assert_eq!(app.separator_style(), app.effective_mode_style());
+        let mode = app.effective_mode_style();
+        let separator = app.separator_style();
+        assert_eq!(separator.fg, mode.fg, "the mode colour carries over");
+        assert_eq!(
+            separator.bg, None,
+            "a badge-style mode background must not paint the whole border"
+        );
 
         app.status = Status::Streaming;
         assert_eq!(app.separator_style(), theme::current().input_border);
+    }
+
+    /// The reviewer's case: a badge-style `[ui] mode_build` with a background
+    /// paints the label, not the rule under the transcript.
+    #[test]
+    fn a_mode_background_stays_off_the_separator() {
+        use maki_agent::types::InlineStyle;
+        use maki_agent::{SpanColor, SpanStyle};
+
+        const BADGE_BG: ratatui::style::Color = ratatui::style::Color::Rgb(9, 9, 9);
+
+        let (_lock, app) = locked_clean_theme();
+        theme::set_style_override(
+            SEP_PLUGIN,
+            "mode_build",
+            Some(SpanStyle::Inline(InlineStyle {
+                bg: Some(SpanColor::Rgb((9, 9, 9))),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+
+        assert_eq!(
+            app.effective_mode_style().bg,
+            Some(BADGE_BG),
+            "the mode label is a badge now"
+        );
+        assert_eq!(app.separator_style().bg, None);
+        assert_eq!(
+            app.separator_style().fg,
+            Some(app.effective_mode_color()),
+            "only the colour carries over"
+        );
     }
 
     /// A paint that resolves to nothing still owns the name: the separator
