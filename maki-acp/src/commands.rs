@@ -12,7 +12,7 @@ use agent_client_protocol_schema::v1::{
 use maki_agent::command::{
     COMMAND_PREFIX, COMPACT_DESCRIPTION, COMPACT_NAME, CustomCommand, PromptCommand,
 };
-use maki_agent::{McpPromptInfo, McpPromptRef};
+use maki_agent::{McpPromptInfo, McpPromptRef, McpSkillInfo};
 
 const COMPACT_HINT: &str = "optional guidance";
 const CUSTOM_ARGS_HINT: &str = "arguments";
@@ -24,11 +24,13 @@ pub enum Invocation {
     McpPrompt(McpPromptRef),
 }
 
-/// In the order lookups try them, so the first of two names that differ only
-/// in case wins both in the advertised list and in [`parse`].
 enum Command<'a> {
     Compact,
     Prompt(PromptCommand<'a>),
+    Skill {
+        name: String,
+        skill: &'a McpSkillInfo,
+    },
 }
 
 impl Command<'_> {
@@ -36,6 +38,7 @@ impl Command<'_> {
         match self {
             Self::Compact => COMPACT_NAME.eq_ignore_ascii_case(typed),
             Self::Prompt(command) => command.is_named(typed),
+            Self::Skill { name, .. } => name.eq_ignore_ascii_case(typed),
         }
     }
 
@@ -43,6 +46,7 @@ impl Command<'_> {
         match self {
             Self::Compact => true,
             Self::Prompt(command) => command.takes_args(),
+            Self::Skill { .. } => true,
         }
     }
 
@@ -50,6 +54,7 @@ impl Command<'_> {
         match self {
             Self::Compact => COMPACT_DESCRIPTION,
             Self::Prompt(command) => command.description(),
+            Self::Skill { skill, .. } => &skill.description,
         }
     }
 
@@ -62,6 +67,7 @@ impl Command<'_> {
                 .unwrap_or(CUSTOM_ARGS_HINT)
                 .to_owned(),
             Self::Prompt(PromptCommand::Mcp(prompt)) => mcp_hint(prompt),
+            Self::Skill { .. } => CUSTOM_ARGS_HINT.to_owned(),
         }
     }
 }
@@ -71,6 +77,7 @@ impl fmt::Display for Command<'_> {
         match self {
             Self::Compact => f.write_str(COMPACT_NAME),
             Self::Prompt(command) => write!(f, "{command}"),
+            Self::Skill { name, .. } => f.write_str(name),
         }
     }
 }
@@ -89,20 +96,63 @@ fn mcp_hint(prompt: &McpPromptInfo) -> String {
     hint
 }
 
+fn skill_commands<'a>(
+    custom: &'a [CustomCommand],
+    prompts: &'a [McpPromptInfo],
+    skills: &'a [McpSkillInfo],
+) -> Vec<Command<'a>> {
+    let mut taken: std::collections::HashSet<String> =
+        std::collections::HashSet::from([COMPACT_NAME.to_ascii_lowercase()]);
+    for (_, cmd) in PromptCommand::catalog(custom, prompts) {
+        taken.insert(cmd.to_string().to_ascii_lowercase());
+    }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for s in skills {
+        *counts.entry(s.name.to_ascii_lowercase()).or_default() += 1;
+    }
+    let mut out = Vec::with_capacity(skills.len());
+    for skill in skills {
+        let short = skill.name.clone();
+        let qualified = format!("{}:{}", skill.server, skill.name);
+        let unique = counts
+            .get(&skill.name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            == 1;
+        let name = if unique && !taken.contains(&short.to_ascii_lowercase()) {
+            short
+        } else if !taken.contains(&qualified.to_ascii_lowercase()) {
+            qualified
+        } else {
+            continue;
+        };
+        taken.insert(name.to_ascii_lowercase());
+        out.push(Command::Skill { name, skill });
+    }
+    out
+}
+
 fn commands<'a>(
     custom: &'a [CustomCommand],
     prompts: &'a [McpPromptInfo],
-) -> impl Iterator<Item = Command<'a>> {
+    skills: &'a [McpSkillInfo],
+) -> Vec<Command<'a>> {
     iter::once(Command::Compact)
         .chain(PromptCommand::catalog(custom, prompts).map(|(_, command)| Command::Prompt(command)))
+        .chain(skill_commands(custom, prompts, skills))
+        .collect()
 }
 
 /// The full list, since each update replaces whatever the client had. A name
 /// that matches an earlier one case-blind is left out, as [`parse`] could
 /// never reach it.
-pub fn available_commands(custom: &[CustomCommand], prompts: &[McpPromptInfo]) -> SessionUpdate {
+pub fn available_commands(
+    custom: &[CustomCommand],
+    prompts: &[McpPromptInfo],
+    skills: &[McpSkillInfo],
+) -> SessionUpdate {
     let mut available: Vec<AvailableCommand> = Vec::new();
-    for command in commands(custom, prompts) {
+    for command in commands(custom, prompts, skills) {
         let name = command.to_string();
         if available
             .iter()
@@ -137,6 +187,7 @@ pub fn parse(
     text: &str,
     custom: &[CustomCommand],
     prompts: &[McpPromptInfo],
+    skills: &[McpSkillInfo],
 ) -> Result<Option<Invocation>, String> {
     let Some(line) = text.trim().strip_prefix(COMMAND_PREFIX) else {
         return Ok(None);
@@ -144,7 +195,10 @@ pub fn parse(
     let (name, args) = line
         .split_once(char::is_whitespace)
         .map_or((line, ""), |(name, args)| (name, args.trim()));
-    let Some(command) = commands(custom, prompts).find(|command| command.is_named(name)) else {
+    let Some(command) = commands(custom, prompts, skills)
+        .into_iter()
+        .find(|command| command.is_named(name))
+    else {
         return Ok(None);
     };
     if !args.is_empty() && !command.takes_args() {
@@ -158,6 +212,10 @@ pub fn parse(
             message: cmd.render(args),
         },
         Command::Prompt(PromptCommand::Mcp(prompt)) => Invocation::McpPrompt(prompt.resolve(args)?),
+        Command::Skill { skill, .. } => Invocation::McpPrompt(McpPromptRef::for_skill(
+            skill.server.clone(),
+            skill.uri.clone(),
+        )),
     }))
 }
 
@@ -261,7 +319,8 @@ mod tests {
     }
 
     fn advertised_in(custom: &[CustomCommand], prompts: &[McpPromptInfo]) -> Vec<AvailableCommand> {
-        let SessionUpdate::AvailableCommandsUpdate(update) = available_commands(custom, prompts)
+        let SessionUpdate::AvailableCommandsUpdate(update) =
+            available_commands(custom, prompts, &[])
         else {
             panic!("expected an available commands update");
         };
@@ -276,7 +335,7 @@ mod tests {
     }
 
     fn run(text: &str) -> Result<Option<Invocation>, String> {
-        parse(text, &sample_custom(), &sample_prompts())
+        parse(text, &sample_custom(), &sample_prompts(), &[])
     }
 
     fn prompt_ref(qualified_name: &str, arguments: &[(&str, &str)]) -> McpPromptRef {
@@ -327,10 +386,56 @@ mod tests {
             .collect();
         assert_eq!(names, [COMPACT_NAME, USER_FIX]);
         assert_eq!(
-            parse(&format!("/{COLLIDING_PROMPT}"), &custom, &prompts),
+            parse(&format!("/{COLLIDING_PROMPT}"), &custom, &prompts, &[]),
             Ok(Some(Invocation::Prompt {
                 message: FIX_CONTENT.into()
             }))
+        );
+    }
+
+    #[test]
+    fn advertises_and_parses_mcp_skills() {
+        let skills = [
+            McpSkillInfo {
+                server: "mcphub".into(),
+                name: "deploy".into(),
+                description: "Deploy workflow".into(),
+                uri: "skill://mcphub/1/deploy/SKILL.md".into(),
+                files: vec![],
+                dynamic: false,
+            },
+            McpSkillInfo {
+                server: "mcphub".into(),
+                name: "compact".into(),
+                description: "Collides with compact".into(),
+                uri: "skill://mcphub/2/compact/SKILL.md".into(),
+                files: vec![],
+                dynamic: false,
+            },
+        ];
+        let SessionUpdate::AvailableCommandsUpdate(update) = available_commands(&[], &[], &skills)
+        else {
+            panic!("expected available commands");
+        };
+        let names: Vec<_> = update
+            .available_commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, [COMPACT_NAME, "deploy", "mcphub:compact"]);
+        assert_eq!(
+            parse("/deploy staging", &[], &[], &skills),
+            Ok(Some(Invocation::McpPrompt(McpPromptRef::for_skill(
+                "mcphub".into(),
+                "skill://mcphub/1/deploy/SKILL.md".into(),
+            ))))
+        );
+        assert_eq!(
+            parse("/mcphub:compact", &[], &[], &skills),
+            Ok(Some(Invocation::McpPrompt(McpPromptRef::for_skill(
+                "mcphub".into(),
+                "skill://mcphub/2/compact/SKILL.md".into(),
+            ))))
         );
     }
 

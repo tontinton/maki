@@ -31,6 +31,12 @@ pub enum McpError {
     #[error("unknown MCP prompt: {name}")]
     UnknownPrompt { name: String },
 
+    #[error("unknown MCP skill: {name}")]
+    UnknownSkill { name: String },
+
+    #[error("MCP skill error on {server}: {reason}")]
+    SkillError { server: String, reason: String },
+
     #[error("config error: {0}")]
     Config(String),
 

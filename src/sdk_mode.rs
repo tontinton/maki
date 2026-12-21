@@ -607,6 +607,9 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     let working_dir = cwd.to_string_lossy().into_owned();
 
     let (mcp_handle, mcp_config_errors) = mcp::start_connected(&cwd, project_config.clone()).await;
+    if let Some(ref mcp) = mcp_handle {
+        lua_handle.install_mcp_snapshot(mcp.reader());
+    }
     if !mcp_config_errors.is_empty() {
         eprintln!("MCP config error: {mcp_config_errors}");
     }

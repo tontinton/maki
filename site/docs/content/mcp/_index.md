@@ -81,6 +81,7 @@ Maki checks certificates against the operating system's trust store, so a CA tha
 | `startup_timeout` | u64 | `timeout` | Milliseconds to wait at startup, both to connect and to list tools and prompts. Not capped |
 | `enabled` | bool | true | |
 | `always_load` | bool | false | Skip tool search, load all tools upfront |
+| `skills` | bool | false | Opt in to native MCP Skills (SEP-2640) discovery and loading |
 
 Set `command` for stdio, `url` for HTTP. Pick one.
 
@@ -222,3 +223,15 @@ MCP servers can expose prompts (reusable message templates). Maki shows them as 
 ```
 
 Skip a required argument and Maki shows a usage hint. Prompts are fetched at startup and on reconnect, so new ones need a restart. Only text content is supported.
+
+## Skills
+
+MCP servers implementing the MCP Skills extension (`io.modelcontextprotocol/skills`, SEP-2640) can publish upstream Agent Skills. Opt a server in with `skills = true`:
+
+```toml
+[mcp.mcphub]
+url = "https://mcp.example.com/mcp/all"
+skills = true
+```
+
+When enabled, Maki lists the server's skill metadata at startup without downloading bodies, exposes the `mcp_skill` tool (`load`, `list`, `read_file`) to the model, and registers slash commands (`/name`, falling back to `/server:name` on collision). Skill files are verified against their advertised size and SHA-256 digest before loading. Grant non-interactive loads in `permissions.toml` under `[mcp.<server>]` with `allow = ["mcp_skill"]`.
