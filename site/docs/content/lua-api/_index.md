@@ -8568,15 +8568,16 @@ maki.api.create_autocmd("TurnEnd", {
 ### `maki.ui.set_theme_style()` {#maki-ui-set_theme_style}
 
 ```lua
-maki.ui.set_theme_style({name}, {style})
+maki.ui.set_theme_style({name}, {style}, {opts?})
 ```
 
-Repaints one theme style, such as `"separator"` or `"panel_border"`, and keeps it painted across a theme switch. The paint is process-global: like the theme itself, it shows in every tab and session. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `"background"`, answers `nil, err` and changes nothing. Each call repaints the transcript, so do not call it for every frame.
+Repaints one theme style, such as `"separator"` or `"panel_border"`, and keeps it painted across a theme switch. The paint belongs to one session: it shows while that session is focused, and the host does not propagate it to other tabs, so a plugin that wants its colours in several sessions re-applies them per session. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `"background"`, answers `nil, err` and changes nothing. Each call repaints the transcript, so do not call it for every frame.
 
 **Parameters:**
 
 - `{name}` (`string`) The `[ui]` key to paint, e.g. `"separator"` for the rule under the transcript and around the input box. A name the theme cannot paint is refused with an error.
 - `{style}` (`string|table|nil`) A theme style name like `"error"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. A name resolves to the theme's own value for it, never to another plugin's override of that name. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.
+- `{opts}` (`table?`) `session` (string): id of the session whose theme to paint, e.g. `ev.data.session_id` or `ctx:session_id()`. Defaults to the session the calling agent serves, else the focused tab.
 
 **Returns:** (`boolean|nil`, `string|nil`) `true`, or nil and an error when the theme refuses the name or the style.
 
@@ -8586,6 +8587,8 @@ Repaints one theme style, such as `"separator"` or `"panel_border"`, and keeps i
 maki.ui.set_theme_style("separator", { fg = "#ff79c6" })
 -- back to the theme:
 maki.ui.set_theme_style("separator", nil)
+-- in another session:
+maki.ui.set_theme_style("separator", { fg = "#ff79c6" }, { session = id })
 ```
 
 ---

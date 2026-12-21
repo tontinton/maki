@@ -1496,8 +1496,8 @@ fn set_status_hint(
 #[allow(non_upper_case_globals)]
 pub(crate) const set_theme_style__doc: FnDoc = FnDoc {
     name: "set_theme_style",
-    args: "{name}, {style}",
-    desc: "Repaints one theme style, such as `\"separator\"` or `\"panel_border\"`, and keeps it painted across a theme switch. The paint is process-global: like the theme itself, it shows in every tab and session. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `\"background\"`, answers `nil, err` and changes nothing. Each call repaints the transcript, so do not call it for every frame.",
+    args: "{name}, {style}, {opts?}",
+    desc: "Repaints one theme style, such as `\"separator\"` or `\"panel_border\"`, and keeps it painted across a theme switch. The paint belongs to one session: it shows while that session is focused, and the host does not propagate it to other tabs, so a plugin that wants its colours in several sessions re-applies them per session. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `\"background\"`, answers `nil, err` and changes nothing. Each call repaints the transcript, so do not call it for every frame.",
     params: &[
         ParamDoc {
             name: "{name}",
@@ -1509,11 +1509,16 @@ pub(crate) const set_theme_style__doc: FnDoc = FnDoc {
             ty: "string|table|nil",
             desc: "A theme style name like `\"error\"`, a table `{ fg, bg, bold, italic, underline, dim, strikethrough, reversed }`, or nil to restore the theme. A name resolves to the theme's own value for it, never to another plugin's override of that name. The mode colours (`mode_build`, `mode_plan`, `mode_bash`) are styles too.",
         },
+        ParamDoc {
+            name: "{opts}",
+            ty: "table?",
+            desc: "`session` (string): id of the session whose theme to paint, e.g. `ev.data.session_id` or `ctx:session_id()`. Defaults to the session the calling agent serves, else the focused tab.",
+        },
     ],
     returns: "(boolean|nil, string|nil) `true`, or nil and an error when the theme refuses the name or the style.",
     guard: None,
     value: false,
-    example: "maki.ui.set_theme_style(\"separator\", { fg = \"#ff79c6\" })\n-- back to the theme:\nmaki.ui.set_theme_style(\"separator\", nil)",
+    example: "maki.ui.set_theme_style(\"separator\", { fg = \"#ff79c6\" })\n-- back to the theme:\nmaki.ui.set_theme_style(\"separator\", nil)\n-- in another session:\nmaki.ui.set_theme_style(\"separator\", { fg = \"#ff79c6\" }, { session = id })",
 };
 
 lua_table! {
@@ -1751,19 +1756,32 @@ pub(crate) fn create_ui_table(
     let tx = ui_action_tx.clone();
     t.set(
         SET_THEME_STYLE,
-        lua.create_async_function(move |_lua, (name, style): (String, mlua::Value)| {
-            let p = Arc::clone(&p);
-            let tx = tx.clone();
-            async move {
-                let style = parse_theme_style(&style)?;
-                let reply = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::SetThemeStyle {
-                    session: None,
-                    plugin: Arc::clone(&p),
-                    name,
-                    style,
-                    reply_tx,
-                })
-                .await;
+        lua.create_async_function(
+            move |lua, (name, style, opts): (String, mlua::Value, Option<Table>)| {
+                let p = Arc::clone(&p);
+                let tx = tx.clone();
+                async move {
+                    let style = parse_theme_style(&style)?;
+                    // The session the paint belongs to: the one the caller
+                    // names, else the one the calling agent serves, else the
+                    // focused tab, which the loop resolves.
+                    let session = match &opts {
+                        Some(opts) => {
+                            reject_unknown_fields(opts, &[SESSION_OPT], SET_THEME_STYLE)?;
+                            session_opt(SET_THEME_STYLE, opts)?
+                        }
+                        None => None,
+                    }
+                    .or_else(|| Lineage::current(&lua).session);
+                    let reply =
+                        ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::SetThemeStyle {
+                            session,
+                            plugin: Arc::clone(&p),
+                            name,
+                            style,
+                            reply_tx,
+                        })
+                        .await;
                 // A missing UI is the documented headless no-op, so it stays a
                 // success; every other failure, a refused override included,
                 // reaches the caller as `(nil, err)`.
@@ -1981,19 +1999,20 @@ mod tests {
     ) -> (
         Lua,
         UnboundedSender<UiAction>,
-        std::sync::mpsc::Receiver<(String, Option<SpanStyle>)>,
+        std::sync::mpsc::Receiver<(Option<MakiId>, String, Option<SpanStyle>)>,
     ) {
         let (tx, mut rx) = unbounded_channel::<UiAction>();
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             while let Some(UiAction::SetThemeStyle {
+                session,
                 name,
                 style,
                 reply_tx,
                 ..
             }) = rx.blocking_recv()
             {
-                let _ = seen_tx.send((name, style));
+                let _ = seen_tx.send((session, name, style));
                 let _ = reply_tx.send(reply.clone());
             }
         });
@@ -2013,8 +2032,8 @@ mod tests {
 
     /// The payload the UI received for the call every pair test makes.
     fn sent_payload(
-        seen: &std::sync::mpsc::Receiver<(String, Option<SpanStyle>)>,
-    ) -> (String, Option<SpanStyle>) {
+        seen: &std::sync::mpsc::Receiver<(Option<MakiId>, String, Option<SpanStyle>)>,
+    ) -> (Option<MakiId>, String, Option<SpanStyle>) {
         seen.recv_timeout(std::time::Duration::from_secs(5))
             .expect("the UI saw the action")
     }
@@ -2023,7 +2042,8 @@ mod tests {
     async fn set_theme_style_answers_true_when_the_ui_takes_the_paint() {
         let (lua, _tx, seen) = ui_answering(Ok(())).await;
         assert_eq!(set_theme_style_pair(&lua).await, (Some(true), None));
-        let (name, style) = sent_payload(&seen);
+        let (session, name, style) = sent_payload(&seen);
+        assert_eq!(session, None, "no lineage and no opts means the focused tab");
         assert_eq!(name, "separator");
         assert_eq!(
             style,
@@ -2054,7 +2074,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pair, (Some(true), None));
-        assert_eq!(sent_payload(&seen), ("separator".to_owned(), None));
+        assert_eq!(
+            sent_payload(&seen),
+            (None, "separator".to_owned(), None)
+        );
     }
 
     #[tokio::test]
@@ -2069,10 +2092,26 @@ mod tests {
         assert_eq!(
             sent_payload(&seen),
             (
+                None,
                 "separator".to_owned(),
                 Some(SpanStyle::Named("error".to_owned()))
             )
         );
+    }
+
+    /// An explicit session travels to the UI as-is, and a plugin running
+    /// for a session defaults to it without spelling the key.
+    #[tokio::test]
+    async fn set_theme_style_targets_the_session_it_is_given() {
+        let (lua, _tx, seen) = ui_answering(Ok(())).await;
+        let id = MakiId::generate();
+        let script = format!(
+            r#"return ui.set_theme_style("separator", "error", {{ session = "{id}" }})"#
+        );
+        let pair: (Option<bool>, Option<String>) =
+            lua.load(&script).eval_async().await.unwrap();
+        assert_eq!(pair, (Some(true), None));
+        assert_eq!(sent_payload(&seen).0, Some(id));
     }
 
     #[tokio::test]
