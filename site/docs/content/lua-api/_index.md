@@ -514,7 +514,7 @@ as in `start` and restore, it returns `(nil, err)`.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
-  - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.
+  - `header` (`function`) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
   - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
   - `start` (`function`) Optional. Called when the tool call starts, before the handler runs.
   - `describe` (`function`) Optional. Returns a custom description string for the current context.
@@ -523,7 +523,6 @@ as in `start` and restore, it returns `(nil, err)`.
   - `permission` (`string|table`) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the handler calls no guarded `maki` function and no other tool. Such a tool needs no grant and is free to hand to a session. It cannot have `permission_scopes` or `mutable_path`, and older maki versions refuse it, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
   - `mutable_path` (`string`) Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
   - `start_annotation` (`string|table`) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
-  - `card_header` (`string`) Schema field name (type: string) whose value, first line trimmed, a live subagent card shows for the call instead of the header.
   - `needs_background` (`boolean`) Offer the tool only to a model that can move a call to the background itself: the main agent of a session where background tasks are on. Default: false. A schema property can set the same key to hide just that (optional) parameter. The choice is made when the session's tool list is built, and a call that names a hidden parameter still validates.
 
 **Example:**
@@ -815,6 +814,10 @@ Look up a single tool by name. Returns its metadata table or nil if the
 tool does not exist. For Lua-registered tools the returned table also
 includes `header` and `restore` handle functions (wrapped so they never
 throw).
+
+`header(input)` returns the first line as a list of spans, or nil. Pass
+`header(input, { compact = true })` for the compact text as a single
+span, or the regular spans if the tool supplies no compact text.
 
 `tool_search` and MCP tools (`server__tool` names) never enter the
 registry. For them the table holds only `name`, `header`, and the
@@ -1948,52 +1951,38 @@ kept across calls, so you can have a multi-turn conversation.
 The returned table has fields: `text` (string), `duration_ms` (integer),
 `input_tokens` (integer), `output_tokens` (integer). `text` is an empty
 string when the subagent produced no text block (e.g. it only called
-tools). With `view` it also has `card`: what the card counted, as
-`{ turns, calls, failed }` (integers, `failed` the calls that failed).
-The counts cover every prompt drawn into that buffer, so after a nudge
-prompt on the same `view` they include the runs before it.
+tools). `stats` counts this session's own work since it opened, even
+without a view: `turns` (completed model responses), `tool_calls`
+(completed calls, including errors), and `failed_tool_calls`.
+A new session starts at zero, even when opened from a checkpoint.
 
 A tool call the user moves to the background (Ctrl+B in the session's tab)
 keeps the prompt waiting. When the call finishes, the subagent gets its
 result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
-With `view`, maki draws a live card of the run into that buffer, in the
-same marks as the chat's own tool rows. It shows the newest steps of the
-run in the order they happened, oldest on top:
+`view` draws recent steps into a buffer. Use a scratch buffer and pass
+it to `ctx:live_buf()` to show it on a tool row. Reuse the buffer across
+prompts to keep recent steps. While the prompt runs, clicks expand steps
+unless the buffer has its own click handler. The final frame stays until
+you replace it, for example with the tool result's `body`.
 
-- A tool call, with its result on the right of the row: the tool's
-  annotation (a diff stat in color), `failed` or `cancelled`. The call
-  shows the tool's `card_header` field when the tool declares one, else
-  the header of its chat row. It shows once it starts, not while the
-  model still writes its input.
-- `∴` and the newest sentence of what the model thought, its conclusion
-  once it is done.
-- `›` and the first line of a text the model wrote, with how many lines
-  it has.
+`on_event` observes this prompt's own activity, with or without a view.
+It receives a table for each event in order. It must not yield. An error
+disables the callback for the rest of the prompt. Event fields by `kind`:
 
-Thoughts and texts type out like the chat's. Each line is cut with an
-ellipsis to 72 columns, so it fits one row even inside a batch. Before the
-first step the card shows `thinking`, and a retry shows under the steps
-while it lasts. A call or a wait that runs 10 seconds or more shows how
-long it has run. Once the run has as many steps as `lines`, or it failed,
-a top row counts its turns and calls, the failed calls, and the steps
-above the window. The card keeps its last 24 steps. Forward the buffer's
-clicks with `sess:click_view(ev.row)` to let the user open a step or list
-them all.
-
-Show the card on the tool call's row with `ctx:live_buf()`. Make the
-buffer with `maki.ui.buf({ scratch = true })`, so the row stays empty until
-the card has something to show. Pass the same buffer to the next prompt to
-keep its steps. Every run leaves its last frame in the buffer, closed up,
-a failed or cancelled one with its unfinished calls marked cancelled. So
-return the answer as the tool reply's `body`: it takes the row over from
-the card in one step.
+- `tool_start`: `tool_id`, `tool`.
+- `tool_done`: `tool_id`, `tool`, `is_error`. A rejected call can finish
+  without a start.
+- `turn_complete`: `input_tokens`, `output_tokens`, `context_size` (if
+  known), `context_window`. Fires before the response's tools run.
+- `retry`: `attempt`.
 
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
 - `{opts?}` (`table?`) Optional fields:
+  - `on_event` (`function?`) observe tool calls, model turns and retries.
   - `view` (`Buf?`) buffer from `maki.ui.buf` to draw the live card into.
   - `lines` (`integer?`) steps the card shows, shared with the line for a
     wait. The top row and an open step's details come on top. Clamped to 1
@@ -2010,7 +1999,13 @@ it runs in. Every later prompt answers the same.
 **Example:**
 
 ```lua
-local r, err = sess:prompt("What files are in this project?")
+local r, err = sess:prompt("What files are in this project?", {
+  on_event = function(ev)
+    if ev.kind == "tool_done" and ev.is_error then
+      maki.log.warn(ev.tool .. " failed")
+    end
+  end,
+})
 if err then error(err) end
 print(r.text)
 print(r.input_tokens .. " input, " .. r.output_tokens .. " output tokens")
@@ -2061,39 +2056,6 @@ local ok, err = sess:send("New finding: the bug is in parser.rs, focus there.")
 if not ok then maki.log.warn(err) end
 -- Stop a subagent heading the wrong way, mid tool call.
 sess:send("Stop, the bug is in lexer.rs, not parser.rs.", { interrupt = true })
-```
-
----
-
-### `Session:click_view()` {#Session-click_view}
-
-```lua
-Session:click_view({row})
-```
-
-Pass a click on the live card to the running `:prompt()` that draws it.
-Call it from the `view` buffer's `"click"` handler with the event's `row`
-as is: 1 is the card's first line, and 0 (the tool row's header) opens
-nothing. A click on the top row, the one that counts turns and calls,
-lists every step the card kept, and a click on a step opens its details:
-the newest lines of a call's output, or the newest lines of a thought or a
-text. Opening a step closes the one open before, and a click on an open
-step or its details closes it. The card repaints at once. With no prompt
-running the click does nothing, since a finished run left its card
-collapsed.
-
-**Parameters:**
-
-- `{row}` (`integer`) Row of the click, `ev.row` of the buffer's click event.
-
-**Example:**
-
-```lua
-local view = maki.ui.buf({ scratch = true })
-view:on("click", function(ev)
-  sess:click_view(ev.row)
-end)
-local r, err = sess:prompt("Find the auth middleware", { view = view })
 ```
 
 ---

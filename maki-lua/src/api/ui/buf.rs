@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
 use maki_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
@@ -132,8 +132,26 @@ impl BufHandle {
 }
 
 pub(crate) fn click_fn(buf: &SharedBuf) -> Option<Function> {
-    let f = buf.click()?.downcast::<Function>().ok()?;
-    Some((*f).clone())
+    let handler = buf.click()?;
+    if let Some(f) = handler.downcast_ref::<Function>() {
+        return Some(f.clone());
+    }
+    handler
+        .downcast_ref::<Weak<Function>>()?
+        .upgrade()
+        .map(|f| (*f).clone())
+}
+
+pub(crate) fn default_click(
+    buf: &SharedBuf,
+    create: impl FnOnce() -> LuaResult<Function>,
+) -> LuaResult<Option<Arc<Function>>> {
+    if click_fn(buf).is_some() {
+        return Ok(None);
+    }
+    let handler = Arc::new(create()?);
+    buf.set_click(Arc::new(Arc::downgrade(&handler)));
+    Ok(Some(handler))
 }
 
 /// The buf a tool reply or restore return uses as its body: the value
@@ -957,6 +975,28 @@ mod tests {
             first.call::<i64>(()).unwrap(),
             second.call::<i64>(()).unwrap()
         );
+    }
+
+    #[test_case(true ; "registered_before_the_view")]
+    #[test_case(false ; "registered_during_the_view")]
+    fn a_plugin_click_handler_wins_over_the_views_default(first: bool) {
+        let lua = test_lua();
+        let handle = BufHandle::foreign(Arc::default());
+        let custom = lua.create_function(|_, ()| Ok(true)).unwrap();
+        if first {
+            handle.set_click(custom.clone());
+        }
+        let default = default_click(&handle.buf, || {
+            assert!(!first);
+            lua.create_function(|_, ()| Ok(false))
+        })
+        .unwrap();
+        if !first {
+            handle.set_click(custom);
+        }
+        assert!(handle.click_fn().unwrap().call::<bool>(()).unwrap());
+        drop(default);
+        assert!(handle.click_fn().unwrap().call::<bool>(()).unwrap());
     }
 
     #[tokio::test]

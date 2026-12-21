@@ -70,7 +70,8 @@ use crate::api::slot::{
     PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
 };
 use crate::api::tool::{
-    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply, resolve_rules,
+    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply,
+    normalize_header, resolve_rules,
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
@@ -4863,15 +4864,9 @@ async fn compute_header(
     let result = run_detached(lua, func.call_async::<LuaValue>(input_lua)).await;
 
     match result {
-        Ok(LuaValue::String(s)) => match s.to_str() {
-            Ok(s) => HeaderResult::plain(s.to_owned()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(LuaValue::UserData(ud)) => match ud.borrow::<BufHandle>() {
-            Ok(h) => HeaderResult::Styled(h.buf.take()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(_) => HeaderResult::plain(tool.to_string()),
+        Ok(value) => {
+            normalize_header(value).unwrap_or_else(|| HeaderResult::plain(tool.to_string()))
+        }
         Err(e) => {
             tracing::warn!(plugin, tool, error = %e, "header fn call failed");
             HeaderResult::plain(tool.to_string())
@@ -6512,6 +6507,7 @@ mod tests {
     use crate::api::card::OwedPaints;
     use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
+    use crate::api::ui::buf::{click_fn, default_click};
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
@@ -6758,7 +6754,12 @@ mod tests {
                 });
                 let owed = OwedPaints::default();
 
-                drop_in_collector(&lua, busy_painter(Arc::clone(&buf), owed.clone()));
+                let observer = lua.create_function(|_, ()| Ok(())).unwrap();
+                let painter = busy_painter(Arc::clone(&buf), owed.clone(), observer);
+                let click = default_click(&buf, || lua.create_function(|_, ()| Ok(()))).unwrap();
+                assert!(click_fn(&buf).is_some());
+                drop_in_collector(&lua, (painter, click));
+                assert!(click_fn(&buf).is_none());
 
                 assert_eq!(
                     changes.load(Ordering::SeqCst),

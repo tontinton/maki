@@ -585,7 +585,6 @@ maki.api.register_tool({
   },
   permission = "run",
   start_annotation = { field = "timeout", kind = "timeout" },
-  card_header = "command",
   permission_scopes = function(input)
     local command: string? = input.command
     if not command or command:match("^%s*$") then
@@ -617,7 +616,7 @@ maki.api.register_tool({
     if dir and dir ~= "." then
       title = title == "" and "in " .. dir or title .. " in " .. dir
     end
-    return title
+    return { header = title, compact = input.command }
   end,
 
   restore = function(input, output, is_error, ctx)

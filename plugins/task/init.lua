@@ -72,25 +72,23 @@ local function counted(count, word)
   return count .. " " .. word .. (count == 1 and "" or "s")
 end
 
--- The answer replaces the card, so a dim line under it keeps the card's counts.
-local function stats_line(card)
-  local line = { { counted(card.turns, "turn") .. STAT_SEP .. counted(card.calls, "call"), "dim" } }
-  if card.failed > 0 then
+local function stats_line(stats)
+  local line = { { counted(stats.turns, "turn") .. STAT_SEP .. counted(stats.tool_calls, "call"), "dim" } }
+  if stats.failed_tool_calls > 0 then
     line[2] = { STAT_SEP, "dim" }
-    line[3] = { card.failed .. " failed", "tool_error_dim" }
+    line[3] = { stats.failed_tool_calls .. " failed", "tool_error_dim" }
   end
   return line
 end
 
 -- Standalone runs render markdown on the Rust side (format = "markdown").
 -- This mirrors it for restore, batch children and a row that drew a card.
--- Only a live run knows its {card} counts, so a restored body goes without.
-local function result_body(output, ctx, card)
+local function result_body(output, ctx, stats)
   return ToolView.restore_markdown(output, false, {
     max_lines = output_lines(ctx),
     keep = "head",
     max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES,
-    footer = card and { stats_line(card) },
+    footer = stats and { stats_line(stats) },
   })
 end
 
@@ -207,11 +205,7 @@ local function handler(input, ctx)
     if not run_in_background then
       ctx:on_background(receipt)
     end
-    -- Only the session's own frames take clicks, never the wait frame.
     if Runner.live then
-      card:on("click", function(ev)
-        sess:click_view(ev.row)
-      end)
       ctx:live_buf(card)
     end
     return Runner.run(sess, prepared, card)
