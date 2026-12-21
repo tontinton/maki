@@ -32,7 +32,15 @@ pub(crate) enum HandlerSlot {
 impl HandlerSlot {
     fn clear(&self) {
         match self {
-            Self::Click(buf) => buf.clear_click(),
+            Self::Click(buf) => {
+                let mut handlers = ClickHandlers::of(buf);
+                if handlers.default.upgrade().is_some() {
+                    handlers.custom = None;
+                    buf.set_click(Arc::new(handlers));
+                } else {
+                    buf.clear_click();
+                }
+            }
             Self::Change(buf) => buf.clear_on_change(),
         }
     }
@@ -122,35 +130,63 @@ impl BufHandle {
         Self { id: 0, buf }
     }
 
-    pub(crate) fn click_fn(&self) -> Option<Function> {
+    pub(crate) fn click_fn(&self) -> Option<ClickHandlers> {
         click_fn(&self.buf)
     }
 
     fn set_click(&self, f: Function) {
-        self.buf.set_click(Arc::new(f));
+        let mut handlers = ClickHandlers::of(&self.buf);
+        handlers.custom = Some(Arc::new(f));
+        self.buf.set_click(Arc::new(handlers));
     }
 }
 
-pub(crate) fn click_fn(buf: &SharedBuf) -> Option<Function> {
-    let handler = buf.click()?;
-    if let Some(f) = handler.downcast_ref::<Function>() {
-        return Some(f.clone());
+#[derive(Clone, Default)]
+pub(crate) struct ClickHandlers {
+    custom: Option<Arc<Function>>,
+    default: Weak<Function>,
+}
+
+impl ClickHandlers {
+    fn of(buf: &SharedBuf) -> Self {
+        buf.click()
+            .and_then(|slot| slot.downcast_ref::<Self>().cloned())
+            .unwrap_or_default()
     }
-    handler
-        .downcast_ref::<Weak<Function>>()?
-        .upgrade()
-        .map(|f| (*f).clone())
+
+    pub(crate) async fn call(&self, event: LuaValue) -> LuaResult<()> {
+        if let Some(custom) = &self.custom {
+            if self.default.strong_count() == 0 {
+                return custom.call_async::<()>(event).await;
+            }
+            let result = custom.call_async::<LuaValue>(event.clone()).await?;
+            if !matches!(result, LuaValue::Boolean(false)) {
+                return Ok(());
+            }
+        }
+        if let Some(default) = self.default.upgrade() {
+            default.call_async::<()>(event).await?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn click_fn(buf: &SharedBuf) -> Option<ClickHandlers> {
+    let handlers = ClickHandlers::of(buf);
+    (handlers.custom.is_some() || handlers.default.strong_count() > 0).then_some(handlers)
 }
 
 pub(crate) fn default_click(
     buf: &SharedBuf,
     create: impl FnOnce() -> LuaResult<Function>,
 ) -> LuaResult<Option<Arc<Function>>> {
-    if click_fn(buf).is_some() {
+    let mut handlers = ClickHandlers::of(buf);
+    if handlers.default.upgrade().is_some() {
         return Ok(None);
     }
     let handler = Arc::new(create()?);
-    buf.set_click(Arc::new(Arc::downgrade(&handler)));
+    handlers.default = Arc::downgrade(&handler);
+    buf.set_click(Arc::new(handlers));
     Ok(Some(handler))
 }
 
@@ -279,7 +315,9 @@ fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<Table> {
 ///
 /// Supported events:
 /// - "click": fires when the user clicks a line. The handler receives
-///   a click-event table and may yield or mutate the buffer.
+///   a click-event table and may yield or mutate the buffer. Return `false`
+///   to pass the click to the default handler, if any. A `Session:prompt()`
+///   view uses this to expand a step. Any other return handles the click.
 /// - "change": fires synchronously after every mutation (`line`,
 ///   `lines`, `set_lines`). Must not yield.
 ///
@@ -331,7 +369,7 @@ async fn click(_lua: Lua, this: mlua::UserDataRef<BufHandle>, ev: LuaValue) -> L
     let f = this.click_fn();
     drop(this);
     match f {
-        Some(f) => f.call_async::<()>(ev).await,
+        Some(f) => f.call(ev).await,
         None => Ok(()),
     }
 }
@@ -972,31 +1010,50 @@ mod tests {
             .click_fn()
             .expect("second on() replaces, not removes");
         assert_ne!(
-            first.call::<i64>(()).unwrap(),
-            second.call::<i64>(()).unwrap()
+            first.custom.unwrap().call::<i64>(()).unwrap(),
+            second.custom.unwrap().call::<i64>(()).unwrap()
         );
     }
 
     #[test_case(true ; "registered_before_the_view")]
     #[test_case(false ; "registered_during_the_view")]
-    fn a_plugin_click_handler_wins_over_the_views_default(first: bool) {
+    #[tokio::test]
+    async fn a_plugin_can_handle_or_forward_a_click(first: bool) {
         let lua = test_lua();
         let handle = BufHandle::foreign(Arc::default());
-        let custom = lua.create_function(|_, ()| Ok(true)).unwrap();
+        lua.globals().set("buf", handle.clone()).unwrap();
+        let custom = lua
+            .load("return function(ev) if ev.row == 2 then return false end end")
+            .eval::<Function>()
+            .unwrap();
         if first {
             handle.set_click(custom.clone());
         }
         let default = default_click(&handle.buf, || {
-            assert!(!first);
-            lua.create_function(|_, ()| Ok(false))
+            lua.load("return function(ev) forwarded = ev.row end")
+                .eval()
         })
         .unwrap();
         if !first {
             handle.set_click(custom);
         }
-        assert!(handle.click_fn().unwrap().call::<bool>(()).unwrap());
+        lua.load(
+            r#"
+            buf:click({row = 1})
+            assert(forwarded == nil)
+            buf:click({row = 2})
+            assert(forwarded == 2)
+        "#,
+        )
+        .exec_async()
+        .await
+        .unwrap();
         drop(default);
-        assert!(handle.click_fn().unwrap().call::<bool>(()).unwrap());
+        lua.load("forwarded = nil; buf:click({row = 2}); assert(forwarded == nil)")
+            .exec_async()
+            .await
+            .unwrap();
+        assert!(handle.click_fn().is_some());
     }
 
     #[tokio::test]

@@ -1964,7 +1964,8 @@ session, or the end of the task that opened it, stops such calls.
 `view` draws recent steps into a buffer. Use a scratch buffer and pass
 it to `ctx:live_buf()` to show it on a tool row. Reuse the buffer across
 prompts to keep recent steps. While the prompt runs, clicks expand steps
-unless the buffer has its own click handler. The final frame stays until
+unless the buffer has its own click handler. Return `false` from that
+handler to let the view handle the click. The final frame stays until
 you replace it, for example with the tool result's `body`.
 
 `on_event` observes this prompt's own activity, with or without a view.
@@ -9245,7 +9246,9 @@ Registers an event handler on the buffer.
 
 Supported events:
 - "click": fires when the user clicks a line. The handler receives
-  a click-event table and may yield or mutate the buffer.
+  a click-event table and may yield or mutate the buffer. Return `false`
+  to pass the click to the default handler, if any. A `Session:prompt()`
+  view uses this to expand a step. Any other return handles the click.
 - "change": fires synchronously after every mutation (`line`,
   `lines`, `set_lines`). Must not yield.
 

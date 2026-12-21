@@ -24,7 +24,7 @@ use tokio::time::{Duration, Instant, sleep_until};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::api::agent::Progress;
+use crate::api::agent::{Progress, SessionStats};
 use crate::api::tool::compact_line;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::TableExt;
@@ -476,15 +476,6 @@ impl View {
     }
 }
 
-/// What the card counted, past the entries it let go of, over every prompt
-/// that shared it.
-#[derive(Default)]
-struct Stats {
-    turns: usize,
-    calls: usize,
-    failed: usize,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallState {
     Running,
@@ -772,7 +763,7 @@ pub(crate) struct Card {
     /// Entries let go of to keep [`HISTORY`]. An entry's number is this plus
     /// its place in `entries`.
     evicted: usize,
-    stats: Stats,
+    pub(super) stats: SessionStats,
     run: RunState,
     /// The newest entry takes the next delta of its kind.
     streaming: bool,
@@ -845,7 +836,6 @@ impl Card {
                 pinned,
             } => {
                 self.now = None;
-                self.stats.calls += 1;
                 self.push_entry(Entry::Call(Call {
                     id,
                     tool,
@@ -876,6 +866,8 @@ impl Card {
                 annotation,
                 tail,
             } => {
+                self.stats.tool_done(!ok);
+                self.dirty = true;
                 if let Some((_, call)) = self.running_call(&id) {
                     call.state = if ok {
                         CallState::Done
@@ -884,8 +876,6 @@ impl Card {
                     };
                     call.annotation = annotation;
                     call.tail = tail;
-                    self.stats.failed += usize::from(!ok);
-                    self.dirty = true;
                 }
             }
             SessionActivity::TurnDone => {
@@ -1022,8 +1012,7 @@ impl Card {
 
     /// The frame a run leaves behind is collapsed, so a failed run's body and
     /// the next prompt start from the plain card. A run cut short never
-    /// finishes its calls, and the chat marks such rows cancelled too. The
-    /// turn it was cut in counts, though it never completed.
+    /// finishes its calls, and the chat marks such rows cancelled too.
     fn end(&mut self, ok: bool) -> Option<Frame> {
         if !ok {
             for entry in &mut self.entries {
@@ -1033,7 +1022,6 @@ impl Card {
                     call.state = CallState::Cancelled;
                 }
             }
-            self.stats.turns += 1;
         }
         self.run = if ok {
             RunState::Done
@@ -1149,11 +1137,14 @@ impl Card {
             RunState::Running => format!("{} {}", TURN_WORDS[0], stats.turns + 1),
             RunState::Done | RunState::CutShort => counted(stats.turns, TURN_WORDS),
         };
-        let calls = counted(stats.calls, CALL_WORDS);
+        let calls = counted(stats.tool_calls, CALL_WORDS);
         let mut spans = vec![span(format!("{lead}{turns}{STAT_SEP}{calls}"), STYLE_DIM)];
-        if stats.failed > 0 {
+        if stats.failed_tool_calls > 0 {
             spans.push(span(STAT_SEP, STYLE_DIM));
-            spans.push(span(format!("{} {FAILED}", stats.failed), STYLE_ERROR_DIM));
+            spans.push(span(
+                format!("{} {FAILED}", stats.failed_tool_calls),
+                STYLE_ERROR_DIM,
+            ));
         }
         fitted(spans, Vec::new())
     }
@@ -1700,9 +1691,9 @@ mod tests {
     }
 
     #[test]
-    fn news_of_a_call_the_card_never_saw_changes_nothing() {
+    fn a_rejected_call_counts_without_adding_a_row() {
         let mut card = card(DEFAULT_LINES);
-        done(&mut card, "elsewhere", true);
+        done(&mut card, "elsewhere", false);
         card.apply(SessionActivity::ToolHeader {
             id: "elsewhere".into(),
             header: vec![span(DRAWN, DRAWN_STYLE)],
@@ -1712,7 +1703,8 @@ mod tests {
             tail: OutputTail::of(REPLY),
         });
         assert!(card.quiet());
-        assert!(!card.dirty);
+        assert_eq!(card.stats.tool_calls, 1);
+        assert_eq!(card.stats.failed_tool_calls, 1);
     }
 
     #[test_case(false, DRAWN, DRAWN_STYLE ; "a_drawn_header_is_replaced")]
@@ -1977,6 +1969,7 @@ mod tests {
         let mut card = card(DEFAULT_LINES);
         for call in 0..calls {
             start(&mut card, &call.to_string());
+            done(&mut card, &call.to_string(), true);
         }
         let rows = frame_text(&mut card);
         assert_eq!(
@@ -2103,7 +2096,7 @@ mod tests {
         assert_eq!(
             frame_text(&mut card),
             [
-                stats(&earlier(2), 1, 4),
+                stats(&earlier(2), 1, 1),
                 row(FINISHED_MARK, ID),
                 detail_row(REPLY),
                 format!("{GAP_MARK}1{GAP_END}"),
@@ -2126,7 +2119,7 @@ mod tests {
         assert_eq!(
             rows[..3],
             [
-                stats(&lead, 1, HISTORY + EVICTED),
+                stats(&lead, 1, 0),
                 format!("{GAP_MARK}{EVICTED}{EVICTED_END}"),
                 row(RUNNING_MARK, &EVICTED.to_string()),
             ]
@@ -2145,7 +2138,7 @@ mod tests {
         card.finish(false);
         assert_eq!(
             buf_text(&card.buf),
-            [ended_stats(1, 1), row(FINISHED_MARK, ID)]
+            [ended_stats(0, 1), row(FINISHED_MARK, ID)]
         );
     }
 
@@ -2210,7 +2203,7 @@ mod tests {
         card.finish(false);
         assert_eq!(
             buf_text(&card.buf),
-            [ended_stats(1, 1), cancelled_row(ID), written(REPLY)]
+            [ended_stats(0, 0), cancelled_row(ID), written(REPLY)]
         );
         assert_eq!(card.due(), None, "a frozen card never ticks");
     }
@@ -2221,7 +2214,7 @@ mod tests {
     #[test_case(|_| (), true, vec![PLUGIN_FRAME.to_owned()] ; "a_quiet_good_run_touches_nothing")]
     #[test_case(|_| (), false, vec![PLUGIN_FRAME.to_owned()] ; "a_quiet_bad_run_touches_nothing")]
     #[test_case(|card| card.start(), false, vec![PLUGIN_FRAME.to_owned()] ; "a_run_that_never_painted_touches_nothing")]
-    #[test_case(|card| { card.start(); card.paint(); }, false, vec![ended_stats(1, 0)] ; "a_painted_bad_run_leaves_its_counts")]
+    #[test_case(|card| { card.start(); card.paint(); }, false, vec![ended_stats(0, 0)] ; "a_painted_bad_run_leaves_its_counts")]
     fn a_finished_card_leaves_the_buffer(run: fn(&mut Card), ok: bool, left: Vec<String>) {
         let mut card = card(DEFAULT_LINES);
         card.buf
@@ -2273,7 +2266,7 @@ mod tests {
             "an abandoned card paints nothing itself"
         );
         card.start();
-        assert_eq!(buf_text(&card.buf), [ended_stats(1, 1), cancelled_row(ID)]);
+        assert_eq!(buf_text(&card.buf), [ended_stats(0, 0), cancelled_row(ID)]);
     }
 
     /// The run's opening frame paints at once, so the burst lands either
