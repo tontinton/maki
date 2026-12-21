@@ -49,8 +49,6 @@ const CHAT_THINKING: ThinkingFallback = ThinkingFallback::Dialect(&dialect::STAN
 const CODEX_PLAN_CONTEXT_WINDOW: u32 = 272_000;
 const GPT_5_6_PLAN_CONTEXT_WINDOW: u32 = 372_000;
 const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
-const ASTRA_PLAN_MAX_INPUT: u32 = 872_000;
-const ASTRA_PLAN_CONTEXT_WINDOW: u32 = 1_000_000;
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 /// OpenAI keeps a cached prefix for 5 to 10 minutes unread, so the shorter
 /// end is the one a fork can count on.
@@ -115,9 +113,8 @@ fn responses_dialect(model_id: &str) -> Option<&'static EffortDialect<'static>> 
 /// The plan window until the backend declares the model's own: the curated
 /// rows carry the platform API's far larger one.
 fn plan_context_window(model_id: &str) -> u32 {
-    match model_id {
-        GPT_6_3_ASTRA => ASTRA_PLAN_CONTEXT_WINDOW,
-        _ if gpt_generation(model_id) == Some((5, 6)) => GPT_5_6_PLAN_CONTEXT_WINDOW,
+    match gpt_generation(model_id) {
+        Some((5, 6)) => GPT_5_6_PLAN_CONTEXT_WINDOW,
         _ => CODEX_PLAN_CONTEXT_WINDOW,
     }
 }
@@ -197,10 +194,11 @@ impl PlanModel {
                 .and_then(|level| level.parse().ok()),
             efforts,
         };
-        let context_window = match (self.slug.as_str(), self.max_context_window) {
-            (GPT_6_3_ASTRA, Some(ASTRA_PLAN_MAX_INPUT)) => Some(ASTRA_PLAN_CONTEXT_WINDOW),
-            _ => self.context_window.filter(|&window| window > 0),
-        };
+        let context_window = self
+            .max_context_window
+            .filter(|&max| self.slug == GPT_6_3_ASTRA && max > 0)
+            .or(self.context_window)
+            .filter(|&window| window > 0);
         ModelInfo {
             id: self.slug,
             context_window,
@@ -675,7 +673,7 @@ mod tests {
         assert_eq!(responses_dialect(model_id), expected);
     }
 
-    #[test_case(GPT_6_3_ASTRA, 1_000_000)]
+    #[test_case(GPT_6_3_ASTRA, 272_000)]
     #[test_case("gpt-6.2-sol", 272_000)]
     #[test_case("gpt-7-nova", 272_000)]
     #[test_case("gpt-5.3-codex", 272_000)]
@@ -854,21 +852,33 @@ mod tests {
 
     /// A zero would become the session's window and compact every turn, so it
     /// counts as undeclared and `adjust_model` falls back to the plan window.
-    #[test_case("gpt-6.3-astra", json!(272_000), Some(1_000_000) ; "astra_long_context")]
-    #[test_case("gpt-6.2-astra", json!(272_000), Some(272_000) ; "earlier_astra")]
-    #[test_case("gpt-7-nova", json!(300_000), Some(300_000) ; "declared")]
-    #[test_case("gpt-7-nova", json!(0), None ; "zero_is_undeclared")]
-    #[test_case("gpt-7-nova", Value::Null, None ; "null_is_undeclared")]
-    fn plan_models_parse_context_window(slug: &str, window: Value, expected: Option<u32>) {
+    #[test_case(json!(300_000), Some(300_000) ; "declared")]
+    #[test_case(json!(0), None ; "zero_is_undeclared")]
+    #[test_case(Value::Null, None ; "null_is_undeclared")]
+    fn plan_models_parse_context_window(window: Value, expected: Option<u32>) {
         let model = json!({
-            "slug": slug,
+            "slug": "gpt-7-nova",
             "visibility": LISTED_VISIBILITY,
             "context_window": window,
-            "max_context_window": 872_000,
         });
         let response = json!({"models": [model]}).to_string();
         let models = parse_plan_models(&response, Some(ACCOUNT_ID)).unwrap();
         assert_eq!(models[0].context_window, expected);
+    }
+
+    #[test_case("gpt-6.3-astra", 872_000, 872_000 ; "plan_maximum")]
+    #[test_case("gpt-6.3-astra", 0, 272_000 ; "zero_is_undeclared")]
+    #[test_case("gpt-6.2-astra", 872_000, 272_000 ; "other_models_keep_the_default")]
+    fn astra_plan_limit(slug: &str, max: u32, expected: u32) {
+        let model = json!({
+            "slug": slug,
+            "visibility": LISTED_VISIBILITY,
+            "context_window": 272_000,
+            "max_context_window": max,
+        });
+        let response = json!({"models": [model]}).to_string();
+        let models = parse_plan_models(&response, Some(ACCOUNT_ID)).unwrap();
+        assert_eq!(models[0].context_window, Some(expected));
     }
 
     fn plan_model_info(supports_fast: bool) -> PlanModelInfo {
