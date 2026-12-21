@@ -1,10 +1,14 @@
+use std::borrow::Cow;
 use std::mem;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_agent::command::{COMPACT_DESCRIPTION, CustomCommand, PromptCommand};
 use maki_agent::{McpPromptInfo, McpSnapshotReader};
-use maki_lua::{LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach, SENDS_PROMPT};
+use maki_lua::{
+    Key, KeymapReader, LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach,
+    SENDS_PROMPT,
+};
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Nucleo, Utf32String};
 use ratatui::Frame;
@@ -14,6 +18,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
 use crate::components::input::{COMMAND_PREFIX, sent_text};
+use crate::components::keybindings::key;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
@@ -68,6 +73,8 @@ pub struct BuiltinCommand {
     /// handler can be reached by a bang it ignores.
     pub bang: bool,
     pub plugin_access: PluginAccess,
+    /// A global key that runs this exact command, shown in the palette.
+    pub shortcut: Option<&'static str>,
 }
 
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
@@ -77,6 +84,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: usize::MAX,
         bang: false,
         plugin_access: SUBMITS_PROMPT,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/new",
@@ -84,6 +92,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: true,
         plugin_access: WRITES_SESSION,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/fork",
@@ -91,6 +100,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: WRITES_SESSION,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/help",
@@ -98,6 +108,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        shortcut: Some(key::HELP.label),
     },
     BuiltinCommand {
         name: "/usage",
@@ -105,6 +116,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/queue",
@@ -112,6 +124,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/model",
@@ -119,6 +132,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        shortcut: Some(key::MODEL_PICKER.label),
     },
     BuiltinCommand {
         name: "/theme",
@@ -126,6 +140,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/mcp",
@@ -133,6 +148,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/login",
@@ -140,6 +156,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/cd",
@@ -147,6 +164,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 1,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/btw",
@@ -154,6 +172,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: usize::MAX,
         bang: false,
         plugin_access: STARTS_TURNS,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/yolo",
@@ -161,6 +180,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/fast",
@@ -168,6 +188,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/context",
@@ -175,6 +196,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 2,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/workflow",
@@ -182,6 +204,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/exit",
@@ -189,6 +212,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/reload",
@@ -196,6 +220,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: true,
         plugin_access: PluginAccess::Open,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/trust",
@@ -203,6 +228,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/permissions",
@@ -210,6 +236,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/packupdate",
@@ -217,6 +244,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 2,
         bang: true,
         plugin_access: PluginAccess::UserOnly,
+        shortcut: None,
     },
     BuiltinCommand {
         name: "/packdel",
@@ -224,6 +252,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 1,
         bang: true,
         plugin_access: PluginAccess::UserOnly,
+        shortcut: None,
     },
 ];
 
@@ -279,6 +308,9 @@ pub struct CommandPalette {
     lua_reader: LuaCommandReader,
     lua_commands: Vec<LuaCommandInfo>,
     lua_generation: u64,
+    /// The bindings `/help` lists, which is where the key a plugin command
+    /// runs on is read from: one binding owns both.
+    keymap_reader: KeymapReader,
     nucleo: Nucleo<CommandItem>,
     matcher: Matcher,
     current_arg_count: usize,
@@ -312,11 +344,19 @@ impl CommandPalette {
             lua_reader,
             lua_commands,
             lua_generation,
+            keymap_reader: KeymapReader::empty(),
             nucleo,
             matcher: Matcher::new(Config::DEFAULT),
             current_arg_count: 0,
             current_bang: false,
         }
+    }
+
+    /// The live keymap bindings, so a command's key is the binding that runs
+    /// it and not a second spelling of it a plugin wrote next to the command.
+    pub fn with_keymaps(mut self, keymap_reader: KeymapReader) -> Self {
+        self.keymap_reader = keymap_reader;
+        self
     }
 
     /// Every command the palette knows, in display order. The one place that
@@ -624,6 +664,17 @@ impl CommandPalette {
         }
     }
 
+    fn item_shortcut(&self, m: &Match) -> Option<Cow<'_, str>> {
+        match m.command_type {
+            CommandType::Builtin(cmd) => cmd.shortcut.map(Cow::Borrowed),
+            CommandType::Lua(i) => self
+                .keymap_reader
+                .key_of_command(&self.lua_commands[i].name)
+                .map(|key| Cow::Owned(key_label(key))),
+            _ => None,
+        }
+    }
+
     fn confirm(&self, input: &str) -> Option<ParsedCommand> {
         let item = self.filtered.get(self.selected)?;
         let name = self.item_name(item);
@@ -727,8 +778,17 @@ impl CommandPalette {
             .map(|item| self.item_description(item).len())
             .max()
             .unwrap_or(0);
+        let max_short = filtered
+            .iter()
+            .map(|item| {
+                self.item_shortcut(item)
+                    .map_or(0, |shortcut| shortcut.len())
+            })
+            .max()
+            .unwrap_or(0);
         const PAD: usize = 1;
-        let popup_width = (PAD + max_name + GAP + max_desc + PAD) as u16;
+        let key_column = if max_short == 0 { 0 } else { GAP + max_short };
+        let popup_width = (PAD + max_name + GAP + key_column + max_desc + PAD) as u16;
 
         let popup = Rect {
             x: input_area.x,
@@ -745,8 +805,14 @@ impl CommandPalette {
                 let i = start + row;
                 let name = self.item_name(m);
                 let desc = self.item_description(m);
+                let shortcut = self.item_shortcut(m);
                 let selected = i == self.selected;
                 let name_pad = max_name - name.len() + GAP;
+                let key_pad = if max_short == 0 {
+                    0
+                } else {
+                    max_short - shortcut.as_ref().map_or(0, |s| s.len()) + GAP
+                };
 
                 if selected {
                     let s = t.item_selected;
@@ -755,8 +821,11 @@ impl CommandPalette {
                     let mut spans = vec![Span::styled(" ".repeat(PAD), s)];
                     spans.extend(highlighted_name);
                     spans.push(Span::styled(" ".repeat(name_pad), s));
+                    if let Some(shortcut) = shortcut {
+                        spans.push(Span::styled(shortcut, s));
+                        spans.push(Span::styled(" ".repeat(key_pad), s));
+                    }
                     spans.push(Span::styled(desc, s));
-                    spans.push(Span::styled(" ".repeat(PAD), s));
                     Line::from(spans)
                 } else {
                     let highlighted_name =
@@ -764,8 +833,11 @@ impl CommandPalette {
                     let mut spans = vec![Span::raw(" ".repeat(PAD))];
                     spans.extend(highlighted_name);
                     spans.push(Span::raw(" ".repeat(name_pad)));
+                    if let Some(shortcut) = shortcut {
+                        spans.push(Span::styled(shortcut, t.item_desc));
+                        spans.push(Span::raw(" ".repeat(key_pad)));
+                    }
                     spans.push(Span::styled(desc, t.item_desc));
-                    spans.push(Span::raw(" ".repeat(PAD)));
                     Line::from(spans)
                 }
             })
@@ -814,13 +886,39 @@ fn highlighted_spans<'a>(
     spans
 }
 
+/// The palette spelling of a plugin key: `<C-x>` reads as `Ctrl+X`.
+fn key_label(key: Key) -> String {
+    const MODIFIERS: [(&str, &str); 3] = [("C-", "Ctrl+"), ("M-", "Alt+"), ("S-", "Shift+")];
+    let notation = key.notation();
+    let mut rest = notation
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(notation.as_str());
+    let mut label = String::new();
+    while let Some((prefix, word)) = MODIFIERS
+        .iter()
+        .find(|(prefix, _)| rest.starts_with(prefix))
+    {
+        label.push_str(word);
+        rest = &rest[prefix.len()..];
+    }
+    if rest.chars().count() == 1 {
+        label.push_str(&rest.to_uppercase());
+    } else {
+        label.push_str(rest);
+    }
+    label
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::components::key;
     use maki_agent::command::COMPACT_NAME;
     use maki_agent::{McpPromptArg, McpSnapshot};
+    use maki_lua::InputMode;
     use maki_lua::PluginPermissions;
+    use maki_lua::test_support::{TestBinding, keymap_reader_from};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::style::{Color, Modifier};
@@ -1493,5 +1591,124 @@ mod tests {
         assert_eq!(spans[0].style, base);
         assert_eq!(spans[1].style, highlight, "match keeps the selection bg");
         assert_eq!(spans[2].style, base);
+    }
+
+    const SESSIONS_KEY: &str = "<C-p>";
+    const SESSIONS_SHORTCUT: &str = "Ctrl+P";
+    const LONG_DESCRIPTION: &str = "Long description, the way /context spells one";
+    const DESCRIPTION_HEAD: &str = "Long description";
+    const EVERY_MODE: &[InputMode] = &[InputMode::Normal, InputMode::Insert];
+
+    /// `/sessions` as a plugin command, with the binding `register_command`
+    /// makes for its key and `taken_by` standing in for a later binding of the
+    /// same key.
+    fn sessions_palette(taken_by: Option<&str>) -> CommandPalette {
+        let lua_reader = LuaCommandReader::from_commands(vec![LuaCommandInfo {
+            name: Arc::from("/sessions"),
+            description: Arc::from(LONG_DESCRIPTION),
+            plugin: Arc::from("sessions"),
+            reach: PluginReach::new(PluginPermissions::trusted()),
+            max_args: 0,
+        }]);
+        let sessions_key = Key::parse(SESSIONS_KEY).unwrap();
+        let mut binds = vec![TestBinding {
+            plugin: "sessions",
+            modes: EVERY_MODE,
+            key: sessions_key,
+            buffer: None,
+            command: Some("/sessions"),
+        }];
+        if let Some(plugin) = taken_by {
+            binds.push(TestBinding {
+                plugin,
+                modes: EVERY_MODE,
+                key: sessions_key,
+                buffer: None,
+                command: None,
+            });
+        }
+        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), lua_reader)
+            .with_keymaps(keymap_reader_from(&binds));
+        p.sync("/sess");
+        p
+    }
+
+    fn row_of(p: &mut CommandPalette, name: &str, width: u16, height: u16) -> String {
+        let text = render_rows(p, width, height);
+        text.lines()
+            .find(|line| line.contains(name))
+            .unwrap_or_else(|| panic!("no row for {name}:\n{text}"))
+            .to_string()
+    }
+
+    #[test_case("/hel", "/help", key::HELP.label ; "help")]
+    #[test_case("/mod", "/model", key::MODEL_PICKER.label ; "model")]
+    fn a_builtin_shows_the_key_the_host_binds(input: &str, name: &str, shortcut: &str) {
+        let mut p = synced(input);
+        let row = row_of(&mut p, name, 80, 10);
+        assert!(
+            row.contains(shortcut),
+            "no {shortcut} on the {name} row:\n{row}"
+        );
+    }
+
+    /// The binding `register_command` makes for the command is what the palette
+    /// shows, so a plugin writes its key once.
+    #[test]
+    fn a_plugin_command_shows_the_key_its_binding_holds() {
+        let mut p = sessions_palette(None);
+        let row = row_of(&mut p, "/sessions", 80, 10);
+        assert!(
+            row.contains(SESSIONS_SHORTCUT),
+            "no {SESSIONS_SHORTCUT} on the /sessions row:\n{row}"
+        );
+    }
+
+    /// A key another plugin bound on top is the one that fires, so the command
+    /// stops showing it.
+    #[test]
+    fn a_plugin_command_whose_key_another_plugin_took_shows_no_key() {
+        let mut p = sessions_palette(Some("completion"));
+        let row = row_of(&mut p, "/sessions", 80, 10);
+        assert!(
+            !row.contains(SESSIONS_SHORTCUT),
+            "a taken key still shows:\n{row}"
+        );
+    }
+
+    /// A key column after the description is off screen on a narrow terminal,
+    /// so the description is what gets cut.
+    #[test]
+    fn a_narrow_terminal_cuts_the_description_and_not_the_key() {
+        let mut p = sessions_palette(None);
+        let row = row_of(&mut p, "/sessions", 40, 10);
+        let key_at = row
+            .find(SESSIONS_SHORTCUT)
+            .unwrap_or_else(|| panic!("the key column was cut:\n{row}"));
+        let desc_at = row
+            .find(DESCRIPTION_HEAD)
+            .unwrap_or_else(|| panic!("the description was cut with the key:\n{row}"));
+        assert!(
+            key_at < desc_at,
+            "the key column sits after the description:\n{row}"
+        );
+    }
+
+    #[test]
+    fn a_match_without_a_key_gets_no_shortcut_column() {
+        let mut p = synced("/pack");
+        let text = render_rows(&mut p, 80, 10);
+        assert!(!text.contains("Ctrl+"), "keyless match:\n{text}");
+    }
+
+    #[test_case("<C-x>", "Ctrl+X" ; "ctrl_letter")]
+    #[test_case("<M-t>", "Alt+T" ; "alt_letter")]
+    #[test_case("<C-Space>", "Ctrl+Space" ; "ctrl_named_key")]
+    #[test_case("<Space>", "Space" ; "named_key")]
+    #[test_case("<F5>", "F5" ; "function_key")]
+    #[test_case("<C-->", "Ctrl+-" ; "ctrl_a_symbol")]
+    #[test_case("a", "A" ; "bare_letter")]
+    fn key_label_spells_keys_for_the_palette(notation: &str, expected: &str) {
+        assert_eq!(key_label(Key::parse(notation).unwrap()), expected);
     }
 }

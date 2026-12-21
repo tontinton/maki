@@ -325,11 +325,14 @@ pub mod test_support {
     }
 
     /// One binding for [`keymap_reader_from`], global when `buffer` is `None`.
+    /// `command` is the slash command the binding runs, the one
+    /// `maki.api.register_command`'s `key` marks it with.
     pub struct TestBinding<'a> {
         pub plugin: &'a str,
         pub modes: &'a [InputMode],
         pub key: Key,
         pub buffer: Option<&'a Arc<SharedBuf>>,
+        pub command: Option<&'a str>,
     }
 
     /// Publishes {binds}, set in order, so a later one shadows an earlier one
@@ -349,6 +352,7 @@ pub mod test_support {
                 PluginPermissions::trusted(),
                 SetOpts {
                     buffer: bind.buffer.map(Arc::downgrade),
+                    command: bind.command.map(Arc::from),
                     ..Default::default()
                 },
             );

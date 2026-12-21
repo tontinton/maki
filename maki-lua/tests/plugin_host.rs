@@ -33,10 +33,11 @@ use maki_config::{
 };
 use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
 use maki_lua::{
-    INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, InitFiles, Interaction, KEY_WARNING,
-    MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_NAME_WARNING, PERMISSION_SHAPE_ERR,
-    PluginError, PluginHost, PluginPermissions, SKIPPED_PLUGIN_WARNING, SessionEndReason,
-    UNDECLARED_REACH, UNPAID_REACH_ERR, UiAction, WARM_TOOL_CAP, set_allowed_private_hosts,
+    INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, InitFiles, InputMode, Interaction,
+    KEY_WARNING, MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_NAME_WARNING,
+    PERMISSION_SHAPE_ERR, PluginError, PluginHost, PluginPermissions, SKIPPED_PLUGIN_WARNING,
+    SessionEndReason, UNDECLARED_REACH, UNPAID_REACH_ERR, UiAction, WARM_TOOL_CAP,
+    set_allowed_private_hosts,
 };
 use maki_providers::Timeouts;
 use maki_providers::provider::{BoxFuture, Provider};
@@ -4913,6 +4914,114 @@ fn register_command_happy_path() {
     assert_eq!(snap.commands[0].description.as_ref(), "says hello");
     assert_eq!(snap.commands[0].plugin.as_ref(), "cmd_plugin");
 }
+
+#[test]
+fn a_commands_key_runs_the_command_it_is_registered_on() {
+    let mut host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_source(
+        "cmd_key",
+        r#"
+        maki.api.register_command({
+            name = "/hello",
+            description = "says hello",
+            key = "<C-x>",
+            handler = function(opts)
+                maki.ui.flash(opts.args)
+            end,
+        })
+        "#,
+    )
+    .unwrap();
+
+    let reader = host.keymap_reader();
+    let key = reader
+        .key_of_command("/hello")
+        .expect("register_command made no binding for the key");
+    let modes = reader
+        .load()
+        .entries
+        .iter()
+        .filter(|entry| entry.key == key)
+        .map(|entry| entry.mode)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        modes,
+        [InputMode::Insert, InputMode::Normal],
+        "newest first, like dispatch"
+    );
+
+    let handle = host.event_handle();
+    assert!(reader.dispatch(key, InputMode::Insert, None, |ticket| {
+        handle.run_keybind_callback(ticket)
+    }));
+    let mut rx = host.take_ui_action_rx().unwrap();
+    let UiAction::Flash(flash) =
+        wait_next(&mut rx, Duration::from_secs(5)).expect("the key did not run the command")
+    else {
+        panic!("the key ran nothing");
+    };
+    assert_eq!(flash, "", "a key runs the command without arguments");
+}
+
+/// The palette and `/help` read the binding, so a key another plugin takes
+/// first stops being the key the command shows.
+#[test]
+fn a_taken_key_stops_showing_on_its_command() {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_source(
+        "cmd_key",
+        r#"maki.api.register_command({ name = "/hello", key = "<C-x>", handler = function() end })"#,
+    )
+    .unwrap();
+    let reader = host.keymap_reader();
+    assert_eq!(
+        reader.key_of_command("/hello"),
+        Some(maki_lua::Key::parse("<C-x>").unwrap())
+    );
+
+    host.load_source(
+        "takes_the_key",
+        r#"maki.keymap.set({ "n", "i" }, "<C-x>", function() end, { desc = "taken" })"#,
+    )
+    .unwrap();
+    assert_eq!(reader.key_of_command("/hello"), None);
+}
+
+/// A command that unbinds its own key has no key left to show.
+#[test]
+fn a_deleted_command_key_shows_nothing() {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_source(
+        "cmd_gone",
+        r#"
+        maki.api.register_command({ name = "/gone", key = "<C-x>", handler = function() end })
+        maki.keymap.del({ "n", "i" }, "<C-x>")
+        "#,
+    )
+    .unwrap();
+    assert_eq!(host.keymap_reader().key_of_command("/gone"), None);
+}
+
+#[test_case::test_case("abc", UNPARSABLE_KEY_ERR ; "unparsable")]
+#[test_case::test_case("<C-c>", RESERVED_COMMAND_KEY_ERR ; "reserved")]
+fn register_command_rejects_a_key_it_cannot_bind(key: &str, expected: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let err = host
+        .load_source(
+            "cmd_bad_key",
+            &format!(
+                r#"maki.api.register_command({{ name = "/x", key = "{key}", handler = function() end }})"#
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(expected), "{err}");
+}
+
+const UNPARSABLE_KEY_ERR: &str = "invalid key notation: abc";
+const RESERVED_COMMAND_KEY_ERR: &str =
+    "<C-c> is reserved by the host and would never reach this binding";
 
 #[test_case::test_case("" => 0 ; "default_zero")]
 #[test_case::test_case("nargs = 0," => 0 ; "zero")]

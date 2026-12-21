@@ -617,6 +617,13 @@ browsing memory files or toggling settings.
   - `name` (`string`) Required. The command name (e.g. "/hello"; a leading
     slash is added when missing).
   - `description` (`string`) Optional. Short description shown in the command palette.
+  - `key` (`string`) Optional. The key that runs this command, in the
+    notation of maki.keymap.set (e.g. "<C-x>").
+    register_command binds it in every mode and runs
+    the command without arguments, so the plugin
+    binds nothing itself. The command palette shows
+    the key the binding holds, and a key another
+    plugin takes first stops showing.
   - `nargs` (`integer|string`) Optional. How many arguments the command
     takes, spelled like nvim's nargs: 0 (default),
     1, "?" (zero or one), "*" (any number), or "+"

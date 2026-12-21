@@ -33,6 +33,7 @@ use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
 use crate::api::image::LuaImage;
+use crate::api::keymap::{accept_key, bind_command_key};
 use crate::api::options::{PluginOpts, register_options__doc, register_options__register};
 use crate::api::slot::permission_list;
 use crate::api::ui::buf::{BufHandle, line_to_lua};
@@ -43,6 +44,7 @@ use crate::api::util::command::{
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json};
 use crate::api::util::ctx::{LuaCtx, RestoreCtx};
 use crate::api::util::pair::{Pair, try_pair};
+use crate::key::Key;
 use crate::plugin_permissions::{
     MANIFEST_FILE, Permission, PluginPermissions, PluginReach, require,
 };
@@ -1037,6 +1039,13 @@ fn allow_is_delegated(
 ///   name        (string)   Required. The command name (e.g. "/hello"; a leading
 ///                            slash is added when missing).
 ///   description (string)   Optional. Short description shown in the command palette.
+///   key         (string)   Optional. The key that runs this command, in the
+///                          notation of maki.keymap.set (e.g. "<C-x>").
+///                          register_command binds it in every mode and runs
+///                          the command without arguments, so the plugin
+///                          binds nothing itself. The command palette shows
+///                          the key the binding holds, and a key another
+///                          plugin takes first stops showing.
 ///   nargs       (integer|string) Optional. How many arguments the command
 ///                          takes, spelled like nvim's nargs: 0 (default),
 ///                          1, "?" (zero or one), "*" (any number), or "+"
@@ -1885,14 +1894,30 @@ fn register_command_from_lua(
         name.insert(0, '/');
     }
     let description: String = spec.get("description").unwrap_or_default();
+    let key: Option<Key> = spec
+        .opt::<String>("key")?
+        .map(|spelling| accept_key(&spelling))
+        .transpose()?;
     let max_args = parse_nargs(spec)?;
     let handler: Function = spec
         .get("handler")
         .map_err(|_| mlua::Error::runtime("register_command: missing 'handler'"))?;
 
-    let handler_key = lua.create_registry_value(handler)?;
     let name: Arc<str> = Arc::from(name.as_str());
     let description: Arc<str> = Arc::from(description.as_str());
+    if let Some(key) = key {
+        bind_command_key(
+            lua,
+            &plugin,
+            &reach,
+            key,
+            &name,
+            &description,
+            handler.clone(),
+        )?;
+    }
+
+    let handler_key = lua.create_registry_value(handler)?;
 
     {
         let mut map = lua
