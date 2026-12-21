@@ -321,12 +321,14 @@ pub fn clear_style_overrides(plugin: &str) {
 /// The focused session changed: its layer is the one that shows now. A
 /// mismatch between {id} and the focused session the caller computed it
 /// from is a focus site the host missed, so this self-heals: the live id
-/// wins and the theme follows it.
+/// wins and the theme follows it. Only the layer is compared against the
+/// one applied: two sessions with the same (usually empty) layer cost no
+/// repaint, whichever of them is focused.
 pub fn focus_layer(id: MakiId) {
     *focused_lock() = Some(id);
     let layer = layer_of(id);
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.as_ref().is_some_and(|(last_id, last_layer)| *last_id == id && *last_layer == layer) {
+    if last.as_ref().is_some_and(|(_, last_layer)| *last_layer == layer) {
         return;
     }
     drop(last);
@@ -1819,6 +1821,16 @@ diff_old = { fg = "#ff0000" }
             generation(),
             before,
             "focusing the session whose layer already shows repaints nothing"
+        );
+
+        let c: MakiId = "33333333-3333-3333-3333-333333333333".parse().unwrap();
+        crate::theme::focus_layer(c);
+        let before = generation();
+        crate::theme::focus_layer(b);
+        assert_eq!(
+            generation(),
+            before,
+            "two sessions with the same empty layer cost no repaint"
         );
     }
 
