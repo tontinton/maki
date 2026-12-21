@@ -949,9 +949,9 @@ impl Theme {
 /// The theme its file describes, with {layer} painted in as one more `[ui]`
 /// source: a key a plugin owns resolves to the plugin's style before any
 /// fallback runs, so a paint behaves exactly like the same edit in the theme
-/// file. Pure in every output except `Named` resolution, which reads the file
-/// theme so a name resolves to the theme's own value, never to another
-/// plugin's override.
+/// file. `Named` resolution builds the file theme from the same toml, so a
+/// name resolves to the theme's own value, never to another plugin's
+/// override, and `build` stays a function of its arguments.
 fn build(toml_str: &str, layer: &BTreeMap<String, (String, SpanStyle)>) -> Result<Theme, String> {
     let full_table: toml::Table = toml::from_str(toml_str).map_err(|e| e.to_string())?;
 
@@ -986,10 +986,21 @@ fn build(toml_str: &str, layer: &BTreeMap<String, (String, SpanStyle)>) -> Resul
     // The layer speaks canonical names ("dim"), the file its construction
     // keys ("tool_dim"); canonical_style_name bridges the two.
     let owned = |key: &str| layer.get(canonical_style_name(key).unwrap_or(key));
+    // A Named paint resolves against the theme this same toml describes, so
+    // build stays a function of its arguments. Built only when the layer
+    // holds a name to resolve.
+    let named_base = layer
+        .values()
+        .any(|(_, asked)| matches!(asked, SpanStyle::Named(_)))
+        .then(|| build(toml_str, &BTreeMap::new()))
+        .transpose()?;
     let resolve_override = |asked: &SpanStyle| -> Style {
         match asked {
             SpanStyle::Default => Style::default(),
-            SpanStyle::Named(named) => style_in(&FILE.load(), named),
+            SpanStyle::Named(named) => match &named_base {
+                Some(base) => style_in(base, named),
+                None => Style::default(),
+            },
             SpanStyle::Inline(inline) => inline_style(inline),
         }
     };
