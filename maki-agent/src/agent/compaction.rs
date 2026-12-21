@@ -73,6 +73,8 @@ const PREPARE_TEXT_MAX: usize = 4 * 1024;
 /// Overflow pruning and the empty and cut summary retries share this budget.
 const MAX_SUMMARY_ATTEMPTS: u32 = 3;
 const SHORTER_SUMMARY: &str = "\n\nYour last summary ran past its output limit. Write a shorter one and keep where the work stands now.";
+const TEXT_ONLY_SUMMARY: &str = "You called a tool. Tool calls are not allowed here. Respond with a text summary only, no tool calls.";
+const TOOL_CALL_REFUSED: &str = "Error: tool calls are not allowed in a summary request.";
 
 pub(super) const FIELD_SKIP: &str = "skip";
 const FIELD_REASON: &str = "reason";
@@ -946,6 +948,8 @@ impl Summarizer<'_> {
         );
         let mut retried_empty = false;
         let mut retried_cut = false;
+        let mut retried_called = false;
+        let mut called_tool_message: Option<Message> = None;
         let mut attempt = 0;
 
         loop {
@@ -970,6 +974,9 @@ impl Summarizer<'_> {
                         model.billed_cost(&usage, opts.fast),
                         model.list_cost(&usage, opts.fast),
                     );
+                    if answered.response.message.has_tool_calls() {
+                        called_tool_message = Some(answered.response.message.clone());
+                    }
                     match finish_compact(
                         answered,
                         model,
@@ -1010,6 +1017,39 @@ impl Summarizer<'_> {
                 SummaryFault::Empty if summary_route && can_retry && !retried_empty => {
                     retried_empty = true;
                     warn!(attempt, model = %model.id, "compaction returned no summary text, retrying");
+                }
+                SummaryFault::CalledTools if summary_route && can_retry && !retried_called => {
+                    retried_called = true;
+                    warn!(attempt, model = %model.id, "compaction summary contained a tool call, retrying with the call shown and a text-only instruction");
+                    if let Some(msg) = called_tool_message.take() {
+                        // Get the summary prompt text before pushing the model's
+                        // response, since last() would then be the assistant message.
+                        let prompt_text = messages
+                            .last()
+                            .and_then(|m| m.user_text())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let tool_results: Vec<ContentBlock> = msg
+                            .content
+                            .iter()
+                            .filter_map(|b| match b {
+                                ContentBlock::ToolUse { id, .. } => Some(
+                                    ContentBlock::tool_result(id.clone(), TOOL_CALL_REFUSED, true),
+                                ),
+                                _ => None,
+                            })
+                            .collect();
+                        messages.push(msg);
+                        let mut content = tool_results;
+                        content.push(ContentBlock::Text {
+                            text: format!("{prompt_text}\n\n{TEXT_ONLY_SUMMARY}"),
+                        });
+                        messages.push(Message {
+                            role: Role::User,
+                            content,
+                            ..Default::default()
+                        });
+                    }
                 }
                 SummaryFault::Truncated if retries_cut => {
                     retried_cut = true;
@@ -2033,6 +2073,7 @@ mod tests {
         Overflow,
         Empty,
         Summary,
+        ToolCall,
     }
 
     fn scripted(reply: &Reply) -> Result<StreamResponse, AgentError> {
@@ -2055,6 +2096,25 @@ mod tests {
                 usage,
                 ..text_response(StopReason::EndTurn)
             }),
+            Reply::ToolCall => Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "Let me compact this session.".into(),
+                        },
+                        ContentBlock::tool_use(
+                            "tc_1",
+                            "compact",
+                            serde_json::json!({"instructions": "summarize"}),
+                        ),
+                    ],
+                    ..Default::default()
+                },
+                usage,
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            }),
         }
     }
 
@@ -2063,6 +2123,8 @@ mod tests {
     #[test_case(&[Reply::Empty, Reply::Summary], true ; "empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Empty, Reply::Summary], true ; "overflow_then_empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Overflow, Reply::Empty], false ; "no_retry_past_the_attempt_budget")]
+    #[test_case(&[Reply::ToolCall, Reply::Summary], true ; "tool_call_then_summary")]
+    #[test_case(&[Reply::ToolCall, Reply::ToolCall], false ; "tool_call_twice_fails")]
     #[tokio::test]
     async fn empty_summary_retry(replies: &[Reply], summarised: bool) {
         let provider = MockProvider::new(replies.iter().map(scripted).collect());
@@ -2134,6 +2196,45 @@ mod tests {
             assert_eq!(usage.input, ATTEMPT_INPUT * answered as u64);
         } else {
             assert!(matches!(result, Err(AgentError::EmptySummary)));
+        }
+        // When a tool call triggered a retry, the second request should show
+        // the model's tool call followed by error results and a correction.
+        if replies.iter().any(|r| matches!(r, Reply::ToolCall)) {
+            let requests = provider.requests.lock().unwrap();
+            if requests.len() > 1 {
+                let second = &requests[1];
+                let has_tool_call = second
+                    .iter()
+                    .any(|m| m.role == Role::Assistant && m.has_tool_calls());
+                assert!(has_tool_call, "second request should include the tool call");
+                let has_tool_result = second.iter().any(|m| {
+                    m.content
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                });
+                assert!(
+                    has_tool_result,
+                    "second request should include tool results"
+                );
+                let last = second.last().unwrap();
+                assert_eq!(last.role, Role::User);
+                let text = last
+                    .content
+                    .iter()
+                    .find_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                assert!(
+                    text.ends_with(TEXT_ONLY_SUMMARY),
+                    "last message should end with TEXT_ONLY_SUMMARY"
+                );
+                assert!(
+                    !text.contains("Let me compact this session"),
+                    "last message should not contain the model's response text"
+                );
+            }
         }
     }
 
