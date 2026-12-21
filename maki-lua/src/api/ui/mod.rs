@@ -1757,6 +1757,7 @@ pub(crate) fn create_ui_table(
             async move {
                 let style = parse_theme_style(&style)?;
                 let reply = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::SetThemeStyle {
+                    session: None,
                     plugin: Arc::clone(&p),
                     name,
                     style,

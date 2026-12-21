@@ -8,6 +8,7 @@ use maki_agent::types::InlineStyle;
 use maki_agent::{SpanColor, SpanStyle, parse_reveal};
 use maki_highlight::SegmentColor;
 use maki_storage::StateDir;
+use maki_storage::id::MakiId;
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 use syntect::highlighting::{
@@ -195,27 +196,58 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// resolves a style name against this.
 static FILE: LazyLock<ArcSwap<Theme>> = LazyLock::new(|| ArcSwap::from(THEME.load_full()));
 
-/// `[ui]` key to the style a plugin asked for, with the plugin that asked. A
-/// theme switch re-applies them, and an unload drops them.
-static STYLE_OVERRIDES: Mutex<BTreeMap<String, (String, SpanStyle)>> = Mutex::new(BTreeMap::new());
+/// One session's plugin paints: `[ui]` key to the style a plugin asked for,
+/// with the plugin that asked. A theme switch re-applies them, and an unload
+/// drops them from every session.
+type Layer = BTreeMap<String, (String, SpanStyle)>;
+
+/// The paints of every live session. The host does not propagate a paint
+/// across sessions: the one whose layer shows is the focused session's.
+static LAYERS: Mutex<BTreeMap<MakiId, Layer>> = Mutex::new(BTreeMap::new());
+
+/// The session whose layer is showing. `None` before the loop focuses its
+/// first session; a paint that early shows directly, since no other layer
+/// can be showing and no plugin can paint before the loop starts.
+static FOCUSED: Mutex<Option<MakiId>> = Mutex::new(None);
+
+/// The session and layer currently applied, so a focus switch between
+/// sessions with identical layers does not rebake the transcript.
+static LAST: Mutex<Option<(MakiId, Layer)>> = Mutex::new(None);
 
 /// Names a plugin may override: every style with a field behind it.
 pub(crate) fn is_settable_style(name: &str) -> bool {
     STYLE_FIELDS.contains(&name)
 }
 
-fn overrides_lock() -> MutexGuard<'static, BTreeMap<String, (String, SpanStyle)>> {
-    STYLE_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner())
+fn layers_lock() -> MutexGuard<'static, BTreeMap<MakiId, Layer>> {
+    LAYERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn overrides() -> BTreeMap<String, (String, SpanStyle)> {
-    overrides_lock().clone()
+fn focused_lock() -> MutexGuard<'static, Option<MakiId>> {
+    FOCUSED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Gives `[ui] {name}` the style {style} asks for, until {plugin} clears it.
-/// A name the theme cannot paint is refused, so a typo never reads back as a
-/// style the screen does not have.
+/// The session whose layer is showing: the focused one, or — before the
+/// loop has focused anything — the last one anyone painted.
+fn showing_session() -> Option<MakiId> {
+    if let Some(focused) = *focused_lock() {
+        return Some(focused);
+    }
+    LAST.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(id, _)| *id)
+}
+
+fn layer_of(session: MakiId) -> Layer {
+    layers_lock().get(&session).cloned().unwrap_or_default()
+}
+
+/// Gives `[ui] {name}` the style {style} asks for in {session}, until
+/// {plugin} clears it. A name the theme cannot paint is refused, so a typo
+/// never reads back as a style the screen does not have.
 pub fn set_style_override(
+    session: MakiId,
     plugin: &str,
     name: &str,
     style: Option<SpanStyle>,
@@ -229,7 +261,8 @@ pub fn set_style_override(
         return Err(format!("{named} is not a style name"));
     }
     let key = canonical_style_name(name).unwrap_or(name);
-    let mut overrides = overrides_lock();
+    let mut layers = layers_lock();
+    let overrides = layers.entry(session).or_default();
     // A repaint of the same plugin and style is not repeated: a publish
     // rebuilds the theme and rebakes the transcript, and a plugin may map a
     // key or a tick to one colour.
@@ -241,30 +274,78 @@ pub fn set_style_override(
         (Some(style), Some((owner, current))) => owner == plugin && current == style,
         _ => false,
     };
-    if unchanged {
-        return Ok(());
-    }
-    match style {
-        Some(style) => {
-            overrides.insert(key.to_owned(), (plugin.to_owned(), style));
+    let repaint = !unchanged;
+    if repaint {
+        match style {
+            Some(style) => {
+                overrides.insert(key.to_owned(), (plugin.to_owned(), style));
+            }
+            None => {
+                overrides.remove(key);
+            }
         }
-        None => {
-            overrides.remove(key);
-        }
     }
-    repaint(&overrides);
+    let layer = overrides.clone();
+    drop(layers);
+    let showing = match *focused_lock() {
+        Some(focused) => focused == session,
+        // Nothing is focused yet, so no other layer can be showing.
+        None => true,
+    };
+    if repaint && showing {
+        apply(session, layer);
+    }
     Ok(())
 }
 
-
-/// Drops every override a plugin left behind.
+/// Drops every override {plugin} left behind, in every session.
 pub fn clear_style_overrides(plugin: &str) {
-    let mut overrides = overrides_lock();
-    let before = overrides.len();
-    overrides.retain(|_, (owner, _)| owner != plugin);
-    if overrides.len() != before {
-        repaint(&overrides);
+    let mut layers = layers_lock();
+    let mut changed = Vec::new();
+    for (session, layer) in layers.iter_mut() {
+        let before = layer.len();
+        layer.retain(|_, (owner, _)| owner != plugin);
+        if layer.len() != before {
+            changed.push((*session, layer.clone()));
+        }
     }
+    layers.retain(|_, layer| !layer.is_empty());
+    drop(layers);
+    if let Some(showing) = showing_session()
+        && let Some((_, layer)) = changed.iter().find(|(session, _)| *session == showing)
+    {
+        apply(showing, layer.clone());
+    }
+}
+
+/// The focused session changed: its layer is the one that shows now. A
+/// mismatch between {id} and the focused session the caller computed it
+/// from is a focus site the host missed, so this self-heals: the live id
+/// wins and the theme follows it.
+pub fn focus_layer(id: MakiId) {
+    *focused_lock() = Some(id);
+    let layer = layer_of(id);
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(last_id, last_layer)| *last_id == id && *last_layer == layer) {
+        return;
+    }
+    drop(last);
+    apply(id, layer);
+}
+
+/// A session closed: its layer dies with it, so a reopened session starts
+/// clean and a plugin re-applies what it wants there.
+pub fn drop_session_layer(id: MakiId) {
+    let removed = layers_lock().remove(&id);
+    if removed.is_some() && showing_session() == Some(id) {
+        apply(id, Layer::new());
+    }
+}
+
+/// Publishes {layer} as the running theme and records it as applied.
+fn apply(session: MakiId, layer: Layer) {
+    repaint(&layer);
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((session, layer));
 }
 
 pub fn current() -> Guard<Arc<Theme>> {
@@ -273,7 +354,8 @@ pub fn current() -> Guard<Arc<Theme>> {
 
 pub fn set(theme: Theme) {
     FILE.store(Arc::new(theme));
-    publish(rebuild(&overrides()));
+    let showing = showing_session();
+    publish(rebuild(&showing.map_or_default(layer_of)));
 }
 
 /// Repaints the running theme after a plugin changed an override: the file's
@@ -1204,9 +1286,10 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 /// theme's own styles. Only for tests: a real unload clears per plugin.
 #[cfg(test)]
 pub(crate) fn clear_all_style_overrides_for_test() {
-    let mut overrides = overrides_lock();
-    overrides.clear();
-    repaint(&overrides);
+    layers_lock().clear();
+    *focused_lock() = None;
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    repaint(&Layer::new());
 }
 
 #[cfg(test)]
@@ -1650,6 +1733,12 @@ diff_old = { fg = "#ff0000" }
         assert!(!is_settable_style("nope"));
     }
 
+    const TEST_SESSION: &str = "11111111-1111-1111-1111-111111111111";
+
+    fn test_session() -> MakiId {
+        TEST_SESSION.parse().unwrap()
+    }
+
     fn lock() -> MutexGuard<'static, ()> {
         TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1664,10 +1753,10 @@ diff_old = { fg = "#ff0000" }
     fn a_cleared_override_gives_the_theme_value_back() {
         let _lock = lock();
         set(dracula());
-        set_style_override("plugin", "separator", Some(rgb(1))).unwrap();
+        set_style_override(test_session(), "plugin", "separator", Some(rgb(1))).unwrap();
         assert_eq!(current().separator.unwrap().fg, Some(Color::Rgb(1, 0, 0)));
 
-        set_style_override("plugin", "separator", None).unwrap();
+        set_style_override(test_session(), "plugin", "separator", None).unwrap();
         assert_eq!(current().separator, None);
     }
 
@@ -1675,12 +1764,12 @@ diff_old = { fg = "#ff0000" }
     fn a_foreign_clear_keeps_the_owners_override() {
         let _lock = lock();
         set(dracula());
-        set_style_override("a", "separator", Some(rgb(1))).unwrap();
+        set_style_override(test_session(), "a", "separator", Some(rgb(1))).unwrap();
 
-        set_style_override("b", "separator", None).unwrap();
+        set_style_override(test_session(), "b", "separator", None).unwrap();
         assert_eq!(current().separator.unwrap().fg, Some(Color::Rgb(1, 0, 0)));
 
-        set_style_override("a", "separator", None).unwrap();
+        set_style_override(test_session(), "a", "separator", None).unwrap();
         assert_eq!(current().separator, None);
     }
 
@@ -1688,8 +1777,8 @@ diff_old = { fg = "#ff0000" }
     fn the_last_plugin_to_set_a_name_wins() {
         let _lock = lock();
         set(dracula());
-        set_style_override("a", "separator", Some(rgb(1))).unwrap();
-        set_style_override("b", "separator", Some(rgb(2))).unwrap();
+        set_style_override(test_session(), "a", "separator", Some(rgb(1))).unwrap();
+        set_style_override(test_session(), "b", "separator", Some(rgb(2))).unwrap();
         assert_eq!(current().separator.unwrap().fg, Some(Color::Rgb(2, 0, 0)));
     }
 
@@ -1697,17 +1786,48 @@ diff_old = { fg = "#ff0000" }
     fn an_alias_uses_the_field_it_shares() {
         let _lock = lock();
         set(dracula());
-        set_style_override("a", "tool_dim", Some(rgb(2))).unwrap();
-        set_style_override("a", "dim", Some(rgb(1))).unwrap();
+        set_style_override(test_session(), "a", "tool_dim", Some(rgb(2))).unwrap();
+        set_style_override(test_session(), "a", "dim", Some(rgb(1))).unwrap();
         assert_eq!(current().tool_dim.fg, Some(Color::Rgb(1, 0, 0)));
+    }
+
+    /// The host does not propagate paints across sessions: the layer that
+    /// shows is the focused session's, and switching between sessions with
+    /// the same (usually empty) layer costs no repaint.
+    #[test]
+    fn a_paint_shows_only_in_its_session() {
+        let _lock = lock();
+        clear_all_style_overrides_for_test();
+        set(dracula());
+        let a = test_session();
+        let b: MakiId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
+
+        crate::theme::focus_layer(b);
+        set_style_override(a, "plugin", "separator", Some(rgb(1))).unwrap();
+        assert_eq!(current().separator, None, "session b shows no paint of a's");
+
+        crate::theme::focus_layer(a);
+        assert_eq!(current().separator.unwrap().fg, Some(Color::Rgb(1, 0, 0)));
+
+        crate::theme::focus_layer(b);
+        assert_eq!(current().separator, None);
+
+        crate::theme::focus_layer(a);
+        let before = generation();
+        crate::theme::focus_layer(a);
+        assert_eq!(
+            generation(),
+            before,
+            "focusing the session whose layer already shows repaints nothing"
+        );
     }
 
     #[test]
     fn unloading_a_plugin_drops_only_its_overrides() {
         let _lock = lock();
         set(dracula());
-        set_style_override("a", "separator", Some(rgb(1))).unwrap();
-        set_style_override("b", "accent", Some(rgb(2))).unwrap();
+        set_style_override(test_session(), "a", "separator", Some(rgb(1))).unwrap();
+        set_style_override(test_session(), "b", "accent", Some(rgb(2))).unwrap();
 
         clear_style_overrides("a");
         assert_eq!(current().separator, None);
@@ -1721,8 +1841,8 @@ diff_old = { fg = "#ff0000" }
         let _lock = lock();
         clear_all_style_overrides_for_test();
         set(dracula());
-        set_style_override("plugin", "separator", Some(rgb(1))).unwrap();
-        set_style_override("plugin", "error", Some(SpanStyle::Named("dim".into()))).unwrap();
+        set_style_override(test_session(), "plugin", "separator", Some(rgb(1))).unwrap();
+        set_style_override(test_session(), "plugin", "error", Some(SpanStyle::Named("dim".into()))).unwrap();
 
         let zenburn = BUNDLED_THEMES
             .iter()
@@ -1738,13 +1858,42 @@ diff_old = { fg = "#ff0000" }
         );
     }
 
+    /// Unload clears a plugin's paints in every session, not just the
+    /// focused one, and a closed session's layer dies with it.
+    #[test]
+    fn unload_clears_every_session_and_close_drops_the_layer() {
+        let _lock = lock();
+        clear_all_style_overrides_for_test();
+        set(dracula());
+        let a = test_session();
+        let b: MakiId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
+
+        let file_accent = current().accent;
+        set_style_override(a, "plugin", "separator", Some(rgb(1))).unwrap();
+        set_style_override(b, "plugin", "accent", Some(rgb(2))).unwrap();
+
+        clear_style_overrides("plugin");
+        assert_eq!(current().separator, None);
+        crate::theme::focus_layer(b);
+        assert_eq!(current().accent, file_accent, "b's paint died too");
+
+        set_style_override(b, "plugin", "separator", Some(rgb(3))).unwrap();
+        assert_eq!(current().separator.unwrap().fg, Some(Color::Rgb(3, 0, 0)));
+        crate::theme::drop_session_layer(b);
+        assert_eq!(
+            current().separator,
+            None,
+            "the closed session's layer died with it"
+        );
+    }
+
     #[test]
     fn an_identical_override_does_not_publish() {
         let _lock = lock();
         set(dracula());
-        set_style_override("a", "separator", Some(rgb(1))).unwrap();
+        set_style_override(test_session(), "a", "separator", Some(rgb(1))).unwrap();
         let before = generation();
-        set_style_override("a", "separator", Some(rgb(1))).unwrap();
+        set_style_override(test_session(), "a", "separator", Some(rgb(1))).unwrap();
         assert_eq!(generation(), before);
     }
 
@@ -1752,12 +1901,12 @@ diff_old = { fg = "#ff0000" }
     fn a_bad_name_or_style_is_refused() {
         let _lock = lock();
         set(dracula());
-        assert!(set_style_override("a", "nope", Some(rgb(1))).is_err());
+        assert!(set_style_override(test_session(), "a", "nope", Some(rgb(1))).is_err());
         assert!(
-            set_style_override("a", "separator", Some(SpanStyle::Named("nope".into()))).is_err()
+            set_style_override(test_session(), "a", "separator", Some(SpanStyle::Named("nope".into()))).is_err()
         );
         assert!(
-            set_style_override("a", "separator", Some(SpanStyle::Named("background".into())))
+            set_style_override(test_session(), "a", "separator", Some(SpanStyle::Named("background".into())))
                 .is_err(),
             "a bare color is not a style a theme can paint with"
         );
