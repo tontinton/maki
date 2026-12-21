@@ -1279,8 +1279,8 @@ fn brighten_toward(style: Style, from: Color, to: Color, t: f32) -> Style {
     }
 }
 
-/// Serializes tests that touch the crate-global THEME/BASE/STYLE_OVERRIDES,
-/// across every test module in the crate.
+/// Serializes tests that touch the crate-global theme state, across every
+/// test module in the crate.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1292,6 +1292,24 @@ pub(crate) fn clear_all_style_overrides_for_test() {
     *focused_lock() = None;
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     repaint(&Layer::new());
+}
+
+/// TEST_LOCK held for a test, clearing the layer state on the way out: a
+/// layer test must not leak its paints into the `theme::set` callers that
+/// take no lock, and `set` re-applies the showing session's layer.
+#[cfg(test)]
+pub(crate) struct ThemeLock(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for ThemeLock {
+    fn drop(&mut self) {
+        clear_all_style_overrides_for_test();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn theme_test_lock() -> ThemeLock {
+    ThemeLock(TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[cfg(test)]
@@ -1741,8 +1759,8 @@ diff_old = { fg = "#ff0000" }
         TEST_SESSION.parse().unwrap()
     }
 
-    fn lock() -> MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock() -> ThemeLock {
+        theme_test_lock()
     }
 
     fn rgb(r: u8) -> SpanStyle {

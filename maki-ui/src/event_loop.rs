@@ -3617,7 +3617,7 @@ fn a_set_theme_style_action_paints_the_theme_and_answers() {
     const BAD_NAME: &str = "nope";
     const PAINT_SESSION: &str = "11111111-1111-1111-1111-111111111111";
 
-    let _lock = crate::theme::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::theme::theme_test_lock();
     crate::theme::clear_all_style_overrides_for_test();
     crate::theme::set(
         crate::theme::load_by_name(crate::theme::BUNDLED_THEMES[0].name)

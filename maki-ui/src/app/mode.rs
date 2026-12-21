@@ -234,7 +234,6 @@ mod separator_tests {
     use crate::app::tests::test_app;
     use crate::theme;
     use maki_agent::SpanStyle;
-    use std::sync::MutexGuard;
 
     const SEP_PLUGIN: &str = "separator_tests";
     const SEP_SESSION: &str = "11111111-1111-1111-1111-111111111111";
@@ -246,8 +245,8 @@ mod separator_tests {
 
     /// The theme and its overrides are crate-global, so these tests take the
     /// same lock as the theme tests and start from no overrides at all.
-    fn locked_clean_theme() -> (MutexGuard<'static, ()>, App) {
-        let lock = theme::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn locked_clean_theme() -> (crate::theme::ThemeLock, App) {
+        let lock = theme::theme_test_lock();
         theme::clear_all_style_overrides_for_test();
         theme::set(
             theme::load_by_name(theme::BUNDLED_THEMES[0].name)
