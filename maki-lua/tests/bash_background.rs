@@ -572,7 +572,8 @@ fn a_timeout_moves_the_command_when_background_on_timeout_is_set() {
 /// alone.
 #[test]
 fn the_timeout_annotates_the_header_and_stays_out_of_the_summary() {
-    let input = json!({ "command": "true", "description": DESCRIPTION, "timeout": TIMEOUT_SECS });
+    const COMMAND: &str = "true";
+    let input = json!({ "command": COMMAND, "description": DESCRIPTION, "timeout": TIMEOUT_SECS });
     let mut run = Run::launch(json!({}), BASH_TOOL, input, Gate::closed());
 
     let start = poll_until("bash never started", || {
@@ -583,6 +584,7 @@ fn the_timeout_annotates_the_header_and_stays_out_of_the_summary() {
     });
 
     assert_eq!(start.summary, DESCRIPTION);
+    assert_eq!(start.compact_header.as_deref(), Some(COMMAND));
     assert_eq!(start.annotation, Some(format!("{TIMEOUT_SECS}s timeout")));
 }
 

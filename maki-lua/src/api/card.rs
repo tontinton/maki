@@ -11,18 +11,21 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use futures::FutureExt;
 use maki_agent::{
     AgentEvent, BufferSnapshot, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, ToolStartEvent,
     reveal_style,
 };
 use maki_providers::format_elapsed;
-use mlua::{IntoLua, Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Duration, Instant, sleep_until};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::api::agent::Progress;
+use crate::api::tool::compact_line;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::TableExt;
 
@@ -138,6 +141,7 @@ pub(crate) enum SessionActivity {
     TurnDone,
     /// A click on the last frame, counted as `ev.row` is: 1 is its first line.
     Click(usize),
+    Progress(Progress),
 }
 
 impl SessionActivity {
@@ -153,17 +157,12 @@ impl SessionActivity {
                 message: message.lines().next().unwrap_or_default().to_owned(),
             },
             AgentEvent::ToolStart(start) => {
-                let card_header = start
-                    .card_header
-                    .as_deref()
-                    .and_then(|header| header.lines().next())
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty());
+                let compact_header = start.compact_header.as_deref().and_then(compact_line);
                 Self::ToolStart {
                     id: start.id.clone(),
                     tool: Arc::clone(&start.tool),
-                    pinned: card_header.is_some(),
-                    header: card_header
+                    pinned: compact_header.is_some(),
+                    header: compact_header
                         .map_or_else(|| drawn_header(start), |line| vec![span(line, STYLE_TOOL)]),
                 }
             }
@@ -455,7 +454,7 @@ fn note_line(text: String) -> SnapshotLine {
 }
 
 pub(crate) struct View {
-    buf: Arc<SharedBuf>,
+    pub(super) buf: Arc<SharedBuf>,
     lines: usize,
 }
 
@@ -479,22 +478,11 @@ impl View {
 
 /// What the card counted, past the entries it let go of, over every prompt
 /// that shared it.
-#[derive(Clone, Default)]
-pub(crate) struct Stats {
+#[derive(Default)]
+struct Stats {
     turns: usize,
     calls: usize,
     failed: usize,
-}
-
-impl IntoLua for Stats {
-    fn into_lua(self, lua: &Lua) -> LuaResult<LuaValue> {
-        lua.create_table_from([
-            ("turns", self.turns),
-            ("calls", self.calls),
-            ("failed", self.failed),
-        ])?
-        .into_lua(lua)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -839,6 +827,7 @@ impl Card {
         );
         match activity {
             SessionActivity::Click(row) => return self.click(row),
+            SessionActivity::Progress(_) => return,
             SessionActivity::Text(piece) => self.stream(&piece, false),
             SessionActivity::Thinking(piece) => self.stream(&piece, true),
             SessionActivity::Note(text) => {
@@ -1247,26 +1236,35 @@ pub(crate) fn owed_paints(lua: &Lua) -> OwedPaints {
 }
 
 /// One prompt's hold on the session's activity feed, and on the card when the
-/// plugin handed a `view`. The feed is read even without a card, so a long run
-/// nobody watches does not pile its tokens up in the channel.
+/// plugin handed a `view`.
 pub(crate) struct Painter<'a> {
     feed: &'a mut UnboundedReceiver<SessionActivity>,
     card: Option<&'a mut Card>,
+    on_event: Option<Function>,
 }
 
 impl<'a> Painter<'a> {
     pub(crate) fn new(
         feed: &'a mut UnboundedReceiver<SessionActivity>,
         mut card: Option<&'a mut Card>,
+        on_event: Option<Function>,
     ) -> Self {
         if let Some(card) = card.as_deref_mut() {
             card.start();
         }
-        Self { feed, card }
+        Self {
+            feed,
+            card,
+            on_event,
+        }
     }
 
     pub(crate) async fn race<F: Future>(&mut self, run: F) -> F::Output {
-        let Self { feed, card } = self;
+        let Self {
+            feed,
+            card,
+            on_event,
+        } = self;
         let mut run = pin!(run);
         loop {
             let due = card.as_ref().and_then(|card| card.due());
@@ -1281,19 +1279,19 @@ impl<'a> Painter<'a> {
                 // Without taking in the rest too, a burst on a card that may
                 // paint now would paint once per event.
                 Some(activity) = feed.recv() => {
-                    take_in(card, iter::once(activity).chain(waiting(feed)));
+                    take_in(card, on_event, iter::once(activity).chain(waiting(feed)));
                 }
             }
         }
     }
 
     /// Takes in what the relay queued after the race, then paints how the run
-    /// ended. Gives back what the card counted.
-    pub(crate) fn finish(mut self, ok: bool) -> Option<Stats> {
-        take_in(&mut self.card, waiting(self.feed));
-        let card = self.card.take()?;
-        card.finish(ok);
-        Some(card.stats.clone())
+    /// ended.
+    pub(crate) fn finish(mut self, ok: bool) {
+        take_in(&mut self.card, &mut self.on_event, waiting(self.feed));
+        if let Some(card) = self.card.take() {
+            card.finish(ok);
+        }
     }
 }
 
@@ -1303,9 +1301,22 @@ fn waiting(
     iter::from_fn(|| feed.try_recv().ok())
 }
 
-fn take_in(card: &mut Option<&mut Card>, activities: impl Iterator<Item = SessionActivity>) {
+fn take_in(
+    card: &mut Option<&mut Card>,
+    on_event: &mut Option<Function>,
+    activities: impl Iterator<Item = SessionActivity>,
+) {
     for activity in activities {
-        if let Some(card) = card.as_deref_mut() {
+        if let SessionActivity::Progress(event) = activity {
+            if let Some(callback) = on_event {
+                match callback.call_async::<()>(event).now_or_never() {
+                    Some(Ok(())) => continue,
+                    Some(Err(error)) => tracing::warn!(%error, "session on_event failed"),
+                    None => tracing::warn!("session on_event must not yield"),
+                }
+                *on_event = None;
+            }
+        } else if let Some(card) = card.as_deref_mut() {
             card.apply(activity);
         }
     }
@@ -1331,7 +1342,11 @@ pub(crate) mod test_support {
 
     /// A prompt's painter over a card that has drawn something, leaked so the
     /// collector can be the one to drop it.
-    pub(crate) fn busy_painter(buf: Arc<SharedBuf>, owed: OwedPaints) -> Painter<'static> {
+    pub(crate) fn busy_painter(
+        buf: Arc<SharedBuf>,
+        owed: OwedPaints,
+        observer: Function,
+    ) -> Painter<'static> {
         let card = Box::leak(Box::new(Card::new(
             View {
                 buf,
@@ -1346,7 +1361,7 @@ pub(crate) mod test_support {
             pinned: false,
         });
         let (_, feed) = unbounded_channel();
-        Painter::new(Box::leak(Box::new(feed)), Some(card))
+        Painter::new(Box::leak(Box::new(feed)), Some(card), Some(observer))
     }
 }
 
@@ -1598,7 +1613,7 @@ mod tests {
     fn started(
         summary: &str,
         drawn: Option<SnapshotSpan>,
-        card_header: Option<String>,
+        compact_header: Option<String>,
     ) -> ToolStartEvent {
         ToolStartEvent {
             id: CALL_ID.into(),
@@ -1611,7 +1626,7 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
-            card_header,
+            compact_header,
         }
     }
 
@@ -1619,8 +1634,8 @@ mod tests {
     #[test_case(started(ID, Some(span(DRAWN, STYLE_SPINNER)), None), vec![span(DRAWN, STYLE_TOOL)], false ; "a_drawn_spinner_holds_still")]
     #[test_case(started(ID, Some(span(" ", DRAWN_STYLE)), None), vec![span(ID, STYLE_TOOL)], false ; "the_summary_under_a_blank_drawing")]
     #[test_case(started(" ", None, None), Vec::new(), false ; "nothing_when_neither")]
-    #[test_case(started(ID, Some(span(DRAWN, DRAWN_STYLE)), Some(format!(" {COMMAND}\n{UPDATE}"))), vec![span(COMMAND, STYLE_TOOL)], true ; "the_first_line_of_its_card_header")]
-    #[test_case(started(ID, Some(span(DRAWN, DRAWN_STYLE)), Some(" ".into())), vec![span(DRAWN, DRAWN_STYLE)], false ; "the_drawing_under_a_blank_card_header")]
+    #[test_case(started(ID, Some(span(DRAWN, DRAWN_STYLE)), Some(format!(" {COMMAND}\n{UPDATE}"))), vec![span(COMMAND, STYLE_TOOL)], true ; "the_first_line_of_its_compact_header")]
+    #[test_case(started(ID, Some(span(DRAWN, DRAWN_STYLE)), Some(" ".into())), vec![span(DRAWN, DRAWN_STYLE)], false ; "the_drawing_under_a_blank_compact_header")]
     fn a_call_shows_its_tool_name_and_the_header_its_row_shows(
         start: ToolStartEvent,
         header: Vec<SnapshotSpan>,
@@ -1701,7 +1716,7 @@ mod tests {
     }
 
     #[test_case(false, DRAWN, DRAWN_STYLE ; "a_drawn_header_is_replaced")]
-    #[test_case(true, ID, STYLE_TOOL ; "a_card_header_stays")]
+    #[test_case(true, ID, STYLE_TOOL ; "a_compact_header_stays")]
     fn a_redrawn_header_keeps_the_tool_name_and_the_mark(pinned: bool, header: &str, style: &str) {
         let mut card = card(DEFAULT_LINES);
         card.apply(SessionActivity::ToolStart {
@@ -2162,7 +2177,7 @@ mod tests {
         let (_relay, mut feed) = unbounded_channel();
 
         let started = Instant::now();
-        let mut painter = Painter::new(&mut feed, Some(&mut card));
+        let mut painter = Painter::new(&mut feed, Some(&mut card), None);
         painter
             .race(sleep(
                 Duration::from_secs(TIMER_FROM_SECS + TICKS) - REFRESH,
@@ -2281,7 +2296,7 @@ mod tests {
         };
 
         let started = Instant::now();
-        let mut painter = Painter::new(&mut feed, Some(&mut card));
+        let mut painter = Painter::new(&mut feed, Some(&mut card), None);
         painter.race(burst).await;
         drop(painter);
 
@@ -2306,7 +2321,7 @@ mod tests {
         };
 
         let started = Instant::now();
-        let mut painter = Painter::new(&mut feed, Some(&mut card));
+        let mut painter = Painter::new(&mut feed, Some(&mut card), None);
         painter.race(clicked).await;
         drop(painter);
 

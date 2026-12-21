@@ -532,9 +532,9 @@ pub struct ToolStartEvent {
     pub input: Option<ToolInput>,
     pub raw_input: Option<serde_json::Value>,
     pub output: Option<ToolOutput>,
-    /// What a live card shows for the call in place of the header.
+    /// Alternate plain text for compact displays.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub card_header: Option<String>,
+    pub compact_header: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

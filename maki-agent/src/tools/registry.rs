@@ -154,34 +154,40 @@ impl ToolExecResult {
 pub type ExecFuture<'a> = Pin<Box<dyn Future<Output = ToolExecResult> + Send + 'a>>;
 
 #[derive(Debug, Clone)]
-pub enum HeaderResult {
+pub struct HeaderResult {
+    pub header: Header,
+    pub compact: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Header {
     Plain(String),
     Styled(BufferSnapshot),
 }
 
 impl HeaderResult {
     pub fn plain(text: String) -> Self {
-        Self::Plain(text)
-    }
-
-    pub fn text(&self) -> String {
-        match self {
-            Self::Plain(t) => t.clone(),
-            Self::Styled(snap) => snap.first_line_text(),
+        Self {
+            header: Header::Plain(text),
+            compact: None,
         }
     }
 
-    pub fn snapshot(self) -> Option<BufferSnapshot> {
-        match self {
-            Self::Plain(_) => None,
-            Self::Styled(snap) => Some(snap),
+    pub fn text(self) -> String {
+        self.into_parts().0
+    }
+
+    pub fn into_parts(self) -> (String, Option<BufferSnapshot>, Option<String>) {
+        match self.header {
+            Header::Plain(text) => (text, None, self.compact),
+            Header::Styled(snap) => (snap.first_line_text(), Some(snap), self.compact),
         }
     }
 
     pub fn into_snapshot(self) -> BufferSnapshot {
-        match self {
-            Self::Plain(text) => BufferSnapshot::plain_text(text),
-            Self::Styled(snap) => snap,
+        match self.header {
+            Header::Plain(text) => BufferSnapshot::plain_text(text),
+            Header::Styled(snap) => snap,
         }
     }
 }
@@ -189,7 +195,7 @@ impl HeaderResult {
 pub enum HeaderFuture {
     Ready(HeaderResult),
     Pending {
-        fallback: String,
+        fallback: Arc<str>,
         fut: Pin<Box<dyn Future<Output = HeaderResult> + Send>>,
     },
 }
@@ -198,7 +204,7 @@ impl HeaderFuture {
     pub fn into_ready(self) -> HeaderResult {
         match self {
             Self::Ready(r) => r,
-            Self::Pending { fallback, .. } => HeaderResult::plain(fallback),
+            Self::Pending { fallback, .. } => HeaderResult::plain(fallback.to_string()),
         }
     }
 }
@@ -244,9 +250,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait ToolInvocation: Send + Sync {
     fn start_header(&self) -> HeaderFuture;
     fn start_annotation(&self) -> Option<String> {
-        None
-    }
-    fn card_header(&self) -> Option<String> {
         None
     }
     fn start_output(&self, _ctx: &ToolContext) -> Option<ToolOutput> {

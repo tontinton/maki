@@ -277,8 +277,8 @@ function Runner.run(sess, prepared, card)
   if not capture and result.text == "" then
     return { llm_output = SUMMARY_MISSING_ERROR, is_error = true }
   end
-  -- Also what the card counted, which the reply's body shows under the answer.
-  return { llm_output = capture and maki.json.encode(capture.value) or result.text, format = "markdown" }, result.card
+  return { llm_output = capture and maki.json.encode(capture.value) or result.text, format = "markdown" },
+    Runner.live and result.stats or nil
 end
 
 return Runner
