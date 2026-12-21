@@ -7767,9 +7767,9 @@ local win = maki.ui.open_win(buf, { title = "Greeting", width = "50%", height = 
 Without a UI (`maki -p`, the sdk, ACP), buffers and the text helpers
 still work. The calls that need a screen behave like this:
 
-- `input`, `input_edit`, `input_decorate`, `input_submit`, and `action`
-  on a built-in name return `nil, "no interactive UI attached"`.
-  Plugin actions still run.
+- `input`, `input_edit`, `input_decorate`, `input_submit`, `transcript_positions`,
+  `highlight_transcript`, and `action` on a built-in name return
+  `nil, "no interactive UI attached"`. Plugin actions still run.
 - `open_editor` returns -1.
 - `flash` writes to the log.
 - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
@@ -8893,6 +8893,54 @@ bar, so the call does nothing in headless modes.
 maki.ui.status_segment({ id = "jobs", text = "3 running" })
 maki.ui.status_segment({ id = "jobs", remove = true })
 maki.ui.status_segment(nil) -- remove all of this plugin's
+```
+
+---
+
+### `maki.ui.transcript_positions()` {#maki-ui-transcript_positions}
+
+```lua
+maki.ui.transcript_positions()
+```
+
+Return the last painted transcript headers in order, including streaming text.
+Each has a `role` ("user" or "assistant") and a one-based `line`.
+`maki.fn.winrestview` clamps that line to the scrollable range.
+
+**Returns:** (`table[]|nil`, `string|nil`) Headers, or nil and a UI error.
+
+**Example:**
+
+```lua
+local headers, err = maki.ui.transcript_positions()
+if headers and headers[1] then
+  maki.fn.winrestview({ topline = headers[1].line })
+end
+```
+
+---
+
+### `maki.ui.highlight_transcript()` {#maki-ui-highlight_transcript}
+
+```lua
+maki.ui.highlight_transcript({line}, {duration_ms}, {style})
+```
+
+Highlight a transcript line until timeout or scroll. Lines above the viewport
+highlight the first visible row.
+
+**Parameters:**
+
+- `{line}` (`integer`) One-based transcript line.
+- `{duration_ms}` (`integer`) Highlight duration in milliseconds.
+- `{style}` (`string`) Named theme style, as for UI spans.
+
+**Returns:** (`boolean|nil`, `string|nil`) True when queued, or nil and an error.
+
+**Example:**
+
+```lua
+local ok, err = maki.ui.highlight_transcript(1, 180, "item_selected")
 ```
 
 

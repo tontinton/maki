@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use maki_agent::UiWaker;
 use maki_agent::tools::compact_duration;
@@ -1497,9 +1498,9 @@ lua_table! {
     /// Without a UI (`maki -p`, the sdk, ACP), buffers and the text helpers
     /// still work. The calls that need a screen behave like this:
     ///
-    /// - `input`, `input_edit`, `input_decorate`, `input_submit`, and `action`
-    ///   on a built-in name return `nil, "no interactive UI attached"`.
-    ///   Plugin actions still run.
+    /// - `input`, `input_edit`, `input_decorate`, `input_submit`, `transcript_positions`,
+    ///   `highlight_transcript`, and `action` on a built-in name return
+    ///   `nil, "no interactive UI attached"`. Plugin actions still run.
     /// - `open_editor` returns -1.
     /// - `flash` writes to the log.
     /// - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
@@ -1658,7 +1659,58 @@ lua_table! {
         manual set_mode, manual set_cursor_shape, manual flash, manual action, manual open_editor, manual open_win, manual set_status_hint,
         manual set_window_title, manual input, manual input_rules, manual input_decorate,
         manual input_edit, manual input_submit, manual chat_item, manual status_segment,
+        manual transcript_positions, manual highlight_transcript,
     ]
+}
+
+/// Return the last painted transcript headers in order, including streaming text.
+/// Each has a `role` ("user" or "assistant") and a one-based `line`.
+/// `maki.fn.winrestview` clamps that line to the scrollable range.
+/// @return (table[]|nil, string|nil) Headers, or nil and a UI error.
+/// @example
+/// local headers, err = maki.ui.transcript_positions()
+/// if headers and headers[1] then
+///   maki.fn.winrestview({ topline = headers[1].line })
+/// end
+#[lua_fn]
+async fn transcript_positions(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+) -> LuaResult<Pair<mlua::Value>> {
+    ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| {
+        UiAction::TranscriptPositions { reply_tx }
+    })
+    .await
+}
+
+/// Highlight a transcript line until timeout or scroll. Lines above the viewport
+/// highlight the first visible row.
+/// @param line integer One-based transcript line.
+/// @param duration_ms integer Highlight duration in milliseconds.
+/// @param style string Named theme style, as for UI spans.
+/// @return (boolean|nil, string|nil) True when queued, or nil and an error.
+/// @example
+/// local ok, err = maki.ui.highlight_transcript(1, 180, "item_selected")
+#[lua_fn]
+fn highlight_transcript(
+    _lua: &Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    line: u32,
+    duration_ms: u64,
+    style: String,
+) -> LuaResult<Pair<bool>> {
+    let Some(row) = line.checked_sub(1) else {
+        return Ok(err_pair("line must be positive"));
+    };
+    try_pair!(ui_send(
+        tx.as_ref(),
+        UiAction::HighlightTranscript {
+            row,
+            style,
+            duration: Duration::from_millis(duration_ms),
+        }
+    ));
+    Ok((Some(true), None))
 }
 
 pub(crate) fn create_ui_table(
@@ -1683,6 +1735,8 @@ pub(crate) fn create_ui_table(
         Arc::clone(&plugin),
         reach.clone(),
     )?;
+    transcript_positions__register(&t, lua, ui_action_tx.clone())?;
+    highlight_transcript__register(&t, lua, ui_action_tx.clone())?;
     open_editor__register(&t, lua, ui_action_tx.clone())?;
     input__register(&t, lua, reach.permissions(), ui_action_tx.clone())?;
     input_edit__register(
@@ -3064,6 +3118,30 @@ mod tests {
         assert!(err.contains(expected), "{err}");
     }
 
+    #[tokio::test]
+    async fn transcript_header_round_trips_to_highlight() {
+        let (tx, mut rx) = unbounded_channel();
+        let lua = lua_with_ui(Some(tx));
+        let script = r#"local headers = assert(ui.transcript_positions())
+            assert(ui.highlight_transcript(headers[1].line, 180, "error"))"#;
+        let reply = async {
+            let UiAction::TranscriptPositions { reply_tx } = rx.recv().await.unwrap() else {
+                panic!("expected transcript positions");
+            };
+            reply_tx
+                .send(Ok(serde_json::json!([{ "role": "user", "line": 3 }])))
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(lua.load(script).exec_async(), reply);
+        result.unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), UiAction::HighlightTranscript { row: 2, style, duration }
+            if style == "error" && duration == Duration::from_millis(180))
+        );
+    }
+
+    #[test_case("ui.transcript_positions()" ; "transcript_positions")]
+    #[test_case(r#"ui.highlight_transcript(1, 180, "error")"# ; "highlight_transcript")]
     #[test_case(r#"ui.input_decorate({ ns = "a", marks = {}, version = 0, session_id = "s" })"# ; "input_decorate")]
     #[test_case(r#"ui.input_submit({ version = 0, session_id = "s" })"# ; "input_submit")]
     #[tokio::test]
