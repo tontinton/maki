@@ -735,7 +735,7 @@ impl App {
             permission_prompt: PermissionPrompt::new(),
             permissions_picker: PermissionsPicker::new(),
             plan_form: PlanForm::new(),
-            status_bar: StatusBar::new(flash),
+            status_bar: StatusBar::with_hidden(flash, ui_config.status_bar_hide.clone()),
             status: Status::Idle,
             state,
             exit_request: ExitRequest::None,
