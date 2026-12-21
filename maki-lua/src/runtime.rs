@@ -4798,10 +4798,7 @@ impl LuaRuntime {
         };
         spawn_local(async move {
             let slot = Some(gate.acquire().await);
-            let call = covered(
-                slot,
-                ScopedFuture::new(lua.clone(), handle, func.call_async::<()>(arg)),
-            );
+            let call = covered(slot, ScopedFuture::new(lua.clone(), handle, func.call(arg)));
             if let Err(e) = call.await {
                 tracing::warn!(tool_use_id, error = %e, "live click failed");
             }
@@ -4941,7 +4938,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
                     break;
                 };
                 let _ = data.set("row", row);
-                if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
+                if let Err(e) = scope.scope_future(func.call(LuaValue::Table(data))).await {
                     tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
                     break;
                 }

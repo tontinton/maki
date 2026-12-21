@@ -500,20 +500,22 @@ impl Upstream {
 }
 
 #[derive(Clone, Default, Serialize)]
-struct SessionStats {
-    turns: usize,
-    tool_calls: usize,
-    failed_tool_calls: usize,
+pub(super) struct SessionStats {
+    pub(super) turns: usize,
+    pub(super) tool_calls: usize,
+    pub(super) failed_tool_calls: usize,
 }
 
 impl SessionStats {
+    pub(super) fn tool_done(&mut self, is_error: bool) {
+        self.tool_calls += 1;
+        self.failed_tool_calls += usize::from(is_error);
+    }
+
     fn observe(&mut self, event: &AgentEvent) {
         match event {
             AgentEvent::TurnComplete(_) => self.turns += 1,
-            AgentEvent::ToolDone(done) => {
-                self.tool_calls += 1;
-                self.failed_tool_calls += usize::from(done.is_error);
-            }
+            AgentEvent::ToolDone(done) => self.tool_done(done.is_error),
             _ => {}
         }
     }
@@ -2086,7 +2088,8 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// `view` draws recent steps into a buffer. Use a scratch buffer and pass
 /// it to `ctx:live_buf()` to show it on a tool row. Reuse the buffer across
 /// prompts to keep recent steps. While the prompt runs, clicks expand steps
-/// unless the buffer has its own click handler. The final frame stays until
+/// unless the buffer has its own click handler. Return `false` from that
+/// handler to let the view handle the click. The final frame stays until
 /// you replace it, for example with the tool result's `body`.
 ///
 /// `on_event` observes this prompt's own activity, with or without a view.
@@ -2230,7 +2233,11 @@ async fn prompt(
             tx,
         }),
     );
-    let card = view.map(|view| Card::for_view(&mut session.card, view, owed_paints(&lua)));
+    let card = view.map(|view| {
+        let card = Card::for_view(&mut session.card, view, owed_paints(&lua));
+        card.stats = s.done.borrow().1.clone();
+        card
+    });
     let mut painter = Painter::new(&mut feed, card, on_event);
     let mut host = PromptHost {
         state: &mut *s,

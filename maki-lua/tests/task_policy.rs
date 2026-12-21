@@ -1043,7 +1043,7 @@ const PEEK_ANNOTATION: &str = "1 line";
 /// Mirrors the card's `STATS_MARK`, which leads its stats row.
 const STATS_MARK: &str = "⋯ ";
 /// The stats row a run that ended badly leaves on top of its card.
-const CUT_SHORT_STATS: &str = "⋯ 2 turns · 1 call";
+const CUT_SHORT_STATS: &str = "⋯ 1 turn · 1 call";
 
 /// A subagent tool that draws its own header, so a card showing it cannot be
 /// showing a name the host made up.
