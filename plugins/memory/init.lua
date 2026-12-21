@@ -117,7 +117,7 @@ end
 
 -- A frontmatter block in `content` is honoured but worth teaching around, so the
 -- result says where the tags went instead of leaving that to guesswork.
-local function cmd_write(path, content, tags, dir, ctx)
+local function cmd_write(path, content, tags, force, dir, ctx)
   local file_path, err = helpers.safe_resolve(dir, path)
   if not file_path then
     return nil, err
@@ -142,6 +142,10 @@ local function cmd_write(path, content, tags, dir, ctx)
   -- A replace reports both sizes, because the drop is the only cue the model
   -- gets that the rewrite discarded content.
   local existing = maki.fs.metadata(file_path)
+  local gate_err = helpers.check_replace_gate(existing, force)
+  if gate_err then
+    return nil, gate_err
+  end
   local ok, write_err = maki.fs.write(file_path, full)
   if not ok then
     return nil, "write error: " .. tostring(write_err)
@@ -203,7 +207,7 @@ maki.api.register_tool({
     .. "- Save important context before compaction or to build up project knowledge.\n"
     .. "- Keep entries concise and current. Delete outdated information.\n"
     .. "- Notes are plain files, and `list` and `read` report the dir.\n"
-    .. "- To update a note, use `append` to add to the end without reading it first, or the `edit` tool on `<dir>/<name>` for targeted changes. `write` replaces the whole note and discards everything not in `content`, so reserve it for new notes and deliberate rewrites.",
+    .. "- To update a note, use `append` to add to the end without reading it first, or the `edit` tool on `<dir>/<name>` for targeted changes. `write` replaces the whole note and discards everything not in `content`; an existing note needs `force = true` to be replaced, so reserve it for new notes and deliberate rewrites.",
 
   schema = {
     type = "object",
@@ -211,11 +215,11 @@ maki.api.register_tool({
       command = {
         type = "string",
         enum = { "list", "read", "write", "append", "delete" },
-        hint = "memory has no search. Use list or read with tags to find an entry. To update it, use `append` or the `edit` tool on its file. `write` replaces the whole body.",
+        hint = "memory has no search. Use list or read with tags to find an entry. To update it, use `append` or the `edit` tool on its file. `write` replaces the whole body and needs `force = true` on an existing memory.",
         description = "- `list`: tag-grouped index, no bodies; optional `tags`.\n"
           .. "- `read`: one body by `path`, or collated bodies by `tags`.\n"
-          .. "- `write`: create `path` with `content`, or replace its whole body and discard what was there. Optional `tags`.\n"
-          .. "- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.\n"
+          .. "- `write`: create `path` with `content`, or replace its whole body and discard what was there. An existing note needs `force = true` to be replaced. Optional `tags`.\n"
+          .. "- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write` using `force = true`.\n"
           .. "- `delete`: `path`.",
         required = true,
       },
@@ -231,6 +235,10 @@ maki.api.register_tool({
         type = "array",
         items = { type = "string" },
         description = "snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem).",
+      },
+      force = {
+        type = "boolean",
+        description = "Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites.",
       },
     },
   },
@@ -274,7 +282,7 @@ maki.api.register_tool({
         result, err = cmd_read(input.path, dir, ctx)
       end
     elseif cmd == "write" then
-      result, err = cmd_write(input.path, input.content, input.tags, dir, ctx)
+      result, err = cmd_write(input.path, input.content, input.tags, input.force, dir, ctx)
     elseif cmd == "append" then
       result, err = cmd_append(input.path, input.content, input.tags, dir, ctx)
     elseif cmd == "delete" then
