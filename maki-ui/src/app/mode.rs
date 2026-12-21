@@ -217,8 +217,8 @@ impl App {
     /// main chat.
     pub(super) fn separator_style(&self) -> Style {
         let current = theme::current();
-        if current.separator != Style::default() || theme::is_style_overridden("separator") {
-            return current.separator;
+        if let Some(separator) = current.separator {
+            return separator;
         }
         if self.active_chat_working() {
             current.input_border
