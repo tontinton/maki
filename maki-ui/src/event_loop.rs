@@ -3585,8 +3585,8 @@ fn a_set_theme_style_action_paints_the_theme_and_answers() {
     );
     assert_eq!(reply_rx.blocking_recv(), Ok(Ok(())));
     assert_eq!(
-        crate::theme::current().separator.fg,
-        Some(ratatui::style::Color::Rgb(1, 2, 3))
+        crate::theme::current().separator.map(|s| s.fg),
+        Some(Some(ratatui::style::Color::Rgb(1, 2, 3)))
     );
 
     let (reply_tx, reply_rx) = oneshot::channel();
