@@ -273,6 +273,7 @@ Load a skill that provides instructions and workflows for specific tasks.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `name` | string | yes | Name of the skill to load |
+| `source` | string | no | Optional expected source; fail if it changed |
 
 ## Web
 

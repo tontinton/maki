@@ -48,8 +48,7 @@ local function scan_skill_dir(dir, skills)
   end
 end
 
-local function find_project_ancestors()
-  local cwd = maki.uv.cwd()
+local function find_project_ancestors(cwd)
   if not cwd then
     return {}
   end
@@ -98,7 +97,11 @@ local function resolve_builtin_content()
   return content .. "\n---\n\n" .. reference.content
 end
 
-local function discover_skills()
+local catalogue = maki.api.declare_slot("skill.catalogue", function(skills)
+  return skills
+end)
+
+local function discover_skills(cwd, request)
   local skills = {}
 
   if builtin and opts.plugin_dev then
@@ -123,13 +126,13 @@ local function discover_skills()
     end
   end
 
-  for _, ancestor in ipairs(find_project_ancestors()) do
+  for _, ancestor in ipairs(find_project_ancestors(cwd)) do
     for _, rel in ipairs(PROJECT_SKILL_DIRS) do
       scan_skill_dir(maki.fs.joinpath(ancestor, rel), skills)
     end
   end
 
-  return skills
+  return catalogue(skills, cwd, request)
 end
 
 local function view_opts(ctx)
@@ -158,20 +161,37 @@ local function skill_view(output, ctx)
   return { body = buf, header = header }
 end
 
-local boot_skills = discover_skills()
-local description = "Load a skill that provides instructions and workflows for specific tasks."
-  .. build_skill_list(boot_skills)
+local intro = "Load a skill that provides instructions and workflows for specific tasks."
+local description = intro .. build_skill_list(discover_skills(maki.uv.cwd()))
+
+maki.api.create_autocmd("SkillCatalogue", {
+  callback = function(ev)
+    local request = ev.data
+    local cwd = type(request) == "table" and request.cwd
+    if type(cwd) ~= "string" or cwd:sub(1, 1) ~= "/" then
+      return
+    end
+    local skills = discover_skills(cwd, request)
+    if cwd == maki.uv.cwd() then
+      description = intro .. build_skill_list(skills)
+    end
+  end,
+})
 
 maki.api.register_tool({
   name = "skill",
   kind = "read",
-  description = description,
   permission = "fs_read",
+  description = description,
+  describe = function()
+    return description
+  end,
 
   schema = {
     type = "object",
     properties = {
       name = { type = "string", description = "Name of the skill to load", required = true },
+      source = { type = "string", description = "Optional expected source; fail if it changed" },
     },
   },
 
@@ -188,14 +208,23 @@ maki.api.register_tool({
       return { llm_output = "error: name is required", is_error = true }
     end
 
-    local skills = discover_skills()
+    local sid = ctx:session_id()
+    local session = sid and maki.session.read({ session = sid })
+    local skills = discover_skills(session and session.cwd or maki.uv.cwd())
     local skill = skills[input.name]
     if not skill then
       local available = build_skill_list(skills)
       return { llm_output = NOT_FOUND .. input.name .. available, is_error = true }
     end
+    if input.source and skill.location ~= input.source then
+      return { llm_output = "skill source changed; check /skills list", is_error = true }
+    end
     if skill.resolve then
-      skill.content = skill.resolve()
+      local content, err = skill.resolve(ctx)
+      if not content then
+        return { llm_output = err or "skill unavailable", is_error = true }
+      end
+      skill.content = content
     end
 
     local llm_output = format_output(skill.location, skill.content)

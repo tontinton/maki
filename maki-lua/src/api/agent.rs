@@ -59,8 +59,12 @@ use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind};
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
-use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui};
+use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui, is_user_action};
 
+const COMMAND_SKILL: &str = "skill";
+const COMMAND_TOOL_ERR: &str =
+    "session tool calls require a directly invoked command in that session";
+const COMMAND_GRANTS_ERR: &str = "session tool calls require every plugin permission";
 const INTERRUPT_OPT: &str = "interrupt";
 const ON_EVENT_OPT: &str = "on_event";
 const DEFAULT_SESSION_AUDIENCE: ToolAudience = ToolAudience::GENERAL_SUB;
@@ -983,7 +987,7 @@ async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<P
 /// Live events (streaming output, annotations, cumulative usage) are delivered
 /// through optional callbacks while the tool runs.
 ///
-/// @param ctx LuaCtx Agent context.
+/// @param ctx LuaCtx|table Agent context, or a direct command's session for the bundled skill.
 /// @param name string Tool name, e.g. `"bash"`, `"read"`.
 /// @param input table|any Tool input (JSON-serializable). Must match the tool's `input_schema`.
 /// @param opts table? Optional fields:
@@ -1022,12 +1026,60 @@ async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<P
 #[lua_fn]
 async fn call_tool(
     lua: Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
+    #[ctx] perms: PluginPermissions,
+    ctx: LuaEither<UserDataRef<LuaCtx>, Table>,
     name: String,
     input: LuaValue,
     opts: Option<Table>,
 ) -> LuaResult<(Option<String>, Option<String>, Option<&'static str>)> {
-    let done = match dispatch_child(&lua, ctx, &name, &input, opts).await? {
+    let agent = match ctx {
+        LuaEither::Left(ctx) => match dispatch_ctx(&ctx, "call_tool") {
+            Ok(agent) => agent.clone(),
+            Err(e) => return Ok((None, Some(e), None)),
+        },
+        LuaEither::Right(command) => {
+            if perms.now(&lua).lacking().next().is_some() || perms.net_hosts().is_some() {
+                return Ok((None, Some(COMMAND_GRANTS_ERR.into()), None));
+            }
+            let Ok(session_id) = required_session(Some(&command))? else {
+                return Ok((None, Some(COMMAND_TOOL_ERR.into()), None));
+            };
+            let current = crate::api::session::focused_session(&lua, host_ui(&lua).as_ref())
+                .await
+                .ok()
+                .and_then(|id| id.parse::<MakiId>().ok());
+            if name != COMMAND_SKILL || !is_user_action(&lua) || current != Some(session_id) {
+                return Ok((None, Some(COMMAND_TOOL_ERR.into()), None));
+            }
+            let Some((_, cancel)) = active_task_cancel(&lua) else {
+                return Ok((None, Some(COMMAND_TOOL_ERR.into()), None));
+            };
+            let (id, agent) = match seed_ctx(&command, cancel)? {
+                Ok(seed) => seed,
+                Err(err) => return Ok((None, Some(err), None)),
+            };
+            if AgentSeed::background_write_block(id).is_some() {
+                return Ok((
+                    None,
+                    Some("manual skill loading requires build mode".into()),
+                    None,
+                ));
+            }
+            let filter = config_filter(ToolFilter::All, &agent, &agent.model);
+            if !filter.matches(&name)
+                || agent.registry.get(&name).is_none_or(|entry| {
+                    entry.source.plugin.as_ref() != COMMAND_SKILL
+                        || !entry.tool.audience().contains(agent.audience)
+                })
+            {
+                return Ok((None, Some("bundled skill is unavailable".into()), None));
+            }
+            let mut ctx = agent.to_tool_context();
+            ctx.tool_filter = Arc::new(filter);
+            AgentContext::from(&ctx)
+        }
+    };
+    let done = match dispatch_child(&lua, &agent, &name, &input, opts).await? {
         Ok(done) => done,
         Err(e) => return Ok((None, Some(e), None)),
     };
@@ -1043,16 +1095,12 @@ async fn call_tool(
 
 async fn dispatch_child(
     lua: &Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
+    agent: &AgentContext,
     name: &str,
     input: &LuaValue,
     opts: Option<Table>,
 ) -> LuaResult<Result<ToolDoneEvent, String>> {
     let input_json = lua_to_json(lua, input)?;
-    let agent = match dispatch_ctx(&ctx, "call_tool") {
-        Ok(agent) => agent,
-        Err(e) => return Ok(Err(e.to_string())),
-    };
     let mut tctx = agent.to_tool_context();
     tctx.output_mode = ToolOutputMode::Full;
     // Open even without callbacks: when a plugin answers the child's
@@ -1062,6 +1110,17 @@ async fn dispatch_child(
     let (mut on_buf, mut on_ann, mut on_usage, mut on_movable, mut on_task) =
         (None, None, None, None, None);
     if let Some(o) = opts {
+        if let Some(url) = o.opt::<String>("expected_mcp_url")? {
+            let server = name.split_once("__").map(|(server, _)| server);
+            let matches = tctx.mcp.as_ref().is_some_and(|mcp| {
+                mcp.reader().load().infos.iter().any(|info| {
+                    Some(info.name.as_str()) == server && info.url.as_ref() == Some(&url)
+                })
+            });
+            if !matches || tctx.registry.get(name).is_some() {
+                return Ok(Err("MCP endpoint does not match the expected source".into()));
+            }
+        }
         if let Some(mode) = o.opt::<String>("output_mode")? {
             let Some(mode) = ToolOutputMode::parse(&mode) else {
                 return Ok(Err(OUTPUT_MODE_ERR.into()));
@@ -1086,7 +1145,6 @@ async fn dispatch_child(
         on_movable,
         on_task,
     };
-    drop(ctx);
     if let Err(e) = tctx.deadline.check() {
         return Ok(Err(e.to_string()));
     }
@@ -1690,7 +1748,7 @@ lua_table! {
     /// })
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
-        resolve_model, system_prompt, tools, callable_tools, call_tool,
+        resolve_model, system_prompt, tools, callable_tools, call_tool(perms),
         session(plugin, perms), list,
     ]
 }
@@ -3165,6 +3223,52 @@ mod tests {
         assert!(raised.contains("boom"), "got: {raised}");
         let wrong = call("function() return 42 end", input).unwrap_err();
         assert!(wrong.contains("expected string"), "got: {wrong}");
+    }
+
+    #[tokio::test]
+    async fn pinned_mcp_call_rejects_unverified_endpoint() {
+        let lua = Lua::new();
+        let opts = lua.create_table().unwrap();
+        opts.set("expected_mcp_url", "https://example.org/mcp")
+            .unwrap();
+        let ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let result = dispatch_child(
+            &lua,
+            &AgentContext::from(&ctx),
+            "hub__get_skill",
+            &LuaValue::Nil,
+            Some(opts),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(e) if e.contains("MCP endpoint")));
+    }
+
+    #[tokio::test]
+    async fn command_tool_needs_direct_action_grants_and_matching_session() {
+        let lua = Lua::new();
+        let sid = MakiId::generate();
+        lua.globals().set("sid", sid.to_string()).unwrap();
+        lua.globals().set("tool", COMMAND_SKILL).unwrap();
+        let run = |perms, depth, id: MakiId| {
+            let provider = Box::new(move |_: Option<&str>| Ok(json!({ "id": id.to_string() })));
+            lua.set_app_data(crate::api::session::SessionSnapshotSlot(provider));
+            let agent = create_agent_table(&lua, Arc::from(PLUGIN), perms).unwrap();
+            lua.globals().set("agent", agent).unwrap();
+            let call = lua
+                .load("return select(2, agent.call_tool({ session = sid }, tool, {}))")
+                .eval_async::<String>();
+            crate::runtime::run_command_scoped(&lua, depth, call)
+        };
+        let trusted = PluginPermissions::trusted;
+        let denied = run(PluginPermissions::denied(), 0, sid).await.unwrap();
+        assert_eq!(denied, COMMAND_GRANTS_ERR);
+        assert_eq!(run(trusted(), 1, sid).await.unwrap(), COMMAND_TOOL_ERR);
+        let wrong = run(trusted(), 0, MakiId::generate()).await.unwrap();
+        assert_eq!(wrong, COMMAND_TOOL_ERR);
+        assert_eq!(run(trusted(), 0, sid).await.unwrap(), not_live(sid));
+        lua.globals().set("tool", "bash").unwrap();
+        assert_eq!(run(trusted(), 0, sid).await.unwrap(), COMMAND_TOOL_ERR);
     }
 
     #[tokio::test]
