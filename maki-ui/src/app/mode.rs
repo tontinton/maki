@@ -237,6 +237,11 @@ mod separator_tests {
     use std::sync::MutexGuard;
 
     const SEP_PLUGIN: &str = "separator_tests";
+    const SEP_SESSION: &str = "11111111-1111-1111-1111-111111111111";
+
+    fn sep_session() -> maki_storage::id::MakiId {
+        SEP_SESSION.parse().unwrap()
+    }
     const SEP_NAMED_STYLE: &str = "error";
 
     /// The theme and its overrides are crate-global, so these tests take the
@@ -254,6 +259,7 @@ mod separator_tests {
 
     fn override_separator() {
         theme::set_style_override(
+            sep_session(),
             SEP_PLUGIN,
             "separator",
             Some(SpanStyle::Named(SEP_NAMED_STYLE.into())),
@@ -300,6 +306,7 @@ mod separator_tests {
 
         let (_lock, app) = locked_clean_theme();
         theme::set_style_override(
+            sep_session(),
             SEP_PLUGIN,
             "mode_build",
             Some(SpanStyle::Inline(InlineStyle {
@@ -331,6 +338,7 @@ mod separator_tests {
 
         let (_lock, mut app) = locked_clean_theme();
         theme::set_style_override(
+            sep_session(),
             SEP_PLUGIN,
             "separator",
             Some(SpanStyle::Inline(InlineStyle {

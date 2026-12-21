@@ -793,6 +793,9 @@ pub enum UiAction {
     /// clears it with `None` or unloads. `reply_tx` answers the refusal a
     /// bad name or style is, so the Lua caller sees it as `(nil, err)`.
     SetThemeStyle {
+        /// The session whose theme the paint belongs to. `None` means the
+        /// focused tab; the loop resolves and validates it.
+        session: Option<MakiId>,
         plugin: Arc<str>,
         name: String,
         style: Option<SpanStyle>,
