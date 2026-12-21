@@ -3,10 +3,13 @@
 //! speaks for.
 
 use std::collections::HashMap;
+use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, Permissions};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,31 +22,37 @@ use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
     Command, CommandAck, CommandKey, EventStream, ExcludedTools, HostInfo, ListFilter, LiveState,
     LogEpoch, LoginSite, McpServerConfig, Mode, NameValue, OpenSession, PermissionAnswer, Policy,
-    PromptInput, QuestionMode, QueueItem, QueueItemId, QueuedWork, RejectCode, Seq, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest,
-    Subscriber, Subscription, SubscriptionId, TrustAnswer, UiSupport,
+    PromptInput, QuestionMode, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, Seq,
+    Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionView,
+    StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId, TrustAnswer,
+    UiSupport,
 };
 use maki_providers::Role;
-use maki_server::HostSettings;
 use maki_server::services::models::ModelCatalog;
 use maki_server::testing::{self, ScriptedProvider, Turn, guarded_call};
+use maki_server::{ENDED_LOG_BYTES, HostSettings};
 use maki_storage::StateDir;
 use maki_storage::trusted_folders::CanonicalFolder;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use test_case::test_case;
 use tokio::io::{copy_bidirectional, duplex, empty, split};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::watch;
+use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Supervisor, VERSION, WORKER_ARGS, bridge, run, socket, worker_command};
+use super::{
+    SHELL_VAR, Supervisor, VERSION, WORKER_ARGS, base_env, bridge, launch_env, rebind_grace, run,
+    socket, worker_command,
+};
 use crate::connection::{ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, PARAMS, lock};
 use crate::front::INITIALIZE;
 use crate::native::{
-    self, DETACH, END, EVENT, Event, INFO, OPEN, SEND, SUBSCRIBE, SendParams, Subscribe,
-    Subscribed, Tagged, rpc_error,
+    self, DETACH, DROP, END, EVENT, Event, INFO, LIST, Listed, OPEN, SEND, SUBSCRIBE, SendParams,
+    Subscribe, Subscribed, Tagged, rpc_error,
 };
 use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
 use crate::router::{ChildIo, RELAYED_ENV, RELAYED_VALUE, Spawner};
@@ -106,7 +115,52 @@ const RESENT: &str = "an item the old worker kept was sent to the next one";
 const RAN_FIRST: &str = "a run took the item first";
 const NOT_WAITED: &str = "the restart read the queue before a send in flight was acked";
 const NOT_CARRIED: &str = "the held prompt did not reach the next worker under its key";
-const NOT_BUSY: &str = "held work did not keep the daemon busy";
+const RAN_UNWATCHED: &str = "held work went to the next worker with no client watching";
+const STILL_HELD: &str = "held work nobody watches kept the daemon busy";
+const NOT_LOGIN_ENV: &str = "the daemon's env is not the login env over the base env";
+const NOT_BASE_ENV: &str = "a daemon without a login env did not start on the base env alone";
+const PROFILE_VAR: &str = "AWS_PROFILE";
+const KEY_VAR: &str = "ANTHROPIC_API_KEY";
+const HOME_VAR: &str = "HOME";
+const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
+const PATH_VAR: &str = "PATH";
+const LOGIN_KEY: &str = "login-key";
+const LOGIN_HOME: &str = "/login-home";
+const CLIENT_HOME: &str = "/client-home";
+const CLIENT_RUNTIME_DIR: &str = "/run/user/client";
+const SHELL_FILE: &str = "shell";
+const SCRIPT_MODE: u32 = 0o755;
+const FAILING_SHELL: &str = "#!/bin/sh\nprintf 'ANTHROPIC_API_KEY=login-key\\0'\nexit 1\n";
+const HANGING_SHELL: &str = "#!/bin/sh\nwhile :; do :; done\n";
+/// A profile that execs another shell, which reads its commands from the
+/// null stdin and prints nothing.
+const EXECD_SHELL: &str = "#!/bin/sh\nexec /bin/sh\n";
+/// The markers come without an env between them.
+const ENVLESS_SHELL: &str = "#!/bin/sh\nPATH=/nowhere\neval \"$3\"\n";
+const NOISE: &str = "noise";
+const NOISE_IN_ENV: &str = "what the profile printed reached the env";
+const FIFO: &str = "fifo";
+const MKFIFO: &str = "mkfifo";
+const NO_FIFO: &str = "cannot make a fifo";
+/// Longer than the login shell's limit, so waiting on the job shows.
+const JOB_SECONDS: u64 = 60;
+const JOB_WAITED_ON: &str = "the login env waited for a job the profile left running";
+const JOB_LEFT: &str = "a job the profile left running outlived the login shell";
+/// Real time, for a test on an unpaused clock.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+/// Over the drain's poll, and under any grace.
+const MARGIN: Duration = Duration::from_secs(5);
+const STOPPED_EARLY: &str = "the daemon gave up on an ask while its client could come back";
+const NOT_AS_EXPECTED: &str = "the daemon without a socket did not wait for running work alone";
+const NOT_ENDED: &str = "the session ends";
+const END_UNREAD: &str = "a client cut off from the end did not read it";
+const NOT_AWAITED: &str = "the daemon did not wait for a client that may come back for the end";
+const AWAITED: &str = "the daemon waited for a client that has nothing to come back for";
+const STILL_LIVE: &str = "the session resumed under the ended one's id was forgotten";
+const LET_GO_EARLY: &str = "the worker was let go while a client could come back for the end";
+const NOT_LET_GO: &str = "the worker is not let go exactly when its session ended unheard";
+const NOT_QUIET: &str = "the worker was asked for more than its live sessions";
+const OLD_TRUST: &str = "a prompt reached a worker whose trust the store no longer agrees with";
 const NOT_HUNG_UP: &str = "the let go worker's input did not end";
 const REVIVED_TWICE: &str = "the session was opened again in the worker that revives it";
 const GUARDED_CALL: &str = "toolu_guarded";
@@ -161,7 +215,13 @@ impl Workers {
         let storage = self.storage.clone();
         let host = Arc::new(match self.ask_trust {
             true => testing::asking_trust_host(model, storage, folder),
-            false => testing::local_host(model, storage, HostSettings::default()),
+            false => {
+                let settings = HostSettings {
+                    ended_log_bytes: ENDED_LOG_BYTES,
+                    ..HostSettings::default()
+                };
+                testing::local_host(model, storage, settings)
+            }
         });
         let service = Service {
             host,
@@ -354,6 +414,16 @@ fn new_session(cwd: &Path) -> OpenSession {
     }
 }
 
+fn resume_session(session: &SessionId) -> OpenSession {
+    OpenSession::Resume {
+        id: session.clone(),
+        cwd: None,
+        policy: policy(),
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    }
+}
+
 fn subscribe_request(session: &SessionId) -> SubscribeRequest {
     SubscribeRequest {
         session: session.clone(),
@@ -431,14 +501,18 @@ async fn serve_open_as(
     let (folder, mut worker) = workers.recv().await.expect(NO_WORKER);
     greet_as(&mut worker, this_build(trusted)).await;
     let open = expect(&mut worker, OPEN).await;
+    answer_open(&mut worker, &open, session, &folder).await;
+    (folder, worker, open[PARAMS].clone())
+}
+
+async fn answer_open(worker: &mut RawPeer, asked: &Value, session: &SessionId, folder: &Path) {
     let info = SessionInfo {
         id: session.clone(),
-        cwd: folder.clone(),
+        cwd: folder.to_path_buf(),
         history_cwd: None,
         host: HostInfo::default(),
     };
-    worker.answer(&open, to_value(info)).await;
-    (folder, worker, open[PARAMS].clone())
+    worker.answer(asked, to_value(info)).await;
 }
 
 fn to_value(value: impl Serialize) -> Value {
@@ -552,12 +626,10 @@ fn queued_prompt() -> QueueItem {
 }
 
 /// A session of a gated folder nobody answered for, open on a worker that
-/// started untrusted, with a client subscribed to it. The store then
-/// trusts the folder, so the next trust answer lets the worker go.
-async fn trusted_since_open(
+/// started untrusted, with a client subscribed to it.
+async fn opened_untrusted(
     supervisor: &Supervisor,
     workers: &mut UnboundedReceiver<(PathBuf, RawPeer)>,
-    state: &TempDir,
     folder: &Path,
 ) -> (RawPeer, Subscription) {
     gate(folder);
@@ -573,9 +645,14 @@ async fn trusted_since_open(
         serve_subscribe(&mut worker, CLIENT_SUB, Vec::new()),
     )
     .await;
+    (worker, subscribed.expect(SUBSCRIBE_FAILED))
+}
+
+/// The store trusts `folder` from now on, as a yes records, so the next
+/// trust answer finds the worker's trust moved and lets it go.
+fn trust_folder(state: &TempDir, folder: &Path) {
     let canonical = CanonicalFolder::resolve(folder).unwrap();
     project::grant(&storage(state), &TrustQuestion::for_folder(&canonical)).unwrap();
-    (worker, subscribed.expect(SUBSCRIBE_FAILED))
 }
 
 /// Answers the client's yes, then serves the restart it starts.
@@ -611,29 +688,16 @@ async fn serve_taking(worker: &mut RawPeer, queue: Vec<QueueItem>, give: bool) {
     assert!(worker.ended().await, "{NOT_HUNG_UP}");
 }
 
-/// The next worker's resume of [`SESSION`] and the daemon's own
-/// subscription, by which it must send [`PROMPT`] again under [`KEY`].
-async fn serve_carry(workers: &mut UnboundedReceiver<(PathBuf, RawPeer)>) -> RawPeer {
-    let session = SessionId(SESSION.into());
-    let (_, mut worker, _) = serve_open_as(workers, &session, Some(true)).await;
-    let stream = serve_subscribe(&mut worker, CARRIER_SUB, Vec::new()).await;
-    let (asked, sent) = take_send(&mut worker).await;
-    assert_eq!(sent.key, CommandKey(KEY.into()), "{NOT_CARRIED}");
-    assert_eq!(sent.command, prompt(), "{NOT_CARRIED}");
-    worker.answer(&asked, to_value(queued(KEY))).await;
-    serve_detach(&mut worker, stream).await;
-    worker
-}
-
-/// [`trusted_since_open`] with [`PROMPT`] queued under [`KEY`], then a yes
-/// whose restart takes it, so the daemon holds it for the next worker.
+/// [`opened_untrusted`] with [`PROMPT`] queued under [`KEY`], then a yes
+/// whose restart takes it while the client watches, so the daemon holds it
+/// for the next worker. The client leaves after.
 async fn held_by_restart(
     supervisor: &Supervisor,
     workers: &mut UnboundedReceiver<(PathBuf, RawPeer)>,
     state: &TempDir,
     folder: &Path,
 ) {
-    let (mut old, client) = trusted_since_open(supervisor, workers, state, folder).await;
+    let (mut old, client) = opened_untrusted(supervisor, workers, folder).await;
     let queueing = async {
         let (asked, _) = take_send(&mut old).await;
         old.answer(&asked, to_value(queued(KEY))).await;
@@ -641,6 +705,7 @@ async fn held_by_restart(
     let sending = supervisor.send(&client.id, CommandKey(KEY.into()), prompt());
     let (prompted, ()) = join(sending, queueing).await;
     prompted.expect(NOT_QUEUED);
+    trust_folder(state, folder);
     let answer = supervisor.send(
         &client.id,
         CommandKey(ANSWER_KEY.into()),
@@ -665,13 +730,7 @@ async fn serve_carry_and_client(
         timeout(QUIET, worker.recv()).await.is_err(),
         "{REVIVED_TWICE}"
     );
-    let info = SessionInfo {
-        id: session.clone(),
-        cwd: folder,
-        history_cwd: None,
-        host: HostInfo::default(),
-    };
-    worker.answer(&open, to_value(info)).await;
+    answer_open(&mut worker, &open, session, &folder).await;
     let (mut carrier, mut sent) = (None, Vec::new());
     while let Ok(asked) = timeout(QUIET, worker.recv()).await {
         match asked[METHOD].as_str() {
@@ -956,6 +1015,136 @@ fn a_worker_runs_a_fixed_command_with_the_daemon_env() {
     assert_eq!(command.get_current_dir(), Some(folder));
 }
 
+/// A client's env: a var of its own, and what the base env takes.
+fn client_env(shell: Option<&Path>) -> Vec<(OsString, OsString)> {
+    let mut vars: Vec<(OsString, OsString)> = [
+        (PROFILE_VAR, CLIENT_SECRET),
+        (HOME_VAR, CLIENT_HOME),
+        (RUNTIME_DIR_VAR, CLIENT_RUNTIME_DIR),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.into(), value.into()))
+    .collect();
+    vars.extend(env::var_os(PATH_VAR).map(|path| (PATH_VAR.into(), path)));
+    vars.extend(shell.map(|shell| (SHELL_VAR.into(), shell.into())));
+    vars
+}
+
+fn fake_shell(dir: &TempDir, script: &str) -> PathBuf {
+    let shell = dir.path().join(SHELL_FILE);
+    fs::write(&shell, script).unwrap();
+    fs::set_permissions(&shell, Permissions::from_mode(SCRIPT_MODE)).unwrap();
+    shell
+}
+
+/// A daemon maki starts runs on the user's login env, so a key exported in
+/// a shell profile reaches every worker. The login shell runs on the base
+/// env alone, so a client's own vars stay out, and the base env fills in
+/// what the login env lacks.
+#[test_case(PROFILE_VAR, None ; "client_profile_stays_out")]
+#[test_case(KEY_VAR, Some(LOGIN_KEY) ; "profile_key_passes")]
+#[test_case(HOME_VAR, Some(LOGIN_HOME) ; "login_value_wins")]
+#[test_case(RUNTIME_DIR_VAR, Some(CLIENT_RUNTIME_DIR) ; "base_var_the_login_lacks_is_kept")]
+#[tokio::test]
+async fn a_daemon_runs_on_the_login_env_over_the_base_env(name: &str, expected: Option<&str>) {
+    let dir = TempDir::new().unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         export {KEY_VAR}={LOGIN_KEY} {HOME_VAR}={LOGIN_HOME}\n\
+         unset {RUNTIME_DIR_VAR}\n\
+         eval \"$3\"\n"
+    );
+    let shell = fake_shell(&dir, &script);
+
+    let started = launch_env(&base_env(client_env(Some(&shell)))).await;
+
+    let value = started
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_os_str());
+    assert_eq!(value, expected.map(OsStr::new), "{NOT_LOGIN_ENV}");
+}
+
+/// A profile that greets the user, or prints what looks like variables,
+/// changes none.
+#[tokio::test]
+async fn a_noisy_profile_never_reaches_the_env() {
+    let dir = TempDir::new().unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         export {KEY_VAR}={LOGIN_KEY}\n\
+         printf '{NOISE}\\n{KEY_VAR}={NOISE}\\0{PROFILE_VAR}={NOISE}'\n\
+         eval \"$3\"\n\
+         printf '{PROFILE_VAR}={NOISE}\\0'\n"
+    );
+    let shell = fake_shell(&dir, &script);
+
+    let started = launch_env(&base_env(client_env(Some(&shell)))).await;
+
+    let key = (OsString::from(KEY_VAR), OsString::from(LOGIN_KEY));
+    assert!(started.contains(&key), "{NOT_LOGIN_ENV}");
+    let noisy = started.iter().any(|(name, value)| {
+        [name, value]
+            .iter()
+            .any(|text| text.to_string_lossy().contains(NOISE))
+    });
+    assert!(!noisy, "{NOISE_IN_ENV}: {started:?}");
+}
+
+/// The job holds the shell's output, and a fifo that reads to its end only
+/// once the job is gone.
+#[tokio::test]
+async fn a_job_the_profile_left_running_is_not_waited_on_and_is_killed() {
+    let dir = TempDir::new().unwrap();
+    let fifo = dir.path().join(FIFO);
+    let made = process::Command::new(MKFIFO).arg(&fifo).status().unwrap();
+    assert!(made.success(), "{NO_FIFO}");
+    let script = format!(
+        "#!/bin/sh\n\
+         export {KEY_VAR}={LOGIN_KEY}\n\
+         exec 3>'{}'\n\
+         sleep {JOB_SECONDS} &\n\
+         eval \"$3\"\n",
+        fifo.display()
+    );
+    let shell = fake_shell(&dir, &script);
+    let job_gone = spawn_blocking(move || fs::read(fifo));
+
+    let base = base_env(client_env(Some(&shell)));
+    let started = timeout(HANG_GUARD, launch_env(&base))
+        .await
+        .expect(JOB_WAITED_ON);
+
+    let key = (OsString::from(KEY_VAR), OsString::from(LOGIN_KEY));
+    assert!(started.contains(&key), "{JOB_WAITED_ON}");
+    let gone = timeout(HANG_GUARD, job_gone).await.expect(JOB_LEFT);
+    gone.unwrap().unwrap();
+}
+
+/// Nothing a failed shell printed reaches the daemon.
+#[test_case(Some(FAILING_SHELL) ; "failing_shell")]
+#[test_case(Some(EXECD_SHELL) ; "another_shell_execd")]
+#[test_case(Some(ENVLESS_SHELL) ; "no_env_between_the_markers")]
+#[test_case(None ; "shell_unset")]
+#[tokio::test]
+async fn without_a_login_env_a_daemon_runs_on_the_base_env(script: Option<&str>) {
+    let dir = TempDir::new().unwrap();
+    let shell = script.map(|script| fake_shell(&dir, script));
+    let base = base_env(client_env(shell.as_deref()));
+
+    assert_eq!(launch_env(&base).await, base, "{NOT_BASE_ENV}");
+}
+
+/// The paused clock runs the timeout out as soon as the shell keeps the
+/// test waiting.
+#[tokio::test(start_paused = true)]
+async fn a_login_shell_that_hangs_leaves_the_base_env() {
+    let dir = TempDir::new().unwrap();
+    let base = base_env(client_env(Some(&fake_shell(&dir, HANGING_SHELL))));
+
+    assert_eq!(launch_env(&base).await, base, "{NOT_BASE_ENV}");
+}
+
 /// A worker of an older build may read the wire otherwise, so it serves
 /// nothing until the daemon is restarted on one version.
 #[tokio::test]
@@ -1067,8 +1256,8 @@ async fn replied(events: &mut EventStream) -> SessionView {
 
 /// The worker holds a prompt sent while the trust ask waits, even past a
 /// yes that moves the folder's trust, and the daemon hands it to the
-/// trusted worker that replaces it, which runs it once. The daemon sends
-/// it there itself, so whether a client is back first does not matter.
+/// trusted worker that replaces it, which runs it once. Its client comes
+/// back, so it runs there whichever of the daemon and the client sends it.
 #[tokio::test]
 async fn a_prompt_held_for_the_trust_ask_runs_once_in_the_trusted_worker() {
     let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -1124,8 +1313,8 @@ async fn an_item_the_old_worker_kept_is_not_sent_again() {
     let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let (spawner, mut workers) = scripted_workers();
     let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
-    let (mut old, client) =
-        trusted_since_open(&supervisor, &mut workers, &state, folder.path()).await;
+    let (mut old, client) = opened_untrusted(&supervisor, &mut workers, folder.path()).await;
+    trust_folder(&state, folder.path());
     let answer = supervisor.send(
         &client.id,
         CommandKey(ANSWER_KEY.into()),
@@ -1170,10 +1359,10 @@ async fn a_prompt_in_flight_as_the_worker_is_let_go_moves_with_it() {
     let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let (spawner, mut workers) = scripted_workers();
     let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
-    let (mut old, client) =
-        trusted_since_open(&supervisor, &mut workers, &state, folder.path()).await;
+    let (mut old, client) = opened_untrusted(&supervisor, &mut workers, folder.path()).await;
     let restart = async {
         let (prompted, _) = take_send(&mut old).await;
+        trust_folder(&state, folder.path());
         let answer = supervisor.send(
             &client.id,
             CommandKey(ANSWER_KEY.into()),
@@ -1195,23 +1384,53 @@ async fn a_prompt_in_flight_as_the_worker_is_let_go_moves_with_it() {
     let (prompted, ()) = join(sending, restart).await;
     assert_eq!(prompted, Ok(queued(KEY)), "{NOT_QUEUED}");
     drop(old);
+    let session = SessionId(SESSION.into());
 
-    serve_carry(&mut workers).await;
+    let (subscribed, sent) = join(
+        supervisor.subscribe(subscribe_request(&session)),
+        serve_carry_and_client(&mut workers, &session),
+    )
+    .await;
+
+    subscribed.expect(SUBSCRIBE_FAILED);
+    assert_eq!(sent, [(CommandKey(KEY.into()), prompt())], "{NOT_CARRIED}");
 }
 
-/// What a restart took reaches the next worker with no client back, by a
-/// subscription of the daemon's own. Until it does the daemon is neither
-/// idle nor drained, so no stop drops it.
-#[tokio::test]
-async fn held_work_reaches_the_next_worker_with_no_client_back() {
+/// What a restart took goes to the next worker only while a client
+/// watches its session. Once the client left it is dropped rather than run
+/// with nobody watching, so it keeps the daemon neither busy nor awake.
+#[tokio::test(start_paused = true)]
+async fn held_work_is_dropped_once_its_client_left() {
     let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let (spawner, mut workers) = scripted_workers();
     let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
     held_by_restart(&supervisor, &mut workers, &state, folder.path()).await;
 
-    assert!(supervisor.busy().await, "{NOT_BUSY}");
-    assert!(!supervisor.idle().await, "{NOT_BUSY}");
-    serve_carry(&mut workers).await;
+    let started = timeout(QUIET, workers.recv()).await;
+
+    assert!(started.is_err(), "{RAN_UNWATCHED}");
+    assert!(!supervisor.busy().await, "{STILL_HELD}");
+    assert!(supervisor.idle().await, "{STILL_HELD}");
+}
+
+/// A prompt to a worker whose folder's trust changed since it started,
+/// like after `maki trust remove`, never runs under the old trust: the
+/// worker is let go before the prompt reaches it.
+#[tokio::test]
+async fn a_prompt_after_a_trust_change_lets_the_worker_go_first() {
+    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (spawner, mut workers) = scripted_workers();
+    let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
+    let (mut old, client) = opened_untrusted(&supervisor, &mut workers, folder.path()).await;
+    trust_folder(&state, folder.path());
+
+    let sending = supervisor.send(&client.id, CommandKey(KEY.into()), prompt());
+    let (prompted, ()) = join(sending, serve_taking(&mut old, Vec::new(), true)).await;
+
+    assert!(
+        matches!(prompted, Err(ApiError::Transport { .. })),
+        "{OLD_TRUST}"
+    );
 }
 
 /// A client back while the daemon carries held work joins the daemon's
@@ -1233,4 +1452,302 @@ async fn a_client_back_during_the_carry_joins_its_revive() {
 
     subscribed.expect(SUBSCRIBE_FAILED);
     assert_eq!(sent, [(CommandKey(KEY.into()), prompt())], "{NOT_CARRIED}");
+}
+
+fn live_as(session: &SessionId, state: LiveState) -> SessionSummary {
+    SessionSummary {
+        id: session.clone(),
+        cwd: PathBuf::new(),
+        title: None,
+        updated_at: None,
+        state: Some(state),
+        needs_input: false,
+    }
+}
+
+/// Lists `sessions` as live until the daemon ends the worker's input.
+async fn serve_lists(mut worker: RawPeer, sessions: Vec<SessionSummary>) {
+    while let Some(asked) = worker.next().await {
+        assert_eq!(asked[METHOD], LIST, "{WRONG_METHOD}");
+        let listed = Listed {
+            sessions: sessions.clone(),
+        };
+        worker.answer(&asked, to_value(listed)).await;
+    }
+}
+
+/// Nobody can answer an ask of a daemon no client reaches, so once a client
+/// could no longer come back it waits for running work alone.
+#[test_case(LiveState::RequiresAction, true ; "gives_up_on_an_ask")]
+#[test_case(LiveState::Running, false ; "lets_a_run_finish")]
+#[tokio::test(start_paused = true)]
+async fn a_daemon_that_lost_its_socket_waits_past_the_grace_only_for_runs(
+    run_state: LiveState,
+    stops: bool,
+) {
+    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let runtime = TempDir::new().unwrap();
+    let (spawner, mut workers) = scripted_workers();
+    let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
+    let session = SessionId(SESSION.into());
+    let (opened, (_, worker, _)) = join(
+        supervisor.open(new_session(folder.path())),
+        serve_open(&mut workers, &session),
+    )
+    .await;
+    opened.expect(OPEN_FAILED);
+    let socket = runtime.path().join(SOCKET_DIR).join(SOCKET_FILE);
+    let bound = socket::listen(&socket).await.expect(LISTENS);
+    fs::remove_file(&socket).unwrap();
+    let (_trigger, stop) = CancelToken::new();
+    let mut serving = Box::pin(join(
+        run(bound, supervisor, socket, None, stop),
+        serve_lists(worker, vec![live_as(&session, run_state)]),
+    ));
+
+    let within = timeout(rebind_grace() - MARGIN, &mut serving).await;
+    assert!(within.is_err(), "{STOPPED_EARLY}");
+    let past = timeout(MARGIN * 2, &mut serving).await;
+    assert_eq!(past.is_ok(), stops, "{NOT_AS_EXPECTED}");
+}
+
+/// A session with two clients caught up on it, the second with the request
+/// that rebinds it from there.
+async fn two_clients(
+    supervisor: &Supervisor,
+    folder: &TempDir,
+) -> (Subscription, Subscription, SubscribeRequest) {
+    let session = supervisor
+        .open(new_session(folder.path()))
+        .await
+        .expect(OPEN_FAILED)
+        .id;
+    let request = subscribe_request(&session);
+    let mut first = supervisor
+        .subscribe(request.clone())
+        .await
+        .expect(SUBSCRIBE_FAILED);
+    let mut second = supervisor
+        .subscribe(request.clone())
+        .await
+        .expect(SUBSCRIBE_FAILED);
+    caught_up(&mut first.events).await;
+    let caught = catch_up(&mut second.events).await;
+    let rebind = SubscribeRequest {
+        resume: caught.last().map(|complete| ResumePoint {
+            epoch: second.epoch.clone(),
+            seq: complete.seq,
+        }),
+        rebind: Some(second.id.clone()),
+        ..request
+    };
+    (first, second, rebind)
+}
+
+async fn read_end(subscription: Subscription) {
+    let read: Vec<Sequenced> = subscription.events.collect().await;
+    let ended = read
+        .iter()
+        .any(|event| matches!(event.event, SessionEvent::SessionEnded { .. }));
+    assert!(ended, "{END_UNREAD}: {read:?}");
+}
+
+enum EndedBy {
+    Close,
+    Delete,
+    /// Its input ended, and its last client left before the end.
+    Itself,
+}
+
+/// Ends the session `watching` is on, which then has nothing left to read.
+async fn end_session(
+    supervisor: &Supervisor,
+    session: &SessionId,
+    watching: Subscription,
+    by: EndedBy,
+) {
+    match by {
+        EndedBy::Close => {
+            supervisor.close(session.clone()).await.expect(NOT_ENDED);
+            read_end(watching).await;
+        }
+        EndedBy::Delete => {
+            supervisor.delete(session.clone()).await.expect(NOT_ENDED);
+            read_end(watching).await;
+        }
+        EndedBy::Itself => {
+            supervisor
+                .send(&watching.id, CommandKey(END_KEY.into()), Command::EndInput)
+                .await
+                .expect(NOT_SENT);
+            // Refused when the session ended first.
+            let _ = supervisor.detach(&watching.id).await;
+            drop(watching);
+            timeout(HANG_GUARD, async { while lists_live(supervisor).await {} })
+                .await
+                .expect(NOT_ENDED);
+        }
+    }
+}
+
+async fn lists_live(supervisor: &Supervisor) -> bool {
+    let live = ListFilter {
+        live_only: true,
+        ..ListFilter::default()
+    };
+    !supervisor.list(live).await.expect(NOT_LISTED).is_empty()
+}
+
+/// The daemon keeps the end of a session for a client that was cut off from
+/// it, waits for that client while its grace lasts, and for nobody once the
+/// client read it.
+#[test_case(EndedBy::Close ; "closed_by_another_client")]
+#[test_case(EndedBy::Delete ; "deleted_by_another_client")]
+#[test_case(EndedBy::Itself ; "ended_unseen")]
+#[tokio::test]
+async fn a_client_cut_off_from_the_end_reads_it_and_a_drain_waits_for_it(by: EndedBy) {
+    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let workers = Workers::new(storage(&state), false);
+    let supervisor = Supervisor::new(workers.spawner(), storage(&state), FEED_CAPACITY);
+    let (mut first, cut_off, rebind) = two_clients(&supervisor, &folder).await;
+    let session = rebind.session.clone();
+    // Written to storage by its run, so there is something to delete.
+    supervisor
+        .send(&first.id, CommandKey(KEY.into()), prompt())
+        .await
+        .expect(NOT_SENT);
+    through_run_end(&mut first.events).await;
+    drop(cut_off);
+    assert!(!supervisor.busy().await, "{AWAITED}");
+
+    end_session(&supervisor, &session, first, by).await;
+    assert!(supervisor.busy().await, "{NOT_AWAITED}");
+    assert!(!supervisor.idle().await, "{NOT_AWAITED}");
+
+    let rest = supervisor
+        .subscribe(rebind.clone())
+        .await
+        .expect(END_UNREAD);
+    assert_eq!(Some(&rest.id), rebind.rebind.as_ref(), "{END_UNREAD}");
+    read_end(rest).await;
+    assert!(!supervisor.busy().await, "{AWAITED}");
+    assert!(supervisor.idle().await, "{AWAITED}");
+}
+
+/// Reading the end of the session as it was says nothing of the one resumed
+/// under its id since, which stays reachable.
+#[test_case(EndedBy::Close ; "closed_by_another_client")]
+#[test_case(EndedBy::Itself ; "ended_unseen")]
+#[tokio::test]
+async fn a_client_reads_the_end_it_missed_after_the_session_was_resumed(by: EndedBy) {
+    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let workers = Workers::new(storage(&state), false);
+    let supervisor = Supervisor::new(workers.spawner(), storage(&state), FEED_CAPACITY);
+    let (mut first, cut_off, rebind) = two_clients(&supervisor, &folder).await;
+    let session = rebind.session.clone();
+    // Written to storage by its run, so there is something to resume.
+    supervisor
+        .send(&first.id, CommandKey(KEY.into()), prompt())
+        .await
+        .expect(NOT_SENT);
+    through_run_end(&mut first.events).await;
+    drop(cut_off);
+    end_session(&supervisor, &session, first, by).await;
+    supervisor
+        .open(resume_session(&session))
+        .await
+        .expect(OPEN_FAILED);
+
+    let rest = supervisor.subscribe(rebind).await.expect(END_UNREAD);
+    read_end(rest).await;
+
+    let mut live = supervisor
+        .subscribe(subscribe_request(&session))
+        .await
+        .expect(STILL_LIVE);
+    caught_up(&mut live.events).await;
+}
+
+/// No stream tells the daemon of an end nobody was there for, so it asks the
+/// worker. The worker keeps the log until the client that left could no
+/// longer come back for it, and goes as idle after.
+#[test_case(None, true ; "ended")]
+#[test_case(Some(LiveState::Running), false ; "still_runs")]
+#[tokio::test(start_paused = true)]
+async fn a_worker_whose_session_ended_unheard_is_let_go_past_the_grace(
+    run_state: Option<LiveState>,
+    let_go: bool,
+) {
+    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (spawner, mut workers) = scripted_workers();
+    let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
+    let session = SessionId(SESSION.into());
+    let (opened, (_, mut worker, _)) = join(
+        supervisor.open(new_session(folder.path())),
+        serve_open(&mut workers, &session),
+    )
+    .await;
+    opened.expect(OPEN_FAILED);
+    let (subscribed, _) = join(
+        supervisor.subscribe(subscribe_request(&session)),
+        serve_subscribe(&mut worker, CLIENT_SUB, Vec::new()),
+    )
+    .await;
+    drop(subscribed.expect(SUBSCRIBE_FAILED));
+    expect(&mut worker, DROP).await;
+    let listed = run_state.map(|run_state| live_as(&session, run_state));
+    let mut serving = Box::pin(serve_lists(worker, listed.into_iter().collect()));
+
+    let within = timeout(rebind_grace() - MARGIN, &mut serving).await;
+    assert!(within.is_err(), "{LET_GO_EARLY}");
+    let past = timeout(rebind_grace(), &mut serving).await;
+    assert_eq!(past.is_ok(), let_go, "{NOT_LET_GO}");
+}
+
+async fn stays_quiet(worker: &mut RawPeer) {
+    let more = timeout(QUIET, worker.recv()).await;
+    assert!(more.is_err(), "{NOT_QUIET}");
+}
+
+/// A listing asked before a client resumed the session says nothing of the
+/// one that runs since.
+#[tokio::test(start_paused = true)]
+async fn a_session_resumed_while_its_worker_lists_is_not_forgotten() {
+    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (spawner, mut workers) = scripted_workers();
+    let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
+    let session = SessionId(SESSION.into());
+    let (opened, (canonical, mut worker, _)) = join(
+        supervisor.open(new_session(folder.path())),
+        serve_open(&mut workers, &session),
+    )
+    .await;
+    opened.expect(OPEN_FAILED);
+    let listing = expect(&mut worker, LIST).await;
+    // The paused clock moves on, so the resume is later than the listing.
+    stays_quiet(&mut worker).await;
+    let resuming = async {
+        let open = expect(&mut worker, OPEN).await;
+        answer_open(&mut worker, &open, &session, &canonical).await;
+    };
+    let (resumed, ()) = join(supervisor.open(resume_session(&session)), resuming).await;
+    resumed.expect(OPEN_FAILED);
+
+    let ended = Listed {
+        sessions: Vec::new(),
+    };
+    worker.answer(&listing, to_value(ended)).await;
+    // The daemon reads the listing before the subscribe watches the session.
+    stays_quiet(&mut worker).await;
+
+    let (subscribed, _) = timeout(
+        QUIET,
+        join(
+            supervisor.subscribe(subscribe_request(&session)),
+            serve_subscribe(&mut worker, CLIENT_SUB, Vec::new()),
+        ),
+    )
+    .await
+    .expect(STILL_LIVE);
+    subscribed.expect(STILL_LIVE);
 }

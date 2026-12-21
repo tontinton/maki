@@ -189,6 +189,8 @@ maki -p --remote devbox:/srv/app "run the tests and fix what fails"
 
 The run goes on in the daemon when the link drops, and the client catches up once it is back. The host's config runs the session, so flags like `--max-turns` and `--system-prompt` are refused. See [Remote Sessions](/docs/remote/#run-headless-on-a-host).
 
+A folder the host has not trusted ends the run at once with an `error_during_execution` result that names it, in `-p` and SDK mode alike. The run leaves no session or prompt behind on the host. Run `maki trust add` there first.
+
 ## Claude Code Compatibility
 
 Maki's `--print` is a drop-in replacement for Claude Code:

@@ -33,6 +33,7 @@ use crate::setup;
 
 const SERVE_COMMAND: &str = "serve";
 const FOREGROUND_FLAG: &str = "--foreground";
+const SOCKET_FLAG: &str = "--socket";
 /// Where the daemon runs, so it holds no folder of the user's open and
 /// reads no project's config.
 const ROOT: &str = "/";
@@ -71,22 +72,28 @@ pub(super) struct ServeSettings {
     pub(super) telemetry: TelemetryConfig,
 }
 
-pub async fn run(action: Option<ServeAction>, foreground: bool, no_jit: bool) -> Result<()> {
-    // Before anything reads config, so the daemon, and every worker it
-    // starts, gets the env this process started with and nothing a config
-    // load set since.
-    let launch_env: Vec<(OsString, OsString)> = env::vars_os().collect();
+/// `given_socket` is the one a start picked for the daemon it spawns.
+pub async fn run(
+    action: Option<ServeAction>,
+    foreground: bool,
+    given_socket: Option<PathBuf>,
+    no_jit: bool,
+) -> Result<()> {
+    // Before anything reads config, so nothing a config load set reaches
+    // the daemon or any worker it starts.
+    let started_env: Vec<(OsString, OsString)> = env::vars_os().collect();
     if foreground && action.is_none() {
-        return run_here(launch_env, no_jit).await;
+        return run_here(started_env, given_socket.as_deref(), no_jit).await;
     }
+    let base_env = daemon::base_env(started_env);
     let socket = daemon::socket_path(serve_config(no_jit).await?.serve.socket.as_deref())?;
     match action {
-        None => start(&socket, &launch_env).await,
+        None => start(&socket, &base_env).await,
         Some(ServeAction::Status) => status(&socket).await,
         Some(ServeAction::Stop { drain }) => stop(&socket, drain).await,
         Some(ServeAction::Restart { drain }) => {
             stop(&socket, drain).await?;
-            start(&socket, &launch_env).await
+            start(&socket, &base_env).await
         }
     }
 }
@@ -143,8 +150,16 @@ pub(super) async fn serve_config(no_jit: bool) -> Result<ServeSettings> {
     })
 }
 
-/// The daemon itself, on `launch_env`, which its workers get too.
-async fn run_here(launch_env: Vec<(OsString, OsString)>, no_jit: bool) -> Result<()> {
+/// The daemon itself. Its workers get `started_env`, the env it started on:
+/// the login env when maki started it, or what a service manager or a shell
+/// gave `--foreground`. It binds `given_socket` over its own config's, since
+/// the login env may name another runtime dir or config than the start that
+/// waits on that socket.
+async fn run_here(
+    started_env: Vec<(OsString, OsString)>,
+    given_socket: Option<&Path>,
+    no_jit: bool,
+) -> Result<()> {
     let executable = env::current_exe().context(NO_EXECUTABLE)?;
     // Leaving the terminal's session outlives the terminal and an ssh logout.
     // One a shell runs as its own job, like `--foreground` by hand, leads its
@@ -157,14 +172,14 @@ async fn run_here(launch_env: Vec<(OsString, OsString)>, no_jit: bool) -> Result
     setup::init_logging(&settings.storage, Path::new(ROOT));
     setup::init_telemetry(&settings.telemetry);
     setup::install_panic_log_hook();
-    let socket = daemon::socket_path(settings.serve.socket.as_deref())?;
+    let socket = daemon::socket_path(given_socket.or(settings.serve.socket.as_deref()))?;
     let storage = StateDir::resolve().context("resolve state directory")?;
     let interrupt = Interrupt::install();
     let served = daemon::serve(DaemonParams {
         socket,
         storage,
         executable,
-        worker_env: launch_env,
+        worker_env: started_env,
         idle_timeout: settings.serve.idle_timeout,
         feed_capacity: HostSettings::default().feed_capacity,
         stop: interrupt.stop(),
@@ -187,8 +202,8 @@ async fn run_here(launch_env: Vec<(OsString, OsString)>, no_jit: bool) -> Result
     Ok(())
 }
 
-async fn start(socket: &Path, launch_env: &[(OsString, OsString)]) -> Result<()> {
-    match ensure_running(socket, launch_env).await? {
+async fn start(socket: &Path, base_env: &[(OsString, OsString)]) -> Result<()> {
+    match ensure_running(socket, base_env).await? {
         true => println!("{LISTENING} {}", socket.display()),
         false => println!("{ALREADY_RUNNING} {}", socket.display()),
     }
@@ -201,14 +216,17 @@ async fn start(socket: &Path, launch_env: &[(OsString, OsString)]) -> Result<()>
 /// stdout. Its stderr goes to a log, whose tail explains a start that
 /// failed. Two starts that race both spawn a daemon, and the lock beside
 /// the socket leaves one to serve: the other exits saying so, and its start
-/// waits for the one that serves.
+/// waits for the one that serves. The daemon runs on the user's login env
+/// over `base_env` ([`daemon::launch_env`]), taken only now, so no client
+/// that finds one running waits on a login shell.
 pub(super) async fn ensure_running(
     socket: &Path,
-    launch_env: &[(OsString, OsString)],
+    base_env: &[(OsString, OsString)],
 ) -> Result<bool> {
     if running(socket).await? {
         return Ok(false);
     }
+    let launch_env = daemon::launch_env(base_env).await;
     let log = rotate_log(&paths::logs_dir().context("find the logs directory")?);
     // Appended to, so a daemon that loses the race never wipes the log of
     // the one that serves.
@@ -218,7 +236,7 @@ pub(super) async fn ensure_running(
         .open(&log)
         .with_context(|| format!("open {}", log.display()))?;
     let executable = env::current_exe().context(NO_EXECUTABLE)?;
-    let mut child = daemon_command(&executable, launch_env)
+    let mut child = daemon_command(&executable, socket, &launch_env)
         .stderr(output)
         .spawn()
         .context("start maki serve")?;
@@ -254,10 +272,15 @@ fn rotate_log(logs: &Path) -> PathBuf {
 }
 
 /// Exactly `launch_env`, never this process's env as it is now.
-fn daemon_command(executable: &Path, launch_env: &[(OsString, OsString)]) -> Command {
+fn daemon_command(
+    executable: &Path,
+    socket: &Path,
+    launch_env: &[(OsString, OsString)],
+) -> Command {
     let mut command = Command::new(executable);
     command
-        .args([SERVE_COMMAND, FOREGROUND_FLAG])
+        .args([SERVE_COMMAND, FOREGROUND_FLAG, SOCKET_FLAG])
+        .arg(socket)
         .current_dir(ROOT)
         .env_clear()
         .envs(launch_env.iter().map(|(key, value)| (key, value)))
@@ -332,6 +355,9 @@ fn log_tail(log: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
+    use clap::Parser;
     use maki_config::PROJECT_DIR;
     use maki_config::project::{self, TrustMode, TrustQuestion};
     use maki_providers::test_support::isolated_home;
@@ -339,12 +365,16 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::cli::{Cli, Command as CliCommand};
 
     const PROJECT_VAR: &str = "MAKI_TEST_PROJECT_ENV";
     const PROJECT_ENV: &str = "MAKI_TEST_PROJECT_ENV=from the project\n";
     const ENV_FILE: &str = ".env";
     const GIT_DIR: &str = ".git";
     const EXECUTABLE: &str = "/opt/maki/bin/maki";
+    const SOCKET: &str = "/run/user/1000/maki/serve.sock";
+    const NOT_PARSED: &str = "the daemon's command line is not one the CLI takes";
+    const NOT_NAMED: &str = "the daemon is not told the socket its start waits on";
     const NOT_TRUSTED: &str = "the project must be trusted, or no config load reads its .env";
     const LEAKED: &str = "a project's .env reached the daemon";
     const LAST_START: &str = "the last start";
@@ -372,11 +402,31 @@ mod tests {
         serve_config(true).await.unwrap();
 
         assert!(env::var_os(PROJECT_VAR).is_none(), "{LEAKED}");
-        let daemon = daemon_command(Path::new(EXECUTABLE), &launch_env);
+        let daemon = daemon_command(Path::new(EXECUTABLE), Path::new(SOCKET), &launch_env);
         assert!(
             daemon.get_envs().all(|(key, _)| key != PROJECT_VAR),
             "{LEAKED}"
         );
+    }
+
+    /// The daemon's login env may resolve another socket, which its start
+    /// would never find it on.
+    #[test]
+    fn a_start_names_its_socket_to_the_daemon() {
+        let daemon = daemon_command(Path::new(EXECUTABLE), Path::new(SOCKET), &[]);
+
+        let argv = iter::once(daemon.get_program()).chain(daemon.get_args());
+        let cli = Cli::try_parse_from(argv).expect(NOT_PARSED);
+
+        let Some(CliCommand::Serve {
+            action: None,
+            foreground: true,
+            socket,
+        }) = cli.command
+        else {
+            panic!("{NOT_PARSED}");
+        };
+        assert_eq!(socket.as_deref(), Some(Path::new(SOCKET)), "{NOT_NAMED}");
     }
 
     #[test]

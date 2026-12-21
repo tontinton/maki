@@ -50,9 +50,11 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task;
+use tokio::time::sleep_until;
 
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 use self::driver::{Carried, Driver, Opening, PendingCost};
+use self::log::{Ended, EndedLogs};
 pub use self::tap::duplicate;
 use self::ui::CallHold;
 pub use self::ui::{PluginUi, UiEvents, UiHub};
@@ -115,9 +117,13 @@ const DEFAULT_REBIND_GRACE: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_FEED_CAPACITY: usize = 4096;
 /// Many times the feed, so a subscriber dropped for falling behind still
 /// resumes from the log rather than the prefix.
-const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
+pub const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
 /// What one session's log may hold on to, measured on the wire.
 const DEFAULT_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+/// What a host whose clients rebind over a wire sets for
+/// [`HostSettings::ended_log_bytes`]: room for two logs as large as one may
+/// grow, and for many usual ones.
+pub const ENDED_LOG_BYTES: usize = 2 * DEFAULT_RETAINED_BYTES;
 /// What a host that only takes attached sessions refuses.
 const OPEN_FEATURE: &str = "open";
 const NOT_ALLOWED: &str = "the model policy does not allow it";
@@ -394,8 +400,15 @@ pub struct HostSettings {
     /// `deny_after`.
     pub unattended_asks: UnattendedAsks,
     /// How long a subscription whose stream dropped stays in `Clients`,
-    /// rebindable and attending its asks (decision 15).
+    /// rebindable and attending its asks (decision 15). A session that
+    /// ended keeps its log as long, within `ended_log_bytes`.
     pub rebind_grace: Duration,
+    /// What the logs of sessions that ended may hold on to together, the
+    /// oldest let go first (decision 21). A stream cut off before the end
+    /// rebinds and reads the rest there, which takes a client on a wire that
+    /// can fail. So it is 0, which keeps none, unless a host sets
+    /// [`ENDED_LOG_BYTES`].
+    pub ended_log_bytes: usize,
     /// Live events a subscriber may fall behind before the host drops it
     /// (decision 21).
     pub feed_capacity: usize,
@@ -414,6 +427,7 @@ impl Default for HostSettings {
             custom_commands: true,
             unattended_asks: UnattendedAsks::default(),
             rebind_grace: DEFAULT_REBIND_GRACE,
+            ended_log_bytes: 0,
             feed_capacity: DEFAULT_FEED_CAPACITY,
             retained_events: DEFAULT_RETAINED_EVENTS,
             retained_bytes: DEFAULT_RETAINED_BYTES,
@@ -435,11 +449,14 @@ pub struct LocalHost {
 }
 
 /// Which sessions and subscriptions a host serves. Each driver removes its
-/// own entries, so the maps hold only what is live.
+/// own entries, so `sessions` and `subscriptions` hold only what is live.
 #[derive(Default)]
 struct Registry {
     sessions: Mutex<HashMap<SessionId, Hosted>>,
     subscriptions: Mutex<HashMap<SubscriptionId, SessionId>>,
+    /// The logs of sessions that ended, until no subscription of theirs
+    /// may rebind.
+    ended: Mutex<EndedLogs>,
 }
 
 impl Registry {
@@ -451,6 +468,18 @@ impl Registry {
         self.subscriptions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ended(&self) -> MutexGuard<'_, EndedLogs> {
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A rebind cut off from the end of its session reads the rest of the
+    /// log.
+    fn rebind_ended(&self, req: &SubscribeRequest) -> Option<Subscription> {
+        let rebind = req.rebind.as_ref()?;
+        self.ended()
+            .rebind(&req.session, req.resume.as_ref(), rebind)
     }
 }
 
@@ -478,29 +507,46 @@ impl Registration {
         }
     }
 
+    /// The session and its subscriptions leave before `end` publishes the
+    /// end, so a client told it ended never finds it live. The log `end`
+    /// leaves is kept under the lock a rebind takes, so a rebind that raced
+    /// the end still finds it.
     fn ended<'a>(
         &self,
         session: &SessionId,
         subscriptions: impl IntoIterator<Item = &'a SubscriptionId>,
+        end: impl FnOnce() -> Ended,
     ) {
         let Some(registry) = self.registry.upgrade() else {
+            end();
             return;
         };
+        let mut logs = registry.ended();
         {
             let mut registered = registry.subscriptions();
             for subscription in subscriptions {
                 registered.remove(subscription);
             }
         }
-        let Some(own) = self.requests.upgrade() else {
-            return;
-        };
-        let mut sessions = registry.sessions();
-        if sessions
-            .get(session)
-            .is_some_and(|hosted| hosted.requests.same_channel(&own))
-        {
-            sessions.remove(session);
+        if let Some(own) = self.requests.upgrade() {
+            let mut sessions = registry.sessions();
+            if sessions
+                .get(session)
+                .is_some_and(|hosted| hosted.requests.same_channel(&own))
+            {
+                sessions.remove(session);
+            }
+        }
+        let expiry = logs.keep(session.clone(), end());
+        drop(logs);
+        if let Some(expiry) = expiry {
+            let registry = Weak::clone(&self.registry);
+            tokio::spawn(async move {
+                sleep_until(expiry).await;
+                if let Some(registry) = registry.upgrade() {
+                    registry.ended().expire();
+                }
+            });
         }
     }
 }
@@ -672,7 +718,10 @@ impl LocalHost {
                 eprintln!("{WRITE_WARNING_PREFIX}{warning}");
             }
         });
-        let registry: Arc<Registry> = Arc::default();
+        let registry = Arc::new(Registry {
+            ended: Mutex::new(EndedLogs::new(params.settings.ended_log_bytes)),
+            ..Registry::default()
+        });
         if let Some(ui) = &params.plugin_ui {
             ui.hub
                 .bind(Arc::downgrade(&registry), Arc::downgrade(&ui.events));
@@ -1108,22 +1157,38 @@ impl SessionApi for LocalHost {
         .await?
     }
 
-    /// The driver registers the subscription it hands out.
+    /// The driver registers the subscription it hands out. A log of an ended
+    /// session that knows the subscription answers first: under the same id
+    /// a session resumed since may be live, which never had it. It is asked
+    /// again after, for a session that ended meanwhile.
     async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError> {
-        let SubscribeRequest {
-            session,
-            subscriber,
-            resume,
-            rebind,
-        } = req;
-        let hosted = self.hosted(&session).await?;
-        request(&hosted.requests, &session, |reply| Request::Subscribe {
-            subscriber,
-            resume,
-            rebind,
-            reply,
-        })
-        .await
+        if let Some(rest) = self.registry.rebind_ended(&req) {
+            return Ok(rest);
+        }
+        let subscribed = match self.hosted(&req.session).await {
+            Ok(hosted) => {
+                let SubscribeRequest {
+                    session,
+                    subscriber,
+                    resume,
+                    rebind,
+                } = req.clone();
+                request(&hosted.requests, &session, |reply| Request::Subscribe {
+                    subscriber,
+                    resume,
+                    rebind,
+                    reply,
+                })
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match subscribed {
+            Err(e @ (ApiError::Ended { .. } | ApiError::NotFound { .. })) => {
+                self.registry.rebind_ended(&req).ok_or(e)
+            }
+            subscribed => subscribed,
+        }
     }
 
     async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError> {
@@ -1554,6 +1619,10 @@ mod tests {
     const RUN_NOT_CUT: &str = "a rewind must cut the open run before the history";
     const EMPTIED_KEPT: &str = "a rewind to nothing must take the session off disk";
     const QUEUED_WRITE_DELETED: &str = "the delete took what a prompt queued behind it stored";
+    const END_UNREAD: &str = "a rebind after the end must read the rest of the log";
+    const NOT_CAUGHT_UP: &str = "the stream ended before its catch-up";
+    const KEPT_PAST_GRACE: &str = "an ended log outlived its last grace";
+    const KEPT_UNASKED: &str = "a host whose clients cannot rebind kept an ended log";
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
         local_host(
@@ -1686,6 +1755,103 @@ mod tests {
             cwd: None,
             live_only: true,
         }
+    }
+
+    /// A host that keeps the logs of ended sessions, as one on a wire does.
+    fn wire_host(script: Vec<Turn>, state: &TempDir) -> LocalHost {
+        let settings = HostSettings {
+            ended_log_bytes: ENDED_LOG_BYTES,
+            ..HostSettings::default()
+        };
+        host(ScriptedProvider::new(script), state, settings)
+    }
+
+    /// Runs a prompt to the end of the session, and hands back the request
+    /// that rebinds its subscription from before the prompt.
+    async fn ended_unread(host: &LocalHost, cwd: &TempDir) -> SubscribeRequest {
+        let (session, mut subscription) = subscribed(host, cwd).await;
+        let seq = loop {
+            let event = subscription.events.next().await.expect(NOT_CAUGHT_UP);
+            if matches!(event.event, SessionEvent::ReplayComplete) {
+                break event.seq;
+            }
+        };
+        send(host, &subscription, FIRST, prompt()).await;
+        send(host, &subscription, SECOND, Command::EndInput).await;
+        while subscription.events.next().await.is_some() {}
+        SubscribeRequest {
+            session,
+            subscriber: interactive(),
+            resume: Some(ResumePoint {
+                epoch: subscription.epoch,
+                seq,
+            }),
+            rebind: Some(subscription.id),
+        }
+    }
+
+    /// A link can fail with neither end noticing, so a stream live at the
+    /// end may have lost it. Its subscription rebinds after the session
+    /// ended and reads the rest, the end included, also once another client
+    /// resumed the session under its id.
+    #[test_case(false ; "ended")]
+    #[test_case(true ; "resumed_since")]
+    #[tokio::test]
+    async fn a_rebind_after_the_session_ended_reads_the_end(resumed: bool) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = wire_host(vec![Turn::Text(REPLY)], &state);
+        let rebind = ended_unread(&host, &cwd).await;
+        if resumed {
+            resume_id(&host, rebind.session.clone()).await;
+        }
+
+        let rebound = host.subscribe(rebind.clone()).await.expect(END_UNREAD);
+
+        assert_eq!(Some(rebound.id), rebind.rebind, "{END_UNREAD}");
+        let read: Vec<SessionEvent> = rebound.events.map(|event| event.event).collect().await;
+        assert!(
+            matches!(
+                read.as_slice(),
+                [
+                    ..,
+                    SessionEvent::SessionEnded { .. },
+                    SessionEvent::ReplayComplete
+                ]
+            ),
+            "{END_UNREAD}: {read:?}"
+        );
+    }
+
+    /// No other session ends here to sweep the log out, and nothing asks
+    /// for it.
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_log_is_let_go_as_its_grace_ends() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = wire_host(vec![Turn::Text(REPLY)], &state);
+        ended_unread(&host, &cwd).await;
+        assert!(!host.registry.ended().is_empty(), "{END_UNREAD}");
+
+        time::sleep(DEFAULT_REBIND_GRACE + GRACE_MARGIN).await;
+
+        assert!(host.registry.ended().is_empty(), "{KEPT_PAST_GRACE}");
+    }
+
+    #[tokio::test]
+    async fn a_host_off_the_wire_keeps_no_ended_log() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(vec![Turn::Text(REPLY)], &state);
+
+        let rebind = ended_unread(&host, &cwd).await;
+
+        assert!(host.registry.ended().is_empty(), "{KEPT_UNASKED}");
+        assert_eq!(
+            host.subscribe(rebind.clone()).await.err(),
+            Some(ended(&rebind.session)),
+            "{KEPT_UNASKED}"
+        );
     }
 
     #[tokio::test]
@@ -2352,8 +2518,12 @@ mod tests {
     }
 
     async fn resume(host: &LocalHost, stored: &StoredSession) -> SessionId {
+        resume_id(host, SessionId(stored.id.to_string())).await
+    }
+
+    async fn resume_id(host: &LocalHost, id: SessionId) -> SessionId {
         host.open(OpenSession::Resume {
-            id: SessionId(stored.id.to_string()),
+            id,
             cwd: None,
             policy: policy(),
             config: StartConfig::default(),

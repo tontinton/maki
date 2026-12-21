@@ -27,6 +27,11 @@ threads-required = 'num-test-threads'
 filter = 'test(=bash_full_mode_fails_once_output_passes_the_ceiling)'
 threads-required = 'num-test-threads'
 
+# Each test starts a daemon, its login shell and a worker, and redials on real time, which 63 neighbours on 4 cores stretch past the login shell's 15s.
+[[profile.ci.overrides]]
+filter = 'binary(=golden) and test(/^remote::/)'
+threads-required = 'num-test-threads'
+
 # A 4 MiB line is wrapped in a single Lua slice, which 63 neighbours on 4 cores stretch past the Lua watchdog's 5s.
 [[profile.ci.overrides]]
 filter = 'test(=webfetch_wraps_a_one_line_file_of_megabytes)'

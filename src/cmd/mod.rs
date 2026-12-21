@@ -9,6 +9,7 @@ mod subcmd;
 mod tui;
 
 use std::env;
+use std::path::PathBuf;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
@@ -127,8 +128,12 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         }) => {
             attach(target, stdio, json, &cli).await?;
         }
-        Some(Command::Serve { action, foreground }) => {
-            serve(action, foreground, &cli).await?;
+        Some(Command::Serve {
+            action,
+            foreground,
+            socket,
+        }) => {
+            serve(action, foreground, socket, &cli).await?;
         }
         Some(Command::Migrate { action }) => match action {
             MigrateAction::Xdg => migrate::xdg()?,
@@ -170,12 +175,22 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn serve(action: Option<ServeAction>, foreground: bool, cli: &Cli) -> Result<()> {
-    serve::run(action, foreground, cli.no_jit).await
+async fn serve(
+    action: Option<ServeAction>,
+    foreground: bool,
+    socket: Option<PathBuf>,
+    cli: &Cli,
+) -> Result<()> {
+    serve::run(action, foreground, socket, cli.no_jit).await
 }
 
 #[cfg(not(unix))]
-async fn serve(_action: Option<ServeAction>, _foreground: bool, _cli: &Cli) -> Result<()> {
+async fn serve(
+    _action: Option<ServeAction>,
+    _foreground: bool,
+    _socket: Option<PathBuf>,
+    _cli: &Cli,
+) -> Result<()> {
     bail!(SERVE_UNIX_ONLY)
 }
 

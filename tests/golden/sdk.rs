@@ -2,6 +2,8 @@
 //! `can_use_tool` round trip, then bypass and a model switch for the next turn,
 //! and an interrupt mid-stream that the next turn carries on from.
 
+use std::process::Command;
+
 use serde_json::{Value, json};
 
 use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas};
@@ -32,7 +34,7 @@ const CAN_USE_TOOL: &str = "can_use_tool";
 const SUCCESS: &str = "success";
 const ALLOW: &str = "allow";
 const RESULT: &str = "result";
-const SDK_ARGS: [&str; 8] = [
+pub const SDK_ARGS: [&str; 8] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -47,7 +49,7 @@ fn control_request(request_id: &str, request: Value) -> Value {
     json!({"type": CONTROL_REQUEST, "request_id": request_id, "request": request})
 }
 
-fn user(text: &str) -> Value {
+pub fn user(text: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": text}})
 }
 
@@ -57,7 +59,7 @@ fn answers(request_id: &str) -> impl Fn(&Value) -> bool {
     }
 }
 
-fn is_result(message: &Value) -> bool {
+pub fn is_result(message: &Value) -> bool {
     message["type"] == RESULT
 }
 
@@ -68,6 +70,11 @@ fn is_text_delta(message: &Value) -> bool {
 fn spawn(sandbox: &Sandbox, provider: &ScriptedProvider, extra_args: &[&str]) -> Peer {
     let mut command = sandbox.command(provider);
     command.args(SDK_ARGS).args(extra_args);
+    initialized(command)
+}
+
+/// `command` runs SDK mode, which is spawned and initialized.
+pub fn initialized(command: Command) -> Peer {
     let mut sdk = Peer::spawn(command);
     sdk.send(control_request(
         INITIALIZE_ID,

@@ -10,7 +10,7 @@ use maki_agent::CancelToken;
 use maki_protocol::LoginSite;
 use maki_server::services::mcp::McpStartup;
 use maki_server::services::trust::AskTrust;
-use maki_server::{HostParams, HostSettings, LuaHost, StackFactory};
+use maki_server::{ENDED_LOG_BYTES, HostParams, HostSettings, LuaHost, StackFactory};
 
 use crate::bootstrap::{Bootstrap, Mode};
 use crate::cli::Cli;
@@ -49,6 +49,9 @@ pub async fn run(cli: Cli, login_site: LoginSite, ask_trust: bool, attach: bool)
         settings: HostSettings {
             unattended_asks: stack.config.unattended_asks,
             custom_commands: !launch.cli.no_commands,
+            // The daemon's clients dial again after a lost link. An editor on
+            // this process's stdio cannot.
+            ended_log_bytes: if ask_trust { ENDED_LOG_BYTES } else { 0 },
             ..HostSettings::default()
         },
         trusted: ask_trust.then_some(trusted),

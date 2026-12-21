@@ -17,11 +17,15 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
 use maki_acp::daemon::{self, SocketDialer};
 use maki_acp::remote_host::{DialedReader, DialedWriter};
+use maki_acp::router::plain_text;
 use maki_acp::{AttachParams, Dialer, RemoteHost};
 use maki_protocol::{ListFilter, SessionApi};
 use maki_server::HostSettings;
-use tokio::io::{AsyncRead, ReadBuf, join, stdin, stdout};
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf, join, stderr,
+    stdin, stdout,
+};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 
 use super::serve::{self, ServeSettings};
 use super::session;
@@ -35,7 +39,7 @@ const SSH: &str = "ssh";
 /// No tty, so the wire passes untouched, and keepalives, so a dead link is
 /// noticed and dialed again rather than waited on for good. No agent, X11
 /// or port forwarding, which the daemon and its workers would inherit.
-const SSH_ARGS: [&str; 9] = [
+const SSH_ARGS: [&str; 11] = [
     "-T",
     "-a",
     "-x",
@@ -45,10 +49,22 @@ const SSH_ARGS: [&str; 9] = [
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
+    "-o",
+    SSH_CONNECT_TIMEOUT,
 ];
+/// Bounds the TCP connect alone, so a host that drops packets fails a
+/// redial in seconds rather than at the handshake deadline.
+const SSH_CONNECT_TIMEOUT: &str = "ConnectTimeout=30";
+/// A host that never ends a line on stderr is split there rather than
+/// buffered.
+const STDERR_LINE_MAX: u64 = 64 * 1024;
 /// The dial includes the login, which may wait on a password, a second
 /// factor or a key touch, and the host's daemon starting cold.
 const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// ssh's keepalives only see the network. A stalled ssh, or a host side
+/// that stopped answering, keeps the link open and silent, so the host is
+/// probed on the wire too.
+const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 /// Ends ssh's options, so no host name reads as one.
 const END_OF_OPTIONS: &str = "--";
 /// What runs on the host: the bridge to its daemon, which it starts.
@@ -57,23 +73,27 @@ const NO_PIPES: &str = "ssh started without its pipes";
 const UNREACHABLE: &str = "reach maki serve on";
 const THIS_MACHINE: &str = "this machine";
 const CWD_GONE: &str = "read the current directory";
+const LOGINCTL: &str = "loginctl";
+const SHOW_USER: &str = "show-user";
+const LINGER_QUERY: [&str; 2] = ["-p", "Linger"];
+const USER_VAR: &str = "USER";
+const NO_LINGER: &str = "Linger=no";
+const NO_LINGER_WARNING: &str = "maki: systemd does not keep this user's runtime directory after the last login ends (Linger=no), so it removes maki serve's socket and the daemon stops once its runs finish. Run `loginctl enable-linger` on this host to keep it";
 
 /// What a client of `maki serve` starts from.
 struct Client {
-    /// The env this process started with, before any config could add to
-    /// it, which a daemon it starts gets, as `maki serve` does.
-    launch_env: Vec<(OsString, OsString)>,
+    /// What [`daemon::BASE_ENV`] lets through of the env this process started
+    /// with, before any config could add to it. A daemon it starts gets it
+    /// under the login env, as `maki serve` does.
+    base_env: Vec<(OsString, OsString)>,
     settings: ServeSettings,
 }
 
 impl Client {
     async fn load(no_jit: bool) -> Result<Self> {
-        let launch_env = env::vars_os().collect();
+        let base_env = daemon::base_env(env::vars_os());
         let settings = serve::serve_config(no_jit).await?;
-        Ok(Self {
-            launch_env,
-            settings,
-        })
+        Ok(Self { base_env, settings })
     }
 
     /// A client that runs a session logs as a session of `here` does.
@@ -86,7 +106,7 @@ impl Client {
     /// This machine's daemon, started if it is not running.
     async fn local_socket(&self) -> Result<PathBuf> {
         let socket = daemon::socket_path(self.settings.serve.socket.as_deref())?;
-        serve::ensure_running(&socket, &self.launch_env).await?;
+        serve::ensure_running(&socket, &self.base_env).await?;
         Ok(socket)
     }
 
@@ -113,6 +133,7 @@ impl Client {
 pub async fn run(target: Option<Target>, stdio: bool, json: bool, no_jit: bool) -> Result<()> {
     let client = Client::load(no_jit).await?;
     if stdio {
+        warn_without_linger().await;
         let socket = client.local_socket().await?;
         return daemon::bridge(&socket, join(stdin(), stdout())).await;
     }
@@ -130,6 +151,28 @@ pub async fn run(target: Option<Target>, stdio: bool, json: bool, no_jit: bool) 
         .await
         .map_err(|e| eyre!(e.describe(&host.info())))?;
     session::list_remote(sessions, json)
+}
+
+/// On stderr, which ssh shows the client. Says nothing where `loginctl` is
+/// missing or fails, like on a host without systemd.
+async fn warn_without_linger() {
+    let Some(user) = env::var_os(USER_VAR) else {
+        return;
+    };
+    let shown = Command::new(LOGINCTL)
+        .arg(SHOW_USER)
+        .arg(user)
+        .args(LINGER_QUERY)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await;
+    if let Ok(shown) = shown
+        && shown.status.success()
+        && String::from_utf8_lossy(&shown.stdout).trim() == NO_LINGER
+    {
+        eprintln!("{NO_LINGER_WARNING}");
+    }
 }
 
 /// `-p` and the SDK with `--remote`. The host runs the session on its own
@@ -181,9 +224,10 @@ pub async fn acp(cli: Cli) -> Result<()> {
 }
 
 /// Runs `maki attach --stdio` on a host over ssh, once per dial. What ssh
-/// and the host's maki say goes to this process's stderr. ssh shares the
-/// terminal, so a password prompt reaches the user, and ignores Ctrl+C, so
-/// the link stays up to carry the cancel the signal makes this process send.
+/// and the host's maki say goes to this process's stderr, as plain text.
+/// ssh shares the terminal, so a password prompt reaches the user, and
+/// ignores Ctrl+C, so the link stays up to carry the cancel the signal
+/// makes this process send.
 struct Ssh(String);
 
 #[async_trait]
@@ -197,7 +241,7 @@ impl Dialer for Ssh {
             .args(REMOTE_COMMAND)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         // SAFETY: signal is async-signal-safe, so it is sound in pre_exec.
         unsafe {
@@ -207,9 +251,12 @@ impl Dialer for Ssh {
             });
         }
         let mut child = command.spawn()?;
-        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(input), Some(output), Some(errors)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
             return Err(io::Error::other(NO_PIPES));
         };
+        tokio::spawn(forward_stderr(errors));
         let reader = SshOutput {
             output,
             _ssh: child,
@@ -219,6 +266,33 @@ impl Dialer for Ssh {
 
     fn handshake_timeout(&self) -> Duration {
         SSH_HANDSHAKE_TIMEOUT
+    }
+
+    fn probe_interval(&self) -> Option<Duration> {
+        Some(SSH_PROBE_INTERVAL)
+    }
+}
+
+/// Line by line, without the escapes and control characters a hostile host
+/// could drive this terminal with. Ends with ssh.
+async fn forward_stderr(errors: ChildStderr) {
+    let mut errors = BufReader::new(errors);
+    let mut ours = stderr();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut errors)
+            .take(STDERR_LINE_MAX)
+            .read_until(b'\n', &mut line)
+            .await
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let plain = plain_text(&String::from_utf8_lossy(&line));
+        if ours.write_all(plain.as_bytes()).await.is_err() {
+            return;
+        }
     }
 }
 

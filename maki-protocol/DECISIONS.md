@@ -641,6 +641,16 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
   any dropped connection.
 - Each feed keeps a slot for `SessionEnded`, so a subscriber still attached at the end
   always reads it.
+- A session that ended keeps its log for the rebind grace. A link can fail with neither
+  end noticing, so even a stream live at the end may have lost it. Its subscription
+  rebinds within its grace and reads the rest of the log, `SessionEnded` included. Only
+  a resume point the log still holds is served, since no session is left to fold a new
+  view. That log answers first even when the session was resumed under its id since, as
+  the live one never had the subscription.
+- Ended logs go as their grace ends, and the oldest go first once they hold more than
+  `HostSettings::ended_log_bytes` together. That is 0, which keeps none, except in a
+  worker of `maki serve` (64 MiB). An in-process TUI, `-p`, the SDK or an editor on a
+  process's stdio has no link that can drop and be dialed again.
 - The log keeps only its newest events, within a host budget of events and bytes. A
   resume from before them gets the prefix.
 
@@ -940,6 +950,12 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   that finds the last rebind's catch-up still unread, or `feed_capacity` live events,
   drops the stream instead, so a caller that never reads on a link that keeps dropping
   buffers at most `feed_capacity` live events and one catch-up.
+- A catch-up longer than a host's log keeps by default, plus its `ReplayComplete`, drops
+  the stream too, the first one or a rebind's, so a host that never ends its catch-up
+  cannot fill the client. The bound is the log rather than `feed_capacity`, since a
+  rebind after a long drop rightly replays more than a caller may leave unread live.
+- A redial's handshake deadline never runs past the rebind grace left, so a slow ssh
+  login cannot keep dialing after the host let the subscriptions go.
 - A native connection serves the host of its own process. Relaying a maki peer to another
   folder's worker is the daemon's job (WP13).
 - Later versions add methods and fields under the same rules as the types. An unknown
@@ -970,14 +986,25 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   socket's whole file name (`serve.sock.lock` for `serve.sock`), so it is never the
   socket and no two sockets share one. At exit the daemon removes the socket only if
   its device and inode are still the ones it bound.
+- **Socket taken away.** The daemon checks its socket's device and inode every 5
+  seconds. Once the socket is gone or replaced, like when logind removes
+  `/run/user/<uid>` at the last logout, no client can reach the daemon and another may
+  serve there, so it drains and exits. Only a missing file or another device or inode
+  counts. Any other error of the check is retried at the next one. A client still
+  connected may answer an ask, so the drain waits on asks until no client was connected
+  for a rebind grace, and from then on for `Running` sessions alone. Its sessions are
+  saved, and the next daemon resumes them. `maki attach --stdio` warns on stderr when
+  systemd reports `Linger=no` for the user.
 - **Config.** The daemon and its clients read only the global `init.lua`, with
   `--no-plugins` too, in a Lua VM that loads no plugin and is gone before the daemon
   serves. No project file, `.env` or plugin decides where clients connect or what the
   daemon's env holds, and `maki session list` loads no plugin to find the socket.
 - **Workers.** A worker runs a fixed command line (`acp --login-site remote
   --ask-trust`) in its folder, in a process group of its own, with the env `maki serve`
-  started with, taken before it read any config. The daemon is started on that env
-  alone. What a client sends reaches only the session it opens.
+  started with, taken before it read any config. That is the user's login env when
+  maki started the daemon (decision 28), and whatever a service manager or shell gave
+  `maki serve --foreground`. A worker then reads its own folder's `.env`, so a key for
+  one project belongs there. What a client sends reaches only the session it opens.
 - **Stopping a worker.** One that outlives its grace at a shutdown or a restart gets
   SIGTERM first. The MCP servers, jobs and shells it started each called `setsid`, so
   a signal to its group misses them, but its SIGTERM handling has each child's guard
@@ -986,8 +1013,18 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   `Incompatible`, naming both and asking for `maki serve restart`. Its folder stays
   refused until the daemon restarts, rather than each call starting a worker to refuse.
 - **Idle workers.** A worker that runs no session and serves no call for 30s is let
-  go, giving back its process and descriptors. Accepting backs off after an error like
-  running out of descriptors.
+  go, giving back its process and descriptors. A session that ended holds its worker
+  for the rebind grace, since only that worker keeps its log (decision 21). No stream
+  tells of one that ended with no client connected, so every 10 seconds the daemon asks
+  each worker with an unwatched session what it still runs. Accepting backs off after an
+  error like running out of descriptors.
+- **Ended sessions.** A session that ended, by itself or closed or deleted by any client,
+  leaves its log in its worker, and a subscription cut off from the end rebinds there
+  wherever the session's id runs since. While a client may still come back for an end it
+  was not sent, the daemon is busy and never idle, so a drain waits for it, at most the
+  rebind grace. A client that was sent `SessionEnded`, or detached, holds nothing up. One
+  that was sent the end may still rebind while the daemon runs, since a silent link can
+  lose it.
 - **Logins.** Every daemon client's login site is `Remote`, and a relay passes its own
   site to the children it spawns. The daemon loads no plugin, so it signs in only to
   the built-in providers. A plugin provider's login goes to the worker of the folder
@@ -1012,27 +1049,36 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   questions (`Btw`) like runs, since they call the model. It comes before any run, so
   its session stays `Idle`, as `RequiresAction` means a run waits on an ask, while
   `needs_input` still tells every client and `maki session list` it needs input.
-- **Trust change.** A worker never changes its trust. An acked trust answer, and every
-  open and subscribe, compare the store with the trust the folder's worker chose, and
-  a worker that differs is let go. That covers an answer that moved the trust, a
-  `maki trust` change and an answer given while the worker started. The worker saves
-  and ends its sessions, their streams end without `SessionEnded`, and each session
-  resumes in a new worker on its next open or subscribe.
+- **Trust change.** A worker never changes its trust. An acked trust answer, every open
+  and subscribe, and every prompt or steer before it goes out compare the store with
+  the trust the folder's worker chose, and a worker that differs is let go. A prompt or
+  steer that found it so is refused as a restart. That covers an answer that moved the
+  trust, a `maki trust` change and an answer given while the worker started, so a live
+  worker never runs a prompt under a trust `maki trust remove` took back. The worker
+  saves and ends its sessions, their streams end without `SessionEnded`, and each
+  session resumes in a new worker on its next open or subscribe.
 - **Queues across a trust change.** An answer that moved the trust holds every queue
   of the worker for good, so nothing runs under the trust being replaced. A host saves
   no queue, so before letting the worker go the daemon waits for the commands already
   on their way to it, then takes each queued item out with `QueueRemove`. Only what
-  the worker gave up moves: an item it kept went to a run and must not run again. Once
-  the worker is gone the daemon resumes those sessions in the new worker and resends
-  what it took under the original `CommandKey`s, by a subscription of its own that it
-  then detaches. Until then that work counts as busy and never idle, so no drain or
-  idle stop drops it. A session that ran nothing was never stored, so the new worker
+  the worker gave up moves: an item it kept went to a run and must not run again. Only
+  a session a client still watches keeps what was taken: one with a client subscribed,
+  or subscribing, when its queue is taken, when the old worker is gone and when the
+  items are sent. Otherwise they are dropped. Once the worker is gone the daemon
+  resumes those sessions in the new worker and resends what it took under the original
+  `CommandKey`s, by a subscription of its own that it then detaches, unless a client
+  back first sent them. Until then that work counts as busy and never idle, so no drain
+  or idle stop drops it. A session that ran nothing was never stored, so the new worker
   opens it anew under its id with the `StartConfig` it first opened with. Every call
   that resumes a session at once, the daemon's and any client's, shares one resume,
   since a second open in the new worker would find the session claimed. That resume
   waits until the old worker is gone and the session's claim is let go. A worker
   being let go refuses commands, and its clients' streams end before the daemon's
-  removals, which they must not read as their prompts dropped.
+  removals, which they must not read as their prompts dropped. Held work used to run
+  once after the yes whether or not a client came back. But a `-p` run that ended on a
+  trust ask left its prompt queued, which then ran unattended, maybe under `--yolo`,
+  once someone trusted the folder, and ran twice if the user ran it again. So a prompt
+  never runs once its client left with nobody watching.
 - **Worker crash.** A worker that dies fails its calls in flight with an error naming
   its folder, from its exit status and stderr tail. Its sessions list as `Unreachable`
   (decision 20) until the next subscribe or open resumes them in a new worker, with
@@ -1046,9 +1092,10 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   current.
 - **Control.** `maki/serve/status` and `maki/serve/stop { drain }` share the client
   connection. A drain opens no session for a client and stops the daemon once no
-  session is `Running` or `RequiresAction` and no held work waits for its new worker,
-  so an unanswered trust ask never holds it. `serve.idle_timeout` stops a daemon that
-  had no client, no session in a worker and no held work for that long.
+  session is `Running` or `RequiresAction`, no held work waits for its new worker and no
+  client may come back for the end of a session, so an unanswered trust ask never holds
+  it. `serve.idle_timeout` stops a daemon that had no client, no session in a worker, no
+  held work and no such end for that long.
 
 ## 28. Reaching the daemon
 
@@ -1064,15 +1111,35 @@ The native wire (decision 26) already redials and rebinds, so the transport only
 carry bytes.
 
 **Consequences.**
-- **Starting.** A client of this machine's daemon starts it when none runs, with the env
-  the client started with. `unix:<socket>` never starts a daemon: whoever chose that
-  socket runs it. Two starts that race both spawn a daemon. A daemon that finds the lock
-  held waits until the holder answers on the socket, then exits with code 75, and the
-  client that spawned it connects to the holder. Code 75 means only that another daemon
-  serves. A holder that never answers within the wait, like one that hangs while
-  stopping, makes the new daemon exit with code 69 and an error naming the lock, which
-  its start reports at once. A stopping daemon still holds the lock, so a restart waits
-  for it rather than failing.
+- **Starting.** A client of this machine's daemon starts it when none runs, and so does
+  `maki serve`. The daemon runs on the user's login env, the env a fresh login has,
+  since that is what the user set up for every program, while a client's own env may
+  belong to one project or one moment. The starter runs `env -0` through `$SHELL -l -c`,
+  in `/` and on its base env alone, with stdin null and stderr dropped, and starts the
+  daemon with `env_clear` on what it prints. Two NUL-delimited markers bracket the env,
+  so nothing the profile prints reaches a variable, and reading stops at the second one,
+  so a job the profile left running holds nothing up. The shell gets a session of its
+  own, which leaves it no terminal to read from, and its process group is killed once
+  the env is read or the time is up. The base env is what an allowlist lets through of
+  the starter's env: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_*`, `TZ`,
+  `TMPDIR`, `XDG_*`, `TERM` and `SSH_CONNECTION`. A base variable the login env lacks,
+  like `XDG_RUNTIME_DIR`, is added, and a login value wins over a base one. When `SHELL`
+  is unset, the shell prints no env between the markers, like one whose profile execs
+  another shell, or it runs past 15 seconds, the daemon starts on the base env alone and
+  the starter warns on stderr. So a key exported in a shell profile reaches every
+  worker, and a project's direnv exports, a one-off `export` or a client's `AWS_PROFILE`
+  never does. A key for one project belongs in that project's `.env`. The shell runs
+  only when a start finds no daemon, so a client of a running one never waits on it. The
+  login env may name another `XDG_RUNTIME_DIR` or config than the starter's, so the
+  starter passes the socket it waits on with a hidden `--socket`, which the daemon binds
+  under the same checks as any other. `unix:<socket>` never starts a daemon: whoever
+  chose that socket runs it. Two starts that race both spawn a daemon. A daemon that
+  finds the lock held waits until the holder answers on the socket, then exits with code
+  75, and the client that spawned it connects to the holder. Code 75 means only that
+  another daemon serves. A holder that never answers within the wait, like one that
+  hangs while stopping, makes the new daemon exit with code 69 and an error naming the
+  lock, which its start reports at once. A stopping daemon still holds the lock, so a
+  restart waits for it rather than failing.
 - **The log.** A start moves the last `serve.log` to `serve.log.1` before its daemon
   writes, so the log tail a failed start shows is its own. A start that lost a race
   moves the winner's log aside rather than wiping it.
@@ -1095,13 +1162,24 @@ carry bytes.
 - **Asks.** A host follows its own `unattended_asks`, which may wait for a client that
   never comes. So on a remote host `-p` attends as `Interactive` and denies each
   permission ask itself, unless `--yolo`, and denies at once as it does locally. A trust
-  ask holds every command and no print run can answer it, so `-p` ends at once with an
-  error naming the folder.
+  ask holds every command and no headless run can answer it, so `-p` and the SDK end at
+  once with an error naming the folder and `maki trust add`. Before they end they take
+  their queued prompts back out with `QueueRemove`, and delete the session they made or
+  close the one they resumed, so nothing is left to run once the folder is trusted.
 - **ssh.** ssh keeps the terminal, so a password, second factor or key touch reaches the
   user. Its dial gets a handshake deadline of its own, 10 minutes, long enough for that
   and for the host's daemon to start cold. A socket keeps the short one. ssh runs with
   `-a -x -o ClearAllForwardings=yes`, so no agent, X11 or port forwarding reaches the
-  daemon or the workers it spawns.
+  daemon or the workers it spawns, and `-o ConnectTimeout=30`, so an unreachable host
+  fails a redial in seconds. Its keepalives only see the network, so a stalled ssh or a
+  host side that stopped answering leaves the link open and silent. The client sends
+  `maki/info` every 10s over ssh, and gives up a link that leaves one unanswered while no
+  byte moved either way for as long, which the redial then replaces. Bytes count inside
+  a line too: on a slow link the probe waits behind a large upload, or its answer behind
+  the host's output, and a redial would only start that over. ssh's stderr, which
+  carries the host's, reaches the client terminal without escapes or control characters
+  other than newline and tab, so a hostile host cannot drive it. A worker's stderr tail
+  inside an error is cleaned the same way.
 - **Editors.** `maki acp --attach` takes the folders the editor sends as they are, so it
   only reaches this machine's daemon. A project on another machine runs its agent there,
   as Zed's remote projects do. A login before any session names the folder the process

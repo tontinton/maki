@@ -256,7 +256,10 @@ pub async fn run(run: &Headless<'_>) -> Result<bool> {
     };
 
     let stop = run.stop.clone();
-    loop {
+    let failure = loop {
+        if let Some(refusal) = sdk.refused_trust().await {
+            break Some(refusal);
+        }
         tokio::select! {
             // Raced with the stop, so a signal does not wait for the next line.
             next = stop.race(stdin::read_line()), if sdk.input_open => match next {
@@ -266,17 +269,16 @@ pub async fn run(run: &Headless<'_>) -> Result<bool> {
             },
             event = sdk.session.next() => match event {
                 Some(event) => sdk.on_event(&event).await?,
-                None => break,
+                None => break sdk.session.cut_off(cli),
             },
         }
-    }
-    let cut_off = sdk.session.cut_off(cli);
-    if let Some(message) = &cut_off {
+    };
+    if let Some(message) = &failure {
         sdk.emit_result(RunResult::unrun(Vec::new(), message.clone(), None))?;
     }
     drop(sdk);
     let _ = writer_task.await;
-    Ok(cut_off.is_none())
+    Ok(failure.is_none())
 }
 
 fn init(view: &SessionView, cwd: &Path, model: &str, mode: PermissionMode) -> Value {
@@ -469,6 +471,16 @@ impl Sdk {
         }
         // An ended session already said why on its stream.
         let _ = self.session.send(Command::EndInput).await;
+    }
+
+    /// A trust ask holds every command until someone answers, and this
+    /// client cannot, so the run ends. Its prompts come back off the host,
+    /// which would otherwise run them unwatched once the folder is trusted.
+    async fn refused_trust(&mut self) -> Option<String> {
+        let refusal = self.session.untrusted()?;
+        let queued = self.sent.keys().cloned().collect();
+        self.session.abandon(queued).await;
+        Some(refusal)
     }
 
     /// An ask that reaches a closed stdin is denied here, so a wake's ask
@@ -689,10 +701,16 @@ fn deny_with(guidance: String) -> PermissionAnswer {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::CommandInfo;
+    use std::sync::Arc;
+
+    use clap::Parser;
+    use maki_protocol::{CommandInfo, ListFilter};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::claude_stream::testing::untrusted_host;
+    use crate::cli::Cli;
 
     const DENY_MESSAGE: &str = "not now";
     const OUTSTANDING_REQ: &str = "req_1";
@@ -700,6 +718,69 @@ mod tests {
     const COMMAND_NAME: &str = "compact";
     const COMMAND_DESCRIPTION: &str = "Summarize the conversation";
     const COMMAND_HINT: &str = "[focus]";
+    const SDK_ARGS: [&str; 4] = ["maki", "-p", "--input-format", "stream-json"];
+    const PROMPT: &str = "fix the build";
+    const TRUST_HINT: &str = "maki trust add";
+    const NOT_OPENED: &str = "the session opens on the host";
+    const NOT_SENT: &str = "the prompt is sent";
+    const NOT_REFUSED: &str = "the run went on past a trust ask it cannot answer";
+    const NOT_NAMED: &str = "the error names neither the folder nor how to trust it";
+    const NOT_LISTED: &str = "the host lists its sessions";
+    const LEFT_BEHIND: &str = "the run left a session or a prompt on the host";
+
+    fn sdk_over(session: HeadlessSession) -> (Sdk, UnboundedReceiver<String>) {
+        let (lines, written) = unbounded_channel();
+        let writer = Writer {
+            session_id: session.id().clone(),
+            lines,
+        };
+        let sdk = Sdk {
+            session,
+            writer,
+            stream: ClaudeStream::new(false, claude_tool_name),
+            startup_model: String::new(),
+            mode: PermissionMode::Default,
+            sent: HashMap::new(),
+            woken: None,
+            requests: HashMap::new(),
+            request_counter: 0,
+            reported: SessionTotals::default(),
+            input_open: true,
+        };
+        (sdk, written)
+    }
+
+    /// The SDK cannot answer the host's trust ask, so the run ends at once
+    /// with an error naming the folder rather than wait for good. It takes
+    /// its prompt and session back off the host, which would otherwise run
+    /// the prompt unwatched once someone trusts the folder.
+    #[tokio::test(start_paused = true)]
+    async fn a_trust_ask_ends_the_run_and_leaves_nothing_behind() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = untrusted_host(state.path(), cwd.path());
+        let cli = Cli::parse_from(SDK_ARGS);
+        let frontend = Frontend {
+            name: CLIENT,
+            kind: ClientKind::Sdk,
+            attendance: Attendance::Interactive,
+            config: StartConfig::default(),
+            unattended_asks: None,
+        };
+        let session = HeadlessSession::open(Arc::clone(&host), &cli, cwd.path(), frontend)
+            .await
+            .expect(NOT_OPENED);
+        let (mut sdk, _written) = sdk_over(session);
+        sdk.prompt(json!(PROMPT)).await.expect(NOT_SENT);
+
+        let refusal = sdk.refused_trust().await.expect(NOT_REFUSED);
+
+        let folder = cwd.path().canonicalize().unwrap().display().to_string();
+        for named in [folder.as_str(), TRUST_HINT] {
+            assert!(refusal.contains(named), "{NOT_NAMED}: {refusal}");
+        }
+        let left = host.list(ListFilter::default()).await.expect(NOT_LISTED);
+        assert!(left.is_empty(), "{LEFT_BEHIND}: {left:?}");
+    }
 
     #[test_case("default", PermissionMode::Default)]
     #[test_case("acceptEdits", PermissionMode::AcceptEdits)]

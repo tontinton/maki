@@ -7,15 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, eyre};
+use color_eyre::eyre::{Context, bail, eyre};
 use futures::StreamExt;
 use maki_agent::CancelToken;
 use maki_config::UnattendedAsks;
+use maki_otel::emit::START_FRESH;
 use maki_protocol::{
-    ApiError, AskKinds, Attendance, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
-    CommandKey, EventStream, ExcludedTools, HostInfo, Policy, QuestionMode, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber,
-    SubscriptionId, UiSupport,
+    ApiError, Ask, AskKinds, Attendance, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
+    CommandKey, EventStream, ExcludedTools, HostInfo, Policy, QuestionMode, QueueItemId, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionTotals, SessionView, StartConfig, SubscribeRequest,
+    Subscriber, SubscriptionId, UiSupport,
 };
 use maki_server::services::mcp::McpStartup;
 use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
@@ -44,6 +45,14 @@ const CANCEL_TIMED_OUT: &str = "the host did not answer in time";
 const RUN_MAY_GO_ON: &str = "the run may still be going on the host";
 const STREAM_ENDED: &str = "the stream ended before the session did";
 const RESUME_WITH: &str = "resume it with";
+const UNTRUSTED_HOST_FOLDER: &str = "the host has not trusted this folder, which no `-p` or SDK run can answer: run `maki trust add` there first";
+const NOT_WITHDRAWN: &str = "a prompt stays queued on the host";
+const SESSION_LEFT: &str = "the session stays on the host";
+/// A host that never ends the catch-up would hold the run before its
+/// first event for good.
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+const NOT_CAUGHT_UP: &str = "the stream ended before the session caught up";
+const CATCH_UP_TIMED_OUT: &str = "the host did not catch the session up within";
 
 /// Where a headless run's session runs.
 pub enum Host<'a> {
@@ -101,6 +110,8 @@ pub struct HeadlessSession {
     remote_stop: Option<CancelToken>,
     /// Whether `SessionEnded` came, else the stream was cut off.
     ended: bool,
+    /// Whether this run made the session, which a fork does too.
+    created: bool,
 }
 
 impl HeadlessSession {
@@ -157,7 +168,11 @@ impl HeadlessSession {
             .map_err(|e| eyre!(e.describe(&host.info())))
             .context("subscribe to the session")?;
         let mut feed = Feed::new(subscription.events);
-        feed.catch_up().await;
+        match timeout(CATCH_UP_TIMEOUT, feed.catch_up()).await {
+            Ok(true) => {}
+            Ok(false) => bail!(NOT_CAUGHT_UP),
+            Err(_) => bail!("{CATCH_UP_TIMED_OUT} {}s", CATCH_UP_TIMEOUT.as_secs()),
+        }
         Ok(Self {
             host,
             id: info.id,
@@ -165,6 +180,7 @@ impl HeadlessSession {
             feed,
             remote_stop: None,
             ended: false,
+            created: start_type == START_FRESH,
         })
     }
 
@@ -271,6 +287,43 @@ impl HeadlessSession {
         })
     }
 
+    /// Why the run cannot go on: the host waits on its folder's trust,
+    /// which holds every command until someone answers, and a headless run
+    /// never can. The ask may come in the catch-up or live.
+    pub fn untrusted(&self) -> Option<String> {
+        self.feed
+            .view
+            .asks
+            .iter()
+            .find_map(|pending| match &pending.ask {
+                Ask::Trust { path, .. } => {
+                    Some(format!("{UNTRUSTED_HOST_FOLDER} ({})", path.display()))
+                }
+                _ => None,
+            })
+    }
+
+    /// Leaves nothing on the host of a run that cannot go on. `queued` comes
+    /// back out of the queue, so it never runs once this client is gone,
+    /// and a later run of the same prompt never runs it twice. The session
+    /// this run made is deleted, and one it resumed is closed.
+    pub async fn abandon(&mut self, queued: Vec<QueueItemId>) {
+        for item in queued {
+            if let Err(error) = self.send(Command::QueueRemove { item }).await {
+                warn!(%error, session = %self.id, "{NOT_WITHDRAWN}");
+            }
+        }
+        let id = self.id.clone();
+        let left = match self.created {
+            true => self.host.delete(id).await,
+            false => self.host.close(id).await.map(drop),
+        };
+        match left {
+            Ok(()) | Err(ApiError::Ended { .. } | ApiError::NotFound { .. }) => {}
+            Err(error) => warn!(%error, session = %self.id, "{SESSION_LEFT}"),
+        }
+    }
+
     /// What this process spent of the session's final `totals`.
     pub fn spent(&self, totals: &SessionTotals) -> SessionTotals {
         since(totals, &self.feed.carried)
@@ -335,14 +388,16 @@ impl Feed {
         }
     }
 
-    async fn catch_up(&mut self) {
+    /// `false` when the stream ended first.
+    async fn catch_up(&mut self) -> bool {
         while let Some(event) = self.events.next().await {
             let caught_up = matches!(event.event, SessionEvent::ReplayComplete);
             self.fold(&event);
             if caught_up {
-                return;
+                return true;
             }
         }
+        false
     }
 
     /// Cancel safe: state changes only once an event arrived.
@@ -365,6 +420,33 @@ fn carry(carried: &mut SessionTotals, view: &SessionView, event: &Sequenced) {
         && *turn == SessionTotals::default()
     {
         add(carried, &since(totals, &view.root.totals));
+    }
+}
+
+#[cfg(test)]
+pub mod testing {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use maki_config::PROJECT_DIR;
+    use maki_protocol::SessionApi;
+    use maki_server::testing::{ScriptedProvider, asking_trust_host};
+    use maki_storage::StateDir;
+
+    const GIT_DIR: &str = ".git";
+    const INIT_FILE: &str = "init.lua";
+    const GATED_INIT: &str = "return {}";
+
+    /// A host as `maki serve` runs a worker in `folder`, which ships a gated
+    /// file nobody answered for, so each session asks for its trust first.
+    pub fn untrusted_host(state: &Path, folder: &Path) -> Arc<dyn SessionApi> {
+        fs::create_dir(folder.join(GIT_DIR)).unwrap();
+        fs::create_dir(folder.join(PROJECT_DIR)).unwrap();
+        fs::write(folder.join(PROJECT_DIR).join(INIT_FILE), GATED_INIT).unwrap();
+        let storage = StateDir::from_path(state.to_path_buf());
+        let model = ScriptedProvider::new(Vec::new());
+        Arc::new(asking_trust_host(model, storage, folder))
     }
 }
 
@@ -422,7 +504,7 @@ mod tests {
         ]);
         let mut feed = Feed::new(Box::pin(events));
 
-        feed.catch_up().await;
+        assert!(feed.catch_up().await, "{NOT_CAUGHT_UP}");
         assert_eq!(feed.view.title.as_deref(), Some(TITLE));
 
         assert_eq!(feed.next().await, Some(live));

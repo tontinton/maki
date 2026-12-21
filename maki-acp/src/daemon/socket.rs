@@ -110,11 +110,23 @@ pub struct Bound {
     _lock: File,
 }
 
+impl Bound {
+    /// Whether the socket it bound is still at its path. Something like
+    /// logind removing the runtime dir takes it away under a live daemon,
+    /// which no client can reach from then on. An error says nothing of the
+    /// socket, like a passing I/O failure, so it reads as neither.
+    pub fn in_place(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) => Ok(meta.dev() == self.dev && meta.ino() == self.ino),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl Drop for Bound {
     fn drop(&mut self) {
-        let ours = fs::symlink_metadata(&self.path)
-            .is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino);
-        if !ours {
+        if !matches!(self.in_place(), Ok(true)) {
             return;
         }
         if let Err(error) = fs::remove_file(&self.path) {
@@ -304,11 +316,15 @@ mod tests {
     const SOCKET_FILE_B: &str = "/run/maki/serve.b";
     const LINKED_DIR: &str = "linked";
     const NESTED_DIR: &str = "maki";
+    const MOVED_DIR: &str = "moved";
     const OPEN_DIR_MODE: u32 = 0o755;
     const SHARED_SOCKET_MODE: u32 = 0o666;
     const REFUSED: &str = "the check let it through";
     const LISTENS: &str = "the daemon binds its socket";
     const REACHED: &str = "the client reaches its own daemon";
+    const NOT_IN_PLACE: &str = "the socket the daemon just bound is not in place";
+    const READS_AS_KNOWN: &str = "a failed check reads as the socket kept or lost";
+    const STILL_IN_PLACE: &str = "a socket taken away still reads as in place";
 
     fn other_uid() -> u32 {
         own_uid().wrapping_add(OTHER_UID_OFFSET)
@@ -402,6 +418,39 @@ mod tests {
         drop(bound);
 
         assert_eq!(fs::symlink_metadata(&path).is_ok(), replaced);
+    }
+
+    #[test_case(false ; "removed")]
+    #[test_case(true ; "replaced")]
+    #[tokio::test]
+    async fn a_socket_taken_from_under_the_daemon_is_no_longer_in_place(replaced: bool) {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join(NESTED_DIR).join(SOCKET_FILE);
+        let bound = listen(&path).await.expect(LISTENS);
+        assert!(bound.in_place().unwrap(), "{NOT_IN_PLACE}");
+
+        fs::remove_file(&path).unwrap();
+        let _replacement = replaced.then(|| StdListener::bind(&path).unwrap());
+
+        assert!(!bound.in_place().unwrap(), "{STILL_IN_PLACE}");
+    }
+
+    /// A loop of links on the way to the socket fails the check for root
+    /// too, where a closed directory would not.
+    #[tokio::test]
+    async fn a_socket_that_cannot_be_checked_is_not_lost() {
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join(NESTED_DIR);
+        let moved = root.path().join(MOVED_DIR);
+        let bound = listen(&dir.join(SOCKET_FILE)).await.expect(LISTENS);
+
+        fs::rename(&dir, &moved).unwrap();
+        symlink(&dir, &dir).unwrap();
+        assert!(bound.in_place().is_err(), "{READS_AS_KNOWN}");
+
+        fs::remove_file(&dir).unwrap();
+        fs::rename(&moved, &dir).unwrap();
+        assert!(bound.in_place().unwrap(), "{NOT_IN_PLACE}");
     }
 
     #[tokio::test]

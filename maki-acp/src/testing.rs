@@ -164,8 +164,13 @@ mod raw_peer {
 
     impl RawPeer {
         pub async fn recv(&mut self) -> Value {
-            let line = self.lines.next_line().await.unwrap().expect(PEER_GONE);
-            serde_json::from_str(&line).unwrap()
+            self.next().await.expect(PEER_GONE)
+        }
+
+        /// `None` once the connection ended its output.
+        pub async fn next(&mut self) -> Option<Value> {
+            let line = self.lines.next_line().await.unwrap()?;
+            Some(serde_json::from_str(&line).unwrap())
         }
 
         /// `true` once the connection ended its output.

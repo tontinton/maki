@@ -19,8 +19,8 @@ use std::vec;
 use futures::Stream;
 use maki_protocol::{
     AttachedClient, ContextFill, EndReason, LogEpoch, Origin, ResumePoint, Seq, Sequenced,
-    SessionEvent, SessionTotals, SessionView, Subscriber, Subscription, SubscriptionId, ThreadView,
-    ToolBodyPatch, UiRequest,
+    SessionEvent, SessionId, SessionTotals, SessionView, Subscriber, Subscription, SubscriptionId,
+    ThreadView, ToolBodyPatch, UiRequest,
 };
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tokio::time::Instant;
@@ -204,19 +204,8 @@ impl EventLog {
         }
     }
 
-    /// The logged events after `seq`, `None` once the tail no longer holds
-    /// them all, or for a `seq` past the head.
     fn after(&self, seq: Seq) -> Option<Vec<Arc<Sequenced>>> {
-        let evicted = self.head.0 - self.tail.len() as u64;
-        let skip = usize::try_from(seq.0.checked_sub(evicted)?)
-            .ok()
-            .filter(|&skip| skip <= self.tail.len())?;
-        Some(
-            self.tail
-                .range(skip..)
-                .map(|logged| Arc::clone(&logged.event))
-                .collect(),
-        )
+        logged_after(&self.tail, self.head, seq)
     }
 
     pub(super) fn clients(&self) -> &[Client] {
@@ -245,12 +234,7 @@ impl EventLog {
             .filter(|point| point.epoch == self.epoch)
             .and_then(|point| self.after(point.seq))
             .unwrap_or_else(|| prefix(&self.view, head).into_iter().map(Arc::new).collect());
-        catchup.push(Arc::new(Sequenced {
-            seq: head,
-            origin: None,
-            by: None,
-            event: SessionEvent::ReplayComplete,
-        }));
+        catchup.push(replay_complete(head));
         let (feed, live) = channel(self.feed_capacity + END_SLOT);
         self.streams += 1;
         let stream = self.streams;
@@ -282,12 +266,34 @@ impl EventLog {
             events: Box::pin(Feed {
                 catchup: catchup.into_iter(),
                 live,
-                _gone: GoneGuard {
+                _gone: Some(GoneGuard {
                     gone: self.gone.clone(),
                     subscription: id,
                     stream,
-                },
+                }),
             }),
+        }
+    }
+
+    /// What stays once the session ended, which was just published. The
+    /// live streams end after it, and every subscription gets the rebind
+    /// grace a dropped one has.
+    pub(super) fn close(&mut self) -> Ended {
+        let until = grace_end(self.rebind_grace);
+        let clients = self
+            .clients
+            .drain(..)
+            .map(|client| match client.link {
+                Link::Live(_) => (client.id, until),
+                Link::Dropped { until: dropped } => (client.id, dropped),
+            })
+            .collect();
+        Ended {
+            epoch: self.epoch.clone(),
+            head: self.head,
+            tail: mem::take(&mut self.tail),
+            bytes: mem::take(&mut self.tail_bytes),
+            clients,
         }
     }
 
@@ -375,6 +381,149 @@ impl EventLog {
     }
 }
 
+/// The log of a session that ended. A link can fail without either end
+/// noticing, so even a stream that was live at the end may have lost it.
+/// Its subscription rebinds here within its grace and reads the rest of the
+/// log, the end included.
+pub(super) struct Ended {
+    epoch: LogEpoch,
+    head: Seq,
+    tail: VecDeque<Logged>,
+    bytes: usize,
+    /// Each subscription a rebind may take back, until its grace ends.
+    clients: Vec<(SubscriptionId, Option<Instant>)>,
+}
+
+impl Ended {
+    /// `None` unless `rebind` is one of its subscriptions within its grace
+    /// and the log still holds what came after `resume`. Anything else is a
+    /// new view, and no session is left to show it.
+    fn rebind(
+        &self,
+        resume: Option<&ResumePoint>,
+        rebind: &SubscriptionId,
+    ) -> Option<Subscription> {
+        let now = Instant::now();
+        let (id, _) = self
+            .clients
+            .iter()
+            .find(|(id, until)| id == rebind && until.is_none_or(|until| until > now))?;
+        let point = resume.filter(|point| point.epoch == self.epoch)?;
+        let mut catchup = logged_after(&self.tail, self.head, point.seq)?;
+        catchup.push(replay_complete(self.head));
+        let (_, live) = channel(1);
+        Some(Subscription {
+            id: id.clone(),
+            epoch: self.epoch.clone(),
+            events: Box::pin(Feed {
+                catchup: catchup.into_iter(),
+                live,
+                _gone: None,
+            }),
+        })
+    }
+
+    fn expired(&self) -> bool {
+        let now = Instant::now();
+        self.clients
+            .iter()
+            .all(|(_, until)| until.is_some_and(|until| until <= now))
+    }
+
+    /// When the last grace ends, `None` for one too long for the clock.
+    fn expiry(&self) -> Option<Instant> {
+        self.clients
+            .iter()
+            .map(|(_, until)| *until)
+            .collect::<Option<Vec<Instant>>>()?
+            .into_iter()
+            .max()
+    }
+}
+
+/// The logs of the sessions that ended, oldest first. A session resumed and
+/// ended again within the grace has one for each time. The default keeps
+/// none.
+#[derive(Default)]
+pub(super) struct EndedLogs {
+    logs: VecDeque<(SessionId, Ended)>,
+    /// What they may hold on to together, measured on the wire.
+    max_bytes: usize,
+}
+
+impl EndedLogs {
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Self {
+            logs: VecDeque::new(),
+            max_bytes,
+        }
+    }
+
+    /// Evicts the oldest logs past the budget. Returns when `log` expires,
+    /// which is for the caller to come back for with [`Self::expire`].
+    pub(super) fn keep(&mut self, session: SessionId, log: Ended) -> Option<Instant> {
+        self.expire();
+        if log.expired() {
+            return None;
+        }
+        let expiry = log.expiry();
+        self.logs.push_back((session, log));
+        let mut bytes: usize = self.logs.iter().map(|(_, log)| log.bytes).sum();
+        while bytes > self.max_bytes {
+            let Some((_, evicted)) = self.logs.pop_front() else {
+                break;
+            };
+            bytes -= evicted.bytes;
+        }
+        expiry.filter(|_| !self.logs.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.logs.is_empty()
+    }
+
+    pub(super) fn expire(&mut self) {
+        self.logs.retain(|(_, log)| !log.expired());
+    }
+
+    /// The rest of the log that knows `rebind`.
+    pub(super) fn rebind(
+        &self,
+        session: &SessionId,
+        resume: Option<&ResumePoint>,
+        rebind: &SubscriptionId,
+    ) -> Option<Subscription> {
+        self.logs
+            .iter()
+            .filter(|(ended, _)| ended == session)
+            .find_map(|(_, log)| log.rebind(resume, rebind))
+    }
+}
+
+/// The logged events after `seq`, `None` once `tail` no longer holds them
+/// all, or for a `seq` past `head`.
+fn logged_after(tail: &VecDeque<Logged>, head: Seq, seq: Seq) -> Option<Vec<Arc<Sequenced>>> {
+    let evicted = head.0 - tail.len() as u64;
+    let skip = usize::try_from(seq.0.checked_sub(evicted)?)
+        .ok()
+        .filter(|&skip| skip <= tail.len())?;
+    Some(
+        tail.range(skip..)
+            .map(|logged| Arc::clone(&logged.event))
+            .collect(),
+    )
+}
+
+fn replay_complete(head: Seq) -> Arc<Sequenced> {
+    Arc::new(Sequenced {
+        seq: head,
+        origin: None,
+        by: None,
+        event: SessionEvent::ReplayComplete,
+    })
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -413,7 +562,8 @@ impl Write for ByteCounter {
 struct Feed {
     catchup: vec::IntoIter<Arc<Sequenced>>,
     live: Receiver<Arc<Sequenced>>,
-    _gone: GoneGuard,
+    /// `None` for an ended session's, which no driver is left to tell.
+    _gone: Option<GoneGuard>,
 }
 
 impl Stream for Feed {
@@ -668,6 +818,7 @@ mod tests {
     use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, UiSupport};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time;
 
     use super::*;
 
@@ -680,6 +831,10 @@ mod tests {
     const RETAINED: usize = 4;
     const EVICTED: u64 = TITLES - RETAINED as u64;
     const OTHER_EPOCH: &str = "an epoch of another host";
+    /// Titles after the cut, fewer than `RETAINED` with the end.
+    const MISSED: u64 = 2;
+    const NOT_REBOUND: &str = "the ended log refused a rebind within its grace";
+    const REBOUND: &str = "the ended log took back what it should not";
 
     fn settings() -> HostSettings {
         HostSettings {
@@ -809,6 +964,88 @@ mod tests {
             ),
             "{read:?}"
         );
+    }
+
+    /// A stream live at the end may still have lost it, on a link that
+    /// failed with neither end noticing, so its subscription rebinds to the
+    /// rest of the log, the end included.
+    #[tokio::test]
+    async fn a_rebind_after_the_end_reads_the_rest_of_the_log() {
+        let mut log = log();
+        let cut_off = log.attach(subscriber(), None, None);
+        let resume = ResumePoint {
+            epoch: log.epoch.clone(),
+            seq: log.head,
+        };
+        titled(&mut log, MISSED);
+        log.end(EndReason::Completed, SessionTotals::default());
+
+        let ended = log.close();
+        let rebound = ended.rebind(Some(&resume), &cut_off.id).expect(NOT_REBOUND);
+
+        let read: Vec<Sequenced> = rebound.events.collect().await;
+        let head = resume.seq.0 + MISSED + 1;
+        let seqs: Vec<Seq> = read.iter().map(|event| event.seq).collect();
+        let expected: Vec<Seq> = (resume.seq.0 + 1..=head).chain([head]).map(Seq).collect();
+        assert_eq!(rebound.id, cut_off.id);
+        assert_eq!(seqs, expected);
+        assert!(
+            matches!(
+                read.iter().rev().nth(1).map(|event| &event.event),
+                Some(SessionEvent::SessionEnded { .. })
+            ),
+            "{read:?}"
+        );
+    }
+
+    #[test_case(false ; "another_subscription")]
+    #[test_case(true ; "past_its_grace")]
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_log_takes_back_only_its_subscriptions_within_their_grace(late: bool) {
+        let mut log = log();
+        let own = log.attach(subscriber(), None, None).id;
+        let other = SubscriptionId(mint());
+        let resume = ResumePoint {
+            epoch: log.epoch.clone(),
+            seq: log.head,
+        };
+        log.end(EndReason::Completed, SessionTotals::default());
+        let ended = log.close();
+        if late {
+            time::advance(GRACE).await;
+        }
+
+        let rebind = if late { &own } else { &other };
+        assert!(ended.rebind(Some(&resume), rebind).is_none(), "{REBOUND}");
+        assert_eq!(ended.expired(), late);
+    }
+
+    /// A session that ended with one client, whose log holds a title.
+    fn ended_log() -> Ended {
+        let mut log = log();
+        log.attach(subscriber(), None, None);
+        titled(&mut log, 1);
+        log.end(EndReason::Completed, SessionTotals::default());
+        log.close()
+    }
+
+    #[test_case(0, 0 ; "off_by_default")]
+    #[test_case(1, 1 ; "room_for_one")]
+    #[test_case(2, 2 ; "room_for_both")]
+    #[tokio::test]
+    async fn ended_logs_stay_within_their_budget_newest_first(room: usize, kept: usize) {
+        let sessions = [CLIENT, TITLE].map(|id| SessionId(id.into()));
+        let ended = [ended_log(), ended_log()];
+        let largest = ended.iter().map(|log| log.bytes).max().unwrap();
+        let mut logs = EndedLogs::new(room * largest);
+
+        for (session, log) in sessions.iter().zip(ended) {
+            logs.keep(session.clone(), log);
+        }
+
+        let left: Vec<&SessionId> = logs.logs.iter().map(|(session, _)| session).collect();
+        let newest: Vec<&SessionId> = sessions.iter().skip(sessions.len() - kept).collect();
+        assert_eq!(left, newest);
     }
 
     #[test_case(false ; "by_count")]

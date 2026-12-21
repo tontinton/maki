@@ -7,10 +7,13 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::{Value, json};
+
+use crate::harness::HANG_GUARD;
 
 const LOOPBACK: &str = "127.0.0.1:0";
 const MESSAGES_PATH: &str = "/v1/messages";
@@ -31,6 +34,7 @@ const SCRIPT_EXHAUSTED: &str = "golden: the script has no turn left for this req
 const NOT_SCRIPTED: &str = "golden: only POST /v1/messages is scripted";
 const BIND_FAILED: &str = "cannot bind the scripted provider";
 const DRAIN_BUFFER: usize = 1024;
+const NEVER_REQUESTED: &str = "the gated request never reached the provider";
 
 /// One answer to one model request. The stop reason follows from the kind:
 /// text ends the turn, a tool call asks for its result.
@@ -46,6 +50,55 @@ pub enum Turn {
     Stall(&'static str),
     /// A non-retryable API error.
     Fail(&'static str),
+    /// Says the request came, then answers as `then` once the test opens
+    /// the gate, so the test acts while the run waits on the model.
+    Gated {
+        gate: Gate,
+        then: Box<Turn>,
+    },
+}
+
+/// The provider's side of a gate.
+pub struct Gate {
+    arrived: Sender<()>,
+    opened: Receiver<()>,
+}
+
+impl Gate {
+    /// A test that let go of its side never opens it, so the turn goes on.
+    fn pass(self) {
+        let _ = self.arrived.send(());
+        let _ = self.opened.recv();
+    }
+}
+
+/// The test's side of a gate.
+pub struct GateKeeper {
+    arrived: Receiver<()>,
+    opened: Sender<()>,
+}
+
+impl GateKeeper {
+    pub fn await_request(&self) {
+        self.arrived
+            .recv_timeout(HANG_GUARD)
+            .expect(NEVER_REQUESTED);
+    }
+
+    pub fn open(&self) {
+        let _ = self.opened.send(());
+    }
+}
+
+pub fn gate() -> (Gate, GateKeeper) {
+    let (arrived, arrival) = channel();
+    let (open, opened) = channel();
+    let gate = Gate { arrived, opened };
+    let keeper = GateKeeper {
+        arrived: arrival,
+        opened: open,
+    };
+    (gate, keeper)
 }
 
 impl Turn {
@@ -127,6 +180,13 @@ fn answer(stream: TcpStream, script: &Mutex<Script>) {
         script.requests.push(request.body);
         script.turns.pop_front()
     };
+    let turn = match turn {
+        Some(Turn::Gated { gate, then }) => {
+            gate.pass();
+            Some(*then)
+        }
+        turn => turn,
+    };
     let (status, content_type, body) = match turn {
         Some(Turn::Text(text)) => (
             OK,
@@ -154,7 +214,9 @@ fn answer(stream: TcpStream, script: &Mutex<Script>) {
             return;
         }
         Some(Turn::Fail(message)) => (BAD_REQUEST, JSON_CONTENT_TYPE, error_body(message)),
-        None => (BAD_REQUEST, JSON_CONTENT_TYPE, error_body(SCRIPT_EXHAUSTED)),
+        Some(Turn::Gated { .. }) | None => {
+            (BAD_REQUEST, JSON_CONTENT_TYPE, error_body(SCRIPT_EXHAUSTED))
+        }
     };
     respond(&stream, status, content_type, &body);
 }

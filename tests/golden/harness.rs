@@ -25,12 +25,12 @@ pub const WRITE_TOOL: &str = "write";
 pub const BASH_TOOL: &str = "bash";
 
 /// Only a guard against a hung binary: every wait ends on a protocol message.
-const HANG_GUARD: Duration = Duration::from_secs(120);
-const BINARY: &str = env!("CARGO_BIN_EXE_maki");
+pub const HANG_GUARD: Duration = Duration::from_secs(120);
+pub const BINARY: &str = env!("CARGO_BIN_EXE_maki");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const PATH_VAR: &str = "PATH";
-const HOME_VAR: &str = "HOME";
+pub const PATH_VAR: &str = "PATH";
+pub const HOME_VAR: &str = "HOME";
 const API_KEY_VAR: &str = "ANTHROPIC_API_KEY";
 const API_KEY: &str = "sk-ant-api03-golden";
 /// Every provider that could answer on loopback without a key is pointed at
@@ -237,10 +237,7 @@ impl Sandbox {
             .env_clear()
             .env(HOME_VAR, &self.home)
             .envs(XDG_DIRS.map(|(var, dir)| (var, self.home.join(dir))))
-            .envs(PROVIDER_HOST_VARS.map(|var| (var, provider.origin())))
-            .env(API_KEY_VAR, API_KEY)
-            .env(ALL_PROXY_VAR, DEAD_PROXY)
-            .env(NO_PROXY_VAR, LOOPBACK_HOSTS)
+            .envs(provider_env(provider))
             .env(GIT_CEILING_VAR, &self.root);
         if let Some(path) = env::var_os(PATH_VAR) {
             command.env(PATH_VAR, path);
@@ -324,6 +321,18 @@ impl Sandbox {
     }
 }
 
+/// Points every provider the binary could reach at the script.
+pub fn provider_env(provider: &ScriptedProvider) -> Vec<(&'static str, &str)> {
+    PROVIDER_HOST_VARS
+        .map(|var| (var, provider.origin()))
+        .into_iter()
+        .chain([
+            (API_KEY_VAR, API_KEY),
+            (ALL_PROXY_VAR, DEAD_PROXY),
+            (NO_PROXY_VAR, LOOPBACK_HOSTS),
+        ])
+        .collect()
+}
 fn display(path: &Path) -> String {
     path.display().to_string()
 }
@@ -394,7 +403,7 @@ fn without_estimated_context(meta: &mut Value) {
 /// One scripted provider serves one session, and a session's requests only
 /// grow at the end (the append-only invariant in AGENTS.md). Anything else
 /// voids the prompt cache, so it fails here rather than in a snapshot diff.
-fn assert_append_only(requests: &[Value]) {
+pub fn assert_append_only(requests: &[Value]) {
     for (index, pair) in requests.windows(2).enumerate() {
         let [prev, next] = [&pair[0], &pair[1]].map(without_cache_control);
         let request = index + 2;
@@ -586,6 +595,21 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+
+    pub fn stderr(&self) -> &str {
+        &self.stderr
+    }
+
+    pub fn received(&self) -> impl Iterator<Item = &Value> {
+        self.transcript.iter().filter_map(|line| match line {
+            Line::Received(value) => Some(value),
+            Line::Sent(_) | Line::Raw(_) => None,
+        })
+    }
+
     fn reported_session_id(&self) -> Option<String> {
         self.transcript.iter().find_map(|line| match line {
             Line::Received(value) => value

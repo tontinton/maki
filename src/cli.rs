@@ -549,6 +549,10 @@ pub enum Command {
         /// Run the daemon here instead of in the background, as a service manager expects
         #[arg(long)]
         foreground: bool,
+        /// Set by the start that spawns the daemon, whose env may resolve
+        /// another socket than the one the start waits on
+        #[arg(long, hide = true, requires = "foreground", value_name = "PATH")]
+        socket: Option<PathBuf>,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt(PromptArgs),

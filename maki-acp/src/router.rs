@@ -93,6 +93,7 @@ const STDERR_GRACE: Duration = Duration::from_secs(1);
 const STDERR_TAIL_LINES: usize = 8;
 const ESC: char = '\x1b';
 const CSI_START: char = '[';
+const KEPT_CONTROLS: [char; 2] = ['\n', '\t'];
 /// A child closes its sessions on end of input, `SessionEnd` hooks included.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// How long `session/list` waits for each worker's pages. A worker scans the
@@ -958,7 +959,7 @@ async fn copy_stderr(stderr: Box<dyn AsyncRead + Send + Unpin>) -> Vec<String> {
     while let Ok(Some(line)) = lines.next_line().await {
         let _ = ours.write_all(line.as_bytes()).await;
         let _ = ours.write_all(b"\n").await;
-        let plain = strip_ansi(&line);
+        let plain = plain_text(&line);
         if plain.trim().is_empty() {
             continue;
         }
@@ -970,13 +971,18 @@ async fn copy_stderr(stderr: Box<dyn AsyncRead + Send + Unpin>) -> Vec<String> {
     tail.into()
 }
 
-/// Drops CSI escape sequences, the only kind an eyre report or a log uses.
-fn strip_ansi(line: &str) -> String {
-    let mut plain = String::with_capacity(line.len());
-    let mut chars = line.chars();
+/// Drops CSI escape sequences, the only kind an eyre report or a log uses,
+/// and every other control character but a newline and a tab. A child's or
+/// a host's output reaches a terminal or an editor through it, so it can
+/// never drive them.
+pub fn plain_text(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
     while let Some(c) = chars.next() {
         if c != ESC {
-            plain.push(c);
+            if !c.is_control() || KEPT_CONTROLS.contains(&c) {
+                plain.push(c);
+            }
             continue;
         }
         if chars.next() == Some(CSI_START) {
@@ -1741,12 +1747,16 @@ mod router_tests {
 mod tests {
     use test_case::test_case;
 
-    use super::strip_ansi;
+    use super::plain_text;
 
     #[test_case("plain", "plain" ; "no_escapes")]
     #[test_case("\x1b[1;31merror\x1b[0m: bad", "error: bad" ; "colors")]
     #[test_case("\x1b[2Kcleared", "cleared" ; "erase_line")]
-    fn strip_ansi_keeps_only_text(line: &str, expected: &str) {
-        assert_eq!(strip_ansi(line), expected);
+    #[test_case("\x1b]0;owned\x07title", "0;ownedtitle" ; "osc_loses_its_escape_and_bell")]
+    #[test_case("over\rwrite\x08", "overwrite" ; "carriage_return_and_backspace")]
+    #[test_case("\u{9b}31mred", "31mred" ; "c1_csi")]
+    #[test_case("a\tb\n", "a\tb\n" ; "tab_and_newline_kept")]
+    fn plain_text_keeps_only_text(line: &str, expected: &str) {
+        assert_eq!(plain_text(line), expected);
     }
 }

@@ -3,8 +3,13 @@
 //! are the proof that moving `-p`, the SDK and ACP onto the session host
 //! changes neither.
 
+// Only the Linux `remote` module uses some of the shared helpers.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 mod acp;
 mod harness;
 mod print;
+#[cfg(target_os = "linux")]
+mod remote;
 mod scripted_provider;
 mod sdk;

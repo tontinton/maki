@@ -14,7 +14,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -29,8 +29,8 @@ use maki_protocol::{
     SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
     SubscriptionId, UiSupport, feature,
 };
-use maki_server::host_info;
 use maki_server::services::login::{HostLogins, OAuthLogins};
+use maki_server::{HostSettings, host_info};
 use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::{SessionClaim, SessionError};
@@ -39,7 +39,7 @@ use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tokio::task::spawn_blocking;
-use tokio::time::{interval, timeout};
+use tokio::time::{Instant, interval, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
@@ -86,6 +86,7 @@ const RESTARTING: &str =
     "the folder's trust changed and its worker is restarting, subscribe again and resend";
 const NOT_CAUGHT_UP: &str = "the worker went away before the session caught up";
 const QUEUE_KEPT: &str = "the worker did not give up the session's queue in time";
+const UNWATCHED: &str = "no client watches the session, dropping what its last worker queued";
 /// How the daemon names itself to a worker when it reads a session.
 const DAEMON_CLIENT: &str = "maki serve";
 const RESTART_HINT: &str = "run `maki serve restart` to serve both from one version";
@@ -129,6 +130,13 @@ impl Worker {
             .logins
             .iter()
             .any(|offered| offered.id == provider)
+    }
+
+    /// The sessions it runs now, `None` when it did not say in time.
+    async fn live_sessions(&self) -> Option<HashSet<SessionId>> {
+        let listing = self.host.list(live_only());
+        let live = timeout(LIST_WAIT, listing).await.ok()?.ok()?;
+        Some(live.into_iter().map(|summary| summary.id).collect())
     }
 
     /// SIGTERM to the worker alone first. The MCP servers, jobs and shells
@@ -228,6 +236,9 @@ impl Fate {
 struct Placed {
     folder: PathBuf,
     fate: Fate,
+    /// When an open last answered with it. An end learned from what was
+    /// asked before then may be of an earlier life of the session.
+    opened: Instant,
     /// What a new worker resumes it with: the frame it opened with
     /// (decision 6), and its start for one that ran nothing, which no
     /// worker stored.
@@ -254,7 +265,13 @@ struct State {
     workers: HashMap<WorkerId, Arc<Worker>>,
     sessions: HashMap<SessionId, Placed>,
     reviving: HashMap<SessionId, Reviving>,
+    /// Clients' subscriptions, never the daemon's own.
     subscriptions: HashMap<SubscriptionId, Subscribed>,
+    /// How many client subscribes of each session are under way.
+    arriving: HashMap<SessionId, usize>,
+    /// Subscriptions a client may still take back: its stream was dropped
+    /// with no detach, or the session ended.
+    left: HashMap<SubscriptionId, Left>,
     last_worker: u64,
     last_stream: u64,
     draining: bool,
@@ -282,6 +299,78 @@ impl State {
             self.folders.remove(folder);
         }
     }
+
+    /// Whether a client subscribes to the session, or is subscribing.
+    fn watched(&self, session: &SessionId) -> bool {
+        self.arriving.contains_key(session)
+            || self
+                .subscriptions
+                .values()
+                .any(|subscribed| subscribed.session == *session)
+    }
+
+    fn unplace(&mut self, id: &SessionId) {
+        self.sessions.remove(id);
+        self.subscriptions
+            .retain(|_, subscribed| subscribed.session != *id);
+    }
+
+    /// The session ended on `worker`, which keeps its log for the rebind
+    /// grace, so a client cut off before the end rebinds there to read it.
+    /// `asked` is when whatever told of the end was asked. A session opened
+    /// under the id since stays, and so does one in another worker.
+    fn end(&mut self, id: &SessionId, worker: &Arc<Worker>, asked: Instant) {
+        let opened = self
+            .sessions
+            .get(id)
+            .filter(|placed| placed.lives_on(worker.id))
+            .map(|placed| placed.opened);
+        if opened.is_some_and(|opened| opened > asked) {
+            return;
+        }
+        for left in self.left.values_mut() {
+            if left.ending == Ending::Unknown && left.of(id, worker) {
+                left.ending = Ending::Untold;
+            }
+        }
+        if opened.is_none() {
+            return;
+        }
+        self.sessions.remove(id);
+        let ended = self
+            .subscriptions
+            .extract_if(|_, subscribed| subscribed.session == *id)
+            .map(|(sub, subscribed)| (sub, Left::new(subscribed, worker, Ending::Untold)));
+        self.left.extend(ended);
+    }
+
+    /// The sessions on `worker` that no stream tells the end of.
+    fn unwatched_on(&self, worker: WorkerId) -> Vec<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|(id, placed)| placed.lives_on(worker) && !self.watched(id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// `None` once `stream` is no longer the subscription's current one.
+    fn current(&self, sub: &SubscriptionId, stream: u64) -> Option<&Subscribed> {
+        self.subscriptions
+            .get(sub)
+            .filter(|subscribed| subscribed.stream == stream)
+    }
+
+    fn leave(&mut self, sub: &SubscriptionId, worker: &Arc<Worker>, ending: Ending) {
+        if let Some(subscribed) = self.subscriptions.remove(sub) {
+            self.left
+                .insert(sub.clone(), Left::new(subscribed, worker, ending));
+        }
+    }
+
+    fn next_stream(&mut self) -> u64 {
+        self.last_stream += 1;
+        self.last_stream
+    }
 }
 
 /// Who needs a folder's worker. A drain opens nothing for clients, but
@@ -297,6 +386,54 @@ enum Caller {
 struct Subscribed {
     session: SessionId,
     stream: u64,
+    /// When its worker was asked for the stream.
+    asked: Instant,
+}
+
+/// A subscription its client may take back from `worker` until its grace
+/// ends, as the host there lets it.
+struct Left {
+    session: SessionId,
+    stream: u64,
+    worker: Arc<Worker>,
+    until: Instant,
+    ending: Ending,
+}
+
+/// What the daemon knows of the end of a left subscription's session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Its stream was dropped first, so only the worker can tell whether
+    /// the session ended since.
+    Unknown,
+    /// It ended, and the client has yet to read that.
+    Untold,
+    /// The client was sent the end. A silent link may still have lost it, so
+    /// it may rebind, but the daemon waits for no such client.
+    Told,
+}
+
+impl Left {
+    fn new(subscribed: Subscribed, worker: &Arc<Worker>, ending: Ending) -> Self {
+        let Subscribed {
+            session, stream, ..
+        } = subscribed;
+        Self {
+            session,
+            stream,
+            worker: Arc::clone(worker),
+            until: Instant::now() + rebind_grace(),
+            ending,
+        }
+    }
+
+    fn of(&self, session: &SessionId, worker: &Worker) -> bool {
+        self.session == *session && self.worker.id == worker.id
+    }
+
+    fn rebindable(&self) -> bool {
+        self.until > Instant::now() && !self.worker.host.is_gone()
+    }
 }
 
 struct Inner {
@@ -392,28 +529,46 @@ impl Supervisor {
             .collect()
     }
 
-    /// Whether a run is in flight, or waits on an ask, in any worker, or
-    /// work a restart held has yet to reach the new worker. A trust ask
-    /// comes before any run, so it leaves its session idle and a drain
-    /// never waits for someone to answer it.
+    /// Whether a run is in flight, or waits on an ask, in any worker, work a
+    /// restart held has yet to reach the new worker, or a client may still
+    /// come back for the end of a session. A trust ask comes before any run,
+    /// so it leaves its session idle and a drain never waits for someone to
+    /// answer it.
     pub async fn busy(&self) -> bool {
-        self.inner.has_held_work()
-            || self.live().await.iter().any(|summary| {
-                matches!(
-                    summary.state,
-                    Some(LiveState::Running | LiveState::RequiresAction)
-                )
-            })
+        if self.inner.has_held_work() {
+            return true;
+        }
+        let live = self.live().await;
+        let runs = live.iter().any(|summary| {
+            matches!(
+                summary.state,
+                Some(LiveState::Running | LiveState::RequiresAction)
+            )
+        });
+        runs || self.inner.owes_an_end(&live)
     }
 
-    /// Whether no worker runs a session and no held work waits for one.
-    pub async fn idle(&self) -> bool {
-        !self.inner.has_held_work()
-            && self
+    /// [`Self::busy`] without what only a client could move on: a run that
+    /// waits on an ask, and the end of a session.
+    pub async fn running(&self) -> bool {
+        self.inner.has_held_work()
+            || self
                 .live()
                 .await
                 .iter()
-                .all(|summary| summary.state == Some(LiveState::Unreachable))
+                .any(|summary| summary.state == Some(LiveState::Running))
+    }
+
+    /// Whether no worker runs a session, no held work waits for one and no
+    /// client may come back for the end of one.
+    pub async fn idle(&self) -> bool {
+        if self.inner.has_held_work() {
+            return false;
+        }
+        let live = self.live().await;
+        live.iter()
+            .all(|summary| summary.state == Some(LiveState::Unreachable))
+            && !self.inner.owes_an_end(&live)
     }
 
     /// Ends every worker. Each closes its sessions, which saves them, and
@@ -441,11 +596,7 @@ impl Supervisor {
     }
 
     async fn live(&self) -> Vec<SessionSummary> {
-        let filter = ListFilter {
-            live_only: true,
-            ..ListFilter::default()
-        };
-        self.list(filter).await.unwrap_or_default()
+        self.list(live_only()).await.unwrap_or_default()
     }
 }
 
@@ -532,11 +683,37 @@ impl Inner {
         moved
     }
 
-    /// The workers that ran no session and served no call for
-    /// [`IDLE_WORKER_GRACE`], taken off their folder so nothing new reaches
-    /// them. `idle_since` carries what earlier checks saw.
+    /// Forgets the sessions that ended with no client there to be told,
+    /// which would hold their worker for good. Only the worker knows of
+    /// them, so it is asked.
+    async fn forget_ended(&self, worker: &Arc<Worker>) {
+        let asked = Instant::now();
+        let unwatched = lock(&self.state).unwatched_on(worker.id);
+        if unwatched.is_empty() {
+            return;
+        }
+        let Some(live) = worker.live_sessions().await else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        // Its sessions leave it to move to the next worker, and none ended.
+        if worker.retiring.load(Ordering::Acquire) {
+            return;
+        }
+        for id in &unwatched {
+            if !live.contains(id) && !state.watched(id) {
+                state.end(id, worker, asked);
+            }
+        }
+    }
+
+    /// The workers that ran no session, kept no ended one's log for a
+    /// rebind and served no call for [`IDLE_WORKER_GRACE`], taken off their
+    /// folder so nothing new reaches them. `idle_since` carries what earlier
+    /// checks saw.
     fn idle_workers(&self, idle_since: &mut HashMap<WorkerId, Instant>) -> Vec<Arc<Worker>> {
         let mut state = lock(&self.state);
+        state.left.retain(|_, left| left.rebindable());
         let busy: HashSet<WorkerId> = state
             .sessions
             .values()
@@ -544,6 +721,7 @@ impl Inner {
                 Fate::Live(worker) => Some(worker.id),
                 _ => None,
             })
+            .chain(state.left.values().map(|left| left.worker.id))
             .collect();
         let idle: Vec<Arc<Worker>> = state
             .workers
@@ -571,8 +749,8 @@ impl Inner {
 
     /// New sessions of the folder go to a new worker. This one winds down,
     /// saving its sessions, which the new one resumes. Their queues are
-    /// taken first, since the worker saves none, and sent to the new one at
-    /// once.
+    /// taken first, since the worker saves none. What a client watches is
+    /// sent to the new one at once, and the rest is dropped.
     async fn retire(self: &Arc<Self>, worker: &Arc<Worker>) {
         if worker.retiring.swap(true, Ordering::AcqRel) {
             return;
@@ -592,16 +770,24 @@ impl Inner {
                 "commands to the let go worker still in flight"
             );
         }
-        let sessions: Vec<SessionId> = lock(&self.state)
-            .sessions
-            .iter()
-            .filter(|(_, placed)| placed.lives_on(worker.id))
-            .map(|(id, _)| id.clone())
-            .collect();
+        // Read before the takes, which end the clients' streams.
+        let sessions: Vec<(SessionId, bool)> = {
+            let state = lock(&self.state);
+            state
+                .sessions
+                .iter()
+                .filter(|(_, placed)| placed.lives_on(worker.id))
+                .map(|(id, _)| (id.clone(), state.watched(id)))
+                .collect()
+        };
         let mut held = false;
-        for id in sessions {
+        for (id, watched) in sessions {
             let taken = take_queue(worker, &id).await;
             if taken.is_empty() {
+                continue;
+            }
+            if !watched {
+                info!(session = %id, dropped = taken.len(), "{UNWATCHED}");
                 continue;
             }
             if let Some(placed) = lock(&self.state).sessions.get_mut(&id) {
@@ -616,8 +802,8 @@ impl Inner {
     }
 
     /// Sends what `retired` still queued to the worker that replaces it as
-    /// soon as it is gone, under a subscription of the daemon's own. No
-    /// client has to come back for it, and a drain or idle stop waits.
+    /// soon as it is gone, under a subscription of the daemon's own, for
+    /// each session a client still watches. A drain or idle stop waits.
     /// Boxed, since bringing a session back may let a worker go again,
     /// which spawns this.
     fn carry_held(self: Arc<Self>, retired: Arc<Worker>) -> BoxFuture<'static, ()> {
@@ -631,6 +817,9 @@ impl Inner {
                 .map(|(id, _)| id.clone())
                 .collect();
             for session in sessions {
+                if !self.keep_held_if_watched(&session) {
+                    continue;
+                }
                 if let Err(error) = self.carry(&session).await {
                     warn!(%session, %error, "held items wait for the session's next subscriber");
                 }
@@ -648,6 +837,23 @@ impl Inner {
         let detached = worker.host.detach(&id).await;
         drop(events);
         detached
+    }
+
+    /// Drops what the session's last worker held unless a client
+    /// subscribes to it or is subscribing, so a prompt never runs once its
+    /// client left with nobody watching. Returns whether one does.
+    fn keep_held_if_watched(&self, session: &SessionId) -> bool {
+        let mut state = lock(&self.state);
+        if state.watched(session) {
+            return true;
+        }
+        if let Some(placed) = state.sessions.get_mut(session)
+            && !placed.held.is_empty()
+        {
+            let dropped = mem::take(&mut placed.held);
+            info!(%session, dropped = dropped.len(), "{UNWATCHED}");
+        }
+        false
     }
 
     /// Whether a restart took work that no worker queued again yet.
@@ -670,36 +876,37 @@ impl Inner {
         let mut state = lock(&self.state);
         state.unlist(&worker.folder, worker.id);
         state.workers.remove(&worker.id);
-        let mut left = HashSet::new();
+        state.left.retain(|_, left| left.worker.id != worker.id);
+        let mut displaced = HashSet::new();
         for (id, placed) in &mut state.sessions {
             if placed.lives_on(worker.id) {
                 placed.fate = if retiring { Fate::Moving } else { Fate::Lost };
-                left.insert(id.clone());
+                displaced.insert(id.clone());
             }
         }
         state
             .subscriptions
-            .retain(|_, subscribed| !left.contains(&subscribed.session));
+            .retain(|_, subscribed| !displaced.contains(&subscribed.session));
         drop(state);
         if retiring {
             info!(
                 worker = worker.id.0,
-                sessions = left.len(),
+                sessions = displaced.len(),
                 "maki serve worker let go"
             );
         } else {
             warn!(
                 worker = worker.id.0,
                 folder = %worker.folder.display(),
-                sessions = left.len(),
+                sessions = displaced.len(),
                 "maki serve worker died"
             );
         }
     }
 
-    /// A `Resume` of a session live here returns it as it runs, so only the
-    /// first open of a session sets what a new worker resumes it with. What
-    /// an earlier worker held stays until it is sent again.
+    /// A `Resume` of a session live on `worker` returns it as it runs, so
+    /// only its first open sets what a new worker resumes it with. What an
+    /// earlier worker held stays until it is sent again.
     fn place(
         &self,
         id: &SessionId,
@@ -709,6 +916,13 @@ impl Inner {
         config: StartConfig,
     ) {
         let mut state = lock(&self.state);
+        let opened = Instant::now();
+        if let Some(placed) = state.sessions.get_mut(id)
+            && placed.lives_on(worker.id)
+        {
+            placed.opened = opened;
+            return;
+        }
         let held = state
             .sessions
             .remove(id)
@@ -717,6 +931,7 @@ impl Inner {
         let placed = Placed {
             folder: worker.folder.clone(),
             fate: Fate::Live(Arc::clone(worker)),
+            opened,
             policy,
             mcp_servers,
             config,
@@ -726,11 +941,11 @@ impl Inner {
     }
 
     /// Sends what the session's last worker held again, as `sub`'s and
-    /// under the keys it was first sent with. That worker's subscriptions
-    /// went with it, so whoever comes first, the daemon or a client, takes
-    /// them.
+    /// under the keys it was first sent with, while a client watches the
+    /// session. That worker's subscriptions went with it, so whoever comes
+    /// first, the daemon or a client, takes them.
     async fn resend_held(&self, worker: &Worker, session: &SessionId, sub: &SubscriptionId) {
-        if worker.retiring.load(Ordering::Acquire) {
+        if worker.retiring.load(Ordering::Acquire) || !self.keep_held_if_watched(session) {
             return;
         }
         let _in_transit = InTransit::new(&self.in_transit);
@@ -752,11 +967,97 @@ impl Inner {
     }
 
     fn unplace(&self, id: &SessionId) {
-        let mut state = lock(&self.state);
-        state.sessions.remove(id);
-        state
-            .subscriptions
-            .retain(|_, subscribed| subscribed.session != *id);
+        lock(&self.state).unplace(id);
+    }
+
+    fn end(&self, id: &SessionId, worker: &Arc<Worker>, asked: Instant) {
+        lock(&self.state).end(id, worker, asked);
+    }
+
+    /// Whether a client may still come back for the end of a session it was
+    /// cut off from. `live` is what the workers run now, which tells for a
+    /// session no stream here watched to its end.
+    fn owes_an_end(&self, live: &[SessionSummary]) -> bool {
+        lock(&self.state)
+            .left
+            .values()
+            .filter(|left| left.rebindable() && !left.worker.retiring.load(Ordering::Acquire))
+            .any(|left| match left.ending {
+                Ending::Unknown => live.iter().all(|summary| summary.id != left.session),
+                Ending::Untold => true,
+                Ending::Told => false,
+            })
+    }
+
+    /// The worker that keeps the log of the session `sub` was cut off from,
+    /// if it ended there, wherever its id runs since.
+    async fn log_keeper(&self, session: &SessionId, sub: &SubscriptionId) -> Option<Arc<Worker>> {
+        let (worker, ending) = {
+            let state = lock(&self.state);
+            let left = state
+                .left
+                .get(sub)
+                .filter(|left| left.session == *session && left.rebindable())?;
+            (Arc::clone(&left.worker), left.ending)
+        };
+        if ending == Ending::Unknown {
+            let asked = Instant::now();
+            if worker.live_sessions().await?.contains(session) {
+                return None;
+            }
+            self.end(session, &worker, asked);
+        }
+        Some(worker)
+    }
+
+    /// The rest of an ended session's log, for a client cut off from it.
+    /// `None` sends the request on to wherever the session runs. The client
+    /// lost an end it was sent, so it is owed one again.
+    async fn rebind_ended(self: &Arc<Self>, req: &SubscribeRequest) -> Option<Subscription> {
+        let rebind = req.rebind.as_ref()?;
+        let worker = self.log_keeper(&req.session, rebind).await?;
+        let rest = match worker.host.subscribe(req.clone()).await {
+            Ok(rest) if rest.id == *rebind => rest,
+            answered => {
+                // The log is gone, so no end is left to wait for. A session
+                // resumed there since may have answered instead.
+                lock(&self.state).left.remove(rebind);
+                if let Ok(resumed) = answered {
+                    let _ = worker.host.detach(&resumed.id).await;
+                }
+                return None;
+            }
+        };
+        let stream = {
+            let mut state = lock(&self.state);
+            let stream = state.next_stream();
+            if let Some(left) = state.left.get_mut(rebind) {
+                left.stream = stream;
+                left.ending = Ending::Untold;
+            }
+            stream
+        };
+        Some(self.follow(rest, &worker, req.session.clone(), stream))
+    }
+
+    fn follow(
+        self: &Arc<Self>,
+        subscription: Subscription,
+        worker: &Arc<Worker>,
+        session: SessionId,
+        stream: u64,
+    ) -> Subscription {
+        let watch = StreamWatch {
+            inner: Arc::downgrade(self),
+            worker: Arc::downgrade(worker),
+            session,
+            sub: subscription.id.clone(),
+            stream,
+        };
+        Subscription {
+            events: watched(subscription.events, worker, watch),
+            ..subscription
+        }
     }
 
     fn fate(&self, id: &SessionId) -> Option<Fate> {
@@ -894,6 +1195,7 @@ impl Inner {
         }
         if let Some(placed) = lock(&self.state).sessions.get_mut(id) {
             placed.fate = Fate::Live(Arc::clone(&*worker));
+            placed.opened = Instant::now();
         }
         info!(session = %id, folder = %worker.folder.display(), "session resumed in a new worker");
         Ok(Arc::clone(&*worker))
@@ -1124,7 +1426,8 @@ async fn start(inner: Weak<Inner>, id: WorkerId, folder: PathBuf) -> Result<Arc<
     Ok(worker)
 }
 
-/// Lets each worker that stayed idle past its grace go.
+/// Lets each worker that stayed idle past its grace go, once the sessions
+/// that ended unheard no longer count as run by it.
 async fn reap(inner: Weak<Inner>) {
     let mut checks = interval(IDLE_WORKER_POLL);
     let mut idle_since = HashMap::new();
@@ -1133,6 +1436,8 @@ async fn reap(inner: Weak<Inner>) {
         let Some(inner) = inner.upgrade() else {
             return;
         };
+        let running = inner.running();
+        join_all(running.iter().map(|worker| inner.forget_ended(worker))).await;
         for worker in inner.idle_workers(&mut idle_since) {
             info!(
                 worker = worker.id.0,
@@ -1257,49 +1562,115 @@ fn requeued(work: QueuedWork, steer: bool) -> Option<Command> {
 /// lost connection, so its client subscribes again and the session moves.
 /// It ends before the daemon's taking of the queue too, which a client
 /// must not read as its prompts dropped: they go on in the next worker.
-/// A session that ended for real is forgotten, and so is the subscription
-/// once its client lets the stream go.
-fn watched(
-    events: EventStream,
-    retiring: Arc<AtomicBool>,
-    inner: Weak<Inner>,
-    session: SessionId,
-    unsubscribe: Unsubscribe,
-) -> EventStream {
+/// A session that ended for real is forgotten but for the worker that keeps
+/// its log.
+fn watched(events: EventStream, worker: &Worker, watch: StreamWatch) -> EventStream {
+    let retiring = Arc::clone(&worker.retiring);
+    let mut caught_up = false;
     let events = events
         .take_while(move |event| ready(!(retiring.load(Ordering::Acquire) && left_behind(event))))
         .inspect(move |event| {
-            let _held = &unsubscribe;
-            if ended_session(event)
-                && let Some(inner) = inner.upgrade()
-            {
-                inner.unplace(&session);
+            caught_up |= matches!(event.event, SessionEvent::ReplayComplete);
+            if ended_session(event) {
+                watch.told_the_end(caught_up);
             }
         });
     Box::pin(events)
 }
 
-/// Forgets a subscription when its stream is dropped, detached or not,
-/// unless a rebind made another stream its current one.
-struct Unsubscribe {
+/// Follows one stream of a client's subscription. Once the stream is
+/// dropped the subscription takes no command, and unless it was detached
+/// its client may take it back. A rebind that made another stream current
+/// leaves this one nothing to say.
+struct StreamWatch {
     inner: Weak<Inner>,
+    /// Weak, so a stream its client never drops holds no worker.
+    worker: Weak<Worker>,
+    session: SessionId,
     sub: SubscriptionId,
     stream: u64,
 }
 
-impl Drop for Unsubscribe {
+impl StreamWatch {
+    /// An end within the catch-up is of a log that ended before the
+    /// subscribe, so it says nothing of what runs under the session's id now.
+    fn told_the_end(&self, caught_up: bool) {
+        let (Some(inner), Some(worker)) = (self.inner.upgrade(), self.worker.upgrade()) else {
+            return;
+        };
+        let mut state = lock(&inner.state);
+        let asked = state
+            .current(&self.sub, self.stream)
+            .map(|subscribed| subscribed.asked);
+        if let Some(asked) = asked {
+            if caught_up {
+                state.end(&self.session, &worker, asked);
+            }
+            state.leave(&self.sub, &worker, Ending::Told);
+        }
+        if let Some(left) = state.left.get_mut(&self.sub)
+            && left.stream == self.stream
+        {
+            left.ending = Ending::Told;
+        }
+    }
+}
+
+impl Drop for StreamWatch {
     fn drop(&mut self) {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
         let mut state = lock(&inner.state);
-        if state
-            .subscriptions
-            .get(&self.sub)
-            .is_some_and(|subscribed| subscribed.stream == self.stream)
-        {
-            state.subscriptions.remove(&self.sub);
+        if state.current(&self.sub, self.stream).is_none() {
+            return;
         }
+        let worker = self
+            .worker
+            .upgrade()
+            .filter(|worker| !worker.retiring.load(Ordering::Acquire) && !worker.host.is_gone());
+        match worker {
+            Some(worker) => state.leave(&self.sub, &worker, Ending::Unknown),
+            None => {
+                state.subscriptions.remove(&self.sub);
+            }
+        }
+    }
+}
+
+/// A client's subscribe under way, which watches its session until it is
+/// subscribed or gave up. One that gave up leaves nobody to carry what the
+/// last worker held to.
+struct Arriving<'a> {
+    inner: &'a Inner,
+    session: SessionId,
+}
+
+impl<'a> Arriving<'a> {
+    fn new(inner: &'a Inner, session: &SessionId) -> Self {
+        *lock(&inner.state)
+            .arriving
+            .entry(session.clone())
+            .or_default() += 1;
+        Self {
+            inner,
+            session: session.clone(),
+        }
+    }
+}
+
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.inner.state);
+            if let Some(count) = state.arriving.get_mut(&self.session) {
+                *count -= 1;
+                if *count == 0 {
+                    state.arriving.remove(&self.session);
+                }
+            }
+        }
+        self.inner.keep_held_if_watched(&self.session);
     }
 }
 
@@ -1357,14 +1728,19 @@ impl SessionApi for Supervisor {
                 // share, with the frame it first opened with (decision 6).
                 if inner.fate(&id).is_some() {
                     let worker = inner.routed(&id, Caller::Client).await?;
+                    // One that ended unheard may be forgotten meanwhile, and
+                    // the worker must not go as idle before it is back.
+                    let _in_use = inner.hold(&worker.folder, &worker);
                     let request = OpenSession::Resume {
                         id,
                         cwd,
-                        policy,
-                        config,
-                        mcp_servers,
+                        policy: policy.clone(),
+                        config: config.clone(),
+                        mcp_servers: mcp_servers.clone(),
                     };
-                    return worker.host.open(request).await;
+                    let info = worker.host.open(request).await?;
+                    inner.place(&info.id, &worker, policy, mcp_servers, config);
+                    return Ok(info);
                 }
                 let folder = match &cwd {
                     Some(cwd) => folder_of(cwd)?,
@@ -1480,6 +1856,12 @@ impl SessionApi for Supervisor {
             .inner
             .subscribed(sub)?
             .ok_or_else(|| not_subscribed(sub))?;
+        // A `maki trust` change since the worker started reaches it at its
+        // next prompt at the latest, which must not run under the old trust.
+        let starts_work = matches!(&cmd, Command::Prompt { .. } | Command::Steer { .. });
+        if starts_work && self.inner.retire_if_trust_moved(&worker).await {
+            return Err(naming(&worker.folder, transport(RESTARTING)));
+        }
         let answers_trust = matches!(
             &cmd,
             Command::Answer {
@@ -1503,49 +1885,60 @@ impl SessionApi for Supervisor {
 
     async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError> {
         let session = req.session.clone();
+        let _arriving = Arriving::new(&self.inner, &session);
+        if let Some(rest) = self.inner.rebind_ended(&req).await {
+            return Ok(rest);
+        }
         let worker = self.inner.routed(&session, Caller::Client).await?;
-        let Subscription { id, epoch, events } = match worker.host.subscribe(req).await {
+        let asked = Instant::now();
+        let subscription = match worker.host.subscribe(req).await {
             Ok(subscription) => subscription,
             Err(e @ (ApiError::Ended { .. } | ApiError::NotFound { .. })) => {
-                self.inner.unplace(&session);
+                self.inner.end(&session, &worker, asked);
                 return Err(e);
             }
             Err(e) => return Err(e),
         };
         let stream = {
             let mut state = lock(&self.inner.state);
-            state.last_stream += 1;
+            let stream = state.next_stream();
             let subscribed = Subscribed {
                 session: session.clone(),
-                stream: state.last_stream,
+                stream,
+                asked,
             };
-            state.subscriptions.insert(id.clone(), subscribed);
-            state.last_stream
+            state.left.remove(&subscription.id);
+            state
+                .subscriptions
+                .insert(subscription.id.clone(), subscribed);
+            stream
         };
-        let unsubscribe = Unsubscribe {
-            inner: Arc::downgrade(&self.inner),
-            sub: id.clone(),
-            stream,
-        };
-        self.inner.resend_held(&worker, &session, &id).await;
-        let events = watched(
-            events,
-            Arc::clone(&worker.retiring),
-            Arc::downgrade(&self.inner),
-            session,
-            unsubscribe,
-        );
-        Ok(Subscription { id, epoch, events })
+        let subscription = self
+            .inner
+            .follow(subscription, &worker, session.clone(), stream);
+        self.inner
+            .resend_held(&worker, &session, &subscription.id)
+            .await;
+        Ok(subscription)
     }
 
-    /// A subscription whose worker went away went with it.
+    /// A subscription whose worker went away went with it. One whose stream
+    /// was dropped first is detached too, so its client is waited for no more.
     async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError> {
+        let left = lock(&self.inner.state).left.remove(sub);
+        if let Some(left) = left {
+            return left.worker.host.detach(sub).await;
+        }
         let detached = match self.inner.subscribed(sub)? {
             Some(worker) => worker.host.detach(sub).await,
             None => Ok(()),
         };
-        if detached.is_ok() {
-            lock(&self.inner.state).subscriptions.remove(sub);
+        // Refused when the session ended first, and its client leaves as well.
+        // The stream may have been dropped before the answer.
+        if !matches!(detached, Err(ApiError::Transport { .. })) {
+            let mut state = lock(&self.inner.state);
+            state.subscriptions.remove(sub);
+            state.left.remove(sub);
         }
         detached
     }
@@ -1553,9 +1946,10 @@ impl SessionApi for Supervisor {
     async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError> {
         match self.inner.fate(&id) {
             Some(Fate::Live(worker)) => {
+                let asked = Instant::now();
                 let closed = worker.host.close(id.clone()).await;
                 if !matches!(closed, Err(ApiError::Transport { .. })) {
-                    self.inner.unplace(&id);
+                    self.inner.end(&id, &worker, asked);
                 }
                 closed
             }
@@ -1570,9 +1964,10 @@ impl SessionApi for Supervisor {
     /// One no worker runs is deleted here, as a host would.
     async fn delete(&self, id: SessionId) -> Result<(), ApiError> {
         if let Some(Fate::Live(worker)) = self.inner.fate(&id) {
+            let asked = Instant::now();
             let deleted = worker.host.delete(id.clone()).await;
             if deleted.is_ok() {
-                self.inner.unplace(&id);
+                self.inner.end(&id, &worker, asked);
             }
             return deleted;
         }
@@ -1690,6 +2085,19 @@ fn storage_error(id: &SessionId, error: &SessionError) -> ApiError {
     } else {
         internal(error)
     }
+}
+
+fn live_only() -> ListFilter {
+    ListFilter {
+        live_only: true,
+        ..ListFilter::default()
+    }
+}
+
+/// How long a worker's host keeps a dropped subscription rebindable, and an
+/// ended session's log for it.
+pub(super) fn rebind_grace() -> Duration {
+    HostSettings::default().rebind_grace
 }
 
 fn transport(message: &str) -> ApiError {

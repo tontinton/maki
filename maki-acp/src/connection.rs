@@ -26,10 +26,11 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-    Take,
+    ReadBuf, Take,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -227,12 +228,16 @@ struct Inner {
     /// streams at [`Connection::below`].
     out: UnboundedSender<String>,
     backlog: Arc<Backlog>,
+    last_moved: LastMoved,
     next_id: AtomicI64,
     outgoing: Mutex<Outgoing>,
     /// Requests of the peer not answered yet, keyed by their id's JSON.
     inbound: Mutex<HashMap<Arc<str>, Inbound>>,
     closing: CancellationToken,
     closed: CancellationToken,
+    /// Ends reading at once, for a peer that went quiet without ending its
+    /// output.
+    given_up: CancellationToken,
     /// Cancelled once the writer is done: everything queued before
     /// [`Connection::close`] is written and the output shut, or the peer
     /// stopped reading.
@@ -244,6 +249,64 @@ struct Inner {
 struct Backlog {
     bytes: AtomicUsize,
     written: Notify,
+}
+
+/// When a byte last went either way, inside a line too, so one long line on
+/// a slow link shows as progress.
+#[derive(Clone)]
+struct LastMoved(Arc<Mutex<Instant>>);
+
+impl LastMoved {
+    fn now() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn note(&self, bytes: usize) {
+        if bytes > 0 {
+            *lock(&self.0) = Instant::now();
+        }
+    }
+}
+
+/// One half of the peer's stream, noting each byte it moves.
+struct Noted<T> {
+    half: T,
+    last_moved: LastMoved,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Noted<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.half).poll_read(cx, buf);
+        self.last_moved.note(buf.filled().len() - before);
+        polled
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Noted<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.half).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = polled {
+            self.last_moved.note(written);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.half).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.half).poll_shutdown(cx)
+    }
 }
 
 impl Inner {
@@ -407,16 +470,27 @@ impl Connection {
     ) -> Self {
         let (out, lines) = unbounded_channel();
         let backlog = Arc::new(Backlog::default());
+        let last_moved = LastMoved::now();
+        let reader = Noted {
+            half: reader,
+            last_moved: last_moved.clone(),
+        };
+        let writer = Noted {
+            half: writer,
+            last_moved: last_moved.clone(),
+        };
         let conn = Self {
             inner: Arc::new(Inner {
                 name: name.into(),
                 out,
                 backlog: Arc::clone(&backlog),
+                last_moved,
                 next_id: AtomicI64::new(0),
                 outgoing: Mutex::new(Outgoing::Open(HashMap::new())),
                 inbound: Mutex::default(),
                 closing: CancellationToken::new(),
                 closed: CancellationToken::new(),
+                given_up: CancellationToken::new(),
                 flushed: CancellationToken::new(),
             }),
         };
@@ -466,6 +540,11 @@ impl Connection {
         }
     }
 
+    /// When a byte last went to or came from the peer.
+    pub(crate) fn last_moved(&self) -> Instant {
+        *lock(&self.inner.last_moved.0)
+    }
+
     /// Sends a request of another connection's peer on to this one, under an
     /// id of this connection. The answer goes back through the request's
     /// responder right after `on_response` saw it, both on this connection's
@@ -502,6 +581,14 @@ impl Connection {
     /// of input.
     pub fn close(&self) {
         self.inner.closing.cancel();
+    }
+
+    /// Gives up on a peer that stopped answering: reading ends at once, as
+    /// if its output had, so the reader is dropped and every pending request
+    /// fails, and the output is closed.
+    pub fn give_up(&self) {
+        self.inner.closing.cancel();
+        self.inner.given_up.cancel();
     }
 
     /// [`Connection::close`], then waits until the output is written and shut,
@@ -546,7 +633,11 @@ async fn read_lines(
     let mut reader = BufReader::new(reader).take(0);
     let mut line = Vec::new();
     loop {
-        match next_frame(&mut reader, &mut line).await {
+        let frame = tokio::select! {
+            frame = next_frame(&mut reader, &mut line) => frame,
+            () = inner.given_up.cancelled() => break,
+        };
+        match frame {
             Ok(Frame::Line) => dispatch(&inner, &handler, &line),
             Ok(Frame::TooLong) => reject_oversized(&inner, &line),
             Ok(Frame::End) => break,

@@ -35,9 +35,15 @@ maki serve --foreground     # run it here, for a service manager
 
 The daemon listens on a socket that only your user can reach, `$XDG_RUNTIME_DIR/maki/serve.sock` by default. Where `XDG_RUNTIME_DIR` is unset, as on macOS, set `serve.socket` in the global `init.lua`. [Configuration](/docs/configuration/#serve) has the details and `serve.idle_timeout`. Two clients that start the daemon at the same moment both reach the same one: a lock beside the socket lets only one daemon serve it.
 
-A worker starts with the env `maki serve` started with, never a client's. So set provider keys and other variables in the shell or service that starts the daemon, or let a client start it from such a shell.
+The daemon runs on your login env, the env a fresh login to the host would have. To start it, maki runs `env -0` in your login shell (`$SHELL -l -c`) and starts the daemon on that env. So a key or base URL you export in a shell profile, like `ANTHROPIC_API_KEY` in `~/.profile`, reaches every session. Anything else your profile prints is ignored. The shell has no terminal, and a background job your profile starts is killed once the env is read, unless it runs in a session of its own. Variables that only the starting shell has, like a project's direnv exports or a one-off `export`, stay out. From that shell the daemon also takes `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `XDG_*`, `TERM` and `SSH_CONNECTION` when the login env lacks them. When `SHELL` is unset, or the login shell prints no env within 15 seconds, the daemon starts on that list alone and maki warns on stderr. A profile that execs another shell has this effect too, since the new shell never runs `env`. `maki serve --foreground` runs on the env it is given, by a service manager or your shell.
 
-A daemon that `ssh host maki attach --stdio` starts gets the env of a non-interactive ssh shell. The client turns off ssh agent, X11 and port forwarding, so the daemon and its workers never get your agent or a tunnel back to this machine.
+Workers start on the daemon's env and then load their folder's config, `.env` files included. Put a key for one project in that project's `.maki/.env`, or sign in with `maki auth login`.
+
+A daemon that `ssh host maki attach --stdio` starts gets the same login env. The client turns off ssh agent, X11 and port forwarding, so the daemon and its workers never get your agent or a tunnel back to this machine.
+
+The daemon checks every few seconds that its socket is still in place. When the socket is removed or replaced, no client can reach the daemon any more, so it lets its runs finish and exits. It stops waiting for a run that needs an answer once no client was connected for 5 minutes. Its sessions are saved, and the next daemon picks them up.
+
+`maki serve stop --drain` waits for every run. It also waits, up to 5 minutes, for a client whose link dropped before it read the end of its session.
 
 ## Run headless on a host
 
@@ -69,7 +75,9 @@ Flags that only shape this machine's stack are refused before the run starts: `-
 
 The run goes on in the daemon. The client dials again over ssh, takes its stream back from the last event it read, and sends again a command the drop cut off. The host acts on it once.
 
-The client keeps dialing for as long as the host keeps its place in the stream, 5 minutes. When the stream ends before the session does, like after 5 minutes out of reach, the client ends with an `error_during_execution` result and exit code 1. The result names the session and how to pick it up, like `-r <id> --remote devbox:/srv/app`. The run still finishes on the host and the session is saved there.
+A link can also go silent while it stays open, like when ssh stalls. ssh keepalives only check the network, so the client also asks the host for its info every 10 seconds. If no answer comes and nothing moves on the link in either direction for 10 seconds, the client treats it as dropped and dials again. A slow link that still carries a large upload or answer is kept.
+
+The client keeps dialing for as long as the host keeps its place in the stream, 5 minutes. Each ssh dial gives up after 30 seconds without a connection, and no dial runs past those 5 minutes, even one that waits on a password. When the stream ends before the session does, like after 5 minutes out of reach, the client ends with an `error_during_execution` result and exit code 1. The result names the session and how to pick it up, like `-r <id> --remote devbox:/srv/app`. The run still finishes on the host and the session is saved there.
 
 `Ctrl+C` and SIGTERM cancel the run on the host, as they stop a local run. The session stays on the host. ssh ignores `Ctrl+C`, so the link stays up to carry the cancel. If the host does not take it within 10 seconds, the client says on stderr that the run may still be going on the host, names the session, and exits.
 
@@ -77,7 +85,9 @@ The client keeps dialing for as long as the host keeps its place in the stream, 
 
 `-p` denies a permission prompt at once, as a local run does. In SDK mode the prompt goes to the client as a `can_use_tool` request. A prompt that no attached client can answer waits as the host's [`unattended_asks`](/docs/configuration/#top-level) says.
 
-A folder whose shared project config the host has not trusted asks the attached client whether to trust it. An answer that changes the trust restarts the folder's worker. A `-p` run cannot answer, so it ends with an error naming the folder. Run `maki trust add <folder>` on the host first. See [Folder Trust](/docs/folder-trust/).
+A folder whose shared project config the host has not trusted asks the attached client whether to trust it. An answer that changes the trust restarts the folder's worker, and so does a prompt sent after `maki trust add` or `maki trust remove` changed it on the host. Queued work moves to the new worker only for a session that a client still watches. Work whose client left is dropped, so it never runs with nobody watching.
+
+`-p` and SDK mode cannot answer, so they end at once with an error naming the folder. They take their prompt back off the host and delete the session they started, or close the one they resumed, so nothing runs there later when the folder is trusted. Run `maki trust add <folder>` on the host first. See [Folder Trust](/docs/folder-trust/).
 
 ## Editors
 
@@ -124,7 +134,8 @@ maki attach --json           # the daemon's summaries as one JSON array
 
 - `maki` must be on the `PATH` of a non-interactive ssh shell. Check with `ssh devbox maki --version`.
 - ssh keeps the terminal, so a password or second-factor prompt reaches you. Each redial after a drop runs ssh again and may prompt again, so prefer key-based authentication, or a `ControlMaster` connection that later dials reuse.
-- On a systemd host, run `loginctl enable-linger` once. Without it, logging out of the last ssh session removes `XDG_RUNTIME_DIR`, with the daemon's socket in it, and can stop the daemon.
+- On a systemd host, run `loginctl enable-linger` once. Without it, logging out of the last ssh session removes `XDG_RUNTIME_DIR`, with the daemon's socket in it. The daemon then lets its runs finish and exits, and the next client starts a new one. `maki attach --stdio` warns on stderr when linger is off.
+- What ssh and the host print on stderr reaches your terminal as plain text, without escape sequences or other control characters.
 - The daemon and its clients run on unix systems, like Linux and macOS.
 
 ssh is the only way to reach a daemon from another machine. The daemon opens no network port. It refuses a connection from another user, and a client refuses a socket another user owns or can reach.

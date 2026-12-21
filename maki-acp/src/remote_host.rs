@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
@@ -23,7 +23,7 @@ use maki_protocol::{
     Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::LOG_FORMAT_VERSION;
-use maki_server::HostSettings;
+use maki_server::{DEFAULT_RETAINED_EVENTS, HostSettings};
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -57,6 +57,9 @@ const UNREADABLE: &str = "unreadable answer";
 const HOST_GONE: &str = "the connection to the host is gone";
 pub(crate) const TIMED_OUT: &str = "did not answer in time";
 pub(crate) const NEWER_MESSAGES: &str = "writes messages in a newer format";
+/// The longest catch-up a host of this build sends: the logged events its
+/// log keeps, and its `ReplayComplete`.
+const CATCH_UP_LIMIT: usize = DEFAULT_RETAINED_EVENTS + 1;
 
 pub type DialedReader = Box<dyn AsyncRead + Send + Unpin>;
 pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
@@ -72,6 +75,14 @@ pub trait Dialer: Send + Sync + 'static {
     /// A dial that waits on a person, like an ssh login, needs longer.
     fn handshake_timeout(&self) -> Duration {
         HANDSHAKE_TIMEOUT
+    }
+
+    /// How often a link that may go quiet without ending, like ssh, is
+    /// probed. A probe unanswered while no byte moved either way for as long
+    /// gives the link up and dials again. `None` trusts the transport to end
+    /// a dead link.
+    fn probe_interval(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -131,6 +142,8 @@ struct Feed {
     /// Set while a rebind is checked. What the new stream sends waits here
     /// until it is clear that it goes on from `resume`.
     rejoining: Option<Rejoining>,
+    /// How many events of the first catch-up came so far.
+    caught: usize,
 }
 
 #[derive(Default)]
@@ -192,13 +205,26 @@ impl Feed {
             .is_some_and(|joined| joined.id == *subscription)
     }
 
+    /// A catch-up past [`CATCH_UP_LIMIT`] lets the stream go, the first one
+    /// or a rebind's, so a host that never ends its catch-up cannot fill
+    /// this process. The caller subscribes again, as after a lost
+    /// connection. The bound is the host's log rather than `capacity`,
+    /// since a rebind after a long drop rightly replays more than a caller
+    /// may leave unread live.
     fn take(&mut self, event: Sequenced, capacity: usize) -> Fate {
         if let Some(rejoining) = &mut self.rejoining {
+            if rejoining.held.len() >= CATCH_UP_LIMIT {
+                return Fate::Release;
+            }
             rejoining.held.push(event);
             return self.settle(capacity);
         }
         if self.resume.is_some() {
             return self.live(event, capacity);
+        }
+        self.caught += 1;
+        if self.caught > CATCH_UP_LIMIT {
+            return Fate::Release;
         }
         if matches!(event.event, SessionEvent::ReplayComplete) {
             self.resume = Some(event.seq);
@@ -361,8 +387,14 @@ impl Shared {
         }
     }
 
-    async fn handshake(self: &Arc<Self>, dialer: &dyn Dialer) -> Result<Connection, Unreached> {
-        let deadline = Instant::now() + dialer.handshake_timeout();
+    /// No later than `give_up`, if one is set.
+    async fn handshake(
+        self: &Arc<Self>,
+        dialer: &dyn Dialer,
+        give_up: Option<Instant>,
+    ) -> Result<Connection, Unreached> {
+        let full = Instant::now() + dialer.handshake_timeout();
+        let deadline = give_up.map_or(full, |give_up| full.min(give_up));
         let (reader, writer) = timeout_at(deadline, dialer.dial())
             .await
             .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)))
@@ -401,6 +433,7 @@ impl Shared {
             joined: None,
             resume: None,
             rejoining: None,
+            caught: 0,
         };
         feeds.open.insert(tag, feed);
         let stream = FeedStream {
@@ -597,7 +630,7 @@ impl Shared {
 /// native wire.
 async fn redial(shared: Arc<Shared>, dialer: Arc<dyn Dialer>, mut conn: Connection) {
     loop {
-        conn.closed().await;
+        watch(&conn, dialer.probe_interval()).await;
         shared.link.send_replace(Link::Down);
         conn = match reconnect(&shared, &*dialer).await {
             Ok(conn) => conn,
@@ -616,6 +649,35 @@ async fn redial(shared: Arc<Shared>, dialer: Arc<dyn Dialer>, mut conn: Connecti
     }
 }
 
+/// Resolves once `conn` closes. With `probe`, a `maki/info` goes out each
+/// `probe`. `conn` is given up once one is unanswered and no byte moved for
+/// as long: a link that went quiet with no end of input, like a stalled ssh,
+/// never closes. On a slow link the probe waits behind a large upload, and
+/// its answer behind the host's output, so a late answer alone proves
+/// nothing.
+async fn watch(conn: &Connection, probe: Option<Duration>) {
+    let Some(every) = probe else {
+        return conn.closed().await;
+    };
+    loop {
+        tokio::select! {
+            () = conn.closed() => return,
+            () = sleep(every) => {}
+        }
+        let mut answer = pin!(call::<HostInfo>(conn, INFO, Map::new()));
+        let mut deadline = Instant::now() + every;
+        while timeout_at(deadline, answer.as_mut()).await.is_err() {
+            let quiet_until = conn.last_moved() + every;
+            if quiet_until <= deadline {
+                warn!(probe = ?every, "the link went silent, dialing the host again");
+                conn.give_up();
+                break;
+            }
+            deadline = quiet_until;
+        }
+    }
+}
+
 /// Past the host's rebind grace its subscriptions are gone, so a later
 /// connection could not take the streams back.
 async fn reconnect(shared: &Arc<Shared>, dialer: &dyn Dialer) -> Result<Connection, ApiError> {
@@ -623,7 +685,9 @@ async fn reconnect(shared: &Arc<Shared>, dialer: &dyn Dialer) -> Result<Connecti
     let mut delay = RECONNECT_FIRST;
     let mut attempt = 1;
     loop {
-        match shared.handshake(dialer).await {
+        // A dial past the grace could take nothing back, however long an
+        // ssh login lets it wait.
+        match shared.handshake(dialer, Some(give_up)).await {
             Ok(conn) => return Ok(conn),
             Err(Unreached::Refused(e)) => return Err(e),
             Err(Unreached::Lost(e)) if Instant::now() >= give_up => return Err(e),
@@ -674,7 +738,7 @@ impl RemoteHost {
             feeds: Mutex::default(),
             feed_capacity,
         });
-        let conn = shared.handshake(&*dialer).await?;
+        let conn = shared.handshake(&*dialer, None).await?;
         shared.link.send_replace(Link::Up(conn.clone()));
         let redial = tokio::spawn(redial(Arc::clone(&shared), dialer, conn));
         Ok(Self {
@@ -999,18 +1063,95 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use futures::FutureExt;
+    use futures::future::join;
+    use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, UiSupport};
     use maki_server::testing::scripted_host;
+    use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, split};
 
     use super::*;
-    use crate::testing::{NO_LATENCY, Pipes, connect};
+    use crate::connection::METHOD;
+    use crate::testing::{NO_LATENCY, PIPE_CAPACITY, Pipes, RawPeer, connect, pipe};
 
     const HANDED_OUT: &str = "a call got a connection that closed";
     const NOT_HANDED: &str = "a call never got the new connection";
     const NOT_CONNECTED: &str = "the host is reached";
     const GAVE_UP_EARLY: &str = "gave up while the host still kept the subscriptions";
     const NEVER_GAVE_UP: &str = "kept dialing once the host let the subscriptions go";
+    const QUIET_KEPT: &str = "a link whose host stopped answering was kept";
+    const SLOW_DROPPED: &str = "a slow link that still moved bytes was given up";
+    const NOT_SLOW: &str = "the transfer must outlast several probes";
+    const UPLOAD: &str = "test/upload";
+    const TEXT: &str = "text";
+    const PAD: &str = "x";
+    /// What the slow link moves each [`SLOW_TICK`], far less than the test
+    /// sends over it.
+    const SLOW_CHUNK: usize = 1024;
+    const SLOW_TICK: Duration = Duration::from_secs(1);
+    const SLOW_PAYLOAD: usize = 64 * SLOW_CHUNK;
     const FEED_CAPACITY: usize = 64;
+    const PROBE: Duration = Duration::from_secs(10);
+    const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
+    const CLIENT: &str = "remote-host-test";
+    const DRAFT: &str = "typed";
+    const KEPT_TOO_LONG: &str = "a catch-up past the limit kept its stream";
+    const LET_GO_EARLY: &str = "a catch-up within the limit lost its stream";
+
+    /// A feed whose catch-up is still under way, the first one or a
+    /// rebind's.
+    fn catching_up(rebinding: bool) -> (Feed, UnboundedReceiver<Item>) {
+        let (items, received) = unbounded_channel();
+        let request = SubscribeRequest {
+            session: SessionId(SESSION.into()),
+            subscriber: Subscriber {
+                attendance: Attendance::Interactive,
+                asks: AskKinds::default(),
+                ui: UiSupport::default(),
+                client: ClientInfo {
+                    name: CLIENT.into(),
+                    version: VERSION.into(),
+                    kind: ClientKind::Tui,
+                },
+            },
+            resume: None,
+            rebind: None,
+        };
+        let feed = Feed {
+            items,
+            unread: Arc::default(),
+            request,
+            asked: None,
+            joined: None,
+            resume: rebinding.then_some(Seq(0)),
+            rejoining: rebinding.then(Rejoining::default),
+            caught: 0,
+        };
+        (feed, received)
+    }
+
+    /// A host that never ends its catch-up would fill this process, so the
+    /// stream goes once the catch-up outgrows what a host's log keeps.
+    #[test_case(false ; "first_catch_up")]
+    #[test_case(true ; "rebind_catch_up")]
+    fn a_catch_up_past_the_host_log_lets_the_stream_go(rebinding: bool) {
+        let (mut feed, _received) = catching_up(rebinding);
+        let draft = |seq| Sequenced {
+            seq: Seq(seq),
+            origin: None,
+            by: None,
+            event: SessionEvent::Draft { text: DRAFT.into() },
+        };
+
+        for seq in 1..=CATCH_UP_LIMIT as u64 {
+            let fate = feed.take(draft(seq), FEED_CAPACITY);
+            assert!(matches!(fate, Fate::Keep), "{LET_GO_EARLY}");
+        }
+        let past = feed.take(draft(CATCH_UP_LIMIT as u64 + 1), FEED_CAPACITY);
+
+        assert!(matches!(past, Fate::Release), "{KEPT_TOO_LONG}");
+    }
 
     /// Reaches the host until it is lost, then never again.
     struct Vanishing {
@@ -1055,6 +1196,74 @@ mod tests {
         shared.link.send_replace(Link::Up(next));
         let handed = waiting.await.expect(NOT_HANDED);
         assert!(!handed.is_closed(), "{HANDED_OUT}");
+    }
+
+    /// The peer neither answers nor ends its output, as over a stalled ssh,
+    /// which may also freeze halfway through an upload.
+    #[test_case(0 ; "idle")]
+    #[test_case(2 * PIPE_CAPACITY ; "mid_upload")]
+    #[tokio::test(start_paused = true)]
+    async fn a_frozen_link_is_given_up(uploading: usize) {
+        let (conn, _silent) = connect(idle);
+        conn.notify(UPLOAD, padded(uploading));
+
+        let watched = timeout(PROBE * 3, watch(&conn, Some(PROBE))).await;
+
+        assert!(watched.is_ok() && conn.is_closed(), "{QUIET_KEPT}");
+    }
+
+    fn padded(len: usize) -> Value {
+        json!({ TEXT: PAD.repeat(len) })
+    }
+
+    async fn trickle(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin) {
+        let mut chunk = vec![0; SLOW_CHUNK];
+        while let Ok(len @ 1..) = from.read(&mut chunk).await {
+            sleep(SLOW_TICK).await;
+            if to.write_all(&chunk[..len]).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Answers in order, so a probe waits behind the upload before it.
+    async fn answer_in_order(mut peer: RawPeer, answered: usize) {
+        loop {
+            let asked = peer.recv().await;
+            let result = match asked[METHOD] == INFO {
+                true => serde_json::to_value(HostInfo::default()).unwrap(),
+                false => padded(answered),
+            };
+            peer.answer(&asked, result).await;
+        }
+    }
+
+    /// One line takes many probe intervals to cross, and the probe or its
+    /// answer waits behind it.
+    #[test_case(SLOW_PAYLOAD, 0 ; "upload")]
+    #[test_case(0, SLOW_PAYLOAD ; "download")]
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_link_is_kept(uploaded: usize, answered: usize) {
+        let (ours, near) = duplex(SLOW_CHUNK);
+        let (reader, writer) = split(ours);
+        let (near_reader, near_writer) = split(near);
+        let (far_reader, far_writer, peer) = pipe();
+        let conn = Connection::new(PEER, reader, writer, idle);
+        let link = join(
+            trickle(near_reader, far_writer),
+            trickle(far_reader, near_writer),
+        );
+        let started = Instant::now();
+
+        let answer = tokio::select! {
+            answer = conn.request(UPLOAD, padded(uploaded)) => answer,
+            () = watch(&conn, Some(PROBE)) => panic!("{SLOW_DROPPED}"),
+            _ = link => panic!("{SLOW_DROPPED}"),
+            () = answer_in_order(peer, answered) => panic!("{SLOW_DROPPED}"),
+        };
+
+        assert_eq!(answer, Ok(padded(answered)), "{SLOW_DROPPED}");
+        assert!(started.elapsed() > PROBE * 3, "{NOT_SLOW}");
     }
 
     /// A host keeps a dropped subscription for its rebind grace, so the

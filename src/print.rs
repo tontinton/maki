@@ -29,7 +29,6 @@ use crate::claude_stream::{
 
 const CLIENT: &str = "maki-print";
 const SESSION_LINE_PREFIX: &str = "session: ";
-const UNTRUSTED_HOST_FOLDER: &str = "the host has not trusted this folder, which no `-p` run can answer: run `maki trust add` there first";
 
 // Fails fast: silently dropping an image the caller explicitly attached
 // would be worse than erroring.
@@ -149,24 +148,23 @@ pub async fn run(run: &Headless<'_>) -> Result<bool> {
         text: prompt,
         images,
     };
-    stream.prompted(session.send(Command::Prompt { input }).await);
+    let mut prompted = stream.prompted(session.send(Command::Prompt { input }).await);
     // A session that cannot take it has already said why on its stream.
     let _ = session.send(Command::EndInput).await;
 
     let mut summary = Summary::default();
     let mut spent = SessionTotals::default();
-    while let Some(event) = session.next().await {
-        // A trust ask holds every command until someone answers, and a print
-        // run never can, so it ends now rather than wait forever.
-        if let SessionEvent::Ask {
-            ask: Ask::Trust { path, .. },
-            ..
-        } = &event.event
-        {
-            let message = format!("{UNTRUSTED_HOST_FOLDER} ({})", path.display());
+    loop {
+        // Ends now rather than wait forever, and takes the prompt back, which
+        // would otherwise run unwatched once someone trusts the folder.
+        if let Some(message) = session.untrusted() {
+            session.abandon(prompted.take().into_iter().collect()).await;
             summary.fold(RunResult::unrun(Vec::new(), message, None));
             break;
         }
+        let Some(event) = session.next().await else {
+            break;
+        };
         if denies_asks
             && let SessionEvent::Ask {
                 id,
@@ -306,6 +304,7 @@ mod tests {
     use clap::Parser;
     use maki_acp::RemoteHost;
     use maki_acp::testing::{NO_LATENCY, Pipes};
+    use maki_protocol::ListFilter;
     use maki_server::HostSettings;
     use maki_server::testing::{Turn, guarded_call, scripted_host};
     use tempfile::TempDir;
@@ -313,6 +312,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::claude_stream::testing::untrusted_host;
     use crate::cli::Cli;
 
     const FIRST_ANSWER: &str = "started the build";
@@ -328,6 +328,10 @@ mod tests {
     const NOT_CONNECTED: &str = "the remote host connects";
     const ASK_LEFT_WAITING: &str = "the run waited on its permission ask";
     const RUN_FAILED: &str = "the run ends";
+    const TRUST_ASK_WAITED: &str = "the run waited on the trust ask";
+    const NOT_REFUSED: &str = "a run on an untrusted folder ended without an error";
+    const NOT_LISTED: &str = "the host lists its sessions";
+    const LEFT_BEHIND: &str = "the run left a session or a prompt on the host";
 
     fn run(subtype: &'static str, result: &str, stop_reason: Option<DoneReason>) -> RunResult {
         RunResult {
@@ -392,5 +396,30 @@ mod tests {
             .await
             .expect(ASK_LEFT_WAITING)
             .expect(RUN_FAILED);
+    }
+
+    /// A `-p` run cannot answer the host's trust ask, so it ends with an
+    /// error. It leaves neither its session nor its prompt behind, which
+    /// would otherwise run unwatched once someone trusts the folder.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_on_an_untrusted_folder_ends_and_leaves_nothing_behind() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = untrusted_host(state.path(), cwd.path());
+        let cli = Cli::parse_from(["maki", "-p", PROMPT]);
+        let headless = Headless {
+            cli: &cli,
+            cwd: cwd.path(),
+            stop: CancelToken::none(),
+            host: Host::Remote(Arc::clone(&host)),
+        };
+
+        let answered = timeout(RUN_LIMIT, super::run(&headless))
+            .await
+            .expect(TRUST_ASK_WAITED)
+            .expect(RUN_FAILED);
+
+        assert!(!answered, "{NOT_REFUSED}");
+        let left = host.list(ListFilter::default()).await.expect(NOT_LISTED);
+        assert!(left.is_empty(), "{LEFT_BEHIND}: {left:?}");
     }
 }
