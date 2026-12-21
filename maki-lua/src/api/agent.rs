@@ -2215,7 +2215,7 @@ async fn prompt(
         default_click(&view.buf, || {
             let sender = tx.clone();
             lua.create_function(move |_, event: Table| {
-                let _ = sender.send(SessionActivity::Click(event.raw_get("row")?));
+                let _ = sender.send(SessionActivity::Click(event.raw_get::<usize>("row")?));
                 Ok(())
             })
         })?
