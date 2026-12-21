@@ -69,7 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # renovate: datasource=github-releases depName=JohnnyMorganz/StyLua
-      STYLUA_VERSION: v2.6.0
+      STYLUA_VERSION: v2.7.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Release downloads 504 for long stretches, so only a cache miss hits them.
