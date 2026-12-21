@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::SessionExport;
@@ -854,11 +853,6 @@ pub enum UiAction {
     Task {
         req: TaskRequest,
         reply_tx: oneshot::Sender<UiReply>,
-    },
-    HighlightTranscript {
-        row: u32,
-        style: String,
-        duration: Duration,
     },
     TranscriptPositions {
         reply_tx: oneshot::Sender<UiReply>,

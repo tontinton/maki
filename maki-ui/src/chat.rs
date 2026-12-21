@@ -382,11 +382,6 @@ impl Chat {
         self.messages_panel.scroll(delta);
     }
 
-    pub(crate) fn highlight_transcript(&mut self, row: u32, style: String, duration: Duration) {
-        self.messages_panel
-            .highlight_transcript(row, style, duration);
-    }
-
     pub fn transcript_positions(&self) -> serde_json::Value {
         self.messages_panel.transcript_positions()
     }

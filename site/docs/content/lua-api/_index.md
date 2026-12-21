@@ -7768,8 +7768,8 @@ Without a UI (`maki -p`, the sdk, ACP), buffers and the text helpers
 still work. The calls that need a screen behave like this:
 
 - `input`, `input_edit`, `input_decorate`, `input_submit`, `transcript_positions`,
-  `highlight_transcript`, and `action` on a built-in name return
-  `nil, "no interactive UI attached"`. Plugin actions still run.
+  and `action` on a built-in name return `nil, "no interactive UI attached"`.
+  Plugin actions still run.
 - `open_editor` returns -1.
 - `flash` writes to the log.
 - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
@@ -8916,31 +8916,6 @@ local headers, err = maki.ui.transcript_positions()
 if headers and headers[1] then
   maki.fn.winrestview({ topline = headers[1].line })
 end
-```
-
----
-
-### `maki.ui.highlight_transcript()` {#maki-ui-highlight_transcript}
-
-```lua
-maki.ui.highlight_transcript({line}, {duration_ms}, {style})
-```
-
-Highlight a transcript line until timeout or scroll. Lines above the viewport
-highlight the first visible row.
-
-**Parameters:**
-
-- `{line}` (`integer`) One-based transcript line.
-- `{duration_ms}` (`integer`) Highlight duration in milliseconds.
-- `{style}` (`string`) Named theme style, as for UI spans.
-
-**Returns:** (`boolean|nil`, `string|nil`) True when queued, or nil and an error.
-
-**Example:**
-
-```lua
-local ok, err = maki.ui.highlight_transcript(1, 180, "item_selected")
 ```
 
 

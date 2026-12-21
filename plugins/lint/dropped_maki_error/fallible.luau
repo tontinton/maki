@@ -83,7 +83,6 @@ return {
   ["maki.treesitter.get_string_parser"] = true,
   ["maki.treesitter.language.add"] = true,
   ["maki.ui.action"] = true,
-  ["maki.ui.highlight_transcript"] = true,
   ["maki.ui.input"] = true,
   ["maki.ui.input_decorate"] = true,
   ["maki.ui.input_edit"] = true,

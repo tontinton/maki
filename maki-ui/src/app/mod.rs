@@ -1297,11 +1297,6 @@ impl App {
         self.chats[self.active_chat].win_view()
     }
 
-    pub(crate) fn highlight_transcript(&mut self, row: u32, style: String, duration: Duration) {
-        self.active_chat()
-            .highlight_transcript(row, style, duration);
-    }
-
     pub(crate) fn transcript_positions(&self) -> serde_json::Value {
         self.chats[self.active_chat].transcript_positions()
     }

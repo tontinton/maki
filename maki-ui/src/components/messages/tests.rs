@@ -2921,36 +2921,6 @@ fn transcript_positions_follow_the_last_paint(streaming: bool) {
     assert_eq!(panel.transcript_positions().as_array().unwrap().len(), 3);
 }
 
-#[test_case("item_selected" ; "destination")]
-#[test_case("error" ; "boundary")]
-fn transcript_highlight_styles_unclamped_header_and_expires(style_name: &str) {
-    const DURATION: Duration = Duration::from_secs(60);
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.push(DisplayMessage::new(
-        DisplayRole::Assistant,
-        "line\n".repeat(usize::from(VIEW_HEIGHT)),
-    ));
-    panel.push(DisplayMessage::new(DisplayRole::User, "last prompt".into()));
-    let baseline = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let row = panel.transcript_positions()[1]["line"].as_u64().unwrap() as u32 - 1;
-    let y = row - panel.win_view().scroll_top;
-    assert!((1..u32::from(VIEW_HEIGHT)).contains(&y));
-    let mut expected = baseline.backend().buffer().clone();
-    expected.set_style(
-        Rect::new(0, y as u16, VIEW_WIDTH - 1, 1),
-        theme::style_by_name(style_name),
-    );
-    panel.highlight_transcript(row, style_name.to_owned(), DURATION);
-    let highlighted = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(highlighted.backend().buffer(), &expected);
-    panel.transcript_highlight.as_mut().unwrap().expires = Instant::now();
-    assert_eq!(panel.tick(), Dirty::YES, "{OWED}");
-    assert!(panel.transcript_highlight.is_none());
-    panel.highlight_transcript(row, style_name.to_owned(), DURATION);
-    panel.scroll(1);
-    assert!(panel.transcript_highlight.is_none());
-}
-
 const THEME_CODE: &str = "fn main() { let x = 1; }";
 const THEME_CODE_KEYWORDS: [&str; 3] = ["fn", "main", "let"];
 

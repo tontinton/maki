@@ -83,12 +83,6 @@ pub struct PromptProgress {
     pub cache: u32,
 }
 
-struct TranscriptHighlight {
-    target: ScrollPos,
-    style: String,
-    expires: Instant,
-}
-
 pub struct MessagesPanel {
     messages: Vec<DisplayMessage>,
     streaming_thinking: StreamingContent,
@@ -105,7 +99,6 @@ pub struct MessagesPanel {
     image_generation: u64,
     theme_generation: u64,
     highlight_segment: Option<usize>,
-    transcript_highlight: Option<TranscriptHighlight>,
     idle_splash: Splash,
     accent: ColorTransition,
     expanded_tools: HashMap<String, SectionFlags>,
@@ -177,7 +170,6 @@ impl MessagesPanel {
             image_generation: terminal_image::generation(),
             theme_generation: theme::generation(),
             highlight_segment: None,
-            transcript_highlight: None,
             idle_splash: Splash::new(ui_config.splash_animation),
             accent: ColorTransition::new(theme::current().mode_build),
             expanded_tools: HashMap::new(),
@@ -290,7 +282,6 @@ impl MessagesPanel {
         self.pending_restores.clear();
         self.highlight_segment = None;
         self.live_thinking_expanded = false;
-        self.transcript_highlight = None;
     }
 
     pub fn thinking_delta(&mut self, text: &str) {
@@ -853,7 +844,6 @@ impl MessagesPanel {
     /// Always unpins, and the next `view` re-pins if this lands on the
     /// bottom line.
     fn scroll_to(&mut self, pos: ScrollPos) {
-        self.transcript_highlight = None;
         self.scroll = pos;
         self.auto_scroll = false;
     }
@@ -867,7 +857,6 @@ impl MessagesPanel {
     }
 
     pub fn enable_auto_scroll(&mut self) {
-        self.transcript_highlight = None;
         self.auto_scroll = true;
     }
 
@@ -890,17 +879,6 @@ impl MessagesPanel {
         Value::Array(positions)
     }
 
-    pub fn highlight_transcript(&mut self, row: u32, style: String, duration: Duration) {
-        let Some(expires) = Instant::now().checked_add(duration) else {
-            return;
-        };
-        self.transcript_highlight = Some(TranscriptHighlight {
-            target: self.layout().at_row(row),
-            style,
-            expires,
-        });
-    }
-
     pub fn scroll_to_segment(&mut self, segment_index: usize) {
         self.scroll_to(ScrollPos {
             seg: segment_index,
@@ -915,7 +893,6 @@ impl MessagesPanel {
     }
 
     pub fn restore_scroll(&mut self, scroll: ScrollPos, auto_scroll: bool) {
-        self.transcript_highlight = None;
         self.scroll = scroll;
         self.auto_scroll = auto_scroll;
     }
@@ -1089,14 +1066,6 @@ impl MessagesPanel {
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
         let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
-        if self
-            .transcript_highlight
-            .as_ref()
-            .is_some_and(|highlight| Instant::now() >= highlight.expires)
-        {
-            self.transcript_highlight = None;
-            dirty |= Dirty::YES;
-        }
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1125,7 +1094,6 @@ impl MessagesPanel {
             // may tick for hours.
             self.elapsed_due().map_or(Cadence::IDLE, Cadence::clock),
             Cadence::when(smooth, Cadence::SMOOTH),
-            Cadence::when(self.transcript_highlight.is_some(), Cadence::PENDING),
             Cadence::when(self.show_idle_splash(), self.idle_splash.cadence()),
         ])
     }
@@ -1268,15 +1236,6 @@ impl MessagesPanel {
         }
         self.release_images_outside(last_drawn);
 
-        if let Some(highlight) = &self.transcript_highlight {
-            let row = self.layout().rows_from(self.scroll, highlight.target);
-            if row < u32::from(viewport.height) {
-                frame.buffer_mut().set_style(
-                    Rect::new(viewport.x, viewport.y + row as u16, viewport.width, 1),
-                    theme::style_by_name(&highlight.style),
-                );
-            }
-        }
         if let Some(pp) = self.prompt_progress
             && pp.total > 0
         {
