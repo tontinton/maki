@@ -7,6 +7,8 @@ M.CAP_HINT_NARROW = "narrow tags or read files by path"
 M.CAP_HINT_FILTER = "filter `list` by `tags`"
 M.NO_MEMORIES_MSG = "No memories yet."
 M.TAGS_FROM_STEM = "none, indexed under the filename stem"
+M.REPLACE_GATED_FMT =
+  "memory already holds %d bytes: use append to add to it or edit to change part of it, or pass force = true to replace the whole memory"
 
 local MAX_TAG_LEN = 64
 local MAX_REJECT_DISPLAY = 64
@@ -29,7 +31,7 @@ local function append_over_cap(path, size)
     .. size
     .. " bytes, over the "
     .. M.MAX_FILE_BYTES
-    .. " byte cap: condense it with `write` or start a new memory"
+    .. " byte cap: condense it with `write` using `force = true` or start a new memory"
 end
 
 local COMMANDS = { "list", "read", "write", "append", "delete" }
@@ -495,6 +497,13 @@ function M.validate_write_size(content)
       .. " bytes (got "
       .. #content
       .. "); split the memory or trim to stay under the cap"
+  end
+  return nil
+end
+
+function M.check_replace_gate(existing, force)
+  if existing and existing.size > 0 and not force then
+    return M.REPLACE_GATED_FMT:format(existing.size)
   end
   return nil
 end
