@@ -165,6 +165,12 @@ struct UnconfiguredProvider;
 
 const NOT_CONFIGURED: &str = "no provider configured: run /login or `maki auth login`";
 
+fn not_configured() -> AgentError {
+    AgentError::Config {
+        message: NOT_CONFIGURED.to_string(),
+    }
+}
+
 impl Provider for UnconfiguredProvider {
     fn stream_message<'a>(
         &'a self,
@@ -176,19 +182,11 @@ impl Provider for UnconfiguredProvider {
         _opts: RequestOptions,
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        Box::pin(async {
-            Err(AgentError::Config {
-                message: NOT_CONFIGURED.to_string(),
-            })
-        })
+        Box::pin(async { Err(not_configured()) })
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
-        Box::pin(async {
-            Err(AgentError::Config {
-                message: NOT_CONFIGURED.to_string(),
-            })
-        })
+        Box::pin(async { Err(not_configured()) })
     }
 }
 
@@ -288,12 +286,8 @@ pub(crate) fn build_registry() -> Vec<(&'static ProviderSpec, Box<dyn Provider>)
         .collect()
 }
 
-pub async fn fetch_all_models(
-    policy: &ModelPolicy,
-    on_ready: impl FnMut(ModelBatch),
-    on_done: Option<Box<dyn FnOnce() + Send>>,
-) {
-    fetch_built(blocking(build_registry).await, policy, on_ready, on_done).await;
+pub async fn fetch_all_models(policy: &ModelPolicy, on_ready: impl FnMut(ModelBatch)) {
+    fetch_built(blocking(build_registry).await, policy, on_ready).await;
 }
 
 /// [`fetch_all_models`] over registry providers [`build_registry`] built.
@@ -301,7 +295,6 @@ pub(crate) async fn fetch_built(
     built: Vec<(&'static ProviderSpec, Box<dyn Provider>)>,
     policy: &ModelPolicy,
     mut on_ready: impl FnMut(ModelBatch),
-    on_done: Option<Box<dyn FnOnce() + Send>>,
 ) {
     let (tx, mut rx) = unbounded_channel();
     let timeouts = Timeouts::default();
@@ -351,9 +344,6 @@ pub(crate) async fn fetch_built(
     while let Some(mut batch) = rx.recv().await {
         batch.models.retain(|spec| policy.allows(spec));
         on_ready(batch);
-    }
-    if let Some(done) = on_done {
-        done();
     }
 }
 

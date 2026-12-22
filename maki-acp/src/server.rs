@@ -275,15 +275,11 @@ fn relay_sink(tx: WeakUnboundedSender<Incoming>) -> EventSink {
 /// should not wait behind it.
 fn discover_models(policy: Arc<ModelPolicy>, tx: WeakUnboundedSender<Incoming>) {
     tokio::spawn(async move {
-        fetch_all_models(
-            &policy,
-            |batch| {
-                if let Some(tx) = tx.upgrade() {
-                    let _ = tx.send(Incoming::Models(batch.models));
-                }
-            },
-            None,
-        )
+        fetch_all_models(&policy, |batch| {
+            if let Some(tx) = tx.upgrade() {
+                let _ = tx.send(Incoming::Models(batch.models));
+            }
+        })
         .await;
     });
 }

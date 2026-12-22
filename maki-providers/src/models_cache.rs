@@ -268,19 +268,14 @@ pub async fn fetch_all_models_cached(
     };
     on_update(listing.snapshot(), None);
 
-    fetch_built(
-        built,
-        policy,
-        |batch| {
-            listing.add_live(&batch);
-            let warning = match batch.status {
-                ProviderStatus::Failed(warning) => Some(warning),
-                ProviderStatus::Live | ProviderStatus::MissingKey => None,
-            };
-            on_update(listing.snapshot(), warning);
-        },
-        None,
-    )
+    fetch_built(built, policy, |batch| {
+        listing.add_live(&batch);
+        let warning = match batch.status {
+            ProviderStatus::Failed(warning) => Some(warning),
+            ProviderStatus::Live | ProviderStatus::MissingKey => None,
+        };
+        on_update(listing.snapshot(), warning);
+    })
     .await;
 
     if let Some(path) = path {
