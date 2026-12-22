@@ -1254,10 +1254,7 @@ fn notify(
         }
         None => SessionMailbox::notify(session_id, text, display.as_deref(), wake),
     };
-    match notified {
-        Ok(()) => Ok((Some(true), None)),
-        Err(error) => Ok(err_pair(error)),
-    }
+    Ok(pair(notified.map(|()| true)))
 }
 
 /// Switches a live session between plan and build mode. Entering plan mode
@@ -1325,10 +1322,7 @@ fn request_compact(_lua: &Lua, opts: Option<Table>) -> LuaResult<Pair<bool>> {
         Some(task) => SessionMailbox::request_compact_task(session_id, &task, instructions),
         None => SessionMailbox::request_compact(session_id, instructions),
     };
-    match queued {
-        Ok(()) => Ok((Some(true), None)),
-        Err(error) => Ok(err_pair(error)),
-    }
+    Ok(pair(queued.map(|()| true)))
 }
 
 /// Renames a session, live or stored.
