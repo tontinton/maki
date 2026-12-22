@@ -877,6 +877,24 @@ mod tests {
             None,
             "the retired id's paint died with it"
         );
+
+        // The loop syncs the theme's focused session after the respawn; a
+        // paint in the fresh session must show without a tab switch.
+        crate::theme::focus_layer(app.state.session.id);
+        theme::set_style_override(
+            app.state.session.id,
+            "reset_test",
+            "separator",
+            Some(SpanStyle::Inline(InlineStyle {
+                fg: Some(SpanColor::Rgb((4, 5, 6))),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            theme::current().separator.map(|s| s.fg),
+            Some(Some(ratatui::style::Color::Rgb(4, 5, 6)))
+        );
     }
 
     fn pending_app() -> App {

@@ -2634,7 +2634,16 @@ impl<'t> EventLoop<'t> {
                 self.ctx.lua_event_handle.cancel_plugin_session(&id);
                 self.emit_task_stopped(idx, &id, Some(&plugin));
             }
-            Action::RestartAgent(history) => self.respawn_agent(idx, history, Respawn::Restart),
+            Action::RestartAgent(history) => {
+                self.respawn_agent(idx, history, Respawn::Restart);
+                // `/new` may have traded this tab's session id in place, so
+                // the theme's focused session follows the new id: without
+                // the sync a later paint in this tab lands in a layer the
+                // stale focus never shows.
+                if idx == self.focused {
+                    self.sync_theme_layer();
+                }
+            }
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::ChangeModel(spec) => self.change_model(spec, PickOrigin::Picker),
             Action::ReapplyModel => self.apply_model(idx, Arc::clone(&self.sessions[idx].base)),
