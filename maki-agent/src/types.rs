@@ -383,14 +383,6 @@ impl ToolOutput {
         }
     }
 
-    pub fn is_empty_result(&self) -> bool {
-        match self {
-            Self::GrepResult { entries } => entries.is_empty(),
-            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => t.text.is_empty(),
-            _ => false,
-        }
-    }
-
     /// The text a [`HookStage::Output`] hook may read and rewrite, or `None`
     /// when the output has none to lend. Only a plain-text shape with no
     /// `state` qualifies: the other variants render from their own fields, and
@@ -2156,12 +2148,6 @@ mod tests {
             color,
             "a stored session must read back as what wrote it"
         );
-    }
-
-    #[test_case("", true  ; "plain_output_is_empty_for_empty_string")]
-    #[test_case("a.rs\nb.rs", false ; "plain_output_not_empty_for_content")]
-    fn plain_output_is_empty(text: &str, expected: bool) {
-        assert_eq!(ToolOutput::Plain(text.into()).is_empty_result(), expected);
     }
 
     #[test]
