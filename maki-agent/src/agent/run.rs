@@ -1311,7 +1311,9 @@ impl<'h> Agent<'h> {
             &self.model,
         );
         self.rollback_len = landed.lead;
-        self.carry_from = landed.lead;
+        // The kept tail is in front of the model by the next request, so it
+        // is no longer carried. Only the input no turn has answered is.
+        self.carry_from = landed.carry_from;
         self.defer_pins = false;
         // The old prefix has nothing worth keeping now, so the new prompt picks
         // up every fact told since.
@@ -4708,6 +4710,97 @@ mod tests {
         );
     }
 
+    const OVERFLOW_TAIL: &str = "the tail question";
+    const OVERFLOW_TAIL_CARRIED_MSG: &str = "the kept tail must leave the carry once it lands";
+    const OVERFLOW_TAIL_SUMMARIZED_MSG: &str = "an overflow after a kept tail must read the tail";
+    const MIXED_CARRIED_PROMPT: &str = "next";
+
+    /// An overflow right after a compaction that kept a tail must still dig
+    /// the session out: the tail is in front of the model by the next
+    /// request, so the overflow reads it and summarizes it instead of
+    /// carrying it again.
+    #[tokio::test]
+    async fn overflow_after_a_kept_tail_summarizes_the_tail() {
+        let mut history = History::new(vec![
+            Message::user("o".repeat(40)),
+            Message::user(OVERFLOW_TAIL.into()),
+        ]);
+        let provider = MockProvider::new(vec![summary_response(), summary_response()]);
+        let requests = Arc::clone(&provider.requests);
+        let (mut agent, _event_rx) = make_agent(provider, &mut history);
+        agent.config.compaction_keep_recent = 4;
+        agent.carry_from = agent.history.len();
+
+        agent.do_compact(CompactSteer::manual()).await.unwrap();
+
+        // The budget covers the tail question, so it is kept and not carried.
+        // Nothing is carried, so the resume lands after the tail and the
+        // carry starts there.
+        assert_eq!(
+            agent.carry_from,
+            agent.history.len() - 1,
+            "{OVERFLOW_TAIL_CARRIED_MSG}"
+        );
+
+        agent
+            .do_compact(CompactSteer {
+                reason: CompactReason::Overflow,
+                instructions: None,
+                continue_text: None,
+            })
+            .await
+            .unwrap();
+
+        let sent = serde_json::to_string(&requests.lock().unwrap()[1].messages).unwrap();
+        assert!(
+            sent.contains(OVERFLOW_TAIL),
+            "{OVERFLOW_TAIL_SUMMARIZED_MSG}"
+        );
+        assert!(
+            !agent
+                .history
+                .as_slice()
+                .iter()
+                .any(|m| m.first_text_content() == Some(OVERFLOW_TAIL)),
+            "{OVERFLOW_TAIL_SUMMARIZED_MSG}"
+        );
+    }
+
+    /// The budget keeps the tail, but the run's own prompt is still unanswered,
+    /// so the carry resumes at the prompt, past the kept tail.
+    #[tokio::test]
+    async fn a_kept_tail_does_not_eat_the_unanswered_prompt() {
+        let mut history = History::new(vec![
+            Message::user("o".repeat(40)),
+            Message::user(OVERFLOW_TAIL.into()),
+            Message::user(MIXED_CARRIED_PROMPT.into()),
+        ]);
+        let (mut agent, _event_rx) =
+            make_agent(MockProvider::new(vec![summary_response()]), &mut history);
+        agent.config.compaction_keep_recent = 5;
+        agent.carry_from = 2;
+
+        agent.do_compact(CompactSteer::manual()).await.unwrap();
+
+        let messages = agent.history.as_slice();
+        assert_eq!(
+            messages.len(),
+            4,
+            "the head, the kept tail and the carried prompt"
+        );
+        assert_eq!(
+            agent.carry_from, 3,
+            "the carry resumes at the unanswered prompt"
+        );
+        assert_eq!(messages[2].first_text_content(), Some(OVERFLOW_TAIL));
+        assert_eq!(
+            messages[agent.carry_from..]
+                .first()
+                .and_then(|m| m.first_text_content()),
+            Some(MIXED_CARRIED_PROMPT)
+        );
+    }
+
     #[tokio::test]
     async fn cancel_token_aborts_during_api_call() {
         let (trigger, cancel) = CancelToken::new();
@@ -6120,6 +6213,33 @@ mod tests {
                 .unwrap()
                 .first_text_content(),
             Some(compaction::continue_message(expected, None).as_str())
+        );
+    }
+
+    const RESUMED_TAIL: &str = "the tail question";
+
+    /// A kept tail is no longer carried input, so a mid-run compaction that
+    /// keeps one still continues with the resume message.
+    #[tokio::test]
+    async fn resume_follows_a_kept_tail() {
+        let mut history = History::new(vec![
+            Message::user("o".repeat(40)),
+            Message::user(RESUMED_TAIL.into()),
+        ]);
+        let (mut agent, _event_rx) =
+            make_agent(MockProvider::new(vec![summary_response()]), &mut history);
+        agent.config.compaction_keep_recent = 4;
+        agent.carry_from = agent.history.len();
+
+        agent.do_compact(CompactSteer::manual()).await.unwrap();
+
+        let messages = agent.history.as_slice();
+        // The head, the kept tail and the resume, last so the model answers it.
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2].first_text_content(), Some(RESUMED_TAIL));
+        assert_eq!(
+            messages.last().unwrap().first_text_content(),
+            Some(compaction::FALLBACK_RESUME)
         );
     }
 
