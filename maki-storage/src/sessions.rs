@@ -2804,6 +2804,9 @@ where
                 warn!(error = %e, dir = kind, session_id = %id, "session files remain after delete");
             }
         }
+        // The usage ledger outlives the session on purpose. A report reads it
+        // as a spending record, so clearing out old chats must not make an
+        // earlier month look cheaper.
         if !removed {
             return Err(StorageError::NotFound(id.to_string()).into());
         }

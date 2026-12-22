@@ -709,6 +709,7 @@ async fn start_session(
         excluded_tools,
         mcp_handle: mcp.clone(),
         initial_wd: cwd.clone(),
+        state_dir: settings.storage.clone(),
         resumed,
         claim: claim.clone(),
         yolo: stack.yolo,

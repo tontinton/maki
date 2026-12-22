@@ -62,7 +62,7 @@ use crate::components::{
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
@@ -620,6 +620,9 @@ pub struct App {
     /// both.
     pub(crate) picking: Option<String>,
     pub(crate) shared_history: Option<SharedMessages>,
+    /// The session's live working directory, shared with its usage ledger so a
+    /// `/cd` re-stamps the rounds that follow. `None` when nothing records it.
+    pub(crate) usage_cwd: Option<Arc<ArcSwap<String>>>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     storage_writer: Arc<StorageWriter>,
@@ -763,6 +766,7 @@ impl App {
             usage_slot: Arc::new(ArcSwapOption::empty()),
             picking: None,
             shared_history: None,
+            usage_cwd: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
             storage_writer,

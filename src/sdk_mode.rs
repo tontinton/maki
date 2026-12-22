@@ -31,6 +31,7 @@ use maki_lua::EventHandle;
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
+use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
 use maki_storage::stdin;
@@ -494,6 +495,7 @@ pub struct SdkParams {
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
+    pub state_dir: StateDir,
     pub prompt_slots: ResolvedPrompts,
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
@@ -591,6 +593,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         config,
         permissions_config,
         timeouts,
+        state_dir,
         prompt_slots,
         defaults,
         model_policy,
@@ -622,6 +625,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         excluded_tools: vec![QUESTION_TOOL_NAME],
         mcp_handle,
         initial_wd: cwd.clone(),
+        state_dir,
         resumed,
         claim,
         yolo: permission_mode == PermissionMode::BypassPermissions,

@@ -11,9 +11,11 @@ use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_providers::model::Model;
 use maki_providers::provider::{self, Provider};
 use maki_providers::{Message, RequestOptions, Timeouts};
+use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::SessionClaim;
+use maki_storage::sessions::{SESSIONS_DIR, SessionClaim};
+use maki_storage::usage::UsageLog;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -507,6 +509,9 @@ pub struct InteractiveParams {
     pub excluded_tools: Vec<&'static str>,
     pub mcp_handle: Option<McpHandle>,
     pub initial_wd: PathBuf,
+    /// Where the session is stored, so its usage ledger goes beside its
+    /// transcript.
+    pub state_dir: StateDir,
     pub resumed: Resumed,
     /// The right to write [`Self::resumed`]'s session, taken before its
     /// transcript was read, in the dir it was read from.
@@ -734,7 +739,12 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         params
             .config
             .max_budget_usd
-            .map_or_else(RunLedger::default, RunLedger::capped),
+            .map_or_else(RunLedger::default, RunLedger::capped)
+            .with_usage(Some(Arc::new(UsageLog::new(
+                params.state_dir.path().join(SESSIONS_DIR),
+                params.claim.id(),
+                Arc::new(ArcSwap::from_pointee(working_dir.clone())),
+            )))),
     );
     let track_spend = Arc::clone(&spend);
     let task = tokio::spawn(run_session(guard, params.mcp_handle.clone(), async move {
@@ -1503,6 +1513,7 @@ mod tests {
             excluded_tools: Vec::new(),
             mcp_handle: None,
             initial_wd: tmp.path().to_path_buf(),
+            state_dir: dir.clone(),
             resumed,
             claim: SessionClaim::acquire(id, &dir).expect("nothing else holds it"),
             yolo: false,

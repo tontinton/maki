@@ -29,6 +29,7 @@ use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
 use maki_lua::{EventHandle, SessionEndReason};
 use maki_providers::TokenUsage;
 use maki_providers::model::Model;
+use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
 use serde::Serialize;
@@ -368,6 +369,7 @@ pub struct PrintParams {
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
     pub timeouts: maki_providers::Timeouts,
+    pub state_dir: StateDir,
     pub lua_handle: EventHandle,
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
@@ -397,6 +399,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         config,
         permissions_config,
         timeouts,
+        state_dir,
         lua_handle,
         defaults,
         model_policy,
@@ -443,6 +446,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         excluded_tools: vec![QUESTION_TOOL_NAME],
         mcp_handle,
         initial_wd,
+        state_dir,
         resumed,
         claim,
         yolo: false,
