@@ -17,8 +17,7 @@ ToolView.__index = ToolView
 -- with notes only the model reads: how to resume the task, and why it ran in
 -- the foreground. The line after them says why the task ended.
 ToolView.RESUME_LEAD = "After the problem clears, call task with "
--- A cancel can be the user's own Esc, so the model must not restart that work
--- unasked.
+-- The cut may be the user's own Esc, so the model has to wait for them.
 ToolView.CUT_RESUME_LEAD = "If the user asks to continue, call task with "
 ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
 -- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,

@@ -2010,9 +2010,7 @@ impl MovableBatch {
     ) -> (Self, JoinHandle<ToolDoneEvent>) {
         let (reg, mut host) = load_batch_host_as(MOVABLE_CHILD_SRC, permissions);
         let ui = host.take_ui_action_rx().unwrap();
-        let Chat {
-            id, mailbox, seed, ..
-        } = Chat::live();
+        let Chat { id, mailbox, seed } = Chat::live();
         let (run, run_token) = CancelToken::new();
         let (ctx, mut events) = call_ctx(&reg, id, &run_token, BATCH_ID);
         let call = thread::spawn({
