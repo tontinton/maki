@@ -19,7 +19,7 @@ use tokio::task::spawn_blocking;
 use tracing::warn;
 
 use crate::agent_autocmd::HostEvent;
-use crate::api::util::convert::{TableExt, bytes_arg};
+use crate::api::util::convert::{TableExt, bytes_arg, parse_string_or_seq};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::loader::EventHandle;
 use crate::plugin_permissions::PluginPermissions;
@@ -723,21 +723,10 @@ fn parents(lua: &Lua, path: String) -> LuaResult<Table> {
 /// if root then print("project root: " .. root) end
 #[lua_fn(guard = FsRead)]
 async fn root(_lua: Lua, source: String, marker: Value) -> LuaResult<Option<String>> {
-    let markers: Vec<String> = match marker {
-        Value::String(s) => vec![s.to_str()?.to_owned()],
-        Value::Table(t) => {
-            let mut v = Vec::new();
-            for pair in t.sequence_values::<String>() {
-                v.push(pair?);
-            }
-            v
-        }
-        _ => {
-            return Err(mlua::Error::runtime(
-                "fs.root: marker must be a string or list of strings",
-            ));
-        }
-    };
+    let markers = parse_string_or_seq(
+        marker,
+        "fs.root: marker must be a string or list of strings",
+    )?;
 
     spawn_blocking(move || {
         let start = Path::new(&source);
@@ -1110,21 +1099,10 @@ async fn touched<E>(path: PathBuf, result: Result<(), E>) -> Result<(), E> {
 /// for _, f in ipairs(files) do print(f) end
 #[lua_fn(guard = FsRead)]
 async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<Table>> {
-    let patterns: Vec<String> = match pattern {
-        Value::String(s) => vec![s.to_str()?.to_owned()],
-        Value::Table(t) => {
-            let mut v = Vec::new();
-            for val in t.sequence_values::<String>() {
-                v.push(val?);
-            }
-            v
-        }
-        _ => {
-            return Err(mlua::Error::runtime(
-                "glob: patterns must be a string or array of strings",
-            ));
-        }
-    };
+    let patterns = parse_string_or_seq(
+        pattern,
+        "glob: patterns must be a string or array of strings",
+    )?;
 
     let path = opts.as_ref().and_then(|t| t.get::<String>("path").ok());
     let limit = opts.as_ref().and_then(|t| t.get::<usize>("limit").ok());

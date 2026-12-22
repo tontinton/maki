@@ -99,6 +99,14 @@ pub(crate) fn bytes_arg(val: &Value, what: &str) -> LuaResult<Vec<u8>> {
     }
 }
 
+pub(crate) fn parse_string_or_seq(value: Value, err: &str) -> LuaResult<Vec<String>> {
+    match value {
+        Value::String(s) => Ok(vec![s.to_str()?.to_owned()]),
+        Value::Table(t) => t.sequence_values::<String>().collect(),
+        _ => Err(mlua::Error::runtime(err)),
+    }
+}
+
 pub(crate) fn required<T: mlua::FromLua>(opts: &Table, context: &str, key: &str) -> LuaResult<T> {
     opts.opt::<T>(key)?
         .ok_or_else(|| mlua::Error::runtime(format!("{context}: '{key}' {REQUIRED_ERR}")))
