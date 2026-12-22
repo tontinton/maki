@@ -350,10 +350,8 @@ fn derive_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
             } else {
                 quote! { self.#ident }
             };
-            let ident_str = ident.to_string();
-            let field_name_for_check = attrs.key.as_deref().unwrap_or(&ident_str);
             validate_checks.push(quote! {
-                check(#section, #field_name_for_check, #val_expr as u64, #min as u64)?;
+                check(#section, #field_name, #val_expr as u64, #min as u64)?;
             });
         }
     }
