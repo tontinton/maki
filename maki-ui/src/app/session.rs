@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, tab_ending};
+use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, TaskParent, tab_ending};
 use crate::chat::{Chat, DONE_TEXT, history_to_display};
 use crate::components::command::PROMPT_NEEDS;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
@@ -89,6 +89,25 @@ pub(crate) fn session_has_content(session: &AppSession) -> bool {
     !session.messages().is_empty()
 }
 
+fn tool_ids(message: &Message) -> Vec<String> {
+    message
+        .tool_uses()
+        .map(|(id, _, _)| id.to_owned())
+        .collect()
+}
+
+fn running_ids(chats: &[Chat]) -> Vec<String> {
+    chats[MAIN_CHAT + 1..]
+        .iter()
+        .filter(|chat| !chat.is_finished())
+        .flat_map(|chat| {
+            let task = chat.task_id().map(|id| &**id);
+            task.into_iter().chain(chat.tool_ids())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Cuts the transcript right before `turn_index` and returns what is left of
 /// `context_size`. Rewind and fork both go through here so they never disagree
 /// about what a cut leaves behind.
@@ -99,8 +118,19 @@ fn truncate_to_turn(session: &mut AppSession, turn_index: usize, context_size: u
     // turn measures it again. An emptied history is a fresh session though,
     // baseline included.
     let baseline = context_size.saturating_sub(estimate_message_tokens(session.messages()));
+    // A task that moved to the background counts as a plugin's too, but it
+    // still goes with its call.
+    let beside: Vec<String> = session
+        .subagents()
+        .iter()
+        .filter(|sa| {
+            let call = sa.parent_call.as_ref().unwrap_or(&sa.tool_use_id);
+            sa.plugin.is_some() && !drops_receipt(session.messages(), turn_index, call)
+        })
+        .map(|sa| sa.tool_use_id.clone())
+        .collect();
     session.truncate_messages(turn_index);
-    session.prune_orphans(|m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect());
+    session.prune_orphans(beside, tool_ids);
     let kept = estimate_message_tokens(session.messages());
     if kept == 0 { 0 } else { baseline + kept }
 }
@@ -169,12 +199,14 @@ impl App {
         self.sync_subagents();
         let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
         let meta = self.build_meta();
+        let chats = &self.chats;
         AppSession::checkpoint(
             &mut self.state.session,
             snapshot.as_deref(),
             meta,
             self.state.token_usage,
-            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+            tool_ids,
+            || running_ids(chats),
         );
 
         if !session_has_content(&self.state.session) {
@@ -266,6 +298,7 @@ impl App {
                     thinking: chat.opts.map(|o| o.thinking.into()),
                     fast: chat.opts.is_some_and(|o| o.fast),
                     plugin: chat.plugin.clone(),
+                    parent_call: chat.parent.as_ref().map(|parent| parent.call().to_string()),
                     cost: chat.cost,
                     started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
                     ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
@@ -386,6 +419,9 @@ impl App {
             );
             chat.set_restore_channel(self.restore_event_tx.clone());
             chat.plugin = sa.plugin;
+            chat.parent = sa
+                .parent_call
+                .map(|call| TaskParent::Started(Arc::from(call)));
             chat.cost = sa.cost;
             chat.model_id = sa.model;
             chat.opts = sa.thinking.map(|thinking| RequestOptions {
@@ -713,8 +749,11 @@ impl App {
         let dropped: HashSet<Arc<str>> = self
             .chats
             .iter()
+            .filter(|chat| {
+                chat.receipt()
+                    .is_some_and(|call| drops_receipt(messages, entry.turn_index, call))
+            })
             .filter_map(Chat::task_id)
-            .filter(|id| drops_receipt(messages, entry.turn_index, id))
             .cloned()
             .collect();
         let mut actions: Vec<Action> = dropped

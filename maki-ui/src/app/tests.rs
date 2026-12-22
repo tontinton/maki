@@ -5087,6 +5087,134 @@ fn checkpoint_keeps_pending_background(held: bool, expected: &[&str]) {
     );
 }
 
+const BATCH_CALL: &str = "batch-call";
+const NESTED_TASK: &str = "session-nested";
+const NESTED_TOOL: &str = "nested-tool";
+
+/// While it runs its output is stored, but not yet the transcript naming it.
+fn run_nested_task(app: &mut App, finished: bool) {
+    let nested = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(SubagentInfo {
+                parent_call: Some(BATCH_CALL.into()),
+                ..subagent_info(NESTED_TASK, RESEARCH_NAME)
+            }),
+            run_id: 1,
+        }))
+    };
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(nested(tool_start(NESTED_TOOL, "read")));
+    app.state.session_mut().insert_tool_output(
+        NESTED_TOOL.into(),
+        Arc::new(ToolOutput::Plain("out".into())),
+    );
+    if finished {
+        app.update(nested(AgentEvent::SubagentHistory {
+            tool_use_id: NESTED_TASK.into(),
+            messages: vec![tool_use_msg(NESTED_TOOL)],
+        }));
+    }
+}
+
+fn adopt_history(app: &mut App, messages: Vec<Message>) {
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+        messages,
+    ))));
+    app.checkpoint();
+}
+
+#[test_case(true, false, false ; "a_finished_task_goes_with_its_batch")]
+#[test_case(true, true, true ; "a_finished_task_stays_with_its_batch")]
+#[test_case(false, false, true ; "a_running_task_outlives_its_batch")]
+fn compaction_keeps_nested_task_state_only_while_owned(
+    finished: bool,
+    keeps_batch: bool,
+    kept: bool,
+) {
+    let mut app = test_app();
+    adopt_history(
+        &mut app,
+        vec![Message::user(String::new()), tool_use_msg(BATCH_CALL)],
+    );
+    run_nested_task(&mut app, finished);
+
+    let mut compacted = vec![Message::user("summary".into())];
+    compacted.extend(keeps_batch.then(|| tool_use_msg(BATCH_CALL)));
+    adopt_history(&mut app, compacted);
+
+    let session = &app.state.session;
+    assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
+    assert_eq!(
+        session.subagent_messages().contains_key(NESTED_TASK),
+        kept && finished
+    );
+}
+
+/// The tab holds the owner, so a reload that loses it lets the next compaction
+/// take a task its `batch` still shows.
+#[test]
+fn a_reloaded_nested_task_still_knows_its_batch() {
+    let mut app = test_app();
+    adopt_history(&mut app, vec![tool_use_msg(BATCH_CALL)]);
+    run_nested_task(&mut app, true);
+    app.checkpoint();
+
+    app.reset_ui_chrome();
+    assert!(app.chat_of_task(NESTED_TASK).is_err());
+    app.restore_display();
+    app.checkpoint();
+
+    let row = &app.state.session.subagents()[0];
+    assert_eq!(row.tool_use_id, NESTED_TASK);
+    assert_eq!(row.parent_call.as_deref(), Some(BATCH_CALL));
+}
+
+#[test_case(2, true ; "keeping_the_batch_keeps_it")]
+#[test_case(0, false ; "dropping_the_batch_drops_it")]
+fn rewind_takes_a_nested_task_only_with_its_batch(turn_index: usize, kept: bool) {
+    let mut app = test_app();
+    let messages = vec![
+        Message::user("first prompt".into()),
+        tool_use_msg(BATCH_CALL),
+        Message::user("second prompt".into()),
+    ];
+    adopt_history(&mut app, messages);
+    run_nested_task(&mut app, true);
+    app.checkpoint();
+
+    app.rewind_to(RewindEntry {
+        turn_index,
+        prompt_preview: String::new(),
+        prompt_text: String::new(),
+    });
+
+    let session = &app.state.session;
+    assert_eq!(session.subagent_messages().contains_key(NESTED_TASK), kept);
+    assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
+    assert_eq!(app.chat_of_task(NESTED_TASK).is_ok(), kept);
+}
+
+/// Its stored transcript used to survive as a plugin's, and brought the tab
+/// back.
+#[test]
+fn rewind_forgets_a_moved_subagent_with_its_receipt() {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, true);
+    app.state
+        .session_mut()
+        .set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
+
+    app.rewind_to(RewindEntry {
+        turn_index: 0,
+        ..rewind_to_second_turn()
+    });
+
+    assert!(app.state.session.subagent_messages().is_empty());
+    assert!(app.chat_of_task(RECEIPT_TURN_ID).is_err());
+}
+
 /// Between a result settling and its run starting, the session must still look
 /// busy, or the turn would notify just before the agent works again. Whatever
 /// holds the wake back leaves Maki waiting on the user, except queued input,
@@ -12937,6 +13065,7 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         thinking: None,
         fast: false,
         plugin: Some(Arc::from(SLOW_TOOL)),
+        parent_call: None,
         cost: None,
         started_at: None,
         ended_at: None,

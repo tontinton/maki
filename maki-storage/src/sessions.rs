@@ -772,6 +772,10 @@ pub struct StoredSubagent {
     /// The plugin that opened it, absent on a task a tool call spawned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<Arc<str>>,
+    /// The call it ran under when that is not its own, like a `batch`. No
+    /// message names such a task, so only this ties it to the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
     /// Unix seconds. Absent on subagents written before they were recorded,
@@ -2321,32 +2325,39 @@ where
     }
 
     /// Adopting a producer's snapshot inherits its run token, so the log's
-    /// cursors survive exactly when the snapshot was an append.
-    fn set_history(&mut self, snapshot: &HistorySnapshot<M>)
+    /// cursors survive exactly when the snapshot was an append. True when it
+    /// was a compaction.
+    fn set_history(&mut self, snapshot: &HistorySnapshot<M>) -> bool
     where
         M: PartialEq,
     {
         // Only compaction drops turns from a producer's history. A snapshot
         // from the same run is an append, so it skips the compare.
-        if snapshot.epoch != self.epoch && drops_messages(&self.messages, &snapshot.messages) {
+        let compacted =
+            snapshot.epoch != self.epoch && drops_messages(&self.messages, &snapshot.messages);
+        if compacted {
             self.sealed_by = SealedBy::Compaction;
         }
         self.messages = Arc::clone(&snapshot.messages);
         self.frame = snapshot.frame.clone();
         self.epoch = snapshot.epoch;
         self.touch();
+        compacted
     }
 
     /// Applies everything the owner mirrors from live state. It takes an `Arc`
     /// and checks for a real change first because `Arc::make_mut` deep-copies
     /// the whole session while the writer still holds the last snapshot, and an
     /// idle session should not pay for that every frame.
+    ///
+    /// {running} is what a compaction hands [`Self::prune_orphans`] as roots.
     pub fn checkpoint(
         this: &mut Arc<Self>,
         history: Option<&HistorySnapshot<M>>,
         meta: SessionMeta,
         token_usage: U,
         tool_ids: impl Fn(&M) -> Vec<String>,
+        running: impl FnOnce() -> Vec<String>,
     ) where
         M: Clone + PartialEq,
         U: PartialEq + Clone,
@@ -2359,18 +2370,12 @@ where
         if history.is_none() && this.meta == meta && this.token_usage == token_usage {
             return;
         }
-        let dropped = history
-            .map(|h| this.dropped_tool_ids(&h.messages, &tool_ids))
-            .unwrap_or_default();
         let session = Arc::make_mut(this);
         if let Some(snapshot) = history {
-            session.set_history(snapshot);
-            // Compaction drops turns from the snapshot, so the state they
-            // held goes with them and every later rewrite and archive stays
-            // at the session stretch it belongs to. Only those ids are
-            // pruned: a run beside the chat is not in the transcript yet and
-            // must survive the appends its parent keeps making.
-            session.drop_tool_state_of(&dropped, tool_ids);
+            // Safe to drop here: the rewrite parks the old log first.
+            if session.set_history(snapshot) {
+                session.prune_orphans(running(), tool_ids);
+            }
             // The title comes from the messages, so it goes stale exactly when
             // they move.
             session.update_title_if_default(snapshot.title_source.as_deref());
@@ -2481,39 +2486,6 @@ where
             .collect()
     }
 
-    /// The tool ids the turns behind `new` lose against this log. A pure
-    /// append loses none, so only a compaction or a rewritten log ever
-    /// yields a non-empty set.
-    fn dropped_tool_ids(&self, new: &[M], tool_ids: impl Fn(&M) -> Vec<String>) -> HashSet<String> {
-        Self::lost_ids(&self.messages, new, &tool_ids)
-    }
-
-    /// Drops the state the given calls held the way [`Self::remove_subagent`]
-    /// does for one: their transcripts, the tool state those transcripts
-    /// referenced, and their own outputs. Only ids that left the log are in
-    /// scope, so runs living beside the chat (a task moved to the background,
-    /// a plugin run whose transcript arrives when its prompt ends) keep their
-    /// state while they are live. Does not touch the cursors; the caller's
-    /// log replacement already voided them when it matters.
-    fn drop_tool_state_of(
-        &mut self,
-        dropped: &HashSet<String>,
-        tool_ids: impl Fn(&M) -> Vec<String>,
-    ) {
-        if dropped.is_empty() {
-            return;
-        }
-        let mut stale = dropped.clone();
-        for id in dropped {
-            if let Some(msgs) = self.subagent_messages.remove(id) {
-                stale.extend(msgs.iter().flat_map(&tool_ids));
-            }
-        }
-        self.subagents
-            .retain(|sa| !dropped.contains(&sa.tool_use_id));
-        self.tool_outputs.retain(|id, _| !stale.contains(id));
-    }
-
     pub fn usage_by_spec(&self) -> &HashMap<String, StoredTokenUsage> {
         &self.usage_by_spec
     }
@@ -2573,33 +2545,46 @@ where
         self.touch();
     }
 
-    /// After `messages` loses turns (rewind), state keyed by tool_use_id can
-    /// point at calls that no longer exist. On restore that shows up as ghost
-    /// subagent tabs and leaked tool outputs, and every later rewrite and
-    /// archive would carry them again, so this drops everything not reachable
-    /// from `messages`. A plugin task is never reachable from them: its plugin
-    /// runs it beside the chat, so a rewind leaves it alone.
+    /// After `messages` loses turns (rewind, compaction), state keyed by
+    /// tool_use_id can point at calls that no longer exist. On restore that
+    /// shows up as ghost subagent tabs and leaked tool outputs, and every later
+    /// rewrite and archive would carry them again.
+    ///
+    /// {roots} name what the messages cannot: a task a plugin runs beside the
+    /// chat, or the calls of a running one, whose outputs are stored before the
+    /// transcript that names them.
     ///
     /// If you add another field keyed by tool_use_id, prune it here too.
-    pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
-        let mut kept: HashSet<String> = self.messages.iter().flat_map(&tool_ids).collect();
-        kept.extend(
-            self.subagents
-                .iter()
-                .filter(|sa| sa.plugin.is_some())
-                .map(|sa| sa.tool_use_id.clone()),
-        );
-        self.subagent_messages.retain(|id, _| kept.contains(id));
-        self.subagents.retain(|sa| kept.contains(&sa.tool_use_id));
+    pub fn prune_orphans(
+        &mut self,
+        roots: impl IntoIterator<Item = String>,
+        tool_ids: impl Fn(&M) -> Vec<String>,
+    ) {
+        let mut reached: HashSet<String> = self.messages.iter().flat_map(&tool_ids).collect();
+        reached.extend(roots);
 
-        let live: HashSet<String> = self
-            .subagent_messages
-            .values()
-            .flat_map(|msgs| msgs.iter())
-            .flat_map(&tool_ids)
-            .chain(kept)
-            .collect();
-        self.tool_outputs.retain(|id, _| live.contains(id));
+        // A kept transcript can own further tasks.
+        let mut before = 0;
+        while reached.len() > before {
+            before = reached.len();
+            for sa in &self.subagents {
+                if let Some(call) = &sa.parent_call
+                    && reached.contains(call)
+                {
+                    reached.insert(sa.tool_use_id.clone());
+                }
+            }
+            for (id, msgs) in &self.subagent_messages {
+                if reached.contains(id) {
+                    reached.extend(msgs.iter().flat_map(&tool_ids));
+                }
+            }
+        }
+
+        self.subagent_messages.retain(|id, _| reached.contains(id));
+        self.subagents
+            .retain(|sa| reached.contains(&sa.tool_use_id));
+        self.tool_outputs.retain(|id, _| reached.contains(id));
         self.rewrite();
     }
 
@@ -2968,7 +2953,14 @@ mod tests {
         let snapshot = HistorySnapshot::new(vec![Value::from("kept")]);
         let meta = session.meta.clone();
 
-        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, ids);
+        Session::checkpoint(
+            &mut session,
+            Some(&snapshot),
+            meta,
+            Value::Null,
+            ids,
+            Vec::new,
+        );
 
         assert!(session.tool_outputs().contains_key("kept"));
         assert!(!session.tool_outputs().contains_key("gone"));
@@ -2976,8 +2968,8 @@ mod tests {
 
     /// A task moved to the background saves its transcript only when the
     /// prompt ends, so its ids stay unreachable from the log while it runs.
-    /// Pruning the ids an append lost (none) instead of everything
-    /// unreachable keeps it alive across its parent's turns.
+    /// An append prunes nothing, which keeps it alive across its parent's
+    /// turns.
     #[test]
     fn checkpoint_adoption_keeps_state_of_runs_beside_the_chat() {
         fn ids(m: &Value) -> Vec<String> {
@@ -2994,7 +2986,14 @@ mod tests {
         let snapshot = HistorySnapshot::new(vec![Value::from("turn-one"), Value::from("turn-two")]);
         let meta = session.meta.clone();
 
-        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, ids);
+        Session::checkpoint(
+            &mut session,
+            Some(&snapshot),
+            meta,
+            Value::Null,
+            ids,
+            Vec::new,
+        );
 
         assert!(session.subagent_messages.contains_key("live-task"));
         assert!(session.tool_outputs().contains_key("live-task"));
@@ -3031,64 +3030,59 @@ mod tests {
     }
 
     #[test]
-    fn prune_orphans_drops_unreachable_tool_state() {
-        fn ids(m: &Value) -> Vec<String> {
-            vec![m.as_str().unwrap().to_owned()]
-        }
-        fn subagent(id: &str, plugin: Option<&str>) -> StoredSubagent {
-            StoredSubagent {
-                tool_use_id: id.into(),
-                name: "sub".into(),
-                model: None,
-                thinking: None,
-                fast: false,
-                plugin: plugin.map(Arc::from),
-                cost: None,
-                started_at: None,
-                ended_at: None,
-            }
-        }
-
+    fn prune_orphans_keeps_only_what_the_chat_or_a_root_reaches() {
+        const ROOT: &str = "session-monitor";
+        const BATCH: &str = "batch";
+        let ids = |m: &Value| vec![m.as_str().unwrap().to_owned()];
+        let tasks_parent_and_fate = [
+            ("task-named", None, true),
+            ("session-nested", Some(BATCH), true),
+            ("session-nested-deeper", Some("session-nested-tool"), true),
+            (ROOT, None, true),
+            ("task-gone", None, false),
+            ("session-gone", Some("batch-gone"), false),
+            ("session-gone-deeper", Some("session-gone-tool"), false),
+        ];
         let mut session: TestSession = Session::new("model", "/p");
-        session.push_message("task-live".into());
-        for (task, tool) in [
-            ("task-live", "sub-tool"),
-            ("task-stale", "stale-sub-tool"),
-            ("session-monitor", "monitor-tool"),
-        ] {
-            session
-                .subagent_messages
-                .insert(task.into(), Arc::new(vec![tool.into()]));
+        session.push_message("task-named".into());
+        session.push_message(BATCH.into());
+        session.insert_tool_output("leftover".into(), Arc::new(Value::Null));
+        for (task, _, _) in tasks_parent_and_fate {
+            let tool = format!("{task}-tool");
+            session.set_subagent_messages(task.into(), vec![Value::from(tool.as_str())], ids);
+            session.insert_tool_output(tool, Arc::new(Value::Null));
         }
-        session.set_subagents(vec![
-            subagent("task-live", None),
-            subagent("task-stale", None),
-            subagent("session-monitor", Some("ci")),
-        ]);
-        for id in [
-            "task-live",
-            "sub-tool",
-            "stale-sub-tool",
-            "monitor-tool",
-            "orphan",
-        ] {
-            session.insert_tool_output(id.into(), Arc::new(Value::Null));
+        // Deepest first, so a single pass would miss one.
+        session.set_subagents(
+            tasks_parent_and_fate
+                .iter()
+                .rev()
+                .map(|(task, parent_call, _)| StoredSubagent {
+                    tool_use_id: (*task).into(),
+                    name: "sub".into(),
+                    model: None,
+                    thinking: None,
+                    fast: false,
+                    plugin: None,
+                    parent_call: parent_call.map(str::to_owned),
+                    cost: None,
+                    started_at: None,
+                    ended_at: None,
+                })
+                .collect(),
+        );
+
+        session.prune_orphans([ROOT.to_owned()], ids);
+
+        for (task, _, stays) in tasks_parent_and_fate {
+            let found = [
+                session.subagent_messages().contains_key(task),
+                session.subagents().iter().any(|sa| sa.tool_use_id == task),
+                session.tool_outputs().contains_key(&format!("{task}-tool")),
+            ];
+            assert_eq!(found, [stays; 3], "{task}");
         }
-
-        session.prune_orphans(ids);
-
-        let mut transcripts: Vec<_> = session.subagent_messages().keys().collect();
-        transcripts.sort();
-        assert_eq!(transcripts, ["session-monitor", "task-live"]);
-        let subagent_ids: Vec<_> = session
-            .subagents()
-            .iter()
-            .map(|sa| sa.tool_use_id.as_str())
-            .collect();
-        assert_eq!(subagent_ids, ["task-live", "session-monitor"]);
-        let mut outputs: Vec<_> = session.tool_outputs().keys().cloned().collect();
-        outputs.sort();
-        assert_eq!(outputs, ["monitor-tool", "sub-tool", "task-live"]);
+        assert!(!session.tool_outputs().contains_key("leftover"));
     }
 
     #[test]
@@ -3613,6 +3607,7 @@ mod tests {
             meta.clone(),
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         Arc::make_mut(&mut session).set_subagent_messages(
             "sub-1".into(),
@@ -3639,6 +3634,7 @@ mod tests {
             meta,
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         write_through(&mut log, dir, &session);
 
@@ -3678,6 +3674,7 @@ mod tests {
             meta.clone(),
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
 
@@ -3693,6 +3690,7 @@ mod tests {
                 meta.clone(),
                 Value::Null,
                 no_tool_ids,
+                Vec::new,
             );
             log.append(&claim_for(dir, &session), &session).unwrap();
         }
@@ -3703,6 +3701,7 @@ mod tests {
             meta,
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         log.append(&claim_for(dir, &session), &session).unwrap();
 
@@ -3994,7 +3993,14 @@ mod tests {
         let adopt = |session: &mut Arc<TestSession>, messages: Vec<Value>| {
             let snapshot = HistorySnapshot::new(messages);
             let meta = session.meta.clone();
-            Session::checkpoint(session, Some(&snapshot), meta, Value::Null, no_tool_ids);
+            Session::checkpoint(
+                session,
+                Some(&snapshot),
+                meta,
+                Value::Null,
+                no_tool_ids,
+                Vec::new,
+            );
             claim.persist(&**session).unwrap();
         };
         let turns = vec![user_message("one huge prompt"), assistant_message("reply")];
@@ -4538,6 +4544,7 @@ mod tests {
             meta,
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         assert_eq!(session.title, expected);
     }
@@ -5341,7 +5348,7 @@ mod tests {
                 session.truncate_messages(len.saturating_sub(1 + rng.below(3) as usize));
             }
             5 => session.replace_messages(vec![user_message(&format!("fresh-{step}"))]),
-            6 => session.prune_orphans(tool_ids),
+            6 => session.prune_orphans([], tool_ids),
             7 => session.set_frame(Some(Arc::new(StoredFrame::new(
                 format!("system-{step}"),
                 format!("hash-{step}"),
@@ -5437,6 +5444,7 @@ mod tests {
             meta.clone(),
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
 
         let held = Arc::clone(&session);
@@ -5446,6 +5454,7 @@ mod tests {
             meta.clone(),
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         assert!(Arc::ptr_eq(&held, &session), "no change, no clone");
 
@@ -5458,6 +5467,7 @@ mod tests {
             },
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         assert!(!Arc::ptr_eq(&held, &session));
         assert_eq!(session.meta.input_draft.as_deref(), Some("draft"));
@@ -5539,6 +5549,7 @@ mod tests {
             meta.clone(),
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
 
         let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
@@ -5550,6 +5561,7 @@ mod tests {
                 meta.clone(),
                 Value::Null,
                 no_tool_ids,
+                Vec::new,
             );
             log.append(&claim_for(dir, &session), &session).unwrap();
         }
@@ -5605,6 +5617,7 @@ mod tests {
             meta.clone(),
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
 
@@ -5619,6 +5632,7 @@ mod tests {
             meta,
             Value::Null,
             no_tool_ids,
+            Vec::new,
         );
         let path = jsonl_path(dir, session.id);
         let size_before = fs::metadata(&path).unwrap().len();
