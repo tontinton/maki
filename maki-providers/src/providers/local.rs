@@ -265,6 +265,8 @@ struct LlamaCppModelData {
     #[serde(default)]
     max_model_len: Option<u32>,
     #[serde(default)]
+    context_length: Value,
+    #[serde(default)]
     architecture: Option<LlamaCppArchitecture>,
 }
 
@@ -316,10 +318,14 @@ impl LocalEndpoint {
             ServerMode::Single
         };
 
-        let props_n_ctx = props["n_ctx"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
+        let props_n_ctx = match mode {
+            ServerMode::Single => {
+                llamacpp_context_length(&props["default_generation_settings"]["n_ctx"])
+            }
+            ServerMode::Legacy => llamacpp_context_length(&props["n_ctx"]),
+            ServerMode::Router => None,
+        }
+        .unwrap_or(0);
 
         let props_vision = llamacpp_props_vision(&props, &mode);
 
@@ -328,17 +334,14 @@ impl LocalEndpoint {
             .into_iter()
             .filter_map(|m| {
                 let arch = m.architecture.as_ref();
-                let has_text_input = arch
-                    .map(|a| a.input_modalities.iter().any(|m| m == "text"))
-                    .unwrap_or(true);
-                let has_text_output = arch
-                    .map(|a| a.output_modalities.iter().any(|m| m == "text"))
-                    .unwrap_or(true);
-                if !has_text_input || !has_text_output {
+                if arch.is_some_and(|a| {
+                    !allows_text(&a.input_modalities) || !allows_text(&a.output_modalities)
+                }) {
                     return None;
                 }
                 let context_window = llamacpp_extract_ctx_from_model(&m, &mode, props_n_ctx);
                 let supports_vision = arch
+                    .filter(|a| !a.input_modalities.is_empty())
                     .map(|a| a.input_modalities.iter().any(|m| m == "image"))
                     .or(props_vision);
                 Some(ModelInfo {
@@ -358,6 +361,14 @@ impl LocalEndpoint {
         models.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(models)
     }
+}
+
+fn allows_text(modalities: &[String]) -> bool {
+    modalities.is_empty() || modalities.iter().any(|m| m == "text")
+}
+
+fn llamacpp_context_length(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok().filter(|&n| n > 0)
 }
 
 fn llamacpp_extract_ctx_from_model(
@@ -388,6 +399,8 @@ fn llamacpp_extract_ctx_from_model(
             .meta
             .as_ref()
             .and_then(|m| (m.n_ctx > 0).then_some(m.n_ctx))
+            .or_else(|| (props_n_ctx > 0).then_some(props_n_ctx))
+            .or_else(|| llamacpp_context_length(&model.context_length))
             .unwrap_or(LLAMACPP_DEFAULT_CTX),
         ServerMode::Legacy => model
             .max_model_len
@@ -903,6 +916,61 @@ mod tests {
         }
     }
 
+    mod llamacpp_discovery {
+        use test_case::test_case;
+
+        use super::super::{LLAMACPP, LLAMACPP_DEFAULT_CTX, LocalEndpoint};
+        use crate::Timeouts;
+        use crate::provider::Provider;
+        use crate::test_support::{Canned, serve};
+
+        const MODELS: &str = r#"{"data":[
+            {"id":"vision","context_length":1048576,"architecture":{"input_modalities":["text","image"]}},
+            {"id":"unknown","context_length":0,"architecture":{"input_modalities":[],"output_modalities":[]}},
+            {"id":"text","meta":{"n_ctx":4096},"architecture":{"input_modalities":["text"]}},
+            {"id":"audio","context_length":"unknown","architecture":{"output_modalities":["audio"]}},
+            {"id":"image","architecture":{"input_modalities":["image"]}}
+        ]}"#;
+        const DISCOVERY: &[Canned] = &[
+            Canned::at(
+                "/props",
+                Canned::json(200, r#"{"modalities":{"vision":true}}"#),
+            ),
+            Canned::at("/v1/models", Canned::json(200, MODELS)),
+        ];
+        const SETTINGS: &[Canned] = &[
+            Canned::at(
+                "/props",
+                Canned::json(200, r#"{"default_generation_settings":{"n_ctx":8192}}"#),
+            ),
+            Canned::at("/v1/models", Canned::json(200, MODELS)),
+        ];
+
+        #[test_case(DISCOVERY, Some(true), LLAMACPP_DEFAULT_CTX, 1_048_576 ; "missing_or_empty_modalities_are_unknown")]
+        #[test_case(SETTINGS, None, 8192, 8192 ; "served_window_precedes_model_capacity")]
+        #[tokio::test]
+        async fn discovers_text_models_with_partial_metadata(
+            script: &'static [Canned],
+            unknown_vision: Option<bool>,
+            unknown_window: u32,
+            window: u32,
+        ) {
+            let (url, _) = serve(script);
+            let host = url.strip_suffix("/v1").map(str::to_owned);
+            let ep =
+                LocalEndpoint::build(&LLAMACPP, Timeouts::default(), None, host, None).unwrap();
+            let models = ep.list_models().await.unwrap();
+            let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, ["text", "unknown", "vision"]);
+            assert_eq!(models[0].supports_vision, Some(false));
+            assert_eq!(models[0].context_window, Some(4096));
+            assert_eq!(models[1].supports_vision, unknown_vision);
+            assert_eq!(models[1].context_window, Some(unknown_window));
+            assert_eq!(models[2].supports_vision, Some(true));
+            assert_eq!(models[2].context_window, Some(window));
+        }
+    }
+
     mod extract_ctx {
         use super::super::*;
 
@@ -912,6 +980,7 @@ mod tests {
                 meta: Some(LlamaCppMeta { n_ctx }),
                 status: None,
                 max_model_len: None,
+                context_length: Value::Null,
                 architecture: None,
             }
         }
@@ -922,6 +991,7 @@ mod tests {
                 meta: None,
                 status: Some(LlamaCppStatus { args }),
                 max_model_len: None,
+                context_length: Value::Null,
                 architecture: None,
             }
         }
@@ -932,6 +1002,7 @@ mod tests {
                 meta: None,
                 status: None,
                 max_model_len: Some(v),
+                context_length: Value::Null,
                 architecture: None,
             }
         }
@@ -942,6 +1013,7 @@ mod tests {
                 meta: None,
                 status: None,
                 max_model_len: None,
+                context_length: Value::Null,
                 architecture: None,
             }
         }
