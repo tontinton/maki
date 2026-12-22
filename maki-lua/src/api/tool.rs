@@ -857,7 +857,112 @@ fn register_tool(
     #[ctx] reach: PluginReach,
     spec: Table,
 ) -> LuaResult<()> {
-    register_tool_from_lua(lua, &spec, pending, reach.permissions())
+    let name: String = spec
+        .get("name")
+        .map_err(|_| mlua::Error::runtime("register_tool: missing 'name'"))?;
+    if !is_valid_tool_name(&name) {
+        return Err(mlua::Error::runtime(format!(
+            "register_tool: invalid name '{name}'"
+        )));
+    }
+    let description: String = spec.get("description").unwrap_or_default();
+    if description.trim().is_empty() {
+        return Err(mlua::Error::runtime(
+            "register_tool: description must be non-empty",
+        ));
+    }
+    let handler: Function = spec
+        .get("handler")
+        .map_err(|_| mlua::Error::runtime("register_tool: missing 'handler'"))?;
+    let schema_table: LuaValue = spec
+        .get("schema")
+        .map_err(|_| mlua::Error::runtime("register_tool: missing 'schema'"))?;
+    let audiences: Option<mlua::Table> = spec.opt("audiences").ok().flatten();
+
+    let schema_val: Value = lua.from_value(schema_table)?;
+    let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
+
+    if !spec.get::<LuaValue>("permission_scope")?.is_nil() {
+        return Err(mlua::Error::runtime(
+            "register_tool: 'permission_scope' was removed; use permission_scopes = \"<field>\" or permission_scopes = function(input) ... end",
+        ));
+    }
+    let mutable_path_field = require_schema_field(&spec, "mutable_path", &schema_val)?;
+    let permission = parse_tool_permission(lua, &spec, &name, &schema_val, reach.permissions())?;
+    if mutable_path_field.is_some() && matches!(permission, Some(DeclaredReach::Inert)) {
+        return Err(mlua::Error::runtime(format!(
+            "register_tool: '{name}' {INERT_WITH_MUTABLE_PATH_ERR}"
+        )));
+    }
+    if mutable_path_field.is_none()
+        && matches!(&permission, Some(DeclaredReach::Capability(p)) if p.permission == Permission::FsWrite)
+    {
+        return Err(mlua::Error::runtime(format!(
+            "register_tool: '{name}' declares permission 'fs_write' but no 'mutable_path', \
+             so write serialization, the stale-read check, the plan-mode block and the \
+             boundary check would all be silently skipped. Add 'mutable_path' naming the \
+             schema field that holds the path it writes"
+        )));
+    }
+
+    let header_fn: Option<Function> = spec.opt("header").ok().flatten();
+    let restore_fn: Option<Function> = spec.opt("restore").ok().flatten();
+    let start_fn: Option<Function> = spec.opt("start").ok().flatten();
+    let kind: Option<Arc<str>> = spec
+        .get::<String>("kind")
+        .ok()
+        .map(|s| Arc::from(s.as_str()));
+    let audience = parse_audience(audiences, ToolAudience::default())?;
+    let background_only = BackgroundOnly::from_spec(&spec, &schema_val)?;
+    let timeout = parse_timeout(&spec)?;
+    let start_annotation = parse_start_annotation(&spec, &schema_val)?;
+    let handler_key: RegistryKey = lua.create_registry_value(handler)?;
+    let header_key = header_fn
+        .map(|f| lua.create_registry_value(f))
+        .transpose()?;
+    let restore_key = restore_fn
+        .map(|f| lua.create_registry_value(f))
+        .transpose()?;
+    let start_key = start_fn.map(|f| lua.create_registry_value(f)).transpose()?;
+
+    let describe_fn: Option<Function> = spec.opt("describe").ok().flatten();
+    let describe_key = describe_fn
+        .map(|f| lua.create_registry_value(f))
+        .transpose()?;
+
+    let examples: Option<Value> =
+        spec_opt::<Table>(&spec, "examples", "a table (array of example inputs)")?
+            .map(|t| lua.from_value(LuaValue::Table(t)))
+            .transpose()
+            .map_err(|e| mlua::Error::runtime(format!("register_tool: invalid examples: {e}")))?;
+
+    let name: Arc<str> = Arc::from(name.as_str());
+
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(PendingTool {
+            meta: ToolMeta {
+                name,
+                description,
+                schema: param_schema,
+                audience,
+                kind,
+                mutable_path_field,
+                timeout,
+                start_annotation,
+                examples,
+                background_only,
+            },
+            handler_key,
+            header_key,
+            restore_key,
+            start_key,
+            permission,
+            describe_key,
+        });
+
+    Ok(())
 }
 
 /// Declare an agent permission rule for a native tool. Use it to pre-allow
@@ -1066,7 +1171,51 @@ fn register_command(
     #[ctx] reach: PluginReach,
     spec: Table,
 ) -> LuaResult<()> {
-    register_command_from_lua(lua, &spec, plugin, reach)
+    let mut name: String = spec
+        .get("name")
+        .map_err(|_| mlua::Error::runtime("register_command: missing 'name'"))?;
+    if name.is_empty() {
+        return Err(mlua::Error::runtime(
+            "register_command: name must be non-empty",
+        ));
+    }
+    if !name.starts_with('/') {
+        name.insert(0, '/');
+    }
+    let description: String = spec.get("description").unwrap_or_default();
+    let max_args = parse_nargs(&spec)?;
+    let handler: Function = spec
+        .get("handler")
+        .map_err(|_| mlua::Error::runtime("register_command: missing 'handler'"))?;
+
+    let handler_key = lua.create_registry_value(handler)?;
+    let name: Arc<str> = Arc::from(name.as_str());
+    let description: Arc<str> = Arc::from(description.as_str());
+
+    {
+        let mut map = lua
+            .app_data_mut::<CommandHandlerMap>()
+            .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
+        map.entry(Arc::clone(&plugin)).or_default().insert(
+            Arc::clone(&name),
+            CommandEntry {
+                handler: handler_key,
+                description,
+                reach,
+                max_args,
+            },
+        );
+    }
+
+    let map = lua
+        .app_data_ref::<CommandHandlerMap>()
+        .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
+    let writer = lua
+        .app_data_ref::<LuaCommandWriter>()
+        .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
+    publish_command_snapshot(&map, &writer);
+
+    Ok(())
 }
 
 /// Runs a slash command by name, exactly as typing it in the input would.
@@ -1738,120 +1887,6 @@ fn parse_tool_permission(
     })))
 }
 
-fn register_tool_from_lua(
-    lua: &Lua,
-    spec: &Table,
-    pending: PendingTools,
-    permissions: &PluginPermissions,
-) -> LuaResult<()> {
-    let name: String = spec
-        .get("name")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'name'"))?;
-    if !is_valid_tool_name(&name) {
-        return Err(mlua::Error::runtime(format!(
-            "register_tool: invalid name '{name}'"
-        )));
-    }
-    let description: String = spec.get("description").unwrap_or_default();
-    if description.trim().is_empty() {
-        return Err(mlua::Error::runtime(
-            "register_tool: description must be non-empty",
-        ));
-    }
-    let handler: Function = spec
-        .get("handler")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'handler'"))?;
-    let schema_table: LuaValue = spec
-        .get("schema")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'schema'"))?;
-    let audiences: Option<mlua::Table> = spec.opt("audiences").ok().flatten();
-
-    let schema_val: Value = lua.from_value(schema_table)?;
-    let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
-
-    if !spec.get::<LuaValue>("permission_scope")?.is_nil() {
-        return Err(mlua::Error::runtime(
-            "register_tool: 'permission_scope' was removed; use permission_scopes = \"<field>\" or permission_scopes = function(input) ... end",
-        ));
-    }
-    let mutable_path_field = require_schema_field(spec, "mutable_path", &schema_val)?;
-    let permission = parse_tool_permission(lua, spec, &name, &schema_val, permissions)?;
-    if mutable_path_field.is_some() && matches!(permission, Some(DeclaredReach::Inert)) {
-        return Err(mlua::Error::runtime(format!(
-            "register_tool: '{name}' {INERT_WITH_MUTABLE_PATH_ERR}"
-        )));
-    }
-    if mutable_path_field.is_none()
-        && matches!(&permission, Some(DeclaredReach::Capability(p)) if p.permission == Permission::FsWrite)
-    {
-        return Err(mlua::Error::runtime(format!(
-            "register_tool: '{name}' declares permission 'fs_write' but no 'mutable_path', \
-             so write serialization, the stale-read check, the plan-mode block and the \
-             boundary check would all be silently skipped. Add 'mutable_path' naming the \
-             schema field that holds the path it writes"
-        )));
-    }
-
-    let header_fn: Option<Function> = spec.opt("header").ok().flatten();
-    let restore_fn: Option<Function> = spec.opt("restore").ok().flatten();
-    let start_fn: Option<Function> = spec.opt("start").ok().flatten();
-    let kind: Option<Arc<str>> = spec
-        .get::<String>("kind")
-        .ok()
-        .map(|s| Arc::from(s.as_str()));
-    let audience = parse_audience(audiences, ToolAudience::default())?;
-    let background_only = BackgroundOnly::from_spec(spec, &schema_val)?;
-    let timeout = parse_timeout(spec)?;
-    let start_annotation = parse_start_annotation(spec, &schema_val)?;
-    let handler_key: RegistryKey = lua.create_registry_value(handler)?;
-    let header_key = header_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-    let restore_key = restore_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-    let start_key = start_fn.map(|f| lua.create_registry_value(f)).transpose()?;
-
-    let describe_fn: Option<Function> = spec.opt("describe").ok().flatten();
-    let describe_key = describe_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-
-    let examples: Option<Value> =
-        spec_opt::<Table>(spec, "examples", "a table (array of example inputs)")?
-            .map(|t| lua.from_value(LuaValue::Table(t)))
-            .transpose()
-            .map_err(|e| mlua::Error::runtime(format!("register_tool: invalid examples: {e}")))?;
-
-    let name: Arc<str> = Arc::from(name.as_str());
-
-    pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(PendingTool {
-            meta: ToolMeta {
-                name,
-                description,
-                schema: param_schema,
-                audience,
-                kind,
-                mutable_path_field,
-                timeout,
-                start_annotation,
-                examples,
-                background_only,
-            },
-            handler_key,
-            header_key,
-            restore_key,
-            start_key,
-            permission,
-            describe_key,
-        });
-
-    Ok(())
-}
-
 /// Matching only needs an upper bound, so "+" and "*" both become MAX;
 /// minimums ("+" vs "*") are left for handlers to enforce.
 fn parse_nargs(spec: &Table) -> LuaResult<usize> {
@@ -1865,59 +1900,6 @@ fn parse_nargs(spec: &Table) -> LuaResult<usize> {
         },
         _ => Err(mlua::Error::runtime(NARGS_ERR)),
     }
-}
-
-fn register_command_from_lua(
-    lua: &Lua,
-    spec: &Table,
-    plugin: Arc<str>,
-    reach: PluginReach,
-) -> LuaResult<()> {
-    let mut name: String = spec
-        .get("name")
-        .map_err(|_| mlua::Error::runtime("register_command: missing 'name'"))?;
-    if name.is_empty() {
-        return Err(mlua::Error::runtime(
-            "register_command: name must be non-empty",
-        ));
-    }
-    if !name.starts_with('/') {
-        name.insert(0, '/');
-    }
-    let description: String = spec.get("description").unwrap_or_default();
-    let max_args = parse_nargs(spec)?;
-    let handler: Function = spec
-        .get("handler")
-        .map_err(|_| mlua::Error::runtime("register_command: missing 'handler'"))?;
-
-    let handler_key = lua.create_registry_value(handler)?;
-    let name: Arc<str> = Arc::from(name.as_str());
-    let description: Arc<str> = Arc::from(description.as_str());
-
-    {
-        let mut map = lua
-            .app_data_mut::<CommandHandlerMap>()
-            .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
-        map.entry(Arc::clone(&plugin)).or_default().insert(
-            Arc::clone(&name),
-            CommandEntry {
-                handler: handler_key,
-                description,
-                reach,
-                max_args,
-            },
-        );
-    }
-
-    let map = lua
-        .app_data_ref::<CommandHandlerMap>()
-        .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
-    let writer = lua
-        .app_data_ref::<LuaCommandWriter>()
-        .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
-    publish_command_snapshot(&map, &writer);
-
-    Ok(())
 }
 
 pub(crate) type ToolCallResult = Result<String, String>;
