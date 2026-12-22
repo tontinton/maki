@@ -262,6 +262,9 @@ impl App {
                     self.state
                         .session_mut()
                         .set_cwd(canonical.to_string_lossy().into_owned());
+                    if let Some(cell) = &self.usage_cwd {
+                        cell.store(Arc::new(canonical.to_string_lossy().into_owned()));
+                    }
                     self.fire_session_event(HostEvent::SessionCwdChanged {
                         cwd: &canonical.to_string_lossy(),
                     });

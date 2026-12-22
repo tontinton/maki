@@ -17,6 +17,7 @@ use maki_agent::{
 use maki_lua::EventHandle;
 use maki_providers::{AgentError, ContextGauge, Model};
 use maki_storage::blocking;
+use maki_storage::usage::UsageLog;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
 use tracing::error;
@@ -74,6 +75,7 @@ pub(super) struct AgentLoop {
     lua_handle: EventHandle,
     subagent_cancels: Arc<CancelMap<String>>,
     host_prompt: Arc<HostPrompt>,
+    usage: Option<Arc<UsageLog>>,
 }
 
 impl AgentLoop {
@@ -92,6 +94,7 @@ impl AgentLoop {
         }: LoopEnds,
         lua_handle: EventHandle,
         host_prompt: Arc<HostPrompt>,
+        usage: Option<Arc<UsageLog>>,
     ) -> Self {
         let seed = mailbox.publish_seed(seed);
         Self {
@@ -111,6 +114,7 @@ impl AgentLoop {
             lua_handle,
             subagent_cancels,
             host_prompt,
+            usage,
         }
     }
 
@@ -138,7 +142,7 @@ impl AgentLoop {
 
     async fn process_run(&mut self, run: QueueRun, run_id: u64) {
         let live = self.cancels.start(run_id);
-        let ledger = Arc::new(RunLedger::default());
+        let ledger = Arc::new(RunLedger::default().with_usage(self.usage.clone()));
         let result = self.dispatch_run(run, run_id, live.token(), &ledger).await;
         // A `tool_use_id` only names work inside the run that issued the call,
         // so the run ending is what stops whatever still hangs off one, rather

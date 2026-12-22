@@ -4,6 +4,7 @@ mod run_cancels;
 pub(crate) mod shared_queue;
 
 use std::mem;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use maki_agent::{
 use maki_config::ModelPolicy;
 use maki_lua::EventHandle;
 use maki_storage::id::SessionRef;
+use maki_storage::usage::UsageLog;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
@@ -55,6 +57,18 @@ pub(crate) struct AgentDeps {
     pub(crate) model_policy: Arc<ModelPolicy>,
     /// Main agent only, so it stays off [`AgentSeed`], which subagents see.
     pub(crate) host_prompt: Arc<HostPrompt>,
+    /// Where a run's rounds are recorded, `None` when a run records nothing.
+    pub(crate) usage: Option<UsageSite>,
+}
+
+/// Where a session's usage ledger lives. The session id is not part of it, so
+/// a respawn builds a fresh ledger for the session it starts rather than
+/// appending to the one it replaced.
+#[derive(Clone)]
+pub(crate) struct UsageSite {
+    pub(crate) sessions_dir: PathBuf,
+    /// Shared with the tab, so a `/cd` mid-session re-stamps later rounds.
+    pub(crate) cwd: Arc<ArcSwap<String>>,
 }
 
 impl AgentDeps {
@@ -128,6 +142,12 @@ impl AgentHandles {
         app.answer_tx = Some(self.answer_tx.clone());
         app.mailbox = Some(self.mailbox.clone());
         app.shared_history = Some(Arc::clone(&self.history));
+        if let Some(site) = &self.deps.usage {
+            // A load respawns into the same cell, so reseed it with the cwd of the
+            // session the tab now holds instead of the one the tab started in.
+            site.cwd.store(Arc::new(app.state.session.cwd.clone()));
+            app.usage_cwd = Some(Arc::clone(&site.cwd));
+        }
         app.queue.set_shared(self.queue.clone());
         let restore_tx =
             maki_agent::EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
@@ -280,6 +300,16 @@ fn spawn_agent_internal(
     let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
     let mailbox = SessionMailbox::register(resumed.id.id());
 
+    // Built per spawn rather than held on the deps, because a respawn clones
+    // the deps and would otherwise keep appending to the session it replaced.
+    let usage = deps.usage.as_ref().map(|site| {
+        Arc::new(UsageLog::new(
+            site.sessions_dir.clone(),
+            resumed.id.id(),
+            Arc::clone(&site.cwd),
+        ))
+    });
+
     let provider = Arc::clone(&seed.model_slot.load().provider);
 
     let agent_loop = AgentLoop::new(
@@ -297,6 +327,7 @@ fn spawn_agent_internal(
         },
         lua_handle,
         Arc::clone(&deps.host_prompt),
+        usage,
     );
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
         // A loop respawned after a login runs on the new credentials from
@@ -368,6 +399,7 @@ mod tests {
     const SEED_NOT_LIVE: &str = "the respawned loop publishes a seed for the app's session";
     const LOST_ID: &str = "toolu_lost_on_exit";
     const AGENT_PANIC: &str = "agent loop panicked";
+    const START_PROJECT: &str = "/tmp/start-project";
 
     /// `auth_gate` parks a respawned loop in `reload_auth`, before it reads
     /// its queue, until the test drops the gate's sender.
@@ -431,12 +463,21 @@ mod tests {
             timeouts: Timeouts::default(),
             model_policy: Arc::new(ModelPolicy::default()),
             host_prompt: Arc::default(),
+            usage: None,
         }
     }
 
     fn spawn_on(
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         initial_history: Vec<Message>,
+    ) -> AgentHandles {
+        spawn_with_deps(model_slot, initial_history, test_deps())
+    }
+
+    fn spawn_with_deps(
+        model_slot: &Arc<ArcSwap<ModelSlot>>,
+        initial_history: Vec<Message>,
+        deps: AgentDeps,
     ) -> AgentHandles {
         let permissions = Arc::new(PermissionManager::new(
             PermissionsConfig::default(),
@@ -454,7 +495,7 @@ mod tests {
             ToolOutputLines::default(),
             &permissions,
             EventHandle::disconnected_for_test(),
-            test_deps(),
+            deps,
         )
     }
 
@@ -630,6 +671,31 @@ mod tests {
             drive_turn(&mut handles, &reported, app.run_id, FIRST_PROMPT),
             MODEL_B
         );
+    }
+
+    /// A session loaded into a tab bills its rounds to the project the session
+    /// is in, not the project the tab was opened in. `apply_to_app` reseeds the
+    /// shared cwd cell from the session the tab now holds.
+    #[test]
+    fn a_loaded_session_reseeds_the_usage_cwd_cell() {
+        let _runtime = enter_runtime();
+        let (provider, _reported) = recorder();
+        let cell = Arc::new(ArcSwap::from_pointee(START_PROJECT.to_owned()));
+        let handles = spawn_with_deps(
+            &Arc::new(ArcSwap::new(slot(MODEL_A, &provider))),
+            Vec::new(),
+            AgentDeps {
+                usage: Some(UsageSite {
+                    sessions_dir: PathBuf::from("/tmp"),
+                    cwd: Arc::clone(&cell),
+                }),
+                ..test_deps()
+            },
+        );
+        let mut app = crate::app::tests::test_app();
+        handles.apply_to_app(&mut app);
+        let billed_in = cell.load();
+        assert_eq!(billed_in.as_str(), app.state.session.cwd.as_str());
     }
 
     /// The loop reads its cell at the start of every run rather than keeping
