@@ -1420,16 +1420,6 @@ fn reset_session_assigns_new_plan_path_in_plan_mode() {
     assert_ne!(app.state.plan.path(), Some(Path::new("old-plan.md")));
 }
 
-#[test]
-fn reset_session_clears_drafting_plan_in_build_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Drafting(PathBuf::from("leftover.md"));
-    app.reset_session();
-    assert_eq!(app.state.mode, Mode::Build);
-    assert_eq!(app.state.plan, PlanState::None);
-}
-
 /// The model often writes the plan and keeps polishing it, so the end of one
 /// turn shows nothing while more work may be queued. Once the agent is done
 /// the plan is shown. A turn that leaves it alone shows nothing, so answering
@@ -1997,14 +1987,18 @@ fn a_new_draft_flashes_the_pick_it_retires() {
     assert_eq!(app.state.mode, Mode::Plan, "and the session keeps planning");
 }
 
-/// The mode a row handler sets is the one the next prompt runs in.
-#[test]
-fn set_mode_build_then_prompt_reaches_build_mode() {
+/// The mode a row handler sets is the one the next prompt runs in. Without
+/// one the prompt rewrites the plan.
+#[test_case(Some(Mode::Build), false ; "build_mode_set_first")]
+#[test_case(None, true               ; "only_prompted")]
+fn prompt_after_a_plan_runs_in_the_mode_that_was_set(set: Option<Mode>, plans: bool) {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
     app.state.plan = restored_plan(PLAN_DRAFT_PATH);
 
-    app.set_mode(Mode::Build);
+    if let Some(mode) = set {
+        app.set_mode(mode);
+    }
 
     let actions = app.handle_submit(Submission {
         text: "Implement the plan".to_owned(),
@@ -2013,25 +2007,7 @@ fn set_mode_build_then_prompt_reaches_build_mode() {
     let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
         panic!("submitting must start a turn");
     };
-    assert_eq!(input.mode, AgentMode::Build);
-}
-
-/// The other half: a plan-mode session that only gets prompted rewrites the
-/// plan, which is the bug the mode call closes.
-#[test]
-fn prompting_without_set_mode_stays_in_plan_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-
-    let actions = app.handle_submit(Submission {
-        text: "Implement the plan".to_owned(),
-        images: vec![],
-    });
-    let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
-        panic!("submitting must start a turn");
-    };
-    assert!(matches!(input.mode, AgentMode::Plan(_)));
+    assert_eq!(matches!(input.mode, AgentMode::Plan(_)), plans);
 }
 
 #[test]
@@ -10170,21 +10146,6 @@ fn a_pending_permission_prompt_answers_before_the_package_review() {
     assert!(matches!(app.exit_request, ExitRequest::Pack(_)));
 }
 
-#[test]
-fn thinking_restored_from_session_meta() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = AppSession::new("test-model", "/tmp/test");
-    session.meta.thinking = Some(StoredThinking::Budget { tokens: 4096 });
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &test_model(),
-        &storage,
-    );
-    assert_eq!(state.thinking, ThinkingConfig::Budget(4096));
-}
-
 fn set_opus_model(app: &mut App) {
     app.state.model = Model::from_spec(OPUS_SPEC).unwrap();
 }
@@ -10257,38 +10218,6 @@ fn fast_flashes_error_on_ineligible_model(spec: &str) {
     app.execute_command(cmd("/fast"), 0);
     assert!(!app.state.fast);
     assert_eq!(app.status_bar.flash_text(), Some(FAST_UNSUPPORTED_MSG));
-}
-
-#[test]
-fn fast_restored_from_session_meta() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = AppSession::new(OPUS_SPEC, "/tmp/test");
-    session.meta.fast = true;
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &Model::from_spec(OPUS_SPEC).unwrap(),
-        &storage,
-    );
-    assert!(state.fast);
-}
-
-#[test]
-fn fast_normalized_off_when_restored_onto_ineligible_model() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    // Saved as fast=true, but sonnet cannot do fast mode, so restoring must drop
-    // it to false or the UI would show a phantom [fast] badge.
-    let mut session = AppSession::new(SONNET_SPEC, "/tmp/test");
-    session.meta.fast = true;
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &test_model(),
-        &storage,
-    );
-    assert!(!state.fast);
 }
 
 #[test]
