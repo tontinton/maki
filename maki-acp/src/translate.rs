@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::{
-    ClientCapabilities, Content, ContentBlock, ContentChunk, Cost, Diff, EmbeddedResourceResource,
+    ClientCapabilities, ContentBlock, ContentChunk, Cost, Diff, EmbeddedResourceResource,
     EnvVariable, HttpHeader, ImageContent, Implementation, McpServer, SessionInfo as ListedSession,
     SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
@@ -11,10 +11,10 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::types::append_instruction_file;
 use maki_agent::{Cutter, DisplayItem, display_order};
 use maki_protocol::{
-    AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, FileContext, Image,
+    AskKinds, Attendance, CallState, ClientInfo, ClientKind, DoneReason, FileContext, Image,
     ImageMediaType as PromptMediaType, McpServerConfig, NameValue, PermissionAsk, PromptInput,
-    SessionSummary, Subscriber, TokenUsage, ToolCall as HostToolCall, ToolContent, ToolOutput,
-    ToolStatus, UiSupport,
+    SessionSummary, Subscriber, ThreadView, TokenUsage, ToolCall as HostToolCall,
+    ToolCallId as HostToolCallId, ToolContent, ToolOutput, ToolStatus, UiSupport,
 };
 use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
 use serde::Deserialize;
@@ -406,6 +406,139 @@ pub(crate) fn output_text(output: &ToolOutput) -> Cow<'_, str> {
     Cow::Owned(text)
 }
 
+/// An image's base64 and its mime type.
+pub(crate) type Picture<'a> = (&'a str, &'static str);
+
+/// What a message commits of one call.
+pub(crate) struct CallResult<'a> {
+    pub id: &'a str,
+    pub text: &'a str,
+    pub is_error: bool,
+    pub images: Vec<Picture<'a>>,
+}
+
+/// The results in `message`, each with the images its call returned, and the
+/// images left over. A link to a call whose result is not in the message is no
+/// link.
+pub(crate) fn call_results(message: &Message) -> (Vec<CallResult<'_>>, Vec<Picture<'_>>) {
+    let mut results: Vec<CallResult<'_>> = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            MsgBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } => Some(CallResult {
+                id: tool_use_id,
+                text: content,
+                is_error: *is_error,
+                images: Vec::new(),
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut attached = Vec::new();
+    for block in &message.content {
+        if let MsgBlock::Image {
+            source,
+            tool_use_id,
+        } = block
+        {
+            results
+                .iter_mut()
+                .find(|result| tool_use_id.as_deref() == Some(result.id))
+                .map_or(&mut attached, |result| &mut result.images)
+                .push((source.data.as_ref(), source.media_type.mime()));
+        }
+    }
+    (results, attached)
+}
+
+/// The images on the call itself: an image output's own, or those a moved
+/// call ended with.
+pub(crate) fn carried_images(call: &HostToolCall) -> impl Iterator<Item = Picture<'_>> {
+    let output = call.output.as_ref();
+    let content = output.and_then(|output| match &output.content {
+        Some(ToolContent::Image { image }) => Some(image),
+        _ => None,
+    });
+    content
+        .into_iter()
+        .chain(output.into_iter().flat_map(|output| &output.images))
+        .filter_map(|image| {
+            let media_type = match image.media_type {
+                PromptMediaType::Png => ImageMediaType::Png,
+                PromptMediaType::Jpeg => ImageMediaType::Jpeg,
+                PromptMediaType::Gif => ImageMediaType::Gif,
+                PromptMediaType::Webp => ImageMediaType::Webp,
+                PromptMediaType::Unknown(_) => return None,
+            };
+            Some((image.data.as_str(), media_type.mime()))
+        })
+}
+
+fn image_block((data, mime): Picture<'_>) -> ContentBlock {
+    ContentBlock::Image(ImageContent::new(data, mime))
+}
+
+/// Images beside a text output reach the host with the message that commits
+/// the result, after the call's end was told. An update replaces the content,
+/// so the output goes along with them. A call that carries its images showed
+/// them already, and a moved one that ended is past this result.
+pub fn committed_images(message: &Message, thread: &ThreadView) -> Vec<SessionUpdate> {
+    let (results, _) = call_results(message);
+    results
+        .into_iter()
+        .filter(|result| !result.images.is_empty())
+        .filter(|result| {
+            let state = thread.calls.get(&HostToolCallId(result.id.to_owned()));
+            state.is_some_and(|CallState { call, .. }| {
+                call.ended_at.is_none() && carried_images(call).next().is_none()
+            })
+        })
+        .map(tool_result)
+        .collect()
+}
+
+/// The ends of the moved calls, of which the transcript has only the receipts.
+/// A client has no card for a call the transcript no longer names.
+pub fn moved_ends(thread: &ThreadView, cwd: &Path, home: Option<&Path>) -> Vec<SessionUpdate> {
+    let named = |id: &str| {
+        let mut transcript = thread.transcript.iter();
+        transcript.any(|told| told.message.tool_uses().any(|(used, ..)| used == id))
+    };
+    thread
+        .calls
+        .values()
+        .map(|state| &state.call)
+        .filter(|call| call.ended_at.is_some() && named(&call.id.0))
+        .map(|call| tool_done(call, cwd, home))
+        .collect()
+}
+
+/// A diff for a file change, else the text fenced, and then the images.
+fn done_content<'a>(
+    change: Option<FileChange<'_>>,
+    text: &str,
+    images: impl IntoIterator<Item = Picture<'a>>,
+) -> Vec<ToolCallContent> {
+    let shown = match change {
+        Some(change) => {
+            let diff = Diff::new(change.path, change.new_text)
+                .old_text(change.old_text.map(str::to_owned));
+            Some(ToolCallContent::Diff(diff))
+        }
+        None => (!text.is_empty()).then(|| ToolCallContent::from(fenced(text))),
+    };
+    let images = images.into_iter().map(image_block);
+    shown
+        .into_iter()
+        .chain(images.map(ToolCallContent::from))
+        .collect()
+}
+
 fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
     let failed = !matches!(call.status, ToolStatus::Done);
     let status = if failed {
@@ -413,24 +546,10 @@ fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpd
     } else {
         ToolCallStatus::Completed
     };
-    let text = call.output.as_ref().map(output_text).unwrap_or_default();
-
-    let change = file_change(
-        call.output
-            .as_ref()
-            .and_then(|output| output.content.as_ref()),
-    );
-    let content = match change {
-        Some(change) => {
-            let diff = Diff::new(change.path, change.new_text)
-                .old_text(change.old_text.map(str::to_owned));
-            vec![ToolCallContent::Diff(diff)]
-        }
-        None if text.is_empty() => Vec::new(),
-        _ => vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
-            TextContent::new(fenced(&text)),
-        )))],
-    };
+    let output = call.output.as_ref();
+    let text = output.map(output_text).unwrap_or_default();
+    let change = file_change(output.and_then(|output| output.content.as_ref()));
+    let content = done_content(change, &text, carried_images(call));
 
     let mut fields = ToolCallUpdateFields::new().status(status).content(content);
     if !text.is_empty() {
@@ -516,25 +635,13 @@ fn replay_user(msg: &Message, updates: &mut Vec<SessionUpdate>) {
             ContentBlock::Text(TextContent::new(text.to_string())),
         )));
     }
-    for block in &msg.content {
-        match block {
-            MsgBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-                ..
-            } => updates.push(replay_tool_result(tool_use_id, content, *is_error)),
-            MsgBlock::Image { source, .. } => {
-                updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
-                    ContentBlock::Image(ImageContent::new(
-                        source.data.to_string(),
-                        mime_type(&source.media_type),
-                    )),
-                )));
-            }
-            _ => {}
-        }
-    }
+    let (results, attached) = call_results(msg);
+    updates.extend(results.into_iter().map(tool_result));
+    updates.extend(
+        attached
+            .into_iter()
+            .map(|image| SessionUpdate::UserMessageChunk(ContentChunk::new(image_block(image)))),
+    );
 }
 
 fn replay_assistant(
@@ -589,31 +696,22 @@ fn replay_tool_call(
     SessionUpdate::ToolCall(call)
 }
 
-fn replay_tool_result(id: &str, content: &str, is_error: bool) -> SessionUpdate {
-    let status = if is_error {
+/// A call's end as the message that commits its result tells it.
+fn tool_result(result: CallResult<'_>) -> SessionUpdate {
+    let status = if result.is_error {
         ToolCallStatus::Failed
     } else {
         ToolCallStatus::Completed
     };
     let mut fields = ToolCallUpdateFields::new().status(status);
+    let content = done_content(None, result.text, result.images);
     if !content.is_empty() {
-        fields = fields.content(vec![ToolCallContent::Content(Content::new(
-            ContentBlock::Text(TextContent::new(fenced(content))),
-        ))]);
+        fields = fields.content(content);
     }
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(id.to_string()),
+        ToolCallId::from(result.id.to_owned()),
         fields,
     ))
-}
-
-pub(crate) fn mime_type(media: &ImageMediaType) -> &'static str {
-    match media {
-        ImageMediaType::Png => "image/png",
-        ImageMediaType::Jpeg => "image/jpeg",
-        ImageMediaType::Gif => "image/gif",
-        ImageMediaType::Webp => "image/webp",
-    }
 }
 
 /// Permissions always, forms when the client renders them. The rest of the
@@ -784,7 +882,10 @@ mod tests {
     use std::sync::Arc;
 
     use agent_client_protocol_schema::v1::NewSessionRequest;
-    use maki_protocol::{InstructionFile, ProjectAnswers, ToolCallId as HostToolCallId};
+    use maki_protocol::{
+        CommittedMessage, InstructionFile, MessageId, ProjectAnswers, Seq, Sequenced, SessionEvent,
+        SessionView,
+    };
     use maki_providers::ImageSource;
     use serde_json::json;
     use test_case::test_case;
@@ -817,6 +918,10 @@ mod tests {
     const INSTRUCTIONS_TEXT: &str = "be brief";
     const REPLY_WITH_INSTRUCTIONS: &str =
         "the build is green\n\n---\nInstructions from: docs/AGENTS.md\nbe brief";
+    const IMAGE_TOOL: &str = "view_image";
+    const IMAGE_DATA: &str = "aGVsbG8=";
+    const OTHER_CALL: &str = "t-gone";
+    const MESSAGE: &str = "m-1";
     const CONTEXT_UPDATE_TEXT: &str = "<context-update>date: tomorrow</context-update>";
 
     #[test_case("1: mod render\n2: mod segment", "```\n1: mod render\n2: mod segment\n```" ; "plain_text_gets_default_fence")]
@@ -988,6 +1093,130 @@ mod tests {
         assert_eq!(json[0]["content"]["type"], "image");
         assert_eq!(json[0]["content"]["mimeType"], "image/png");
         assert_eq!(json[0]["content"]["data"], "b64data");
+    }
+
+    fn pixels() -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
+    }
+
+    /// The result of [`CALL_ID`], with an image linked to `linked`.
+    fn result_with_image(linked: Option<&str>) -> Message {
+        Message {
+            role: MsgRole::User,
+            content: vec![
+                MsgBlock::tool_result(CALL_ID, REPLY, false),
+                MsgBlock::Image {
+                    source: pixels(),
+                    tool_use_id: linked.map(str::to_owned),
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn images_shown(update: &Value) -> usize {
+        update["content"].as_array().map_or(0, |content| {
+            content
+                .iter()
+                .filter(|item| item["content"]["type"] == "image")
+                .count()
+        })
+    }
+
+    #[test_case(Some(CALL_ID), &["tool_call_update"], 1 ; "linked")]
+    #[test_case(None, &["tool_call_update", "user_message_chunk"], 0 ; "stored_before_the_link")]
+    #[test_case(Some(OTHER_CALL), &["tool_call_update", "user_message_chunk"], 0 ; "its_result_is_gone")]
+    fn replay_shows_a_tools_image_under_its_call(
+        linked: Option<&str>,
+        kinds: &[&str],
+        under_the_call: usize,
+    ) {
+        let json = updates_json(&[result_with_image(linked)]);
+        let told: Vec<&str> = json
+            .iter()
+            .filter_map(|update| update["sessionUpdate"].as_str())
+            .collect();
+        assert_eq!(told, kinds);
+        assert_eq!(images_shown(&json[0]), under_the_call);
+        assert_eq!(json[0]["content"][0]["content"]["text"], fenced(REPLY));
+    }
+
+    fn thread(events: Vec<SessionEvent>) -> ThreadView {
+        let mut view = SessionView::default();
+        for event in events {
+            view.apply(&Sequenced {
+                seq: Seq(0),
+                origin: None,
+                by: None,
+                event,
+            });
+        }
+        view.root
+    }
+
+    fn committed(message: Message) -> SessionEvent {
+        SessionEvent::MessageCommitted(CommittedMessage {
+            id: MessageId(MESSAGE.into()),
+            message,
+        })
+    }
+
+    /// The images a call carries show as it ends. The others only come with
+    /// the message that commits its result, and the output stays beside them.
+    #[test_case(None, Vec::new(), 0, 1 ; "beside_its_text")]
+    #[test_case(Some(ToolContent::Image { image: Image::from(&pixels()) }), Vec::new(), 1, 0 ; "an_image_output")]
+    #[test_case(None, vec![Image::from(&pixels())], 1, 0 ; "a_moved_calls_final_result")]
+    fn a_calls_images_are_told_once(
+        content: Option<ToolContent>,
+        images: Vec<Image>,
+        at_its_end: usize,
+        with_its_result: usize,
+    ) {
+        let mut done = done_call(IMAGE_TOOL, REPLY, false, None);
+        done.output = Some(ToolOutput {
+            text: REPLY.into(),
+            content,
+            instructions: Vec::new(),
+            images,
+        });
+        let ended = update_json(&done, Some(&ToolStatus::Running)).unwrap();
+        assert_eq!(images_shown(&ended), at_its_end);
+
+        let message = result_with_image(Some(CALL_ID));
+        let thread = thread(vec![
+            SessionEvent::ToolCall { call: done },
+            committed(message.clone()),
+        ]);
+        let told: Vec<Value> = committed_images(&message, &thread)
+            .iter()
+            .map(|update| serde_json::to_value(update).unwrap())
+            .collect();
+
+        assert_eq!(told.len(), with_its_result);
+        for update in &told {
+            assert_eq!(images_shown(update), 1);
+            assert_eq!(update["content"][0]["content"]["text"], fenced(REPLY));
+        }
+    }
+
+    #[test_case(CALL_ID, &[1] ; "with_its_images")]
+    #[test_case(OTHER_CALL, &[] ; "unless_its_card_is_gone")]
+    fn a_load_tells_how_a_moved_call_ended(named: &str, images: &[usize]) {
+        let mut ended = done_call(IMAGE_TOOL, REPLY, false, None);
+        ended.ended_at = Some(MOVED_AT);
+        ended.output.as_mut().unwrap().images = vec![Image::from(&pixels())];
+        let calling = assistant(vec![MsgBlock::tool_use(named, IMAGE_TOOL, json!({}))]);
+        let thread = thread(vec![
+            committed(calling),
+            SessionEvent::ToolCall { call: ended },
+        ]);
+
+        let told: Vec<usize> = moved_ends(&thread, Path::new(CWD), None)
+            .iter()
+            .map(|update| images_shown(&serde_json::to_value(update).unwrap()))
+            .collect();
+
+        assert_eq!(told, images);
     }
 
     #[test_case("read", ToolKind::Read ; "read")]

@@ -492,8 +492,12 @@ impl Server {
             .map(|committed| committed.message.clone())
             .collect();
         let history_cwd = info.history_cwd.as_deref().unwrap_or(&info.cwd);
-        let replay = translate::replay_history(&history, history_cwd, self.home.as_deref());
-        for update in replay.into_iter().chain(carried_spend(view)) {
+        let home = self.home.as_deref();
+        let replay = translate::replay_history(&history, history_cwd, home)
+            .into_iter()
+            .chain(translate::moved_ends(&view.root, history_cwd, home))
+            .chain(carried_spend(view));
+        for update in replay {
             pump::session_update(&self.conn, &opened.params.session, update);
         }
         let answer = methods::load_session_response(current_mode(view))

@@ -168,6 +168,12 @@ impl Pump {
             // A moved call can end during one, and its end is told only once.
             _ if self.in_unasked_compaction()
                 && !matches!(event, SessionEvent::ToolCall { .. }) => {}
+            SessionEvent::MessageCommitted(committed) => {
+                let root = &self.params.view.root;
+                for update in translate::committed_images(&committed.message, root) {
+                    self.notify(update);
+                }
+            }
             event => {
                 if let Some(update) = self.update(event, before.as_ref()) {
                     self.notify(update);
@@ -476,9 +482,10 @@ fn notice(line: &str) -> SessionUpdate {
 #[cfg(test)]
 mod tests {
     use maki_protocol::{
-        DoneReason, EndReason, MessageId, Seq, SessionTotals, ToolCallId as HostToolCallId,
-        ToolStatus,
+        CommittedMessage, DoneReason, EndReason, MessageId, Seq, SessionTotals,
+        ToolCallId as HostToolCallId, ToolStatus,
     };
+    use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message};
     use maki_server::LocalHost;
     use serde_json::json;
     use test_case::test_case;
@@ -509,6 +516,9 @@ mod tests {
     const COMPACT_SUMMARY: &str = "the summary so far";
     const CALL_POINTER: &str = "/update/toolCallId";
     const STATUS_POINTER: &str = "/update/status";
+    const IMAGE_POINTER: &str = "/update/content/0/content/data";
+    const IMAGE_DATA: &str = "aGVsbG8=";
+    const RESULT_MESSAGE: &str = "m-result";
 
     struct Capture(UnboundedSender<Request>);
 
@@ -685,6 +695,36 @@ mod tests {
             let Notification { params, .. } = wait.heard.recv().await.unwrap();
             assert_eq!(params.pointer(CALL_POINTER), Some(&json!(CALL)));
             assert_eq!(params.pointer(STATUS_POINTER), Some(&json!(status)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tools_image_reaches_its_call_live() {
+        let (mut pump, mut wait) = prompted().await;
+        let committed = CommittedMessage {
+            id: MessageId(RESULT_MESSAGE.into()),
+            message: Message {
+                content: vec![
+                    ContentBlock::tool_result(CALL, "", false),
+                    ContentBlock::Image {
+                        source: ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()),
+                        tool_use_id: Some(CALL.into()),
+                    },
+                ],
+                ..Message::default()
+            },
+        };
+        for event in [
+            moved_call(ToolStatus::Done, false),
+            SessionEvent::MessageCommitted(committed),
+        ] {
+            assert!(pump.on_event(at(event)).is_continue());
+        }
+
+        for image in [None, Some(&json!(IMAGE_DATA))] {
+            let Notification { params, .. } = wait.heard.recv().await.unwrap();
+            assert_eq!(params.pointer(CALL_POINTER), Some(&json!(CALL)));
+            assert_eq!(params.pointer(IMAGE_POINTER), image);
         }
     }
 

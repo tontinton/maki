@@ -20,8 +20,9 @@
 //!
 //! A plain peer gets the standard updates alone, plus what v2 says through
 //! state it never sees: the session state around asks, the usage gauge, the
-//! messages a subagent was sent and answered with, and the transcript a
-//! `HistoryReset` leaves.
+//! messages a subagent was sent and answered with, the images a call returned,
+//! and the transcript a `HistoryReset` leaves. A maki peer has a call's images
+//! in the events.
 //!
 //! An ask is answered through a request, which a plain peer gets in place
 //! of the event. The frontend puts each [`Wire::Ask`] to a client that can
@@ -32,6 +33,7 @@
 //! message, is advertised per entity, and only as far as the host's
 //! [`Abilities`] reach.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::mem;
@@ -65,7 +67,7 @@ use maki_protocol::{
     DoneReason, FailureKind, HostInfo, MessageId, ModelInfo, Origin, PendingAsk, PermissionAsk,
     PlanEntry, PlanPriority, PlanStatus, RunOutcome, Seq, Sequenced, SessionConfig, SessionEvent,
     SessionId, SessionTotals, SessionView, StyledLine, SubagentEnd, SubagentStatus, SubscriptionId,
-    TokenUsage, ToolBodyPatch, ToolCall, ToolCallId, ToolOutput, ToolStatus, feature,
+    ThreadView, TokenUsage, ToolBodyPatch, ToolCall, ToolCallId, ToolOutput, ToolStatus, feature,
 };
 use maki_providers::{ContentBlock as MsgBlock, Message, Role};
 use serde_json::{Map, Value};
@@ -77,7 +79,8 @@ use tracing::warn;
 use crate::connection::INTERNAL_ERROR;
 use crate::methods::{MODE_BUILD, MODE_PLAN, MODEL_CONFIG_ID, mode_id};
 use crate::translate::{
-    FileChange, as_streamed, fenced, file_change, input_spot, mime_type, output_text, written_path,
+    CallResult, FileChange, Picture, as_streamed, call_results, carried_images, fenced,
+    file_change, input_spot, output_text, written_path,
 };
 use crate::v2::extensions;
 
@@ -231,6 +234,10 @@ struct SentMessage {
     upserted: Upserted,
 }
 
+/// A call whose images were sent. A moved call has a result of its own once it
+/// ended, so its `ended_at` tells that one from its receipt.
+type Pictured = (SessionId, ToolCallId, Option<u64>);
+
 pub struct Encoder {
     root: SessionId,
     /// The connection's own, so an ask it answered is not cancelled on it.
@@ -246,6 +253,8 @@ pub struct Encoder {
     transcripts: HashMap<SessionId, Vec<SentMessage>>,
     /// Plain peers only: the `session_message` ids already sent.
     relayed: HashSet<String>,
+    /// Plain peers only.
+    pictured: HashSet<Pictured>,
     /// The root's cursors the client holds, so a reset withdraws those it
     /// cut.
     cursors: Vec<Cursor>,
@@ -273,6 +282,7 @@ impl Encoder {
             compactions: HashMap::new(),
             transcripts: HashMap::new(),
             relayed: HashSet::new(),
+            pictured: HashSet::new(),
             cursors: Vec::new(),
             terminals: Vec::new(),
             abilities,
@@ -377,7 +387,7 @@ impl Encoder {
                 None => return Vec::new(),
             },
             SessionEvent::MessageCommitted(committed) => return message_upserts(committed),
-            SessionEvent::ToolCall { call } => return self.tool_call(call, root),
+            SessionEvent::ToolCall { call } => return self.tool_call(session, call, Vec::new()),
             SessionEvent::ToolBody { call, body } => return tool_body(view, origin, call, body),
             SessionEvent::Retry { message, .. } => notice(NoticeSeverity::Warning, message, None),
             SessionEvent::Observation { text, detail, .. } => {
@@ -450,6 +460,11 @@ impl Encoder {
         event: &SessionEvent,
         standard: &[SessionUpdate],
     ) -> Vec<(SessionId, SessionUpdate)> {
+        let thread = if *session == self.root {
+            Some(&view.root)
+        } else {
+            view.children.get(session)
+        };
         let updates = match event {
             SessionEvent::MessageCommitted(committed) => {
                 self.transcripts
@@ -459,12 +474,16 @@ impl Encoder {
                         id: committed.id.clone(),
                         upserted: upserted(standard),
                     });
+                self.image_calls(session, thread, &committed.message)
+            }
+            SessionEvent::ToolCall { call } if carried_images(call).next().is_some() => {
+                self.pictured.insert(pictured(session, call));
                 Vec::new()
             }
             SessionEvent::HistoryReset {
                 keep_through,
                 messages,
-            } => self.replay(session, keep_through.as_ref(), messages),
+            } => self.replay(session, thread, keep_through.as_ref(), messages),
             // Only foreground work waits on an ask, so an idle session stays
             // idle (v2 "Session States").
             SessionEvent::Ask { .. } | SessionEvent::AskResolved { .. } if root_running(view) => {
@@ -496,8 +515,16 @@ impl Encoder {
     /// The call's whole state. Its content is the output once it ended, and
     /// left to its body until then. A `bash` call's body is a terminal.
     /// Only a `root` call is offered to cancel: a child's is reached by
-    /// cancelling the child (decision 25).
-    fn tool_call(&self, call: &ToolCall, root: bool) -> Vec<SessionUpdate> {
+    /// cancelling the child (decision 25). An upsert is a patch, so content
+    /// with images the client already has is left out. `linked` are those of
+    /// the message that commits the result.
+    fn tool_call(
+        &self,
+        session: &SessionId,
+        call: &ToolCall,
+        linked: Vec<Picture<'_>>,
+    ) -> Vec<SessionUpdate> {
+        let root = *session == self.root;
         let id = &call.id.0;
         let bash = call.tool == BASH_TOOL;
         let mut update = ToolCallUpdate::new(id.clone())
@@ -516,12 +543,19 @@ impl Encoder {
         let terminal = (bash && (call.output.is_none() || call.backgrounded))
             .then(|| ToolCallContent::from(Terminal::new(id.clone())));
         let output = call.output.as_ref();
-        if terminal.is_some() || output.is_some() {
+        let images: Vec<Picture<'_>> = match self.peer {
+            Peer::Plain if linked.is_empty() => carried_images(call).collect(),
+            _ => linked,
+        };
+        let blank = terminal.is_none() && output.is_none() && images.is_empty();
+        if !blank && !self.pictured.contains(&pictured(session, call)) {
             let shown = output.map(|output| self.output_content(output));
+            let pictures = images.into_iter().map(image_block);
             update = update.content(
                 terminal
                     .into_iter()
                     .chain(shown.into_iter().flatten())
+                    .chain(pictures.map(ToolCallContent::from))
                     .collect::<Vec<_>>(),
             );
         }
@@ -540,6 +574,39 @@ impl Encoder {
             SessionUpdate::TerminalUpdate(self.terminal(call, root)),
             update,
         ]
+    }
+
+    /// The calls `message` commits images of, each with those images. The fold
+    /// may lack the call: a stored session has no calls, and a catch-up sends
+    /// the transcript ahead of them.
+    fn image_calls(
+        &mut self,
+        session: &SessionId,
+        thread: Option<&ThreadView>,
+        message: &Message,
+    ) -> Vec<SessionUpdate> {
+        let Some(thread) = thread else {
+            return Vec::new();
+        };
+        // Some providers use an id again, for a call with images of its own.
+        for (id, ..) in message.tool_uses() {
+            self.pictured
+                .remove(&(session.clone(), ToolCallId(id.to_owned()), None));
+        }
+        let mut updates = Vec::new();
+        let (results, _) = call_results(message);
+        for result in results.into_iter().filter(|told| !told.images.is_empty()) {
+            let call = match thread.calls.get(&ToolCallId(result.id.to_owned())) {
+                Some(state) => Cow::Borrowed(&state.call),
+                None => Cow::Owned(stored_call(thread, &result)),
+            };
+            let shown = pictured(session, &call);
+            if !self.pictured.contains(&shown) {
+                updates.extend(self.tool_call(session, &call, result.images));
+                self.pictured.insert(shown);
+            }
+        }
+        updates
     }
 
     /// As v1 shows it: a diff for a file change, else the text fenced.
@@ -648,7 +715,7 @@ impl Encoder {
         view.background
             .iter()
             .filter_map(|task| view.root.calls.get(&task.call))
-            .flat_map(|state| self.tool_call(&state.call, true))
+            .flat_map(|state| self.tool_call(&self.root, &state.call, Vec::new()))
             .chain(once(SessionUpdate::StateUpdate(root_state(view))))
             .map(|update| notification(&self.root, update, None))
             .collect()
@@ -662,10 +729,11 @@ impl Encoder {
         ask: &PermissionAsk,
         origin: Option<&Origin>,
     ) -> ToolCallUpdate {
+        let session = origin.map_or(&self.root, |origin| &origin.child);
         view.thread(origin)
             .and_then(|thread| thread.calls.get(&ask.tool_call))
             .and_then(|state| {
-                self.tool_call(&state.call, origin.is_none())
+                self.tool_call(session, &state.call, Vec::new())
                     .into_iter()
                     .find_map(|update| match update {
                         SessionUpdate::ToolCallUpdate(call) => Some(call),
@@ -714,24 +782,28 @@ impl Encoder {
     fn replay(
         &mut self,
         session: &SessionId,
+        thread: Option<&ThreadView>,
         keep_through: Option<&MessageId>,
         messages: &[CommittedMessage],
     ) -> Vec<SessionUpdate> {
+        let (sent, upserts): (Vec<SentMessage>, Vec<Vec<SessionUpdate>>) = messages
+            .iter()
+            .map(|committed| {
+                let mut updates = message_upserts(committed);
+                let sent = SentMessage {
+                    id: committed.id.clone(),
+                    upserted: upserted(&updates),
+                };
+                updates.extend(self.image_calls(session, thread, &committed.message));
+                (sent, updates)
+            })
+            .unzip();
         let transcript = self.transcripts.entry(session.clone()).or_default();
         let kept = keep_through
             .and_then(|id| transcript.iter().position(|sent| sent.id == *id))
             .map_or(0, |last| last + 1);
         let cut = transcript.split_off(kept);
-        let upserts: Vec<Vec<SessionUpdate>> = messages.iter().map(message_upserts).collect();
-        transcript.extend(
-            messages
-                .iter()
-                .zip(&upserts)
-                .map(|(committed, updates)| SentMessage {
-                    id: committed.id.clone(),
-                    upserted: upserted(updates),
-                }),
-        );
+        transcript.extend(sent);
         let resent: HashSet<&MessageId> = messages.iter().map(|committed| &committed.id).collect();
         cut.iter()
             .filter(|gone| !resent.contains(&gone.id))
@@ -1022,8 +1094,8 @@ fn message_chunk(message: &MessageId, kind: &ChunkKind, delta: &str) -> Option<S
 }
 
 /// A prompt or a reply, as the user saw it stream: a reply's thoughts and
-/// its words, each under the message's id. Host text, like tool results,
-/// has no v2 message.
+/// its words, each under the message's id. Host text, like tool results
+/// and the images that came with them, has no v2 message.
 fn message_upserts(committed: &CommittedMessage) -> Vec<SessionUpdate> {
     let CommittedMessage { id, message } = committed;
     match message.role {
@@ -1056,14 +1128,56 @@ fn user_content(message: &Message) -> Vec<ContentBlock> {
     let text = message
         .user_text()
         .map(|text| ContentBlock::from(text.to_owned()));
-    let images = message.content.iter().filter_map(|block| match block {
-        MsgBlock::Image { source, .. } => Some(ContentBlock::Image(ImageContent::new(
-            source.data.to_string(),
-            mime_type(&source.media_type),
-        ))),
-        _ => None,
-    });
-    text.into_iter().chain(images).collect()
+    let (_, attached) = call_results(message);
+    text.into_iter()
+        .chain(attached.into_iter().map(image_block))
+        .collect()
+}
+
+fn image_block((data, mime): Picture<'_>) -> ContentBlock {
+    ContentBlock::Image(ImageContent::new(data, mime))
+}
+
+fn pictured(session: &SessionId, call: &ToolCall) -> Pictured {
+    (session.clone(), call.id.clone(), call.ended_at)
+}
+
+/// The ended call of `result` as the transcript tells it.
+fn stored_call(thread: &ThreadView, result: &CallResult<'_>) -> ToolCall {
+    let id = result.id;
+    let (tool, raw_input) = thread
+        .transcript
+        .iter()
+        .rev()
+        .flat_map(|committed| committed.message.tool_uses())
+        .find(|(used, ..)| *used == id)
+        .map_or((id, None), |(_, tool, input)| (tool, Some(input.clone())));
+    ToolCall {
+        id: ToolCallId(id.to_owned()),
+        tool: tool.to_owned(),
+        status: if result.is_error {
+            ToolStatus::Error
+        } else {
+            ToolStatus::Done
+        },
+        summary: None,
+        raw_input,
+        annotation: None,
+        allowed_by: None,
+        written_path: None,
+        backgrounded: false,
+        parts: Vec::new(),
+        output: Some(ToolOutput {
+            text: result.text.to_owned(),
+            content: None,
+            instructions: Vec::new(),
+            images: Vec::new(),
+        }),
+        header: None,
+        duration_ms: None,
+        moved_at: None,
+        ended_at: None,
+    }
 }
 
 /// A progress note streams as words, other thinking as thoughts.
@@ -1505,9 +1619,9 @@ mod tests {
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskResolver, BackgroundTask, BtwId, BtwUpdate, BufId, DropReason, EndReason, Failure, Hint,
-        InstructionFile, KeyHint, Keymap, McpServer, McpStatus, Mode, QueueItem, QueueItemId,
-        QueuedWork, RunCause, RunId, Segment, SpanStyle, SteerKind, StopReason, StyledSpan,
-        SubagentOptions, TaskEnd, ToolContent, ToolInfo, UiRequest,
+        Image, InstructionFile, KeyHint, Keymap, McpServer, McpStatus, Mode, QueueItem,
+        QueueItemId, QueuedWork, RunCause, RunId, Segment, SpanStyle, SteerKind, StopReason,
+        StyledSpan, SubagentOptions, TaskEnd, ToolContent, ToolInfo, UiRequest,
     };
     use maki_providers::{ImageMediaType, ImageSource};
     use serde_json::json;
@@ -1548,6 +1662,7 @@ mod tests {
     const OLD_TEXT: &str = "fn main() {}\n";
     const NEW_TEXT: &str = "fn main() { run() }\n";
     const FENCED_TEXT: &str = "```\nhello\n```";
+    const FENCED_NEXT_TEXT: &str = "```\nworld\n```";
     const FENCED_BODY: &str = "```\nhello\nworld\n```";
     const TERMINAL_TEXT: &str = "world\r\n";
     const GIT_HEADER: &str = "diff --git a/work/src/main.rs b/work/src/main.rs\n--- a/work/src/main.rs\n+++ b/work/src/main.rs\n";
@@ -1572,6 +1687,8 @@ mod tests {
     const NOT_UPDATES: &[&str] = &["unknown"];
     const MAKI_MARK: &str = "sh.maki";
     const UI_UPDATE: &str = "_sh.maki/ui";
+    const MESSAGE_COMMITTED_UPDATE: &str = "_sh.maki/message_committed";
+    const OTHER_CALL: &str = "toolu_gone";
     const PART_BODY_UPDATE: &str = "_sh.maki/part_body";
     const STATE_UPDATE: &str = "state_update";
     const REQUIRES_ACTION: &str = "requires_action";
@@ -1601,6 +1718,7 @@ mod tests {
     const CONTENT_TYPE_POINTER: &str = "/update/content/0/type";
     const CONTENT_TEXT_POINTER: &str = "/update/content/0/content/text";
     const PATCH_POINTER: &str = "/update/content/0/patch/text";
+    const TITLE_POINTER: &str = "/update/title";
     const RAW_OUTPUT_POINTER: &str = "/update/rawOutput";
     const LOCATION_PATH_POINTER: &str = "/update/locations/0/path";
     const LOCATION_LINE_POINTER: &str = "/update/locations/0/line";
@@ -1738,6 +1856,39 @@ mod tests {
                 Arc::from(IMAGE_DATA),
             )));
         committed
+    }
+
+    fn pixels() -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
+    }
+
+    /// The result of [`CALL`], with an image linked to `linked`.
+    fn result_with_image(linked: Option<&str>) -> CommittedMessage {
+        CommittedMessage {
+            id: MessageId(MESSAGE.into()),
+            message: Message {
+                content: vec![
+                    MsgBlock::tool_result(CALL, TEXT, false),
+                    MsgBlock::Image {
+                        source: pixels(),
+                        tool_use_id: linked.map(str::to_owned),
+                    },
+                ],
+                ..Message::default()
+            },
+        }
+    }
+
+    fn images_shown(update: &Value) -> usize {
+        update
+            .pointer(CONTENT_POINTER)
+            .and_then(Value::as_array)
+            .map_or(0, |content| {
+                content
+                    .iter()
+                    .filter(|item| item[CONTENT][TYPE] == json!(IMAGE_BLOCK))
+                    .count()
+            })
     }
 
     fn plugin_ask() -> Ask {
@@ -2344,6 +2495,128 @@ mod tests {
         let blocks = replayed[2].pointer(CONTENT_POINTER).unwrap();
         assert_eq!(blocks[0][TYPE], json!(TEXT_BLOCK));
         assert_eq!(blocks[1][TYPE], json!(IMAGE_BLOCK));
+    }
+
+    /// A call that carries its images has shown them before its result
+    /// commits. An upsert is a patch, so a later one repeats none.
+    #[test_case(None, Vec::new(), 0, &[TOOL_CALL_UPDATE] ; "beside_its_text")]
+    #[test_case(Some(ToolContent::Image { image: Image::from(&pixels()) }), Vec::new(), 1, &[] ; "an_image_output")]
+    #[test_case(None, vec![Image::from(&pixels())], 1, &[] ; "a_moved_calls_final_result")]
+    fn a_plain_peer_sees_a_tools_image_under_its_call(
+        content: Option<ToolContent>,
+        images: Vec<Image>,
+        at_its_end: usize,
+        with_its_result: &[&str],
+    ) {
+        let done = tool_call(
+            GREP_TOOL,
+            None,
+            Some(ToolOutput {
+                content,
+                images,
+                ..output(TEXT, Vec::new())
+            }),
+        );
+        let mut wired = Wired::able(Peer::Plain, forking());
+
+        let ended = wired.event(done.clone());
+        assert_eq!(images_shown(&ended[0]), at_its_end);
+
+        let committed = wired.event(SessionEvent::MessageCommitted(result_with_image(Some(
+            CALL,
+        ))));
+        assert_eq!(kinds(&committed), with_its_result);
+
+        let told_again = wired.event(done);
+        assert_eq!(told_again[0].pointer(CONTENT_POINTER), None);
+        for update in &committed {
+            assert_eq!(images_shown(update), 1);
+            assert_eq!(
+                update.pointer(CONTENT_TEXT_POINTER),
+                Some(&json!(FENCED_TEXT))
+            );
+        }
+    }
+
+    /// A reply that makes [`CALL`], and its result with an image.
+    fn call_with_image() -> [CommittedMessage; 2] {
+        let mut calling = assistant(REPLY_MESSAGE, REPLY);
+        calling
+            .message
+            .content
+            .push(MsgBlock::tool_use(CALL, GREP_TOOL, json!({ TEXT: TEXT })));
+        [calling, result_with_image(Some(CALL))]
+    }
+
+    /// The fold of a stored session has no calls, so the call is told as the
+    /// transcript has it.
+    #[test_case(1 ; "once")]
+    #[test_case(2 ; "its_id_used_again")]
+    fn a_replay_shows_a_stored_tools_image_under_its_call(calls: usize) {
+        let mut wired = Wired::able(Peer::Plain, forking());
+
+        let replayed = wired.event(SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: vec![call_with_image(); calls].concat(),
+        });
+
+        assert_eq!(
+            kinds(&replayed),
+            [AGENT_MESSAGE, TOOL_CALL_UPDATE].repeat(calls)
+        );
+        for told in replayed.iter().skip(1).step_by(2) {
+            assert_eq!(told.pointer(TITLE_POINTER), Some(&json!(GREP_TOOL)));
+            assert_eq!(
+                told.pointer(CONTENT_TEXT_POINTER),
+                Some(&json!(FENCED_TEXT))
+            );
+            assert_eq!(images_shown(told), 1);
+        }
+    }
+
+    /// The prefix sends the transcript and then the calls.
+    #[test_case(None, None ; "in_place")]
+    #[test_case(Some(ENDED_AT), Some(FENCED_NEXT_TEXT) ; "moved_and_ended_since")]
+    fn a_call_after_its_transcript_sends_only_new_content(
+        ended_at: Option<u64>,
+        content: Option<&str>,
+    ) {
+        let mut wired = Wired::new(Peer::Plain);
+        wired.event(SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: call_with_image().to_vec(),
+        });
+        let mut event = tool_call(GREP_TOOL, None, Some(output(NEXT_TEXT, Vec::new())));
+        if let SessionEvent::ToolCall { call } = &mut event {
+            call.ended_at = ended_at;
+        }
+
+        let upsert = wired.event(event).remove(0);
+
+        let told = upsert.pointer(CONTENT_TEXT_POINTER).and_then(Value::as_str);
+        assert_eq!(told, content);
+    }
+
+    #[test_case(None ; "stored_before_the_link")]
+    #[test_case(Some(OTHER_CALL) ; "its_result_is_gone")]
+    fn an_image_of_no_known_call_stays_a_user_message(linked: Option<&str>) {
+        let mut wired = Wired::new(Peer::Plain);
+        let updates = wired.event(SessionEvent::MessageCommitted(result_with_image(linked)));
+        assert_eq!(kinds(&updates), [USER_MESSAGE]);
+    }
+
+    #[test]
+    fn a_maki_peer_reads_a_tools_image_from_the_event() {
+        let mut wired = Wired::new(Peer::Maki);
+        let sequenced = at(
+            None,
+            None,
+            SessionEvent::MessageCommitted(result_with_image(Some(CALL))),
+        );
+        let sent = updates(&wired.send(&sequenced));
+        assert_eq!(kinds(&sent), [MESSAGE_COMMITTED_UPDATE]);
+        let decoded = Decoder::new(root()).decode(&sent[0]).unwrap();
+        assert_eq!(decoded, Some(sequenced));
     }
 
     #[test_case(false, &[], &[], &[] ; "idle_stays_idle")]

@@ -1374,6 +1374,13 @@ ran, also after a resync, and a long session would keep every call it ever made.
   not. The committed result of one that did not move holds it too, and names the call. So a
   client draws the images on the call when it has any, and the linked ones otherwise, and
   shows each once. After a reload only the linked ones are left.
+- **ACP**, v1 and v2, shows a tool's images as content of its call, live and on replay, and
+  never as a user message, so v2 offers no fork there. Content is replaced whole, so the
+  output goes along with the images. v2 sends them once per result of a call, and a later
+  upsert leaves the content out. A stored session has no calls in the fold, so v2 tells a
+  call with images from the transcript. A v1 load tells the ends of the moved calls after
+  it, since the transcript has only their receipts. An image with no link stays a user
+  message. A maki peer has the images in the events, and gets them nowhere else.
 - **A subagent's end** has one place in the projection, whether its stream closed or the
   session ended first, so every end has a time. It is never before `started_at`, since the
   clock may step back.
