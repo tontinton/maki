@@ -103,14 +103,12 @@ fn providers_toml_section() -> String {
     let mut plan_examples = String::new();
     let mut builtins: Vec<_> = maki_config::providers::all_builtins();
     builtins.sort_by_key(|b| b.slug);
-    let mut wrote_example = false;
     for b in builtins {
         let Some(plans) = b.plans.filter(|p| p.len() > 1) else {
             continue;
         };
-        if !wrote_example {
+        if plan_examples.is_empty() {
             let _ = writeln!(plan_examples, "```toml");
-            wrote_example = true;
         } else {
             let _ = writeln!(plan_examples);
         }
@@ -133,7 +131,7 @@ fn providers_toml_section() -> String {
             let _ = writeln!(plan_rows, "| {} | `{key}` | {detail} |", b.display_name);
         }
     }
-    if wrote_example {
+    if !plan_examples.is_empty() {
         let _ = writeln!(plan_examples, "```");
     }
 

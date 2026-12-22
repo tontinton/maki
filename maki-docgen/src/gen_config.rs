@@ -1,16 +1,14 @@
 use std::fmt::Write;
-use std::sync::Arc;
 
-use maki_agent::tools::ToolRegistry;
 use maki_config::{
     AgentConfig, ConfigField, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, NetConfig,
     ProviderConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig,
 };
-use maki_lua::{PluginHost, PluginOptionSpecs};
+use maki_lua::PluginOptionSpecs;
 
 use crate::gen_folder_trust::POLICY_EXAMPLE;
 use crate::gen_tools::SECTIONS as TOOL_SECTIONS;
-use crate::lua_util::in_registration_window;
+use crate::lua_util::{builtin_host, in_registration_window};
 
 const OTHER_FIELD: &str = "other";
 const OTHER_TOOLS: &str = "Every other tool, MCP tools included";
@@ -58,16 +56,8 @@ fn escape_pipes(ty: &str) -> String {
     ty.replace('|', "\\|")
 }
 
-fn lua_section_name(heading: &str) -> String {
-    heading
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string()
-}
-
-fn write_section(out: &mut String, heading: &str, fields: &[ConfigField]) {
-    let lua_name = lua_section_name(heading);
-    writeln!(out, "### `{lua_name}`\n").unwrap();
+fn write_section(out: &mut String, section: &str, fields: &[ConfigField]) {
+    writeln!(out, "### `{section}`\n").unwrap();
     write_table(out, fields);
     writeln!(out).unwrap();
 }
@@ -97,9 +87,7 @@ fn write_plugin_options(out: &mut String, specs: &PluginOptionSpecs) {
 }
 
 fn collect_plugin_options() -> PluginOptionSpecs {
-    let host = in_registration_window(|| {
-        PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).expect("loading builtins")
-    });
+    let host = in_registration_window(builtin_host);
     let specs = host.plugin_options().expect("collecting plugin options");
     assert!(
         !specs.is_empty(),
@@ -208,7 +196,7 @@ fn write_theme_section(out: &mut String) {
 }
 
 fn write_net_section(out: &mut String) {
-    write_section(out, "[net]", NetConfig::FIELDS);
+    write_section(out, "net", NetConfig::FIELDS);
     writeln!(
         out,
         "`maki.net` refuses private, loopback and metadata addresses, because \
@@ -310,7 +298,7 @@ fn write_instructions_section(out: &mut String) {
 }
 
 fn write_telemetry_section(out: &mut String) {
-    write_section(out, "[telemetry]", TelemetryConfig::FIELDS);
+    write_section(out, "telemetry", TelemetryConfig::FIELDS);
     writeln!(
         out,
         "The Env column names the matching environment variable. For \
@@ -437,12 +425,12 @@ All fields are optional. Typos in field names cause an error right away.
     write_table(&mut out, TOP_LEVEL_FIELDS);
     writeln!(out).unwrap();
 
-    write_section(&mut out, "[ui]", UiConfig::FIELDS);
+    write_section(&mut out, "ui", UiConfig::FIELDS);
     write_theme_section(&mut out);
     write_tool_output_section(&mut out);
-    write_section(&mut out, "[agent]", AgentConfig::FIELDS);
-    write_section(&mut out, "[provider]", ProviderConfig::FIELDS);
-    write_section(&mut out, "[storage]", StorageConfig::FIELDS);
+    write_section(&mut out, "agent", AgentConfig::FIELDS);
+    write_section(&mut out, "provider", ProviderConfig::FIELDS);
+    write_section(&mut out, "storage", StorageConfig::FIELDS);
     write_net_section(&mut out);
     write_trust_section(&mut out);
     write_instructions_section(&mut out);
