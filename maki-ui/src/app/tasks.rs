@@ -419,14 +419,7 @@ impl App {
                 .unwrap_or(&*done.tool)
                 .to_owned();
             let buf = self.chats[origin].live_buf(&done.id);
-            let mut chat = Chat::new(
-                self.state.session.id,
-                Some(&done.id),
-                name,
-                self.ui_config.clone(),
-                self.lua_event_handle.clone(),
-            );
-            chat.set_restore_channel(self.restore_event_tx.clone());
+            let mut chat = self.new_chat(Some(&done.id), name);
             chat.plugin = Some(tool_owner(&done.tool));
             chat.backs_moved_call = true;
             chat.clock = Some(TaskClock::started_ago(done.ran_for()));

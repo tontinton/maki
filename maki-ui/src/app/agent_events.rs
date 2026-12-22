@@ -463,7 +463,6 @@ impl App {
             ChatEventResult::Done => {
                 self.status_bar.clear_flash();
                 self.terminalize_turn(MISSING_TOOL_COMPLETION);
-                self.chat_index.clear();
                 self.status = Status::Idle;
                 if let Some(ExitOnDone { background_wait }) = self.exit_on_done {
                     self.exit_request = ExitRequest::Success;
@@ -482,7 +481,6 @@ impl App {
                 self.terminalize_turn(&message);
                 self.recoverable_queue = self.queue.text_messages();
                 self.queue.clear();
-                self.chat_index.clear();
                 if self.exits_on_done() {
                     self.exit_request = ExitRequest::Error;
                 }
@@ -535,14 +533,7 @@ impl App {
                 self.chats[MAIN_CHAT].update_tool_model(id, label);
             }
         }
-        let mut chat = Chat::new(
-            self.state.session.id,
-            Some(id),
-            subagent.name.clone(),
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        chat.set_restore_channel(self.restore_event_tx.clone());
+        let mut chat = self.new_chat(Some(id), subagent.name.clone());
         chat.plugin = plugin.clone();
         chat.clock = Some(TaskClock::start());
         fill_missing_subagent_info(&mut chat, subagent);
