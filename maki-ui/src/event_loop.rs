@@ -609,10 +609,10 @@ fn capped_slot(base: &Arc<ModelSlot>, cap: Option<u32>) -> Arc<ModelSlot> {
     )
 }
 
+/// The live provider for `slug` if any tab still serves it, else a fresh one.
 /// A plugin polling a slug needs the live instance whatever tab it is in:
 /// after a failover the original slug may only be served by a background
 /// session. Fresh providers keep headless and no-session answers consistent.
-/// The live provider for `slug` if any tab still serves it, else a fresh one.
 /// Shared by the `/usage` quota fetch and the Lua `fetch_provider_usage` reply.
 async fn resolve_provider_for_slug(
     live: &[(Arc<str>, Arc<dyn Provider>)],
@@ -628,14 +628,19 @@ async fn resolve_provider_for_slug(
         .map_err(|e| e.user_message())
 }
 
-async fn provider_usage_reply(slots: Vec<Arc<ArcSwap<ModelSlot>>>, slug: String) -> UiReply {
-    let live: Vec<(Arc<str>, Arc<dyn Provider>)> = slots
-        .iter()
+fn live_providers<'a>(
+    slots: impl Iterator<Item = &'a ArcSwap<ModelSlot>>,
+) -> Vec<(Arc<str>, Arc<dyn Provider>)> {
+    slots
         .map(|slot| {
-            let slot = slot.load_full();
+            let slot = slot.load();
             (Arc::clone(&slot.model.provider), Arc::clone(&slot.provider))
         })
-        .collect();
+        .collect()
+}
+
+async fn provider_usage_reply(slots: Vec<Arc<ArcSwap<ModelSlot>>>, slug: String) -> UiReply {
+    let live = live_providers(slots.iter().map(|slot| &**slot));
     let provider = resolve_provider_for_slug(&live, &slug).await?;
     fetch_provider_usage(provider.as_ref(), &slug).await
 }
@@ -2778,18 +2783,7 @@ impl<'t> EventLoop<'t> {
                 })
                 .collect::<Vec<_>>(),
         )));
-        let live: Vec<(Arc<str>, Arc<dyn Provider>)> = self
-            .sessions
-            .iter()
-            .map(|s| {
-                let loaded = s.slot.load();
-                (
-                    Arc::clone(&loaded.model.provider),
-                    Arc::clone(&loaded.provider),
-                )
-            })
-            .collect();
-        let live = Arc::new(live);
+        let live = Arc::new(live_providers(self.sessions.iter().map(|s| &*s.slot)));
         tokio::spawn(async move {
             let mut pending = FuturesUnordered::new();
             for slug in slugs {
