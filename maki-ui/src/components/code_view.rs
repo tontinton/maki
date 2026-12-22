@@ -2,14 +2,20 @@ use crate::highlight::{fallback_span, highlight_line};
 use crate::markdown::{should_truncate, truncation_notice};
 use crate::theme;
 
-use maki_agent::diff::{DiffLine, DiffSpan, compute_hunks};
-use maki_agent::{GrepFileEntry, InstructionBlock, ToolInput, ToolOutput};
+use maki_agent::diff::{DiffHunk, DiffLine, DiffSpan, compute_hunks};
+use maki_agent::tools::relative_path;
+use maki_agent::{
+    ChangeBody, FileChange, FileChanges, GrepFileEntry, InstructionBlock, ToolInput, ToolOutput,
+};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use syntect::parsing::SyntaxReference;
 use syntect::util::LinesWithEndings;
 
 pub(crate) const MAX_INSTRUCTION_LINES: usize = 15;
+/// Diff lines a collapsed row shows below a command, over all its files.
+const COLLAPSED_CHANGE_LINES: usize = 20;
+const OPAQUE_CHANGE_NOTE: &str = " (no text diff)";
 
 pub(crate) fn instruction_limit(expanded: bool) -> usize {
     if expanded {
@@ -159,15 +165,7 @@ fn render_diff(
     after: &str,
 ) -> Vec<Line<'static>> {
     let hunks = compute_hunks(before, after);
-    let Some(last) = hunks.last() else {
-        return Vec::new();
-    };
-    let numbered = last
-        .lines
-        .iter()
-        .filter(|l| !matches!(l, DiffLine::Added(_)))
-        .count();
-    let w = nr_width(last.before_start + numbered.saturating_sub(1));
+    let w = hunk_nr_width(&hunks);
 
     let mut walkers = syntax.map(|s| (FileWalker::new(before, s), FileWalker::new(after, s)));
 
@@ -188,6 +186,136 @@ fn render_diff(
     }
 
     lines
+}
+
+fn hunk_nr_width(hunks: &[DiffHunk]) -> usize {
+    let last_nr = hunks.last().map_or(0, |last| {
+        let numbered = last
+            .lines
+            .iter()
+            .filter(|l| !matches!(l, DiffLine::Added(_)))
+            .count();
+        last.before_start + numbered.saturating_sub(1)
+    });
+    nr_width(last_nr)
+}
+
+/// The hunk's own lines on each side, the only file content a saved change
+/// still has to highlight from.
+fn hunk_sides(hunk: &DiffHunk) -> (String, String) {
+    let mut sides = (String::new(), String::new());
+    for line in &hunk.lines {
+        let text = line.text();
+        if !matches!(line, DiffLine::Added(_)) {
+            sides.0.extend([&*text, "\n"]);
+        }
+        if !matches!(line, DiffLine::Removed(_)) {
+            sides.1.extend([&*text, "\n"]);
+        }
+    }
+    sides
+}
+
+/// What a command changed on disk, one header per file with its diff below.
+/// The flag tells whether a click can show more.
+pub(crate) fn render_file_changes(
+    changes: &FileChanges,
+    highlight: bool,
+    limits: RenderLimits,
+) -> (Vec<Line<'static>>, bool) {
+    let total: usize = changes.files.iter().map(shown_lines).sum();
+    let limit = if limits.is_output_expanded()
+        || !should_truncate(total.saturating_sub(COLLAPSED_CHANGE_LINES))
+    {
+        usize::MAX
+    } else {
+        COLLAPSED_CHANGE_LINES
+    };
+    let dim = theme::current().tool_dim;
+    let mut budget = limit;
+    let mut lines = Vec::new();
+    for change in &changes.files {
+        lines.push(change_header(change));
+        let ChangeBody::Text {
+            hunks,
+            dropped_lines,
+            ..
+        } = &change.body
+        else {
+            continue;
+        };
+        push_hunks(&mut lines, change, hunks, highlight, &mut budget);
+        if *dropped_lines > 0 && budget > 0 {
+            lines.push(Line::styled(
+                format!("... (diff lines not saved: {dropped_lines})"),
+                dim,
+            ));
+        }
+    }
+    if changes.unlisted > 0 {
+        lines.push(Line::styled(
+            format!("... (other changed files: {})", changes.unlisted),
+            dim,
+        ));
+    }
+    let truncated = limit < total;
+    if truncated {
+        lines.push(truncation_line(total - limit));
+    }
+    (lines, truncated)
+}
+
+fn shown_lines(change: &FileChange) -> usize {
+    match &change.body {
+        ChangeBody::Text { hunks, .. } => hunks.iter().map(|hunk| hunk.lines.len()).sum(),
+        ChangeBody::Opaque => 0,
+    }
+}
+
+fn change_header(change: &FileChange) -> Line<'static> {
+    let theme = theme::current();
+    let mut spans = vec![
+        Span::styled(format!("{} ", change.kind.label()), theme.tool),
+        Span::styled(relative_path(&change.path), theme.tool_path),
+    ];
+    match change.body {
+        ChangeBody::Text { added, removed, .. } => {
+            if added > 0 {
+                spans.push(Span::styled(format!(" +{added}"), theme.diff_new_sign));
+            }
+            if removed > 0 {
+                spans.push(Span::styled(format!(" -{removed}"), theme.diff_old_sign));
+            }
+        }
+        ChangeBody::Opaque => spans.push(Span::styled(OPAQUE_CHANGE_NOTE, theme.tool_dim)),
+    }
+    Line::from(spans)
+}
+
+fn push_hunks(
+    lines: &mut Vec<Line<'static>>,
+    change: &FileChange,
+    hunks: &[DiffHunk],
+    highlight: bool,
+    budget: &mut usize,
+) {
+    let syntax = highlight.then(|| maki_highlight::syntax_for_path(&change.path));
+    let w = hunk_nr_width(hunks);
+    for (i, hunk) in hunks.iter().enumerate() {
+        if *budget == 0 {
+            return;
+        }
+        if i > 0 {
+            lines.push(gap_ellipsis());
+        }
+        let (before, after) = hunk_sides(hunk);
+        let mut walkers = syntax.map(|s| (FileWalker::new(&before, s), FileWalker::new(&after, s)));
+        let mut line_nr = hunk.before_start;
+        for line in hunk.lines.iter().take(*budget) {
+            lines.push(render_hunk_line(line, walkers.as_mut(), &mut line_nr, w));
+        }
+        *budget = budget.saturating_sub(hunk.lines.len());
+    }
 }
 
 fn numbered_gutter(line_nr: &mut usize, w: usize, style: Style) -> Span<'static> {
@@ -523,8 +651,11 @@ pub fn render_tool_content(
                 render_instructions(blocks, &mut instruction_lines, limits.output, highlight);
             (instruction_lines, trunc)
         }
-        Some(ToolOutput::ReadDir(_)) => (Vec::new(), false),
-        _ => (Vec::new(), false),
+        _ => output
+            .and_then(ToolOutput::file_changes)
+            .map_or_else(Default::default, |changes| {
+                render_file_changes(changes, highlight, limits)
+            }),
     };
     truncation.output = output_trunc;
     if !lines.is_empty() && !output_lines.is_empty() {

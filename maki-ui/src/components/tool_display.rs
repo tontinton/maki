@@ -143,6 +143,9 @@ pub struct ToolLines {
     /// Index of the first live-buffer snapshot line, recorded in the same
     /// pass that lays out `lines`, so click rows can never drift from them.
     pub snapshot_base: Option<usize>,
+    /// First line of the file changes, which come last and expand on their
+    /// own instead of through the plugin that drew the lines above.
+    pub changes_base: Option<usize>,
     pub truncation: SectionFlags,
     pub elapsed: Option<ElapsedSpan>,
 }
@@ -203,12 +206,10 @@ impl HighlightRequest {
             | ToolOutput::Diff { .. }
             | ToolOutput::GrepResult { .. }
             | ToolOutput::Instructions { .. } => Some(o),
-            ToolOutput::Plain(_)
-            | ToolOutput::Markdown(_)
-            | ToolOutput::ReadDir(_)
-            | ToolOutput::TodoList(_)
-            | ToolOutput::Batch { .. }
-            | ToolOutput::Image { .. } => None,
+            ToolOutput::Plain(_) | ToolOutput::Markdown(_) | ToolOutput::ReadDir(_) => {
+                o.file_changes().is_some().then_some(o)
+            }
+            ToolOutput::TodoList(_) | ToolOutput::Batch { .. } | ToolOutput::Image { .. } => None,
         });
         if input.is_none() && output.is_none() {
             return None;
@@ -481,6 +482,7 @@ struct ToolLineBuilder {
     spinner_lines: Vec<(usize, usize)>,
     reveals: Vec<RevealSpan>,
     snapshot_base: Option<usize>,
+    changes_base: Option<usize>,
     content_range: (usize, usize),
     width: u16,
     truncation: SectionFlags,
@@ -503,6 +505,7 @@ impl ToolLineBuilder {
             spinner_lines: Vec::new(),
             reveals: Vec::new(),
             snapshot_base: None,
+            changes_base: None,
             content_range: (0, 0),
             width,
             truncation: SectionFlags::default(),
@@ -668,12 +671,29 @@ impl ToolLineBuilder {
         }
     }
 
+    /// Takes over `content_range`: a row that has file changes draws nothing
+    /// else for the worker to highlight, except a script preview, and that one
+    /// stays plain.
+    fn push_file_changes(&mut self, output: Option<&ToolOutput>) {
+        let Some(changes) = output.and_then(ToolOutput::file_changes) else {
+            return;
+        };
+        self.lines.push(Line::default());
+        let start = self.lines.len();
+        let (lines, truncated) = code_view::render_file_changes(changes, false, self.limits);
+        self.lines.extend(lines);
+        self.truncation.output |= truncated;
+        self.changes_base = Some(start);
+        self.content_range = (start, self.lines.len());
+    }
+
     fn finish(
         self,
         started_at: Instant,
         input: Option<Arc<ToolInput>>,
         output: Option<Arc<ToolOutput>>,
     ) -> ToolLines {
+        let input = input.filter(|_| self.changes_base.is_none());
         let highlight = HighlightRequest::new(self.content_range, input, output, self.limits);
         let gutter = match self.indicator {
             Indicator::InProgress => Span::styled(
@@ -690,6 +710,7 @@ impl ToolLineBuilder {
             gutter,
             gutter_spins: matches!(self.indicator, Indicator::InProgress),
             snapshot_base: self.snapshot_base,
+            changes_base: self.changes_base,
             truncation: self.truncation,
             elapsed: self.elapsed,
         }
@@ -820,7 +841,9 @@ pub fn build_tool_lines(
         if has_snapshot {
             None
         } else {
-            msg.tool_output.as_deref()
+            msg.tool_output
+                .as_deref()
+                .filter(|output| output.file_changes().is_none())
         },
     );
     let show_output = if let Some(ref snapshot) = msg.render_snapshot {
@@ -855,6 +878,7 @@ pub fn build_tool_lines(
         );
         b.push_resolved_output(&resolved);
     }
+    b.push_file_changes(msg.tool_output.as_deref());
     b.finish(
         rctx.started_at,
         msg.tool_input.clone(),
@@ -904,6 +928,9 @@ pub fn search_text_for(msg: &DisplayMessage) -> String {
         .or(msg.live_output.as_deref())
     {
         push_section(&mut out, text);
+    }
+    if let Some(changes) = output.and_then(ToolOutput::file_changes) {
+        push_section(&mut out, &changes.display_text());
     }
     out
 }

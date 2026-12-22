@@ -3,6 +3,7 @@
 //! snapshots; display text, hunks, and syntax-aware rendering are all derived
 //! from them, so they cannot drift out of sync with what was written to disk.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,17 @@ pub enum DiffLine {
     Unchanged(String),
     Added(Vec<DiffSpan>),
     Removed(Vec<DiffSpan>),
+}
+
+impl DiffLine {
+    pub fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Unchanged(text) => Cow::Borrowed(text),
+            Self::Added(spans) | Self::Removed(spans) => {
+                spans.iter().map(|span| span.text.as_str()).collect()
+            }
+        }
+    }
 }
 
 /// A contiguous group of changes plus surrounding context. `before_start` and
@@ -100,15 +112,6 @@ pub fn unified_text(before: &str, after: &str, summary: &str, display_path: &str
 mod tests {
     use super::*;
 
-    fn line_text(line: &DiffLine) -> String {
-        match line {
-            DiffLine::Unchanged(s) => s.clone(),
-            DiffLine::Added(spans) | DiffLine::Removed(spans) => {
-                spans.iter().map(|s| s.text.as_str()).collect()
-            }
-        }
-    }
-
     #[test]
     fn hunk_starts_are_one_indexed_and_lines_have_no_trailing_newline() {
         let before = "a\nb\nc\nd\nOLD\nf\ng\nh\ni\n";
@@ -116,7 +119,7 @@ mod tests {
         let hunks = compute_hunks(before, after);
         assert_eq!(hunks.len(), 1);
         assert_eq!((hunks[0].before_start, hunks[0].after_start), (2, 2));
-        assert!(hunks[0].lines.iter().all(|l| !line_text(l).contains('\n')));
+        assert!(hunks[0].lines.iter().all(|l| !l.text().contains('\n')));
     }
 
     #[test]

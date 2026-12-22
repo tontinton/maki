@@ -5,6 +5,8 @@ pub mod call_scope;
 pub mod cancel;
 pub mod child_guard;
 pub use child_guard::ChildGuard;
+pub mod file_changes;
+pub use file_changes::{ChangeBody, ChangeKind, FileChange, FileChanges};
 pub mod file_index;
 pub use file_index::{
     FILE_MATCH_CONFIG, FileIndex, FileMatch, FileQuery, FileReader, Ranked, WalkEnd,

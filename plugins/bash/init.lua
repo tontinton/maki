@@ -563,6 +563,10 @@ local opts = maki.api.register_options(output_limits.extend({
     min = 1024,
     desc = "Size at which the output log of a command rotates to `.log.1`. A command gets a log once its output outgrows the reply or it moves to the background. Values above 1 GiB count as 1 GiB.",
   },
+  show_changes = {
+    default = true,
+    desc = "Show a diff of the files a command changed in the git checkout it ran in. Runs `git status` before and after each command.",
+  },
 }))
 
 maki.api.register_tool({
@@ -584,6 +588,7 @@ maki.api.register_tool({
     },
   },
   permission = "run",
+  watch_dir = opts.show_changes and "workdir" or nil,
   start_annotation = { field = "timeout", kind = "timeout" },
   permission_scopes = function(input)
     local command: string? = input.command

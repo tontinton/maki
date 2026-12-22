@@ -29,6 +29,7 @@ use super::instructions::{CallInstructions, LoadedInstructions};
 use super::streaming::{OutputBudget, StreamError, StreamRequest, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use crate::cancel::{CancelMap, CancelToken};
+use crate::file_changes::CallChanges;
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
@@ -1170,6 +1171,7 @@ impl<'h> Agent<'h> {
             loaded_instructions: self.loaded_instructions.clone(),
             instruction_files: self.instruction_files.clone(),
             call_instructions: CallInstructions::default(),
+            call_changes: CallChanges::default(),
             call: None,
             mailbox: self.mailbox.clone(),
             cancel: self.cancel.clone(),

@@ -301,6 +301,7 @@ maki.setup({
 | `file_tool_note` | boolean | `false` | - | Start the reply with a note naming the file tool when a plain `cat`, `head`, `tail`, `sed -n`, `grep`, `rg`, `find` or `ls` did what that tool does, so the model stops using bash to read and search files. The command still runs. The note also shows under the command's output. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
+| `show_changes` | boolean | `true` | - | Show a diff of the files a command changed in the git checkout it ran in. Runs `git status` before and after each command. |
 | `timeout_secs` | integer | `120` | 5 | Kill the command after this many seconds. A call's `timeout` param overrides it. |
 
 ### `plugins.code_execution`

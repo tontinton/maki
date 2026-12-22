@@ -8,10 +8,11 @@ use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{DocPos, Selection, SelectionZone};
 use crate::theme::Theme;
 use crate::wrap;
+use maki_agent::diff::{DiffHunk, DiffLine, DiffSpan};
 use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
-    GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
-    reveal_style,
+    ChangeBody, ChangeKind, FileChange, FileChanges, GrepFileEntry, GrepMatchGroup, SnapshotLine,
+    SnapshotSpan, SpanStyle, ToolInput, ToolOutput, reveal_style,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
@@ -3668,4 +3669,115 @@ fn reveal_types_while_running_and_stops_once_done() {
 
     panel.tool_done(done(REVEAL_TOOL));
     assert_eq!(panel.cadence(), Cadence::IDLE);
+}
+
+const CHANGED_FILE: &str = "src/changed.rs";
+const CHANGE_HEADER: &str = "Updated src/changed.rs";
+const COMMAND_OUTPUT: &str = "command-output";
+
+fn changed_line(i: usize) -> String {
+    format!("let v{i} = {i};")
+}
+
+/// A finished bash row, drawn by its plugin, whose command added {added} lines.
+fn panel_with_changes(added: usize) -> MessagesPanel {
+    let lines = (0..added)
+        .map(|i| {
+            DiffLine::Added(vec![DiffSpan {
+                text: changed_line(i),
+                emphasized: false,
+            }])
+        })
+        .collect();
+    let mut output = ToolOutput::Plain(COMMAND_OUTPUT.into());
+    *output.file_changes_slot().unwrap() = FileChanges {
+        files: vec![FileChange {
+            path: CHANGED_FILE.into(),
+            kind: ChangeKind::Updated,
+            body: ChangeBody::Text {
+                added,
+                removed: 0,
+                hunks: vec![DiffHunk {
+                    before_start: 1,
+                    after_start: 1,
+                    lines,
+                }],
+                dropped_lines: 0,
+            },
+        }],
+        unlisted: 0,
+    };
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        output: Arc::new(output),
+        ..done("t1")
+    });
+    panel.tool_snapshot(
+        "t1",
+        BufferSnapshot::from_arc(Arc::new(vec![snap_line(COMMAND_OUTPUT)])),
+        None,
+    );
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT * 4);
+    panel
+}
+
+#[test]
+fn file_changes_follow_the_command_output() {
+    let panel = panel_with_changes(2);
+    let text = seg_text(&panel, "t1");
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    assert!(at(COMMAND_OUTPUT) < at(CHANGE_HEADER));
+    assert!(at(CHANGE_HEADER) < at(&changed_line(0)));
+    assert!(text.contains("+2"));
+    assert!(!text.contains(EXPAND_HINT));
+}
+
+/// The rows above belong to the plugin, so only a click on the changes
+/// themselves may unfold them.
+#[test]
+fn a_click_on_long_file_changes_unfolds_them_and_leaves_the_plugin_alone() {
+    const ADDED: usize = 60;
+    let last = changed_line(ADDED - 1);
+    let mut panel = panel_with_changes(ADDED);
+    assert!(!seg_text(&panel, "t1").contains(&last));
+
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT * 4);
+    let header_row = panel.cache.segments()[0]
+        .lines()
+        .iter()
+        .position(|line| line.to_string().contains(CHANGE_HEADER))
+        .unwrap() as u16;
+    assert_eq!(
+        panel.handle_click(area.y + header_row, 0, area),
+        ClickOutcome::Handled
+    );
+    assert!(seg_text(&panel, "t1").contains(&last));
+    assert!(panel.lua_clicks.is_empty());
+
+    panel.handle_click(area.y, 0, area);
+    assert_eq!(panel.lua_clicks.get("t1").map(Vec::len), Some(1));
+}
+
+#[test]
+fn highlighted_file_changes_keep_the_plain_text() {
+    let panel = panel_with_changes(3);
+    let output = panel.messages[0].tool_output.clone();
+    let limits = crate::components::code_view::RenderLimits::new(SectionFlags::default(), 5);
+    let text = |highlight| {
+        crate::components::code_view::render_tool_content(
+            None,
+            output.as_deref(),
+            highlight,
+            limits,
+        )
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(text(true), text(false));
 }

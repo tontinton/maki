@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{debug, warn};
 
+use crate::file_changes::ChangeLog;
+
 const STALE_READ_MSG: &str = "file changed since last read";
 
 /// Dead `Weak`s are only ever cleared once the map grows to this many entries,
@@ -48,6 +50,7 @@ type FileLocks = Mutex<HashMap<FileKey, Weak<AsyncMutex<()>>>>;
 pub struct FileAccess {
     seen: Mutex<HashMap<FileKey, Seen>>,
     locks: Arc<FileLocks>,
+    change_log: Arc<ChangeLog>,
 }
 
 /// A file as the agent last saw it. The mtime is the cheap answer. The digest
@@ -102,7 +105,12 @@ impl FileAccess {
         Arc::new(Self {
             seen: Mutex::default(),
             locks: Arc::clone(&self.locks),
+            change_log: Arc::clone(&self.change_log),
         })
+    }
+
+    pub fn change_log(&self) -> &Arc<ChangeLog> {
+        &self.change_log
     }
 
     /// The write lock for one file, held for a tool's entire execution so its

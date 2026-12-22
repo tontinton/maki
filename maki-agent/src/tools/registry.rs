@@ -258,6 +258,11 @@ pub trait ToolInvocation: Send + Sync {
     fn mutable_path(&self) -> Option<&Path> {
         None
     }
+    /// Where the call works when it cannot say which files it will write. The
+    /// dispatcher then shows the user what changed in the checkout around it.
+    fn watched_dir(&self) -> Option<&Path> {
+        None
+    }
     fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
         Box::pin(std::future::ready(None))
     }

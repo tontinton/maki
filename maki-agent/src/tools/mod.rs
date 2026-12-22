@@ -43,6 +43,7 @@ use tokio::sync::Mutex;
 use crate::agent::{CallInstructions, LoadedInstructions, default_instruction_files};
 use crate::call_scope::CallScope;
 use crate::cancel::{CancelMap, CancelToken};
+use crate::file_changes::CallChanges;
 use crate::live_session::SessionMailbox;
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
@@ -393,6 +394,8 @@ pub struct ToolContext {
     pub instruction_files: Arc<Vec<String>>,
     /// Per model call, shared with its nested calls.
     pub call_instructions: CallInstructions,
+    /// Per model call, shared with its nested calls.
+    pub call_changes: CallChanges,
     /// The model call this context serves, shared by its nested calls. `None`
     /// outside a model call (one-shots, plugin-opened sessions).
     pub call: Option<Arc<CallScope>>,
@@ -492,7 +495,7 @@ pub fn resolve_search_path(path: Option<&str>) -> Result<String, String> {
 
 static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(maki_storage::paths::home);
 
-pub(crate) fn relative_path(path: &str) -> String {
+pub fn relative_path(path: &str) -> String {
     let p = Path::new(path);
     if let Ok(cwd) = env::current_dir()
         && let Ok(rel) = p.strip_prefix(&cwd)
@@ -674,6 +677,7 @@ pub fn interpreter_ctx(
         loaded_instructions: LoadedInstructions::new(),
         instruction_files: Arc::new(default_instruction_files()),
         call_instructions: CallInstructions::default(),
+        call_changes: CallChanges::default(),
         call: None,
         mailbox: None,
         cancel,

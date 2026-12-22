@@ -20,6 +20,7 @@ use tokio::sync::{Notify, watch};
 use tracing::warn;
 
 use crate::SessionControl;
+use crate::file_changes::FileChanges;
 pub const NO_FILES_FOUND: &str = "No files found";
 const UNPRICED_UNDER_CAP: &str =
     "maki has no price for this model, so --max-budget-usd does not count its turns";
@@ -168,6 +169,10 @@ pub struct TextOutput {
     /// them. Each rides to the model as a [`ContentBlock::Image`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageSource>,
+    /// What the call changed on disk. Drawn for the user and never sent to
+    /// the model, so it is not part of `text`.
+    #[serde(default, skip_serializing_if = "FileChanges::is_empty")]
+    pub file_changes: FileChanges,
 }
 
 impl From<String> for TextOutput {
@@ -178,6 +183,7 @@ impl From<String> for TextOutput {
             state: None,
             loaded_tools: Vec::new(),
             images: Vec::new(),
+            file_changes: FileChanges::default(),
         }
     }
 }
@@ -204,6 +210,8 @@ impl<'de> Deserialize<'de> for TextOutput {
                 loaded_tools: Vec<String>,
                 #[serde(default)]
                 images: Vec<ImageSource>,
+                #[serde(default)]
+                file_changes: FileChanges,
             },
         }
         match Raw::deserialize(deserializer)? {
@@ -214,12 +222,14 @@ impl<'de> Deserialize<'de> for TextOutput {
                 state,
                 loaded_tools,
                 images,
+                file_changes,
             } => Ok(Self {
                 text,
                 instructions,
                 state,
                 loaded_tools,
                 images,
+                file_changes,
             }),
         }
     }
@@ -350,6 +360,24 @@ impl ToolOutput {
             Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => &t.images,
             Self::Image { source, .. } => slice::from_ref(source),
             _ => &[],
+        }
+    }
+
+    /// `None` when the call changed no file.
+    pub fn file_changes(&self) -> Option<&FileChanges> {
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => {
+                Some(&t.file_changes).filter(|changes| !changes.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    /// `None` for shapes that draw from their own fields.
+    pub fn file_changes_slot(&mut self) -> Option<&mut FileChanges> {
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => Some(&mut t.file_changes),
+            _ => None,
         }
     }
 
@@ -2143,6 +2171,17 @@ mod tests {
         }
     }
 
+    /// A hook that redacts command output must keep working when the command
+    /// also changed files.
+    #[test]
+    fn file_changes_leave_the_text_to_hooks_and_out_of_the_model_text() {
+        let mut output = ToolOutput::Plain(FILTERABLE_TEXT.into());
+        output.file_changes_slot().unwrap().unlisted = 1;
+        assert!(output.file_changes().is_some());
+        assert_eq!(output.as_text(), FILTERABLE_TEXT);
+        assert!(output.filterable_text_mut().is_some());
+    }
+
     #[test]
     fn text_output_serde_full_roundtrip() {
         const MSG: &str = "new format with instructions must roundtrip";
@@ -2156,6 +2195,7 @@ mod tests {
             state: None,
             loaded_tools: Vec::new(),
             images: Vec::new(),
+            file_changes: FileChanges::default(),
         });
         let json = serde_json::to_string(&output).unwrap();
         let parsed: ToolOutput = serde_json::from_str(&json).unwrap();
@@ -2217,6 +2257,7 @@ mod tests {
             state: None,
             loaded_tools: Vec::new(),
             images: Vec::new(),
+            file_changes: FileChanges::default(),
         });
         let text = output.as_text();
         assert!(text.contains("fn main()"), "{INCLUDES_MSG}");

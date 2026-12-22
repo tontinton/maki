@@ -15,6 +15,7 @@ use tracing::{debug, error, warn};
 use crate::agent::CallInstructions;
 use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
+use crate::file_changes::{CallChanges, Snapshot};
 use crate::mcp::transport::ToolReply;
 use crate::mcp::{
     McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
@@ -268,6 +269,7 @@ impl OutputPipeline<'_> {
         }
         if self.origin.is_model() {
             attach_call_instructions(self.ctx, done);
+            attach_call_changes(self.ctx, done);
         }
         if let (Some(source), Filtered::Final(took)) = (&self.source, filtered) {
             report(done, self.tool, source, input, took);
@@ -406,6 +408,16 @@ fn attach_call_instructions(ctx: &ToolContext, done: &mut ToolDoneEvent) {
         .collect();
     if !blocks.is_empty() {
         *slot = Some(blocks);
+    }
+}
+
+fn attach_call_changes(ctx: &ToolContext, done: &mut ToolDoneEvent) {
+    let changes = ctx.call_changes.take();
+    if changes.is_empty() {
+        return;
+    }
+    if let Some(slot) = Arc::make_mut(&mut done.output).file_changes_slot() {
+        *slot = changes;
     }
 }
 
@@ -968,7 +980,19 @@ async fn run_native_tool(
         None => None,
     };
 
+    let snapshot = match invocation.watched_dir() {
+        Some(dir) => Snapshot::take(dir, ctx.file_access.change_log()).await,
+        None => None,
+    };
+
     let result = invocation.execute(ctx).await;
+
+    // A moved call still runs, so there is no "after" to compare with yet.
+    if result.moved.is_none()
+        && let Some(snapshot) = snapshot
+    {
+        ctx.call_changes.record(snapshot.changes().await);
+    }
 
     // Nothing else could have touched the file while the guard was held, so the
     // mtime is refreshed here instead of by each write plugin remembering to.
@@ -980,6 +1004,7 @@ async fn run_native_tool(
         && let Some(key) = &mutated
     {
         ctx.file_access.record_read(key);
+        ctx.file_access.change_log().record(key);
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1421,6 +1446,7 @@ pub(super) async fn process_tool_calls(
         let tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
             call_instructions: CallInstructions::default(),
+            call_changes: CallChanges::default(),
             cancel: scope.cancel().clone(),
             call: Some(Arc::clone(&scope)),
             ..ctx.clone()
