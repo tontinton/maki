@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::ready;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -49,6 +50,7 @@ use tokio::task::spawn_blocking;
 use tracing::info;
 
 use crate::api::card::{Card, Painter, SessionActivity, View, owed_paints};
+use crate::api::checkpoint_file::{self, CheckpointFile};
 use crate::api::model::stale_tier_err;
 use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
@@ -619,6 +621,11 @@ impl IntoLua for Progress {
 ///
 /// `feed` gets what this session did itself, never what a nested subagent
 /// handed up, so a card counts only its own session's calls and turns.
+///
+/// The session's own turns and tool results are its cue to save. The agent
+/// sends both just before it appends them, so a save may miss the newest
+/// round, but the next request's turn always finds it in place: a round is
+/// on disk once the model answers the request it went out with.
 async fn relay_session_events(
     mut sub_events: SessionEvents,
     mut upstream: Upstream,
@@ -626,6 +633,7 @@ async fn relay_session_events(
     done_tx: watch::Sender<(u64, SessionStats)>,
     live_sink: Option<UnboundedSender<ToolLive>>,
     feed: Option<watch::Receiver<Option<PromptFeed>>>,
+    checkpoints: Arc<CheckpointFile>,
 ) {
     let mut cost = None;
     let mut stats = SessionStats::default();
@@ -650,6 +658,9 @@ async fn relay_session_events(
         let to_chat = matches!(upstream, Upstream::Chat { .. });
         match &envelope.event {
             AgentEvent::TurnComplete(turn) => {
+                if envelope.subagent.is_none() {
+                    checkpoints.nudge();
+                }
                 add_cost(&mut cost, turn.cost);
                 if let Some(sink) = &live_sink {
                     let _ = sink.send(ToolLive::Usage(turn.usage.format_total_cost(cost)));
@@ -661,6 +672,9 @@ async fn relay_session_events(
                 if let Upstream::Chat { registry, id, .. } = &upstream {
                     registry.update(id, |e| e.info.cost = cost);
                 }
+            }
+            AgentEvent::ToolResultsSubmitted { .. } if envelope.subagent.is_none() => {
+                checkpoints.nudge();
             }
             AgentEvent::Done { .. } | AgentEvent::Error { .. } => {
                 if envelope.subagent.is_none() {
@@ -1169,8 +1183,13 @@ async fn dispatch_child(
 ///     session has ended.
 ///   `scope` (string?) - only without a ctx: `"task"` (default) or
 ///     `"session"`, see above.
-///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`.
-///     Requires `session_read`. Tools and permissions still come from the new session.
+///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`
+///     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
+///     permissions still come from the new session.
+///   `save_to` (string?) - keep the conversation in this file while it runs: it
+///     is rewritten after every round and once more at `:close()`, so a process
+///     that dies mid-run leaves the rounds that finished. Read it back with
+///     `maki.agent.load_checkpoint`. Requires `fs_write`.
 ///   `model_spec` (string?) - model spec string to use instead of the parent model.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
@@ -1239,6 +1258,13 @@ async fn session(
             History::restored(saved.0.messages.as_ref().clone()).with_frame(saved.0.frame.clone())
         }
         None => History::new(Vec::new()),
+    };
+    let save_to = match opts.opt::<String>("save_to")? {
+        Some(path) => {
+            require(&lua, &perms, Permission::FsWrite)?;
+            Some(PathBuf::from(path))
+        }
+        None => None,
     };
     let model_spec: Option<String> = opts.opt("model_spec")?;
     let system: Option<String> = opts.opt("system")?;
@@ -1405,6 +1431,7 @@ async fn session(
     {
         let _ = sink.send(ToolLive::Task(ui_id.clone()));
     }
+    let checkpoints = Arc::new(CheckpointFile::default());
     tokio::spawn(relay_session_events(
         sub_events,
         upstream.clone(),
@@ -1412,6 +1439,7 @@ async fn session(
         done_tx,
         agent_ctx.live_sink.clone(),
         Some(subscription),
+        Arc::clone(&checkpoints),
     ));
 
     // The control owns the session's token and the map only a handle: the run
@@ -1448,7 +1476,13 @@ async fn session(
         background: owner.is_some(),
         mailbox: SessionMailbox::register(MakiId::generate()),
         adoption,
+        checkpoints,
     });
+    if let Some(path) = save_to {
+        cancellation
+            .checkpoints
+            .keep(path, Arc::clone(cancellation.control.transcript()));
+    }
     if let Some(session) = &agent_ctx.session_id {
         cancellation
             .mailbox
@@ -1691,7 +1725,7 @@ lua_table! {
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
         resolve_model, system_prompt, tools, callable_tools, call_tool,
-        session(plugin, perms), list,
+        session(plugin, perms), list, load_checkpoint(perms),
     ]
 }
 
@@ -1978,6 +2012,9 @@ struct SessionCancellation {
     /// whole life, so a later prompt still hears of a call an earlier one moved.
     mailbox: SessionMailbox,
     adoption: Option<Adoption>,
+    /// Out here with the rest of what the relay and `close` share, since a
+    /// running prompt holds the session lock.
+    checkpoints: Arc<CheckpointFile>,
 }
 
 impl SessionCancellation {
@@ -2363,6 +2400,32 @@ struct SessionCheckpoint(Arc<HistorySnapshot>);
 
 impl UserData for SessionCheckpoint {}
 
+/// Read a conversation a session kept with `save_to`, in this process or an
+/// earlier one, to pass as `checkpoint` to `maki.agent.session`.
+///
+/// @param path string The file `save_to` named.
+/// @return (userdata?, string?) A checkpoint, or `(nil, err)` when the file is
+/// missing, unreadable or holds no messages.
+/// @example
+/// local saved, err = maki.agent.load_checkpoint(path)
+/// if not saved then return nil, err end
+/// local sess = maki.agent.session(ctx, { checkpoint = saved, save_to = path })
+#[lua_fn]
+async fn load_checkpoint(
+    lua: Lua,
+    #[ctx] perms: PluginPermissions,
+    path: String,
+) -> LuaResult<Pair<SessionCheckpoint>> {
+    require(&lua, &perms, Permission::FsRead)?;
+    require(&lua, &perms, Permission::SessionRead)?;
+    let read = spawn_blocking(move || checkpoint_file::load(Path::new(&path)))
+        .await
+        .map_err(mlua::Error::external)?;
+    Ok(pair(
+        read.map(|snapshot| SessionCheckpoint(Arc::new(snapshot))),
+    ))
+}
+
 /// Keep an in-memory copy of the conversation to continue after `:close()`.
 /// Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
 /// messages and their request prefix, not the running agent or its tools.
@@ -2409,8 +2472,11 @@ async fn close(
     }
     this.cancellation.close();
     let inner = Arc::clone(&this.inner);
+    let checkpoints = Arc::clone(&this.cancellation.checkpoints);
     drop(this);
-    inner.lock().await.run.close();
+    let mut state = inner.lock().await;
+    checkpoints.finish().await;
+    state.run.close();
     Ok(())
 }
 
@@ -3369,6 +3435,7 @@ mod tests {
             watch::channel((0, SessionStats::default())).0,
             None,
             None,
+            Arc::default(),
         )
         .await;
 
@@ -3403,6 +3470,7 @@ mod tests {
             done_tx,
             Some(live_tx),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -3479,6 +3547,7 @@ mod tests {
             done_tx,
             None,
             None,
+            Arc::default(),
         )
         .await;
 
@@ -3537,7 +3606,15 @@ mod tests {
 
         let ((before, _trigger), ()) = futures::future::join(
             moving,
-            relay_session_events(sub_events, upstream, subagent_info(), done_tx, None, None),
+            relay_session_events(
+                sub_events,
+                upstream,
+                subagent_info(),
+                done_tx,
+                None,
+                None,
+                Arc::default(),
+            ),
         )
         .await;
 
@@ -3579,6 +3656,7 @@ mod tests {
             done_tx,
             None,
             None,
+            Arc::default(),
         )
         .await;
 
@@ -3686,6 +3764,7 @@ mod tests {
                 }))
                 .1
             }),
+            Arc::default(),
         )
         .await;
 
@@ -3844,6 +3923,7 @@ mod tests {
             done_tx,
             None,
             Some(subscription),
+            Arc::default(),
         )
         .await;
         let seen = lua.create_table().unwrap();

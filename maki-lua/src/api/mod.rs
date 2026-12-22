@@ -4,6 +4,7 @@ pub(crate) mod r#async;
 pub(crate) mod autocmd;
 pub(crate) mod base64;
 pub(crate) mod card;
+pub(crate) mod checkpoint_file;
 pub(crate) mod env;
 pub(crate) mod r#fn;
 pub(crate) mod fs;

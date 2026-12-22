@@ -1844,8 +1844,13 @@ session, so opening one fails with "session not live". The
     session has ended.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
-  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`.
-    Requires `session_read`. Tools and permissions still come from the new session.
+  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`
+    or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
+    permissions still come from the new session.
+  - `save_to` (`string?`) keep the conversation in this file while it runs: it
+    is rewritten after every round and once more at `:close()`, so a process
+    that dies mid-run leaves the rounds that finished. Read it back with
+    `maki.agent.load_checkpoint`. Requires `fs_write`.
   - `model_spec` (`string?`) model spec string to use instead of the parent model.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
@@ -1920,6 +1925,32 @@ Each entry has these fields:
 for _, s in ipairs(maki.agent.list({ session = id })) do
   print(s.plugin, s.name, s.status, os.time() - s.started_at)
 end
+```
+
+---
+
+### `maki.agent.load_checkpoint()` {#maki-agent-load_checkpoint}
+
+```lua
+maki.agent.load_checkpoint({path})
+```
+
+Read a conversation a session kept with `save_to`, in this process or an
+earlier one, to pass as `checkpoint` to `maki.agent.session`.
+
+**Parameters:**
+
+- `{path}` (`string`) The file `save_to` named.
+
+**Returns:** (`userdata?`, `string?`) A checkpoint, or `(nil, err)` when the file is
+missing, unreadable or holds no messages.
+
+**Example:**
+
+```lua
+local saved, err = maki.agent.load_checkpoint(path)
+if not saved then return nil, err end
+local sess = maki.agent.session(ctx, { checkpoint = saved, save_to = path })
 ```
 
 

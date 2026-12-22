@@ -35,6 +35,8 @@ local RESUME_HINT = ToolView.RESUME_LEAD
   .. CONTINUE
   .. '"}. `prompt` can carry new instructions instead.'
 local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
+local SAVED_TRANSCRIPT = "%s.json"
+local SAVED_TASK = "%s.task.json"
 
 maki.api.create_autocmd("SessionEnd", {
   callback = function(ev)
@@ -122,11 +124,53 @@ local function failure_body(output, ctx, frame)
   return buf
 end
 
+-- `failed` dies with the process, and a deploy or a crash can end one in the
+-- middle of a task. So every task also keeps its conversation and the call
+-- that started it in the chat's data dir, where a later process on the same
+-- chat (`maki -r`) finds them by the task's id.
+local function saved_paths(sid, id)
+  if not sid or not id then
+    return nil
+  end
+  local dir = maki.session.data_dir({ session = sid })
+  if not dir then
+    return nil
+  end
+  return {
+    dir = dir,
+    transcript = maki.fs.joinpath(dir, SAVED_TRANSCRIPT:format(id)),
+    task = maki.fs.joinpath(dir, SAVED_TASK:format(id)),
+  }
+end
+
+local function forget_saved(saved)
+  for _, path in ipairs({ saved.task, saved.transcript }) do
+    local _, err = maki.fs.rm(path, { force = true })
+    if err then
+      maki.log.warn("task: could not remove " .. path .. ": " .. err)
+    end
+  end
+end
+
+local function load_saved(sid, id)
+  local saved = saved_paths(sid, id)
+  if not saved then
+    return nil
+  end
+  local text = maki.fs.read(saved.task)
+  local task = text and maki.json.decode(text)
+  local checkpoint = task and maki.agent.load_checkpoint(saved.transcript)
+  if not checkpoint then
+    return nil
+  end
+  return { owner = task.owner, input = task.input, checkpoint = checkpoint, saved = saved }
+end
+
 local function handler(input, ctx)
   local sid = ctx:session_id()
   local previous
   if input.resume then
-    previous = failed[sid] and failed[sid][input.resume]
+    previous = failed[sid] and failed[sid][input.resume] or load_saved(sid, input.resume)
     if not previous or previous.owner ~= ctx:task_id() then
       return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
     end
@@ -145,6 +189,10 @@ local function handler(input, ctx)
   local prepared, prepare_err = Runner.prepare(task_input, ctx)
   if prepare_err then
     return { llm_output = prepare_err, is_error = true }
+  end
+  local saved = saved_paths(sid, ctx:tool_use_id())
+  if saved then
+    prepared.options.save_to = saved.transcript
   end
 
   -- Scratch, so the host never picks this empty card as the row's body when it
@@ -165,11 +213,41 @@ local function handler(input, ctx)
     return { llm_output = prepared.error_context .. sess_err, is_error = true }
   end
   if previous then
-    if not failed[sid] or failed[sid][input.resume] ~= previous then
+    -- Two calls can race for one checkpoint. In memory the first to get here
+    -- takes it. On disk it is the first whose remove lands.
+    local taken
+    if previous.saved then
+      local _, err = maki.fs.rm(previous.saved.task)
+      taken = not err
+    else
+      taken = failed[sid] and failed[sid][input.resume] == previous
+      if taken then
+        failed[sid][input.resume] = nil
+      end
+    end
+    if not taken then
       sess:close()
+      if saved then
+        forget_saved(saved)
+      end
       return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
     end
-    failed[sid][input.resume] = nil
+    local stale = previous.saved or saved_paths(sid, input.resume)
+    if stale then
+      forget_saved(stale)
+    end
+  end
+  if saved then
+    local record, err = maki.json.encode({ owner = ctx:task_id(), input = task_input })
+    if record then
+      _, err = maki.fs.mkdir(saved.dir, { parents = true })
+    end
+    if not err then
+      _, err = maki.fs.write(saved.task, record)
+    end
+    if err then
+      maki.log.warn("task: could not save " .. saved.task .. ": " .. err)
+    end
   end
   local function receipt()
     local note = Runner.allow_background and STEER_NOTE or ""
@@ -229,6 +307,11 @@ local function handler(input, ctx)
     end
   end
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
+  -- Kept for a run that failed or was cut, which includes this process being
+  -- shut down under it. A stop was someone's choice, the same as above.
+  if saved and not (ok and out.is_error and not ToolView.is_stopped(out.llm_output)) then
+    forget_saved(saved)
+  end
   if permit then
     permit:release()
   end

@@ -4,7 +4,10 @@
 
 mod common;
 
+use std::fs;
+use std::future::pending;
 use std::iter;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -26,7 +29,8 @@ use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
     StopReason, StreamResponse, TokenUsage,
 };
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::paths::{session_data_dir, state_dir};
 use serde_json::{Deserializer, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -1184,6 +1188,8 @@ enum Turn {
     Fault(&'static str),
     RateLimit,
     Resume(&'static str),
+    /// Never answers, like a request that was in flight when the process died.
+    Hang,
 }
 
 struct Scripted(Mutex<Vec<Turn>>);
@@ -1208,6 +1214,7 @@ impl Provider for Scripted {
                     StopReason::EndTurn,
                 ),
                 Turn::RateLimit => return Err(AgentError::api(429, FAULT_MSG)),
+                Turn::Hang => return pending().await,
                 Turn::Resume(prompt) => {
                     assert!(
                         messages
@@ -1313,6 +1320,84 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
     assert_eq!(reply_text(done), LIVE_ANSWER);
     let reused = exec(&reg, TASK_TOOL, resume, &second);
     assert!(reused.is_error && reused.output.as_text().contains(NO_CHECKPOINT));
+}
+
+const NEXT_SUB_CALL_ID: &str = "toolu_sub_call_next";
+const SAVED_TRANSCRIPT_EXT: &str = "json";
+const SAVED_TASK_EXT: &str = "task.json";
+
+fn saved_file(chat: MakiId, call_id: &str, ext: &str) -> PathBuf {
+    session_data_dir(&state_dir().unwrap(), chat)
+        .join(TASK_PLUGIN)
+        .join(format!("{call_id}.{ext}"))
+}
+
+fn saved_files(chat: MakiId, call_id: &str) -> [PathBuf; 2] {
+    [SAVED_TRANSCRIPT_EXT, SAVED_TASK_EXT].map(|ext| saved_file(chat, call_id, ext))
+}
+
+/// What a deploy does to `maki -p`: the run is cut while a subagent waits on
+/// the model. The rounds it finished are on disk before the cut, and the
+/// task survives it, so a later `task` call resumes the same conversation.
+/// A cut is not a failure, so the plugin's in-memory checkpoints never hold
+/// it: the resume can only come from disk, as in a new process.
+#[test]
+fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved() {
+    let (reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (cut, run) = CancelToken::new();
+    let next_peek = ContentBlock::tool_use(
+        NEXT_SUB_CALL_ID,
+        PEEK_TOOL,
+        json!({ "target": PEEK_TARGET }),
+    );
+    let script = Scripted(Mutex::new(vec![
+        Turn::Call(peek_call()),
+        Turn::Call(next_peek),
+        Turn::Hang,
+    ]));
+    let first = ModelCall::start_shaped(
+        &reg,
+        &chat,
+        &run,
+        FIRST_CALL_ID,
+        task_input(LIVE_NAME, None),
+        |ctx| ctx.provider = Arc::new(script),
+    );
+    let transcript = saved_file(chat.id, FIRST_CALL_ID, SAVED_TRANSCRIPT_EXT);
+    poll_until("the finished round never reached disk", || {
+        fs::read_to_string(&transcript)
+            .ok()
+            .filter(|saved| saved.contains(PEEK_RESULT))
+    });
+    cut.cancel();
+    let (_, failed) = done_text(&first.finish());
+    assert!(failed);
+    for file in saved_files(chat.id, FIRST_CALL_ID) {
+        assert!(file.exists(), "a cut must keep {}", file.display());
+    }
+
+    let resume =
+        json!({ "resume": FIRST_CALL_ID, "description": "resume", "prompt": CONTINUE_PROMPT });
+    let (_trigger, run) = CancelToken::new();
+    let (mut second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    second.provider = Arc::new(Scripted(Mutex::new(vec![Turn::Resume(CONTINUE_PROMPT)])));
+    assert_eq!(
+        reply_text(exec(&reg, TASK_TOOL, resume.clone(), &second)),
+        LIVE_ANSWER
+    );
+    for file in saved_files(chat.id, FIRST_CALL_ID)
+        .into_iter()
+        .chain(saved_files(chat.id, SECOND_CALL_ID))
+    {
+        assert!(
+            !file.exists(),
+            "a resumed or finished task must leave {}",
+            file.display()
+        );
+    }
+    let (again, _) = done_text(&exec(&reg, TASK_TOOL, resume, &second));
+    assert!(again.contains(NO_CHECKPOINT), "{again}");
 }
 
 /// A finished task hands its row one body, and the card keeps its last frame
