@@ -39,7 +39,7 @@ local SAVED_TASK = "%s.task.json"
 local UNSAFE_ID_CHARS = "[^%w_%-]"
 -- Any chat's checkpoints, from the dir that holds the data of all chats.
 local EVERY_SAVED = "*/task/*.json"
-local KEEP_SECONDS = 30 * 24 * 60 * 60
+local SECONDS_PER_DAY = 24 * 60 * 60
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
@@ -193,7 +193,7 @@ local function drop_expired(saved)
     end
     for _, path in ipairs(paths) do
       local meta = maki.fs.metadata(path)
-      if meta and meta.mtime and meta.mtime < os.time() - KEEP_SECONDS then
+      if meta and meta.mtime and meta.mtime < os.time() - Runner.keep_days * SECONDS_PER_DAY then
         remove(path)
       end
     end
