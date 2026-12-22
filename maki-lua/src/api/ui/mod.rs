@@ -309,7 +309,7 @@ fn buf(lua: &Lua, opts: Option<Table>) -> LuaResult<buf::BufHandle> {
     let scratch = opts.and_then(|t| t.opt_bool("scratch")).unwrap_or(false);
     with_task_bufs(lua, |store| {
         if scratch {
-            store.create()
+            buf::BufHandle::scratch()
         } else {
             store.create_live()
         }
