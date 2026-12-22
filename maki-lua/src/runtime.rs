@@ -367,14 +367,8 @@ impl LoadContext {
     /// any slug maki does not ship without a separate grant.
     pub fn config(plugin_dir: Option<PathBuf>, permissions: PluginPermissions) -> Self {
         Self {
-            plugin_dir,
-            permissions,
-            granted_providers: Arc::from(Vec::new()),
-            opts: PluginOpts::default(),
-            revision_guard: None,
-            package: false,
             authority: DeclAuthority::Config,
-            also_requires: Vec::new(),
+            ..Self::plain(plugin_dir, permissions)
         }
     }
 }
@@ -5027,23 +5021,15 @@ fn spawn_restore(
 }
 
 fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
+    let take_buf = |value: &LuaValue| {
+        let handle = value.as_userdata()?.borrow::<BufHandle>().ok()?;
+        Some(handle.buf.take())
+    };
     let (body, header) = match ret {
-        LuaValue::UserData(ud) => {
-            let h = ud.borrow::<BufHandle>().ok()?;
-            (Some(h.buf.take()), None)
-        }
+        LuaValue::UserData(_) => (Some(take_buf(ret)?), None),
         LuaValue::Table(t) => {
-            let body = t.get::<LuaValue>("body").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            let header = t.get::<LuaValue>("header").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            (body, header)
+            let field = |key: &str| take_buf(&t.get(key).ok()?);
+            (field("body"), field("header"))
         }
         // A nil restore leaves the output to the host, as a live call with no
         // body does. Returning None here would also lose the header that

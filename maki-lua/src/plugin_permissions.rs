@@ -219,16 +219,8 @@ impl PluginPermissions {
     }
 
     pub fn from_manifest(manifest: &toml::Value) -> Self {
-        let perms = manifest.get("permissions");
-        let mut allowed = [true; Permission::COUNT];
-        for &perm in Permission::ALL {
-            allowed[perm as usize] = perms
-                .and_then(|p| p.get(perm.manifest_key()))
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(true);
-        }
         Self {
-            allowed,
+            allowed: allowed_from_manifest(manifest, true),
             net_hosts: net_hosts_from_manifest(manifest),
             owner: None,
         }
@@ -488,17 +480,9 @@ impl Requested {
     }
 
     pub fn from_manifest(manifest: &toml::Value) -> Self {
-        let perms = manifest.get("permissions");
-        let mut allowed = [false; Permission::COUNT];
-        for &perm in Permission::ALL {
-            allowed[perm as usize] = perms
-                .and_then(|p| p.get(perm.manifest_key()))
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
-        }
         Self {
             permissions: PluginPermissions {
-                allowed,
+                allowed: allowed_from_manifest(manifest, false),
                 net_hosts: net_hosts_from_manifest(manifest),
                 owner: None,
             },
@@ -556,16 +540,22 @@ impl Requested {
     /// load the package at all, which the caller has already made by the time
     /// the two are intersected.
     pub fn intersect(&self, approved: &PluginPermissions) -> PluginPermissions {
-        let mut out = PluginPermissions::denied();
-        for &perm in Permission::ALL {
-            out.set(
-                perm,
-                self.permissions.is_allowed(perm) && approved.is_allowed(perm),
-            );
-        }
-        out.set_net_hosts(self.permissions.net_hosts());
-        out
+        self.permissions.intersect(approved)
     }
+}
+
+/// The `[permissions]` switches, with {default} for each one the manifest
+/// leaves out or gives a value that is no boolean.
+fn allowed_from_manifest(manifest: &toml::Value, default: bool) -> [bool; Permission::COUNT] {
+    let perms = manifest.get("permissions");
+    let mut allowed = [default; Permission::COUNT];
+    for &perm in Permission::ALL {
+        allowed[perm as usize] = perms
+            .and_then(|p| p.get(perm.manifest_key()))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(default);
+    }
+    allowed
 }
 
 /// `providers = ["greenpt"]` at the top level of `plugin.toml`.
