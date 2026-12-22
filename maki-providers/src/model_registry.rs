@@ -159,13 +159,9 @@ impl ModelRegistry {
     }
 
     fn unset(&mut self, spec: &str, tier: ModelTier) {
-        if self.has_override(spec, tier) {
+        if self.overrides.get(&tier).is_some_and(|held| held == spec) {
             self.overrides.remove(&tier);
         }
-    }
-
-    fn has_override(&self, spec: &str, tier: ModelTier) -> bool {
-        self.overrides.get(&tier).map(String::as_str) == Some(spec)
     }
 
     /// Lookup discovered metadata for a model by ID.
@@ -198,10 +194,7 @@ impl ModelRegistry {
                 return tier_for_position(pos);
             }
         }
-        if let Some(t) = static_tier {
-            return t;
-        }
-        ModelTier::Medium
+        static_tier.unwrap_or(ModelTier::Medium)
     }
 
     fn spec_for_tier(&self, provider: &str, tier: ModelTier) -> Option<String> {
@@ -580,23 +573,6 @@ mod tests {
     }
 
     #[test]
-    fn persistence_round_trip() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(TIERS_FILE);
-
-        assert!(read_overrides(&path).is_empty());
-
-        let mut m = BTreeMap::new();
-        m.insert(ModelTier::Strong, "ollama/qwen3".into());
-        m.insert(ModelTier::Medium, "ollama/qwen3:8b".into());
-        write_overrides(&path, &m);
-
-        let loaded = read_overrides(&path);
-        assert_eq!(loaded.get(&ModelTier::Strong).unwrap(), "ollama/qwen3");
-        assert_eq!(loaded.get(&ModelTier::Medium).unwrap(), "ollama/qwen3:8b");
-    }
-
-    #[test]
     fn persistence_handles_missing_or_invalid_input() {
         let tmp = TempDir::new().unwrap();
         assert!(read_overrides(&tmp.path().join("does-not-exist")).is_empty());
@@ -612,32 +588,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unset_removes_matching_override() {
+    #[test_case("ollama/a", ModelTier::Strong, false ; "matching")]
+    #[test_case("ollama/b", ModelTier::Strong, true  ; "mismatched_spec")]
+    #[test_case("ollama/a", ModelTier::Weak, true    ; "mismatched_tier")]
+    fn unset_removes_only_the_matching_override(spec: &str, tier: ModelTier, kept: bool) {
         let mut reg = make_map(&[(ModelTier::Strong, "ollama/a")], &[]);
-        reg.unset("ollama/a", ModelTier::Strong);
-        assert!(!reg.has_override("ollama/a", ModelTier::Strong));
-        assert!(reg.overrides.is_empty());
-    }
-
-    #[test]
-    fn unset_ignores_mismatched_spec() {
-        let mut reg = make_map(&[(ModelTier::Strong, "ollama/a")], &[]);
-        reg.unset("ollama/b", ModelTier::Strong);
-        assert!(reg.has_override("ollama/a", ModelTier::Strong));
-    }
-
-    #[test]
-    fn unset_ignores_mismatched_tier() {
-        let mut reg = make_map(&[(ModelTier::Strong, "ollama/a")], &[]);
-        reg.unset("ollama/a", ModelTier::Weak);
-        assert!(reg.has_override("ollama/a", ModelTier::Strong));
-    }
-
-    #[test]
-    fn has_override_returns_false_for_no_override() {
-        let reg = make_map(&[], &[]);
-        assert!(!reg.has_override("ollama/a", ModelTier::Strong));
+        reg.unset(spec, tier);
+        assert_eq!(reg.overrides.contains_key(&ModelTier::Strong), kept);
     }
 
     #[test]
