@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use futures::executor::block_on;
 use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
@@ -5887,9 +5888,8 @@ pub(crate) struct LuaThread {
     pub key_lint: KeyLint,
 }
 
-/// Lua lives on its own OS thread (no Send needed). A [`LocalSet`] driven
-/// by the process runtime runs the async work, load/clear requests wait for
-/// in-flight tools.
+/// Lua lives on its own OS thread. Its [`LocalSet`] runs the async work,
+/// and load/clear requests wait for in-flight tools.
 pub fn spawn(
     registry: Arc<ToolRegistry>,
     interaction: Interaction,
@@ -6017,8 +6017,17 @@ pub fn spawn(
 
             let mut codegen_armed = false;
 
-            runtime.block_on(local.run_until(async {
+            // Tokio's `try_recv` can park during a concurrent send. It shares a
+            // thread-local wake token with `Handle::block_on`, so draining a task card
+            // can consume the wake meant for the whole LocalSet. Give it its own waker.
+            block_on(local.run_until(async {
                 loop {
+                    // The dispatcher has no Tokio poll budget. Yield on a
+                    // backlog, otherwise arm the receivers first so a spawn
+                    // can take priority over the next request.
+                    if !prio_rx.is_empty() || !rx.is_empty() {
+                        yield_now().await;
+                    }
                     while let Ok(task) = spawn_rx.try_recv() {
                         spawn_async_task(&rt.lua, &gate, task);
                     }
