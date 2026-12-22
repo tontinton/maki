@@ -11,14 +11,6 @@ use syntect::util::LinesWithEndings;
 
 pub(crate) const MAX_INSTRUCTION_LINES: usize = 15;
 
-pub(crate) fn instruction_limit(expanded: bool) -> usize {
-    if expanded {
-        usize::MAX
-    } else {
-        MAX_INSTRUCTION_LINES
-    }
-}
-
 fn nr_width(max_nr: usize) -> usize {
     max_nr.max(1).ilog10() as usize + 1
 }
@@ -215,7 +207,7 @@ fn render_hunk_line(
                 numbered_gutter(line_nr, w, theme.diff_line_nr),
                 Span::raw("  "),
             ];
-            spans.extend(syntax_to_spans(after_spans, t));
+            spans.extend(after_spans.unwrap_or_else(|| vec![fallback_span(t)]));
             Line::from(spans)
         }
         DiffLine::Removed(ds) => {
@@ -244,13 +236,6 @@ fn render_hunk_line(
             ));
             Line::from(spans)
         }
-    }
-}
-
-fn syntax_to_spans(syntax: Option<Vec<Span<'static>>>, text: &str) -> Vec<Span<'static>> {
-    match syntax {
-        Some(s) => s,
-        None => vec![fallback_span(text)],
     }
 }
 
@@ -523,7 +508,6 @@ pub fn render_tool_content(
                 render_instructions(blocks, &mut instruction_lines, limits.output, highlight);
             (instruction_lines, trunc)
         }
-        Some(ToolOutput::ReadDir(_)) => (Vec::new(), false),
         _ => (Vec::new(), false),
     };
     truncation.output = output_trunc;

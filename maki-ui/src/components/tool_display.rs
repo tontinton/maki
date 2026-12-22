@@ -64,7 +64,6 @@ pub struct RoleStyle {
     pub label: &'static str,
     pub text_style: Style,
     pub use_markdown: bool,
-    pub max_line_bytes: Option<usize>,
 }
 
 impl RoleStyle {
@@ -79,7 +78,6 @@ pub fn assistant_style() -> RoleStyle {
         label: ASSISTANT_LABEL,
         text_style: theme::current().assistant,
         use_markdown: true,
-        max_line_bytes: None,
     }
 }
 
@@ -89,7 +87,6 @@ pub fn user_style() -> RoleStyle {
         label: USER_LABEL,
         text_style: theme::current().user_text,
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -99,7 +96,6 @@ pub fn thinking_style() -> RoleStyle {
         label: THINKING_LABEL,
         text_style: theme::current().thinking,
         use_markdown: true,
-        max_line_bytes: None,
     }
 }
 
@@ -109,7 +105,6 @@ pub fn error_style() -> RoleStyle {
         label: "",
         text_style: theme::current().error,
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -119,7 +114,6 @@ pub fn notice_style() -> RoleStyle {
         label: "",
         text_style: theme::current().tool_dim,
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -129,7 +123,6 @@ pub fn done_style() -> RoleStyle {
         label: "",
         text_style: theme::current().tool_success.add_modifier(Modifier::BOLD),
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -485,7 +478,6 @@ struct ToolLineBuilder {
     width: u16,
     truncation: SectionFlags,
     limits: RenderLimits,
-    markdown: bool,
     indicator: Indicator,
     elapsed: Option<ElapsedSpan>,
 }
@@ -507,15 +499,8 @@ impl ToolLineBuilder {
             width,
             truncation: SectionFlags::default(),
             limits,
-            markdown: false,
             indicator,
             elapsed: None,
-        }
-    }
-
-    fn apply_output_format(&mut self, output: Option<&ToolOutput>) {
-        if output.is_some_and(ToolOutput::is_markdown) {
-            self.markdown = true;
         }
     }
 
@@ -575,10 +560,10 @@ impl ToolLineBuilder {
         self.content_range = (start, self.lines.len());
     }
 
-    fn push_resolved_output(&mut self, resolved: &ResolvedOutput<'_>) {
-        if resolved.text.is_none() {
+    fn push_resolved_output(&mut self, resolved: &ResolvedOutput<'_>, markdown: bool) {
+        let Some(text) = &resolved.text else {
             return;
-        }
+        };
 
         if self.content_range.1 > self.content_range.0 {
             self.lines.push(Line::from(Span::styled(
@@ -587,14 +572,12 @@ impl ToolLineBuilder {
             )));
         }
 
-        if let Some(text) = &resolved.text {
-            if self.markdown {
-                self.push_markdown_body(text);
-            } else {
-                push_text_lines(&mut self.lines, text);
-            }
-            self.push_truncation_count(resolved.skipped);
+        if markdown {
+            self.push_markdown_body(text);
+        } else {
+            push_text_lines(&mut self.lines, text);
         }
+        self.push_truncation_count(resolved.skipped);
     }
 
     fn push_markdown_body(&mut self, text: &str) {
@@ -807,7 +790,6 @@ pub fn build_tool_lines(
         }
         return b.finish(rctx.started_at, None, None);
     }
-    b.apply_output_format(msg.tool_output.as_deref());
     b.push_header(
         tool_name,
         header,
@@ -853,7 +835,11 @@ pub fn build_tool_lines(
             msg.truncated_lines,
             b.limits,
         );
-        b.push_resolved_output(&resolved);
+        let markdown = msg
+            .tool_output
+            .as_deref()
+            .is_some_and(ToolOutput::is_markdown);
+        b.push_resolved_output(&resolved, markdown);
     }
     b.finish(
         rctx.started_at,
@@ -1005,7 +991,7 @@ pub fn build_instructions_lines(
     let mut b = ToolLineBuilder::new(
         width,
         exp,
-        code_view::instruction_limit(expanded),
+        code_view::MAX_INSTRUCTION_LINES,
         Indicator::Success,
     );
     b.push_header(INSTRUCTIONS_TOOL, header, annotation.as_deref(), None);
