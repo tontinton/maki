@@ -719,7 +719,7 @@ fn unattended_answer(event: &AgentEvent) -> Option<String> {
 #[lua_fn]
 async fn resolve_model(
     lua: Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
+    ctx: UserDataRef<LuaCtx>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
     let agent = try_pair!(dispatch_ctx(&ctx, "resolve_model"));
@@ -767,11 +767,7 @@ async fn resolve_model(
 /// })
 /// if err then error(err) end
 #[lua_fn]
-async fn system_prompt(
-    lua: Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
-    opts: Table,
-) -> LuaResult<Pair<String>> {
+async fn system_prompt(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> LuaResult<Pair<String>> {
     let agent = try_pair!(dispatch_ctx(&ctx, "system_prompt"));
     let slots = Arc::clone(&agent.prompt_slots);
     let instructions_config = agent.config.instructions.clone();
@@ -950,7 +946,7 @@ async fn tools(
 ///   print(t.source, t.alias or t.name)
 /// end
 #[lua_fn]
-async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pair<Table>> {
+async fn callable_tools(lua: Lua, ctx: UserDataRef<LuaCtx>) -> LuaResult<Pair<Table>> {
     let agent = try_pair!(dispatch_ctx(&ctx, "callable_tools"));
     let out = lua.create_table()?;
     for (i, tool) in tool_dispatch::callable(&agent.to_tool_context())
@@ -1017,7 +1013,7 @@ async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<P
 #[lua_fn]
 async fn call_tool(
     lua: Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
+    ctx: UserDataRef<LuaCtx>,
     name: String,
     input: LuaValue,
     opts: Option<Table>,
@@ -1038,7 +1034,7 @@ async fn call_tool(
 
 async fn dispatch_child(
     lua: &Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
+    ctx: UserDataRef<LuaCtx>,
     name: &str,
     input: &LuaValue,
     opts: Option<Table>,
@@ -2126,7 +2122,7 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 #[lua_fn]
 async fn prompt(
     lua: Lua,
-    this: mlua::UserDataRef<LuaSession>,
+    this: UserDataRef<LuaSession>,
     message: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
@@ -2388,11 +2384,7 @@ fn checkpoint(_lua: &Lua, this: &LuaSession) -> LuaResult<Option<SessionCheckpoi
 /// @param result table? `{ llm_output, is_error }`, the shape a tool handler returns.
 /// @return
 #[lua_fn]
-async fn close(
-    _lua: Lua,
-    this: mlua::UserDataRef<LuaSession>,
-    result: Option<Table>,
-) -> LuaResult<()> {
+async fn close(_lua: Lua, this: UserDataRef<LuaSession>, result: Option<Table>) -> LuaResult<()> {
     if let Some(result) = result {
         let text = result.opt::<String>("llm_output")?.unwrap_or_default();
         let result = if result.opt_bool("is_error") == Some(true) {

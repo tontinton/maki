@@ -11,8 +11,7 @@ use tokio::task::yield_now;
 
 use crate::docs::{FnDoc, ParamDoc};
 use crate::runtime::{
-    SpawnedTask, TaskHandle, enqueue_async_task, enqueue_spawned_task, lock_cell,
-    register_cancel_hook,
+    SpawnedTask, active_task_cancel, enqueue_async_task, enqueue_spawned_task, register_cancel_hook,
 };
 
 const AWAIT_MIN_ARGS: usize = 2;
@@ -41,10 +40,7 @@ struct LuaPermit {
 async fn acquire(lua: Lua, this: mlua::UserDataRef<LuaSemaphore>) -> LuaResult<LuaPermit> {
     let sem = Arc::clone(&this.sem);
     drop(this);
-    let cancel = lua
-        .app_data_ref::<TaskHandle>()
-        .map(|h| lock_cell(&h).cancel.clone())
-        .unwrap_or_else(CancelToken::none);
+    let cancel = active_task_cancel(&lua).map_or_else(CancelToken::none, |(_, cancel)| cancel);
     let guard = cancel
         .race(sem.acquire_owned())
         .await
@@ -300,10 +296,7 @@ async fn sleep(lua: Lua, ms: i64) -> LuaResult<()> {
         yield_now().await;
         return Ok(());
     }
-    let cancel = lua
-        .app_data_ref::<TaskHandle>()
-        .map(|h| lock_cell(&h).cancel.clone())
-        .unwrap_or_else(CancelToken::none);
+    let cancel = active_task_cancel(&lua).map_or_else(CancelToken::none, |(_, cancel)| cancel);
     cancel
         .race(tokio::time::sleep(Duration::from_millis(ms as u64)))
         .await
@@ -534,7 +527,7 @@ mod tests {
     use tokio::task::{LocalSet, spawn_local};
 
     use super::*;
-    use crate::runtime::{CANCELLED_MSG, TaskCell, TaskScope, wake_or_fail};
+    use crate::runtime::{CANCELLED_MSG, TaskCell, TaskHandle, TaskScope, wake_or_fail};
 
     const ERR_TOO_FEW_ARGS: &str = "maki.async.await requires at least 2 arguments: argc, fun, ...";
     const ERR_ARGC_GE_1: &str = "argc must be >= 1";

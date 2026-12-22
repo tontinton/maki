@@ -24,7 +24,7 @@ use tokio::task::{spawn_blocking, yield_now};
 use crate::api::util::convert::{TableExt, json_to_lua, lua_tool_result, required};
 use crate::api::util::pair::Pair;
 use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
-use crate::runtime::{TaskHandle, lock_cell};
+use crate::runtime::active_task_cancel;
 
 const INTERPRETER_RUN: &str = "interpreter.run";
 const BRIDGE_CLOSED: &str = "tool bridge closed (cancelled)";
@@ -159,19 +159,16 @@ async fn interpreter_run(
         return Err(denied_error(Permission::FsRead));
     }
 
-    let mut fns: HashMap<String, Function> = HashMap::new();
-    if let Some(t) = tools_tbl {
-        for pair in t.pairs::<String, Function>() {
-            let (name, f) = pair?;
-            fns.insert(name, f);
-        }
-    }
+    let fns = tools_tbl
+        .map(|t| {
+            t.pairs::<String, Function>()
+                .collect::<LuaResult<HashMap<_, _>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     let names: Vec<String> = fns.keys().cloned().collect();
 
-    let cancel = lua
-        .app_data_ref::<TaskHandle>()
-        .map(|h| lock_cell(&h).cancel.clone())
-        .unwrap_or_else(CancelToken::none);
+    let cancel = active_task_cancel(&lua).map_or_else(CancelToken::none, |(_, cancel)| cancel);
 
     let timeout = Duration::from_secs(timeout_secs);
     let limits = runner::limits(timeout, max_memory_mb * 1024 * 1024);

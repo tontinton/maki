@@ -384,16 +384,14 @@ fn snapshot_table(lua: &Lua, snap: &JobSnapshot, tails: bool) -> LuaResult<Table
     )?;
     row.set("exit_code", snap.exit_code)?;
     if tails {
-        let stdout = lua.create_table()?;
-        for (i, line) in snap.stdout_lines.iter().enumerate() {
-            stdout.set(i + 1, line.as_str())?;
-        }
-        row.set("stdout_lines", stdout)?;
-        let stderr = lua.create_table()?;
-        for (i, line) in snap.stderr_lines.iter().enumerate() {
-            stderr.set(i + 1, line.as_str())?;
-        }
-        row.set("stderr_lines", stderr)?;
+        row.set(
+            "stdout_lines",
+            lua.create_sequence_from(snap.stdout_lines.iter().map(String::as_str))?,
+        )?;
+        row.set(
+            "stderr_lines",
+            lua.create_sequence_from(snap.stderr_lines.iter().map(String::as_str))?,
+        )?;
     }
     Ok(row)
 }
@@ -417,13 +415,10 @@ fn jobstop(
     job_id: u32,
     session: Option<String>,
 ) -> LuaResult<()> {
-    let filter = match session {
-        Some(raw) => Some(
-            raw.parse::<MakiId>()
-                .map_err(|e| mlua::Error::runtime(e.to_string()))?,
-        ),
-        None => None,
-    };
+    let filter = session
+        .map(|raw| raw.parse::<MakiId>())
+        .transpose()
+        .map_err(|e| mlua::Error::runtime(e.to_string()))?;
     let task_id = active_task_id(lua);
     with_jobs(lua, |store| store.kill(job_id, task_id, &plugin, filter));
     Ok(())
@@ -568,7 +563,7 @@ fn executable(_lua: &Lua, name: String) -> LuaResult<i32> {
         .map(|paths| env::split_paths(&paths).any(|dir| dir.join(&name).is_file()))
         .unwrap_or(false)
         || Path::new(&name).is_file();
-    Ok(if found { 1 } else { 0 })
+    Ok(i32::from(found))
 }
 
 /// Read the viewport of the focused chat transcript, like Neovim's
