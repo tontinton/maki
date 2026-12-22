@@ -134,143 +134,50 @@ pub struct ThemeEntry {
     pub toml: &'static str,
 }
 
-pub static BUNDLED_THEMES: &[ThemeEntry] = &[
-    ThemeEntry {
-        name: "ayu_dark",
-        toml: include_str!("themes/ayu_dark.toml"),
-    },
-    ThemeEntry {
-        name: "ayu_light",
-        toml: include_str!("themes/ayu_light.toml"),
-    },
-    ThemeEntry {
-        name: "ayu_mirage",
-        toml: include_str!("themes/ayu_mirage.toml"),
-    },
-    ThemeEntry {
-        name: "carbonfox",
-        toml: include_str!("themes/carbonfox.toml"),
-    },
-    ThemeEntry {
-        name: "catppuccin_frappe",
-        toml: include_str!("themes/catppuccin_frappe.toml"),
-    },
-    ThemeEntry {
-        name: "catppuccin_latte",
-        toml: include_str!("themes/catppuccin_latte.toml"),
-    },
-    ThemeEntry {
-        name: "catppuccin_macchiato",
-        toml: include_str!("themes/catppuccin_macchiato.toml"),
-    },
-    ThemeEntry {
-        name: "catppuccin_mocha",
-        toml: include_str!("themes/catppuccin_mocha.toml"),
-    },
-    ThemeEntry {
-        name: "dark_daltonized",
-        toml: include_str!("themes/dark_daltonized.toml"),
-    },
-    ThemeEntry {
-        name: "dracula",
-        toml: include_str!("themes/dracula.toml"),
-    },
-    ThemeEntry {
-        name: "everforest_dark",
-        toml: include_str!("themes/everforest_dark.toml"),
-    },
-    ThemeEntry {
-        name: "fleet_dark",
-        toml: include_str!("themes/fleet_dark.toml"),
-    },
-    ThemeEntry {
-        name: "github_dark",
-        toml: include_str!("themes/github_dark.toml"),
-    },
-    ThemeEntry {
-        name: "gruvbox",
-        toml: include_str!("themes/gruvbox.toml"),
-    },
-    ThemeEntry {
-        name: "gruvbox_light",
-        toml: include_str!("themes/gruvbox_light.toml"),
-    },
-    ThemeEntry {
-        name: "kanagawa",
-        toml: include_str!("themes/kanagawa.toml"),
-    },
-    ThemeEntry {
-        name: "kanagawa_ink",
-        toml: include_str!("themes/kanagawa_ink.toml"),
-    },
-    ThemeEntry {
-        name: "kanagawa_plum",
-        toml: include_str!("themes/kanagawa_plum.toml"),
-    },
-    ThemeEntry {
-        name: "material_darker",
-        toml: include_str!("themes/material_darker.toml"),
-    },
-    ThemeEntry {
-        name: "monokai_pro",
-        toml: include_str!("themes/monokai_pro.toml"),
-    },
-    ThemeEntry {
-        name: "night_owl",
-        toml: include_str!("themes/night_owl.toml"),
-    },
-    ThemeEntry {
-        name: "nightfox",
-        toml: include_str!("themes/nightfox.toml"),
-    },
-    ThemeEntry {
-        name: "nord",
-        toml: include_str!("themes/nord.toml"),
-    },
-    ThemeEntry {
-        name: "onedark",
-        toml: include_str!("themes/onedark.toml"),
-    },
-    ThemeEntry {
-        name: "rose_pine",
-        toml: include_str!("themes/rose_pine.toml"),
-    },
-    ThemeEntry {
-        name: "rose_pine_dawn",
-        toml: include_str!("themes/rose_pine_dawn.toml"),
-    },
-    ThemeEntry {
-        name: "rose_pine_midnight",
-        toml: include_str!("themes/rose_pine_midnight.toml"),
-    },
-    ThemeEntry {
-        name: "rose_pine_moon",
-        toml: include_str!("themes/rose_pine_moon.toml"),
-    },
-    ThemeEntry {
-        name: "solarized_dark",
-        toml: include_str!("themes/solarized_dark.toml"),
-    },
-    ThemeEntry {
-        name: "solarized_light",
-        toml: include_str!("themes/solarized_light.toml"),
-    },
-    ThemeEntry {
-        name: "system",
-        toml: include_str!("themes/system.toml"),
-    },
-    ThemeEntry {
-        name: "tokyonight",
-        toml: include_str!("themes/tokyonight.toml"),
-    },
-    ThemeEntry {
-        name: "vscode_dark_plus",
-        toml: include_str!("themes/vscode_dark_plus.toml"),
-    },
-    ThemeEntry {
-        name: "zenburn",
-        toml: include_str!("themes/zenburn.toml"),
-    },
+macro_rules! bundled_themes {
+    ($($name:literal),+ $(,)?) => {
+        &[$(ThemeEntry {
+            name: $name,
+            toml: include_str!(concat!("themes/", $name, ".toml")),
+        }),+]
+    };
+}
+
+pub static BUNDLED_THEMES: &[ThemeEntry] = bundled_themes![
+    "ayu_dark",
+    "ayu_light",
+    "ayu_mirage",
+    "carbonfox",
+    "catppuccin_frappe",
+    "catppuccin_latte",
+    "catppuccin_macchiato",
+    "catppuccin_mocha",
+    "dark_daltonized",
+    "dracula",
+    "everforest_dark",
+    "fleet_dark",
+    "github_dark",
+    "gruvbox",
+    "gruvbox_light",
+    "kanagawa",
+    "kanagawa_ink",
+    "kanagawa_plum",
+    "material_darker",
+    "monokai_pro",
+    "night_owl",
+    "nightfox",
+    "nord",
+    "onedark",
+    "rose_pine",
+    "rose_pine_dawn",
+    "rose_pine_midnight",
+    "rose_pine_moon",
+    "solarized_dark",
+    "solarized_light",
+    "system",
+    "tokyonight",
+    "vscode_dark_plus",
+    "zenburn",
 ];
 
 static THEME: LazyLock<ArcSwap<Theme>> = LazyLock::new(|| {
@@ -833,6 +740,16 @@ impl Theme {
 
         let color = |key: &str| -> Color { palette.get(key).copied().unwrap_or(Color::Reset) };
 
+        let unset_or = |key: &str, fallback: Style| match style(key) {
+            s if s == Style::default() => fallback,
+            s => s,
+        };
+        let accented = |base: &str| {
+            style(base)
+                .fg(style("accent").fg.unwrap_or_default())
+                .add_modifier(Modifier::BOLD)
+        };
+
         let bold_style = derived_style(
             "bold",
             &["markup.bold", "variable.parameter"],
@@ -841,10 +758,7 @@ impl Theme {
 
         // The pickers and plugins paint their own carets with `cursor`, so a
         // theme that leaves it unset still gets a visible one.
-        let cursor = match style("cursor") {
-            s if s == Style::default() => Style::new().reversed(),
-            s => s,
-        };
+        let cursor = unset_or("cursor", Style::new().reversed());
 
         Ok(Self {
             name: String::new(),
@@ -922,39 +836,14 @@ impl Theme {
             item_selected: style("item_selected"),
             item: style("item"),
             item_desc: style("item_desc"),
-            item_match: {
-                let s = style("item_match");
-                if s == Style::default() {
-                    style("item")
-                        .fg(style("accent").fg.unwrap_or_default())
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    s
-                }
-            },
-            item_match_selected: {
-                let s = style("item_match_selected");
-                if s == Style::default() {
-                    style("item_selected")
-                        .fg(style("accent").fg.unwrap_or_default())
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    s
-                }
-            },
+            item_match: unset_or("item_match", accented("item")),
+            item_match_selected: unset_or("item_match_selected", accented("item_selected")),
             panel_border: style("panel_border"),
             panel_title: style("panel_title"),
             cursor,
             input_border: style("input_border"),
             accent: style("accent"),
-            active: {
-                let s = style("active");
-                if s == Style::default() {
-                    style("accent")
-                } else {
-                    s
-                }
-            },
+            active: unset_or("active", style("accent")),
             keybind_key: style("keybind_key"),
             keybind_desc: style("keybind_desc"),
             keybind_section: style("keybind_section"),
@@ -978,14 +867,7 @@ impl Theme {
             index_line_nr: derived_style("index_line_nr", &["comment"], Modifier::empty()),
             index_keyword: derived_style("index_keyword", &["keyword"], Modifier::empty()),
             shell_prefix: derived_style("shell_prefix", &["string"], Modifier::BOLD),
-            progress_bar: {
-                let s = style("progress_bar");
-                if s == Style::default() {
-                    style("accent")
-                } else {
-                    s
-                }
-            },
+            progress_bar: unset_or("progress_bar", style("accent")),
             scrollbar_thumb: {
                 // ListPicker paints highlighted rows over the scrollbar track,
                 // so the thumb carries its own bg instead of inheriting row
