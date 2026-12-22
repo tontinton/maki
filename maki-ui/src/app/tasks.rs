@@ -905,18 +905,14 @@ impl TaskWatch {
             if announce {
                 emit(task);
             }
-            let mut seen = seen.unwrap_or_else(|| SeenTask {
+            let mut name = seen.map(|seen| seen.name).unwrap_or_default();
+            task.name.clone_into(&mut name);
+            next.push(SeenTask {
                 id: Arc::clone(task.id),
-                name: String::new(),
+                name,
                 status: task.status,
-                plugin: None,
+                plugin: task.plugin.cloned(),
             });
-            if seen.name != task.name {
-                task.name.clone_into(&mut seen.name);
-            }
-            seen.status = task.status;
-            seen.plugin = task.plugin.cloned();
-            next.push(seen);
         }
         for gone in self.tasks.drain(..).filter(|seen| seen.status.is_live()) {
             emit(TaskState {

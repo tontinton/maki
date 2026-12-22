@@ -384,25 +384,20 @@ impl App {
     /// that cap. `/context model 256000` writes the row for the focused
     /// provider and model, and `/context model default` removes it.
     fn cmd_context(&mut self, args: &str) -> Vec<Action> {
-        let mut parts = args.split_whitespace();
-        let Some(first) = parts.next() else {
-            self.flash(self.context_status());
-            return vec![];
+        let arg = match *args.split_whitespace().collect::<Vec<_>>() {
+            [] => {
+                self.flash(self.context_status());
+                return vec![];
+            }
+            ["model", arg] => return self.cmd_context_model(arg),
+            [arg] if arg != "model" => arg,
+            _ => {
+                self.flash(CONTEXT_USAGE.to_string());
+                return vec![];
+            }
         };
-        let second = parts.next();
-        if parts.next().is_some() {
-            self.flash(CONTEXT_USAGE.to_string());
-            return vec![];
-        }
-        if first == "model" {
-            return self.cmd_context_model(second);
-        }
-        if second.is_some() {
-            self.flash(CONTEXT_USAGE.to_string());
-            return vec![];
-        }
-        let Some(cap) = context_count(first) else {
-            self.flash(format!("context: {CONTEXT_USAGE}, got {first:?}"));
+        let Some(cap) = context_count(arg) else {
+            self.flash(format!("context: {CONTEXT_USAGE}, got {arg:?}"));
             return vec![];
         };
         let catalog = self.state.catalog_context_window();
@@ -417,11 +412,7 @@ impl App {
         vec![Action::ReapplyModel]
     }
 
-    fn cmd_context_model(&mut self, arg: Option<&str>) -> Vec<Action> {
-        let Some(arg) = arg else {
-            self.flash(CONTEXT_USAGE.to_string());
-            return vec![];
-        };
+    fn cmd_context_model(&mut self, arg: &str) -> Vec<Action> {
         let Some(window) = context_count(arg) else {
             self.flash(format!("context: {CONTEXT_USAGE}, got {arg:?}"));
             return vec![];
