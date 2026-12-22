@@ -1420,15 +1420,6 @@ macro_rules! dialects {
                 _ => None,
             }
         }
-
-        /// The name [`by_name`] answers this dialect to, so a declaration can
-        /// serialise the dialect it holds instead of keeping the name twice.
-        /// The macro wrote both from the same literal, so the two cannot
-        /// drift. `None` for a dialect built at runtime out of a model's
-        /// declared levels (see OpenRouter), which no declaration can name.
-        pub fn name_of(dialect: &EffortDialect) -> Option<&'static str> {
-            dialect.name
-        }
     };
 }
 
@@ -2847,7 +2838,7 @@ mod tests {
                 let supported = d.supported.contains(&adaptive);
                 assert!(supported, "{name} adaptive is not a supported level");
             }
-            assert_eq!(dialect::name_of(d), Some(*name));
+            assert_eq!(d.name, Some(*name));
         }
     }
 

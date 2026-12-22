@@ -609,18 +609,14 @@ pub async fn models(
         }
     }
 
-    fetch_all_models(
-        &config.provider.model_policy,
-        |batch| {
-            for model in batch.models {
-                println!("{model}");
-            }
-            if let ProviderStatus::Failed(warning) = batch.status {
-                eprintln!("warning: {warning}");
-            }
-        },
-        None,
-    )
+    fetch_all_models(&config.provider.model_policy, |batch| {
+        for model in batch.models {
+            println!("{model}");
+        }
+        if let ProviderStatus::Failed(warning) = batch.status {
+            eprintln!("warning: {warning}");
+        }
+    })
     .await;
 
     if let Some(e) = refresh_failure {
