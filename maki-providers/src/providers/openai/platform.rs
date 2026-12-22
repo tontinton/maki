@@ -80,6 +80,9 @@ const MILLIS_PER_SECOND: u64 = 1_000;
 const SECONDS_PER_HOUR: u64 = 60 * 60;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 const SECONDS_PER_WEEK: u64 = 7 * SECONDS_PER_DAY;
+const RATE_LIMITED: u16 = 429;
+const RESETS_IN_SECONDS_FIELD: &str = "resets_in_seconds";
+const RESETS_AT_FIELD: &str = "resets_at";
 
 /// `gpt-6.2-sol` is `(6, 2)` and `gpt-6-luna` is `(6, 0)`.
 fn gpt_generation(model_id: &str) -> Option<(u32, u32)> {
@@ -541,7 +544,8 @@ impl Provider for OpenAi {
                         )
                         .await
                     })
-                    .await;
+                    .await
+                    .map_err(with_quoted_reset);
             }
 
             let top_p = self.auth.current().top_p;
@@ -628,6 +632,46 @@ impl Provider for OpenAi {
             model.sources.context_window = FactSource::Default;
         }
     }
+}
+
+/// Codex answers a used-up plan window with a 429 that carries no
+/// `Retry-After`, only `{"error": {"resets_in_seconds": 8726, "resets_at": …}}`
+/// in its body. That reset becomes the error's `quota_reset`, which only the
+/// quota wait reads.
+fn with_quoted_reset(error: AgentError) -> AgentError {
+    match error {
+        AgentError::Api {
+            status: RATE_LIMITED,
+            message,
+            retry_after,
+            quota_reset: None,
+            retry_refused,
+        } => AgentError::Api {
+            quota_reset: quoted_reset(&message, jiff::Timestamp::now()),
+            status: RATE_LIMITED,
+            message,
+            retry_after,
+            retry_refused,
+        },
+        error => error,
+    }
+}
+
+fn quoted_reset(body: &str, now: jiff::Timestamp) -> Option<Duration> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let error = value.get("error")?;
+    if let Some(secs) = error
+        .get(RESETS_IN_SECONDS_FIELD)
+        .and_then(Value::as_u64)
+        .filter(|secs| *secs > 0)
+    {
+        return Some(Duration::from_secs(secs));
+    }
+    let reset = error.get(RESETS_AT_FIELD).and_then(Value::as_i64)?;
+    let wait = reset
+        .checked_sub(now.as_second())
+        .filter(|wait| *wait > 0)?;
+    u64::try_from(wait).ok().map(Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -1136,5 +1180,33 @@ mod tests {
             parse_usage(response).unwrap_err().to_string(),
             EMPTY_USAGE_ERROR
         );
+    }
+
+    const QUOTED_NOW_SECS: i64 = 1_797_000_000;
+    const RESETS_IN_BODY: &str = r#"{"error":{"type":"usage_limit_reached","resets_at":1797793413,"limit_window_minutes":10080,"resets_in_seconds":482452}}"#;
+    const RESETS_AT_ONLY_BODY: &str =
+        r#"{"error":{"type":"usage_limit_reached","resets_at":1797003600}}"#;
+    const PAST_RESET_BODY: &str =
+        r#"{"error":{"type":"usage_limit_reached","resets_at":1796990000}}"#;
+
+    #[test_case(RESETS_IN_BODY, Some(482_452) ; "resets_in_seconds_wins")]
+    #[test_case(RESETS_AT_ONLY_BODY, Some(3_600) ; "resets_at_counts_from_now")]
+    #[test_case(PAST_RESET_BODY, None ; "a_past_reset_quotes_nothing")]
+    #[test_case("rate limited", None ; "a_plain_body_quotes_nothing")]
+    fn codex_quoted_reset_is_read_from_the_body(body: &str, expected_secs: Option<u64>) {
+        let now = jiff::Timestamp::from_second(QUOTED_NOW_SECS).unwrap();
+        assert_eq!(
+            quoted_reset(body, now),
+            expected_secs.map(Duration::from_secs)
+        );
+    }
+
+    #[test_case(429, true ; "a_quota_429_carries_the_reset")]
+    #[test_case(500, false ; "another_status_is_left_alone")]
+    fn codex_quoted_reset_goes_to_quota_reset_only(status: u16, quoted: bool) {
+        let error = with_quoted_reset(AgentError::api(status, RESETS_IN_BODY));
+
+        assert_eq!(error.retry_after(), None);
+        assert_eq!(error.quota_reset().is_some(), quoted);
     }
 }

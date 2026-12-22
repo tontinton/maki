@@ -7,7 +7,7 @@ use maki_storage::sessions::StoredTokenUsage;
 
 use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
-    RESTORE_RUN_ID,
+    RESTORE_RUN_ID, RETRY_NOTICE_DELAY_MS,
 };
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
@@ -210,18 +210,34 @@ impl App {
         } = event
         {
             self.chats[chat_idx].stream_reset();
-            if chat_idx == MAIN_CHAT {
-                self.retry_info = Some(RetryInfo {
-                    attempt,
-                    message,
-                    deadline: Instant::now() + Duration::from_millis(delay_ms),
-                });
+            // A subagent's wait reads exactly as frozen as the main chat's
+            // would, so the banner ignores which chat produced it.
+            self.retry_info = Some(RetryInfo {
+                attempt,
+                message: message.clone(),
+                deadline: Instant::now() + Duration::from_millis(delay_ms),
+                chat: chat_idx,
+            });
+            // A wait long enough to outlive attention has to land in the
+            // transcript, not just the status bar, or a scheduled resume
+            // reads as a hang. Short backoffs stay banner-only.
+            if delay_ms >= RETRY_NOTICE_DELAY_MS {
+                let notice = DisplayMessage::new(DisplayRole::Notice, message);
+                self.chats[chat_idx].push(notice.clone());
+                if chat_idx != MAIN_CHAT {
+                    self.main_chat().push(notice);
+                }
             }
             return;
         }
 
-        // A plugin task streams while the main chat may be mid-retry.
-        if chat_idx == MAIN_CHAT {
+        // Any other event from the chat that set the banner means its wait
+        // is over; other chats' events leave it up.
+        if self
+            .retry_info
+            .as_ref()
+            .is_some_and(|info| info.chat == chat_idx)
+        {
             self.retry_info = None;
         }
 

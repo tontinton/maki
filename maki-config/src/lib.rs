@@ -95,6 +95,10 @@ pub const DEFAULT_MAX_TIMEOUT_RETRIES: u32 = 10;
 /// a spend cap reads, and that one does not clear for the rest of the billing
 /// period.
 pub const DEFAULT_MAX_RETRIES: u32 = 5;
+/// Longest total wait for a subscription quota window to reset when
+/// `wait_for_quota_reset` is on. One day covers 5-hour and daily windows,
+/// and keeps a weekly or monthly cap from parking a headless run for days.
+pub const DEFAULT_QUOTA_WAIT_MAX_SECS: u64 = 24 * 60 * 60;
 
 pub const DEFAULT_MAX_LOG_BYTES_MB: u64 = 200;
 pub const DEFAULT_MAX_LOG_FILES: u32 = 10;
@@ -876,6 +880,8 @@ pub struct ProviderFileConfig {
     pub retry_max_ms: Option<u64>,
     pub max_retries: Option<u32>,
     pub max_timeout_retries: Option<u32>,
+    pub wait_for_quota_reset: Option<bool>,
+    pub quota_wait_max_secs: Option<u64>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -1626,6 +1632,19 @@ pub struct ProviderConfig {
     #[config(key = "max_timeout_retries", ty = "u32", default = DEFAULT_MAX_TIMEOUT_RETRIES,
              desc = "Max retries on stream timeouts")]
     pub max_timeout_retries: u32,
+
+    #[config(
+        key = "wait_for_quota_reset",
+        ty = "bool",
+        default = false,
+        desc = "Wait out a subscription quota window instead of failing the turn on its 429"
+    )]
+    pub wait_for_quota_reset: bool,
+
+    #[config(key = "quota_wait_max_secs", ty = "u64", default = DEFAULT_QUOTA_WAIT_MAX_SECS,
+             min = 1, val = "self.quota_wait_max.as_secs()",
+             desc = "Longest total wait for a quota reset (seconds), only with wait_for_quota_reset")]
+    pub quota_wait_max: Duration,
 }
 
 impl Default for ProviderConfig {
@@ -1642,6 +1661,8 @@ impl Default for ProviderConfig {
             retry_max_ms: DEFAULT_RETRY_MAX_MS,
             max_retries: DEFAULT_MAX_RETRIES,
             max_timeout_retries: DEFAULT_MAX_TIMEOUT_RETRIES,
+            wait_for_quota_reset: false,
+            quota_wait_max: Duration::from_secs(DEFAULT_QUOTA_WAIT_MAX_SECS),
         }
     }
 }
@@ -1671,6 +1692,10 @@ impl ProviderConfig {
             retry_max_ms: f.retry_max_ms.unwrap_or(DEFAULT_RETRY_MAX_MS),
             max_retries: f.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
             max_timeout_retries: f.max_timeout_retries.unwrap_or(DEFAULT_MAX_TIMEOUT_RETRIES),
+            wait_for_quota_reset: f.wait_for_quota_reset.unwrap_or(false),
+            quota_wait_max: Duration::from_secs(
+                f.quota_wait_max_secs.unwrap_or(DEFAULT_QUOTA_WAIT_MAX_SECS),
+            ),
         })
     }
 }

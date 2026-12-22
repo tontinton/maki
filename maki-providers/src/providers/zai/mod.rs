@@ -121,6 +121,13 @@ fn create_with_auth(
 }
 
 const QUOTA_LIMIT_URL: &str = "https://api.z.ai/api/monitor/usage/quota/limit";
+const RESET_AT_MARKER: &str = "reset at ";
+/// What Z.AI quotes a plan reset in: Beijing civil time, with the offset left
+/// out. China has kept a single `+08:00` since 1991.
+const QUOTED_ZONE_OFFSET_SECS: i32 = 8 * 3600;
+/// A quoted moment this far out belongs to another billing period, so the
+/// window it names is not the one that refused the request.
+const QUOTED_RESET_CEILING_SECS: u64 = 45 * 24 * 3600;
 
 /// First GLM that takes thinking parameters at all. A floor instead of a prefix
 /// allowlist, so the next GLM gets thinking without us shipping a release.
@@ -251,6 +258,26 @@ impl Provider for Zai {
                     warn!(status, "insufficient funds, bailing out");
                     Err(AgentError::api(402, message))
                 }
+                Err(AgentError::Api {
+                    status: 429,
+                    message,
+                    retry_after,
+                    retry_refused,
+                    ..
+                }) if message.contains(RESET_AT_MARKER) => {
+                    let quota_reset = quoted_reset_after(&message, jiff::Timestamp::now());
+                    warn!(
+                        wait_secs = quota_reset.map(|wait| wait.as_secs()),
+                        "plan reset quoted in the body, handing it to the retry loop"
+                    );
+                    Err(AgentError::Api {
+                        status: 429,
+                        message,
+                        retry_after,
+                        quota_reset,
+                        retry_refused,
+                    })
+                }
                 result => result,
             }
         })
@@ -279,6 +306,36 @@ impl Provider for Zai {
     fn adjust_model(&self, model: &mut Model) {
         adjust_model(model);
     }
+}
+
+/// The plan reset a refusal quotes in its body, as a wait from `now`. Z.AI's
+/// 1308 code answers a rate limit with `... Your limit will reset at
+/// 2026-12-01 18:34:23`, at which point the key works again and asking sooner
+/// only draws another 429. Returns `None` when the body quotes nothing
+/// parseable, or a moment already past: that one waits the ordinary backoff.
+fn quoted_reset_after(message: &str, now: jiff::Timestamp) -> Option<std::time::Duration> {
+    let reset = parse_reset_at(message)?;
+    let wait = now.until(reset).ok()?.get_seconds();
+    u64::try_from(wait)
+        .ok()
+        .filter(|secs| *secs <= QUOTED_RESET_CEILING_SECS)
+        .map(std::time::Duration::from_secs)
+}
+
+/// The moment a body names after `reset at `, read in the zone it was written
+/// in. A pure conversion, so a fixed date pins it in tests.
+fn parse_reset_at(message: &str) -> Option<jiff::Timestamp> {
+    let after = message.split_once(RESET_AT_MARKER)?.1;
+    let quoted: String = after
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | ' ' | 'T'))
+        .collect();
+    let civil: jiff::civil::DateTime = quoted.trim_end_matches('T').parse().ok()?;
+    let offset = jiff::tz::Offset::from_seconds(QUOTED_ZONE_OFFSET_SECS).ok()?;
+    format!("{}+{:02}:00", civil, offset.seconds() / 3600)
+        .parse::<jiff::Timestamp>()
+        .ok()
 }
 
 /// `glm-5.3-flash` -> `(5, 3)`, `glm-5-code` -> `(5, 0)`, `glm-5.4v` ->
@@ -316,6 +373,33 @@ mod tests {
         {"type":"TOKENS_LIMIT","unit":6,"percentage":4,"nextResetTime":1778262784969},
         {"type":"TIME_LIMIT","unit":5,"percentage":0,"nextResetTime":1780336384978}
     ],"level":"lite"}}"#;
+
+    const QUOTED_RESET_BODY: &str = r#"{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-12-05 03:59:30"}}"#;
+    const NO_RESET_BODY: &str = r#"{"error":{"code":"1308","message":"Insufficient balance"}}"#;
+    const BAD_RESET_BODY: &str =
+        r#"{"error":{"code":"1308","message":"Your limit will reset at soon"}}"#;
+    const STALE_RESET_BODY: &str =
+        r#"{"error":{"code":"1308","message":"Your limit will reset at 2001-12-01 03:22:00"}}"#;
+
+    /// The conversion itself is what has to be right, whatever the host has:
+    /// 03:59:30 in Beijing is the evening before in UTC, not midday. Reading
+    /// the quote as UTC once parked a run eight hours inside the window that
+    /// just refused it.
+    #[test]
+    fn a_quoted_reset_converts_through_the_provider_offset() {
+        let reset = parse_reset_at(QUOTED_RESET_BODY).expect("the body names a moment");
+        assert_eq!(
+            reset.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "2026-12-04T19:59:30Z"
+        );
+    }
+
+    #[test_case(NO_RESET_BODY ; "a_body_without_a_moment_says_nothing")]
+    #[test_case(BAD_RESET_BODY ; "a_moment_that_does_not_parse_says_nothing")]
+    #[test_case(STALE_RESET_BODY ; "a_moment_long_past_is_not_this_window")]
+    fn a_refusal_without_a_future_reset_waits_no_reset(body: &str) {
+        assert!(quoted_reset_after(body, jiff::Timestamp::now()).is_none());
+    }
 
     const LONG_CONTEXT: u32 = 1_000_000;
     const GLM_5_CONTEXT: u32 = 200_000;

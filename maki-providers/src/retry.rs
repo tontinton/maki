@@ -1,10 +1,17 @@
 use std::time::Duration;
 
 use maki_config::{
-    DEFAULT_MAX_RETRIES, DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS,
-    ProviderConfig,
+    DEFAULT_MAX_RETRIES, DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_QUOTA_WAIT_MAX_SECS,
+    DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS, ProviderConfig,
 };
+use tokio::time::Instant;
 use tracing::warn;
+
+/// Replays of the request after waking from a quota wait, before usage is
+/// read again. Usage can still call a window shut for a moment after it
+/// reopened, so the request is what proves it; the bound is what stops a
+/// still-shut window from being retried in a tight loop.
+const QUOTA_REPLAY_LIMIT: u32 = 3;
 
 /// Ceiling for a server sent `Retry-After`. Generous, because the whole point
 /// of obeying the header is to sit out a window only the server knows the
@@ -97,6 +104,12 @@ pub struct RetryPolicy {
     /// Waits out a 5xx, or a 429 that named its wait, for as long as it
     /// takes. Without it neither is retried at all.
     pub patient: bool,
+    /// Wait out a subscription quota window instead of failing on its 429.
+    /// Off by default: parking a headless turn for hours has to be asked for.
+    pub wait_for_quota_reset: bool,
+    /// Longest total quota wait. A reset further out than this fails the turn
+    /// at once, which is what stops a monthly cap from holding a run.
+    pub quota_wait_max: Duration,
 }
 
 impl RetryPolicy {
@@ -108,6 +121,7 @@ impl RetryPolicy {
             max_retries: 0,
             max_timeout_retries: 0,
             patient: false,
+            wait_for_quota_reset: false,
             ..self
         }
     }
@@ -121,6 +135,8 @@ impl Default for RetryPolicy {
             max_retries: DEFAULT_MAX_RETRIES,
             max_timeout_retries: DEFAULT_MAX_TIMEOUT_RETRIES,
             patient: true,
+            wait_for_quota_reset: false,
+            quota_wait_max: Duration::from_secs(DEFAULT_QUOTA_WAIT_MAX_SECS),
         }
     }
 }
@@ -133,6 +149,8 @@ impl From<&ProviderConfig> for RetryPolicy {
             max_retries: config.max_retries,
             max_timeout_retries: config.max_timeout_retries,
             patient: true,
+            wait_for_quota_reset: config.wait_for_quota_reset,
+            quota_wait_max: config.quota_wait_max,
         }
     }
 }
@@ -141,6 +159,13 @@ impl From<&ProviderConfig> for RetryPolicy {
 pub struct RetryState {
     policy: RetryPolicy,
     spent: [u32; BUDGETS],
+    /// When the quota waits started, taken from the first one. The total
+    /// wait is what the user opted into, so it is not reset by a fresh 429
+    /// after waking on a stale reset. Read on tokio's clock, the one the
+    /// waits sleep on.
+    quota_wait_started: Option<Instant>,
+    /// Replays left since the last booked quota wait, none before the first.
+    quota_replays_left: u32,
     /// Keys left to try, which is not a budget: a fresh key cures a different
     /// problem than waiting does, so a rotation costs no time and no retry.
     ///
@@ -159,6 +184,8 @@ impl RetryState {
         Self {
             policy,
             spent: [0; BUDGETS],
+            quota_wait_started: None,
+            quota_replays_left: 0,
             rotations_left: u32::try_from(key_count)
                 .unwrap_or(u32::MAX)
                 .saturating_sub(1),
@@ -214,6 +241,34 @@ impl RetryState {
         Some(after.clamp(self.policy.base_delay.min(RETRY_AFTER_CAP), RETRY_AFTER_CAP))
     }
 
+    /// Books the wait until `reset_in` from now, or `None` when waiting
+    /// is off or the reset lies beyond the total wait the user allowed.
+    /// The reset is booked whole, in one wait, and the refusals that follow
+    /// it get [`QUOTA_REPLAY_LIMIT`] short replays before the next one.
+    pub fn quota_delay(&mut self, reset_in: Duration) -> Option<Duration> {
+        if !self.policy.wait_for_quota_reset || reset_in.is_zero() {
+            return None;
+        }
+        let started = *self.quota_wait_started.get_or_insert_with(Instant::now);
+        let remaining = self.policy.quota_wait_max.checked_sub(started.elapsed())?;
+        if reset_in > remaining {
+            return None;
+        }
+        self.quota_replays_left = QUOTA_REPLAY_LIMIT;
+        Some(reset_in)
+    }
+
+    /// Books a replay of a quota refusal after a wait, at the ordinary short
+    /// backoff, or `None` before any wait and once the replays are spent. It
+    /// costs no retry budget: the wait it follows was already paid for.
+    pub fn quota_replay(&mut self) -> Option<Duration> {
+        if self.quota_replays_left == 0 {
+            return None;
+        }
+        self.quota_replays_left -= 1;
+        Some(self.backoff(QUOTA_REPLAY_LIMIT - self.quota_replays_left))
+    }
+
     /// Half the backoff, plus jitter on top, so a fleet of clients knocked back
     /// by the same 429 does not all come back at the same moment.
     fn backoff(&self, attempt: u32) -> Duration {
@@ -250,7 +305,7 @@ mod tests {
                 max_delay: MAX,
                 max_retries,
                 max_timeout_retries,
-                patient: true,
+                ..RetryPolicy::default()
             },
             ONE_KEY,
         )
@@ -331,6 +386,98 @@ mod tests {
         );
     }
 
+    /// The policy a state with quota waiting on is built from, so a test
+    /// never has to restate the whole struct to flip one switch.
+    fn quota_state(max: Duration) -> RetryState {
+        RetryState::new(
+            RetryPolicy {
+                wait_for_quota_reset: true,
+                quota_wait_max: max,
+                ..RetryPolicy::default()
+            },
+            ONE_KEY,
+        )
+    }
+
+    // The total bounds the wait, and the wait is the reset the provider
+    // announced, whole.
+    #[test_case(Duration::from_secs(300), Duration::from_secs(3_600), Some(Duration::from_secs(300)) ; "a_reset_inside_the_total_is_waited_out")]
+    #[test_case(Duration::from_secs(7_200), Duration::from_secs(86_400), Some(Duration::from_secs(7_200)) ; "a_long_reset_is_waited_out_whole")]
+    #[test_case(Duration::from_secs(90_000), Duration::from_secs(3_600), None ; "a_reset_beyond_the_total_fails_fast")]
+    #[test_case(Duration::ZERO, Duration::from_secs(3_600), None ; "a_reset_already_past_waits_nothing")]
+    fn a_quota_wait_is_bounded_by_the_total_the_user_allowed(
+        wait: Duration,
+        total: Duration,
+        expected: Option<Duration>,
+    ) {
+        assert_eq!(quota_state(total).quota_delay(wait), expected);
+    }
+
+    /// A second wait is the fresh reset in full too, not what is left of
+    /// the first.
+    #[test]
+    fn a_second_quota_wait_books_the_fresh_reset_whole() {
+        let mut state = quota_state(Duration::from_secs(86_400));
+        assert_eq!(
+            state.quota_delay(Duration::from_secs(7_200)),
+            Some(Duration::from_secs(7_200))
+        );
+        assert_eq!(
+            state.quota_delay(Duration::from_secs(3_600)),
+            Some(Duration::from_secs(3_600))
+        );
+    }
+
+    #[test]
+    fn quota_waiting_is_off_unless_asked_for() {
+        let mut state = RetryState::new(RetryPolicy::default(), ONE_KEY);
+        assert_eq!(state.quota_delay(Duration::from_secs(300)), None);
+    }
+
+    /// Neither a quota wait nor the replays after it spend the unhinted
+    /// rate-limit budget: waking on a stale reset and being refused again is
+    /// the same wait, not a new one.
+    #[test]
+    fn quota_waits_and_replays_leave_the_rate_limit_budget_alone() {
+        let mut state = RetryState::new(
+            RetryPolicy {
+                base_delay: BASE,
+                max_delay: MAX,
+                wait_for_quota_reset: true,
+                quota_wait_max: Duration::from_secs(3_600),
+                max_retries: 2,
+                ..RetryPolicy::default()
+            },
+            ONE_KEY,
+        );
+        assert!(state.quota_delay(Duration::from_secs(300)).is_some());
+        assert!(state.quota_replay().is_some());
+        assert_eq!(spend(&mut state, RetryKind::RateLimit), 2);
+    }
+
+    /// Replays come only after a booked wait, at the ordinary short backoff,
+    /// and a fixed number of them before usage is read again.
+    #[test]
+    fn quota_replays_follow_a_wait_and_are_bounded() {
+        let mut state = RetryState::new(
+            RetryPolicy {
+                base_delay: BASE,
+                max_delay: MAX,
+                wait_for_quota_reset: true,
+                quota_wait_max: Duration::from_secs(3_600),
+                ..RetryPolicy::default()
+            },
+            ONE_KEY,
+        );
+        assert_eq!(state.quota_replay(), None, "no wait, no replay");
+        assert!(state.quota_delay(Duration::from_secs(300)).is_some());
+        for _ in 0..QUOTA_REPLAY_LIMIT {
+            let delay = state.quota_replay().expect("a replay after the wait");
+            assert!(delay <= MAX, "a short backoff, not a wait: {delay:?}");
+        }
+        assert_eq!(state.quota_replay(), None, "the replays are spent");
+    }
+
     /// Walks the pool until `book_rotation` says stop, which must be once every
     /// key has been tried: the one the request started on, plus one per step.
     fn walk(state: &mut RetryState) -> u32 {
@@ -373,7 +520,7 @@ mod tests {
                 max_delay: MAX,
                 max_retries: RETRIES,
                 max_timeout_retries: RETRIES,
-                patient: true,
+                ..RetryPolicy::default()
             },
             KEYS,
         );

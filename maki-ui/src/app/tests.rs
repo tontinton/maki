@@ -4450,6 +4450,7 @@ fn status_bar_motion_reaches_app_cadence(
             attempt: 1,
             message: RETRY_MESSAGE.into(),
             deadline: Instant::now() + RETRY_DELAY,
+            chat: 0,
         });
     }
     app.cadence()
@@ -5947,7 +5948,49 @@ fn retry_clears_subagent_in_progress_tools() {
         Some("research"),
     ));
     assert_eq!(app.chats[1].in_progress_count(), 0);
-    assert!(app.retry_info.is_none());
+    assert!(
+        app.retry_info.is_some(),
+        "a subagent's wait reads as frozen as the main chat's, so it banners too"
+    );
+}
+
+/// The banner belongs to the chat that set it: that chat's next event means
+/// the wait is over, while another chat's activity must not end it.
+#[test]
+fn the_retry_banner_ends_with_its_own_chat_next_event() {
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(subagent_msg(
+        AgentEvent::Retry {
+            attempt: 1,
+            message: "overloaded".into(),
+            delay_ms: 1000,
+        },
+        TASK_ID,
+        Some("research"),
+    ));
+    assert!(app.retry_info.is_some());
+
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: "main chat work".into(),
+    }));
+    assert!(
+        app.retry_info.is_some(),
+        "another chat must not end the wait"
+    );
+
+    app.update(subagent_msg(
+        AgentEvent::TextDelta {
+            text: "resumed".into(),
+        },
+        TASK_ID,
+        Some("research"),
+    ));
+    assert!(
+        app.retry_info.is_none(),
+        "its own chat's next event ends it"
+    );
 }
 
 fn auth_retry_enter(app: &mut App) -> Vec<Action> {
