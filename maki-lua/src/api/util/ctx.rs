@@ -1,5 +1,5 @@
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -634,7 +634,7 @@ impl UserData for LuaCtx {
                 let files = Arc::clone(&agent.instruction_files);
                 let blocks = spawn_blocking(move || {
                     let cwd = std::env::current_dir().unwrap_or_default();
-                    let abs = resolve_abs_with_cwd(dir_path, &cwd);
+                    let abs = cwd.join(dir_path);
                     maki_agent::find_subdirectory_instructions(&abs, &cwd, &loaded, &files)
                 })
                 .await
@@ -670,17 +670,10 @@ impl UserData for LuaCtx {
     }
 }
 
-fn resolve_abs_with_cwd(path: String, cwd: &Path) -> PathBuf {
-    if Path::new(&path).is_absolute() {
-        path.into()
-    } else {
-        cwd.join(&path)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use tokio::sync::mpsc::unbounded_channel;
 
     use maki_agent::tools::test_support::stub_ctx_with;
