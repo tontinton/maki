@@ -383,7 +383,7 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                         }
                     }));
                 }
-                ContentBlock::Image { source } => {
+                ContentBlock::Image { source, .. } => {
                     let part = json!({
                         "inlineData": {
                             "mimeType": source.media_type.mime(),
@@ -655,7 +655,9 @@ mod tests {
     use super::*;
     use crate::error::ErrorProjection;
     use crate::model::{FactSources, ModelPricing, ModelTier};
-    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
+    use crate::providers::wire_fixture::{
+        LINK_ON_THE_WIRE, SYSTEM, TOOL_USE_ID, image_result, tool_load_turn, tools,
+    };
     use crate::test_support::sse_body;
     use std::sync::Arc;
     use test_case::test_case;
@@ -1006,12 +1008,10 @@ mod tests {
             role: Role::User,
             content: vec![
                 ContentBlock::tool_result("call_1", "[image: pic.png 1KB]", false),
-                ContentBlock::Image {
-                    source: crate::ImageSource::new(
-                        crate::ImageMediaType::Png,
-                        std::sync::Arc::from("aGVsbG8="),
-                    ),
-                },
+                ContentBlock::image(crate::ImageSource::new(
+                    crate::ImageMediaType::Png,
+                    std::sync::Arc::from("aGVsbG8="),
+                )),
             ],
             ..Default::default()
         }];
@@ -1024,6 +1024,15 @@ mod tests {
     }
 
     #[test]
+    fn the_call_of_an_image_never_reaches_the_wire() {
+        assert_eq!(
+            convert_messages(&image_result(Some(TOOL_USE_ID))),
+            convert_messages(&image_result(None)),
+            "{LINK_ON_THE_WIRE}"
+        );
+    }
+
+    #[test]
     fn convert_messages_chat_pasted_image_stays_in_same_turn() {
         // Split the turn and the question drifts apart from its picture.
         let messages = vec![Message {
@@ -1032,12 +1041,10 @@ mod tests {
                 ContentBlock::Text {
                     text: "what is this?".into(),
                 },
-                ContentBlock::Image {
-                    source: crate::ImageSource::new(
-                        crate::ImageMediaType::Webp,
-                        std::sync::Arc::from("aGVsbG8="),
-                    ),
-                },
+                ContentBlock::image(crate::ImageSource::new(
+                    crate::ImageMediaType::Webp,
+                    std::sync::Arc::from("aGVsbG8="),
+                )),
             ],
             ..Default::default()
         }];

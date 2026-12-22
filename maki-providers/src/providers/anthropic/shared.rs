@@ -14,8 +14,8 @@ use crate::providers::copilot::copilot_usd;
 use crate::providers::parse_tool_input;
 use crate::types::{is_deferred_tool, rejects_sampling};
 use crate::{
-    AgentError, ContentBlock, EMPTY_RESPONSE_MARKER, InputTransformation, Message, ProviderEvent,
-    Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    AgentError, ContentBlock, EMPTY_RESPONSE_MARKER, ImageSource, InputTransformation, Message,
+    ProviderEvent, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 
 pub(super) const BETA_TOOL_EXAMPLES_BEDROCK: &str = "tool-examples-2025-10-29";
@@ -38,6 +38,7 @@ pub(crate) const LONG_CONTEXT_WINDOW: u32 = 1_000_000;
 
 pub(crate) const DISPLACED_ERROR_PREFIX: &str = "Tool call failed: ";
 const THINKING_TYPE: &str = "thinking";
+const IMAGE_TYPE: &str = "image";
 
 pub(crate) fn strip_long_context(model_id: &str) -> &str {
     model_id
@@ -197,9 +198,10 @@ pub(crate) struct WireContentBlock<'a> {
     pub cache_control: Option<CacheControl>,
 }
 
-/// Two blocks hold fields the API does not know. A tool result that loaded
-/// tools turns its loads into `tool_reference` parts, and thinking goes out
-/// without its `progress_update` flag.
+/// Three blocks hold fields the API does not know. A tool result that loaded
+/// tools turns its loads into `tool_reference` parts, thinking goes out
+/// without its `progress_update` flag, and an image without the call it came
+/// from.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum WireBlock<'a> {
@@ -209,6 +211,10 @@ pub(crate) enum WireBlock<'a> {
         thinking: &'a str,
         signature: Option<&'a str>,
     },
+    Image {
+        r#type: &'static str,
+        source: &'a ImageSource,
+    },
     Rebuilt(Value),
 }
 
@@ -217,7 +223,7 @@ impl WireBlock<'_> {
         match self {
             Self::Verbatim(block) => block.is_thinking(),
             Self::Thinking { .. } => true,
-            Self::Rebuilt(_) => false,
+            Self::Image { .. } | Self::Rebuilt(_) => false,
         }
     }
 }
@@ -258,6 +264,13 @@ fn wire_block<'a>(
             r#type: THINKING_TYPE,
             thinking,
             signature: signature.as_deref(),
+        };
+        return (wire, None);
+    }
+    if let ContentBlock::Image { source, .. } = block {
+        let wire = WireBlock::Image {
+            r#type: IMAGE_TYPE,
+            source,
         };
         return (wire, None);
     }
@@ -658,7 +671,10 @@ mod tests {
         long_context_window, strip_long_context,
     };
     use crate::model::{FactSources, Model, ModelFamily, ModelPricing, ModelTier};
-    use crate::providers::wire_fixture::{LOADED_TOOL, SYSTEM, deferred, tool_load_turn, tools};
+    use crate::providers::wire_fixture::{
+        LINK_ON_THE_WIRE, LOADED_TOOL, SYSTEM, TOOL_USE_ID, deferred, image_result, tool_load_turn,
+        tools,
+    };
     use crate::{Message, ThinkingConfig};
 
     const OBSERVATION_BODY: &str = "Background task find auth finished:\n\nok";
@@ -766,6 +782,15 @@ mod tests {
         assert_eq!(
             encode(&[labelled], &json!([])),
             encode(&[plain], &json!([]))
+        );
+    }
+
+    #[test]
+    fn the_call_of_an_image_never_reaches_the_wire() {
+        assert_eq!(
+            encode(&image_result(Some(TOOL_USE_ID)), &json!([])),
+            encode(&image_result(None), &json!([])),
+            "{LINK_ON_THE_WIRE}"
         );
     }
 

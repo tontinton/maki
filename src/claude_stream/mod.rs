@@ -611,8 +611,9 @@ impl ClaudeStream {
                 }
             }
             Role::User if message.content.iter().any(is_tool_result) => {
+                let content = returned(message);
                 self.out.push(Output::User {
-                    content: serde_json::to_value(&message.content).unwrap_or_default(),
+                    content: serde_json::to_value(&content).unwrap_or_default(),
                     parent,
                 });
             }
@@ -753,6 +754,18 @@ fn said(message: &Message, tool_name: fn(&str) -> &str) -> Vec<ContentBlock> {
         .collect()
 }
 
+/// What the tools returned. Claude Code's image blocks do not name a call.
+fn returned(message: &Message) -> Vec<ContentBlock> {
+    message
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Image { source, .. } => ContentBlock::image(source.clone()),
+            _ => block.clone(),
+        })
+        .collect()
+}
+
 /// The shape history gives it, so a model that answers with the marker's
 /// text in a turn of its own still says it.
 fn is_empty_marker(message: &Message) -> bool {
@@ -794,6 +807,7 @@ mod tests {
         CompactionStage, EndReason, FailureKind, RejectCode, RunId, Seq, SubagentEnd,
         SubagentStatus,
     };
+    use maki_providers::{ImageMediaType, ImageSource};
     use test_case::test_case;
 
     use super::*;
@@ -819,6 +833,8 @@ mod tests {
     const TURNS: u32 = 2;
     const INPUT: u64 = 120;
     const COMPACTION_INPUT: u64 = 40;
+    const IMAGE_DATA: &str = "aGVsbG8=";
+    const LINK_ON_THE_WIRE: &str = "Claude Code's image blocks do not name a call";
     const MESSAGE_START: &str = "message_start";
     const MESSAGE_STOP: &str = "message_stop";
     const ONLY_THE_NOTICE: &str = "a plugin's compaction may only show its failure, as a notice";
@@ -1118,6 +1134,7 @@ mod tests {
         let end = SubagentEnd {
             status: SubagentStatus::Done,
             summary: None,
+            ended_at: None,
         };
         let said = turn(ANSWER).into_iter().map(|event| Sequenced {
             origin: Some(origin.clone()),
@@ -1224,6 +1241,29 @@ mod tests {
             [MESSAGE_START, MESSAGE_STOP, MESSAGE_START, MESSAGE_STOP]
         );
         assert_eq!(assistant_texts(&outputs), [ANSWER]);
+    }
+
+    #[test]
+    fn a_tools_image_goes_out_without_its_call() {
+        let committed = |tool_use_id: Option<&str>| {
+            let image = ContentBlock::Image {
+                source: ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()),
+                tool_use_id: tool_use_id.map(str::to_owned),
+            };
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(TOOL_CALL, ANSWER, false), image],
+                ..Message::default()
+            }
+        };
+
+        let outputs = encode([commit(committed(Some(TOOL_CALL)))]);
+
+        let [Output::User { content, .. }] = &outputs[..] else {
+            panic!("a tool result is one user message");
+        };
+        let unlinked = serde_json::to_value(committed(None).content).unwrap();
+        assert_eq!(*content, unlinked, "{LINK_ON_THE_WIRE}");
     }
 
     /// The SDK names the turn's tool calls as Claude Code names its tools.

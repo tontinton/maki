@@ -112,7 +112,7 @@ pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Val
                                 "content": [{"type": "input_text", "text": text}]
                             }));
                         }
-                        ContentBlock::Image { source } => {
+                        ContentBlock::Image { source, .. } => {
                             input.push(json!({
                                 "type": "message",
                                 "role": "user",
@@ -585,7 +585,9 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
-    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
+    use crate::providers::wire_fixture::{
+        LINK_ON_THE_WIRE, SYSTEM, TOOL_USE_ID, image_result, tool_load_turn, tools,
+    };
     use crate::test_support::{sse_body, sse_event};
 
     const OVERLOAD_MESSAGE: &str = "Our servers are currently overloaded. Please try again later.";
@@ -944,6 +946,15 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         ];
         let input = convert_input(&with_id, true);
         assert_eq!(input[1]["id"], "rs_1");
+    }
+
+    #[test]
+    fn the_call_of_an_image_never_reaches_the_wire() {
+        assert_eq!(
+            convert_input(&image_result(Some(TOOL_USE_ID)), true),
+            convert_input(&image_result(None), true),
+            "{LINK_ON_THE_WIRE}"
+        );
     }
 
     #[test]

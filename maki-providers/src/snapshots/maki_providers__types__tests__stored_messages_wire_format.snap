@@ -87,6 +87,15 @@ expression: stored
         ],
         "tool_use_id": "toolu_signed",
         "type": "tool_result"
+      },
+      {
+        "source": {
+          "data": "aW50ZXJuZWQtcGF5bG9hZA==",
+          "media_type": "image/png",
+          "type": "base64"
+        },
+        "tool_use_id": "toolu_moved",
+        "type": "image"
       }
     ],
     "receipts": [

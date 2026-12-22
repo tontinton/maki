@@ -1057,7 +1057,7 @@ fn user_content(message: &Message) -> Vec<ContentBlock> {
         .user_text()
         .map(|text| ContentBlock::from(text.to_owned()));
     let images = message.content.iter().filter_map(|block| match block {
-        MsgBlock::Image { source } => Some(ContentBlock::Image(ImageContent::new(
+        MsgBlock::Image { source, .. } => Some(ContentBlock::Image(ImageContent::new(
             source.data.to_string(),
             mime_type(&source.media_type),
         ))),
@@ -1730,9 +1730,13 @@ mod tests {
 
     fn user_with_image(id: &str) -> CommittedMessage {
         let mut committed = user(id, TEXT);
-        committed.message.content.push(MsgBlock::Image {
-            source: ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA)),
-        });
+        committed
+            .message
+            .content
+            .push(MsgBlock::image(ImageSource::new(
+                ImageMediaType::Png,
+                Arc::from(IMAGE_DATA),
+            )));
         committed
     }
 
@@ -1832,6 +1836,7 @@ mod tests {
             text: text.into(),
             content: None,
             instructions,
+            images: Vec::new(),
         }
     }
 
@@ -2139,6 +2144,7 @@ mod tests {
             subagent(Some(SubagentEnd {
                 status: SubagentStatus::Done,
                 summary: Some(REPLY.into()),
+                ended_at: Some(ENDED_AT),
             })),
             compaction_started(),
             compaction_done(),
@@ -2877,6 +2883,7 @@ mod tests {
         let end = SubagentEnd {
             status: SubagentStatus::Error,
             summary: Some(REPLY.into()),
+            ended_at: None,
         };
 
         let updates = wired.event(subagent(Some(end)));
@@ -2910,6 +2917,7 @@ mod tests {
         let end = SubagentEnd {
             status: SubagentStatus::Done,
             summary: None,
+            ended_at: None,
         };
         let ended = announced(wired.event(subagent(Some(end))));
 

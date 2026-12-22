@@ -59,7 +59,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use maki_providers::{ImageSource, Message};
+    use maki_providers::{ContentBlock, ImageSource, Message};
     use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
@@ -70,6 +70,9 @@ mod tests {
     use crate::open_enum::{TAG, UNKNOWN, tag};
 
     const FUTURE_TAG: &str = "_sh.maki/from_a_newer_host";
+    const FUTURE_FIELD: &str = "from_a_newer_host";
+    /// Where [`committed_image`] holds its image.
+    const IMAGE_BLOCK: &str = "/message/content/1";
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const CHILD: &str = "3n1JkqdKt4wRBXkNUyC5Ew";
     const SUBSCRIPTION: &str = "s-1";
@@ -195,6 +198,23 @@ mod tests {
         CommittedMessage {
             id: message(),
             message: Message::user(TEXT.into()),
+        }
+    }
+
+    /// The results of a call that returned an image, which names the call.
+    fn committed_image() -> CommittedMessage {
+        CommittedMessage {
+            id: message(),
+            message: Message {
+                content: vec![
+                    ContentBlock::tool_result(CALL, TEXT, false),
+                    ContentBlock::Image {
+                        source: image().try_into().unwrap(),
+                        tool_use_id: Some(CALL.into()),
+                    },
+                ],
+                ..Message::default()
+            },
         }
     }
 
@@ -425,6 +445,7 @@ mod tests {
                 summary: TEXT.into(),
             }),
             instructions: vec![instruction_file()],
+            images: vec![image()],
         }
     }
 
@@ -570,6 +591,7 @@ mod tests {
         SubagentEnd {
             status: SubagentStatus::Done,
             summary: Some(TEXT.into()),
+            ended_at: Some(1_700_000_060_000),
         }
     }
 
@@ -1123,7 +1145,7 @@ mod tests {
             Cursor => [cursor()],
             Sequenced => [sequenced(), Sequenced { origin: None, by: None, ..sequenced() }],
             Origin => [origin()],
-            CommittedMessage => [committed()],
+            CommittedMessage => [committed_image()],
             ToolCall => [
                 tool_call(),
                 ToolCall {
@@ -1142,7 +1164,7 @@ mod tests {
             ],
             ToolOutput => [
                 tool_output(),
-                ToolOutput { content: None, instructions: Vec::new(), ..tool_output() },
+                ToolOutput { content: None, instructions: Vec::new(), images: Vec::new(), ..tool_output() },
             ],
             InstructionFile => [instruction_file()],
             GrepFile => [grep_file()],
@@ -1164,7 +1186,7 @@ mod tests {
             ],
             McpServer => [mcp_server()],
             SubagentOptions => [subagent_options()],
-            SubagentEnd => [subagent_end(), SubagentEnd { summary: None, ..subagent_end() }],
+            SubagentEnd => [subagent_end(), SubagentEnd { summary: None, ended_at: None, ..subagent_end() }],
             Failure => [failure()],
             LoginProvider => [login_provider()],
             LoginRequest => [
@@ -1246,9 +1268,28 @@ mod tests {
     }
 
     #[test_case(|| reads_without(&tool_call(), &["header", "duration_ms", "moved_at", "ended_at"]) ; "tool_call")]
-    #[test_case(|| reads_without(&tool_output(), &["instructions"]) ; "tool_output")]
+    #[test_case(|| reads_without(&tool_output(), &["instructions", "images"]) ; "tool_output")]
     #[test_case(|| reads_without(&subagent(), &["plugin"]) ; "subagent")]
+    #[test_case(|| reads_without(&subagent_end(), &["ended_at"]) ; "subagent_end")]
     fn an_older_host_leaves_added_fields_out(check: fn()) {
+        check();
+    }
+
+    /// What a build without the fields added since makes of them: it reads
+    /// past a field it does not know, at `at` in the value, and keeps the rest.
+    fn reads_past_a_newer_field<T: Serialize + DeserializeOwned + PartialEq + Debug>(
+        value: &T,
+        at: &str,
+    ) {
+        let mut raw = serde_json::to_value(value).unwrap();
+        raw.pointer_mut(at).unwrap()[FUTURE_FIELD] = json!(TEXT);
+        assert_eq!(serde_json::from_value::<T>(raw).unwrap(), *value);
+    }
+
+    #[test_case(|| reads_past_a_newer_field(&tool_output(), "") ; "tool_output")]
+    #[test_case(|| reads_past_a_newer_field(&subagent_end(), "") ; "subagent_end")]
+    #[test_case(|| reads_past_a_newer_field(&committed_image(), IMAGE_BLOCK) ; "image_block")]
+    fn an_older_client_ignores_added_fields(check: fn()) {
         check();
     }
 

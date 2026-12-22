@@ -76,17 +76,16 @@ pub struct Child<'a> {
 /// after a stop or cancel is how the stop reached it, so it reads as
 /// cancelled. A close with no report, or with no end written down, reads as
 /// done.
-fn subagent_end(control: &SessionControl) -> SubagentEnd {
+fn subagent_end(control: &SessionControl) -> (SubagentStatus, Option<String>) {
     let ended = control.ended().unwrap_or(ControlEnd::Closed);
     let stopped = matches!(ended, ControlEnd::Stopped(_) | ControlEnd::Cancelled);
-    let (status, summary) = match control.result() {
+    match control.result() {
         Some(Ok(answer)) => (SubagentStatus::Done, Some(answer)),
         Some(Err(why)) if stopped => (SubagentStatus::Cancelled, Some(why)),
         Some(Err(why)) => (SubagentStatus::Error, Some(why)),
         None if ended == ControlEnd::Closed => (SubagentStatus::Done, None),
         None => (SubagentStatus::Cancelled, Some(ended.to_string())),
-    };
-    SubagentEnd { status, summary }
+    }
 }
 
 /// A projected event and the subagent session it belongs to. The host's log
@@ -136,6 +135,16 @@ impl Stream {
     fn drop_in_flight(&mut self) {
         self.message = None;
         self.calls.retain(|_, call| !is_open(&call.told));
+    }
+
+    /// The view may drop any ended call on a `HistoryReset`, part bodies
+    /// included. A late report then brings the call back, so what was sent of
+    /// its parts no longer counts and the next patch is a `Replace`.
+    fn reset(&mut self) {
+        self.message = None;
+        for call in &mut self.ended {
+            call.parts.clear();
+        }
     }
 
     fn call(&mut self, id: &str) -> Option<&mut Call> {
@@ -289,7 +298,13 @@ impl Call {
     /// its output, the only thing the model ever got for it.
     fn end_moved(&mut self, MovedEnd { end, done, at }: MovedEnd) {
         if let Some(done) = done {
+            let images = images_beside_text(&done.output);
             self.take_result(*done);
+            // The notice to the model is text alone, so no committed message
+            // has them.
+            if let Some(output) = &mut self.told.output {
+                output.images = images;
+            }
         }
         let told = &mut self.told;
         told.status = match end {
@@ -528,7 +543,8 @@ impl<M: FnMut() -> String> Projection<M> {
                         self.enter(child, &mut out);
                         if matches!(event, AgentEvent::StreamClosed) {
                             let key = child.info.parent_tool_use_id.as_str();
-                            self.close(key, subagent_end(&child.info.control), at, &mut out);
+                            let (status, summary) = subagent_end(&child.info.control);
+                            self.close(key, status, summary, at, &mut out);
                         } else {
                             self.agent(event, at, session, &mut out);
                         }
@@ -560,12 +576,9 @@ impl<M: FnMut() -> String> Projection<M> {
             .collect();
         open.sort_unstable();
         for (_, key) in open {
-            let cut = SubagentEnd {
-                status: SubagentStatus::Cancelled,
-                summary: Some(ControlEnd::Cancelled.to_string()),
-            };
+            let summary = Some(ControlEnd::Cancelled.to_string());
             let mut out = Out::default();
-            self.close(&key, cut, at, &mut out);
+            self.close(&key, SubagentStatus::Cancelled, summary, at, &mut out);
             projected.extend(self.stamp(Some(&key), out));
         }
         let mut out = Out::default();
@@ -682,7 +695,7 @@ impl<M: FnMut() -> String> Projection<M> {
             AgentEvent::HistoryAppended { message } => self.commit(session, *message, out),
             AgentEvent::HistoryReplaced { messages } => {
                 let (stream, mint) = self.stream(session);
-                stream.message = None;
+                stream.reset();
                 let messages = messages
                     .into_iter()
                     .map(|mut message| CommittedMessage {
@@ -697,7 +710,7 @@ impl<M: FnMut() -> String> Projection<M> {
             }
             // The context it leaves is the host's to say, see the driver.
             AgentEvent::HistoryCut { keep_through, .. } => {
-                self.stream(session).0.message = None;
+                self.stream(session).0.reset();
                 out.push(SessionEvent::HistoryReset {
                     keep_through: keep_through.map(MessageId),
                     messages: Vec::new(),
@@ -870,11 +883,19 @@ impl<M: FnMut() -> String> Projection<M> {
         }
     }
 
-    /// Subagent `key` closed as `end`, after everything it said, so its end
-    /// can never overtake its last commit. A run it left open was cut, and
-    /// still gets its one `RunEnded`. The end of a call it moved would only
-    /// come after the close, so that is told here too.
-    fn close(&mut self, key: &str, end: SubagentEnd, at: u64, out: &mut Out) {
+    /// Subagent `key` closed, after everything it said, so its end can never
+    /// overtake its last commit. A run it left open was cut, and still gets
+    /// its one `RunEnded`. The end of a call it moved would only come after
+    /// the close, so that is told here too. Every end of a subagent comes
+    /// through here.
+    fn close(
+        &mut self,
+        key: &str,
+        status: SubagentStatus,
+        summary: Option<String>,
+        at: u64,
+        out: &mut Out,
+    ) {
         let Some(subagent) = self
             .subagents
             .get(key)
@@ -891,7 +912,12 @@ impl<M: FnMut() -> String> Projection<M> {
         }
         self.cut_moved(Some(key), at, out);
         if let Some(subagent) = self.subagents.get_mut(key) {
-            subagent.announced.ended = Some(end);
+            let announced = &mut subagent.announced;
+            announced.ended = Some(SubagentEnd {
+                status,
+                summary,
+                ended_at: Some(announced.started_at.max(at)),
+            });
             out.push_root(subagent.event());
         }
     }
@@ -1325,7 +1351,8 @@ fn is_open(call: &ToolCall) -> bool {
 
 /// A text output keeps the instructions it loaded apart from its text. Any
 /// other kind says it all in `text`, and what a frontend renders in its
-/// content. Images beside a text output are only in the committed message.
+/// content. Images beside a text output are left to the message that commits
+/// it. A moved call's final result has none, see `Call::end_moved`.
 fn tool_output(output: &AgentToolOutput) -> ToolOutput {
     let (text, instructions) = match output {
         AgentToolOutput::Plain(out)
@@ -1340,6 +1367,17 @@ fn tool_output(output: &AgentToolOutput) -> ToolOutput {
         text,
         content: tool_content(output),
         instructions,
+        images: Vec::new(),
+    }
+}
+
+/// `ToolContent::Image` carries the image of an output that is one.
+fn images_beside_text(output: &AgentToolOutput) -> Vec<Image> {
+    match output {
+        AgentToolOutput::Plain(out)
+        | AgentToolOutput::Markdown(out)
+        | AgentToolOutput::ReadDir(out) => out.images.iter().map(Image::from).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1543,6 +1581,7 @@ fn add_cost(total: Option<f64>, more: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::once;
     use std::time::Duration;
     use std::{env, fs};
 
@@ -1554,7 +1593,7 @@ mod tests {
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
-    use maki_protocol::{Seq, Sequenced, StopReason};
+    use maki_protocol::{Seq, Sequenced, SessionView, StopReason};
     use maki_providers::{ContentBlock, StopReason as ProviderStopReason, TokenUsage};
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -2578,6 +2617,92 @@ mod tests {
         assert!(!last.backgrounded);
     }
 
+    fn pixels() -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
+    }
+
+    fn text_with_image(kind: fn(TextOutput) -> AgentToolOutput) -> AgentToolOutput {
+        kind(TextOutput {
+            images: vec![pixels()],
+            ..TextOutput::from(ANSWER)
+        })
+    }
+
+    fn picture() -> AgentToolOutput {
+        AgentToolOutput::Image {
+            source: pixels(),
+            text: SUMMARY.into(),
+        }
+    }
+
+    /// The images a client reads off the call: beside its text, and as its
+    /// content.
+    fn images_on(call: &ToolCall) -> (usize, usize) {
+        let output = call.output.as_ref().unwrap();
+        let content = matches!(output.content, Some(ToolContent::Image { .. }));
+        (output.images.len(), usize::from(content))
+    }
+
+    /// No committed message has the images of a moved call's final result, so
+    /// they ride the call, each once. The committed result of any other call
+    /// has them, so a text output's never double on the call.
+    #[test_case(text_with_image(AgentToolOutput::Plain), (0, 0), (1, 0) ; "beside_plain_text")]
+    #[test_case(text_with_image(AgentToolOutput::Markdown), (0, 0), (1, 0) ; "beside_markdown")]
+    #[test_case(text_with_image(AgentToolOutput::ReadDir), (0, 0), (1, 0) ; "beside_a_listing")]
+    #[test_case(picture(), (0, 1), (0, 1) ; "an_image_output")]
+    #[test_case(AgentToolOutput::Plain(ANSWER.into()), (0, 0), (0, 0) ; "no_image")]
+    fn only_a_moved_calls_final_result_carries_the_images_beside_its_text(
+        output: AgentToolOutput,
+        in_place: (usize, usize),
+        moved: (usize, usize),
+    ) {
+        let done = ToolDoneEvent::new(CALL.into(), Arc::from(TOOL), output, false);
+        let finals = [
+            (vec![tool_done(done.clone())], in_place),
+            (
+                vec![
+                    tool_done(receipt(finished(CALL, TOOL, RECEIPT))),
+                    moved_done(done),
+                ],
+                moved,
+            ),
+        ];
+        for (results, expected) in finals {
+            let steps = once(start(CALL, TOOL)).chain(results).map(root).collect();
+            let projected = project_all(steps);
+            assert_eq!(images_on(calls(&projected).pop().unwrap()), expected);
+        }
+    }
+
+    /// Several calls with several images each, as a client reads them.
+    #[test]
+    fn a_committed_result_names_the_call_of_each_image() {
+        let images = |id: &str, count| {
+            let output = AgentToolOutput::Plain(TextOutput {
+                images: vec![pixels(); count],
+                ..TextOutput::from(ANSWER)
+            });
+            ToolDoneEvent::new(id.into(), Arc::from(TOOL), output, false)
+        };
+        let results = tool_results(vec![images(CALL, 2), images(READ_CALL, 1)]);
+        let projected = project_all(vec![root(appended(results))]);
+        let Some(SessionEvent::MessageCommitted(committed)) =
+            projected.last().map(|projected| &projected.event)
+        else {
+            panic!("the results never committed: {projected:?}");
+        };
+        let named: Vec<Option<&str>> = committed
+            .message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Image { tool_use_id, .. } => Some(tool_use_id.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [Some(CALL), Some(CALL), Some(READ_CALL)]);
+    }
+
     /// Each end, with whether it is a child's.
     fn cut_calls(projected: &[Projected]) -> Vec<(bool, ToolStatus, Option<u64>)> {
         projected
@@ -2646,22 +2771,62 @@ mod tests {
             kinds(&ended),
             [RUN_ENDED, TOOL_CALL, SUBAGENT].repeat(OPEN_SUBAGENTS as usize)
         );
-        let closed: Vec<(String, SubagentStatus)> = ended
+        let closed: Vec<(String, SubagentStatus, Option<u64>)> = ended
             .into_iter()
             .filter_map(|projected| match projected.event {
                 SessionEvent::Subagent {
                     origin,
                     ended: Some(end),
                     ..
-                } => Some((origin.parent_tool_call.0, end.status)),
+                } => Some((origin.parent_tool_call.0, end.status, end.ended_at)),
                 _ => None,
             })
             .collect();
         let expected: Vec<_> = (0..OPEN_SUBAGENTS)
-            .map(|nth| (minted_id(nth), SubagentStatus::Cancelled))
+            .map(|nth| (minted_id(nth), SubagentStatus::Cancelled, Some(ENDED_AT)))
             .collect();
         assert_eq!(closed, expected);
         assert!(projection.finish(LATE_AT).is_empty());
+    }
+
+    /// The clock may step back between the two, and no run time is negative.
+    #[test_case(None, ENDED_AT, SubagentStatus::Cancelled, ENDED_AT ; "closed_with_no_report")]
+    #[test_case(Some(Ok(SUBAGENT_ANSWER)), ENDED_AT, SubagentStatus::Done, ENDED_AT ; "answered")]
+    #[test_case(Some(Err(ERROR_MESSAGE)), ENDED_AT, SubagentStatus::Error, ENDED_AT ; "failed")]
+    #[test_case(Some(Ok(SUBAGENT_ANSWER)), STARTED_AT - 1, SubagentStatus::Done, STARTED_AT ; "clock_stepped_back")]
+    fn a_subagent_says_when_it_ended(
+        report: Option<Result<&str, &str>>,
+        at: u64,
+        status: SubagentStatus,
+        ended_at: u64,
+    ) {
+        let explorer = explorer();
+        match report {
+            Some(report) => {
+                let report = report.map(str::to_owned).map_err(str::to_owned);
+                explorer.control.report(report);
+            }
+            None => {
+                explorer.control.end(ControlEnd::Cancelled);
+            }
+        }
+        let mut projection = projection();
+        projection.project(child(text(SUBAGENT_ANSWER)).input(&explorer));
+        let closed = projection.project(Input::Agent {
+            event: AgentEvent::StreamClosed,
+            subagent: Some(Child {
+                info: &explorer,
+                started_at: STARTED_AT,
+            }),
+            at,
+        });
+        let Some(SessionEvent::Subagent {
+            ended: Some(end), ..
+        }) = closed.last().map(|projected| &projected.event)
+        else {
+            panic!("the subagent never ended: {closed:?}");
+        };
+        assert_eq!((&end.status, end.ended_at), (&status, Some(ended_at)));
     }
 
     #[test]
@@ -2728,6 +2893,47 @@ mod tests {
         assert_eq!(last.parts[0].status, ToolStatus::Done);
         assert_eq!(last.output.as_ref().unwrap().text, FILE_TEXT);
         assert_eq!(part_bodies(&projected), [(PART, replaced(&[OUTPUT_FIRST]))]);
+    }
+
+    /// The view dropped the call with its part bodies, so a patch that only
+    /// adds to them would leave it with a cut body, and no patch with none.
+    #[test_case(AgentEvent::HistoryReplaced { messages: vec![assistant(SUMMARY)] }, &[] ; "compacted_with_nothing_new")]
+    #[test_case(AgentEvent::HistoryReplaced { messages: vec![assistant(SUMMARY)] }, &[OUTPUT_LAST] ; "compacted_with_more_output")]
+    #[test_case(AgentEvent::HistoryCut { keep_through: None, context_size: 0 }, &[] ; "rewound_with_nothing_new")]
+    #[test_case(AgentEvent::HistoryCut { keep_through: None, context_size: 0 }, &[OUTPUT_LAST] ; "rewound_with_more_output")]
+    fn a_late_part_report_after_a_reset_sends_the_body_whole(reset: AgentEvent, more: &[&str]) {
+        let explorer = explorer();
+        let mut projection = projection();
+        let buf = written(OUTPUT_FIRST);
+        let mut view = SessionView::default();
+        let mut fold = |projected: Vec<Projected>| {
+            for Projected { origin, event } in projected {
+                view.apply(&Sequenced {
+                    seq: Seq(0),
+                    origin,
+                    by: None,
+                    event,
+                });
+            }
+            view.root.calls.clone()
+        };
+        for step in ended_moved_call(CALL, vec![working(PART, &buf)]) {
+            fold(projection.project(step.input(&explorer)));
+        }
+        let left = fold(projection.project(root(reset).input(&explorer)));
+        assert!(left.is_empty(), "{left:?}");
+
+        for line in more {
+            write_to(&buf, line);
+        }
+        let done = part_of(PART, PartStatus::Done, Some(&buf));
+        let late = projection.project(reported(CALL, vec![done]).input(&explorer));
+
+        let whole = [&[OUTPUT_FIRST][..], more].concat();
+        assert_eq!(part_bodies(&late), [(PART, replaced(&whole))]);
+        let revived = fold(late);
+        let body = &revived[&ToolCallId(CALL.into())].part_bodies[PART];
+        assert_eq!(body.lines, plain_lines(&whole));
     }
 
     #[test_case(ended_moved_call(CALL, Vec::new()) ; "a_moved_call_with_no_parts")]

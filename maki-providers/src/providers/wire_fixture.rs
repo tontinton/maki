@@ -3,12 +3,15 @@
 
 use serde_json::{Value, json};
 
-use crate::{ContentBlock, Message, Role};
+use crate::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
 
 pub(crate) const SYSTEM: &str = "sys";
 pub(crate) const TOOL_USE_ID: &str = "toolu_1";
 pub(crate) const TOOL_SEARCH: &str = "tool_search";
 pub(crate) const LOADED_TOOL: &str = "srv__fetch";
+pub(crate) const LINK_ON_THE_WIRE: &str =
+    "which call an image came from is the transcript's alone, and no request changes for it";
+const IMAGE_DATA: &str = "aGVsbG8=";
 
 pub(crate) fn deferred(name: &str) -> Value {
     json!({
@@ -52,6 +55,22 @@ pub(crate) fn tool_load_turn() -> Vec<Message> {
             ..Default::default()
         },
     ]
+}
+
+/// A result with an image that names its call, or names none as images
+/// stored before the link do.
+pub(crate) fn image_result(tool_use_id: Option<&str>) -> Vec<Message> {
+    vec![Message {
+        role: Role::User,
+        content: vec![
+            ContentBlock::tool_result(TOOL_USE_ID, "[image]", false),
+            ContentBlock::Image {
+                source: ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()),
+                tool_use_id: tool_use_id.map(str::to_owned),
+            },
+        ],
+        ..Default::default()
+    }]
 }
 
 pub(crate) fn tools() -> Value {

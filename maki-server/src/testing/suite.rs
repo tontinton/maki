@@ -87,6 +87,7 @@ const NOT_ASKED: &str = "the run ended without asking";
 const NO_CATCH_UP: &str = "a subscription starts with its catch-up";
 const LIST_FAILED: &str = "listing live sessions must succeed";
 const NOT_LISTED: &str = "a live session is listed";
+const NO_END_TIME: &str = "a subagent that ended says when, never before its start";
 const RACE_UNDECIDED: &str = "exactly one answer wins the race";
 const RESUME_DIVERGED: &str = "a resume folds to the view of a client that stayed";
 const STALE_EPOCH: &str = "an epoch of another host";
@@ -2302,16 +2303,19 @@ async fn cancel_tool_stops_one_call(api: &dyn SessionApi, cwd: &Path) {
 }
 
 async fn subagent_ended(watch: &mut Watch, child: &SessionId) -> SubagentStatus {
-    watch
+    let (status, started_at, ended_at) = watch
         .find(|event| match &event.event {
             SessionEvent::Subagent {
                 origin,
+                started_at,
                 ended: Some(end),
                 ..
-            } if origin.child == *child => Some(end.status.clone()),
+            } if origin.child == *child => Some((end.status.clone(), *started_at, end.ended_at)),
             _ => None,
         })
-        .await
+        .await;
+    assert!(ended_at >= Some(started_at), "{NO_END_TIME}");
+    status
 }
 
 /// A subagent that outlived the run it was opened in, which no longer holds

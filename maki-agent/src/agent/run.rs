@@ -4668,7 +4668,7 @@ mod tests {
         messages
             .iter()
             .flat_map(|m| &m.content)
-            .any(|b| matches!(b, ContentBlock::Image { source } if *source.data == *data))
+            .any(|b| matches!(b, ContentBlock::Image { source, .. } if *source.data == *data))
     }
 
     fn image_input(data: &str) -> AgentInput {

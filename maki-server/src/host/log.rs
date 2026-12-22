@@ -847,6 +847,7 @@ mod tests {
     const CLIENT: &str = "log-tests";
     const TITLE: &str = "a title";
     const CALL: &str = "toolu_01";
+    const SETTLED_CALL: &str = "toolu_02";
     const CHILD: &str = "child";
     const TOOL: &str = "batch";
     const PART: &str = "1";
@@ -1213,6 +1214,47 @@ mod tests {
         let calls = &view.thread(origin.as_ref()).unwrap().calls;
         assert_eq!(calls[&ToolCallId(CALL.into())].part_bodies.len(), 2);
         assert_eq!(fold(prefix(&view, Seq(0))), view);
+    }
+
+    /// A client that attached before a reset and one that attached after it
+    /// hold the same calls, then and after the next one.
+    #[test]
+    fn a_view_from_the_prefix_prunes_calls_as_the_live_one() {
+        let settled = ToolCall {
+            id: ToolCallId(SETTLED_CALL.into()),
+            backgrounded: false,
+            ..moved_call()
+        };
+        let ended = ToolCall {
+            backgrounded: false,
+            ended_at: Some(MOVED_AT),
+            ..moved_call()
+        };
+        let reset = || SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: Vec::new(),
+        };
+        let at_root = |event| Sequenced {
+            seq: Seq(0),
+            origin: None,
+            by: None,
+            event,
+        };
+        let moved = SessionEvent::ToolCall { call: moved_call() };
+        let settled = SessionEvent::ToolCall { call: settled };
+
+        let mut live = fold([moved, settled, reset()].map(at_root));
+        let mut attached = fold(prefix(&live, Seq(0)));
+        assert_eq!(attached, live);
+        let left: Vec<&str> = live.root.calls.keys().map(|id| id.0.as_str()).collect();
+        assert_eq!(left, [CALL]);
+
+        for event in [SessionEvent::ToolCall { call: ended }, reset()].map(at_root) {
+            live.apply(&event);
+            attached.apply(&event);
+        }
+        assert_eq!(attached, live);
+        assert!(live.root.calls.is_empty());
     }
 
     fn child() -> Origin {

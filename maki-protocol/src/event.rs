@@ -259,7 +259,8 @@ pub enum SessionEvent {
     /// flight are dropped. A rewind cuts and sends no messages. A compaction
     /// keeps none and sends the summary. A fork or replace sends what it
     /// needs. A `keep_through` the client never saw means its view drifted,
-    /// so it subscribes again with no resume point.
+    /// so it subscribes again with no resume point. The settled calls the new
+    /// transcript no longer names go with it, see `ThreadView::calls`.
     HistoryReset {
         keep_through: Option<MessageId>,
         messages: Vec<CommittedMessage>,
@@ -447,6 +448,11 @@ pub struct ToolOutput {
     /// there `text` holds them too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instructions: Vec<InstructionFile>,
+    /// The images beside the text of a moved call's final result, which no
+    /// committed message carries. Any other call's are in the message that
+    /// commits its result, each naming the call in its `tool_use_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
 }
 
 /// What a frontend renders and saves in place of `ToolOutput::text`.
@@ -778,6 +784,9 @@ pub struct SubagentOptions {
 pub struct SubagentEnd {
     pub status: SubagentStatus,
     pub summary: Option<String>,
+    /// Epoch milliseconds, never before its `started_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]

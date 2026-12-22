@@ -251,9 +251,7 @@ fn reply_with_null_and_image() -> Message {
         role: Role::Assistant,
         content: vec![
             ContentBlock::tool_use("t1", "read", serde_json::json!({ "path": null })),
-            ContentBlock::Image {
-                source: ImageSource::new(ImageMediaType::Png, IMAGE_BASE64.into()),
-            },
+            ContentBlock::image(ImageSource::new(ImageMediaType::Png, IMAGE_BASE64.into())),
         ],
         ..Default::default()
     }
@@ -2638,9 +2636,7 @@ fn rich_transcript() -> Vec<Message> {
             role: Role::User,
             content: vec![
                 ContentBlock::tool_result(TOOL_ID, "ok", false),
-                ContentBlock::Image {
-                    source: ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA)),
-                },
+                ContentBlock::image(ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))),
             ],
             ..Default::default()
         },

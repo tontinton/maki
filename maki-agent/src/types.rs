@@ -614,6 +614,10 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
     let mut images = Vec::new();
     let mut receipts = Vec::new();
     for r in results {
+        images.extend(r.output.images().iter().map(|source| ContentBlock::Image {
+            source: source.clone(),
+            tool_use_id: Some(r.id.clone()),
+        }));
         if r.backgrounded {
             receipts.push(r.id.clone());
         }
@@ -623,9 +627,6 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
             is_error: r.is_error,
             loaded_tools: r.output.loaded_tools().to_vec(),
         });
-        images.extend(r.output.images().iter().map(|source| ContentBlock::Image {
-            source: source.clone(),
-        }));
     }
     // Anthropic wants every tool_result before other content in the user
     // message, so images go after all results.
@@ -2009,15 +2010,26 @@ mod tests {
             done("t2", mcp_images),
             done("t3", image("aW1n")),
         ]);
-        let pixels: Vec<&str> = msg
+        let pixels: Vec<(Option<&str>, &str)> = msg
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Image { source } => Some(&*source.data),
+                ContentBlock::Image {
+                    source,
+                    tool_use_id,
+                } => Some((tool_use_id.as_deref(), &*source.data)),
                 _ => None,
             })
             .collect();
-        assert_eq!(pixels, ["aGVsbG8=", "b25l", "dHdv", "aW1n"]);
+        assert_eq!(
+            pixels,
+            [
+                (Some("t1"), "aGVsbG8="),
+                (Some("t2"), "b25l"),
+                (Some("t2"), "dHdv"),
+                (Some("t3"), "aW1n"),
+            ]
+        );
         assert_eq!(msg.content.len(), 7);
         assert!(
             matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t1" && content == "[image: pic.png 1KB]")

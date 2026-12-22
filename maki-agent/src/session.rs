@@ -546,7 +546,7 @@ pub(crate) mod testing {
 mod tests {
     use std::path::PathBuf;
 
-    use maki_providers::{ContentBlock, Role};
+    use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Role};
     use maki_storage::frame::PromptFacts;
     use maki_storage::id::MakiId;
     use maki_storage::sessions::{SESSIONS_DIR, generate_title};
@@ -581,6 +581,10 @@ mod tests {
     const LINKED_LOG: &str = "linked.jsonl";
     const ORPHAN_TOOL_ID: &str = "tool-nobody-called";
     const ORPHAN_RESULT: &str = "ok";
+    const IMAGE_CALL: &str = "toolu_image";
+    const IMAGE_TOOL: &str = "view_image";
+    const IMAGE_RESULT: &str = "[image: pic.png 1KB]";
+    const IMAGE_DATA: &str = "aGVsbG8=";
     const FRAME_SYSTEM: &str = "system the session was sent under";
     const FRAME_FINGERPRINT: &str = "0123456789abcdef";
     const FRAME_MCP_TOOL: &str = "srv__tool";
@@ -767,6 +771,41 @@ mod tests {
             loaded.meta.context_size, CONTEXT_SIZE,
             "a resumed session seeds its gauge from this, so it has to be stored"
         );
+    }
+
+    /// A reopened session draws each image under its call again, so the link
+    /// is in the file with the image, and the repair of a resume keeps it.
+    #[test]
+    fn an_image_keeps_its_call_through_a_reload() {
+        let tmp = TempDir::new().unwrap();
+        let linked = ContentBlock::Image {
+            source: ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()),
+            tool_use_id: Some(IMAGE_CALL.into()),
+        };
+        push_turn(&mut track_on(&tmp), MODEL_SPEC, |params| {
+            params.history.push(Message::user(PROMPT.into()));
+            params.history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    IMAGE_CALL,
+                    IMAGE_TOOL,
+                    serde_json::json!({}),
+                )],
+                ..Default::default()
+            });
+            params.history.push(Message {
+                content: vec![
+                    ContentBlock::tool_result(IMAGE_CALL, IMAGE_RESULT, false),
+                    linked.clone(),
+                ],
+                ..Default::default()
+            });
+        });
+
+        let restored = History::restored(load(&tmp).messages().to_vec());
+
+        let results = restored.as_slice().last().unwrap();
+        assert_eq!(results.content.last(), Some(&linked));
     }
 
     /// Headless runs hand the keeper only what `record_turn` proposes, so

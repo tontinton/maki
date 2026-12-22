@@ -464,9 +464,7 @@ mod tests {
     }
 
     fn image() -> ContentBlock {
-        ContentBlock::Image {
-            source: ImageSource::new(ImageMediaType::Png, Arc::from("aGk=")),
-        }
+        ContentBlock::image(ImageSource::new(ImageMediaType::Png, Arc::from("aGk=")))
     }
 
     fn date_update(date: &str) -> Message {

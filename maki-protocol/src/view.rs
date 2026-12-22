@@ -1,7 +1,9 @@
 //! The one fold of a session's events (decision 11). The host and every
 //! frontend keep a `SessionView` and apply each `Sequenced` in `seq` order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+use maki_providers::ContentBlock;
 
 use crate::ask::Ask;
 use crate::event::{
@@ -61,6 +63,8 @@ pub struct ThreadView {
     /// Messages still streaming, oldest first. Dropped as each commits, on a
     /// `Retry` or `HistoryReset`, and when the run ends.
     pub streaming: Vec<StreamingMessage>,
+    /// A `HistoryReset` lets go of the settled ones the transcript it leaves
+    /// no longer names, see [`Self::prune_calls`].
     pub calls: BTreeMap<ToolCallId, CallState>,
     pub runs: Vec<RunRecord>,
     /// The session's spend so far, as its last `Usage` said.
@@ -98,6 +102,10 @@ impl CallState {
         self.call.clone_from(call);
         self.part_bodies.retain(|part, _| lists(call, part));
     }
+}
+
+fn is_open(status: &ToolStatus) -> bool {
+    matches!(status, ToolStatus::Pending | ToolStatus::Running)
 }
 
 fn lists(call: &ToolCall, part: &str) -> bool {
@@ -170,6 +178,15 @@ pub struct Subagent {
     pub plugin: Option<String>,
 }
 
+impl Subagent {
+    /// Whether it still runs under the root call `call`, as its own `task` or
+    /// as one piece of it.
+    fn runs_under(&self, call: &ToolCallId) -> bool {
+        self.ended.is_none()
+            && (self.origin.parent_tool_call == *call || self.parent_call.as_ref() == Some(call))
+    }
+}
+
 impl SessionView {
     pub fn apply(&mut self, sequenced: &Sequenced) {
         let event = &sequenced.event;
@@ -214,13 +231,17 @@ impl SessionView {
         match &sequenced.origin {
             None => {
                 self.apply_root(event);
-                self.root.apply(event, by);
+                let subagents = &self.subagents;
+                self.root.apply(event, by, |call| {
+                    subagents.values().any(|subagent| subagent.runs_under(call))
+                });
             }
+            // Every subagent runs under a call of the root.
             Some(origin) => self
                 .children
                 .entry(origin.child.clone())
                 .or_default()
-                .apply(event, by),
+                .apply(event, by, |_| false),
         }
     }
 
@@ -325,7 +346,13 @@ impl SessionView {
 }
 
 impl ThreadView {
-    fn apply(&mut self, event: &SessionEvent, by: Option<&SubscriptionId>) {
+    /// `runs_subagent` says whether a subagent still runs under a call.
+    fn apply(
+        &mut self,
+        event: &SessionEvent,
+        by: Option<&SubscriptionId>,
+        runs_subagent: impl Fn(&ToolCallId) -> bool,
+    ) {
         match event {
             SessionEvent::RunStarted { run, cause } => self.runs.push(RunRecord {
                 run: run.clone(),
@@ -412,6 +439,7 @@ impl ThreadView {
                     .as_ref()
                     .and_then(|id| self.transcript.iter().position(|kept| kept.id == *id))
                     .map_or(0, |last| last + 1);
+                self.prune_calls(kept, messages, runs_subagent);
                 self.transcript.truncate(kept);
                 self.transcript.extend_from_slice(messages);
                 self.streaming.clear();
@@ -420,10 +448,53 @@ impl ThreadView {
         }
     }
 
+    /// Lets go of the calls a reset leaves without a row, bodies included, or
+    /// a long session would hold every call it ever made. The transcript is
+    /// about to be its first `kept` messages and then `messages`. A call stays
+    /// while that names it, and while something may still be said of it: it is
+    /// open or in the background, a subagent runs under it, or the transcript
+    /// has yet to get its result. Only the view and the event decide, so a
+    /// view folded from a prefix prunes as the one it was built from.
+    fn prune_calls(
+        &mut self,
+        kept: usize,
+        messages: &[CommittedMessage],
+        runs_subagent: impl Fn(&ToolCallId) -> bool,
+    ) {
+        let mut held: HashSet<&str> = HashSet::new();
+        for block in self
+            .transcript
+            .iter()
+            .flat_map(|told| &told.message.content)
+        {
+            match block {
+                ContentBlock::ToolUse { id, .. } => {
+                    held.insert(id);
+                }
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    held.remove(tool_use_id.as_str());
+                }
+                _ => {}
+            }
+        }
+        let remaining = self.transcript.iter().take(kept).chain(messages);
+        held.extend(
+            remaining
+                .flat_map(|told| told.message.tool_uses())
+                .map(|(id, ..)| id),
+        );
+        self.calls.retain(|id, state| {
+            is_open(&state.call.status)
+                || state.call.backgrounded
+                || held.contains(id.0.as_str())
+                || runs_subagent(id)
+        });
+    }
+
     /// What the TUI does to a run's calls that will never report back.
     fn fail_open_calls(&mut self) {
         for state in self.calls.values_mut() {
-            if matches!(state.call.status, ToolStatus::Pending | ToolStatus::Running) {
+            if is_open(&state.call.status) {
                 state.call.status = ToolStatus::Error;
                 state.movable = false;
             }
@@ -461,6 +532,7 @@ mod tests {
 
     use futures::executor::block_on;
     use futures::{FutureExt, StreamExt};
+    use maki_providers::{Message, Role};
     use serde_json::Value;
     use test_case::test_case;
 
@@ -497,6 +569,9 @@ mod tests {
     const STEERED_TEXT: &str = "and the docs too";
     const ASK: &str = "a-1";
     const PLUGIN: &str = "review";
+    const CALLING: &str = "m-2";
+    const ANSWERED: &str = "m-3";
+    const SUMMARY: &str = "m-4";
 
     fn fold(events: &[Sequenced]) -> SessionView {
         let mut view = SessionView::default();
@@ -556,6 +631,7 @@ mod tests {
             ended: ended.then_some(SubagentEnd {
                 status: SubagentStatus::Done,
                 summary: None,
+                ended_at: None,
             }),
             plugin: plugin.map(str::to_owned),
         }
@@ -740,6 +816,151 @@ mod tests {
         let view = fold(&events);
         let bodies = &view.root.calls[&ToolCallId(CALL.into())].part_bodies;
         assert_eq!(bodies.keys().collect::<Vec<_>>(), expected);
+    }
+
+    fn committed(id: &str, message: Message) -> CommittedMessage {
+        CommittedMessage {
+            id: MessageId(id.into()),
+            message,
+        }
+    }
+
+    fn prompted() -> CommittedMessage {
+        committed(MESSAGE, Message::user(STEERED_TEXT.into()))
+    }
+
+    fn calling() -> CommittedMessage {
+        let reply = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(CALL, TOOL, Value::Null)],
+            ..Message::default()
+        };
+        committed(CALLING, reply)
+    }
+
+    fn answered() -> CommittedMessage {
+        let results = Message {
+            content: vec![ContentBlock::tool_result(CALL, OUTPUT_LINE, false)],
+            ..Message::default()
+        };
+        committed(ANSWERED, results)
+    }
+
+    /// A prompt whose call has its result in the transcript.
+    fn call_round() -> [CommittedMessage; 3] {
+        [prompted(), calling(), answered()]
+    }
+
+    fn rewound(through: Option<&str>) -> SessionEvent {
+        SessionEvent::HistoryReset {
+            keep_through: through.map(|id| MessageId(id.into())),
+            messages: Vec::new(),
+        }
+    }
+
+    fn rewritten(messages: Vec<CommittedMessage>) -> SessionEvent {
+        SessionEvent::HistoryReset {
+            keep_through: None,
+            messages,
+        }
+    }
+
+    #[test_case(rewritten(vec![committed(SUMMARY, Message::user(OUTPUT_LINE.into()))]), false ; "compacted_away")]
+    #[test_case(rewritten(call_round().into()), true ; "kept_by_a_compaction")]
+    #[test_case(rewound(Some(MESSAGE)), false ; "rewound_past_it")]
+    #[test_case(rewound(Some(ANSWERED)), true ; "rewound_to_after_it")]
+    #[test_case(rewound(None), false ; "rewound_to_empty")]
+    fn a_reset_drops_the_settled_calls_it_cut(reset: SessionEvent, kept: bool) {
+        let ended = {
+            let SessionEvent::ToolCall { call } = listing(&[PART]) else {
+                unreachable!("`listing` builds a tool call");
+            };
+            SessionEvent::ToolCall {
+                call: ToolCall {
+                    backgrounded: false,
+                    ..call
+                },
+            }
+        };
+        for origin in [None, Some(child())] {
+            let log = [listing(&[PART]), started_part(PART), ended.clone()]
+                .into_iter()
+                .chain(call_round().map(SessionEvent::MessageCommitted))
+                .chain([reset.clone()])
+                .map(|event| at(origin.as_ref(), event))
+                .collect::<Vec<_>>();
+            let view = fold(&log);
+            let bodies: Vec<usize> = view
+                .thread(origin.as_ref())
+                .unwrap()
+                .calls
+                .values()
+                .map(|state| state.part_bodies.len())
+                .collect();
+            assert_eq!(bodies, vec![1; usize::from(kept)]);
+        }
+    }
+
+    /// A subagent of one piece of the call, like of a `batch`.
+    fn piece(ended: bool) -> SessionEvent {
+        let mut opened = opened(None, Some(CALL), ended);
+        if let SessionEvent::Subagent { origin, .. } = &mut opened {
+            origin.parent_tool_call = ToolCallId(PART.into());
+        }
+        opened
+    }
+
+    fn settled_round() -> Vec<SessionEvent> {
+        once(call(ToolStatus::Done))
+            .chain(call_round().map(SessionEvent::MessageCommitted))
+            .collect()
+    }
+
+    /// Each stays for as long as its reason does, and the next reset after
+    /// that takes it.
+    #[test_case(vec![call(ToolStatus::Running)], vec![call(ToolStatus::Done)] ; "while_it_is_open")]
+    #[test_case(vec![listing(&[])], vec![call(ToolStatus::Done)] ; "while_in_the_background")]
+    #[test_case(vec![opened(None, None, false)], vec![opened(None, None, true)] ; "while_its_subagent_runs")]
+    #[test_case(vec![piece(false)], vec![piece(true)] ; "while_a_subagent_of_a_piece_runs")]
+    fn a_reset_keeps_a_call_not_done_with(because: Vec<SessionEvent>, over: Vec<SessionEvent>) {
+        let log: Vec<Sequenced> = settled_round()
+            .into_iter()
+            .chain(because)
+            .chain([rewound(None)])
+            .map(|event| at(None, event))
+            .collect();
+        let mut view = fold(&log);
+        assert_eq!(view.root.calls.len(), 1);
+
+        for event in over.into_iter().chain([rewound(None)]) {
+            view.apply(&at(None, event));
+        }
+        assert!(view.root.calls.is_empty(), "{:?}", view.root.calls);
+    }
+
+    /// The reset came between the result and the message that commits it.
+    #[test]
+    fn a_reset_keeps_a_call_whose_result_is_not_committed() {
+        let mut view = fold(&[
+            at(None, SessionEvent::MessageCommitted(calling())),
+            at(None, call(ToolStatus::Done)),
+            at(None, rewound(None)),
+        ]);
+        assert_eq!(view.root.calls.len(), 1);
+        view.apply(&at(None, rewound(None)));
+        assert!(view.root.calls.is_empty(), "{:?}", view.root.calls);
+    }
+
+    /// A subagent still running keeps the call it was opened by, so it never
+    /// reads as one a plugin opened by chat session id.
+    #[test]
+    fn a_reset_never_makes_a_calls_subagent_a_plugin_session() {
+        let log: Vec<Sequenced> = settled_round()
+            .into_iter()
+            .chain([opened(Some(PLUGIN), None, false), rewound(None)])
+            .map(|event| at(None, event))
+            .collect();
+        assert!(!fold(&log).is_plugin_session(&child().child));
     }
 
     /// An older client reads the event as `Unknown`, folds nothing from it

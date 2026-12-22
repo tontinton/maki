@@ -1095,12 +1095,10 @@ mod tests {
 
     #[test]
     fn sanitize_restored_drops_image_when_all_results_orphaned() {
-        let image_block = ContentBlock::Image {
-            source: maki_providers::ImageSource::new(
-                maki_providers::ImageMediaType::Png,
-                std::sync::Arc::from("aGVsbG8="),
-            ),
-        };
+        let image_block = ContentBlock::image(maki_providers::ImageSource::new(
+            maki_providers::ImageMediaType::Png,
+            std::sync::Arc::from("aGVsbG8="),
+        ));
         let mut orphaned = make_tool_result_msg(&["orphan"]);
         orphaned.content.push(image_block.clone());
         let history = History::restored(vec![Message::user("go".into()), orphaned]);
@@ -1122,12 +1120,11 @@ mod tests {
     #[test]
     fn sanitize_restored_keeps_image_when_any_result_survives() {
         let mut msg = make_tool_result_msg(&["t1", "orphan"]);
-        msg.content.push(ContentBlock::Image {
-            source: maki_providers::ImageSource::new(
+        msg.content
+            .push(ContentBlock::image(maki_providers::ImageSource::new(
                 maki_providers::ImageMediaType::Png,
                 std::sync::Arc::from("aGVsbG8="),
-            ),
-        });
+            )));
         let history = History::restored(vec![
             Message::user("go".into()),
             make_tool_use_msg(&["t1"]),

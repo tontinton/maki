@@ -3682,9 +3682,8 @@ mod tests {
         use maki_providers::{ImageMediaType, ImageSource};
 
         let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
-        let image = ContentBlock::Image {
-            source: ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")),
-        };
+        let image =
+            ContentBlock::image(ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")));
         let mut orphan = Message {
             role: Role::User,
             content: vec![tool_result("orphan"), image.clone()],

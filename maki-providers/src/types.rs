@@ -273,7 +273,7 @@ fn plan_images(model: &Model, messages: &[Message]) -> Vec<PlannedImage> {
                 .enumerate()
                 .rev()
                 .filter_map(move |(b, block)| match block {
-                    ContentBlock::Image { source } => Some((m, b, source)),
+                    ContentBlock::Image { source, .. } => Some((m, b, source)),
                     _ => None,
                 })
         })
@@ -349,7 +349,9 @@ pub fn forgive_refused_images(model: &Model, messages: &[Message]) -> usize {
     messages
         .iter()
         .flat_map(|message| &message.content)
-        .filter(|block| matches!(block, ContentBlock::Image { source } if source.forgive(model)))
+        .filter(
+            |block| matches!(block, ContentBlock::Image { source, .. } if source.forgive(model)),
+        )
         .count()
 }
 
@@ -374,7 +376,7 @@ pub async fn adapt_images_for_model<'a>(
             Some(withheld) => note(withheld),
             None => match fix_for_wire(&image.source).await {
                 Fix::Keep => continue,
-                Fix::Replace(source) => ContentBlock::Image { source },
+                Fix::Replace(source) => ContentBlock::image(source),
                 Fix::Drop => note(IMAGE_UNUSABLE_NOTE),
             },
         };
@@ -502,6 +504,14 @@ pub enum ContentBlock {
     },
     Image {
         source: ImageSource,
+        /// The call that returned it, whose result is in the same message, so
+        /// a frontend can draw it under that call. The repair of a history can
+        /// take the result and leave the image, and a plugin can write any id,
+        /// so readers treat a link with no such result as no link. For the
+        /// transcript only: providers reject it as an unknown wire field. A
+        /// build that drops it still has the image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_use_id: Option<String>,
     },
     /// A block this build cannot read, most likely written by a newer one.
     /// Kept as raw JSON and written back unchanged, never sent to a provider.
@@ -641,6 +651,14 @@ impl ContentBlock {
             content: content.into(),
             is_error,
             loaded_tools: Vec::new(),
+        }
+    }
+
+    /// An image no tool call returned, like one the user attached.
+    pub fn image(source: ImageSource) -> Self {
+        Self::Image {
+            source,
+            tool_use_id: None,
         }
     }
 }
@@ -996,10 +1014,7 @@ impl Message {
     }
 
     pub fn user_with_images(text: String, images: Vec<ImageSource>) -> Self {
-        let mut content: Vec<ContentBlock> = images
-            .into_iter()
-            .map(|source| ContentBlock::Image { source })
-            .collect();
+        let mut content: Vec<ContentBlock> = images.into_iter().map(ContentBlock::image).collect();
         if !text.is_empty() {
             content.push(ContentBlock::Text { text });
         }
@@ -2070,6 +2085,7 @@ mod tests {
     /// Between `Medium` and `High` against [`FALLBACK_MAX_THINKING_BUDGET`].
     const LARGE_BUDGET: u32 = 16_384;
 
+    const LINK_KEY: &str = "tool_use_id";
     const PROMPT: &str = "fix the flaky login test";
     const TASK_ID: &str = "toolu_moved";
     const UPDATE_TEXT: &str = "<context-update>plan mode is on</context-update>";
@@ -2264,9 +2280,10 @@ mod tests {
                     ContentBlock::Text {
                         text: PROMPT.into(),
                     },
-                    ContentBlock::Image {
-                        source: ImageSource::new(ImageMediaType::Png, INTERNED_DATA.into()),
-                    },
+                    ContentBlock::image(ImageSource::new(
+                        ImageMediaType::Png,
+                        INTERNED_DATA.into(),
+                    )),
                 ],
                 ..Default::default()
             },
@@ -2309,6 +2326,10 @@ mod tests {
                         content: STORED_INPUT_ERROR.into(),
                         is_error: true,
                         loaded_tools: vec![STORED_LOADED_TOOL.into()],
+                    },
+                    ContentBlock::Image {
+                        source: ImageSource::new(ImageMediaType::Png, INTERNED_DATA.into()),
+                        tool_use_id: Some(TASK_ID.into()),
                     },
                 ],
                 ..Default::default()
@@ -2494,15 +2515,14 @@ mod tests {
 
     fn png_block(edge: usize) -> ContentBlock {
         let data = crate::image::png_base64(edge as u32, edge as u32);
-        ContentBlock::Image {
-            source: ImageSource::new(ImageMediaType::Png, Arc::from(data)),
-        }
+        ContentBlock::image(ImageSource::new(ImageMediaType::Png, Arc::from(data)))
     }
 
     fn unreadable_block() -> ContentBlock {
-        ContentBlock::Image {
-            source: ImageSource::new(ImageMediaType::Png, Arc::from(UNREADABLE_PAYLOAD)),
-        }
+        ContentBlock::image(ImageSource::new(
+            ImageMediaType::Png,
+            Arc::from(UNREADABLE_PAYLOAD),
+        ))
     }
 
     async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Vec<ContentBlock> {
@@ -2564,26 +2584,22 @@ mod tests {
         };
         let history = vec![
             Message::user(CAPTION.into()),
-            carries(vec![ContentBlock::Image {
-                source: fine.clone(),
-            }]),
+            carries(vec![ContentBlock::image(fine.clone())]),
             carries(vec![
                 ContentBlock::Text {
                     text: CAPTION.into(),
                 },
-                ContentBlock::Image {
-                    source: ImageSource::new(
-                        ImageMediaType::Png,
-                        Arc::from(crate::image::png_base64(OVERSIZED, 30)),
-                    ),
-                },
+                ContentBlock::image(ImageSource::new(
+                    ImageMediaType::Png,
+                    Arc::from(crate::image::png_base64(OVERSIZED, 30)),
+                )),
             ]),
         ];
 
         let adapted = adapt_images_for_model(&model, &history).await;
         assert!(matches!(adapted, Cow::Owned(_)), "the repair needs a copy");
         assert_eq!(adapted[0].first_user_text(), Some(CAPTION));
-        let ContentBlock::Image { source } = &adapted[1].content[0] else {
+        let ContentBlock::Image { source, .. } = &adapted[1].content[0] else {
             panic!("an image nothing is wrong with must stay an image");
         };
         assert!(
@@ -2594,7 +2610,7 @@ mod tests {
             matches!(&adapted[2].content[0], ContentBlock::Text { text } if text == CAPTION),
             "the blocks beside a repaired one must survive"
         );
-        let ContentBlock::Image { source } = &history[2].content[1] else {
+        let ContentBlock::Image { source, .. } = &history[2].content[1] else {
             panic!("history must keep its image block");
         };
         assert_eq!(
@@ -2607,24 +2623,47 @@ mod tests {
     #[tokio::test]
     async fn adapt_images_shrinks_what_a_provider_would_refuse() {
         let model = clamp_test_model(anthropic_spec());
-        let oversized = ContentBlock::Image {
-            source: ImageSource::new(
-                ImageMediaType::Png,
-                Arc::from(crate::image::png_base64(2600, 30)),
-            ),
-        };
+        let oversized = ContentBlock::image(ImageSource::new(
+            ImageMediaType::Png,
+            Arc::from(crate::image::png_base64(2600, 30)),
+        ));
         let text = ContentBlock::Text {
             text: "look".into(),
         };
         let blocks = adapt(&model, vec![text, oversized]).await;
         assert!(matches!(&blocks[0], ContentBlock::Text { .. }));
-        let ContentBlock::Image { source } = &blocks[1] else {
+        let ContentBlock::Image { source, .. } = &blocks[1] else {
             panic!("an image block must stay an image block");
         };
         let (width, height) = crate::image::dimensions(source);
         assert!(
             width.max(height) <= crate::image::MAX_EDGE,
             "{width}x{height}"
+        );
+    }
+
+    /// A build from before the link has no such field. It reads a linked image
+    /// as the image alone, so what its rewrite loses is the link.
+    #[test]
+    fn an_image_stored_without_its_call_reads_back() {
+        let source = ImageSource::new(ImageMediaType::Png, INTERNED_DATA.into());
+        let linked = ContentBlock::Image {
+            source: source.clone(),
+            tool_use_id: Some(TASK_ID.into()),
+        };
+        let mut stored = serde_json::to_value(&linked).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ContentBlock>(stored.clone()).unwrap(),
+            linked
+        );
+
+        let link = stored.as_object_mut().unwrap().remove(LINK_KEY);
+        assert_eq!(link, Some(json!(TASK_ID)));
+        let bare = ContentBlock::image(source);
+        assert_eq!(serde_json::to_value(&bare).unwrap(), stored);
+        assert_eq!(
+            serde_json::from_value::<ContentBlock>(stored).unwrap(),
+            bare
         );
     }
 
@@ -2799,7 +2838,7 @@ mod tests {
 
     fn image_block_source(wire: &[u8]) -> ImageSource {
         match serde_json::from_slice(wire).unwrap() {
-            ContentBlock::Image { source } => source,
+            ContentBlock::Image { source, .. } => source,
             other => panic!("expected an image, got {other:?}"),
         }
     }

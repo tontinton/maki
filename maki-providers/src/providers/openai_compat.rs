@@ -379,7 +379,7 @@ pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } => text_parts.push(text.as_str()),
-                        ContentBlock::Image { source } => {
+                        ContentBlock::Image { source, .. } => {
                             image_parts.push(json!({
                                 "type": "image_url",
                                 "image_url": { "url": source.to_data_url() }
@@ -865,7 +865,9 @@ mod tests {
 
     use crate::headers::parse_headers;
     use crate::model::{FactSources, Model, ModelPricing, ModelTier};
-    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
+    use crate::providers::wire_fixture::{
+        LINK_ON_THE_WIRE, SYSTEM, TOOL_USE_ID, image_result, tool_load_turn, tools,
+    };
     use crate::test_support::{Canned, serve, sse_body};
 
     const TEST_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
@@ -1461,9 +1463,7 @@ data: [DONE]\n\n";
             role: Role::User,
             content: vec![
                 ContentBlock::tool_result("t1", "[image: pic.png 1KB]", false),
-                ContentBlock::Image {
-                    source: ImageSource::new(ImageMediaType::Png, Arc::from("abc123")),
-                },
+                ContentBlock::image(ImageSource::new(ImageMediaType::Png, Arc::from("abc123"))),
             ],
             ..Default::default()
         }];
@@ -1472,6 +1472,15 @@ data: [DONE]\n\n";
         assert_eq!(result[1]["tool_call_id"], "t1");
         assert_eq!(result[2]["role"], "user");
         assert_eq!(result[2]["content"][0]["type"], "image_url");
+    }
+
+    #[test]
+    fn the_call_of_an_image_never_reaches_the_wire() {
+        assert_eq!(
+            convert_messages(&image_result(Some(TOOL_USE_ID)), SYSTEM),
+            convert_messages(&image_result(None), SYSTEM),
+            "{LINK_ON_THE_WIRE}"
+        );
     }
 
     #[test_case("" ; "empty")]

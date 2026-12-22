@@ -1435,12 +1435,10 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             role: Role::User,
             content: vec![
                 ContentBlock::tool_result("t1", "[image: pic.png 1KB]", false),
-                ContentBlock::Image {
-                    source: crate::ImageSource::new(
-                        crate::ImageMediaType::Png,
-                        std::sync::Arc::from("aGVsbG8="),
-                    ),
-                },
+                ContentBlock::image(crate::ImageSource::new(
+                    crate::ImageMediaType::Png,
+                    std::sync::Arc::from("aGVsbG8="),
+                )),
             ],
             ..Default::default()
         }];

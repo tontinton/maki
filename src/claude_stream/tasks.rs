@@ -309,6 +309,7 @@ mod tests {
         SubagentEnd {
             status,
             summary: Some(ANSWER.into()),
+            ended_at: None,
         }
     }
 

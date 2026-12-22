@@ -438,8 +438,18 @@ expression: catalog()
       "message": {
         "content": [
           {
-            "text": "hello",
-            "type": "text"
+            "content": "hello",
+            "tool_use_id": "toolu_01",
+            "type": "tool_result"
+          },
+          {
+            "source": {
+              "data": "iVBORw0KGgo=",
+              "media_type": "image/png",
+              "type": "base64"
+            },
+            "tool_use_id": "toolu_01",
+            "type": "image"
           }
         ],
         "role": "user"
@@ -1423,6 +1433,12 @@ expression: catalog()
             "summary": "hello",
             "type": "diff"
           },
+          "images": [
+            {
+              "data": "iVBORw0KGgo=",
+              "media_type": "image/png"
+            }
+          ],
           "instructions": [
             {
               "content": "hello",
@@ -1769,6 +1785,7 @@ expression: catalog()
     {
       "context_tokens": 1000,
       "ended": {
+        "ended_at": 1700000060000,
         "status": "done",
         "summary": "hello"
       },
@@ -2014,6 +2031,7 @@ expression: catalog()
   ],
   "SubagentEnd": [
     {
+      "ended_at": 1700000060000,
       "status": "done",
       "summary": "hello"
     },
@@ -2192,6 +2210,12 @@ expression: catalog()
           "summary": "hello",
           "type": "diff"
         },
+        "images": [
+          {
+            "data": "iVBORw0KGgo=",
+            "media_type": "image/png"
+          }
+        ],
         "instructions": [
           {
             "content": "hello",
@@ -2333,6 +2357,12 @@ expression: catalog()
         "summary": "hello",
         "type": "diff"
       },
+      "images": [
+        {
+          "data": "iVBORw0KGgo=",
+          "media_type": "image/png"
+        }
+      ],
       "instructions": [
         {
           "content": "hello",

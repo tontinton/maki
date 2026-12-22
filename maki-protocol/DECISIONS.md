@@ -311,7 +311,8 @@ Mutable host state kept beside the log drifts from what clients see.
 - `HistoryReset { keep_through, messages }` keeps the committed messages through
   `keep_through` (none when `None`) and appends `messages`. A rewind is a cut with no
   messages. A compaction, or any other rewrite of the history, keeps none and sends the
-  history as it now is. A fork or replace sends what it needs.
+  history as it now is. A fork or replace sends what it needs. The fold drops the settled
+  calls it leaves without a name (decision 31).
 - Host-side queue, pending asks, background list, config and title derive from the same
   fold. Whether a queued item is a steer changes where it queues and what joins a run,
   so it is fold state too (`QueueItem::steer`).
@@ -1210,6 +1211,8 @@ so a client can draw a call's row, its task tabs and its subagents from the fold
   moved and when a moved call ended, in epoch milliseconds by the host's clock.
 - `ToolOutput::instructions: Vec<InstructionFile>` is what a text output loaded beside its
   text.
+- `ToolOutput::images: Vec<Image>` is what a moved call's final result returned beside its
+  text (decision 31).
 - `SessionEvent::Subagent::plugin: Option<String>` is the plugin that opened the subagent.
 - `SessionEvent::PartBody { call, part, body: ToolBodyPatch }` is a change to the body of one
   part of a moved call.
@@ -1231,10 +1234,9 @@ would have lost its colors, its time, the files its call loaded and the tabs of 
 - On ACP, v1 and v2, the standard fields join the two again in the words the model read
   (`maki_agent::types::append_instruction_file`), so what other clients see does not change.
 - **Images.** Images beside a text output are not on the call. A client reads them from the
-  committed message. A copy on the call would put each one twice in the retained log and in
-  the prefix, and would keep those that compaction freed. The message does not say which call
-  an image came from. A field can be added later but never removed, so that link waits for
-  its first reader, and it will be a reference, never a copy.
+  committed message, where each names its call (decision 31). A copy on the call would put
+  each one twice in the retained log and in the prefix, and would keep those that compaction
+  freed. A moved call's final result is the one exception, since no message commits it.
 - **Header.** Only its first line, which is all a row shows. A reply can bring a new one,
   and `summary` follows it, so the two never disagree.
 - **Moved calls.** `backgrounded` means the call still runs in the background, so it is false
@@ -1332,3 +1334,62 @@ and without a UI the model's notice was the one trace of it, or nothing was when
   `UiAction`s. What it draws so reaches the host inside `AgentEvent::HostOnly`, which the
   tab and every relay on the way pass on unseen. The tab still answers the permission asks
   of such work itself, so the host is not told of them.
+
+## 31. Images name their call, and a reset drops the calls it cut
+
+**Decision.** Three additions let a client draw from the fold what a tab drew from agent
+events, for as long as the transcript shows it:
+- `ContentBlock::Image::tool_use_id: Option<String>` is the call that returned the image,
+  whose result is in the same message. `ToolOutput::images` holds those of a moved call's
+  final result.
+- `SubagentEnd::ended_at: Option<u64>` is when the subagent ended, in epoch milliseconds by
+  the host's clock.
+- `SessionView` drops the settled calls a `HistoryReset` leaves without a name in the
+  transcript.
+
+This extends decisions 11, 29 and 30. The fields are additive (decision 2) and left out when
+empty.
+
+**Why.** A client draws a tool's images under its row, `/tasks` shows how long a subagent
+ran, also after a resync, and a long session would keep every call it ever made.
+
+**Consequences.**
+- **A field, not a variant.** What an older build must not lose goes in a new variant of
+  `ContentBlock`. Here an older build that rewrites a session loses only the link. The image,
+  the result and what the model reads stay, and the image is then drawn under no row, as one
+  stored before the link. A new variant would cost an older build the image itself.
+- **An unmatched link is no link.** The repair of a history can take a result and leave its
+  image, and a plugin can write any id. So a reader that finds no result of that call in the
+  same message treats the image as one without a link.
+- **Stored.** The link is in the session file, so it survives a reload, which no event would.
+- **Never sent.** No request carries the link, and its bytes are what they were, so no prompt
+  cache is lost. The Anthropic codec, the only one that sends blocks as they serialize,
+  writes an image without it. Eviction and repair work on the copy a request carries, and
+  history keeps the image and its link. `-p --verbose` and the SDK leave it out too, since
+  they print what Claude Code does.
+- **Moved calls.** The final result of a moved call reaches the model as a notice of text
+  alone, so its images were in no message. They ride the call's last upserts. Putting them in
+  the notice would have changed what the model reads and pays for.
+- **An image output** (`ToolContent::Image`) carries its image on the call already, moved or
+  not. The committed result of one that did not move holds it too, and names the call. So a
+  client draws the images on the call when it has any, and the linked ones otherwise, and
+  shows each once. After a reload only the linked ones are left.
+- **A subagent's end** has one place in the projection, whether its stream closed or the
+  session ended first, so every end has a time. It is never before `started_at`, since the
+  clock may step back.
+- **What a reset drops.** A settled call, with its body and those of its parts, that the
+  remaining transcript has no `tool_use` for. A call stays while something may still be said
+  of it: it is open, it runs in the background, a subagent runs under it, or its `tool_use`
+  has no result yet. The next reset asks again, so none stays for good.
+- **What stays.** Pruning a `task` call leaves the thread of its subagent in the fold, since
+  the TUI keeps those chats. So a long session still gathers child threads.
+- **Prefix.** The rule reads the view and the event alone, so a client folded from the prefix
+  drops the same calls as one that stayed connected.
+- **Readers.** None needs a dropped call. An ask stands only on an open one. Plugin sessions
+  are told from a call's subagents while they run, and that keeps the call. ACP offers to
+  cancel, and lists as background, only open and moved ones. `-p` and the SDK keep their own
+  record of the calls they started.
+- **A late report** of a dropped call's parts (decision 29) brings it back until the next
+  reset. No `tool_use` names it, so it has no row, but its task tab may still be open. The
+  fold dropped the part bodies with the call, so after a reset the host sends each one as a
+  `Replace` again. ACP v1 then tells the call's end once more, with the same fields.

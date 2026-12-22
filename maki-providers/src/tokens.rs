@@ -310,9 +310,10 @@ mod tests {
     fn images_are_charged_even_though_their_bytes_are_not() {
         let with_image = [Message {
             role: Role::User,
-            content: vec![ContentBlock::Image {
-                source: ImageSource::new(ImageMediaType::Png, "".into()),
-            }],
+            content: vec![ContentBlock::image(ImageSource::new(
+                ImageMediaType::Png,
+                "".into(),
+            ))],
             ..Default::default()
         }];
         let empty_text = [text_message(0)];

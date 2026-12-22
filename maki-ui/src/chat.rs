@@ -248,7 +248,7 @@ impl Chat {
             }
             AgentEvent::TurnComplete(turn) => {
                 for block in turn.message.content {
-                    if let ContentBlock::Image { source } = block {
+                    if let ContentBlock::Image { source, .. } = block {
                         self.messages_panel.flush();
                         self.messages_panel.push(DisplayMessage::with_images(
                             DisplayRole::Assistant,
@@ -847,7 +847,7 @@ pub fn history_to_display(
                         ContentBlock::Text { text } if !text.is_empty() => {
                             display.push(DisplayMessage::new(DisplayRole::Assistant, text.clone()));
                         }
-                        ContentBlock::Image { source } => {
+                        ContentBlock::Image { source, .. } => {
                             display.push(DisplayMessage::with_images(
                                 DisplayRole::Assistant,
                                 String::new(),
@@ -1031,7 +1031,7 @@ fn user_images(msg: &Message) -> Vec<ImageSource> {
     msg.content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Image { source } => Some(source.clone()),
+            ContentBlock::Image { source, .. } => Some(source.clone()),
             _ => None,
         })
         .collect()
@@ -1088,22 +1088,20 @@ mod tests {
     #[test_case("", IMAGE_PLACEHOLDER ; "image_only")]
     fn history_delivers_images_without_synthetic_or_tool_attachments(text: &str, expected: &str) {
         let mut hidden = Message::synthetic(USER_TEXT.into());
-        hidden.content.push(ContentBlock::Image { source: image() });
+        hidden.content.push(ContentBlock::image(image()));
         let mut observation = Message::observation(USER_TEXT.into());
-        observation
-            .content
-            .push(ContentBlock::Image { source: image() });
+        observation.content.push(ContentBlock::image(image()));
         let tool_result = Message {
             role: Role::User,
             content: vec![
                 ContentBlock::tool_result(TASK_ID, USER_TEXT, false),
-                ContentBlock::Image { source: image() },
+                ContentBlock::image(image()),
             ],
             ..Default::default()
         };
         let assistant = Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::Image { source: image() }],
+            content: vec![ContentBlock::image(image())],
             ..Default::default()
         };
         let display = history_to_display(
@@ -1149,7 +1147,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![
                     ContentBlock::Text { text: text.into() },
-                    ContentBlock::Image { source: image() },
+                    ContentBlock::image(image()),
                 ],
                 ..Default::default()
             },

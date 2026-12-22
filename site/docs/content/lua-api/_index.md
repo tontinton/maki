@@ -5692,12 +5692,16 @@ session reopens, and is nil when the message has none.
 { type = "redacted_thinking", data }
 { type = "tool_use", id, name, input, thought_signature? }
 { type = "tool_result", tool_use_id, content, is_error?, loaded_tools? }
-{ type = "image", source = maki.image.Image }
+{ type = "image", source = maki.image.Image, tool_use_id? }
 ```
 
 `signature`, `thought_signature`, `data` and `loaded_tools` are opaque:
-pass them through untouched. A block type this build does not know comes
-as its raw table. JSON null is `maki.NIL`.
+pass them through untouched. `tool_use_id` on an image names the call whose
+result it came with. It is nil when that call is unknown, which does not
+mean the user attached the image: images of tools stored by older versions
+have none either. An id with no `tool_result` in the same message counts as
+nil. A block type this build does not know comes as its raw table. JSON null
+is `maki.NIL`.
 
 A live session is read from memory, unsaved messages included, any other
 from disk.

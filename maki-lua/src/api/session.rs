@@ -129,6 +129,7 @@ const CONTENT_KEY: &str = "content";
 const SOURCE_KEY: &str = "source";
 const TYPE_KEY: &str = "type";
 const BLOCK_IMAGE: &str = "image";
+const TOOL_USE_ID_KEY: &str = "tool_use_id";
 const CURRENT_WINDOW_ID: &str = "current";
 const WINDOW_KEY: &str = "window";
 const ID_KEY: &str = "id";
@@ -416,7 +417,11 @@ pub(crate) fn message_table(lua: &Lua, message: &Message) -> LuaResult<Value> {
 }
 
 fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
-    let ContentBlock::Image { source } = block else {
+    let ContentBlock::Image {
+        source,
+        tool_use_id,
+    } = block
+    else {
         let json = serde_json::to_value(block).map_err(mlua::Error::external)?;
         return json_to_lua_exact(lua, &json);
     };
@@ -426,6 +431,9 @@ fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
         SOURCE_KEY,
         lua.create_userdata(LuaImage::from_source(source.clone()))?,
     )?;
+    if let Some(call) = tool_use_id {
+        table.set(TOOL_USE_ID_KEY, call.as_str())?;
+    }
     Ok(Value::Table(table))
 }
 
@@ -528,12 +536,16 @@ async fn export(
 /// { type = "redacted_thinking", data }
 /// { type = "tool_use", id, name, input, thought_signature? }
 /// { type = "tool_result", tool_use_id, content, is_error?, loaded_tools? }
-/// { type = "image", source = maki.image.Image }
+/// { type = "image", source = maki.image.Image, tool_use_id? }
 /// ```
 ///
 /// `signature`, `thought_signature`, `data` and `loaded_tools` are opaque:
-/// pass them through untouched. A block type this build does not know comes
-/// as its raw table. JSON null is `maki.NIL`.
+/// pass them through untouched. `tool_use_id` on an image names the call whose
+/// result it came with. It is nil when that call is unknown, which does not
+/// mean the user attached the image: images of tools stored by older versions
+/// have none either. An id with no `tool_result` in the same message counts as
+/// nil. A block type this build does not know comes as its raw table. JSON null
+/// is `maki.NIL`.
 ///
 /// A live session is read from memory, unsaved messages included, any other
 /// from disk.
@@ -2112,9 +2124,7 @@ mod tests {
     }
 
     fn image() -> ContentBlock {
-        ContentBlock::Image {
-            source: ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()),
-        }
+        ContentBlock::image(ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()))
     }
 
     /// Something of every shape a stored transcript holds, the opaque fields
@@ -2140,12 +2150,18 @@ mod tests {
                     input_error: None,
                 },
             ]),
-            user(vec![ContentBlock::ToolResult {
-                tool_use_id: TOOL_ID.into(),
-                content: TOOL_OUTPUT.into(),
-                is_error: true,
-                loaded_tools: vec![TOOL_NAME.into()],
-            }]),
+            user(vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: TOOL_ID.into(),
+                    content: TOOL_OUTPUT.into(),
+                    is_error: true,
+                    loaded_tools: vec![TOOL_NAME.into()],
+                },
+                ContentBlock::Image {
+                    source: ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()),
+                    tool_use_id: Some(TOOL_ID.into()),
+                },
+            ]),
             Message {
                 kind: MessageKind::ContextUpdate(Arc::new(FactsUpdate {
                     cwd: Some(FACTS_CWD.into()),
@@ -2466,7 +2482,7 @@ mod tests {
     async fn an_image_source_is_a_handle_sharing_the_payload() {
         let id = MakiId::generate();
         let block = image();
-        let ContentBlock::Image { source } = &block else {
+        let ContentBlock::Image { source, .. } = &block else {
             unreachable!()
         };
         let payload = Arc::clone(&source.data);
@@ -2813,7 +2829,7 @@ mod tests {
         let [Message { content, .. }] = session.messages() else {
             panic!("expected one message");
         };
-        let [ContentBlock::Image { source }] = content.as_slice() else {
+        let [ContentBlock::Image { source, .. }] = content.as_slice() else {
             panic!("expected one image block");
         };
         assert_eq!(source.media_type, ImageMediaType::Png);
