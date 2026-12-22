@@ -148,6 +148,8 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 
 `output_file` is always empty. Maki keeps subagent transcripts in the session.
 
+A subagent cut by SIGTERM, or killed along with its process, can go on in a later run. The `task` plugin saves its conversation after every round, in the session's data dir. Resume the session with `-r <id>` and have the model call `task` with `{"resume":"<tool_use_id>"}`, the id of the cut `task` call. The subagent picks up from the last round it saved. A subagent that finished, or that someone stopped on purpose, leaves nothing to resume.
+
 ## Stopping a Run
 
 `Ctrl+C` (SIGINT) or SIGTERM stops a `--print` or SDK run without leaving work behind. Maki cancels the turn in flight, stops the background tasks, and kills the processes its tools started. It then sends the result as usual. If a turn was running, the result holds what that turn produced so far, with `"stop_reason":"cancelled"` and `"is_error":true`. Results that never reached the model get the same warning as a timeout, ending in `before the session stopped`.
