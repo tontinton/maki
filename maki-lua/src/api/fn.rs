@@ -14,7 +14,7 @@ use crate::api::fs::expand_tilde;
 use crate::api::keymap::{InputMode, KeymapWriter};
 use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
 use crate::api::util::convert::TableExt;
-use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::jobs::{
     CallbackUpdate, CallbackUpdates, JobCommand, JobEvent, JobOwner, JobSnapshot, JobSpec,
     MAX_TAIL_LINES, Redirect, deliver_job_event,
@@ -229,10 +229,8 @@ fn job_name(opts: &Table) -> LuaResult<Option<String>> {
 #[lua_fn(guard = Run)]
 fn jobfind(lua: &Lua, #[ctx] plugin: Arc<str>, name: String) -> LuaResult<Pair<u32>> {
     let task_id = active_task_id(lua);
-    match with_jobs(lua, |store| store.find_named(&name, task_id, &plugin)) {
-        Some(id) => Ok((Some(id), None)),
-        None => Ok(err_pair(JOB_NOT_FOUND_ERR)),
-    }
+    let found = with_jobs(lua, |store| store.find_named(&name, task_id, &plugin));
+    Ok(pair(found.ok_or(JOB_NOT_FOUND_ERR)))
 }
 
 fn parse_scope(lua: &Lua, plugin: &Arc<str>, scope: Value) -> LuaResult<JobOwner> {
@@ -281,10 +279,9 @@ fn parse_scope(lua: &Lua, plugin: &Arc<str>, scope: Value) -> LuaResult<JobOwner
 #[lua_fn(guard = Run)]
 fn jobinfo(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<Pair<Value>> {
     let task_id = active_task_id(lua);
-    match with_jobs(lua, |store| store.snapshot(job_id, task_id, &plugin)) {
-        Some(snap) => Ok((Some(Value::Table(snapshot_table(lua, &snap, true)?)), None)),
-        None => Ok(err_pair(JOB_NOT_FOUND_ERR)),
-    }
+    let snap = with_jobs(lua, |store| store.snapshot(job_id, task_id, &plugin));
+    let snap = try_pair!(snap.ok_or(JOB_NOT_FOUND_ERR));
+    Ok((Some(Value::Table(snapshot_table(lua, &snap, true)?)), None))
 }
 
 /// Attach (or replace) callbacks on a job this plugin can see. This is how a
@@ -359,13 +356,7 @@ fn callback_update(lua: &Lua, opts: &Table, key: &str) -> LuaResult<CallbackUpda
 /// local jobs = maki.fn.joblist(maki.session.current())
 #[lua_fn(guard = Run)]
 fn joblist(lua: &Lua, #[ctx] plugin: Arc<str>, session: Option<String>) -> LuaResult<Pair<Value>> {
-    let filter = match session {
-        Some(raw) => match raw.parse::<MakiId>() {
-            Ok(id) => Some(id),
-            Err(e) => return Ok(err_pair(e.to_string())),
-        },
-        None => None,
-    };
+    let filter = try_pair!(session.map(|raw| raw.parse::<MakiId>()).transpose());
     let task_id = active_task_id(lua);
     let snaps = with_jobs(lua, |store| store.list(filter, task_id, &plugin));
     let result = lua.create_table()?;
