@@ -510,7 +510,7 @@ pub fn highlight_ansi(lang: &str, code: &str, bg: SegmentColor) -> String {
 }
 
 pub struct CodeHighlighter {
-    grammar: Option<Arc<treesitter::Grammar>>,
+    tree_sitter: Option<treesitter::Incremental>,
     start_parse: ParseState,
     start_highlight: HighlightState,
     checkpoint_parse: ParseState,
@@ -527,7 +527,7 @@ impl CodeHighlighter {
         let parse = ParseState::new(syntax);
         let highlight = HighlightState::new(&highlighter, ScopeStack::new());
         Self {
-            grammar: treesitter::native_grammar(lang),
+            tree_sitter: treesitter::Incremental::new(lang),
             start_parse: parse.clone(),
             start_highlight: highlight.clone(),
             checkpoint_parse: parse,
@@ -546,8 +546,8 @@ impl CodeHighlighter {
     }
 
     pub fn update(&mut self, code: &str) -> &[Vec<StyledSegment>] {
-        if let Some(grammar) = &self.grammar {
-            self.cached_segments = grammar.highlight(code);
+        if let Some(tree_sitter) = &mut self.tree_sitter {
+            tree_sitter.update(code, &mut self.cached_segments);
             return &self.cached_segments;
         }
         let raw_lines: Vec<&str> = LinesWithEndings::from(code).collect();

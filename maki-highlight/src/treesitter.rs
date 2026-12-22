@@ -15,7 +15,9 @@ use regex::Regex;
 use syntect::highlighting::{Highlighter as SynHighlighter, Style as SynStyle};
 use syntect::parsing::Scope;
 use syntect::util::LinesWithEndings;
-use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{
+    InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator, Tree,
+};
 
 use crate::predicates::predicates_hold;
 use crate::scopes::helix_to_textmate_scope;
@@ -25,7 +27,6 @@ const UNSTYLED_CAPTURES: &[&str] = &["spell", "nospell", "conceal"];
 const PLAIN_CAPTURE: &str = "none";
 const PRIVATE_CAPTURE_PREFIX: char = '_';
 const SCOPE_SEPARATOR: char = '.';
-const UNPAINTED: u16 = 0;
 
 /// nvim-treesitter capture names that Helix themes spell differently. Matched
 /// on whole segments, so `number.float` becomes `constant.numeric.float`.
@@ -177,27 +178,42 @@ impl Grammar {
     /// `tree` is `code` parsed with [`Self::language`]. Without one, `code`
     /// comes back unstyled.
     pub fn paint(&self, code: &str, tree: Option<&Tree>) -> Vec<Vec<StyledSegment>> {
+        self.paint_from(0, code, tree, &self.palette())
+    }
+
+    fn palette(&self) -> Palette {
         let theme = theme();
         let syn_hl = SynHighlighter::new(&theme);
-        let base = syn_hl.style_for_stack(&[]);
-        let palette: Vec<Option<SynStyle>> = iter::once(Some(base))
-            .chain(
-                self.highlights
-                    .capture_names()
-                    .iter()
-                    .map(|name| capture_style(&syn_hl, name)),
-            )
-            .collect();
+        Palette {
+            base: syn_hl.style_for_stack(&[]),
+            captures: self
+                .highlights
+                .capture_names()
+                .iter()
+                .map(|name| capture_style(&syn_hl, name))
+                .collect(),
+        }
+    }
 
-        let mut painted = vec![UNPAINTED; code.len()];
+    /// Only the lines from `start` on, which must be the start of a line.
+    fn paint_from(
+        &self,
+        start: usize,
+        code: &str,
+        tree: Option<&Tree>,
+        palette: &Palette,
+    ) -> Vec<Vec<StyledSegment>> {
+        let mut painted = vec![None; code.len() - start];
         if let Some(tree) = tree {
             let mut regex_cache = self.regex_cache.lock().unwrap_or_else(|e| e.into_inner());
             let mut cursor = QueryCursor::new();
+            cursor.set_byte_range(start..code.len());
             let mut captures = cursor.captures(&self.highlights, tree.root_node(), code.as_bytes());
             while let Some((matched, index)) = captures.next() {
                 let capture = matched.captures()[*index];
-                let slot = capture.index as usize + 1;
-                if palette[slot].is_some()
+                let range = capture.node.byte_range();
+                if range.end > start
+                    && let Some(style) = palette.captures[capture.index as usize]
                     && predicates_hold(
                         &self.highlights,
                         matched.pattern_index,
@@ -206,30 +222,106 @@ impl Grammar {
                         &mut regex_cache,
                     )
                 {
-                    painted[capture.node.byte_range()].fill(slot as u16);
+                    painted[range.start.saturating_sub(start)..range.end - start].fill(Some(style));
                 }
             }
         }
 
         let mut line_start = 0;
-        LinesWithEndings::from(code)
+        LinesWithEndings::from(&code[start..])
             .map(|line| {
                 let painted = &painted[line_start..];
                 line_start += line.len();
-                split_line(line.trim_end_matches('\n'), painted, &palette, base)
+                split_line(line.trim_end_matches('\n'), painted, palette.base)
             })
             .collect()
     }
 }
 
-fn split_line(
-    line: &str,
-    painted: &[u16],
-    palette: &[Option<SynStyle>],
+struct Palette {
     base: SynStyle,
-) -> Vec<StyledSegment> {
+    captures: Vec<Option<SynStyle>>,
+}
+
+/// Highlights a block that keeps growing. Only the lines a change reaches are
+/// parsed and painted again. A pattern that matches an earlier line only
+/// because of a later one can miss, until the finished block is highlighted
+/// whole.
+pub(crate) struct Incremental {
+    grammar: Arc<Grammar>,
+    palette: Palette,
+    parser: Parser,
+    code: String,
+    tree: Option<Tree>,
+}
+
+impl Incremental {
+    /// `None` when `lang` has no [`native_grammar`].
+    pub(crate) fn new(lang: &str) -> Option<Self> {
+        let grammar = native_grammar(lang)?;
+        let mut parser = Parser::new();
+        parser.set_language(&grammar.language).ok()?;
+        Some(Self {
+            palette: grammar.palette(),
+            grammar,
+            parser,
+            code: String::new(),
+            tree: None,
+        })
+    }
+
+    /// `lines` holds what the last call left there.
+    pub(crate) fn update(&mut self, code: &str, lines: &mut Vec<Vec<StyledSegment>>) {
+        let shared = iter::zip(self.code.bytes(), code.bytes())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let edited = line_start(code.as_bytes(), shared);
+        if let Some(tree) = &mut self.tree {
+            tree.edit(&InputEdit {
+                start_byte: edited,
+                old_end_byte: self.code.len(),
+                new_end_byte: code.len(),
+                start_position: end_point(&code.as_bytes()[..edited]),
+                old_end_position: end_point(self.code.as_bytes()),
+                new_end_position: end_point(code.as_bytes()),
+            });
+        }
+        let tree = self.parser.parse(code, self.tree.as_ref());
+        let start = match (&self.tree, &tree) {
+            (Some(old), Some(new)) => old
+                .changed_ranges(new)
+                .map(|range| line_start(code.as_bytes(), range.start_byte))
+                .fold(edited, usize::min),
+            _ => 0,
+        };
+        lines.truncate(newlines(&code.as_bytes()[..start]));
+        lines.extend(
+            self.grammar
+                .paint_from(start, code, tree.as_ref(), &self.palette),
+        );
+        self.tree = tree;
+        code.clone_into(&mut self.code);
+    }
+}
+
+fn newlines(text: &[u8]) -> usize {
+    text.iter().filter(|&&byte| byte == b'\n').count()
+}
+
+fn line_start(text: &[u8], at: usize) -> usize {
+    text[..at.min(text.len())]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1)
+}
+
+fn end_point(text: &[u8]) -> Point {
+    Point::new(newlines(text), text.len() - line_start(text, text.len()))
+}
+
+fn split_line(line: &str, painted: &[Option<SynStyle>], base: SynStyle) -> Vec<StyledSegment> {
     let segment = |start: usize, end: usize| {
-        let style = palette[painted[start] as usize].unwrap_or(base);
+        let style = painted[start].unwrap_or(base);
         StyledSegment::from_syntect(style, normalize_text(&line[start..end]))
     };
     if line.is_empty() {
@@ -291,7 +383,7 @@ mod tests {
 
     use super::*;
     use crate::tests::exclusive_globals;
-    use crate::{SegmentColor, set_theme, theme_generation};
+    use crate::{CodeHighlighter, SegmentColor, set_theme, theme_generation};
 
     const OWNER: &str = "bash_plugin";
     const LANG: &str = "bash_ts";
@@ -402,6 +494,30 @@ mod tests {
         register_bash(LANG, QUERY);
         let lines = crate::highlight_code(LANG, "ls", "echo one\necho two");
         assert_eq!(lines.len(), 1);
+    }
+
+    /// The `}` changes how the finished `ls` line above it parses.
+    const STREAMED: &str = "f() {\nls\n# é\n}\nls 'a\nb' # one\nif ls; then\n  ls\nfi\n\nls";
+
+    #[test]
+    fn streaming_a_block_matches_highlighting_it_whole() {
+        let _guard = exclusive_globals();
+        set_theme(theme_of(&[
+            ("comment", COMMENT),
+            ("entity.name.function", FUNCTION),
+        ]));
+        register_bash(LANG, QUERY);
+        let mut streaming = CodeHighlighter::new(LANG);
+
+        let grown = STREAMED.char_indices().map(|(end, _)| &STREAMED[..end]);
+        let shrunk_then_replaced = ["ls 'a\nls", "ls 'a", "ls # b\nls", ""];
+        for code in grown.chain([STREAMED]).chain(shrunk_then_replaced) {
+            assert_eq!(
+                streaming.update(code),
+                crate::highlight_code(LANG, code, ""),
+                "{code:?}"
+            );
+        }
     }
 
     #[test]
