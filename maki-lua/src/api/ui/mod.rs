@@ -23,7 +23,6 @@ use crate::api::util::command::{
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
-use crate::docs::{FnDoc, ParamDoc};
 use crate::key::Key;
 use crate::plugin_permissions::{PluginReach, SENDS_PROMPT, require};
 pub(crate) mod blit;
@@ -1406,28 +1405,69 @@ fn open_win(
     Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
 }
 
-#[allow(non_upper_case_globals)]
-pub(crate) const set_status_hint__doc: FnDoc = FnDoc {
-    name: "set_status_hint",
-    args: "{spans}, {opts?}",
-    desc: "Shows your plugin's key hints in the status bar. Other plugins' hints are not affected. By default the hints show in every tab, even when set from a tool call. With `opts.session` they show only in that session's tab, replacing your every-tab hints there, and are cleared when the session leaves the tab.",
-    params: &[
-        ParamDoc {
-            name: "{spans}",
-            ty: "table|nil",
-            desc: "Sequence of {key, label} pairs, e.g. `{{\"q\", \"quit\"}, {\"j\", \"down\"}}`. nil clears your hints for `opts.session`, or all your hints if `opts.session` is not set.",
-        },
-        ParamDoc {
-            name: "{opts}",
-            ty: "table?",
-            desc: "`session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.",
-        },
-    ],
-    returns: "",
-    guard: None,
-    value: false,
-    example: "maki.ui.set_status_hint({ {\"q\", \"quit\"}, {\"j\", \"down\"} })\n-- later, clear them:\nmaki.ui.set_status_hint(nil)\n\n-- Only in the tab of the session that is running a turn:\nmaki.api.create_autocmd(\"TurnStart\", {\n  callback = function(ev)\n    maki.ui.set_status_hint({ {\"Esc\", \"cancel\"} }, { session = ev.data.session_id })\n  end,\n})\nmaki.api.create_autocmd(\"TurnEnd\", {\n  callback = function(ev)\n    maki.ui.set_status_hint(nil, { session = ev.data.session_id })\n  end,\n})",
-};
+/// Shows your plugin's key hints in the status bar. Other plugins' hints are
+/// not affected. By default the hints show in every tab, even when set from a
+/// tool call. With `opts.session` they show only in that session's tab,
+/// replacing your every-tab hints there, and are cleared when the session
+/// leaves the tab.
+///
+/// @param spans table|nil Sequence of {key, label} pairs, e.g. `{{"q", "quit"}, {"j", "down"}}`. nil clears your hints for `opts.session`, or all your hints if `opts.session` is not set.
+/// @param opts table? `session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.
+/// @return
+/// @example
+/// maki.ui.set_status_hint({ {"q", "quit"}, {"j", "down"} })
+/// -- later, clear them:
+/// maki.ui.set_status_hint(nil)
+///
+/// -- Only in the tab of the session that is running a turn:
+/// maki.api.create_autocmd("TurnStart", {
+///   callback = function(ev)
+///     maki.ui.set_status_hint({ {"Esc", "cancel"} }, { session = ev.data.session_id })
+///   end,
+/// })
+/// maki.api.create_autocmd("TurnEnd", {
+///   callback = function(ev)
+///     maki.ui.set_status_hint(nil, { session = ev.data.session_id })
+///   end,
+/// })
+#[lua_fn]
+fn set_status_hint(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    spans: mlua::Value,
+    opts: Option<Table>,
+) -> LuaResult<()> {
+    let session = match &opts {
+        Some(opts) => {
+            reject_unknown_fields(opts, &[SESSION_OPT], SET_STATUS_HINT)?;
+            session_opt(SET_STATUS_HINT, opts)?
+        }
+        None => None,
+    };
+    let spans = match spans {
+        mlua::Value::Nil => Vec::new(),
+        mlua::Value::Table(tbl) => tbl
+            .sequence_values::<Table>()
+            .map(|entry| {
+                let entry = entry?;
+                Ok((
+                    entry.get::<String>(1)?,
+                    entry.get::<String>(2).unwrap_or_default(),
+                ))
+            })
+            .collect::<LuaResult<_>>()?,
+        _ => {
+            return Err(mlua::Error::runtime(
+                "set_status_hint expects a table or nil",
+            ));
+        }
+    };
+    if let Some(mut store) = lua.app_data_mut::<HintStore>() {
+        store.set(plugin, session, spans);
+    }
+    publish_hint_snapshot(lua);
+    Ok(())
+}
 
 lua_table! {
     /// Functions for building interactive UI. Create buffers to hold
@@ -1644,42 +1684,7 @@ pub(crate) fn create_ui_table(
     input_submit__register(&t, lua, ui_action_tx.clone(), reach)?;
     open_win__register(&t, lua, ui_action_tx, Arc::clone(&plugin))?;
 
-    let p = Arc::clone(&plugin);
-    t.set(
-        SET_STATUS_HINT,
-        lua.create_function(move |lua, (value, opts): (mlua::Value, Option<Table>)| {
-            let session = match &opts {
-                Some(opts) => {
-                    reject_unknown_fields(opts, &[SESSION_OPT], SET_STATUS_HINT)?;
-                    session_opt(SET_STATUS_HINT, opts)?
-                }
-                None => None,
-            };
-            let spans = match value {
-                mlua::Value::Nil => Vec::new(),
-                mlua::Value::Table(tbl) => tbl
-                    .sequence_values::<Table>()
-                    .map(|entry| {
-                        let entry = entry?;
-                        Ok((
-                            entry.get::<String>(1)?,
-                            entry.get::<String>(2).unwrap_or_default(),
-                        ))
-                    })
-                    .collect::<LuaResult<_>>()?,
-                _ => {
-                    return Err(mlua::Error::runtime(
-                        "set_status_hint expects a table or nil",
-                    ));
-                }
-            };
-            if let Some(mut store) = lua.app_data_mut::<HintStore>() {
-                store.set(Arc::clone(&p), session, spans);
-            }
-            publish_hint_snapshot(lua);
-            Ok(())
-        })?,
-    )?;
+    set_status_hint__register(&t, lua, plugin)?;
 
     Ok(t)
 }
