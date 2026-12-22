@@ -1806,11 +1806,12 @@ fn parse_start_annotation(spec: &Table, schema: &Value) -> LuaResult<Option<Star
 }
 
 pub(crate) fn permission_keys() -> String {
-    Permission::ALL
-        .iter()
-        .map(|p| p.manifest_key())
-        .collect::<Vec<_>>()
-        .join(", ")
+    manifest_keys(Permission::ALL)
+}
+
+pub(crate) fn manifest_keys(perms: &[Permission]) -> String {
+    let keys: Vec<&str> = perms.iter().map(|perm| perm.manifest_key()).collect();
+    keys.join(", ")
 }
 
 /// Reads both keys together, so the pair enters the runtime whole and only

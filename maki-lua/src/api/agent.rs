@@ -53,7 +53,7 @@ use crate::api::checkpoint_file::{self, CheckpointFile};
 use crate::api::fs::make_absolute;
 use crate::api::model::stale_tier_err;
 use crate::api::session::{not_live, required_session};
-use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
+use crate::api::tool::{audiences_to_lua, format_name, manifest_keys, parse_audience};
 use crate::api::ui::buf::{BufHandle, default_click};
 use crate::api::util::command::UiAction;
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_tool_result};
@@ -251,11 +251,6 @@ fn delegated_reach(
         clauses.join("; "),
         fixes.join(", ")
     ))
-}
-
-fn manifest_keys(perms: &[Permission]) -> String {
-    let keys: Vec<&str> = perms.iter().map(|perm| perm.manifest_key()).collect();
-    keys.join(", ")
 }
 
 /// Task scope remembers the opening task so its end can retire the entry.
