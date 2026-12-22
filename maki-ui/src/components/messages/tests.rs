@@ -1072,14 +1072,14 @@ fn chat_item(
 #[test]
 fn a_closed_plugin_item_updates_label_and_text() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.plugin_item_start(&chat_item(
+    panel.upsert_plugin_item(&chat_item(
         "job-1",
         "monitor",
         "cargo test",
         ChatItemStatus::Running,
         None,
     ));
-    panel.plugin_item_finish(&chat_item(
+    panel.upsert_plugin_item(&chat_item(
         "job-1",
         "ci",
         "cargo test done",
@@ -1098,7 +1098,7 @@ fn a_closed_plugin_item_updates_label_and_text() {
         "the title replaces the progress text without a detail"
     );
 
-    panel.plugin_item_finish(&chat_item(
+    panel.upsert_plugin_item(&chat_item(
         "job-1",
         "ci",
         "cargo test done",
@@ -1623,15 +1623,17 @@ fn toggle_instruction_segment_expands_and_collapses() {
         written_path: None,
         backgrounded: false,
     });
-    rebuild(&mut panel);
+    let area = Rect::new(0, 0, 80, 5);
+    render(&mut panel, area.width, area.height);
 
     let inst_id = segment::instruction_id("t1");
     let collapsed = seg_line_count(&panel, &inst_id);
+    panel.scroll_to_segment(panel.cache.find_by_tool_id(&inst_id).unwrap());
 
-    panel.toggle_expansion(&inst_id);
+    assert!(panel.toggle_at(area.y, area));
     assert!(seg_line_count(&panel, &inst_id) > collapsed);
 
-    panel.toggle_expansion(&inst_id);
+    assert!(panel.toggle_at(area.y, area));
     assert_eq!(seg_line_count(&panel, &inst_id), collapsed);
 }
 

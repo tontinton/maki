@@ -24,7 +24,7 @@ use maki_agent::{
     ToolOutput, ToolStartEvent, display_order, observation_detail,
 };
 use maki_config::{ToolOutputLines, UiConfig};
-use maki_lua::{ChatItem, ChatItemStatus, LuaCommandInfo, WinView};
+use maki_lua::{ChatItem, LuaCommandInfo, WinView};
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
 use ratatui::Frame;
@@ -633,12 +633,7 @@ impl Chat {
     /// spinner item, a terminal status closes it, creating the row when its
     /// running call never reached the transcript.
     pub(crate) fn apply_chat_item(&mut self, item: &ChatItem) {
-        match item.status {
-            ChatItemStatus::Running => self.messages_panel.plugin_item_start(item),
-            ChatItemStatus::Done | ChatItemStatus::Failed | ChatItemStatus::Cancelled => {
-                self.messages_panel.plugin_item_finish(item);
-            }
-        }
+        self.messages_panel.upsert_plugin_item(item);
     }
 
     pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
@@ -1051,6 +1046,7 @@ mod tests {
         TurnCompleteEvent,
     };
     use maki_config::UiConfig;
+    use maki_lua::ChatItemStatus;
     use maki_providers::{ImageMediaType, TaskAnswer, TaskEnd, TaskSettled};
     use test_case::test_case;
 
