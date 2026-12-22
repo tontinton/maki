@@ -2434,21 +2434,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn callback_string_lands_in_targeted_prompt_only() {
+    #[test_case(r#""from_hint""# ; "string")]
+    #[test_case(r#"function() return "from_hint" end"# ; "callback")]
+    fn hint_lands_in_the_targeted_prompt_only(content: &str) {
         let (_host, slots) = slots_from(
-            "cb",
-            r#"
-            maki.api.register_prompt_hint({
-                slot = "tool_usage",
-                prompt = "general",
-                content = function() return "from_cb" end,
-            })
-            "#,
+            "hint",
+            &format!(
+                r#"maki.api.register_prompt_hint({{ slot = "tool_usage", prompt = "general", content = {content} }})"#
+            ),
         );
         assert_eq!(
             contents(&slots, PromptId::General, Slot::ToolUsage),
-            ["from_cb"]
+            ["from_hint"]
         );
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
     }
@@ -2682,31 +2679,6 @@ mod tests {
     }
 
     #[test]
-    fn content_required() {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let r = host.load_source("bad", r#"maki.api.set_prompt({ slot = "identity" })"#);
-        assert!(r.is_err());
-        assert!(r.unwrap_err().to_string().contains("'content' is required"));
-    }
-
-    #[test]
-    fn set_prompt_sets_identity() {
-        let (_host, slots) = slots_from(
-            "setter",
-            r#"
-            maki.api.set_prompt({
-                slot = "identity",
-                content = "New identity",
-            })
-            "#,
-        );
-        assert_eq!(
-            contents(&slots, PromptId::System, Slot::Identity),
-            ["New identity"]
-        );
-    }
-
-    #[test]
     fn set_prompt_explicit_system_prompt() {
         let (_host, slots) = slots_from(
             "setter",
@@ -2724,35 +2696,6 @@ mod tests {
         );
         assert!(contents(&slots, PromptId::Research, Slot::Identity).is_empty());
         assert!(contents(&slots, PromptId::General, Slot::Identity).is_empty());
-    }
-
-    #[test]
-    fn prompt_field_targets_specific_prompt() {
-        let (_host, slots) = slots_from(
-            "targeter",
-            r#"
-            maki.api.register_prompt_hint({
-                slot = "tool_usage",
-                prompt = "general",
-                content = "General hint",
-            })
-            "#,
-        );
-        assert_eq!(
-            contents(&slots, PromptId::General, Slot::ToolUsage),
-            ["General hint"]
-        );
-        assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
-    }
-
-    #[test]
-    fn set_prompt_invalid_prompt_rejected() {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let r = host.load_source(
-            "bad",
-            r#"maki.api.set_prompt({ slot = "identity", prompt = "nope", content = "x" })"#,
-        );
-        assert!(r.is_err());
     }
 
     #[test]
@@ -2804,26 +2747,17 @@ mod tests {
         assert!(!assemble(PromptId::Plan, &slots, "").contains("never lands"));
     }
 
-    #[test]
-    fn empty_prompt_table_is_rejected() {
+    #[test_case(r#"set_prompt({ slot = "identity" })"#, "'content' is required" ; "content_missing")]
+    #[test_case(r#"register_prompt_hint({ slot = "tool_usage", content = "" })"#, "empty" ; "content_empty")]
+    #[test_case(r#"set_prompt({ slot = "identity", prompt = "nope", content = "x" })"#, "unknown 'prompt'" ; "prompt_unknown")]
+    #[test_case(r#"set_prompt({ slot = "identity", prompt = {}, content = "x" })"#, "no sequence entries" ; "prompt_table_empty")]
+    fn invalid_prompt_call_says_why(call: &str, reason: &str) {
         let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let r = host.load_source(
-            "bad",
-            r#"maki.api.set_prompt({ slot = "identity", prompt = {}, content = "x" })"#,
-        );
-        assert!(r.is_err());
-        assert!(r.unwrap_err().to_string().contains("no sequence entries"));
-    }
-
-    #[test]
-    fn content_must_not_be_empty() {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let r = host.load_source(
-            "bad",
-            r#"maki.api.register_prompt_hint({ slot = "tool_usage", content = "" })"#,
-        );
-        assert!(r.is_err());
-        assert!(r.unwrap_err().to_string().contains("empty"));
+        let err = host
+            .load_source("bad", &format!("maki.api.{call}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(reason), "{err}");
     }
 
     #[test]
