@@ -1,10 +1,8 @@
 //! The OTLP resource: who is reporting, on what machine. The SDK's detectors
-//! read `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`, and `init.lua`
-//! goes on top, except for a service the environment names.
+//! read `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`.
 
 use std::env::consts;
 
-use maki_config::TelemetryConfig;
 use opentelemetry::{InstrumentationScope, Key, KeyValue};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::resource::{ResourceDetector, SdkProvidedResourceDetector};
@@ -23,7 +21,7 @@ const KEY_HOST_ARCH: &str = "host.arch";
 /// `:<executable>`.
 const UNKNOWN_SERVICE: &str = "unknown_service";
 
-pub fn build(lua: &TelemetryConfig) -> Resource {
+pub fn build() -> Resource {
     let env_name = service_name(&SdkProvidedResourceDetector.detect());
     Resource::builder()
         .with_attributes([
@@ -36,16 +34,7 @@ pub fn build(lua: &TelemetryConfig) -> Resource {
                 .is_none()
                 .then(|| KeyValue::new(KEY_SERVICE_NAME, DEFAULT_SERVICE_NAME)),
         )
-        .with_attributes(
-            lua.resource_attributes
-                .iter()
-                .flatten()
-                .map(|(key, value)| KeyValue::new(key.clone(), value.clone())),
-        )
-        .set(
-            env_name.or_else(|| lua.service_name.clone()),
-            |builder, name| builder.with_service_name(name),
-        )
+        .set(env_name, |builder, name| builder.with_service_name(name))
         .build()
 }
 
@@ -66,17 +55,16 @@ pub(crate) fn scope() -> InstrumentationScope {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::env;
 
     use opentelemetry::Value;
     use test_case::test_case;
 
     use super::*;
 
-    const LUA_NAME: &str = "from-lua";
+    const ENV_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
+    const ENV_RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
     const ENV_NAME: &str = "billing";
-    const CUSTOM_KEY: &str = "team";
-    const CUSTOM_VALUE: &str = "core";
 
     fn value(resource: &Resource, key: &'static str) -> Option<Value> {
         resource.get(&Key::from_static_str(key))
@@ -92,34 +80,21 @@ mod tests {
         assert_eq!(service_name(&resource).as_deref(), expected);
     }
 
-    #[test_case("OTEL_SERVICE_NAME", ENV_NAME; "service_name")]
-    #[test_case("OTEL_RESOURCE_ATTRIBUTES", "service.name=billing"; "resource_attributes")]
-    fn a_service_the_environment_names_beats_lua(env: &str, raw: &str) {
+    #[test_case(&[(ENV_SERVICE_NAME, ENV_NAME)], ENV_NAME; "service_name")]
+    #[test_case(&[(ENV_RESOURCE_ATTRIBUTES, "service.name=billing")], ENV_NAME; "resource_attributes")]
+    #[test_case(&[(ENV_SERVICE_NAME, ENV_NAME), (ENV_RESOURCE_ATTRIBUTES, "service.name=other")], ENV_NAME; "service_name_beats_resource_attributes")]
+    #[test_case(&[], DEFAULT_SERVICE_NAME; "maki_when_nothing_names_it")]
+    fn service_is_named_by(vars: &[(&str, &str)], expected: &'static str) {
         // Sound because nextest runs each test in its own process.
-        unsafe { std::env::set_var(env, raw) };
-        let resource = build(&TelemetryConfig {
-            service_name: Some(LUA_NAME.to_string()),
-            resource_attributes: Some(BTreeMap::from([(
-                KEY_SERVICE_NAME.to_string(),
-                LUA_NAME.to_string(),
-            )])),
-            ..TelemetryConfig::default()
-        });
-        assert_eq!(value(&resource, KEY_SERVICE_NAME), Some(ENV_NAME.into()));
-    }
-
-    #[test]
-    fn lua_service_name_beats_lua_attributes() {
-        let resource = build(&TelemetryConfig {
-            service_name: Some(LUA_NAME.to_string()),
-            resource_attributes: Some(BTreeMap::from([
-                (KEY_SERVICE_NAME.to_string(), CUSTOM_VALUE.to_string()),
-                (CUSTOM_KEY.to_string(), CUSTOM_VALUE.to_string()),
-            ])),
-            ..TelemetryConfig::default()
-        });
-        assert_eq!(value(&resource, KEY_SERVICE_NAME), Some(LUA_NAME.into()));
-        assert_eq!(value(&resource, CUSTOM_KEY), Some(CUSTOM_VALUE.into()));
+        unsafe {
+            env::remove_var(ENV_SERVICE_NAME);
+            env::remove_var(ENV_RESOURCE_ATTRIBUTES);
+            for (key, raw) in vars {
+                env::set_var(key, raw);
+            }
+        }
+        let resource = build();
+        assert_eq!(value(&resource, KEY_SERVICE_NAME), Some(expected.into()));
         assert_eq!(value(&resource, KEY_SERVICE_VERSION), Some(VERSION.into()));
     }
 }

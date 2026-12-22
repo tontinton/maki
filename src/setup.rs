@@ -213,8 +213,8 @@ pub fn install_panic_log_hook() {
 /// Telemetry is opt-in and must never stop maki from starting, so a bad
 /// setting is a warning in the log, not an error to the user. Call this after
 /// `init_logging` or the warning has nowhere to go.
-pub fn init_telemetry(config: &maki_config::TelemetryConfig) {
-    if let Err(error) = maki_otel::init(config) {
+pub fn init_telemetry() {
+    if let Err(error) = maki_otel::init() {
         tracing::warn!(%error, "telemetry disabled");
     }
 }

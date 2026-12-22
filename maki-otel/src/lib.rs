@@ -1,17 +1,16 @@
 //! Opt-in OpenTelemetry export for maki, on the official SDK.
 //!
-//! Off unless `MAKI_ENABLE_TELEMETRY` (or `telemetry.enabled`) says otherwise,
-//! and when it is off every call site costs one relaxed atomic load. When it
-//! is on, counters aggregate on the caller's thread and events go to the SDK's
-//! batch processor, which drops rather than blocks when its queue is full.
-//! Exports run on the SDK's own threads.
+//! Off unless `MAKI_ENABLE_TELEMETRY` says otherwise, and when it is off every
+//! call site costs one relaxed atomic load. When it is on, counters aggregate
+//! on the caller's thread and events go to the SDK's batch processor, which
+//! drops rather than blocks when its queue is full. Exports run on the SDK's
+//! own threads.
 
 mod console;
 pub mod emit;
 mod export;
 pub mod logs;
 pub mod metrics;
-mod overrides;
 pub mod resource;
 pub mod settings;
 
@@ -23,7 +22,6 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use maki_config::TelemetryConfig;
 use opentelemetry::logs::{LogRecord, Logger, LoggerProvider, Severity};
 use opentelemetry::metrics::{Counter, MeterProvider};
 use opentelemetry::{KeyValue, StringValue};
@@ -41,7 +39,6 @@ const KEY_TERMINAL_TYPE: &str = "terminal.type";
 const KEY_EVENT_NAME: &str = "event.name";
 const KEY_EVENT_SEQUENCE: &str = "event.sequence";
 const TERMINAL_UNKNOWN: &str = "unknown";
-const LUA_PREFIX: &str = "telemetry.";
 /// Terminal type, session id and version.
 const COMMON_METRIC_ATTRS: usize = 3;
 
@@ -88,19 +85,18 @@ pub fn enabled() -> bool {
 
 /// Returns without doing anything when telemetry is off or has nowhere to
 /// send. Call after logging is set up so export errors are recorded.
-pub fn init(config: &TelemetryConfig) -> Result<(), InitError> {
+pub fn init() -> Result<(), InitError> {
     if HANDLE.get().is_some() {
         return Ok(());
     }
-    let (config, overridden) = overrides::env_wins(config, export::is_set);
-    let Some(settings) = settings::resolve(&config, |key| env::var(key).ok())? else {
+    let Some(settings) = settings::resolve(|key| env::var(key).ok())? else {
         return Ok(());
     };
     if settings.metrics_exporters.is_empty() && settings.logs_exporters.is_empty() {
         return Ok(());
     }
 
-    let (meter_provider, logger_provider) = export::providers(&settings, &config)?;
+    let (meter_provider, logger_provider) = export::providers(&settings)?;
     let scope = resource::scope();
     let handle = Handle {
         metrics: meter_provider.map(|provider| Metrics {
@@ -130,16 +126,6 @@ pub fn init(config: &TelemetryConfig) -> Result<(), InitError> {
         otel.logs = exports_logs,
         "telemetry enabled"
     );
-    if !overridden.is_empty() {
-        let overridden: Vec<_> = overridden
-            .iter()
-            .map(|over| format!("{LUA_PREFIX}{} by {}", over.key, over.env))
-            .collect();
-        tracing::info!(
-            otel.overridden = ?overridden,
-            "init.lua telemetry keys skipped, their environment variables are set"
-        );
-    }
     Ok(())
 }
 
