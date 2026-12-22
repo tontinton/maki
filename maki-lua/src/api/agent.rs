@@ -2056,7 +2056,7 @@ pub(crate) fn plugin_input(message: String, opts: RequestOptions) -> AgentInput 
 
 /// How a sent message reaches the subagent, from `{ interrupt = bool }`.
 pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
-    if opts.and_then(|opts| opts.opt_bool(INTERRUPT_OPT)) == Some(true) {
+    if opts.opt_bool(INTERRUPT_OPT) == Some(true) {
         Delivery::Interrupt
     } else {
         Delivery::NextTurn

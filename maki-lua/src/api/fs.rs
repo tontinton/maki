@@ -923,14 +923,8 @@ async fn atomic_write(_lua: Lua, path: String, content: Value) -> LuaResult<Pair
 #[lua_fn(guard = FsWrite)]
 async fn rm(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
     let abs = try_pair!(make_absolute(&path));
-    let recursive = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("recursive"))
-        .unwrap_or(false);
-    let force = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("force"))
-        .unwrap_or(false);
+    let recursive = opts.as_ref().opt_bool("recursive").unwrap_or(false);
+    let force = opts.as_ref().opt_bool("force").unwrap_or(false);
     let removed = abs.clone();
     let result = spawn_blocking(move || -> IoResult<()> {
         let meta = match std::fs::symlink_metadata(&abs) {
@@ -987,10 +981,7 @@ async fn rename(_lua: Lua, from: String, to: String) -> LuaResult<Pair<bool>> {
 #[lua_fn(guard = FsWrite)]
 async fn mkdir(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
     let abs = try_pair!(make_absolute(&path));
-    let parents = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("parents"))
-        .unwrap_or(false);
+    let parents = opts.as_ref().opt_bool("parents").unwrap_or(false);
     let result = if parents {
         tokio::fs::create_dir_all(&abs).await
     } else {
@@ -1106,10 +1097,7 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
 
     let path = opts.as_ref().and_then(|t| t.get::<String>("path").ok());
     let limit = opts.as_ref().and_then(|t| t.get::<usize>("limit").ok());
-    let gitignore = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("gitignore"))
-        .unwrap_or(true);
+    let gitignore = opts.as_ref().opt_bool("gitignore").unwrap_or(true);
     let sort = opts.as_ref().and_then(|t| t.get::<String>("sort").ok());
     let sort_mtime = sort.as_deref() == Some("mtime");
 
@@ -1498,10 +1486,7 @@ async fn fuzzy_files(
         .and_then(|o| o.get::<usize>("limit").ok())
         .unwrap_or(DEFAULT_FILE_RESULTS)
         .min(MAX_FILE_RESULTS);
-    let highlights = opts
-        .as_ref()
-        .and_then(|o| o.opt_bool("highlights"))
-        .unwrap_or(false);
+    let highlights = opts.as_ref().opt_bool("highlights").unwrap_or(false);
     let path = opts.as_ref().and_then(|o| o.get::<String>("path").ok());
 
     let cancel = supersede(&plugin);

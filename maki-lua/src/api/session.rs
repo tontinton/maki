@@ -105,11 +105,7 @@ pub(crate) fn not_live(session: MakiId) -> String {
 /// Some calls must name their session. Falling back to the focused tab would
 /// make them follow the user from tab to tab.
 pub(crate) fn required_session(opts: Option<&Table>) -> LuaResult<Result<MakiId, String>> {
-    let Some(raw) = opts
-        .map(|t| t.opt::<String>("session"))
-        .transpose()?
-        .flatten()
-    else {
+    let Some(raw) = opts.opt::<String>("session")? else {
         return Ok(Err(SESSION_REQUIRED_ERR.to_owned()));
     };
     Ok(raw.parse::<MakiId>().map_err(|e| e.to_string()))
@@ -235,10 +231,7 @@ async fn read(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
-    let id = match opts {
-        Some(t) => t.opt::<String>("session")?,
-        None => None,
-    };
+    let id: Option<String> = opts.as_ref().opt("session")?;
     // A headless driver installs a provider for the one session it runs. The
     // UI leaves the slot empty and answers from its event loop, which owns
     // the live runtimes. The slot is asked in its own statement, so its
@@ -417,10 +410,7 @@ async fn export(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
-    let id = match &opts {
-        Some(opts) => opts.opt::<String>("session")?,
-        None => None,
-    };
+    let id: Option<String> = opts.as_ref().opt("session")?;
     let session = try_pair!(named_or_focused(&lua, tx.as_ref(), id).await);
     let session_export = try_pair!(session_export(&lua, tx.as_ref(), session).await);
     Ok((Some(transcript_table(&lua, session_export).await?), None))
@@ -484,14 +474,9 @@ async fn messages(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
-    let (id, last, window) = match &opts {
-        Some(opts) => (
-            opts.opt::<String>("session")?,
-            opts.opt::<usize>("last")?,
-            opts.opt::<String>(WINDOW_KEY)?,
-        ),
-        None => (None, None, None),
-    };
+    let id: Option<String> = opts.as_ref().opt("session")?;
+    let last: Option<usize> = opts.as_ref().opt("last")?;
+    let window: Option<String> = opts.as_ref().opt(WINDOW_KEY)?;
     let session = try_pair!(named_or_focused(&lua, tx.as_ref(), id).await);
     if let Some(window) = window.filter(|window| window != CURRENT_WINDOW_ID) {
         let seq = try_pair!(parse_window_id(&window));
@@ -548,10 +533,7 @@ async fn data_dir(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<String>> {
-    let named = match &opts {
-        Some(opts) => opts.opt::<String>("session")?,
-        None => None,
-    };
+    let named: Option<String> = opts.as_ref().opt("session")?;
     let path: Result<String, String> = async {
         let named = named
             .map(|raw| raw.parse::<MakiId>().map_err(|e| e.to_string()))
@@ -600,10 +582,7 @@ async fn windows(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
-    let id = match &opts {
-        Some(opts) => opts.opt::<String>("session")?,
-        None => None,
-    };
+    let id: Option<String> = opts.as_ref().opt("session")?;
     let session = try_pair!(named_or_focused(&lua, tx.as_ref(), id).await);
     let dir = try_pair!(state_dir(&lua));
     let live = live_history(session).is_some();
@@ -655,13 +634,8 @@ async fn subagents(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
-    let (id, window) = match &opts {
-        Some(opts) => (
-            opts.opt::<String>("session")?,
-            opts.opt::<String>(WINDOW_KEY)?,
-        ),
-        None => (None, None),
-    };
+    let id: Option<String> = opts.as_ref().opt("session")?;
+    let window: Option<String> = opts.as_ref().opt(WINDOW_KEY)?;
     let session = try_pair!(named_or_focused(&lua, tx.as_ref(), id).await);
     let live = live_history(session);
     let live_exists = live.is_some();
@@ -1196,10 +1170,7 @@ async fn prompt(
     text: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
-    let id = match opts {
-        Some(opts) => opts.opt("session")?,
-        None => None,
-    };
+    let id = opts.as_ref().opt("session")?;
     roundtrip(lua, tx, SessionRequest::Prompt { id, text }).await
 }
 
@@ -1227,10 +1198,7 @@ fn notify(
     text: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<bool>> {
-    let wake = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("wake"))
-        .unwrap_or(false);
+    let wake = opts.as_ref().opt_bool("wake").unwrap_or(false);
     if wake {
         require(lua, &grants, Permission::Agent)?;
     }
@@ -1238,16 +1206,8 @@ fn notify(
         return Ok(err_pair(BLANK_NOTIFY_ERR));
     }
     let session_id = try_pair!(required_session(opts.as_ref())?);
-    let display = opts
-        .as_ref()
-        .map(|t| t.opt::<String>("display"))
-        .transpose()?
-        .flatten();
-    let task = opts
-        .as_ref()
-        .map(|t| t.opt::<String>("task"))
-        .transpose()?
-        .flatten();
+    let display: Option<String> = opts.as_ref().opt("display")?;
+    let task: Option<String> = opts.as_ref().opt("task")?;
     let notified = match task {
         Some(task) => {
             SessionMailbox::notify_task(session_id, &task, text, display.as_deref(), wake)
@@ -1277,10 +1237,7 @@ async fn set_mode(
     mode: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
-    let id = match opts {
-        Some(opts) => opts.opt("session")?,
-        None => None,
-    };
+    let id = opts.as_ref().opt("session")?;
     roundtrip(lua, tx, SessionRequest::SetMode { id, mode }).await
 }
 
@@ -1308,16 +1265,8 @@ async fn set_mode(
 #[lua_fn(guard = [Agent, SessionWrite])]
 fn request_compact(_lua: &Lua, opts: Option<Table>) -> LuaResult<Pair<bool>> {
     let session_id = try_pair!(required_session(opts.as_ref())?);
-    let task = opts
-        .as_ref()
-        .map(|t| t.opt::<String>("task"))
-        .transpose()?
-        .flatten();
-    let instructions = opts
-        .as_ref()
-        .map(|t| t.opt::<String>("instructions"))
-        .transpose()?
-        .flatten();
+    let task: Option<String> = opts.as_ref().opt("task")?;
+    let instructions: Option<String> = opts.as_ref().opt("instructions")?;
     let queued = match task {
         Some(task) => SessionMailbox::request_compact_task(session_id, &task, instructions),
         None => SessionMailbox::request_compact(session_id, instructions),

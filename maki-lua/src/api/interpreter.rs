@@ -150,9 +150,7 @@ async fn interpreter_run(
     let preamble: String = opts.opt::<String>("preamble")?.unwrap_or_default();
     let tools_tbl: Option<Table> = opts.opt("tools")?;
     let files_tbl: Option<Table> = opts.opt("files")?;
-    let file_fn = |name: &str| -> LuaResult<Option<Function>> {
-        files_tbl.as_ref().map_or(Ok(None), |t| t.opt(name))
-    };
+    let file_fn = |name: &str| -> LuaResult<Option<Function>> { files_tbl.as_ref().opt(name) };
     let read_fn = file_fn("read")?;
     let write_fn = file_fn("write")?;
     let inspect_fn = file_fn("inspect")?;

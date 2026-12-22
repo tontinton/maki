@@ -230,7 +230,7 @@ fn compile(needle: &str) -> Pattern {
 }
 
 fn want(opts: Option<&Table>, key: &str) -> bool {
-    opts.and_then(|o| o.opt_bool(key)).unwrap_or(false)
+    opts.opt_bool(key).unwrap_or(false)
 }
 
 /// Where the match landed in {text}, in the shape `maki.fs.fuzzy_files`
