@@ -257,8 +257,6 @@ With `background = true` the tool answers right away and the parent keeps workin
 
 The receipt names the task id. The parent can pass it to `task_message` to tell a running task something new, like a fresh lead or "wrap up now". The task reads it after its current step as a message from its parent, not the user, and a task still waiting for a slot reads it with its first prompt. Only the chat that started a task can reach it, and a stopped or finished task refuses.
 
-If a failed task has a checkpoint, its error gives a resume id. Once the problem clears, the parent can call `task` with `{"resume":"<id>", "description":"resume", "prompt":"new instructions"}` to continue from the saved messages and tool results. `description` is required by the schema but ignored on resume. Use `prompt` for new instructions or `background: true` to let the parent keep working. Each attempt gets a new task id. Only the original parent can use the checkpoint, and only once. Unused checkpoints expire when you leave the session or reload Maki.
-
 Tasks started in one `batch` move together. The batch id reaches all of them at once, and each task also has an id of its own. See [Background Tasks](/docs/background-tasks/#let-the-model-start-tasks).
 
 To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still gets the result on its next turn, but the notice does not wake it.
@@ -266,5 +264,11 @@ To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still get
 `/tasks` lists the session's jobs that a plugin started with `shared = true`, running ones first and exited ones after them. Ctrl+S kills a running one the same way; Ctrl+R filters the jobs down to the running ones.
 
 Background and blocking tasks share `plugins.task.max_concurrent`. Plan mode still blocks its file writes. [Background Tasks](/docs/background-tasks/) covers permission prompts, what stops a task, and headless runs.
+
+### Resume a subagent
+
+The `task` plugin saves each subagent's conversation after every round, also for tasks in a `batch`. When a subagent fails, or is cut together with its parent's turn, its error gives the model a resume id. For a background subagent that was [lost](/docs/background-tasks/#lost-tasks), the task id in the notice is the resume id. Ask the model to continue, and it calls `task` with `{"resume":"<id>", "description":"resume", "prompt":"new instructions"}` to go on from the saved messages and tool results. `description` is required by the schema but ignored on resume. With `background: true` the parent keeps working.
+
+The checkpoint stays on disk until it is used or you delete the session, so it survives `/reload` and restarts. Only the original parent can use it, and only once. Each attempt gets a new task id. A subagent that finished, or that was [stopped on purpose](/docs/background-tasks/#stop-a-task), leaves nothing to resume.
 
 Related: [Token Economy](/docs/token-economy/) for why all this frugality exists, [Configuration](/docs/configuration/) for the knobs.

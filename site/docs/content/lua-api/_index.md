@@ -1847,10 +1847,6 @@ session, so opening one fails with "session not live". The
   - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`
     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
     permissions still come from the new session.
-  - `save_to` (`string?`) keep the conversation in this file while it runs: it
-    is rewritten after every round and once more at `:close()`, so a process
-    that dies mid-run leaves the rounds that finished. Read it back with
-    `maki.agent.load_checkpoint`. Requires `fs_write`.
   - `model_spec` (`string?`) model spec string to use instead of the parent model.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
@@ -1935,12 +1931,13 @@ end
 maki.agent.load_checkpoint({path})
 ```
 
-Read a conversation a session kept with `save_to`, in this process or an
-earlier one, to pass as `checkpoint` to `maki.agent.session`.
+Read a conversation a session kept with `Session:save_to()`, in this process
+or an earlier one, to pass as `checkpoint` to `maki.agent.session`. Requires
+`fs_read` and `session_read`.
 
 **Parameters:**
 
-- `{path}` (`string`) The file `save_to` named.
+- `{path}` (`string`) The file given to `Session:save_to()`.
 
 **Returns:** (`userdata?`, `string?`) A checkpoint, or `(nil, err)` when the file is
 missing, unreadable or holds no messages.
@@ -1950,7 +1947,10 @@ missing, unreadable or holds no messages.
 ```lua
 local saved, err = maki.agent.load_checkpoint(path)
 if not saved then return nil, err end
-local sess = maki.agent.session(ctx, { checkpoint = saved, save_to = path })
+local sess, open_err = maki.agent.session(ctx, { checkpoint = saved })
+if not sess then return nil, open_err end
+local _, save_err = sess:save_to(path)
+if save_err then maki.log.warn(save_err) end
 ```
 
 
@@ -2103,6 +2103,42 @@ Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
 messages and their request prefix, not the running agent or its tools.
 
 **Returns:** (`userdata?`) A checkpoint, or nil for an empty, active or ended session.
+
+---
+
+### `Session:save_to()` {#Session-save_to}
+
+```lua
+Session:save_to({path})
+```
+
+Keep the conversation in a file while the session runs. The file is
+rewritten after every round and once more at `:close()`, so a process that
+dies mid-run leaves the rounds that finished. Read it back with
+`maki.agent.load_checkpoint`. Requires `fs_write`.
+
+Call it before the first prompt. For a session opened from a `checkpoint`
+it returns once the messages it already holds are written, an empty one
+writes nothing until its first round. A failed write never stops the
+session, and one after a round is only logged.
+
+**Parameters:**
+
+- `{path}` (`string`) File to write. Missing parent directories are created.
+
+**Returns:** (`true?`, `string?`) `true`, or nil and an error when that first write failed.
+Later rounds are still tried.
+
+**Example:**
+
+```lua
+local sess, err = maki.agent.session(ctx, { tools = tools })
+if not sess then error(err) end
+local _, save_err = sess:save_to(maki.fs.joinpath(dir, sess:id() .. ".json"))
+if save_err then maki.log.warn(save_err) end
+local r, prompt_err = sess:prompt("Find the bug.")
+sess:close()
+```
 
 ---
 
