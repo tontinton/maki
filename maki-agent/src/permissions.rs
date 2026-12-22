@@ -874,6 +874,7 @@ impl PermissionManager {
             maki_otel::emit::tool_decision(&tool_string, maki_otel::emit::DECISION_REJECT, source);
             PermissionError::denied(&tool_string, &scope_display(), reason, guidance, plugin)
         };
+        let abort = |reason: &str| deny(DECISION_SOURCE_USER_ABORT, reason.to_owned(), None, None);
         let allowed = |source: &'static str| {
             maki_otel::emit::tool_decision(&tool_string, maki_otel::emit::DECISION_ACCEPT, source);
             Ok(None)
@@ -928,23 +929,13 @@ impl PermissionManager {
                 request_id,
                 "denied a permission prompt nobody can answer"
             );
-            return Err(deny(
-                DECISION_SOURCE_USER_ABORT,
-                UNATTENDED_REASON.to_owned(),
-                None,
-                None,
-            ));
+            return Err(abort(UNATTENDED_REASON));
         };
 
         // A call moved to the background can stay parked on its ask across
         // turns, so waiting for the channel must end with ours.
         let Ok(mut guard) = cancel.race(rx.lock()).await else {
-            return Err(deny(
-                DECISION_SOURCE_USER_ABORT,
-                PROMPT_UNANSWERED_REASON.to_owned(),
-                None,
-                None,
-            ));
+            return Err(abort(PROMPT_UNANSWERED_REASON));
         };
         let refs: Vec<&str> = ps.iter().map(|s| s.as_str()).collect();
         let (t2, s2) = match check(&pt, &refs, force_prompt) {
@@ -981,32 +972,17 @@ impl PermissionManager {
                 Ok(None) => {
                     drop(guard);
                     warn!(tool = %tool, scope = %scope_display(), "permission channel closed");
-                    return Err(deny(
-                        DECISION_SOURCE_USER_ABORT,
-                        PROMPT_UNANSWERED_REASON.to_owned(),
-                        None,
-                        None,
-                    ));
+                    return Err(abort(PROMPT_UNANSWERED_REASON));
                 }
                 Err(_) => {
                     drop(guard);
-                    return Err(deny(
-                        DECISION_SOURCE_USER_ABORT,
-                        PROMPT_UNANSWERED_REASON.to_owned(),
-                        None,
-                        None,
-                    ));
+                    return Err(abort(PROMPT_UNANSWERED_REASON));
                 }
             }
         };
 
         if answer == PermissionAnswer::Unattended {
-            return Err(deny(
-                DECISION_SOURCE_USER_ABORT,
-                UNATTENDED_REASON.to_owned(),
-                None,
-                None,
-            ));
+            return Err(abort(UNATTENDED_REASON));
         }
         // The session rules go in before the next ask can take the channel,
         // so its re-check already sees them.

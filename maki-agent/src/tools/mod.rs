@@ -915,20 +915,10 @@ pub mod test_support {
         mode: &AgentMode,
         permissions: Arc<PermissionManager>,
     ) -> ToolContext {
-        let (tx, _rx) = unbounded_channel::<Envelope>();
-        let event_tx = EventSender::new(tx, 0);
-        let mut ctx = interpreter_ctx(
-            mode,
-            &event_tx,
-            CancelToken::none(),
+        ToolContext {
             permissions,
-            FileAccess::fresh(),
-            None,
-            Arc::new(ToolRegistry::new()),
-        );
-        ctx.tool_use_id = None;
-        ctx.output_mode = ToolOutputMode::Compact;
-        ctx
+            ..stub_ctx(mode)
+        }
     }
 
     /// Plays someone else's edit. It pushes the mtime ahead as well, because
