@@ -83,7 +83,7 @@ local schema = {
     },
     resume = {
       type = "string",
-      description = "Failed task id. Reuses the original input and tool results.",
+      description = "Failed, interrupted or lost task id. Reuses the original input and tool results.",
     },
     subagent_type = {
       type = "string",

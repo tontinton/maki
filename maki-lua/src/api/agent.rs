@@ -1186,10 +1186,6 @@ async fn dispatch_child(
 ///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`
 ///     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
 ///     permissions still come from the new session.
-///   `save_to` (string?) - keep the conversation in this file while it runs: it
-///     is rewritten after every round and once more at `:close()`, so a process
-///     that dies mid-run leaves the rounds that finished. Read it back with
-///     `maki.agent.load_checkpoint`. Requires `fs_write`.
 ///   `model_spec` (string?) - model spec string to use instead of the parent model.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
@@ -1258,13 +1254,6 @@ async fn session(
             History::restored(saved.0.messages.as_ref().clone()).with_frame(saved.0.frame.clone())
         }
         None => History::new(Vec::new()),
-    };
-    let save_to = match opts.opt::<String>("save_to")? {
-        Some(path) => {
-            require(&lua, &perms, Permission::FsWrite)?;
-            Some(PathBuf::from(path))
-        }
-        None => None,
     };
     let model_spec: Option<String> = opts.opt("model_spec")?;
     let system: Option<String> = opts.opt("system")?;
@@ -1478,11 +1467,6 @@ async fn session(
         adoption,
         checkpoints,
     });
-    if let Some(path) = save_to {
-        cancellation
-            .checkpoints
-            .keep(path, Arc::clone(cancellation.control.transcript()));
-    }
     if let Some(session) = &agent_ctx.session_id {
         cancellation
             .mailbox
@@ -1606,6 +1590,7 @@ async fn session(
             card: None,
         })),
         cancellation,
+        perms,
     })?;
     Ok((Some(sess), None))
 }
@@ -1995,6 +1980,8 @@ struct LuaSession {
     /// Kept outside the lock, which a running prompt holds for the whole run,
     /// so `send` and `close` still reach the session.
     cancellation: Arc<SessionCancellation>,
+    /// The opening plugin's grants, since a method gets none of its own.
+    perms: PluginPermissions,
 }
 
 struct SessionCancellation {
@@ -2400,16 +2387,20 @@ struct SessionCheckpoint(Arc<HistorySnapshot>);
 
 impl UserData for SessionCheckpoint {}
 
-/// Read a conversation a session kept with `save_to`, in this process or an
-/// earlier one, to pass as `checkpoint` to `maki.agent.session`.
+/// Read a conversation a session kept with `Session:save_to()`, in this process
+/// or an earlier one, to pass as `checkpoint` to `maki.agent.session`. Requires
+/// `fs_read` and `session_read`.
 ///
-/// @param path string The file `save_to` named.
+/// @param path string The file given to `Session:save_to()`.
 /// @return (userdata?, string?) A checkpoint, or `(nil, err)` when the file is
 /// missing, unreadable or holds no messages.
 /// @example
 /// local saved, err = maki.agent.load_checkpoint(path)
 /// if not saved then return nil, err end
-/// local sess = maki.agent.session(ctx, { checkpoint = saved, save_to = path })
+/// local sess, open_err = maki.agent.session(ctx, { checkpoint = saved })
+/// if not sess then return nil, open_err end
+/// local _, save_err = sess:save_to(path)
+/// if save_err then maki.log.warn(save_err) end
 #[lua_fn]
 async fn load_checkpoint(
     lua: Lua,
@@ -2439,6 +2430,45 @@ fn checkpoint(_lua: &Lua, this: &LuaSession) -> LuaResult<Option<SessionCheckpoi
         && control.activity() == Activity::Idle
         && !history.messages.is_empty())
     .then_some(SessionCheckpoint(history)))
+}
+
+/// Keep the conversation in a file while the session runs. The file is
+/// rewritten after every round and once more at `:close()`, so a process that
+/// dies mid-run leaves the rounds that finished. Read it back with
+/// `maki.agent.load_checkpoint`. Requires `fs_write`.
+///
+/// Call it before the first prompt. For a session opened from a `checkpoint`
+/// it returns once the messages it already holds are written, an empty one
+/// writes nothing until its first round. A failed write never stops the
+/// session, and one after a round is only logged.
+///
+/// @param path string File to write. Missing parent directories are created.
+/// @return (true?, string?) `true`, or nil and an error when that first write failed.
+/// Later rounds are still tried.
+/// @example
+/// local sess, err = maki.agent.session(ctx, { tools = tools })
+/// if not sess then error(err) end
+/// local _, save_err = sess:save_to(maki.fs.joinpath(dir, sess:id() .. ".json"))
+/// if save_err then maki.log.warn(save_err) end
+/// local r, prompt_err = sess:prompt("Find the bug.")
+/// sess:close()
+#[lua_fn]
+async fn save_to(
+    lua: Lua,
+    this: mlua::UserDataRef<LuaSession>,
+    path: String,
+) -> LuaResult<Pair<bool>> {
+    require(&lua, &this.perms, Permission::FsWrite)?;
+    let cancellation = Arc::clone(&this.cancellation);
+    drop(this);
+    let saved = cancellation
+        .checkpoints
+        .keep(
+            PathBuf::from(path),
+            Arc::clone(cancellation.control.transcript()),
+        )
+        .await;
+    Ok(pair(saved.map(|()| true)))
 }
 
 /// Close the session and flush its history back to the parent agent. Calling
@@ -2501,7 +2531,7 @@ lua_class! {
     /// Always call `:close()` when you are done, on error paths too. The
     /// garbage collector is a fallback that may never run while the VM sits
     /// idle, so a session you only drop can stay open for the rest of the run.
-    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, checkpoint, close, id]
+    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, checkpoint, save_to, close, id]
 }
 
 /// Weak Lua ref avoids a reference cycle when the session is stored in userdata.

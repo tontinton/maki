@@ -59,10 +59,29 @@ struct Writer {
 }
 
 impl CheckpointFile {
-    pub(super) fn keep(&self, path: PathBuf, transcript: SharedMessages) {
-        let (nudge, nudges) = watch::channel(());
-        let task = tokio::spawn(write_rounds(path, transcript, nudges));
+    /// Returns once what the transcript already holds is written: the caller
+    /// of a session opened from a checkpoint may drop the old file next.
+    /// A failed first write does not stop the later ones.
+    pub(super) async fn keep(
+        &self,
+        path: PathBuf,
+        transcript: SharedMessages,
+    ) -> Result<(), String> {
+        let mut rounds = Rounds {
+            path,
+            transcript,
+            written: None,
+        };
+        let first = rounds.write().await;
+        let (nudge, mut nudges) = watch::channel(());
+        let task = tokio::spawn(async move {
+            while nudges.changed().await.is_ok() {
+                rounds.write_or_warn().await;
+            }
+            rounds.write_or_warn().await;
+        });
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Writer { nudge, task });
+        first
     }
 
     pub(super) fn nudge(&self) {
@@ -83,26 +102,31 @@ impl CheckpointFile {
     }
 }
 
-async fn write_rounds(path: PathBuf, transcript: SharedMessages, mut nudges: watch::Receiver<()>) {
-    let mut written = None;
-    loop {
-        let open = nudges.changed().await.is_ok();
-        let snapshot = transcript.load_full();
+struct Rounds {
+    path: PathBuf,
+    transcript: SharedMessages,
+    /// Epoch and length of the newest transcript on disk.
+    written: Option<(u64, usize)>,
+}
+
+impl Rounds {
+    async fn write(&mut self) -> Result<(), String> {
+        let snapshot = self.transcript.load_full();
         let mark = (snapshot.epoch, snapshot.messages.len());
-        if !snapshot.messages.is_empty() && written != Some(mark) {
-            let target = path.clone();
-            match spawn_blocking(move || save(&target, &snapshot)).await {
-                Ok(Ok(())) => written = Some(mark),
-                Ok(Err(error)) => {
-                    warn!(path = %path.display(), %error, "failed to save subagent checkpoint")
-                }
-                Err(error) => {
-                    warn!(path = %path.display(), %error, "subagent checkpoint write panicked")
-                }
-            }
+        if snapshot.messages.is_empty() || self.written == Some(mark) {
+            return Ok(());
         }
-        if !open {
-            return;
+        let target = self.path.clone();
+        spawn_blocking(move || save(&target, &snapshot))
+            .await
+            .map_err(|e| e.to_string())??;
+        self.written = Some(mark);
+        Ok(())
+    }
+
+    async fn write_or_warn(&mut self) {
+        if let Err(error) = self.write().await {
+            warn!(path = %self.path.display(), %error, "failed to save subagent checkpoint");
         }
     }
 }
@@ -136,7 +160,7 @@ mod tests {
         let path = tmp.path().join(FILE);
         let shared: SharedMessages = Arc::new(ArcSwap::from_pointee(transcript(&[FIRST])));
         let file = CheckpointFile::default();
-        file.keep(path.clone(), Arc::clone(&shared));
+        file.keep(path.clone(), Arc::clone(&shared)).await.unwrap();
 
         file.nudge();
         shared.store(Arc::new(transcript(&[FIRST, SECOND])));
@@ -146,11 +170,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restored_transcript_is_on_disk_once_keep_returns() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(FILE);
+        let shared: SharedMessages = Arc::new(ArcSwap::from_pointee(transcript(&[FIRST])));
+
+        CheckpointFile::default()
+            .keep(path.clone(), shared)
+            .await
+            .unwrap();
+
+        assert_eq!(texts(&load(&path).unwrap()), [FIRST]);
+    }
+
+    #[tokio::test]
     async fn an_empty_transcript_leaves_no_file() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(FILE);
         let file = CheckpointFile::default();
-        file.keep(path.clone(), Arc::default());
+        file.keep(path.clone(), Arc::default()).await.unwrap();
         file.nudge();
         file.finish().await;
 

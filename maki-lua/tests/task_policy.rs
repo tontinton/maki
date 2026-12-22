@@ -36,6 +36,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const TASK_PLUGIN: &str = "task";
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
+const BATCH_PLUGIN: &str = "batch";
+const BATCH_PLUGIN_SRC: &str = include_str!("../../plugins/batch/init.lua");
 
 // Mirrors of the plugin's error contracts and policy numbers.
 const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
@@ -58,6 +60,7 @@ const STOPPED_REPLY: &str = "sub-agent stopped by user";
 const RESUME_LEAD: &str = "After the problem clears, call task with ";
 
 const TASK_TOOL: &str = "task";
+const BATCH_TOOL: &str = "batch";
 const CONTINUE_PROMPT: &str = "Continue the original task from where you stopped.";
 const RESUME_FIELDS: &str =
     "A resumed task only accepts resume, prompt, background and description.";
@@ -100,6 +103,7 @@ const FOREGROUND_NOTE_TAIL: &str = "Ran in the foreground.";
 const SCENARIO_PLAIN: &str = "plain";
 const SCENARIO_HAPPY: &str = "happy";
 const SCENARIO_INVALID_THEN_VALID: &str = "invalid_then_valid";
+const SCENARIO_CAPTURED_THEN_ERROR: &str = "captured_then_error";
 const SCENARIO_NEVER_STRUCTURED: &str = "never_structured";
 const SCENARIO_INVALID_ONLY: &str = "invalid_only";
 const SCENARIO_PROMPT_ERROR: &str = "prompt_error";
@@ -207,6 +211,14 @@ behaviors.invalid_then_valid = function(sess, msg)
   return { text = "raw text ignored" }
 end
 
+behaviors.captured_then_error = function(sess, msg)
+  if #recorder.prompts == 1 then
+    behaviors.happy(sess, msg)
+    return nil, "@PROMPT_ERR@"
+  end
+  return { text = "raw text ignored" }
+end
+
 behaviors.never_structured = function(sess, msg)
   return { text = "no structured call" }
 end
@@ -226,7 +238,6 @@ behaviors.partial_error = function(sess, msg)
 end
 
 behaviors.stopped = function(sess, msg)
-  sess.ended = true
   return { text = "@PARTIAL_TEXT@" }, "@STOPPED_ERR@"
 end
 
@@ -254,11 +265,18 @@ behaviors.parked = function(sess, msg)
 end
 behaviors.parked_second = behaviors.parked
 
+maki.agent.load_checkpoint = function(path)
+  return maki.fs.read(path)
+end
+
 maki.agent.session = function(ctx, opts)
+  local call_id
   if opts == nil then
     opts = ctx
     recorder.scope = opts.scope
     recorder.owner = opts.session
+  else
+    call_id = ctx:tool_use_id()
   end
   recorder.sessions = recorder.sessions + 1
   if opts.name == "@SESSION_ERROR_SCENARIO@" then
@@ -268,9 +286,11 @@ maki.agent.session = function(ctx, opts)
   recorder.thinking = opts.thinking
   local sess = { opts = opts }
   sessions[opts.name] = sess
-  function sess:id() return opts.name end
-  -- Like the real one: a stop ends the session, and an ended one has none.
-  function sess:checkpoint() return not self.ended and {} or nil end
+  function sess:id() return call_id or opts.name end
+  function sess:save_to(path)
+    self.saved_to = path
+    return true
+  end
   function sess:prompt(msg)
     recorder.prompts[#recorder.prompts + 1] = msg
     return behaviors[opts.name](self, msg)
@@ -279,6 +299,12 @@ maki.agent.session = function(ctx, opts)
     if self.closed then return end
     self.closed = true
     recorder.closed = recorder.closed + 1
+    -- Like the real one, whatever ended the run: which files stay is the
+    -- plugin's choice.
+    if self.saved_to then
+      assert(maki.fs.mkdir(maki.fs.dirname(self.saved_to), { parents = true }))
+      assert(maki.fs.write(self.saved_to, "saved conversation"))
+    end
   end
   if opts.name == "@OPEN_PARKED_SCENARIO@" then
     park(opts.name)
@@ -755,6 +781,37 @@ fn bodies_of(events: &mut UnboundedReceiver<Envelope>, call_id: &str) -> Vec<Str
         .collect()
 }
 
+fn saved_dir(chat: MakiId) -> PathBuf {
+    session_data_dir(&state_dir().unwrap(), chat).join(TASK_PLUGIN)
+}
+
+/// Every file the task plugin keeps for a chat, in order.
+fn saved_files(chat: MakiId) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(saved_dir(chat))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    files
+}
+
+fn resume_input(id: &str) -> Value {
+    json!({ "resume": id, "description": "resume", "prompt": CONTINUE_PROMPT })
+}
+
+/// The `task` call a reply tells the model to make, copied as is.
+fn offered_resume(reply: &str) -> Option<Value> {
+    let (_, hint) = reply.split_once(RESUME_LEAD)?;
+    let call = Deserializer::from_str(hint)
+        .into_iter::<Value>()
+        .next()
+        .expect("the hint opens with a task call")
+        .unwrap();
+    Some(call)
+}
+
 /// A failure leaves a checkpoint and tells the model how to resume it ahead
 /// of the reason, with a call that works when copied as is. A stop was on
 /// purpose and leaves none. The row shows why, and never the hint. It must
@@ -771,6 +828,7 @@ fn only_a_failure_offers_the_model_a_resume(scenario: &str, reason: String, resu
     let (reply, failed) = done_text(&exec(&reg, TASK_TOOL, task_input(scenario, None), &ctx));
     assert!(failed, "{reply}");
     assert_eq!(reply.starts_with(RESUME_LEAD), resumable, "{reply}");
+    assert_eq!(saved_files(chat.id).is_empty(), !resumable);
     let bodies = bodies_of(&mut events, FIRST_CALL_ID);
     let [body] = bodies.as_slice() else {
         panic!("one body per finished task: {bodies:?}");
@@ -782,20 +840,57 @@ fn only_a_failure_offers_the_model_a_resume(scenario: &str, reason: String, resu
     );
     assert!(!body.contains(RESUME_LEAD), "{body}");
 
-    let resume = match reply.strip_prefix(RESUME_LEAD) {
-        Some(hint) => Deserializer::from_str(hint)
-            .into_iter::<Value>()
-            .next()
-            .expect("the hint opens with a task call")
-            .unwrap(),
-        None => json!({ "resume": scenario, "description": "resume", "prompt": CONTINUE_PROMPT }),
-    };
+    let resume = offered_resume(&reply).unwrap_or_else(|| resume_input(FIRST_CALL_ID));
     let (resumed, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
     let (again, _) = done_text(&exec(&reg, TASK_TOOL, resume, &resumed));
     assert_eq!(again.contains(NO_CHECKPOINT), !resumable, "{again}");
     if resumable {
         assert_eq!(probe(&reg)["prompts"][1], json!(CONTINUE_PROMPT));
     }
+}
+
+/// The id comes from the model and names a file, so a path in it must not be
+/// followed, not even one that leads back to a checkpoint the chat has.
+#[test]
+fn a_resume_id_is_never_followed_as_a_path() {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let (first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    exec(
+        &reg,
+        TASK_TOOL,
+        task_input(SCENARIO_PROMPT_ERROR, None),
+        &first,
+    );
+    let kept = saved_files(chat.id);
+    assert!(!kept.is_empty(), "a failure keeps its files");
+
+    let (second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    let path = format!("../{TASK_PLUGIN}/{FIRST_CALL_ID}");
+    let (refused, failed) = done_text(&exec(&reg, TASK_TOOL, resume_input(&path), &second));
+    assert!(failed && refused.contains(NO_CHECKPOINT), "{refused}");
+    assert_eq!(saved_files(chat.id), kept);
+}
+
+/// The result was recorded before the run failed, so the resumed run neither
+/// reports it again nor gets nudged for it.
+#[test]
+fn a_resume_keeps_the_structured_result_recorded_before_the_failure() {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let (first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    let input = task_input(SCENARIO_CAPTURED_THEN_ERROR, Some(answer_schema()));
+    let (failure, _) = done_text(&exec(&reg, TASK_TOOL, input, &first));
+    let resume = offered_resume(&failure).expect("a failure offers a resume");
+
+    let (second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    let (reply, failed) = done_text(&exec(&reg, TASK_TOOL, resume, &second));
+    assert!(!failed, "{reply}");
+    let parsed: Value = serde_json::from_str(&reply).expect("result is not json");
+    assert_eq!(parsed, json!({ "answer": "42" }));
+    assert_eq!(probe(&reg)["prompt_count"], json!(2));
 }
 
 #[test]
@@ -898,8 +993,8 @@ fn background_without_a_chat_session_runs_blocking() {
     assert_eq!(snap["notice_count"], json!(0));
 }
 
-/// A blocking `task` call as dispatch makes it: one scope under the run
-/// token and its own event channel, executing on its own thread.
+/// A blocking tool call as dispatch makes it: one scope under the run token
+/// and its own event channel, executing on its own thread.
 struct ModelCall {
     events: UnboundedReceiver<Envelope>,
     result: Receiver<ToolDoneEvent>,
@@ -913,14 +1008,16 @@ impl ModelCall {
         id: &str,
         input: Value,
     ) -> Self {
-        Self::start_shaped(reg, chat, run, id, input, |_| {})
+        Self::start_shaped(reg, chat, run, TASK_TOOL, id, input, |_| {})
     }
 
-    /// The same call on a ctx the test shaped: its own provider, its own scopes.
+    /// A call of {tool} on a ctx the test shaped: its own provider, its own
+    /// scopes.
     fn start_shaped(
         reg: &Arc<ToolRegistry>,
         chat: &Chat,
         run: &CancelToken,
+        tool: &'static str,
         id: &str,
         input: Value,
         shape: impl FnOnce(&mut ToolContext),
@@ -930,7 +1027,7 @@ impl ModelCall {
         let reg = Arc::clone(reg);
         let (result_tx, result) = sync_channel(1);
         thread::spawn(move || {
-            let _ = result_tx.send(exec(&reg, TASK_TOOL, input, &ctx));
+            let _ = result_tx.send(exec(&reg, tool, input, &ctx));
         });
         Self { events, result }
     }
@@ -938,7 +1035,7 @@ impl ModelCall {
     fn finish(&self) -> ToolDoneEvent {
         self.result
             .recv_timeout(WAIT)
-            .expect("task call never replied")
+            .expect("tool call never replied")
     }
 }
 
@@ -1111,6 +1208,7 @@ fn start_live_task(
         reg,
         chat,
         run,
+        TASK_TOOL,
         LIVE_CALL_ID,
         task_input(LIVE_NAME, None),
         |ctx| ctx.provider = provider,
@@ -1326,24 +1424,26 @@ const NEXT_SUB_CALL_ID: &str = "toolu_sub_call_next";
 const SAVED_TRANSCRIPT_EXT: &str = "json";
 const SAVED_TASK_EXT: &str = "task.json";
 
-fn saved_file(chat: MakiId, call_id: &str, ext: &str) -> PathBuf {
-    session_data_dir(&state_dir().unwrap(), chat)
-        .join(TASK_PLUGIN)
-        .join(format!("{call_id}.{ext}"))
-}
-
-fn saved_files(chat: MakiId, call_id: &str) -> [PathBuf; 2] {
-    [SAVED_TRANSCRIPT_EXT, SAVED_TASK_EXT].map(|ext| saved_file(chat, call_id, ext))
+fn batch_of_one(task: Value) -> Value {
+    json!({ "tool_calls": [{ "tool": TASK_TOOL, "parameters": task }] })
 }
 
 /// What a deploy does to `maki -p`: the run is cut while a subagent waits on
 /// the model. The rounds it finished are on disk before the cut, and the
-/// task survives it, so a later `task` call resumes the same conversation.
-/// A cut is not a failure, so the plugin's in-memory checkpoints never hold
-/// it: the resume can only come from disk, as in a new process.
-#[test]
-fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved() {
-    let (reg, _host) = load_live_host();
+/// reply names the id they are kept under, so a later `task` call resumes the
+/// same conversation. A task inside a batch has no call id of its own, so
+/// that hint, in the child's section, is the only place its id shows.
+#[test_case::test_case(TASK_TOOL, task_input(LIVE_NAME, None) ; "on_its_own")]
+#[test_case::test_case(BATCH_TOOL, batch_of_one(task_input(LIVE_NAME, None)) ; "inside_a_batch")]
+fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved(tool: &'static str, input: Value) {
+    let (reg, host) = load_live_host();
+    load_source_as_bundled(
+        &host,
+        BATCH_PLUGIN,
+        BATCH_PLUGIN_SRC,
+        BundledLoad::default(),
+    )
+    .unwrap();
     let chat = Chat::live();
     let (cut, run) = CancelToken::new();
     let next_peek = ContentBlock::tool_use(
@@ -1356,29 +1456,29 @@ fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved() {
         Turn::Call(next_peek),
         Turn::Hang,
     ]));
-    let first = ModelCall::start_shaped(
-        &reg,
-        &chat,
-        &run,
-        FIRST_CALL_ID,
-        task_input(LIVE_NAME, None),
-        |ctx| ctx.provider = Arc::new(script),
-    );
-    let transcript = saved_file(chat.id, FIRST_CALL_ID, SAVED_TRANSCRIPT_EXT);
+    let first = ModelCall::start_shaped(&reg, &chat, &run, tool, FIRST_CALL_ID, input, |ctx| {
+        ctx.provider = Arc::new(script)
+    });
     poll_until("the finished round never reached disk", || {
-        fs::read_to_string(&transcript)
-            .ok()
-            .filter(|saved| saved.contains(PEEK_RESULT))
+        saved_files(chat.id)
+            .iter()
+            .any(|file| fs::read_to_string(file).is_ok_and(|saved| saved.contains(PEEK_RESULT)))
+            .then_some(())
     });
     cut.cancel();
-    let (_, failed) = done_text(&first.finish());
-    assert!(failed);
-    for file in saved_files(chat.id, FIRST_CALL_ID) {
-        assert!(file.exists(), "a cut must keep {}", file.display());
-    }
+    let (reply, _) = done_text(&first.finish());
+    let alone = tool == TASK_TOOL;
+    assert_eq!(reply.starts_with(RESUME_LEAD), alone, "{reply}");
+    let resume = offered_resume(&reply).expect("a cut offers a resume");
+    let id = resume["resume"].as_str().expect("the hint names the task");
+    assert_eq!(id == FIRST_CALL_ID, alone, "{reply}");
+    assert_eq!(
+        saved_files(chat.id),
+        [SAVED_TRANSCRIPT_EXT, SAVED_TASK_EXT]
+            .map(|ext| saved_dir(chat.id).join(format!("{id}.{ext}"))),
+        "a cut keeps the files its reply names"
+    );
 
-    let resume =
-        json!({ "resume": FIRST_CALL_ID, "description": "resume", "prompt": CONTINUE_PROMPT });
     let (_trigger, run) = CancelToken::new();
     let (mut second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
     second.provider = Arc::new(Scripted(Mutex::new(vec![Turn::Resume(CONTINUE_PROMPT)])));
@@ -1386,16 +1486,11 @@ fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved() {
         reply_text(exec(&reg, TASK_TOOL, resume.clone(), &second)),
         LIVE_ANSWER
     );
-    for file in saved_files(chat.id, FIRST_CALL_ID)
-        .into_iter()
-        .chain(saved_files(chat.id, SECOND_CALL_ID))
-    {
-        assert!(
-            !file.exists(),
-            "a resumed or finished task must leave {}",
-            file.display()
-        );
-    }
+    let left = saved_files(chat.id);
+    assert!(
+        left.is_empty(),
+        "a resumed and a finished task leave no files: {left:?}"
+    );
     let (again, _) = done_text(&exec(&reg, TASK_TOOL, resume, &second));
     assert!(again.contains(NO_CHECKPOINT), "{again}");
 }

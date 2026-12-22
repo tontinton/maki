@@ -50,7 +50,7 @@ run can resume it with `-c` or `-r <id>`. `text` output prints `session: <id>`
 on stderr to keep stdout clean for pipes. `json` and `stream-json` return it as
 `session_id`.
 
-Maki saves at the end of each turn, so a run that dies before its first turn
+Maki saves at the end of each turn, so a run that dies during its first turn
 stores nothing. If a save fails, for example on a full disk, Maki prints
 `maki: failed to save session <id>` on stderr. The exit code ignores save
 failures, so check stderr before a script resumes with `-c`.
@@ -148,13 +148,15 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 
 `output_file` is always empty. Maki keeps subagent transcripts in the session.
 
-A subagent cut by SIGTERM, or killed along with its process, can go on in a later run. The `task` plugin saves its conversation after every round, in the session's data dir. Resume the session with `-r <id>` and have the model call `task` with `{"resume":"<tool_use_id>"}`, the id of the cut `task` call. The subagent picks up from the last round it saved. A subagent that finished, or that someone stopped on purpose, leaves nothing to resume.
-
 ## Stopping a Run
 
 `Ctrl+C` (SIGINT) or SIGTERM stops a `--print` or SDK run without leaving work behind. Maki cancels the turn in flight, stops the background tasks, and kills the processes its tools started. It then sends the result as usual. If a turn was running, the result holds what that turn produced so far, with `"stop_reason":"cancelled"` and `"is_error":true`. Results that never reached the model get the same warning as a timeout, ending in `before the session stopped`.
 
 The exit code is 130 after SIGINT and 143 after SIGTERM, as a shell reports a process the signal killed. A second signal exits at once, without stopping the work.
+
+A subagent cut with the turn can go on in a later run. Its error is saved in the session with the resume id, so run Maki again with `-r <id>` or `-c` and a prompt such as `continue`. See [Resume a subagent](/docs/context/#resume-a-subagent).
+
+After SIGKILL, a crash or a second signal, the running turn is missing from the session and the model does not know the id. Put it in your prompt: it is the `task_id` of the subagent's [`task_started`](#subagents) message in `stream-json`. This only works if an earlier turn saved the session. A new `--print` run killed before its first turn ends leaves no session to resume.
 
 In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each still gets a result, with subtype `error_during_execution` and `"is_error":true`.
 

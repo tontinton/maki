@@ -248,6 +248,8 @@ Maki exited or reloaded, or this session was forked, before it reported back.
 
 The message does not start a turn and reaches the model with your next prompt. A fork only reports receipts that are still in its history.
 
+A lost subagent can go on from its last saved round, except in a fork. See [Resume a subagent](/docs/context/#resume-a-subagent).
+
 ## Headless, SDK and ACP
 
 These modes have no `Ctrl+B`. Where moves are on, the model can still move work with `background = true`, `ctx:background()` and `background_on_timeout`:
