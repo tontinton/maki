@@ -1,69 +1,48 @@
-use maki_lua_macro::{lua_fn, lua_table};
-use mlua::{
-    AnyUserData, Lua, LuaString, Result as LuaResult, Table, UserData, UserDataMethods, Value,
-};
+use maki_lua_macro::{lua_class, lua_fn, lua_table};
+use mlua::{AnyUserData, Lua, LuaString, Result as LuaResult, Table, Value};
 
 use super::util::convert::{Luanil, TableExt, json_to_lua_with, lua_to_json};
 use super::util::pair::{Pair, pair, try_pair};
-
-pub(crate) const VALIDATOR_DOCS: crate::docs::ModuleDoc = crate::docs::ModuleDoc {
-    name: "maki.json.SchemaValidator",
-    kind: crate::docs::DocKind::Class,
-    desc: "A compiled JSON Schema validator. Create one with \
-`maki.json.schema_validator()` and reuse it to validate many values \
-without recompiling the schema each time.",
-    fns: &[crate::docs::FnDoc {
-        name: "validate",
-        args: "{value}",
-        desc: "Check {value} against the compiled schema. Returns nil \
-when the value is valid. When validation fails, returns a list of \
-human-readable error strings.",
-        params: &[crate::docs::ParamDoc {
-            name: "{value}",
-            ty: "any",
-            desc: "The Lua value to validate.",
-        }],
-        returns: "(table?) Array of error strings, or nil if valid.",
-        guard: None,
-        value: false,
-        example: "local errs = validator:validate({ name = 123 })\n\
-if errs then\n\
-  for _, msg in ipairs(errs) do print(msg) end\n\
-end",
-    }],
-};
 
 /// Schema compile errors surface at creation time, before spending any tokens.
 struct LuaSchemaValidator {
     validator: jsonschema::Validator,
 }
 
-impl UserData for LuaSchemaValidator {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("validate", |lua, this, value: Value| {
-            let json = lua_to_json(lua, &value)?;
-            let errors: Vec<String> = this
-                .validator
-                .iter_errors(&json)
-                .map(|e| {
-                    let path = e.instance_path().to_string();
-                    if path.is_empty() {
-                        e.to_string()
-                    } else {
-                        format!("at {path}: {e}")
-                    }
-                })
-                .collect();
-            if errors.is_empty() {
-                return Ok(Value::Nil);
+/// Check {value} against the compiled schema. Returns nil when the value is
+/// valid. When validation fails, returns a list of human-readable error
+/// strings.
+///
+/// @param value any The Lua value to validate.
+/// @return (table?) Array of error strings, or nil if valid.
+/// @example
+/// local errs = validator:validate({ name = 123 })
+/// if errs then
+///   for _, msg in ipairs(errs) do print(msg) end
+/// end
+#[lua_fn]
+fn validate(lua: &Lua, this: &LuaSchemaValidator, value: Value) -> LuaResult<Option<Vec<String>>> {
+    let json = lua_to_json(lua, &value)?;
+    let errors: Vec<String> = this
+        .validator
+        .iter_errors(&json)
+        .map(|e| {
+            let path = e.instance_path().to_string();
+            if path.is_empty() {
+                e.to_string()
+            } else {
+                format!("at {path}: {e}")
             }
-            let tbl = lua.create_table()?;
-            for (i, err) in errors.into_iter().enumerate() {
-                tbl.set(i + 1, err)?;
-            }
-            Ok(Value::Table(tbl))
-        });
-    }
+        })
+        .collect();
+    Ok((!errors.is_empty()).then_some(errors))
+}
+
+lua_class! {
+    /// A compiled JSON Schema validator. Create one with
+    /// `maki.json.schema_validator()` and reuse it to validate many values
+    /// without recompiling the schema each time.
+    "maki.json.SchemaValidator" => LuaSchemaValidator, VALIDATOR_DOCS [validate]
 }
 
 /// Turn a Lua value into a JSON string. Tables, strings, numbers,
