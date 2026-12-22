@@ -9,7 +9,7 @@ use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 
 use crate::agent_autocmd::{MESSAGE_KEY, host_event_fields};
 use crate::api::session::message_table;
-use crate::api::util::convert::TableExt;
+use crate::api::util::convert::{TableExt, parse_string_or_seq};
 use crate::api::util::dispatch::{DepthGuard, Reentry};
 use crate::plugin_permissions::{Permission, grant_hint};
 use crate::runtime::{quoted_list, run_detached, strip_traceback, warn_plugin_once};
@@ -17,6 +17,8 @@ use crate::runtime::{quoted_list, run_detached, strip_traceback, warn_plugin_onc
 static NEXT_AUTOCMD_ID: AtomicU64 = AtomicU64::new(1);
 
 const WILDCARD_PATTERN: &str = "*";
+const EVENT_ARG_ERR: &str = "event must be a string or string[]";
+const PATTERN_ARG_ERR: &str = "pattern must be a string or string[]";
 
 pub(crate) struct AutocmdEntry {
     pub id: u64,
@@ -247,16 +249,6 @@ fn make_ev_table(
     Ok(ev)
 }
 
-fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
-    match value {
-        Value::String(s) => Ok(vec![s.to_str()?.to_owned()]),
-        Value::Table(t) => t.sequence_values::<String>().collect(),
-        _ => Err(mlua::Error::runtime(format!(
-            "{what} must be a string or string[]"
-        ))),
-    }
-}
-
 /// Listen for one or more events. Returns an id you can pass to
 /// `del_autocmd` later to remove the listener.
 ///
@@ -437,12 +429,12 @@ fn create_autocmd(
     event: Value,
     opts: Table,
 ) -> LuaResult<u64> {
-    let events = parse_string_or_seq(event, "event")?;
+    let events = parse_string_or_seq(event, EVENT_ARG_ERR)?;
     let callback: Function = opts.get("callback")?;
     let once: bool = opts.opt_bool("once").unwrap_or(false);
     let patterns = match opts.get::<Value>("pattern")? {
         Value::Nil => None,
-        v => Some(parse_string_or_seq(v, "pattern")?),
+        v => Some(parse_string_or_seq(v, PATTERN_ARG_ERR)?),
     };
     let id = NEXT_AUTOCMD_ID.fetch_add(1, Ordering::Relaxed);
     let mut store = lua
@@ -496,7 +488,7 @@ fn del_autocmd(lua: &Lua, id: u64) -> LuaResult<()> {
 /// })
 #[lua_fn]
 async fn exec_autocmds(lua: Lua, event: Value, opts: Option<Table>) -> LuaResult<()> {
-    let events = parse_string_or_seq(event, "event")?;
+    let events = parse_string_or_seq(event, EVENT_ARG_ERR)?;
     let (pattern, data) = match opts {
         Some(opts) => {
             let pattern = match opts.get::<Value>("pattern")? {
