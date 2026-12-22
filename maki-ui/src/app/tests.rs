@@ -2959,6 +2959,8 @@ const OVERLAY_BLOCKED_KEYS: &[KeyEvent] = &[
     kb::SCROLL_HALF_DOWN.to_key_event(),
     kb::SCROLL_PAGE_UP.to_key_event(),
     kb::SCROLL_PAGE_DOWN.to_key_event(),
+    kb::SCROLL_TOP.to_key_event(),
+    kb::SCROLL_BOTTOM.to_key_event(),
     kb::HELP.to_key_event(),
 ];
 
@@ -3101,12 +3103,54 @@ fn scroll_outside_msg_area_ignored() {
 }
 
 #[test]
-fn scroll_shortcuts_toggle_auto_scroll() {
-    let mut app = test_app();
+fn scroll_shortcuts_jump_to_top_and_bottom() {
+    let mut app = app_with_transcript(Rect::new(0, 0, 80, 20));
     app.active_chat().enable_auto_scroll();
     app.update(Msg::Key(kb::SCROLL_TOP.to_key_event()));
+    assert_eq!(app.active_chat().win_view().scroll_top, 0);
     assert!(!app.chats[0].auto_scroll());
     app.update(Msg::Key(kb::SCROLL_BOTTOM.to_key_event()));
+    assert!(app.chats[0].auto_scroll());
+}
+
+const JUMP_HINT: &str = "Jump to bottom (ctrl+alt+g) ↓";
+
+#[test]
+fn jump_hint_shows_only_while_scrolled_up() {
+    let mut app = app_with_transcript(Rect::new(0, 0, 80, 20));
+    assert!(!rendered(&mut app).contains(JUMP_HINT));
+
+    app.update(Msg::Key(kb::SCROLL_TOP.to_key_event()));
+    assert!(rendered(&mut app).contains(JUMP_HINT));
+
+    open_help(&mut app);
+    assert!(!rendered(&mut app).contains(JUMP_HINT));
+    app.help_modal.toggle();
+
+    app.update(Msg::Key(kb::SCROLL_BOTTOM.to_key_event()));
+    assert!(!rendered(&mut app).contains(JUMP_HINT));
+}
+
+#[test_case(Rect::new(0, 0, 10, 20) ; "too_narrow")]
+#[test_case(Rect::new(0, 0, 80, 1)  ; "too_short")]
+#[test_case(Rect::default()         ; "empty")]
+fn jump_hint_is_left_out_when_it_does_not_fit(area: Rect) {
+    let mut app = app_with_transcript(Rect::new(0, 0, 80, 20));
+    app.active_chat().scroll_to_top();
+    assert_eq!(app.jump_hint_area(area), None);
+}
+
+#[test]
+fn clicking_the_jump_hint_scrolls_to_the_bottom() {
+    let mut app = app_with_transcript(Rect::new(0, 0, 80, 20));
+    app.active_chat().scroll_to_top();
+    rendered(&mut app);
+    let zone = app.zones.find(SelectionZone::Messages).unwrap().area;
+    let hint = app.jump_hint_area(zone).unwrap();
+
+    for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+        app.update(mouse_event(kind(MouseButton::Left), hint.x, hint.y));
+    }
     assert!(app.chats[0].auto_scroll());
 }
 

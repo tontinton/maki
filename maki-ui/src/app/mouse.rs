@@ -8,7 +8,7 @@ use crate::selection::{
     SelectionZone,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use crate::components::input::InputAction;
 use crate::image;
@@ -77,6 +77,15 @@ impl App {
     /// A moved row whose task tab was deleted, or never restored, has no task
     /// to open, so it takes the click any row would.
     fn click_messages(&mut self, row: u16, col: u16) {
+        let on_jump_hint = self
+            .zones
+            .find(SelectionZone::Messages)
+            .and_then(|zone| self.jump_hint_area(zone.area))
+            .is_some_and(|hint| hint.contains(Position::new(col, row)));
+        if on_jump_hint {
+            self.active_chat().enable_auto_scroll();
+            return;
+        }
         let area = self.msg_area();
         let chat = self.active_chat;
         let outcome = self.chats[chat].handle_click(row, col, area);
