@@ -216,7 +216,7 @@ pub(crate) fn rows_to_table(lua: &Lua, rows: &[PlanFormRow]) -> LuaResult<Table>
         t.set(ID_KEY, row.id.as_str())?;
         t.set(LABEL_KEY, row.label.as_str())?;
         t.set(DESC_KEY, row.desc.as_str())?;
-        t.set(ACTION_KEY, row.action.map(PlanRowAction::tag))?;
+        t.set(ACTION_KEY, row.action.map(<&str>::from))?;
         out.push(t)?;
     }
     Ok(out)
@@ -270,7 +270,10 @@ fn row_from_table(
         .filter(|label| !label.is_empty())
         .ok_or(NO_LABEL_ERR)?;
     let action = match entry.opt::<String>(ACTION_KEY).unwrap_or_default() {
-        Some(tag) => Some(PlanRowAction::from_tag(&tag).ok_or(UNKNOWN_ACTION_ERR)?),
+        Some(tag) => Some(
+            tag.parse::<PlanRowAction>()
+                .map_err(|_| UNKNOWN_ACTION_ERR)?,
+        ),
         None => None,
     };
     let handler = match entry.opt::<Function>(HANDLER_KEY).unwrap_or_default() {
