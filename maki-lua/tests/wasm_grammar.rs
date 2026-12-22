@@ -26,6 +26,10 @@ const FIXTURE_OK: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/wasm/fixture_ok.wasm"
 );
+const FIXTURE_TRAP: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/wasm/fixture_trap.wasm"
+);
 const MISSING_GRAMMAR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/wasm/missing.wasm"
@@ -35,6 +39,9 @@ const FIXTURE_ROOT: &str = "source_file";
 /// The fixture grammar exports one language under another name, so adding
 /// it as this one also proves its symbol is found without `symbol_name`.
 const LANG: &str = "fx";
+const FILETYPE: &str = "fx_filetype";
+/// The fixture source, split where the `word` captures start and end.
+const HIGHLIGHTED: &str = "ab| ! |cd";
 const PARSER_DIR: &str = "parser";
 const GRAMMAR_SUFFIX: &str = ".wasm";
 const PACKAGE: &str = "fixture_pack";
@@ -211,6 +218,54 @@ fn explicit_path(
     let host = builtins_host(languages_enabled);
 
     assert_outcome(load(&host, &pack, granted), expected_err);
+}
+
+/// Lua that gives the grammar at {path} a highlights query, then checks how
+/// `maki.ui.highlight` splits the fixture source into spans.
+fn highlight_spans(path: &str, opts: &str, expected: &str) -> String {
+    format!(
+        r#"
+assert(maki.treesitter.language.add({LANG:?}, {{ path = {path:?} }}))
+assert(maki.treesitter.query.set({LANG:?}, "highlights", "(word) @comment"))
+maki.treesitter.language.register({LANG:?}, {FILETYPE:?})
+local lines = maki.ui.highlight({FIXTURE_SOURCE:?}, {FILETYPE:?}, {opts})
+assert(#lines == 1, "lines: " .. #lines)
+local texts = {{}}
+for _, span in ipairs(lines[1]) do
+  table.insert(texts, span[1])
+end
+local got = table.concat(texts, "|")
+assert(got == {expected:?}, got)
+"#
+    )
+}
+
+/// A grammar that fails to parse leaves the text whole, the way syntect
+/// shows a language it doesn't know.
+#[test_case(FIXTURE_OK, "nil", HIGHLIGHTED ; "whole")]
+#[test_case(FIXTURE_OK, "{ prefix = 'ab' }", HIGHLIGHTED ; "after_a_prefix")]
+#[test_case(FIXTURE_OK, "{ independent = true }", HIGHLIGHTED ; "independent_lines")]
+#[test_case(FIXTURE_TRAP, "nil", FIXTURE_SOURCE ; "falls_back_when_the_parse_fails")]
+fn highlight_uses_a_wasm_grammar(path: &str, opts: &str, expected: &str) {
+    let _home = isolated_home();
+    let pack = pack(&highlight_spans(path, opts, expected), LANG);
+    let host = PluginHost::new(registry()).unwrap();
+
+    load(&host, &pack, &[Permission::Run]).unwrap();
+}
+
+/// Chat renders code blocks synchronously, where a looping scanner could not
+/// be stopped, so it must never parse with a Wasm grammar.
+#[test]
+fn chat_code_blocks_skip_wasm_grammars() {
+    let _home = isolated_home();
+    let pack = pack(&highlight_spans(FIXTURE_OK, "nil", HIGHLIGHTED), LANG);
+    let host = PluginHost::new(registry()).unwrap();
+    load(&host, &pack, &[Permission::Run]).unwrap();
+
+    let block = maki_highlight::highlight_block(LANG, FIXTURE_SOURCE);
+
+    assert_eq!(block[0].len(), 1, "{block:?}");
 }
 
 /// `/reload` builds a fresh host, which binds names afresh: with `languages`

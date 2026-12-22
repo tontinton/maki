@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use maki_agent::UiWaker;
 use maki_agent::tools::compact_duration;
-use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor};
+use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor, StyledSegment, treesitter};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_storage::id::{MakiId, MakiIdParseError};
 use mlua::{Lua, Result as LuaResult, Table};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
+use tracing::warn;
 
 use crate::api::action::run_plugin_action;
 use crate::api::keymap::{
@@ -24,6 +25,7 @@ use crate::api::util::command::{
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::key::Key;
+use crate::language::Language;
 use crate::plugin_permissions::{PluginReach, SENDS_PROMPT, require};
 pub(crate) mod blit;
 pub(crate) mod buf;
@@ -394,6 +396,9 @@ async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) ->
     let prefix = opts
         .and_then(|t| t.get::<String>("prefix").ok())
         .unwrap_or_default();
+    if let Some(segments) = highlight_wasm(&lua, &lang, &code, &prefix, independent).await {
+        return segments_to_lua_lines(&lua, &segments);
+    }
     let segments = highlight_job(&lua, move || {
         if independent {
             maki_highlight::highlight_lines_independent(&lang, &code)
@@ -403,6 +408,43 @@ async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) ->
     })
     .await;
     segments_to_lua_lines(&lua, &segments)
+}
+
+/// `None` when {lang} has no Wasm grammar to highlight with, or the grammar
+/// failed, so the caller falls back to syntect.
+async fn highlight_wasm(
+    lua: &Lua,
+    lang: &str,
+    code: &str,
+    prefix: &str,
+    independent: bool,
+) -> Option<Vec<Vec<StyledSegment>>> {
+    let grammar = treesitter::wasm_grammar(lang)?;
+    let language =
+        Language::get(lua, grammar.lang()).filter(|known| known.ts() == grammar.language())?;
+    let (chunks, context_lines): (Vec<Arc<str>>, usize) = if independent {
+        (code.split_inclusive('\n').map(Arc::from).collect(), 0)
+    } else {
+        let (text, context_lines) = treesitter::with_context(prefix, code);
+        (vec![Arc::from(text)], context_lines)
+    };
+    let mut parsed = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let tree = language
+            .parse(Arc::clone(&chunk))
+            .await
+            .inspect_err(|error| warn!(lang, %error, "tree-sitter highlight failed"))
+            .ok()?;
+        parsed.push((chunk, tree));
+    }
+    let mut lines = highlight_job(lua, move || {
+        parsed
+            .iter()
+            .flat_map(|(chunk, tree)| grammar.paint(chunk, Some(tree)))
+            .collect::<Vec<_>>()
+    })
+    .await;
+    Some(lines.split_off(context_lines.min(lines.len())))
 }
 
 /// Renders Markdown into styled lines ready to display in a buffer.

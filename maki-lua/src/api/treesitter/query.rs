@@ -9,12 +9,16 @@ use regex::Regex;
 use tree_sitter::{Query, QueryCursor, StreamingIterator};
 
 use crate::api::util::convert::TableExt;
+use crate::api::util::pair::{Pair, try_pair};
 use crate::docs::{FnDoc, ParamDoc};
 use crate::grammar::{WORKER_LOST_ERR, spawn_grammar_thread};
 use crate::language::Language;
 
 use super::node::LuaNode;
 
+const HIGHLIGHTS_QUERY: &str = "highlights";
+const UNKNOWN_LANGUAGE_ERR: &str = "unknown language";
+const QUERY_PARSE_ERR: &str = "query parse error";
 const OPT_MAX_START_DEPTH: &str = "max_start_depth";
 
 const ITER_ARGS: &str = "{node}, {source}, {start_row?}, {stop_row?}, {opts?}";
@@ -69,6 +73,17 @@ const iter_matches__doc: FnDoc = FnDoc {
     value: false,
     example: "local q = maki.treesitter.query.parse(\"lua\", \"(function_declaration name: (identifier) @name)\"\n)\nfor pat, captures, meta in q:iter_matches(root, source) do\n  for cap_idx, nodes in pairs(captures) do\n    print(nodes[1]:type())\n  end\nend",
 };
+
+/// The queries `set` stored in this Lua state, by language and query name.
+/// Every plugin sees them, like in Neovim, and each leaves with the plugin
+/// that set it.
+#[derive(Default)]
+struct SetQueries(HashMap<(String, String), SetQuery>);
+
+struct SetQuery {
+    owner: Arc<str>,
+    query: Arc<Query>,
+}
 
 pub(crate) struct LuaQuery {
     pub(crate) inner: Arc<Query>,
@@ -128,14 +143,21 @@ lua_class! {
 /// local q = maki.treesitter.query.parse("lua", "(identifier) @id")
 #[lua_fn]
 async fn parse(lua: Lua, lang: String, query: String) -> mlua::Result<LuaQuery> {
-    let registered = Language::get(&lua, &lang)
-        .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?;
-    let compile =
-        move || Query::new(registered.ts(), &query).map_err(|e| format!("query parse error: {e}"));
-    let q = off_lua_thread(&lua, compile)
+    let (_, inner) = compile(&lua, &lang, query)
         .await
         .map_err(mlua::Error::runtime)?;
-    Ok(LuaQuery { inner: Arc::new(q) })
+    Ok(LuaQuery { inner })
+}
+
+async fn compile(lua: &Lua, lang: &str, query: String) -> Result<(Language, Arc<Query>), String> {
+    let language =
+        Language::get(lua, lang).ok_or_else(|| format!("{UNKNOWN_LANGUAGE_ERR}: {lang}"))?;
+    let registered = language.clone();
+    let compiled = off_lua_thread(lua, move || {
+        Query::new(registered.ts(), &query).map_err(|e| format!("{QUERY_PARSE_ERR}: {e}"))
+    })
+    .await?;
+    Ok((language, Arc::new(compiled)))
 }
 
 /// Runs {work} on its own thread while the calling Lua code yields, or in
@@ -156,15 +178,65 @@ async fn off_lua_thread<T: Send + 'static>(
         .and_then(identity)
 }
 
-/// Looks up a named built-in query for {lang} (not yet implemented, always returns nil).
+/// Looks up the query {name} that `set()` stored for {lang}. Maki ships no
+/// queries of its own, so anything else returns nil.
 ///
 /// @param lang string Language name.
 /// @param name string Query name, e.g. `"highlights"`.
 /// @return (Query|nil) Query object, or nil if not found.
 #[lua_fn]
-fn get(_lua: &Lua, lang: String, name: String) -> mlua::Result<Option<LuaQuery>> {
-    let _ = (lang, name);
-    Ok(None)
+fn get(lua: &Lua, lang: String, name: String) -> mlua::Result<Option<LuaQuery>> {
+    let queries = lua.app_data_ref::<SetQueries>();
+    Ok(queries
+        .and_then(|queries| Some(Arc::clone(&queries.0.get(&(lang, name))?.query)))
+        .map(|inner| LuaQuery { inner }))
+}
+
+/// Sets the query {name} for {lang} to {text}, like `vim.treesitter.query.set`.
+/// Add a Wasm language with `language.add` first.
+///
+/// A `highlights` query makes `maki.ui.highlight` color {lang} with tree-sitter
+/// instead of the built-in syntaxes. Code blocks in chat follow it only for
+/// compiled-in languages, not for Wasm ones.
+///
+/// It yields while the query compiles, like `parse()`. The query is removed
+/// when the plugin that set it unloads.
+///
+/// @param lang string Language name.
+/// @param name string Query name, e.g. `"highlights"`.
+/// @param text string Tree-sitter S-expression query.
+/// @return (boolean?, string?) `true`, or nil and an error if {lang} is unknown or the query has a syntax error.
+/// @example
+/// assert(maki.treesitter.language.add("nu", { path = "/opt/grammars/nu.wasm" }))
+/// local text = assert(maki.fs.read("/opt/grammars/nu/highlights.scm"))
+/// assert(maki.treesitter.query.set("nu", "highlights", text))
+#[lua_fn]
+async fn set(
+    lua: Lua,
+    #[ctx] plugin: Arc<str>,
+    lang: String,
+    name: String,
+    text: String,
+) -> mlua::Result<Pair<bool>> {
+    let (language, query) = try_pair!(compile(&lua, &lang, text).await);
+    if name == HIGHLIGHTS_QUERY {
+        let ts = language.ts().clone();
+        maki_highlight::treesitter::register(&plugin, &lang, ts, Arc::clone(&query));
+    }
+    let mut queries = lua.remove_app_data::<SetQueries>().unwrap_or_default();
+    let set = SetQuery {
+        owner: plugin,
+        query,
+    };
+    queries.0.insert((lang, name), set);
+    lua.set_app_data(queries);
+    Ok((Some(true), None))
+}
+
+pub(crate) fn forget_plugin_queries(lua: &Lua, plugin: &str) {
+    if let Some(mut queries) = lua.app_data_mut::<SetQueries>() {
+        queries.0.retain(|_, set| *set.owner != *plugin);
+    }
 }
 
 lua_table! {
@@ -176,8 +248,8 @@ lua_table! {
     /// ```lua
     /// local q = maki.treesitter.query.parse("lua", "(string) @str")
     /// ```
-    "maki.treesitter.query" => pub(crate) fn create_query_module(), DOCS [
-        parse, get,
+    "maki.treesitter.query" => pub(crate) fn create_query_module(plugin: Arc<str>), DOCS [
+        parse, get, set(plugin),
     ]
 }
 
