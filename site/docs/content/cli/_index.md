@@ -7,7 +7,7 @@ group = "Reference"
 
 # CLI
 
-`maki` without a subcommand starts the TUI. Subcommands cover auth, models, MCP OAuth, updates, and a few debug helpers. Many flags only apply to one of three run paths: **TUI**, one-shot **`--print`**, or **SDK** (`--print --input-format stream-json`).
+`maki` without a subcommand starts the TUI. Subcommands cover auth, models, usage reports, MCP OAuth, updates, and a few debug helpers. Many flags only apply to one of three run paths: **TUI**, one-shot **`--print`**, or **SDK** (`--print --input-format stream-json`).
 
 ```bash
 maki [OPTIONS] [PROMPT]
@@ -174,6 +174,36 @@ assert(maki.session.new(back))
 ```
 
 `export` needs the `session_read` permission and `new` needs `session_write`. Let `redact` edit a copy made with [`maki.deepcopy`](/docs/lua-api/#maki-deepcopy), which keeps `maki.NIL` and empty arrays intact. Without `prompt` or `focus`, `new` only stores the session. Where settings come from and which frontends can open it are in the [`maki.session.new` reference](/docs/lua-api/#maki-session-new).
+### `maki usage`
+
+```bash
+maki usage                     # monthly table for the current project
+maki usage --by week --global  # weekly table across all projects
+maki usage --model sonnet      # only models whose spec contains "sonnet"
+maki usage --since 2026-10-01  # only sessions started from October on
+maki usage --json              # machine-readable JSON
+```
+
+Reports token usage and cost per model and provider, bucketed by day, week, month (default), or year. It scans the stored session logs under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing.
+
+| Flag | Effect |
+|------|--------|
+| `--by <day\|week\|month\|year>` | Bucket size, default `month` |
+| `-g`, `--global` | All projects instead of the current one |
+| `--project <DIR>` | One specific project directory. Conflicts with `--global` |
+| `--model <SUBSTR>` | Keep model specs containing this substring, case-insensitive |
+| `--provider <PROVIDER>` | Keep models from this provider, the part before the first `/` |
+| `--since <DATE>` | Only sessions started on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--before <DATE>` | Only sessions started before DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--json` | Print a JSON object instead of the table |
+
+The table has one row per period and model, a TOTAL row for each period, and a grand TOTAL row. Models with no known price show `-` under COST. The JSON output carries the model rows under `rows` and the per-period sums under `subtotals`.
+
+Two caveats apply:
+
+- Sessions are bucketed by start date. One counts entirely toward the period it began in, so a session that crossed a month boundary puts all its usage in the month it started.
+- A session with no per-model breakdown, like a headless run, prices its whole total against the model it recorded.
+
 ### `maki mcp`
 
 ```bash

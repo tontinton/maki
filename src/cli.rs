@@ -77,6 +77,15 @@ pub enum InputFormat {
     StreamJson,
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsagePeriod {
+    #[default]
+    Month,
+    Day,
+    Week,
+    Year,
+}
+
 #[derive(Parser)]
 #[command(name = "maki", version, about = "AI coding agent for the terminal")]
 // Only one way to name the session to load, or the resolver would quietly pick
@@ -418,6 +427,33 @@ pub enum Command {
     Session {
         #[command(subcommand)]
         action: SessionAction,
+    },
+    /// Token usage per model and provider by day, week, month or year
+    Usage {
+        /// Bucket size: day, week, month (default) or year
+        #[arg(long, value_enum, default_value_t = UsagePeriod::Month)]
+        by: UsagePeriod,
+        /// Include sessions from all projects, not just the current one
+        #[arg(short, long)]
+        global: bool,
+        /// Only this project directory (default: the current one)
+        #[arg(long, value_name = "CWD", conflicts_with = "global")]
+        project: Option<String>,
+        /// Only models whose spec contains this substring
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Only models from this provider (the part before the first '/')
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// Only sessions started on or after this date (YYYY, YYYY-MM or YYYY-MM-DD)
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+        /// Only sessions started before this date (YYYY, YYYY-MM or YYYY-MM-DD)
+        #[arg(long, value_name = "DATE")]
+        before: Option<String>,
+        /// Print JSON instead of a table
+        #[arg(long)]
+        json: bool,
     },
     /// Run the index tool on a file to see how it looks like
     Index { path: String },

@@ -1918,7 +1918,11 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     })
 }
 
-fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
+/// The file's last line, or None when it cannot be read. Doubles the tail
+/// buffer until a line boundary is found or the whole file has been read. The
+/// `meta` record is rewritten on every save and is always last, so a scan that
+/// only needs the final record can read just this.
+fn read_last_line(file: &mut File) -> Option<Vec<u8>> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let mut tail = TAIL_BUF.min(len);
     loop {
@@ -1928,18 +1932,171 @@ fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
 
         let content = buf.strip_suffix(b"\n").unwrap_or(&buf);
         if let Some(nl) = content.iter().rposition(|&b| b == b'\n') {
-            let last_line = &content[nl + 1..];
-            if let Ok(ScanRecord::Meta { title, updated_at }) = serde_json::from_slice(last_line) {
-                return Some((title, updated_at));
-            }
-            return None;
+            return Some(content[nl + 1..].to_vec());
         }
 
         if tail >= len {
-            return None;
+            return (!content.is_empty()).then(|| content.to_vec());
         }
         tail = (tail * 2).min(len);
     }
+}
+
+fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
+    let last_line = read_last_line(file)?;
+    if let Ok(ScanRecord::Meta { title, updated_at }) = serde_json::from_slice(&last_line) {
+        return Some((title, updated_at));
+    }
+    None
+}
+
+/// One session's usage as a report needs it: when it started, where it ran,
+/// the model it recorded, the per-model breakdown the last `meta` recorded, and
+/// the session total.
+///
+/// `usage_by_spec` is re-keyed the way a load re-keys it (`provider/model`
+/// keys) and is empty for sessions saved before per-model accounting existed,
+/// like every headless run. `model` is the header's model spec, the only name
+/// a breakdownless session's usage has. `total` is the session's cumulative
+/// `token_usage`; it matches the sum of `usage_by_spec` whenever a breakdown is
+/// present, and is what a report falls back to for the sessions that have
+/// none. It carries tokens only - cost lives on the per-model entries, never
+/// here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsage {
+    pub id: MakiId,
+    pub cwd: String,
+    pub created_at: u64,
+    pub model: String,
+    pub usage_by_spec: HashMap<String, StoredTokenUsage>,
+    pub total: StoredTokenUsage,
+}
+
+/// The `meta` record's `token_usage` field: the agent `TokenUsage` serde shape
+/// (`*_tokens`), distinct from [`StoredTokenUsage`]'s bare field names. Cost is
+/// not part of it, so this reads to a token-only [`StoredTokenUsage`].
+#[derive(Debug, Default, Deserialize)]
+struct ScanTokenUsage {
+    #[serde(default, rename = "input_tokens")]
+    input: u64,
+    #[serde(default, rename = "output_tokens")]
+    output: u64,
+    #[serde(default, rename = "cache_creation_input_tokens")]
+    cache_creation: u64,
+    #[serde(default, rename = "cache_read_input_tokens")]
+    cache_read: u64,
+}
+
+impl From<ScanTokenUsage> for StoredTokenUsage {
+    fn from(t: ScanTokenUsage) -> Self {
+        Self {
+            input: t.input,
+            output: t.output,
+            cache_creation: t.cache_creation,
+            cache_read: t.cache_read,
+            cost: None,
+            subsidised_list_cost: None,
+        }
+    }
+}
+
+/// The header line, as [`scan_usage_jsonl`] reads it. Unlike the list scan's
+/// header this carries `model`, which the legacy per-model re-key needs.
+#[derive(Deserialize)]
+struct UsageScanHeader {
+    v: u32,
+    id: MakiId,
+    model: String,
+    cwd: String,
+    #[serde(default)]
+    created_at: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum ScanUsageRecord {
+    Meta {
+        #[serde(default)]
+        usage_by_spec: HashMap<String, StoredTokenUsage>,
+        #[serde(default)]
+        usage_by_model: HashMap<String, StoredTokenUsage>,
+        #[serde(default)]
+        token_usage: Option<ScanTokenUsage>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// The usage fields of a session's last `meta` record, before the legacy map is
+/// re-keyed into the spec map. The caller re-keys once it has the header model.
+struct LastMeta {
+    usage_by_spec: HashMap<String, StoredTokenUsage>,
+    usage_by_model: HashMap<String, StoredTokenUsage>,
+    total: StoredTokenUsage,
+}
+
+/// The last `meta` record's usage fields, or None when the last line is not a
+/// `meta`.
+fn read_last_meta_usage(file: &mut File) -> Option<LastMeta> {
+    let last_line = read_last_line(file)?;
+    let Ok(ScanUsageRecord::Meta {
+        usage_by_spec,
+        usage_by_model,
+        token_usage,
+    }) = serde_json::from_slice(&last_line)
+    else {
+        return None;
+    };
+    Some(LastMeta {
+        usage_by_spec,
+        usage_by_model,
+        total: token_usage.map_or_default(StoredTokenUsage::from),
+    })
+}
+
+fn scan_usage_jsonl(path: &Path) -> Option<SessionUsage> {
+    let mut file = File::open(path).ok()?;
+    let header: UsageScanHeader = {
+        let mut reader = BufReader::new(&file);
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        serde_json::from_str(line.trim_end()).ok()?
+    };
+    check_log_format(header.v).ok()?;
+
+    let LastMeta {
+        mut usage_by_spec,
+        usage_by_model,
+        total,
+    } = read_last_meta_usage(&mut file)?;
+    rekey_bare_usage(&header.model, &mut usage_by_spec, usage_by_model);
+
+    Some(SessionUsage {
+        id: header.id,
+        cwd: header.cwd,
+        created_at: header.created_at,
+        model: header.model,
+        usage_by_spec,
+        total,
+    })
+}
+
+/// Every session's usage, for reports. Reads only each file's header and last
+/// `meta` record - never message bodies - and writes nothing, so running it
+/// never touches the session directory. Files that fail to scan are skipped.
+pub fn scan_usage(dir: &Path) -> Result<Vec<SessionUsage>, StorageError> {
+    let mut out = Vec::new();
+    for path in session_entries(dir)? {
+        if let Some(usage) = scan_usage_jsonl(&path) {
+            out.push(usage);
+        }
+    }
+    Ok(out)
+}
+
+/// [`scan_usage`] over every session in the state directory.
+pub fn usage_all(dir: &StateDir) -> Result<Vec<SessionUsage>, StorageError> {
+    scan_usage(&dir.ensure_subdir(SESSIONS_DIR)?)
 }
 
 fn session_entries(dir: &Path) -> Result<Vec<PathBuf>, StorageError> {
@@ -2688,6 +2845,7 @@ mod tests {
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
         OLDEST_LOG_FORMAT_VERSION, SCAN_CACHE_FILE, Session, SessionClaim, SessionError,
         SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource, check_log_format,
+        scan_usage,
     };
     use crate::StateDir;
     use crate::frame::PromptFacts;
@@ -2954,6 +3112,125 @@ mod tests {
         assert_eq!(loaded.messages().len(), 1);
         assert_eq!(loaded.version, SESSION_VERSION);
         assert_eq!(loaded.subagent_messages["tool-1"].len(), 2);
+    }
+
+    /// A session file as a raw header line then a raw meta line, the shape every
+    /// save leaves on disk. `scan_usage` reads exactly these two records.
+    fn write_raw_session(path: &Path, header: Value, meta: Value) {
+        let mut file = fs::File::create(path).unwrap();
+        for record in [header, meta] {
+            writeln!(file, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+        }
+    }
+
+    fn usage_session_file(dir: &Path, id: MakiId) -> PathBuf {
+        dir.join(format!("{id}.jsonl"))
+    }
+
+    #[test]
+    fn scan_usage_reads_header_and_last_meta() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = MakiId::generate();
+        write_raw_session(
+            &usage_session_file(dir, id),
+            json!({"t":"header","v":LOG_FORMAT_VERSION,"id":id.to_string(),
+                   "model":"anthropic/claude-sonnet-4","cwd":"/project","created_at":1000}),
+            json!({"t":"meta","title":"t",
+                   "token_usage":{"input_tokens":100,"output_tokens":20,
+                                 "cache_creation_input_tokens":5,"cache_read_input_tokens":40},
+                   "updated_at":2000,
+                   "usage_by_spec":{"anthropic/claude-sonnet-4":
+                       {"input":100,"output":20,"cache_creation":5,"cache_read":40,"cost":0.5}}}),
+        );
+
+        let usage = scan_usage(dir).unwrap();
+        assert_eq!(usage.len(), 1);
+        let u = &usage[0];
+        assert_eq!(u.id, id);
+        assert_eq!(u.cwd, "/project");
+        assert_eq!(u.created_at, 1000);
+        assert_eq!(u.model, "anthropic/claude-sonnet-4");
+        let spec = &u.usage_by_spec["anthropic/claude-sonnet-4"];
+        assert_eq!(spec.input, 100);
+        assert_eq!(spec.cost, Some(0.5));
+        assert_eq!(u.total.input, 100);
+        // The session total carries tokens only; cost lives on the per-model rows.
+        assert_eq!(u.total.cost, None);
+    }
+
+    #[test]
+    fn read_last_line_returns_the_only_line_of_a_single_line_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("one.jsonl");
+        fs::write(&path, b"hello\n").unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        assert_eq!(super::read_last_line(&mut file), Some(b"hello".to_vec()));
+    }
+    #[test]
+    fn scan_usage_rekeys_legacy_bare_models() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = MakiId::generate();
+        // A pre-usage_by_spec session: usage_by_model keyed by the bare model id.
+        write_raw_session(
+            &usage_session_file(dir, id),
+            json!({"t":"header","v":LOG_FORMAT_VERSION,"id":id.to_string(),
+                   "model":"anthropic/claude-sonnet-4","cwd":"/project","created_at":1000}),
+            json!({"t":"meta","title":"t",
+                   "token_usage":{"input_tokens":7,"output_tokens":3},"updated_at":2000,
+                   "usage_by_model":{"claude-sonnet-4":{"input":7,"output":3}}}),
+        );
+
+        let usage = scan_usage(dir).unwrap();
+        assert_eq!(usage.len(), 1);
+        // The bare key picks up the header model's provider, as a load would.
+        let spec = &usage[0].usage_by_spec["anthropic/claude-sonnet-4"];
+        assert_eq!(spec.input, 7);
+        assert_eq!(spec.output, 3);
+    }
+
+    #[test]
+    fn scan_usage_keeps_total_for_breakdownless_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = MakiId::generate();
+        // A session saved before per-model accounting: a total and no breakdown.
+        write_raw_session(
+            &usage_session_file(dir, id),
+            json!({"t":"header","v":LOG_FORMAT_VERSION,"id":id.to_string(),
+                   "model":"mistral/mistral-large","cwd":"/project","created_at":1000}),
+            json!({"t":"meta","title":"t",
+                   "token_usage":{"input_tokens":50,"output_tokens":10},"updated_at":2000}),
+        );
+
+        let usage = scan_usage(dir).unwrap();
+        assert_eq!(usage.len(), 1);
+        let u = &usage[0];
+        assert!(u.usage_by_spec.is_empty());
+        assert_eq!(u.model, "mistral/mistral-large");
+        assert_eq!(u.total.input, 50);
+        assert_eq!(u.total.output, 10);
+    }
+
+    #[test]
+    fn scan_usage_skips_unscannable_files() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let good = MakiId::generate();
+        write_raw_session(
+            &usage_session_file(dir, good),
+            json!({"t":"header","v":LOG_FORMAT_VERSION,"id":good.to_string(),
+                   "model":"m","cwd":"/p","created_at":1}),
+            json!({"t":"meta","title":"t","token_usage":{"input_tokens":1},
+                   "updated_at":2}),
+        );
+        // A file whose header is not JSON is skipped, not fatal.
+        fs::write(dir.join("broken.jsonl"), b"not json\n").unwrap();
+
+        let usage = scan_usage(dir).unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].id, good);
     }
 
     #[test]
