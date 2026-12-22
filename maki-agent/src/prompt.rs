@@ -26,6 +26,7 @@ pub const DEFAULT_TONE: &str = include_str!("prompts/system_tone.md");
 const DEFAULT_EFFICIENT_TOOLS: &str = include_str!("prompts/efficient_tools.md");
 const INSTRUCTIONS_MARKER: &str = "instructions";
 const INSTRUCTIONS_SLOT: &str = "{{instructions}}";
+const BLOCK_GAP: &str = "\n\n";
 
 /// Singleton slots retain only the last contribution. Aggregate slots append
 /// every contribution to the selected section default.
@@ -234,7 +235,9 @@ impl ResolvedPrompts {
     pub fn render(&self, prompt: PromptId, vars: &Vars, instructions: &str) -> String {
         let mut remaining = self.template(prompt);
         let mut out = String::with_capacity(remaining.len());
+        let mut after_insertion = false;
         while let Some(open) = remaining.find("{{") {
+            let touches_insertion = after_insertion && open == 0;
             out.push_str(&vars.apply(&remaining[..open]));
             let marker = &remaining[open..];
             let Some(close) = marker.find("}}") else {
@@ -243,17 +246,26 @@ impl ResolvedPrompts {
             };
             let name = &marker[2..close];
             remaining = &marker[close + 2..];
-            if name == INSTRUCTIONS_MARKER {
-                out.push_str(instructions);
+            let content = if name == INSTRUCTIONS_MARKER {
+                Cow::Borrowed(instructions)
             } else if let Ok(slot) = name.parse::<Slot>() {
                 let content = self.section(prompt, slot);
-                out.push_str(&content);
                 if content.is_empty() {
                     remaining = remaining.strip_prefix('\n').unwrap_or(remaining);
                 }
+                Cow::Owned(content)
             } else {
                 out.push_str(&vars.apply(&marker[..close + 2]));
+                after_insertion = false;
+                continue;
+            };
+            // `{{instructions}}{{after_instructions}}` would glue a section onto
+            // the last line of the one before it, e.g. the model name.
+            if touches_insertion && !content.is_empty() {
+                start_block(&mut out);
             }
+            out.push_str(&content);
+            after_insertion = !content.is_empty();
         }
         out.push_str(&vars.apply(remaining));
         out
@@ -287,6 +299,11 @@ impl ResolvedPrompts {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+fn start_block(out: &mut String) {
+    let newlines = out.len() - out.trim_end_matches('\n').len();
+    out.push_str(&BLOCK_GAP[newlines.min(BLOCK_GAP.len())..]);
 }
 
 /// Render without environment variables, for callers that supply none.
@@ -681,6 +698,26 @@ mod tests {
         assert_eq!(
             assemble(PromptId::Research, &first, "INSTRUCTIONS"),
             assemble(PromptId::Research, &second, "INSTRUCTIONS")
+        );
+    }
+
+    #[test_case("{{instructions}}{{after_instructions}}", "ENV", "RULES", "ENV\n\nRULES" ; "glued_line_gets_blank_line")]
+    #[test_case("{{instructions}}{{after_instructions}}", "ENV\n", "RULES", "ENV\n\nRULES" ; "one_newline_becomes_blank_line")]
+    #[test_case("{{instructions}}{{after_instructions}}", "ENV\n\n", "RULES", "ENV\n\nRULES" ; "existing_blank_line_kept")]
+    #[test_case("{{instructions}}{{after_instructions}}", "ENV", "", "ENV" ; "empty_section_adds_nothing")]
+    #[test_case("{{instructions}}{{after_instructions}}", "", "RULES", "RULES" ; "empty_instructions_add_no_gap")]
+    #[test_case("Mode: {{after_instructions}}", "", "RULES", "Mode: RULES" ; "inline_text_untouched")]
+    fn adjacent_insertions_are_separate_blocks(
+        template: &str,
+        instructions: &str,
+        section: &str,
+        expected: &str,
+    ) {
+        let mut prompts = slots(PromptId::System, &[(Slot::AfterInstructions, section)]);
+        prompts.set_template(PromptId::System, template.into());
+        assert_eq!(
+            prompts.render(PromptId::System, &Vars::new(), instructions),
+            expected
         );
     }
 
