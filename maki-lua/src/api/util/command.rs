@@ -11,7 +11,7 @@ use maki_agent::agent::SessionExport;
 use maki_agent::{Envelope, SharedBuf, SubagentInfo, TaskEnd, Transcript};
 use maki_storage::id::MakiId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
-use strum::{EnumString, VariantNames};
+use strum::{EnumString, IntoStaticStr, VariantNames};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -33,9 +33,6 @@ const EDITS_TEXT: &[Permission] = &[
     Permission::Agent,
     Permission::SessionWrite,
 ];
-const ROW_REFINE: &str = "refine";
-const ROW_CLEAR_AND_IMPLEMENT: &str = "clear_and_implement";
-const ROW_IMPLEMENT: &str = "implement";
 
 #[derive(Clone)]
 pub struct LuaCommandInfo {
@@ -580,31 +577,12 @@ impl PlanRequest {
 
 /// The built-in outcome a plan form row names, which only the host can run.
 /// A row may carry one, a plugin handler, or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum PlanRowAction {
     Refine,
     ClearAndImplement,
     Implement,
-}
-
-impl PlanRowAction {
-    /// The `action` tag a row carries in Lua.
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::Refine => ROW_REFINE,
-            Self::ClearAndImplement => ROW_CLEAR_AND_IMPLEMENT,
-            Self::Implement => ROW_IMPLEMENT,
-        }
-    }
-
-    pub fn from_tag(tag: &str) -> Option<Self> {
-        match tag {
-            ROW_REFINE => Some(Self::Refine),
-            ROW_CLEAR_AND_IMPLEMENT => Some(Self::ClearAndImplement),
-            ROW_IMPLEMENT => Some(Self::Implement),
-            _ => None,
-        }
-    }
 }
 
 /// One row of the plan form menu. The host proposes its built-in rows and the
