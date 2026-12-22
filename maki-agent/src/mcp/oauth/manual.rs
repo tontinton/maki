@@ -1,6 +1,6 @@
 use maki_storage::stdin;
 
-use super::callback::{CallbackResult, parse_query};
+use super::callback::{CallbackResult, param, parse_query};
 
 const PASTE_HINT: &str = "Paste the full redirect URL (or its query string with code= and state=):";
 const MISSING_PARAMS: &str = "missing code or state parameter";
@@ -35,26 +35,12 @@ enum Outcome {
 fn parse_pasted(input: &str, expected_state: &str) -> Result<Outcome, String> {
     let params = parse_query(extract_query(input));
 
-    if let Some((_, error)) = params.iter().find(|(k, _)| k == "error") {
-        let desc = params
-            .iter()
-            .find(|(k, _)| k == "error_description")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or(error);
+    if let Some(error) = param(&params, "error") {
+        let desc = param(&params, "error_description").unwrap_or(error);
         return Err(format!("OAuth error: {desc}"));
     }
 
-    let state = params
-        .iter()
-        .find(|(k, _)| k == "state")
-        .map(|(_, v)| v.as_str());
-
-    let code = params
-        .iter()
-        .find(|(k, _)| k == "code")
-        .map(|(_, v)| v.clone());
-
-    let (Some(state), Some(code)) = (state, code) else {
+    let (Some(state), Some(code)) = (param(&params, "state"), param(&params, "code")) else {
         return Ok(Outcome::Retry(MISSING_PARAMS));
     };
 
@@ -62,12 +48,10 @@ fn parse_pasted(input: &str, expected_state: &str) -> Result<Outcome, String> {
         return Ok(Outcome::Retry(STATE_MISMATCH));
     }
 
-    let issuer = params
-        .iter()
-        .find(|(k, _)| k == "iss")
-        .map(|(_, v)| v.clone());
-
-    Ok(Outcome::Code(CallbackResult { code, issuer }))
+    Ok(Outcome::Code(CallbackResult {
+        code: code.to_owned(),
+        issuer: param(&params, "iss").map(str::to_owned),
+    }))
 }
 
 fn extract_query(input: &str) -> &str {

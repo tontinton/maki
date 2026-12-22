@@ -165,38 +165,27 @@ impl CallbackServer {
         // RFC 6749 4.1.2.1: error redirects carry `state` too. Gating
         // everything on it keeps any local webpage from aborting a
         // pending flow through the predictable loopback port.
-        let state = params.iter().find(|(k, _)| k == "state");
-        if state.map(|(_, v)| v.as_str()) != Some(expected_state) {
+        if param(&params, "state") != Some(expected_state) {
             let _ = respond(&mut stream, 403, "State mismatch").await;
             return None;
         }
 
-        if let Some(error) = params.iter().find(|(k, _)| k == "error") {
-            let desc = params
-                .iter()
-                .find(|(k, _)| k == "error_description")
-                .map(|(_, v)| v.as_str())
-                .unwrap_or(&error.1);
+        if let Some(error) = param(&params, "error") {
+            let desc = param(&params, "error_description").unwrap_or(error);
             let _ = respond(&mut stream, 400, ERROR_HTML).await;
             return Some(Err(format!("OAuth error: {desc}")));
         }
 
-        let Some(code) = params
-            .iter()
-            .find(|(k, _)| k == "code")
-            .map(|(_, v)| v.clone())
-        else {
+        let Some(code) = param(&params, "code") else {
             let _ = respond(&mut stream, 400, "Missing code").await;
             return None;
         };
 
-        let issuer = params
-            .iter()
-            .find(|(k, _)| k == "iss")
-            .map(|(_, v)| v.clone());
-
         let _ = respond(&mut stream, 200, SUCCESS_HTML).await;
-        Some(Ok(CallbackResult { code, issuer }))
+        Some(Ok(CallbackResult {
+            code: code.to_owned(),
+            issuer: param(&params, "iss").map(str::to_owned),
+        }))
     }
 }
 
@@ -215,6 +204,13 @@ fn tls_acceptor(certified: CertifiedKey<KeyPair>) -> Result<TlsAcceptor, String>
         })
         .map_err(|e| format!("failed to configure callback TLS: {e}"))?;
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+pub(super) fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 pub(crate) fn parse_query(query: &str) -> Vec<(String, String)> {
