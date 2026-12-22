@@ -194,8 +194,6 @@ struct ResultPayload {
     result: String,
     total_cost_usd: f64,
     usage: TokenUsage,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    permission_denials: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -229,12 +227,9 @@ struct ControlRequestPayload {
 #[derive(Serialize)]
 struct ControlRequestInner {
     subtype: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_use_id: Option<String>,
+    tool_name: String,
+    input: Value,
+    tool_use_id: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -985,13 +980,11 @@ async fn resolve_set_model(
 }
 
 fn resolve_model_spec(model_id: &str) -> String {
-    if model_id.contains('/') {
-        return model_id.to_string();
+    if model_id.starts_with("claude-") && !model_id.contains('/') {
+        format!("anthropic/{model_id}")
+    } else {
+        model_id.to_string()
     }
-    if model_id.starts_with("claude-") {
-        return format!("anthropic/{model_id}");
-    }
-    model_id.to_string()
 }
 
 fn decode_permission_response(data: &Value) -> PermissionAnswer {
@@ -1105,7 +1098,6 @@ impl EventPump {
             result,
             total_cost_usd,
             usage: totals.usage,
-            permission_denials: Vec::new(),
         }))?;
         self.reset_turn();
         Ok(())
@@ -1348,9 +1340,9 @@ impl EventPump {
                         request_id: req_id,
                         request: ControlRequestInner {
                             subtype: "can_use_tool",
-                            tool_name: Some(maki_to_claude_tool_name(&tool_name).into()),
-                            input: Some(input),
-                            tool_use_id: Some(id.clone()),
+                            tool_name: maki_to_claude_tool_name(&tool_name).into(),
+                            input,
+                            tool_use_id: id.clone(),
                         },
                     }))?;
             }
@@ -1685,7 +1677,6 @@ mod tests {
                 result: "done".into(),
                 total_cost_usd: 0.01,
                 usage: TokenUsage::default(),
-                permission_denials: Vec::new(),
             }),
             WireInner::StreamEvent(StreamEventPayload {
                 event: serde_json::json!({"type": "message_stop"}),
@@ -1703,9 +1694,9 @@ mod tests {
                 request_id: "req_5".into(),
                 request: ControlRequestInner {
                     subtype: "can_use_tool",
-                    tool_name: Some("Read".into()),
-                    input: Some(serde_json::json!({"path": "/tmp"})),
-                    tool_use_id: Some("tool_123".into()),
+                    tool_name: "Read".into(),
+                    input: serde_json::json!({"path": "/tmp"}),
+                    tool_use_id: "tool_123".into(),
                 },
             }),
         ];

@@ -271,7 +271,7 @@ fn with_busy_hint(e: SessionError) -> color_eyre::Report {
     }
 }
 
-fn parse_id<T: FromStr<Err: Display>>(raw: &str) -> Result<T> {
+pub(crate) fn parse_id<T: FromStr<Err: Display>>(raw: &str) -> Result<T> {
     raw.parse()
         .map_err(|e| eyre!("invalid session id {raw:?}: {e}"))
 }

@@ -94,28 +94,16 @@ async fn login_provider(slug: &str, storage: &StateDir) -> Result<()> {
 
     let plan = select_plan(slug, builtin, def.as_ref()).await?;
 
+    let display_name = resolve_display_name(slug, def.as_ref());
     let needs_url = builtin.is_some_and(|b| b.needs_url);
     let host_url = if needs_url {
-        Some(
-            prompt_host_url(
-                slug,
-                &resolve_display_name(slug, def.as_ref()),
-                def.as_ref(),
-            )
-            .await?,
-        )
+        Some(prompt_host_url(slug, &display_name, def.as_ref()).await?)
     } else {
         None
     };
 
-    let api_key_optional = needs_url;
     let login_url = resolve_login_url(slug, plan.as_deref());
-    let api_key = prompt_api_key(
-        login_url.as_deref(),
-        &resolve_display_name(slug, def.as_ref()),
-        api_key_optional,
-    )
-    .await?;
+    let api_key = prompt_api_key(login_url.as_deref(), &display_name, needs_url).await?;
 
     let mut provider_def = def.unwrap_or_default();
     if let Some(plan_name) = &plan {
@@ -134,7 +122,7 @@ async fn login_provider(slug: &str, storage: &StateDir) -> Result<()> {
         save_provider_credentials(storage, slug, &creds).context("save credentials")?;
     }
 
-    if plan.is_some() || needs_url || host_url.is_some() || builtin.is_none() {
+    if plan.is_some() || needs_url || builtin.is_none() {
         config.upsert(slug.to_string(), provider_def);
         config.save().context("save providers.toml")?;
     }
@@ -402,20 +390,13 @@ async fn select_plan(
     builtin: Option<&'static maki_config::providers::BuiltInProvider>,
     def: Option<&ProviderDef>,
 ) -> Result<Option<String>> {
-    let plans = builtin.and_then(|b| b.plans);
-    if plans.is_none_or(|p| p.len() <= 1) {
-        if let Some(d) = def {
-            return Ok(d.plan.clone());
-        }
-        return Ok(None);
-    }
-    let plans = plans.unwrap();
-
-    if let Some(d) = def
-        && d.plan.is_some()
-    {
-        return Ok(d.plan.clone());
-    }
+    let configured = def.and_then(|d| d.plan.clone());
+    let Some(plans) = builtin
+        .and_then(|b| b.plans)
+        .filter(|plans| plans.len() > 1 && configured.is_none())
+    else {
+        return Ok(configured);
+    };
 
     println!();
     println!("  {} plan:", resolve_display_name(slug, def));
@@ -517,18 +498,12 @@ pub async fn auth_status(storage: &StateDir) -> Result<()> {
                 .and_then(|d| d.plan.as_deref())
                 .map(|p| format!(" ({})", p))
                 .unwrap_or_default();
-            let masked = if creds.api_key.len() > 8 {
-                format!(
-                    "{}...{}",
-                    &creds.api_key[..4],
-                    &creds.api_key[creds.api_key.len() - 4..]
-                )
-            } else {
-                "****".to_string()
-            };
             println!(
                 "  \x1b[32m✓\x1b[0m {:<14} {} (key: {}){}",
-                b.slug, display, masked, plan_info
+                b.slug,
+                display,
+                creds.masked_api_key(),
+                plan_info
             );
         } else if env::var(b.default_api_key_env).is_ok() {
             println!(
@@ -570,9 +545,8 @@ pub async fn auth_status(storage: &StateDir) -> Result<()> {
                 creds.masked_api_key()
             );
         } else {
-            let default_env = format!("{}_API_KEY", slug.to_uppercase().replace('-', "_"));
-            let env_var = def.api_key_env.as_deref().unwrap_or(&default_env);
-            if env::var(env_var).is_ok() {
+            let env_var = resolve_api_key_env(slug, Some(def));
+            if env::var(&env_var).is_ok() {
                 println!(
                     "  \x1b[33m~\x1b[0m {:<14} {} (via {})",
                     slug, display, env_var

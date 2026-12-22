@@ -439,7 +439,7 @@ struct Report {
     granularity: String,
     rows: Vec<Row>,
     subtotals: Vec<PeriodTotal>,
-    notes: Vec<String>,
+    notes: [&'static str; 1],
 }
 
 #[derive(serde::Serialize)]
@@ -473,7 +473,7 @@ fn report(usage: &Accumulator, opts: &Options) -> Report {
             .map(|(period, spec, entry)| row(period, spec, entry))
             .collect(),
         subtotals: period_totals(usage),
-        notes: notes(),
+        notes: [NOTE_BUCKETING],
     }
 }
 
@@ -548,10 +548,6 @@ fn granularity(period: UsagePeriod) -> String {
     }
 }
 
-fn notes() -> Vec<String> {
-    vec![NOTE_BUCKETING.to_owned()]
-}
-
 fn render_table(usage: &Accumulator) {
     let mut rows: Vec<[String; 8]> = Vec::new();
     let mut period: Option<&str> = None;
@@ -591,11 +587,7 @@ fn render_table(usage: &Accumulator) {
             out.push_str(&format_row(&cells, &widths));
         }
     }
-    for note in notes() {
-        out.push('\n');
-        out.push_str(&note);
-    }
-    println!("{out}");
+    println!("{out}\n{NOTE_BUCKETING}");
 }
 
 fn cells(period: &str, model: &str, usage: StoredTokenUsage) -> [String; 8] {
