@@ -74,8 +74,8 @@ const STILL_RUNNING: &str = "is still running";
 const TRACEBACK: &str = "stack traceback";
 const SAVED_TRANSCRIPT_EXT: &str = "json";
 const SAVED_TASK_EXT: &str = "task.json";
-/// Past the 30 days the task plugin keeps a checkpoint.
-const EXPIRED: Duration = Duration::from_secs(31 * 24 * 60 * 60);
+/// Past the task plugin's `keep_days` default of 7.
+const EXPIRED: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 const PROBE_TOOL: &str = "probe";
 const WAIT_TOOL: &str = "wait";
 const RELEASE_TOOL: &str = "release";

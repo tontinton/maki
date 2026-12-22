@@ -42,6 +42,11 @@ local Runner = {}
 
 local opts = maki.api.register_options({
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
+  keep_days = {
+    default = 7,
+    min = 1,
+    desc = "Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed.",
+  },
   live = { default = true, desc = "Show what the subagent is doing on the task row while it runs." },
   live_lines = {
     default = 3,
@@ -123,6 +128,7 @@ if opts.allow_background then
 end
 
 Runner.allow_background = opts.allow_background
+Runner.keep_days = opts.keep_days
 Runner.live = opts.live
 Runner.live_lines = opts.live_lines
 Runner.schema = schema
