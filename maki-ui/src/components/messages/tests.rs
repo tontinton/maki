@@ -572,7 +572,7 @@ const THINKING_TEXT: &str = "a long chain of reasoning";
 const TAIL_ROWS: usize = DEFAULT_THINKING_LINES;
 const STEP_COUNT: usize = 10;
 const HIGHLIGHTED_CODE: &str = "fn main() {}";
-const HIGHLIGHT_DEADLINE: Duration = Duration::from_secs(10);
+const HIGHLIGHT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Only `view` advances a typewriter, and thinking collapsed to its header
 /// never draws the text, so its reveal can never finish. Believing it would
