@@ -190,6 +190,25 @@ fn exec_tool(reg: &ToolRegistry, name: &str, input: serde_json::Value) -> Result
     exec_tool_in(reg, name, input, None)
 }
 
+/// Runs {handler}, the Lua source of a function, as the handler of a tool
+/// that takes no input.
+fn run_handler(handler: &str) -> Result<String, String> {
+    const TOOL: &str = "handler_under_test";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "{TOOL}",
+            description = "runs one handler",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = {handler}
+        }})"#,
+    );
+    host.load_source("handler_plugin", &src).unwrap();
+    exec_tool(&reg, TOOL, serde_json::json!({}))
+}
+
 fn exec_tool_in(
     reg: &ToolRegistry,
     name: &str,
@@ -1478,78 +1497,30 @@ error("plugin blew up after register")
 
 #[test]
 fn is_error_propagated_as_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "returns_error",
-            description = "returns is_error=true",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                return {{ llm_output = "boom", is_error = true }}
-            end
-        }})"#,
-    );
-    host.load_source("err_plugin", &src).unwrap();
-
-    let err = exec_tool(&reg, "returns_error", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            return { llm_output = "boom", is_error = true }
+        end"#,
+    )
+    .unwrap_err();
     assert_eq!(err, "boom");
 }
 
 #[test]
 fn handler_bad_return_type_is_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "bad_ret_num",
-            description = "bad return",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function() return 42 end
-        }})"#,
-    );
-    host.load_source("bad_ret", &src).unwrap();
-
-    let err = exec_tool(&reg, "bad_ret_num", serde_json::json!({})).unwrap_err();
+    let err = run_handler("function() return 42 end").unwrap_err();
     assert!(err.contains("must return string"), "got: {err}");
 }
 
 #[test]
 fn handler_nil_without_jobs_is_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = r#"maki.api.register_tool({
-        name = "nil_no_jobs",
-        description = "returns nil without starting jobs",
-        schema = { type = "object", properties = {} },
-        audiences = { "main" },
-        handler = function() return nil end
-    })"#;
-    host.load_source("nil_no_jobs", src).unwrap();
-    let err = exec_tool(&reg, "nil_no_jobs", serde_json::json!({})).unwrap_err();
+    let err = run_handler("function() return nil end").unwrap_err();
     assert!(err.contains(NIL_WITHOUT_JOBS_ERR), "got: {err}");
 }
 
 #[test]
 fn handler_lua_error_surfaces_as_tool_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "thrower",
-            description = "throws on call",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function() error("intentional kaboom") end
-        }})"#,
-    );
-    host.load_source("thrower_plugin", &src).unwrap();
-
-    let err = exec_tool(&reg, "thrower", serde_json::json!({})).unwrap_err();
+    let err = run_handler(r#"function() error("intentional kaboom") end"#).unwrap_err();
     assert!(err.contains("intentional kaboom"), "got: {err}");
 }
 
@@ -2177,95 +2148,59 @@ fn conflict_from_different_plugin_preserves_original() {
 
 #[test]
 fn ctx_finish_called_twice_is_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "double_finish",
-            description = "calls finish twice",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                ctx:finish("first")
-                ctx:finish("second")
-            end
-        }})"#,
-    );
-    host.load_source("double_finish", &src).unwrap();
-    let err = exec_tool(&reg, "double_finish", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            ctx:finish("first")
+            ctx:finish("second")
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains(FINISH_CALLED_TWICE_ERR), "got: {err}");
 }
 
 #[test]
 fn ctx_finish_with_is_error_propagates() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "finish_err",
-            description = "finishes with error",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                ctx:finish({{ llm_output = "async boom", is_error = true }})
-            end
-        }})"#,
-    );
-    host.load_source("finish_err", &src).unwrap();
-    let err = exec_tool(&reg, "finish_err", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            ctx:finish({ llm_output = "async boom", is_error = true })
+        end"#,
+    )
+    .unwrap_err();
     assert_eq!(err, "async boom");
 }
 
 #[test]
 fn async_job_on_exit_receives_exit_code() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_exit_code",
-            description = "reports exit code",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                maki.fn.jobstart("exit 42", {{
-                    on_exit = function(job_id, code)
-                        ctx:finish("code=" .. tostring(code))
-                    end
-                }})
-            end
-        }})"#,
-    );
-    host.load_source("job_exit_code", &src).unwrap();
-    let out = exec_tool(&reg, "job_exit_code", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            maki.fn.jobstart("exit 42", {
+                on_exit = function(job_id, code)
+                    ctx:finish("code=" .. tostring(code))
+                end
+            })
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "code=42");
 }
 
 #[test]
 fn jobwait_fires_callbacks_while_waiting() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_stream",
-            description = "streams lines during jobwait",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local seen = {{}}
-                local exit_code
-                local id = maki.fn.jobstart("echo a; echo b; exit 7", {{
-                    on_stdout = function(_, line) seen[#seen + 1] = line end,
-                    on_exit = function(_, code) exit_code = code end,
-                }})
-                local res = maki.fn.jobwait(id)
-                return table.concat(seen, ",")
-                    .. " exit=" .. tostring(exit_code)
-                    .. " stdout=" .. (res.stdout:gsub("\n", ","))
-            end
-        }})"#,
-    );
-    host.load_source("job_stream", &src).unwrap();
-    let out = exec_tool(&reg, "job_stream", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            local seen = {}
+            local exit_code
+            local id = maki.fn.jobstart("echo a; echo b; exit 7", {
+                on_stdout = function(_, line) seen[#seen + 1] = line end,
+                on_exit = function(_, code) exit_code = code end,
+            })
+            local res = maki.fn.jobwait(id)
+            return table.concat(seen, ",")
+                .. " exit=" .. tostring(exit_code)
+                .. " stdout=" .. (res.stdout:gsub("\n", ","))
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "a,b exit=7 stdout=a,b");
 }
 
@@ -2319,22 +2254,13 @@ fn jobstart_invalid_cwd_errors_with_expanded_path() {
 /// comes through whole.
 #[test]
 fn jobstart_treats_zero_max_line_bytes_as_the_default() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_zero_line_bytes",
-            description = "jobstart with max_line_bytes = 0",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local id = maki.fn.jobstart("echo abcdef", {{ max_line_bytes = 0 }})
-                return maki.fn.jobwait(id).stdout
-            end
-        }})"#,
-    );
-    host.load_source("job_zero_line_bytes", &src).unwrap();
-    let out = exec_tool(&reg, "job_zero_line_bytes", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            local id = maki.fn.jobstart("echo abcdef", { max_line_bytes = 0 })
+            return maki.fn.jobwait(id).stdout
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "abcdef");
 }
 
@@ -2342,78 +2268,51 @@ fn jobstart_treats_zero_max_line_bytes_as_the_default() {
 /// uncut length after it: `abcdef` is cut to 3 bytes plus the marker.
 #[test]
 fn job_line_callbacks_get_the_stream_and_the_uncut_length() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_line_args",
-            description = "records line callback arguments",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local seen = {{}}
-                local function record(_, line, stream, bytes)
-                    seen[#seen + 1] = line .. " " .. stream .. " " .. bytes
-                end
-                local id = maki.fn.jobstart("echo abcdef; echo xy >&2", {{
-                    max_line_bytes = 3,
-                    on_stdout = record,
-                    on_stderr = record,
-                }})
-                maki.fn.jobwait(id)
-                table.sort(seen)
-                return table.concat(seen, ",")
+    let out = run_handler(
+        r#"function(input, ctx)
+            local seen = {}
+            local function record(_, line, stream, bytes)
+                seen[#seen + 1] = line .. " " .. stream .. " " .. bytes
             end
-        }})"#,
-    );
-    host.load_source("job_line_args", &src).unwrap();
-    let out = exec_tool(&reg, "job_line_args", serde_json::json!({})).unwrap();
+            local id = maki.fn.jobstart("echo abcdef; echo xy >&2", {
+                max_line_bytes = 3,
+                on_stdout = record,
+                on_stderr = record,
+            })
+            maki.fn.jobwait(id)
+            table.sort(seen)
+            return table.concat(seen, ",")
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "abc... stdout 6,xy stderr 2");
 }
 
 #[test]
 fn async_job_exits_without_finish_is_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_no_finish",
-            description = "job exits but never calls finish",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                maki.fn.jobstart("echo oops", {{
-                    on_exit = function(job_id, code) end
-                }})
-            end
-        }})"#,
-    );
-    host.load_source("job_no_finish", &src).unwrap();
-    let err = exec_tool(&reg, "job_no_finish", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            maki.fn.jobstart("echo oops", {
+                on_exit = function(job_id, code) end
+            })
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains(NIL_WITHOUT_JOBS_ERR), "got: {err}");
 }
 
 #[test]
 fn async_job_callback_error_surfaces() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_cb_err",
-            description = "callback throws",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                maki.fn.jobstart("echo trigger", {{
-                    on_exit = function(job_id, code)
-                        error("callback exploded")
-                    end
-                }})
-            end
-        }})"#,
-    );
-    host.load_source("job_cb_err", &src).unwrap();
-    let err = exec_tool(&reg, "job_cb_err", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            maki.fn.jobstart("echo trigger", {
+                on_exit = function(job_id, code)
+                    error("callback exploded")
+                end
+            })
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains("callback exploded"), "got: {err}");
 }
 
@@ -3076,26 +2975,17 @@ maki.api.register_tool({{
 
 #[test]
 fn jobstop_kills_running_job() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_stop",
-            description = "starts and immediately stops a job",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local id = maki.fn.jobstart("sleep 60", {{
-                    on_exit = function(job_id, code)
-                        ctx:finish("killed=" .. tostring(code ~= 0))
-                    end
-                }})
-                maki.fn.jobstop(id)
-            end
-        }})"#,
-    );
-    host.load_source("job_stop", &src).unwrap();
-    let out = exec_tool(&reg, "job_stop", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            local id = maki.fn.jobstart("sleep 60", {
+                on_exit = function(job_id, code)
+                    ctx:finish("killed=" .. tostring(code ~= 0))
+                end
+            })
+            maki.fn.jobstop(id)
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "killed=true");
 }
 
@@ -5965,50 +5855,32 @@ fn builtin_plugins_register_their_commands() {
 
 #[test]
 fn job_callback_finishes_after_handler_returns_nil() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_after_return",
-            description = "on_exit finishes after handler returns nil",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                maki.fn.jobstart("true", {{
-                    on_exit = function(_, code)
-                        ctx:finish("exit=" .. tostring(code))
-                    end,
-                }})
-                return nil
-            end
-        }})"#,
-    );
-    host.load_source("job_after_return", &src).unwrap();
-    let out = exec_tool(&reg, "job_after_return", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            maki.fn.jobstart("true", {
+                on_exit = function(_, code)
+                    ctx:finish("exit=" .. tostring(code))
+                end,
+            })
+            return nil
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "exit=0");
 }
 
 #[test]
 fn ctx_set_deadline_times_out() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "deadline_test",
-            description = "uses ctx:set_deadline",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                ctx:set_deadline(2)
-                maki.fn.jobstart("sleep 30", {{
-                    on_exit = function(_, _) ctx:finish("should-not-reach") end,
-                }})
-                return nil
-            end
-        }})"#,
-    );
-    host.load_source("deadline_test", &src).unwrap();
-    let err = exec_tool(&reg, "deadline_test", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            ctx:set_deadline(2)
+            maki.fn.jobstart("sleep 30", {
+                on_exit = function(_, _) ctx:finish("should-not-reach") end,
+            })
+            return nil
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains(TIMED_OUT_SUBSTR), "got: {err}");
 }
 
@@ -6040,22 +5912,13 @@ fn a_handler_parked_past_its_deadline_times_out() {
 
 #[test]
 fn ctx_set_deadline_twice_errors() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "deadline_twice",
-            description = "calls set_deadline twice",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                ctx:set_deadline(5)
-                ctx:set_deadline(5)
-            end
-        }})"#,
-    );
-    host.load_source("deadline_twice", &src).unwrap();
-    let err = exec_tool(&reg, "deadline_twice", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            ctx:set_deadline(5)
+            ctx:set_deadline(5)
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains(DEADLINE_ALREADY_SET_ERR), "got: {err}");
 }
 
@@ -6915,30 +6778,21 @@ fn registration_with_schema_rejects(fields: &str, schema: &str, expected_err: &s
 
 #[test]
 fn interpreter_on_output_streams_lines() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "interp_stream",
-            description = "streams interpreter output",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local lines = {{}}
-                local result, err = maki.interpreter.run("print('a')\nprint('b')", {{
-                    timeout = 10,
-                    max_memory_mb = 50,
-                    on_output = function(line)
-                        table.insert(lines, line)
-                    end,
-                }})
-                if err then return "err: " .. err end
-                return table.concat(lines, "|") .. ";stdout=" .. (result.stdout or "")
-            end
-        }})"#,
-    );
-    host.load_source("interp_stream_plugin", &src).unwrap();
-    let out = exec_tool(&reg, "interp_stream", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            local lines = {}
+            local result, err = maki.interpreter.run("print('a')\nprint('b')", {
+                timeout = 10,
+                max_memory_mb = 50,
+                on_output = function(line)
+                    table.insert(lines, line)
+                end,
+            })
+            if err then return "err: " .. err end
+            return table.concat(lines, "|") .. ";stdout=" .. (result.stdout or "")
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "a|b;stdout=a\nb");
 }
 
