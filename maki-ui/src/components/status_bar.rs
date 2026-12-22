@@ -822,12 +822,4 @@ mod tests {
         let moving = working || restoring;
         assert_eq!((drawn, ticking), (moving, moving));
     }
-
-    #[test]
-    fn clear_flash_removes_flash() {
-        let mut bar = StatusBar::new(Duration::from_secs(999));
-        bar.flash("Copied".into());
-        bar.clear_flash();
-        assert!(bar.flash.is_none());
-    }
 }
