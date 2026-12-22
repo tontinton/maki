@@ -10,6 +10,7 @@ use crate::api::util::pair::{Pair, pair};
 use crate::language::{self, LANG_NOT_FOUND_ERR, Language};
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
 
+#[derive(Default)]
 struct LangRegistry {
     lang_to_filetypes: HashMap<String, Vec<String>>,
     filetype_to_lang: HashMap<String, String>,
@@ -227,11 +228,7 @@ pub(crate) fn create_language_module(
     lua: &Lua,
     permissions: PluginPermissions,
 ) -> mlua::Result<Table> {
-    let reg = Arc::new(Mutex::new(LangRegistry {
-        lang_to_filetypes: HashMap::new(),
-        filetype_to_lang: HashMap::new(),
-    }));
     let t = lua.create_table()?;
-    language_fns(&t, lua, reg, permissions)?;
+    language_fns(&t, lua, Arc::default(), permissions)?;
     Ok(t)
 }

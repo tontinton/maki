@@ -96,6 +96,7 @@ const FOCUSED_CLAIM_ERR: &str =
 /// Each plugin gets one slot that shows in every tab, and one more for each
 /// session it names. One plugin serves all the tabs, so without the session
 /// in the key a hint about one chat would show up in all of them.
+#[derive(Default)]
 pub(crate) struct HintStore {
     hints: BTreeMap<HintSlot, Vec<(String, String)>>,
     /// Plugin-keyed status bar segments, id-keyed within a plugin and a
@@ -108,13 +109,6 @@ pub(crate) struct HintStore {
 type HintSlot = (Arc<str>, Option<MakiId>);
 
 impl HintStore {
-    pub fn new() -> Self {
-        Self {
-            hints: BTreeMap::new(),
-            segments: BTreeMap::new(),
-        }
-    }
-
     /// Empty {spans} clear. Without a session they wipe every slot of the
     /// plugin, so a plain `set_status_hint(nil)` still hides all it shows,
     /// like it did back when a plugin had only one hint.
@@ -148,20 +142,10 @@ impl HintStore {
     /// the copy that shows in every tab. A tab's segment is its own, so
     /// clearing one leaves the other tabs alone.
     pub fn remove_segment(&mut self, plugin: &str, session: Option<MakiId>, id: &str) {
-        let slots: Vec<HintSlot> = self
-            .segments
-            .keys()
-            .filter(|(owner, owner_session)| owner.as_ref() == plugin && *owner_session == session)
-            .cloned()
-            .collect();
-        for slot in slots {
-            let empty = if let Some(by_id) = self.segments.get_mut(&slot) {
-                by_id.remove(id);
-                by_id.is_empty()
-            } else {
-                false
-            };
-            if empty {
+        let slot: HintSlot = (Arc::from(plugin), session);
+        if let Some(by_id) = self.segments.get_mut(&slot) {
+            by_id.remove(id);
+            if by_id.is_empty() {
                 self.segments.remove(&slot);
             }
         }
@@ -2588,7 +2572,7 @@ mod tests {
     #[test_case(false, &[] ; "without_session_clears_every_slot")]
     #[test_case(true, &[None] ; "with_session_clears_only_its_slot")]
     fn hint_store_empty_spans_clear(with_session: bool, left: &[Option<MakiId>]) {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         let session = MakiId::generate();
         store.set(Arc::from("plug"), None, spans("a"));
         store.set(Arc::from("plug"), Some(session), spans("b"));
@@ -2605,7 +2589,7 @@ mod tests {
 
     #[test]
     fn hint_store_deterministic_order() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         store.set(Arc::from("zzz"), None, spans("z"));
         store.set(Arc::from("aaa"), None, spans("a"));
         let entries = store.snapshot_entries();
@@ -2630,7 +2614,7 @@ mod tests {
 
     #[test]
     fn segment_updates_and_removes_by_exact_id() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         store.set_segment(
             Arc::from("plug"),
             None,
@@ -2657,7 +2641,7 @@ mod tests {
 
     #[test]
     fn a_segment_belongs_to_one_session() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         let session = MakiId::generate();
         store.set_segment(
             Arc::from("plug"),
@@ -2717,7 +2701,7 @@ mod tests {
     /// Clearing one tab's segment leaves the other tabs alone.
     #[test]
     fn clearing_a_segment_leaves_the_other_tabs_alone() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         let session = MakiId::generate();
         for owner in [None, Some(session)] {
             store.set_segment(
@@ -2745,7 +2729,7 @@ mod tests {
 
     #[test]
     fn clearing_one_plugins_segments_never_takes_a_prefix_neighbor() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         for plugin in ["git", "github"] {
             store.set_segment(
                 Arc::from(plugin),
@@ -2769,7 +2753,7 @@ mod tests {
 
     #[test]
     fn unloading_a_plugin_loses_its_segments_and_hints_together() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         store.set(Arc::from("plug"), None, vec![("a".into(), "b".into())]);
         store.set_segment(
             Arc::from("plug"),
@@ -2815,7 +2799,7 @@ mod tests {
     #[test]
     fn status_segment_requires_text_unless_removing() {
         let lua = lua_with_ui(None);
-        lua.set_app_data(HintStore::new());
+        lua.set_app_data(HintStore::default());
 
         let missing_text = lua
             .load("ui.status_segment({ id = 'jobs' })")
