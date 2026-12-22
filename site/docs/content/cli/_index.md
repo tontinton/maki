@@ -184,7 +184,7 @@ maki usage --since 2026-10-01  # only sessions started from October on
 maki usage --json              # machine-readable JSON
 ```
 
-Reports token usage and cost per model and provider, bucketed by day, week, month (default), or year. It scans the stored session logs under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing.
+Reports token usage and cost per model and provider, bucketed by day, week, month (default), or year. It reads the stored session logs and the usage ledger beside them under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing.
 
 | Flag | Effect |
 |------|--------|
@@ -193,16 +193,15 @@ Reports token usage and cost per model and provider, bucketed by day, week, mont
 | `--project <DIR>` | One specific project directory. Conflicts with `--global` |
 | `--model <SUBSTR>` | Keep model specs containing this substring, case-insensitive |
 | `--provider <PROVIDER>` | Keep models from this provider, the part before the first `/` |
-| `--since <DATE>` | Only sessions started on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
-| `--before <DATE>` | Only sessions started before DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--since <DATE>` | Only rounds billed on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--before <DATE>` | Only rounds billed before DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
 | `--json` | Print a JSON object instead of the table |
 
 The table has one row per period and model, a TOTAL row for each period, and a grand TOTAL row. Models with no known price show `-` under COST. The JSON output carries the model rows under `rows` and the per-period sums under `subtotals`.
 
-Two caveats apply:
+Rounds are recorded in a ledger beside each session, so a round counts toward the period it was billed in and keeps the model it ran on. A session that crossed a month boundary splits across both months.
 
-- Sessions are bucketed by start date. One counts entirely toward the period it began in, so a session that crossed a month boundary puts all its usage in the month it started.
-- A session with no per-model breakdown, like a headless run, prices its whole total against the model it recorded.
+Sessions written before that ledger existed recorded no rounds. Those count entirely toward the period they began in, and a session with no per-model breakdown, like a headless run, prices its whole total against the model it recorded.
 
 ### `maki mcp`
 
