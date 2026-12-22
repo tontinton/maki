@@ -48,10 +48,6 @@ pub fn open_stderr_log(dir: &Path, max_bytes: u64) -> io::Result<File> {
     Ok(file)
 }
 
-fn flock_exclusive(file: &File) -> io::Result<()> {
-    file.lock()
-}
-
 /// A handle whose last name was removed. Every write it accepts goes to an
 /// inode no reader can open, so on unix this is the difference between logging
 /// and only appearing to.
@@ -240,7 +236,7 @@ impl RotatingFileWriter {
             .truncate(false)
             .write(true)
             .open(self.dir.join(LOCK_FILE_NAME))?;
-        flock_exclusive(&lock)?;
+        lock.lock()?;
 
         let primary = file_path(&self.dir, 0);
         if self.holds_primary(&primary)? {

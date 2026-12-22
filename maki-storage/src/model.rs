@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::iter;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::sessions::StoredThinking;
 use crate::{StateDir, atomic_write};
@@ -41,25 +42,17 @@ pub fn read_thinking(dir: &StateDir) -> Option<StoredThinking> {
 /// Kept as a sorted set, so unfolding and folding the same provider leaves the
 /// file as it was.
 pub fn read_expanded_providers(dir: &StateDir) -> BTreeSet<String> {
-    fs::read_to_string(dir.path().join(EXPANDED_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    read_json(dir, EXPANDED_FILE)
 }
 
 pub fn persist_expanded_providers(dir: &StateDir, slugs: &BTreeSet<String>) {
-    if let Ok(json) = serde_json::to_vec_pretty(slugs) {
-        let _ = atomic_write(&dir.path().join(EXPANDED_FILE), &json);
-    }
+    write_json(dir, EXPANDED_FILE, slugs);
 }
-
-#[derive(Serialize, Deserialize, Default)]
-struct RecentList(Vec<String>);
 
 /// Merges onto the list on disk, so picks made by another maki since this one
 /// read it survive.
 pub fn push_recent(dir: &StateDir, spec: &str) {
-    write_recents(dir, &with_recent(&read_recents(dir), spec));
+    write_json(dir, RECENT_FILE, &with_recent(&read_recents(dir), spec));
 }
 
 pub fn with_recent(recents: &[String], spec: &str) -> Vec<String> {
@@ -85,25 +78,20 @@ pub fn merge_recents(new: &[String], old: &[String]) -> Vec<String> {
 }
 
 pub fn read_recents(dir: &StateDir) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(dir.path().join(RECENT_FILE)) else {
-        return Vec::new();
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<RecentList>(trimmed) {
-        Ok(list) => list.0,
-        Err(_) => Vec::new(),
-    }
+    read_json(dir, RECENT_FILE)
 }
 
-fn write_recents(dir: &StateDir, recents: &[String]) {
-    let json = match serde_json::to_vec_pretty(&RecentList(recents.to_vec())) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let _ = atomic_write(&dir.path().join(RECENT_FILE), &json);
+fn read_json<T: DeserializeOwned + Default>(dir: &StateDir, file: &str) -> T {
+    fs::read_to_string(dir.path().join(file))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_json<T: Serialize>(dir: &StateDir, file: &str, value: &T) {
+    if let Ok(json) = serde_json::to_vec_pretty(value) {
+        let _ = atomic_write(&dir.path().join(file), &json);
+    }
 }
 
 #[cfg(test)]
