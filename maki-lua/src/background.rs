@@ -91,7 +91,7 @@ pub(crate) struct BackgroundTask {
     /// `None` under session scope: nothing but the chat and the plugin ends it.
     pub(crate) task: Option<u64>,
     /// Who ended it early. The first one sticks, and it is written before the
-    /// cancel fires, so the work cut short can tell who did it.
+    /// cancel fires, so the work can tell who cut it.
     pub(crate) stopped: Option<Cutter>,
     /// The subagent session it runs. A session's own entry has it from the
     /// start. A moved `task` call gets it when the session it runs under the
@@ -436,9 +436,8 @@ impl BackgroundTasks {
     /// The stop is recorded before the work is cut short, so the work sees
     /// who stopped it. A moved call stays listed until [`Self::deliver`],
     /// which needs its session, plugin and stop. Its work is fired right away,
-    /// outside the lock. The sessions nested in it are stopped by name too: the
-    /// call's token alone would end them as cancelled, and a `task` in a
-    /// stopped `batch` would tell the model how to resume it.
+    /// outside the lock. Nested sessions get the stop too: the token alone reads
+    /// as a cancel, and a `task` in a stopped `batch` would offer a resume.
     pub(crate) fn stop(&self, id: &str, by: Cutter) {
         let fired = {
             let mut entries = self.locked();
@@ -730,12 +729,10 @@ impl BackgroundTasks {
 
     /// A moved call is fired now and kept until its final reply, so
     /// [`Self::deliver`] stays the one place that settles its receipt and
-    /// closes its task tab, quietly as after a user stop. [`Self::lose_all`]
-    /// covers a host that dies before the reply.
+    /// closes its task tab. [`Self::lose_all`] covers a host that dies first.
     ///
-    /// Nobody chose to stop the work itself, so its session is not ended as
-    /// stopped. It hangs off the call's token and ends as cancelled, which
-    /// lets a `task` keep the checkpoint it can be resumed from.
+    /// Nobody chose to stop the work, so its session must end as cancelled and
+    /// not as stopped: a `task` keeps its checkpoint only then.
     fn retire(&self, doomed: impl Fn(&BackgroundTask) -> bool) {
         let (fired, retired): (Vec<_>, Vec<_>) = {
             let mut entries = self.locked();
@@ -1425,9 +1422,6 @@ pub(crate) mod tests {
         assert_eq!(chat_mailbox.unsettled(), [OTHER_CALL_ID]);
     }
 
-    /// The final reply of a retired call still settles the receipt quietly and
-    /// closes its task tab, as after a user stop. Its session reads as
-    /// cancelled, not stopped, so a `task` keeps its checkpoint.
     #[test_case(Retire::Session ; "session_end")]
     #[test_case(Retire::Mailbox ; "run_end")]
     fn a_retired_moved_call_reports_its_end_quietly(retire: Retire) {

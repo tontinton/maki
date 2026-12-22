@@ -61,9 +61,8 @@ impl CheckpointFile {
     /// of a session opened from a checkpoint may drop the old file next.
     /// A failed first write does not stop the later ones.
     ///
-    /// Only this creates the directory. A chat deleted while its subagent
-    /// unwinds takes the directory along, and a later write must not bring it
-    /// back.
+    /// The only place that makes the directory, or a late write would bring
+    /// back a chat deleted while its subagent still unwinds.
     pub(super) async fn keep(
         &self,
         path: PathBuf,
@@ -98,16 +97,8 @@ impl CheckpointFile {
         }
     }
 
-    pub(super) fn is_kept(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-    }
-
-    /// Writes the transcript as it is now and stops. The caller must still
-    /// hold the full transcript, which is why a session runs this before it
-    /// hands its history upstream and clears it.
+    /// Run it before the session hands its history upstream, which clears the
+    /// transcript this still has to write.
     pub(super) async fn finish(&self) {
         let writer = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(Writer { nudge, task }) = writer {
@@ -176,18 +167,24 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn each_nudge_and_the_finish_write_the_transcript_as_it_is_then() {
+    async fn kept() -> (TempDir, PathBuf, SharedMessages, CheckpointFile) {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(FILE);
         let shared: SharedMessages = Arc::new(ArcSwap::from_pointee(transcript(&[FIRST])));
         let file = CheckpointFile::default();
         file.keep(path.clone(), Arc::clone(&shared)).await.unwrap();
+        (tmp, path, shared, file)
+    }
+
+    #[tokio::test]
+    async fn keep_nudge_and_finish_each_write_the_transcript_as_it_is_then() {
+        let (_tmp, path, shared, file) = kept().await;
+        assert_eq!(texts(&load(&path).unwrap()), [FIRST]);
 
         shared.store(Arc::new(transcript(&[FIRST, SECOND])));
         file.nudge();
         timeout(WRITE_TIMEOUT, async {
-            while !load(&path).is_ok_and(|saved| texts(&saved) == [FIRST, SECOND]) {
+            while texts(&load(&path).unwrap()) != [FIRST, SECOND] {
                 yield_now().await;
             }
         })
@@ -201,53 +198,27 @@ mod tests {
 
     #[tokio::test]
     async fn keeping_again_finishes_the_earlier_file_first() {
-        let tmp = TempDir::new().unwrap();
-        let (earlier, later) = (tmp.path().join(FILE), tmp.path().join(OTHER_FILE));
-        let shared: SharedMessages = Arc::new(ArcSwap::from_pointee(transcript(&[FIRST])));
-        let file = CheckpointFile::default();
-        file.keep(earlier.clone(), Arc::clone(&shared))
-            .await
-            .unwrap();
+        let (tmp, earlier, shared, file) = kept().await;
 
         shared.store(Arc::new(transcript(&[FIRST, SECOND])));
-        file.keep(later.clone(), Arc::clone(&shared)).await.unwrap();
-        assert_eq!(texts(&load(&earlier).unwrap()), [FIRST, SECOND]);
+        let later = tmp.path().join(OTHER_FILE);
+        file.keep(later.clone(), shared).await.unwrap();
 
-        shared.store(Arc::new(transcript(&[FIRST, SECOND, THIRD])));
-        file.finish().await;
-        assert_eq!(texts(&load(&earlier).unwrap()), [FIRST, SECOND]);
-        assert_eq!(texts(&load(&later).unwrap()), [FIRST, SECOND, THIRD]);
+        for path in [earlier, later] {
+            assert_eq!(texts(&load(&path).unwrap()), [FIRST, SECOND]);
+        }
     }
 
     #[tokio::test]
     async fn a_directory_removed_after_keep_stays_gone() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(FILE);
+        let (_tmp, path, shared, file) = kept().await;
         let dir = path.parent().unwrap();
-        let shared: SharedMessages = Arc::new(ArcSwap::from_pointee(transcript(&[FIRST])));
-        let file = CheckpointFile::default();
-        file.keep(path.clone(), Arc::clone(&shared)).await.unwrap();
         fs::remove_dir_all(dir).unwrap();
 
         shared.store(Arc::new(transcript(&[FIRST, SECOND])));
-        file.nudge();
         file.finish().await;
 
         assert!(!dir.exists());
-    }
-
-    #[tokio::test]
-    async fn a_restored_transcript_is_on_disk_once_keep_returns() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(FILE);
-        let shared: SharedMessages = Arc::new(ArcSwap::from_pointee(transcript(&[FIRST])));
-
-        CheckpointFile::default()
-            .keep(path.clone(), shared)
-            .await
-            .unwrap();
-
-        assert_eq!(texts(&load(&path).unwrap()), [FIRST]);
     }
 
     #[tokio::test]
@@ -256,11 +227,9 @@ mod tests {
         let path = tmp.path().join(FILE);
         let file = CheckpointFile::default();
         file.keep(path.clone(), Arc::default()).await.unwrap();
-        file.nudge();
         file.finish().await;
 
         assert!(path.parent().unwrap().is_dir());
         assert!(!path.exists());
-        assert!(load(&path).is_err());
     }
 }

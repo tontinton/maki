@@ -130,8 +130,8 @@ Runner.schema = schema
 local slots = maki.async.semaphore(opts.max_concurrent)
 
 -- {on_wait} runs only when every slot is taken, right before the call parks
--- for one. Returns nil when a cancel ends the wait: the prompt that follows
--- then fails at once and names the reason.
+-- for one. A cancel there raises a bare traceback, so it becomes nil: the prompt
+-- that follows fails at once and says who cancelled.
 function Runner.acquire_slot(on_wait)
   local permit = slots:try_acquire()
   if permit then

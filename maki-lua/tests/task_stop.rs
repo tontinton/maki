@@ -91,9 +91,7 @@ struct Chat {
 }
 
 fn chat() -> Chat {
-    let LiveChat {
-        id, mailbox, seed, ..
-    } = LiveChat::live();
+    let LiveChat { id, mailbox, seed } = LiveChat::live();
     let (run_trigger, run) = CancelToken::new();
     Chat {
         id,

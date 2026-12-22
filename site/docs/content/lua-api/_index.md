@@ -2117,20 +2117,17 @@ rewritten after every round and once more at `:close()`, so a process that
 dies mid-run leaves the finished rounds, except possibly the newest one.
 Read it back with `maki.agent.load_checkpoint`. Requires `fs_write`.
 
-Call it before the first prompt. For a session opened from a `checkpoint`
-it returns once the messages it already holds are written, an empty one
-writes nothing until its first round. A failed write never stops the
-session, and one after a round is only logged. Calling it again finishes the
-earlier file and moves on to the new one.
+Call it before the first prompt. A session opened from a `checkpoint` has
+its messages on disk once this returns. A failed write never stops the
+session, and later rounds try again. A second call moves on to a new file.
 
 **Parameters:**
 
-- `{path}` (`string`) File to write. Missing parent directories are created by
-  this call only, so a directory removed later stays gone.
+- `{path}` (`string`) File to write. Only this call creates its missing parent
+  directories, so one removed later stays gone.
 
-**Returns:** (`true?`, `string?`) `true`, or nil and an error. When only that first
-write failed, later rounds are still tried. An ended session answers with
-the reason it ended, like `:prompt()`.
+**Returns:** (`true?`, `string?`) `true`, or nil and an error, also when the session
+has ended.
 
 **Example:**
 
@@ -10185,8 +10182,7 @@ function Toast.show(text: unknown, opts: Opts?)
 -- the foreground. The line after them says why the task ended.
 ToolView.RESUME_LEAD = "After the problem clears, call task with "
 
--- A cancel can be the user's own Esc, so the model must not restart that work
--- unasked.
+-- The cut may be the user's own Esc, so the model has to wait for them.
 ToolView.CUT_RESUME_LEAD = "If the user asks to continue, call task with "
 ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
 

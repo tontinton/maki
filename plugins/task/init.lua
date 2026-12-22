@@ -37,6 +37,9 @@ local STILL_RUNNING = "Task %s is still running."
 local SAVED_TRANSCRIPT = "%s.json"
 local SAVED_TASK = "%s.task.json"
 local UNSAFE_ID_CHARS = "[^%w_%-]"
+-- Any chat's checkpoints, from the dir that holds the data of all chats.
+local EVERY_SAVED = "*/task/*.json"
+local KEEP_SECONDS = 30 * 24 * 60 * 60
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
@@ -134,24 +137,22 @@ local function saved_paths(sid, id: string)
   }
 end
 
--- The checkpoints live handlers work on, by record path, each with the token of
--- its handler. Only one process can own a chat, so a table is enough. The host
--- can drop a handler without running any more Lua, so the values are weak: the
--- token goes with the handler's stack, and the claim with the token.
+-- A running task has files on disk too, and without a claim the model could
+-- resume it and have two subagents do the same work. The host may drop a handler
+-- mid-await and never run its cleanup, so the values are weak: the token dies
+-- with the handler, and the claim with it.
 local in_use = setmetatable({}, { __mode = "v" })
 
--- Nothing here yields, so of two callers one wins.
+-- Must not yield, or two callers could both win.
 local function claim(saved, token)
-  local holder = in_use[saved.task]
-  if holder and holder ~= token then
+  if in_use[saved.task] then
     return false
   end
   in_use[saved.task] = token
   return true
 end
 
--- Leaves making the dir to `save_to`, or a chat deleted while its task runs
--- would get the dir back.
+-- No mkdir: it would bring back the dir of a chat deleted while its task runs.
 local function write_record(saved, record)
   local text, err = maki.json.encode(record)
   if text then
@@ -163,13 +164,40 @@ local function write_record(saved, record)
   return not err
 end
 
-local function forget_saved(saved)
-  for _, path in ipairs({ saved.task, saved.transcript }) do
-    local _, err = maki.fs.rm(path, { force = true })
-    if err then
-      maki.log.warn("task: could not remove " .. path .. ": " .. err)
-    end
+local function remove(path)
+  local _, err = maki.fs.rm(path, { force = true })
+  if err then
+    maki.log.warn("task: could not remove " .. path .. ": " .. err)
   end
+end
+
+local function forget_saved(saved)
+  remove(saved.task)
+  remove(saved.transcript)
+end
+
+-- Most cut tasks are never resumed, and a chat killed in its first turn cannot
+-- even be deleted, so without this their files would pile up forever.
+local expiry_due = true
+local function drop_expired(saved)
+  if not expiry_due then
+    return
+  end
+  expiry_due = false
+  maki.async.spawn(function()
+    local all_chats = maki.fs.dirname(maki.fs.dirname(maki.fs.dirname(saved.task)))
+    local paths, err = maki.fs.glob(EVERY_SAVED, { path = all_chats, gitignore = false })
+    if err then
+      maki.log.warn("task: could not look for old checkpoints: " .. err)
+      return
+    end
+    for _, path in ipairs(paths) do
+      local meta = maki.fs.metadata(path)
+      if meta and meta.mtime and meta.mtime < os.time() - KEEP_SECONDS then
+        remove(path)
+      end
+    end
+  end)
 end
 
 local function load_saved(saved)
@@ -230,28 +258,24 @@ local function run_task(input, ctx, token)
   end
   local id = sess:id()
   local saved = saved_paths(sid, id)
-  -- Some providers repeat call ids. A live task keeps its files, and this one
-  -- runs without any.
+  -- A provider may repeat call ids. Whoever holds the files keeps them, and this
+  -- task runs unsaved.
   if saved and not claim(saved, token) then
     saved = nil
   end
   local record = { owner = ctx:task_id(), input = task_input, value = previous and previous.record.value }
   if saved then
-    local same_files = previous and previous.saved.task == saved.task
-    if not same_files then
-      -- A repeated id can find the files of an ended task here, and its
-      -- transcript must not end up beside the new record.
-      forget_saved(saved)
-    end
+    -- With a repeated id, an old transcript could end up beside the new record.
+    forget_saved(saved)
     local _, save_err = sess:save_to(saved.transcript)
     if save_err then
       maki.log.warn("task: could not save " .. saved.transcript .. ": " .. save_err)
     end
-    -- The old files go only once the new ones are complete, so a failed save or
-    -- a process killed in between still leaves a copy to resume.
-    if write_record(saved, record) and not save_err and previous and not same_files then
+    -- Last, so a full disk or a kill still leaves one copy to resume.
+    if write_record(saved, record) and not save_err and previous then
       forget_saved(previous.saved)
     end
+    drop_expired(saved)
   end
   local function receipt()
     local note = Runner.allow_background and STEER_NOTE or ""

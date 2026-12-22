@@ -741,19 +741,18 @@ impl App {
                 id: id.to_owned(),
                 plugin: Arc::clone(plugin),
             },
-            None if live && self.chat_index.get(id) == Some(&idx) => Action::CancelSubagent {
-                tool_use_id: id.to_owned(),
-            },
+            None if live && self.chat_index.get(id) == Some(&idx) => {
+                // The action only fires a bare cancel, and the parent would be
+                // told how to resume what the user just stopped.
+                if let Some(control) = &chat.control {
+                    control.end(EndReason::Stopped(Cutter::User));
+                }
+                Action::CancelSubagent {
+                    tool_use_id: id.to_owned(),
+                }
+            }
             _ => return Err(format!("{NOT_RUNNING_ERR}{id}")),
         };
-        // The handle `CancelSubagent` fires gives no reason, so the parent
-        // would be told how to resume what the user just stopped. A subagent
-        // that has no control yet still ends by that handle.
-        if chat.plugin.is_none()
-            && let Some(control) = &chat.control
-        {
-            control.end(EndReason::Stopped(Cutter::User));
-        }
         self.end_task(id, BackgroundOutcome::Cancelled);
         Ok(action)
     }
@@ -1468,12 +1467,7 @@ mod tests {
     #[test]
     fn stop_tool_task_routes_cancellation_without_changing_focus_or_siblings() {
         let mut app = app_with_two_subagents();
-        let [stopped, sibling] = [1, 2].map(|idx| {
-            app.chats[idx]
-                .control
-                .clone()
-                .expect("a subagent's control")
-        });
+        let [stopped, sibling] = [1, 2].map(|idx| app.chats[idx].control.clone().unwrap());
         assert!(matches!(
             app.stop_task(TASK_ID),
             Ok(Action::CancelSubagent { tool_use_id }) if tool_use_id == TASK_ID
