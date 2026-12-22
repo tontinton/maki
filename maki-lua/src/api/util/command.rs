@@ -452,11 +452,9 @@ impl FloatConfig {
             footer,
             zindex,
             cursor_line,
-            reserved_bottom,
             reserved_top,
             split,
             order,
-            visible,
             needs_input
         );
     }
@@ -475,11 +473,9 @@ pub struct FloatConfigPatch {
     pub footer: Option<Vec<(String, String)>>,
     pub zindex: Option<u16>,
     pub cursor_line: Option<bool>,
-    pub reserved_bottom: Option<usize>,
     pub reserved_top: Option<usize>,
     pub split: Option<Split>,
     pub order: Option<u16>,
-    pub visible: Option<bool>,
     pub needs_input: Option<bool>,
 }
 

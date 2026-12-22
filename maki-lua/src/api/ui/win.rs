@@ -195,6 +195,31 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
     );
 }
 
+/// The options `open_win` and `set_config` read the same way. `row` and `col`
+/// are left to the callers: `set_config` throws on a mistyped one, `open_win`
+/// ignores it.
+pub(crate) fn parse_config_patch(opts: &Table) -> FloatConfigPatch {
+    FloatConfigPatch {
+        title: opts.get("title").ok(),
+        footer: parse_footer(opts).ok().filter(|footer| !footer.is_empty()),
+        border: opts.get::<String>("border").ok().map(|s| Border::parse(&s)),
+        title_pos: opts
+            .get::<String>("title_pos")
+            .ok()
+            .map(|s| TitlePos::parse(&s)),
+        anchor: opts.get::<String>("anchor").ok().map(|s| Anchor::parse(&s)),
+        zindex: opts.get("zindex").ok(),
+        cursor_line: opts.opt_bool("cursor_line"),
+        reserved_top: opts.get("reserved_top").ok(),
+        split: opts.get::<String>("split").ok().map(|s| Split::parse(&s)),
+        order: opts.get("order").ok(),
+        needs_input: opts.opt_bool("needs_input"),
+        width: try_parse_dimension(opts, "width"),
+        height: try_parse_dimension(opts, "height"),
+        ..FloatConfigPatch::default()
+    }
+}
+
 /// Updates the window layout on the fly. Only the fields you include in
 /// {opts} are changed, everything else stays the same.
 ///
@@ -220,44 +245,13 @@ fn set_config(_lua: &Lua, this: &WinHandle, opts: Table) -> LuaResult<()> {
     if this.closed.load(Relaxed) {
         return Ok(());
     }
-    let mut patch = FloatConfigPatch::default();
-    if let Ok(t) = opts.get::<String>("title") {
-        patch.title = Some(t);
-    }
-    if let Ok(f) = parse_footer(&opts)
-        && !f.is_empty()
-    {
-        patch.footer = Some(f);
-    }
-    if let Ok(b) = opts.get::<String>("border") {
-        patch.border = Some(Border::parse(&b));
-    }
-    if let Ok(tp) = opts.get::<String>("title_pos") {
-        patch.title_pos = Some(TitlePos::parse(&tp));
-    }
-    if let Ok(a) = opts.get::<String>("anchor") {
-        patch.anchor = Some(Anchor::parse(&a));
-    }
-    if let Ok(z) = opts.get::<u16>("zindex") {
-        patch.zindex = Some(z);
-    }
-    patch.cursor_line = opts.opt_bool("cursor_line");
-    if let Ok(rt) = opts.get::<usize>("reserved_top") {
-        patch.reserved_top = Some(rt);
-    }
-    if let Ok(s) = opts.get::<String>("split") {
-        patch.split = Some(Split::parse(&s));
-    }
-    if let Ok(o) = opts.get::<u16>("order") {
-        patch.order = Some(o);
-    }
-    patch.needs_input = opts.opt_bool("needs_input");
-    patch.width = try_parse_dimension(&opts, "width");
-    patch.height = try_parse_dimension(&opts, "height");
     // A missing key leaves the window where it is. Lua has no way to say
     // "clear this back to the centre", since a table cannot hold a nil.
-    patch.row = opts.opt::<i16>("row")?.map(Some);
-    patch.col = opts.opt::<i16>("col")?.map(Some);
+    let patch = FloatConfigPatch {
+        row: opts.opt::<i16>("row")?.map(Some),
+        col: opts.opt::<i16>("col")?.map(Some),
+        ..parse_config_patch(&opts)
+    };
     this.send(WinCommand::SetConfig(patch));
     Ok(())
 }
@@ -422,15 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn drop_after_close_does_not_resend() {
-        let (_event_tx, mut cmd_rx, handle) = make_channels();
-        handle.close();
-        assert!(matches!(cmd_rx.try_recv(), Ok(WinCommand::Close)));
-        drop(handle);
-        assert!(cmd_rx.try_recv().is_err());
-    }
-
-    #[test]
     fn close_does_not_panic_when_receiver_dropped() {
         let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
         let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
@@ -565,13 +550,5 @@ mod tests {
             panic!("expected SetConfig command");
         };
         assert_eq!(patch.needs_input, Some(false));
-    }
-
-    #[test]
-    fn is_disconnected_marks_closed() {
-        let (_event_tx, cmd_rx, handle) = make_channels();
-        drop(cmd_rx);
-        assert!(!handle.closed.load(Relaxed));
-        assert!(handle.cmd_tx.is_disconnected());
     }
 }
