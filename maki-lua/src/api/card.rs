@@ -9,6 +9,7 @@ use std::mem;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use maki_agent::channel::try_recv;
 use maki_agent::{
     AgentEvent, BufferSnapshot, CutShort, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle,
     ToolStartEvent,
@@ -567,7 +568,7 @@ impl<'a> Painter<'a> {
 fn waiting(
     feed: &mut UnboundedReceiver<SessionActivity>,
 ) -> impl Iterator<Item = SessionActivity> + '_ {
-    iter::from_fn(|| feed.try_recv().ok())
+    iter::from_fn(|| try_recv(feed).ok())
 }
 
 /// Drains the activities even without a card, so the feed never piles up.

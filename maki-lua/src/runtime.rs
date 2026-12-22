@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
+use maki_agent::channel::try_recv;
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
 use maki_agent::tools::hook::Verdict;
@@ -3853,7 +3854,7 @@ async fn drain_barrier(
     loop {
         gate.drain().await;
         let mut held = false;
-        while let Ok(task) = spawn_rx.try_recv() {
+        while let Ok(task) = try_recv(spawn_rx) {
             held |= matches!(task.lifetime, TaskLifetime::Held);
             spawn_async_task(lua, gate, task);
         }
@@ -6093,10 +6094,10 @@ pub fn spawn(
 
             runtime.block_on(local.run_until(async {
                 loop {
-                    while let Ok(task) = spawn_rx.try_recv() {
+                    while let Ok(task) = try_recv(&mut spawn_rx) {
                         spawn_async_task(&rt.lua, &gate, task);
                     }
-                    while let Ok(cb) = defer_rx.try_recv() {
+                    while let Ok(cb) = try_recv(&mut defer_rx) {
                         spawn_deferred_callback(&rt.lua, &gate, cb);
                     }
                     // Nothing to serve, so spend the lull on native codegen.

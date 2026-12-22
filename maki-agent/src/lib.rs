@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod call_scope;
 pub mod cancel;
+pub mod channel;
 pub mod child_guard;
 pub use child_guard::ChildGuard;
 mod duplicate;

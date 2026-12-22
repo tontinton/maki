@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use maki_agent::channel::try_recv;
 use maki_config::ShellPreference;
 use maki_providers::{shell_command, strip_provider_keys};
 use maki_storage::id::MakiId;
@@ -1027,7 +1028,7 @@ pub(crate) struct JobEvents {
 
 impl JobEvents {
     fn try_recv(&self) -> Option<JobEvent> {
-        let event = self.rx.try_lock().ok()?.try_recv().ok()?;
+        let event = try_recv(&mut *self.rx.try_lock().ok()?).ok()?;
         self.queue.popped(&event);
         Some(event)
     }

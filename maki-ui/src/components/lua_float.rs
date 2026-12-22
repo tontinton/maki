@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crossterm::event::KeyEvent;
+use maki_agent::channel::try_recv;
 use maki_agent::{BufWatch, SharedBuf, SnapshotLine, SpanStyle};
 use maki_lua::{
     Anchor, Axis, Border, BufId, FloatConfig, Key, Split, TitlePos, WinCommand, WinEvent,
@@ -342,7 +343,7 @@ impl FloatManager {
             }
             let needed_input = win.needs_input();
             loop {
-                match win.cmd_rx.try_recv() {
+                match try_recv(&mut win.cmd_rx) {
                     Ok(WinCommand::SetConfig(patch)) => {
                         restack |= patch.zindex.is_some();
                         win.config.apply_patch(patch);

@@ -7,6 +7,7 @@ use crate::components::thinking;
 use crate::components::tool_display::{assistant_style, thinking_style};
 use crate::theme;
 
+use maki_agent::channel::try_recv;
 use maki_config::ThinkingLines;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -110,7 +111,7 @@ impl BtwModal {
             return Dirty::NO;
         };
         let mut dirty = Dirty::NO;
-        while let Ok(event) = rx.try_recv() {
+        while let Ok(event) = try_recv(rx) {
             dirty = Dirty::YES;
             match event {
                 BtwEvent::TextDelta(text) => self.answer.push(&text),
