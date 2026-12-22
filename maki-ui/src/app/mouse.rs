@@ -150,17 +150,16 @@ impl App {
     }
 
     fn handle_drag(&mut self, row: u16, col: u16) {
-        let (zone, area) = match self.selection_state {
-            Some(SelectionState::Dragging {
-                ref sel,
-                ref mut last_drag_col,
-                ..
-            }) => {
-                *last_drag_col = col;
-                (sel.zone, sel.area)
-            }
-            _ => return,
+        let Some(SelectionState::Dragging {
+            sel,
+            edge_scroll,
+            last_drag_col,
+        }) = &mut self.selection_state
+        else {
+            return;
         };
+        *last_drag_col = col;
+        let (zone, area) = (sel.zone, sel.area);
 
         let at_top = row <= area.y;
         let at_bottom = row + 1 >= area.bottom();
@@ -171,31 +170,19 @@ impl App {
             } else {
                 -EDGE_SCROLL_LINES
             };
-            let first_edge_hit = if let Some(SelectionState::Dragging { edge_scroll, .. }) =
-                &mut self.selection_state
-            {
-                let first = edge_scroll.is_none();
-                match edge_scroll {
-                    Some(es) => es.dir = dir,
-                    None => {
-                        *edge_scroll = Some(EdgeScroll {
-                            dir,
-                            last_tick: Instant::now(),
-                        });
-                    }
-                }
-                first
-            } else {
-                false
-            };
+            let first_edge_hit = edge_scroll.is_none();
+            edge_scroll
+                .get_or_insert_with(|| EdgeScroll {
+                    dir,
+                    last_tick: Instant::now(),
+                })
+                .dir = dir;
             if first_edge_hit {
                 self.scroll_zone(zone, dir);
             }
             self.update_selection_to_edge(col);
         } else {
-            if let Some(SelectionState::Dragging { edge_scroll, .. }) = &mut self.selection_state {
-                *edge_scroll = None;
-            }
+            *edge_scroll = None;
             self.drag_selection_to(row, col);
         }
     }

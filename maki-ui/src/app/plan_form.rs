@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::Instant;
 
-use maki_lua::{PlanActionOutcome, PlanMenu, PlanRowAction};
+use maki_lua::{BuiltinAction, PlanActionOutcome, PlanMenu, PlanRowAction};
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 use tracing::warn;
@@ -208,13 +208,7 @@ impl App {
                 self.plan_form.hide();
                 vec![]
             }
-            PlanFormAction::OpenEditor => match self.state.plan.path() {
-                Some(p) => vec![Action::OpenEditor(p.to_path_buf())],
-                None => {
-                    self.flash(FLASH_NO_PLAN.into());
-                    vec![]
-                }
-            },
+            PlanFormAction::OpenEditor => self.run_builtin(BuiltinAction::PlanEditor),
             PlanFormAction::Implement => {
                 self.plan_answers.abandon();
                 self.implement_plan(false)
@@ -268,19 +262,14 @@ impl App {
         } else {
             "build"
         };
-        let path = self.state.plan.path().map(|p| p.display().to_string());
+        let path = self.state.plan.path();
         let ready = self.state.plan.is_ready();
-        let content = if ready {
-            self.state
-                .plan
-                .path()
-                .and_then(|p| fs::read_to_string(p).ok())
-        } else {
-            None
-        };
+        let content = path
+            .filter(|_| ready)
+            .and_then(|p| fs::read_to_string(p).ok());
         serde_json::json!({
             "mode": mode,
-            "path": path,
+            "path": path.map(|p| p.display().to_string()),
             "ready": ready,
             "content": content,
         })
