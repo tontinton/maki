@@ -133,31 +133,7 @@ pub fn read_approvals() -> maki_pack::approvals::Approvals {
 }
 
 fn read_approvals_file(path: &Path) -> Option<maki_pack::approvals::Approvals> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(maki_pack::approvals::Approvals::default());
-        }
-        Err(error) => {
-            tracing::error!(
-                path = %path.display(),
-                %error,
-                "pack approval store could not be read; granting nothing"
-            );
-            return None;
-        }
-    };
-    match serde_json::from_str(&text) {
-        Ok(approvals) => Some(approvals),
-        Err(e) => {
-            tracing::error!(
-                path = %path.display(),
-                error = %e,
-                "pack approval store is unreadable; granting nothing"
-            );
-            None
-        }
-    }
+    read_json(path, "pack approvals")
 }
 
 /// The approval store, or `None` when one exists but cannot be trusted.
@@ -1399,26 +1375,10 @@ fn redact_error(error: &impl std::fmt::Display) -> String {
 }
 
 pub(crate) fn read_lockfile(path: Option<&Path>) -> Option<maki_pack::lockfile::Lockfile> {
-    let Some(path) = path else {
-        return Some(maki_pack::lockfile::Lockfile::default());
-    };
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(maki_pack::lockfile::Lockfile::default());
-        }
-        Err(error) => {
-            tracing::error!(path = %path.display(), %error, "pack lockfile could not be read");
-            return None;
-        }
-    };
-    match serde_json::from_str(&text) {
-        Ok(lock) => Some(lock),
-        Err(error) => {
-            tracing::error!(%error, "pack lockfile is unreadable; refusing to change packages");
-            None
-        }
-    }
+    path.map_or_else(
+        || Some(maki_pack::lockfile::Lockfile::default()),
+        |path| read_json(path, "pack lockfile"),
+    )
 }
 
 fn write_lockfile(path: &Path, lock: &maki_pack::lockfile::Lockfile) -> bool {
@@ -1431,6 +1391,20 @@ fn write_approvals(approvals: &maki_pack::approvals::Approvals) -> bool {
 
 fn write_approvals_at(path: &Path, approvals: &maki_pack::approvals::Approvals) -> bool {
     write_json(path, approvals, "pack approvals")
+}
+
+/// A missing file reads as the default. `None` means one exists but cannot be
+/// trusted, and the reason is in the log.
+fn read_json<T: Default + serde::de::DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
+    let text = match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(T::default()),
+        text => text.map_err(|error| error.to_string()),
+    };
+    text.and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))
+        .inspect_err(
+            |error| tracing::error!(path = %path.display(), %error, "failed to read {}", what),
+        )
+        .ok()
 }
 
 /// Replaces a shared JSON file in one step.
@@ -2113,28 +2087,13 @@ mod tests {
         assert_eq!(names, vec!["manual_one"]);
     }
 
-    #[test]
-    fn bundled_name_collision_is_refused() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        make_package(tmp.path(), "vendor", "start", "bash");
-
-        let found = discover(tmp.path());
-        assert!(found.packages.is_empty());
-        assert!(matches!(
-            found.problems.as_slice(),
-            [Problem {
-                error: PluginError::PackageNameConflict { .. },
-                ..
-            }]
-        ));
-    }
-
     /// `lib` is bundled without being enabled by default, so a name check
     /// against the default set alone would let it through.
-    #[test]
-    fn non_default_bundled_name_is_also_refused() {
+    #[test_case("bash" ; "enabled_by_default")]
+    #[test_case("lib" ; "not_enabled_by_default")]
+    fn bundled_name_collision_is_refused(name: &str) {
         let tmp = tempfile::TempDir::new().unwrap();
-        make_package(tmp.path(), "vendor", "start", "lib");
+        make_package(tmp.path(), "vendor", "start", name);
 
         let found = discover(tmp.path());
         assert!(found.packages.is_empty());
@@ -2226,6 +2185,22 @@ mod tests {
         new_rev: String,
     }
 
+    impl UpdateFixture {
+        async fn update(&self, force: bool) -> (super::PackReport, Option<String>) {
+            finish_preparation(
+                prepare_pack_ops_at(
+                    &[update_operation(force)],
+                    &self.declared,
+                    &Default::default(),
+                    &self.site,
+                    &self.lock_path,
+                )
+                .await,
+            )
+            .await
+        }
+    }
+
     async fn run_git(repo: &Path, args: &[&str]) -> maki_pack::git::GitOutput {
         maki_pack::git::run(
             args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -2304,6 +2279,26 @@ mod tests {
         lock_path: PathBuf,
     }
 
+    impl SiteFixture {
+        async fn run(
+            &self,
+            ops: &[PlannedOp],
+            declared: &[crate::api::pack::Declared],
+        ) -> (super::PackReport, Option<String>) {
+            finish_preparation(
+                prepare_pack_ops_at(
+                    ops,
+                    declared,
+                    &Default::default(),
+                    &self.site,
+                    &self.lock_path,
+                )
+                .await,
+            )
+            .await
+        }
+    }
+
     /// A site holding the given `(name, revision)` packages, recorded in the
     /// lockfile and present on disk, with nothing behind them in git.
     fn managed_site(packages: &[(&str, &str)]) -> SiteFixture {
@@ -2380,17 +2375,7 @@ mod tests {
         let approved_hosts: &[&str] = &[APPROVED_HOST];
         let reach = (old_manifest == NARROW_HOSTS_MANIFEST).then_some(approved_hosts);
         approve_reaching(&fixture, &["net"], reach);
-        let (_, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(false)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (_, prompt) = fixture.update(false).await;
 
         let prompt = prompt.expect("a normal update needs review");
         assert!(
@@ -2402,17 +2387,7 @@ mod tests {
     #[tokio::test]
     async fn accepted_update_review_applies_the_prepared_revision() {
         let fixture = update_fixture().await;
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(false)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture.update(false).await;
         let prompt = prompt.expect("a normal update needs review");
 
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -2477,17 +2452,7 @@ mod tests {
     ) {
         let fixture = update_fixture_with_manifests(old_manifest, new_manifest).await;
         approve(&fixture, approved);
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(false)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture.update(false).await;
         let prompt = prompt.expect("a normal update needs review");
 
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -2498,17 +2463,7 @@ mod tests {
     async fn invalid_proposed_manifest_prevents_forced_apply() {
         let fixture = update_fixture_with_manifests(None, Some("permissions = [")).await;
 
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(true)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture.update(true).await;
 
         assert!(prompt.is_none());
         assert!(report.updated.is_empty());
@@ -2529,17 +2484,7 @@ mod tests {
     async fn invalid_previous_manifest_is_display_only() {
         let fixture =
             update_fixture_with_manifests(Some("permissions = ["), Some(NET_MANIFEST)).await;
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(false)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture.update(false).await;
         let prompt = prompt.expect("a normal update needs review");
 
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -2554,17 +2499,7 @@ mod tests {
         let mut lock = read_lockfile(Some(&fixture.lock_path)).unwrap();
         lock.record("demo", &fixture.declared[0].spec.src, TEST_REV);
         assert!(write_lockfile(&fixture.lock_path, &lock));
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(false)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture.update(false).await;
         let prompt = prompt.expect("a normal update needs review");
 
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -2602,17 +2537,7 @@ mod tests {
     async fn forced_update_skips_review_and_applies_the_revision() {
         let fixture = update_fixture().await;
         let approvals = fixture.site.join(APPROVALS_FILE);
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(true)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture.update(true).await;
 
         assert!(prompt.is_none());
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -2628,17 +2553,7 @@ mod tests {
     #[tokio::test]
     async fn applied_update_records_only_reviewed_permissions(force: bool, expected: &[&str]) {
         let fixture = update_fixture_with_manifests(None, Some(NET_MANIFEST)).await;
-        let (report, _) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(force)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, _) = fixture.update(force).await;
 
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         let approvals = read_approvals_file(&fixture.site.join(APPROVALS_FILE))
@@ -2666,17 +2581,7 @@ mod tests {
             .trim()
             .to_owned();
 
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[update_operation(false)],
-                &fixture.declared,
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture.update(false).await;
 
         assert!(prompt.is_none());
         assert!(report.updated.is_empty());
@@ -2751,17 +2656,7 @@ mod tests {
     async fn forced_deletion_skips_review_and_removes_the_package() {
         let fixture = managed_site(&[("orphan", TEST_REV)]);
 
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[delete_operation("orphan", true)],
-                &[],
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture.run(&[delete_operation("orphan", true)], &[]).await;
 
         assert!(prompt.is_none());
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -2775,20 +2670,15 @@ mod tests {
         make_package(&fixture.site, "vendor", "start", "manual");
 
         for name in ["bash", "manual"] {
-            let (report, prompt) = finish_preparation(
-                prepare_pack_ops_at(
+            let (report, prompt) = fixture
+                .run(
                     &[PlannedOp::Update {
                         name: name.to_owned(),
                         options: UpdateOptions::default(),
                     }],
                     &[declaration(name)],
-                    &Default::default(),
-                    &fixture.site,
-                    &fixture.lock_path,
                 )
-                .await,
-            )
-            .await;
+                .await;
 
             assert!(prompt.is_none());
             assert_eq!(
@@ -2802,17 +2692,9 @@ mod tests {
     async fn deletion_refuses_a_declared_package_before_removing_files() {
         let fixture = managed_site(&[("demo", TEST_REV)]);
 
-        let (report, prompt) = finish_preparation(
-            prepare_pack_ops_at(
-                &[delete_operation("demo", false)],
-                &[declaration("demo")],
-                &Default::default(),
-                &fixture.site,
-                &fixture.lock_path,
-            )
-            .await,
-        )
-        .await;
+        let (report, prompt) = fixture
+            .run(&[delete_operation("demo", false)], &[declaration("demo")])
+            .await;
 
         assert!(prompt.is_none());
         assert_eq!(
