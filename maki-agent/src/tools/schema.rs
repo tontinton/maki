@@ -121,37 +121,21 @@ pub enum ParamSchema {
 }
 
 pub fn to_json_schema(s: &ParamSchema) -> Value {
-    match s {
+    let (mut schema, description) = match s {
         ParamSchema::Primitive { kind, description } => {
-            let mut v = json!({ "type": kind.to_string() });
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
+            (json!({ "type": kind.to_string() }), description)
         }
         ParamSchema::Enum {
             variants,
             description,
             ..
-        } => {
-            let mut v = json!({ "type": "string", "enum": variants });
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
-        }
+        } => (json!({ "type": "string", "enum": variants }), description),
         ParamSchema::Array {
             items, description, ..
-        } => {
-            let mut v = json!({
-                "type": "array",
-                "items": to_json_schema(items),
-            });
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
-        }
+        } => (
+            json!({ "type": "array", "items": to_json_schema(items) }),
+            description,
+        ),
         ParamSchema::Object {
             properties,
             description,
@@ -172,26 +156,18 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
             if !required.is_empty() {
                 v["required"] = json!(required);
             }
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
+            (v, description)
         }
-        ParamSchema::OpenObject { description } => {
-            let mut v = json!({ "type": "object", "additionalProperties": true });
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
-        }
-        ParamSchema::Any { description } => {
-            if description.is_empty() {
-                json!({})
-            } else {
-                json!({ "description": description })
-            }
-        }
+        ParamSchema::OpenObject { description } => (
+            json!({ "type": "object", "additionalProperties": true }),
+            description,
+        ),
+        ParamSchema::Any { description } => (json!({}), description),
+    };
+    if !description.is_empty() {
+        schema["description"] = json!(description);
     }
+    schema
 }
 
 /// Leaks everything to get `&'static` lifetimes for `ParamSchema`. Each
@@ -204,20 +180,16 @@ pub fn try_from_json(v: &Value) -> Result<&'static ParamSchema, String> {
     }
 }
 
-fn hint_of(schema: &Value) -> &'static str {
-    schema
-        .get("hint")
-        .and_then(Value::as_str)
-        .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
-        .unwrap_or("")
+fn leak(s: &str) -> &'static str {
+    Box::leak(Box::from(s))
+}
+
+fn leaked_field(schema: &Value, key: &str) -> &'static str {
+    schema.get(key).and_then(Value::as_str).map_or("", leak)
 }
 
 fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
-    let description: &'static str = v
-        .get("description")
-        .and_then(|d| d.as_str())
-        .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
-        .unwrap_or("");
+    let description = leaked_field(v, "description");
 
     let type_str = v.get("type").and_then(|t| t.as_str());
 
@@ -230,7 +202,7 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
                     .iter()
                     .map(|e| -> Result<&'static str, String> {
                         let s = e.as_str().ok_or("enum variant must be a string")?;
-                        Ok(Box::leak(s.to_owned().into_boxed_str()))
+                        Ok(leak(s))
                     })
                     .collect::<Result<Vec<_>, _>>()?
                     .into_boxed_slice(),
@@ -253,10 +225,7 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
                                             "value_alias target '{target}' is not an enum variant"
                                         ));
                                     }
-                                    Ok((
-                                        Box::leak(alias.clone().into_boxed_str()),
-                                        Box::leak(target.to_owned().into_boxed_str()),
-                                    ))
+                                    Ok((leak(alias), leak(target)))
                                 },
                             )
                             .collect::<Result<Vec<_>, _>>()?
@@ -267,7 +236,7 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
             ParamSchema::Enum {
                 variants,
                 aliases,
-                hint: hint_of(v),
+                hint: leaked_field(v, "hint"),
                 description,
             }
         }
@@ -339,7 +308,6 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
         props_map
             .iter()
             .map(|(name, sub)| -> Result<Property, String> {
-                let static_name: &'static str = Box::leak(name.clone().into_boxed_str());
                 let inline_required = sub
                     .get("required")
                     .and_then(|r| r.as_bool())
@@ -347,25 +315,22 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
                 let static_schema: &'static ParamSchema = build_schema(sub)?;
                 let is_required = inline_required || required.contains(&name.as_str());
                 let aliases: &'static [&'static str] = match sub.get("alias") {
-                    Some(Value::String(s)) => {
-                        let leaked: &'static str = Box::leak(s.clone().into_boxed_str());
-                        Box::leak(vec![leaked].into_boxed_slice())
-                    }
+                    Some(Value::String(s)) => Box::leak(Box::new([leak(s)])),
                     Some(Value::Array(arr)) => Box::leak(
                         arr.iter()
                             .filter_map(|v| v.as_str())
-                            .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
+                            .map(leak)
                             .collect::<Vec<_>>()
                             .into_boxed_slice(),
                     ),
                     _ => &[],
                 };
                 Ok((
-                    static_name,
+                    leak(name),
                     static_schema,
                     is_required,
                     aliases,
-                    hint_of(sub),
+                    leaked_field(sub, "hint"),
                 ))
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -1011,38 +976,29 @@ fn sanitize_array_schema(map: &mut serde_json::Map<String, Value>) {
     // Only the first element is kept; multi-element tuples are a non-goal
     // for the current tool schema boundary.
     if let Some(prefix) = map.remove("prefixItems") {
-        let items = match prefix {
-            Value::Array(mut arr) if !arr.is_empty() => {
-                let mut first = arr.remove(0);
-                sanitize_property_schema(&mut first);
-                first
-            }
-            _ => Value::Object(serde_json::Map::new()),
-        };
-        map.insert("items".to_string(), items);
+        map.insert("items".to_string(), first_item(prefix));
     }
 
-    if let Some(items) = map.get_mut("items") {
-        if items.is_array() {
-            let old = std::mem::take(items);
-            let mut arr = match old {
-                Value::Array(arr) => arr,
-                _ => Vec::new(),
-            };
-            let new_items = if arr.is_empty() {
-                Value::Object(serde_json::Map::new())
-            } else {
-                let mut first = arr.remove(0);
-                sanitize_property_schema(&mut first);
-                first
-            };
-            *items = new_items;
-        } else {
-            sanitize_property_schema(items);
+    match map.get_mut("items") {
+        Some(items) if items.is_array() => *items = first_item(items.take()),
+        Some(items) => sanitize_property_schema(items),
+        None => {
+            map.insert("items".to_string(), json!({}));
         }
-    } else {
-        map.insert("items".to_string(), Value::Object(serde_json::Map::new()));
     }
+}
+
+fn first_item(tuple: Value) -> Value {
+    let Value::Array(items) = tuple else {
+        return json!({});
+    };
+    items.into_iter().next().map_or_else(
+        || json!({}),
+        |mut first| {
+            sanitize_property_schema(&mut first);
+            first
+        },
+    )
 }
 
 fn sanitize_required(map: &mut serde_json::Map<String, Value>) {
