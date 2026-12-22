@@ -306,6 +306,11 @@ impl SessionTrack {
         self.turn_as_before(model_spec)
     }
 
+    /// See [`History::report_under`].
+    pub(crate) fn report_under(&mut self, run_id: u64) {
+        self.history.report_under(run_id);
+    }
+
     /// The cap a host put on the model's window, saved with the next turn
     /// so a resume keeps it.
     pub fn cap_context(&mut self, cap: Option<u32>) {

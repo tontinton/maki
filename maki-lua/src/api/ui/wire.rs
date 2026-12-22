@@ -202,7 +202,7 @@ fn wire_color(color: SpanColor) -> WireColor {
 
 /// A style this build cannot name draws as plain text, so the words still
 /// show.
-pub(crate) fn snapshot_line(line: StyledLine) -> SnapshotLine {
+pub fn snapshot_line(line: StyledLine) -> SnapshotLine {
     SnapshotLine {
         spans: line
             .spans

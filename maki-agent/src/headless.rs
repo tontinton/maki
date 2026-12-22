@@ -1659,6 +1659,14 @@ impl Keeper {
         }
     }
 
+    /// See [`History::report_under`].
+    fn report_under(&mut self, run_id: u64) {
+        match self {
+            Self::Stored(track) => track.report_under(run_id),
+            Self::Mirrored(transcript) => transcript.history.report_under(run_id),
+        }
+    }
+
     /// A mirrored transcript's frontend saves the cap itself.
     fn cap_context(&mut self, cap: Option<u32>) {
         if let Self::Stored(track) = self {
@@ -1874,7 +1882,9 @@ impl Driver {
                     continue;
                 }
             };
-            let event_tx = self.base_tx.with_run_id(self.run_ids.next(&next));
+            let run_id = self.run_ids.next(&next);
+            let event_tx = self.base_tx.with_run_id(run_id);
+            self.keeper.report_under(run_id);
             let run = RunScope::open(event_tx.clone(), next.origin());
             next.announce(&event_tx);
             let (trigger, cancel) = self.inputs.stop.child();
@@ -2511,14 +2521,6 @@ mod tests {
     impl Runs {
         /// Whether `envelope` ended its run.
         fn record(&mut self, envelope: &Envelope) -> bool {
-            // History changes are facts about the session, sent on its own
-            // sender, so they belong to no run and must never be filtered by one.
-            if matches!(
-                envelope.event,
-                AgentEvent::HistoryAppended { .. } | AgentEvent::HistoryReplaced { .. }
-            ) {
-                return false;
-            }
             let origin = self.tracker.observe(envelope).expect(OPENS_WITH_ORIGIN);
             if matches!(envelope.event, AgentEvent::RunStarted { .. }) {
                 self.runs.push((origin.clone(), Vec::new()));

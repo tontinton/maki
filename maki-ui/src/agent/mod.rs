@@ -223,6 +223,7 @@ impl TabSession {
         // thing that makes the old session's in-flight envelopes stale. It
         // lives here so no caller can swap without it.
         app.run_id += 1;
+        app.runs_from = app.run_id;
         let resumed = Resumed {
             id: SessionRef::from(app.state.session.id),
             history,
@@ -426,34 +427,42 @@ mod tests {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Instant;
 
+    use crossterm::event::KeyCode;
     use maki_agent::headless::Connector;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
+    use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
     use maki_agent::{
         AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, HostPrompt, InputSource,
-        ModelSlot, ToolOutputLines,
+        ModelSlot, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
     };
-    use maki_config::PermissionsConfig;
     use maki_config::project::{self, TrustMode};
+    use maki_config::{PermissionsConfig, ToolKey};
     use maki_lua::test_support::wait_next;
-    use maki_protocol::Mode as SessionMode;
+    use maki_protocol::{Mode as SessionMode, SessionEvent};
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
-        AgentError, ModelInfo, ProviderEvent, RequestOptions, StreamResponse, TaskEnd,
-        ThinkingConfig, Timeouts,
+        AgentError, ContentBlock, ImageMediaType, ImageSource, ModelInfo, ProviderEvent,
+        RequestOptions, Role, StreamResponse, TaskEnd, ThinkingConfig, Timeouts, TokenUsage,
     };
     use maki_server::{AttachedStack, HostParams};
     use maki_storage::StateDir;
+    use serde_json::json;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
 
+    use self::harness::{Step, World, answer, call};
     use super::shared_queue::{QueueItem, QueuedInput};
     use super::*;
-    use crate::app::Mode;
-    use crate::app::tests::{enter_runtime, test_app};
-    use crate::components::test_model;
+    use crate::OpenSession;
+    use crate::app::tests::{
+        MOVED_ID, RESEARCH_NAME, SLOW_TOOL, cancel_app, enter_runtime, moved_done, subagent_info,
+        test_app, tool_start,
+    };
+    use crate::app::{Mode, Msg, QueuedMessage, SubmitOutcome, turn_response};
+    use crate::components::{Action, key, test_model};
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -465,6 +474,22 @@ mod tests {
     const SPEC_B: &str = "anthropic/model-b";
     const FIRST_PROMPT: &str = "first-turn";
     const SECOND_PROMPT: &str = "second-turn";
+    const FIRST_ANSWER: &str = "nothing to run";
+    const LAST_ANSWER: &str = "the echo came back";
+    const IMAGE_DATA: &str = "dGVzdA==";
+    const ECHO_PLUGIN: &str = "echo-plugin";
+    const ECHO_TOOL: &str = "echo_probe";
+    const ECHO_CALL: &str = "toolu_echo";
+    const ECHO_SOURCE: &str = r#"
+maki.api.register_tool({
+  name = "echo_probe",
+  description = "Answers at once",
+  schema = { type = "object", properties = {} },
+  handler = function()
+    return "echo"
+  end,
+})
+"#;
     const RECORDER_TOOL: &str = "recording-provider";
     const TURN_OVER: &str = "model recorded, nothing left to stream";
     const NO_CALL: &str = "the agent never reached the provider";
@@ -479,6 +504,14 @@ mod tests {
     const SEED_SNAPSHOT_SEEN: &str =
         "a checkpoint right after attach must not see the seeded empty snapshot";
     const LOST_ID: &str = "toolu_lost_on_exit";
+    const HOST_CWD: &str = "/tmp";
+    const TURN_COST: f64 = 0.25;
+    const ASKING_CALL: &str = "toolu_asking";
+    const ALLOW_ONCE_KEY: char = 'y';
+    const OLD_SESSION_HEARD: &str = "the session before the swap still speaks in the new one";
+    const NOT_ASKED: &str = "the request never reached the tab or its host never asked";
+    const ASKED_BY_THE_TAB: &str = "only the host's ask may open a prompt";
+    const NOT_ANSWERED: &str = "the user's answer never reached the subagent";
     const NOTICES_NOT_RESTORED: &str = "a loaded session's lost work never reached its first run";
     const AGENT_PANIC: &str = "agent loop panicked";
     const BEHIND_ENDED: &str = "a tab that fell behind the host lost its session";
@@ -948,6 +981,205 @@ mod tests {
         let snapshot = mirror.load();
         assert_eq!(snapshot.messages.len(), 1, "{SEED_SNAPSHOT_SEEN}");
         assert_eq!(snapshot.messages[0].user_text(), Some(RESUMED_HISTORY_TEXT));
+    }
+
+    fn text(text: &str) -> AgentEvent {
+        AgentEvent::TextDelta { text: text.into() }
+    }
+
+    fn billed_turn() -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message::default(),
+            usage: TokenUsage::default(),
+            model: MODEL_A.into(),
+            provider: Arc::default(),
+            cost: Some(TURN_COST),
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+            stop_reason: None,
+        }))
+    }
+
+    /// The tab's channel outlives the swap, and so does what the session before
+    /// it left running. None of that is a row, a bill or news of the new one.
+    #[test]
+    fn a_session_swapped_in_hears_only_its_own_runs() {
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        let old_run = app.run_id;
+        let storage = StateDir::from_path(env::temp_dir());
+        let fresh = OpenSession::fresh(&test_model().spec(), HOST_CWD, &storage);
+        let history = app.apply_loaded_session(fresh, &test_model());
+        handles.attach(history, &mut app);
+
+        let mut told = 0;
+        let mut say = |app: &mut App, run_id| {
+            for event in [text(PROBE_TEXT), billed_turn()] {
+                let envelope = Envelope {
+                    event,
+                    subagent: None,
+                    run_id,
+                };
+                app.hear(envelope, |_| told += 1);
+            }
+            app.main_chat().flush();
+            told
+        };
+        assert_eq!(say(&mut app, old_run), 0, "{OLD_SESSION_HEARD}");
+        assert_eq!(app.main_chat().message_count(), 0, "{OLD_SESSION_HEARD}");
+        assert_eq!(app.state.cost, None, "{OLD_SESSION_HEARD}");
+
+        let new_run = app.run_id;
+        assert!(say(&mut app, new_run) > 0);
+        assert_eq!(app.main_chat().last_message_text(), PROBE_TEXT);
+        assert_eq!(app.state.cost, Some(TURN_COST));
+    }
+
+    /// Runs a prompt typed in `app` on the host, and hands over all that came
+    /// on the tab's stream until the host had nothing left to run.
+    fn all_said_of(world: &mut World, app: &mut App, prompt: &str) -> Vec<Envelope> {
+        let typed = QueuedMessage {
+            text: prompt.into(),
+            images: Vec::new(),
+        };
+        assert!(matches!(
+            app.submit_prompt(typed),
+            SubmitOutcome::Started(_)
+        ));
+        push_prompt(&world.handles, app.run_id, prompt);
+        let mut said = Vec::new();
+        loop {
+            let envelope = wait_next(&mut world.handles.agent_rx, LONG_TIMEOUT).expect(NO_TURN_END);
+            if matches!(envelope.event, AgentEvent::QueueDrained) {
+                return said;
+            }
+            said.push(envelope);
+        }
+    }
+
+    /// The images of a reply, the usage on the last call's row and the answer
+    /// a notification quotes are drawn from what the run commits, each run
+    /// under an id of its own. What a run commits after Esc draws nothing.
+    #[test_case(false ; "followed")]
+    #[test_case(true ; "cut_by_esc")]
+    fn only_the_run_the_tab_follows_draws_what_it_commits(is_cut: bool) {
+        let mut calling = call(ECHO_CALL, ECHO_TOOL, json!({}));
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
+        calling
+            .message
+            .content
+            .insert(0, ContentBlock::image(image.clone()));
+        let steps = [answer(FIRST_ANSWER), calling, answer(LAST_ANSWER)];
+        let mut world = World::start(
+            ECHO_PLUGIN,
+            ECHO_SOURCE,
+            steps.into_iter().map(Step::new).collect(),
+        );
+        let mut app = test_app();
+
+        let mut answers = Vec::new();
+        for prompt in [FIRST_PROMPT, SECOND_PROMPT] {
+            for envelope in all_said_of(&mut world, &mut app, prompt) {
+                let call_ended = matches!(envelope.event, AgentEvent::ToolDone(_));
+                app.hear(envelope, |event| {
+                    if let SessionEvent::MessageCommitted(committed) = event
+                        && committed.message.role == Role::Assistant
+                    {
+                        answers.extend(turn_response(&committed.message));
+                    }
+                });
+                if is_cut && call_ended {
+                    cancel_app(&mut app);
+                }
+            }
+        }
+
+        let chat = app.main_chat();
+        let drawn: Vec<_> = (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .flat_map(|row| &row.images)
+            .collect();
+        assert_eq!(drawn, [&image]);
+        assert_eq!(chat.tool_turn_usage(ECHO_CALL).is_none(), is_cut);
+        let quoted: &[&str] = if is_cut {
+            &[FIRST_ANSWER]
+        } else {
+            &[FIRST_ANSWER, LAST_ANSWER]
+        };
+        assert_eq!(answers, quoted);
+    }
+
+    /// Both the tab and its host hear a subagent of a moved call ask. The host
+    /// alone puts it to the user, and the answer goes back through it.
+    #[test]
+    fn a_moved_call_that_asks_prompts_the_user_once() {
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        handles.apply_to_app(&mut app);
+        let (answer_tx, mut answers) = unbounded_channel();
+        let asker = SubagentInfo {
+            answer_tx: Some(answer_tx),
+            ..subagent_info(MOVED_ID, RESEARCH_NAME)
+        };
+        let request = AgentEvent::PermissionRequest {
+            id: ASKING_CALL.into(),
+            tool: ToolKey::native(SLOW_TOOL),
+            scopes: vec![SLOW_TOOL.into()],
+            reason: None,
+        };
+        let run_id = app.run_id;
+        for (event, subagent) in [
+            (tool_start(MOVED_ID, SLOW_TOOL), None),
+            (moved_done(MOVED_ID), None),
+            (request, Some(asker)),
+        ] {
+            let envelope = Envelope {
+                event,
+                subagent,
+                run_id,
+            };
+            handles.stream.sender().send(envelope).unwrap();
+        }
+
+        let mut requested = false;
+        while !requested {
+            let envelope = wait_next(&mut handles.agent_rx, LONG_TIMEOUT).expect(NOT_ASKED);
+            requested = matches!(envelope.event, AgentEvent::PermissionRequest { .. });
+            app.hear(envelope, |_| {});
+        }
+        assert_eq!(app.attention(), None, "{ASKED_BY_THE_TAB}");
+
+        let mut asked = Vec::new();
+        loop {
+            match wait_next(&mut handles.host_rx, LONG_TIMEOUT).expect(NOT_ASKED) {
+                HostUpdate::Ask {
+                    id,
+                    subagent,
+                    permission,
+                } => {
+                    asked.push(subagent.clone());
+                    app.host_permission(id, subagent, *permission);
+                    let actions = app.update(Msg::Key(key(KeyCode::Char(ALLOW_ONCE_KEY))));
+                    let Ok([Action::AnswerAsk { ask, answer }]) = <[Action; 1]>::try_from(actions)
+                    else {
+                        panic!("{NOT_ANSWERED}");
+                    };
+                    handles.queue.answer(ask, answer);
+                }
+                HostUpdate::AskResolved { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(asked, [Some(MOVED_ID.to_owned())]);
+        let answer = wait_next(&mut answers, LONG_TIMEOUT).expect(NOT_ANSWERED);
+        assert_eq!(
+            TaggedAnswer::decode(&answer).map(|tagged| (tagged.request_id, tagged.answer)),
+            Some((ASKING_CALL.to_owned(), PermissionAnswer::AllowOnce))
+        );
+        assert!(answers.is_empty());
     }
 
     /// A loaded session's lost notices are queued before its restored prompt

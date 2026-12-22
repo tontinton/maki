@@ -1354,7 +1354,7 @@ impl LiveTask {
                 Some(reply.into_exec_result())
             }),
             land: {
-                let end = MovedEnd::new(registry.clone(), self.id.clone(), ui.clone());
+                let end = MovedEnd::new(registry.clone(), self.id.clone(), ui);
                 Box::new(move |done| end.land(done))
             },
         });
@@ -1378,7 +1378,7 @@ impl LiveTask {
         claim.land(home.clone());
         // Sessions opened from here on find the home and register themselves.
         for stub in call.take_sessions() {
-            adopt_session(&registry, ui.as_ref(), &home, stub);
+            adopt_session(&registry, &home, stub);
         }
         drop(self.answer.slot.take());
         tracing::info!(

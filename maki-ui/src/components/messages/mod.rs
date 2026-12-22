@@ -1,3 +1,4 @@
+mod call;
 mod render;
 mod scroll;
 mod segment;
@@ -5,6 +6,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+pub use self::call::{CallFacts, CallRow};
 pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;
@@ -46,7 +48,10 @@ use maki_agent::{
     BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use maki_lua::{ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView};
+use maki_lua::{
+    ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView, snapshot_line,
+};
+use maki_protocol::ToolBodyPatch;
 use maki_storage::id::{MakiId, SessionRef};
 
 use ratatui::Frame;
@@ -104,14 +109,17 @@ pub struct MessagesPanel {
     expanded_tools: HashMap<String, SectionFlags>,
     /// Per-tool log of post-completion click rows, replayed on restore.
     lua_clicks: HashMap<String, Vec<usize>>,
-    /// Bufs of rows that stream, kept apart from `watched_bufs` by
-    /// [`Self::sync_buf`] alone.
-    live_bufs: HashMap<String, BufWatch>,
-    /// Bufs of finished tools we keep polling so runtime-side warm
-    /// clicks stay visible. Purely local: every finished-tool click
-    /// carries a restore fallback, so we never track the runtime's
-    /// warm cache.
+    /// Bufs of the calls on screen, so what a warm click writes to a finished
+    /// one shows, whose body nobody streams any more. Purely local: every
+    /// finished-tool click carries a restore fallback, so we never track the
+    /// runtime's warm cache.
     watched_bufs: VecDeque<(String, BufWatch)>,
+    /// Rows whose body [`Self::tool_body`] changed since they were last
+    /// built. A chatty call patches many times a frame, so [`Self::view`]
+    /// builds each once.
+    patched_bodies: HashSet<String>,
+    #[cfg(test)]
+    rebuilds: usize,
     tool_output_lines: ToolOutputLines,
     lua_event_handle: EventHandle,
     restore_event_tx: Option<EventSender>,
@@ -173,8 +181,10 @@ impl MessagesPanel {
             accent: ColorTransition::new(theme::current().mode_build),
             expanded_tools: HashMap::new(),
             lua_clicks: HashMap::new(),
-            live_bufs: HashMap::new(),
             watched_bufs: VecDeque::new(),
+            patched_bodies: HashSet::new(),
+            #[cfg(test)]
+            rebuilds: 0,
             tool_output_lines: ui_config.tool_output_lines,
             lua_event_handle,
             restore_event_tx: None,
@@ -274,8 +284,8 @@ impl MessagesPanel {
         self.cache.clear();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
-        self.live_bufs.clear();
         self.watched_bufs.clear();
+        self.patched_bodies.clear();
         self.rebake_requested.clear();
         self.pending_restores.clear();
         self.highlight_segment = None;
@@ -297,48 +307,166 @@ impl MessagesPanel {
             .push(DisplayMessage::new(DisplayRole::Assistant, text));
     }
 
-    pub fn tool_pending(&mut self, id: String, name: &str) {
+    /// A running row for a call the transcript does not show yet. Hands back
+    /// its index.
+    fn open_row(&mut self, id: String, tool: Arc<str>) -> usize {
         self.flush();
         let role = DisplayRole::Tool(Box::new(ToolRole {
             id,
             status: ToolStatus::InProgress,
-            name: Arc::from(name),
+            name: tool,
         }));
         let mut msg = DisplayMessage::new(role, String::new());
         msg.timestamp = Some(format_timestamp_now(self.clock_format));
-        self.messages.push(msg);
+        self.push(msg)
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
-        if let Some(msg) = self.find_tool_msg_mut(&event.id) {
-            if let DisplayRole::Tool(t) = &mut msg.role {
-                t.name = Arc::clone(&event.tool);
-            }
-            msg.text = event.summary;
-            msg.tool_input = event.input.map(Arc::new);
-            msg.tool_raw_input = event.raw_input.map(Arc::new);
-            msg.tool_output = event.output.map(Arc::new);
-            msg.annotation = event.annotation;
-            msg.render_header = event.render_header;
-            self.rebuild_tool_segment(&event.id);
-            return;
+        let index = self
+            .tool_index(&event.id)
+            .unwrap_or_else(|| self.open_row(event.id.clone(), Arc::clone(&event.tool)));
+        let msg = &mut self.messages[index];
+        if let DisplayRole::Tool(tool) = &mut msg.role {
+            tool.name = event.tool;
         }
-        self.flush();
-        let mut msg = DisplayMessage::new(
-            DisplayRole::Tool(Box::new(ToolRole {
-                id: event.id,
-                status: ToolStatus::InProgress,
-                name: Arc::clone(&event.tool),
-            })),
-            event.summary,
-        );
+        msg.text = event.summary;
         msg.tool_input = event.input.map(Arc::new);
         msg.tool_raw_input = event.raw_input.map(Arc::new);
         msg.tool_output = event.output.map(Arc::new);
         msg.annotation = event.annotation;
         msg.render_header = event.render_header;
-        msg.timestamp = Some(format_timestamp_now(self.clock_format));
-        self.messages.push(msg);
+        self.rebuild_tool_segment(&event.id);
+    }
+
+    /// The call's whole state, replacing what its row showed of the last one.
+    /// A retry can name its calls by the ids of the attempt it replaces, whose
+    /// rows failed, so a pending call opens a row of its own below what the
+    /// retry said before it. A settled row never runs again, and a call first
+    /// heard of by its result gets none.
+    pub fn tool_call(&mut self, call: CallRow) {
+        let CallRow {
+            id,
+            tool,
+            pending,
+            status,
+            summary,
+            header,
+            annotation,
+            raw_input,
+            output,
+            badge,
+        } = call;
+        let known = self
+            .tool_index(&id)
+            .filter(|&index| !pending || self.is_in_progress(index));
+        let index = match known {
+            Some(index) => index,
+            // It ran inside another call, whose row is the one to see.
+            None if status != ToolStatus::InProgress => return,
+            None => self.open_row(id.clone(), Arc::clone(&tool)),
+        };
+        let max_output_lines = self.tool_output_lines.get(&tool);
+        let theme_generation = self.theme_generation;
+        let msg = &mut self.messages[index];
+        let ended = badge.as_ref().and_then(|badge| badge.outcome);
+        let moved = badge.is_some();
+        // The row a call moved out of keeps its receipt. The final result is
+        // the task tab's to show, and a stop that was drawn already stands.
+        if let (Some(shown), Some(outcome)) = (&mut msg.background, ended) {
+            shown.outcome.get_or_insert(outcome);
+            self.rebuild_tool_segment(&id);
+            return;
+        }
+        if let DisplayRole::Tool(row) = &mut msg.role {
+            row.name = tool;
+            if status != ToolStatus::InProgress {
+                row.status = status;
+                msg.movable = false;
+            }
+        }
+        msg.text = summary;
+        msg.annotation = annotation;
+        if header.is_some() {
+            msg.render_header = header;
+            msg.snapshot_theme_gen = theme_generation;
+        }
+        if raw_input.is_some() {
+            msg.tool_raw_input = raw_input;
+        }
+        if msg.background.is_none() {
+            msg.background = badge;
+        }
+        if let Some(mut output) = output {
+            if let Some(shown) = &msg.tool_output {
+                add_images(&mut output, shown.images());
+            }
+            let fell_back = show_output(msg, Arc::new(output), max_output_lines);
+            if fell_back && !moved && self.watching(&id) {
+                // The plugin streamed a body but none ever landed: this is
+                // the raw llm_output glitch users report.
+                warn!(
+                    tool_id = %id,
+                    ?status,
+                    "live buf had no body when the call ended, falling back to llm_output"
+                );
+            }
+        }
+        self.rebuild_tool_segment(&id);
+    }
+
+    /// A change to the body of `tool_id`, a call's or a part's. It extends the
+    /// row's own lines in place, so a long output is never copied per patch.
+    pub fn tool_body(&mut self, tool_id: &str, patch: &ToolBodyPatch) {
+        let theme_generation = self.theme_generation;
+        let Some(msg) = self.find_tool_msg_mut(tool_id) else {
+            return;
+        };
+        match patch {
+            ToolBodyPatch::Append { lines } => {
+                let body = msg.render_snapshot.get_or_insert_default();
+                Arc::make_mut(&mut body.lines).extend(lines.iter().cloned().map(snapshot_line));
+            }
+            ToolBodyPatch::Replace { head, lines } => {
+                msg.render_snapshot = Some(BufferSnapshot {
+                    lines: Arc::new(lines.iter().cloned().map(snapshot_line).collect()),
+                    head: *head as usize,
+                });
+            }
+            ToolBodyPatch::Unknown(_) => return,
+        }
+        truncate_to_header(&mut msg.text);
+        msg.snapshot_theme_gen = theme_generation;
+        // A reply can bring a body of its own, which what the buf held before
+        // must not overwrite.
+        if matches!(patch, ToolBodyPatch::Replace { .. })
+            && let Some((_, watch)) = self.watched_bufs.iter_mut().find(|(id, _)| id == tool_id)
+        {
+            let _ = watch.changed();
+        }
+        if !self.patched_bodies.contains(tool_id) {
+            self.patched_bodies.insert(tool_id.to_owned());
+        }
+    }
+
+    /// Takes the body off the row of `tool_id`, and lets go of the buf that
+    /// would bring it back.
+    pub fn drop_tool_body(&mut self, tool_id: &str) {
+        self.stop_watching(tool_id);
+        let body = self
+            .find_tool_msg_mut(tool_id)
+            .and_then(|msg| msg.render_snapshot.take());
+        if body.is_some() {
+            self.rebuild_tool_segment(tool_id);
+        }
+    }
+
+    /// The images the committed result of `tool_id` names as the call's.
+    pub fn attach_images(&mut self, tool_id: &str, images: &[ImageSource]) {
+        self.update_tool(tool_id, |msg| {
+            if let Some(output) = &mut msg.tool_output {
+                add_images(Arc::make_mut(output), images);
+            }
+        });
     }
 
     pub fn tool_output(&mut self, tool_id: &str, content: &str) {
@@ -369,16 +497,11 @@ impl MessagesPanel {
                 };
             }
             msg.movable = false;
-            if event.backgrounded && msg.background.is_none() {
-                msg.background = Some(BackgroundBadge::moved(&event));
-            }
         }
-        let had_buf = self.sync_buf(&event.id);
         let max_output_lines = self.tool_output_lines.get(&event.tool);
         let Some(msg) = self.find_tool_msg_mut(&event.id) else {
             return;
         };
-        truncate_to_header(&mut msg.text);
         let done_annotation = event
             .annotation
             .as_deref()
@@ -388,44 +511,17 @@ impl MessagesPanel {
             append_annotation(&mut msg.annotation, suffix);
         }
 
-        match event.output.as_ref() {
-            ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text)
-                if msg.render_snapshot.is_none() =>
-            {
-                if had_buf && !event.backgrounded {
-                    // The plugin streamed a body buf but no snapshot ever
-                    // landed: this is the raw llm_output glitch users report.
-                    warn!(
-                        tool_id = %event.id,
-                        tool = %event.tool,
-                        is_error = event.is_error,
-                        "live buf had no snapshot at tool_done; falling back to llm_output"
-                    );
-                }
-                let tr = truncate_output(&text.text, max_output_lines);
-                msg.truncated_lines = tr.skipped;
-                if !tr.kept.is_empty() {
-                    msg.text = format!("{}\n{}", msg.text, tr.kept);
-                }
-            }
-            ToolOutput::GrepResult { entries } if entries.is_empty() => {
-                msg.text = format!("{}\n{NO_FILES_FOUND}", msg.text);
-            }
-            _ => {}
-        }
-        msg.tool_output = Some(event.output);
-        msg.live_output = None;
+        show_output(msg, event.output, max_output_lines);
         self.rebuild_tool_segment(&event.id);
     }
 
-    /// Ends a row that no `ToolDone` will reach.
+    /// Ends a row no result will reach.
     pub fn settle_tool(&mut self, tool_id: &str, status: ToolStatus) {
         self.update_tool(tool_id, |msg| {
             if let DisplayRole::Tool(tool) = &mut msg.role {
                 tool.status = status;
             }
         });
-        self.sync_buf(tool_id);
     }
 
     /// A plugin's own item: it starts running, and its title may track
@@ -508,7 +604,6 @@ impl MessagesPanel {
 
     pub fn set_tool_background(&mut self, tool_id: &str, badge: BackgroundBadge) {
         self.update_tool(tool_id, |msg| msg.background = Some(badge));
-        self.sync_buf(tool_id);
     }
 
     pub fn set_background_outcome(&mut self, tool_id: &str, outcome: BackgroundOutcome) {
@@ -517,9 +612,9 @@ impl MessagesPanel {
                 badge.outcome = Some(outcome);
             }
         });
-        self.sync_buf(tool_id);
     }
 
+    #[cfg(test)]
     pub fn has_background_badge(&self, tool_id: &str) -> bool {
         self.find_tool_msg(tool_id)
             .is_some_and(|m| m.background.is_some())
@@ -544,24 +639,11 @@ impl MessagesPanel {
         }
     }
 
-    /// The buf a running tool streams into, live or still watched.
+    /// The buf the call writes to, while this panel still watches it.
     pub fn live_buf(&self, tool_id: &str) -> Option<Arc<SharedBuf>> {
-        self.live_bufs
-            .get(tool_id)
-            .or_else(|| {
-                self.watched_bufs
-                    .iter()
-                    .find_map(|(id, watch)| (id == tool_id).then_some(watch))
-            })
-            .map(|watch| Arc::clone(watch.buf()))
-    }
-
-    pub fn update_tool_summary(&mut self, tool_id: &str, summary: &str) {
-        self.update_tool(tool_id, |msg| msg.text = summary.to_owned());
-    }
-
-    pub fn annotate_tool(&mut self, tool_id: &str, note: &str) {
-        self.update_tool(tool_id, |msg| append_annotation(&mut msg.annotation, note));
+        self.watched_bufs
+            .iter()
+            .find_map(|(id, watch)| (id == tool_id).then(|| Arc::clone(watch.buf())))
     }
 
     pub fn has_tool(&self, tool_id: &str) -> bool {
@@ -695,9 +777,6 @@ impl MessagesPanel {
             .collect();
 
         for id in &affected_ids {
-            // The stale-run_id filter drops these tools' ToolDone events,
-            // so their bufs settle here.
-            self.sync_buf(id);
             self.rebuild_tool_segment(id);
         }
     }
@@ -745,6 +824,28 @@ impl MessagesPanel {
     #[cfg(test)]
     pub fn message_at(&self, index: usize) -> Option<&DisplayMessage> {
         self.messages.get(index)
+    }
+
+    /// Whether the transcript opens with the row of `tool_id`.
+    pub fn opens_with_tool(&self, tool_id: &str) -> bool {
+        self.messages
+            .first()
+            .is_some_and(|msg| matches!(&msg.role, DisplayRole::Tool(tool) if tool.id == tool_id))
+    }
+
+    /// `images` go to the newest bubble that says `text`, unless it was drawn
+    /// with them.
+    pub fn attach_prompt_images(&mut self, text: &str, images: Vec<ImageSource>) {
+        let bubble = self
+            .messages
+            .iter()
+            .rposition(|msg| msg.role == DisplayRole::User && msg.text == text);
+        if let Some(index) = bubble.filter(|&index| self.messages[index].images.is_empty()) {
+            self.replace(
+                index,
+                DisplayMessage::with_images(DisplayRole::User, text.to_owned(), images),
+            );
+        }
     }
 
     pub fn has_user_message(&self) -> bool {
@@ -1031,12 +1132,12 @@ impl MessagesPanel {
         msg.tool_output.as_deref()?.owned_instructions()
     }
 
-    /// Drains the highlight worker, every live tool buffer and the finished
+    /// Drains the highlight worker, every watched tool buffer and the finished
     /// image decodes. These used to run inside [`Self::view`], which is why a
     /// running tool had to claim it was animating: it was the only way to keep
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
-        let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
+        let mut dirty = self.drain_highlights() | self.poll_watched_bufs() | self.refresh_images();
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1146,6 +1247,7 @@ impl MessagesPanel {
                 assistant.label_style(),
             );
         }
+        self.rebuild_patched_bodies();
         self.rebuild_line_cache();
         if self.in_progress_count() > 0 || self.elapsed_due().is_some() {
             self.update_spinners();
@@ -1373,37 +1475,6 @@ impl MessagesPanel {
         self.watched_bufs.retain(|(id, _)| id != tool_id);
     }
 
-    /// Files {id}'s buf by what its row is now, after flushing its last
-    /// lines: in `live_bufs` while the row [streams](DisplayMessage::streams),
-    /// else last in the capped watched set. Whatever changes whether a row
-    /// streams calls this, so a buf is live exactly while its call writes
-    /// to it: none outlives its call, and no cap evicts one still in use.
-    /// Returns whether {id} had a buf.
-    fn sync_buf(&mut self, id: &str) -> bool {
-        let watch = self.live_bufs.remove(id).or_else(|| {
-            let pos = self
-                .watched_bufs
-                .iter()
-                .position(|(watched, _)| watched == id)?;
-            self.watched_bufs.remove(pos).map(|(_, watch)| watch)
-        });
-        let Some(mut watch) = watch else {
-            return false;
-        };
-        if let Some(snapshot) = watch.changed() {
-            self.store_snapshot(id, snapshot, false, None);
-        }
-        if self.find_tool_msg(id).is_some_and(DisplayMessage::streams) {
-            self.live_bufs.insert(id.to_owned(), watch);
-        } else {
-            self.watched_bufs.push_back((id.to_owned(), watch));
-            if self.watched_bufs.len() > WARM_TOOL_CAP {
-                self.watched_bufs.pop_front();
-            }
-        }
-        true
-    }
-
     fn has_snapshot(&self, tool_id: &str) -> bool {
         self.messages
             .iter()
@@ -1520,10 +1591,21 @@ impl MessagesPanel {
         }
     }
 
-    fn find_tool_msg(&self, tool_id: &str) -> Option<&DisplayMessage> {
+    fn tool_index(&self, tool_id: &str) -> Option<usize> {
         self.messages
             .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
+            .rposition(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
+    }
+
+    fn is_in_progress(&self, index: usize) -> bool {
+        matches!(
+            &self.messages[index].role,
+            DisplayRole::Tool(tool) if tool.status == ToolStatus::InProgress
+        )
+    }
+
+    fn find_tool_msg(&self, tool_id: &str) -> Option<&DisplayMessage> {
+        self.tool_index(tool_id).map(|index| &self.messages[index])
     }
 
     fn find_tool_msg_mut(&mut self, tool_id: &str) -> Option<&mut DisplayMessage> {
@@ -1540,34 +1622,42 @@ impl MessagesPanel {
         }
     }
 
-    /// A buf that comes before its row stays live until the row settles it,
-    /// see [`Self::sync_buf`]. A part's tab registers the same buf again on
-    /// every report.
-    pub fn register_live_buf(&mut self, id: String, body: Arc<SharedBuf>) {
+    /// The buf the call writes to from here on. The cap lets go of the oldest
+    /// one whose call is over, or a call that runs for long would lose its buf
+    /// to the quick ones that came after it.
+    pub fn watch_buf(&mut self, id: String, body: Arc<SharedBuf>) {
         self.stop_watching(&id);
-        self.live_bufs.insert(id.clone(), BufWatch::new(body));
-        if self.find_tool_msg(&id).is_some() {
-            self.sync_buf(&id);
+        self.watched_bufs.push_back((id, BufWatch::new(body)));
+        if self.watched_bufs.len() > WARM_TOOL_CAP {
+            let over = self
+                .watched_bufs
+                .iter()
+                .position(|(id, _)| !self.find_tool_msg(id).is_some_and(DisplayMessage::streams))
+                .unwrap_or_default();
+            self.watched_bufs.remove(over);
         }
     }
 
     /// Snapshots are baked at the last width `view` saw, and a resize
     /// invalidates every segment anyway (see `width_changed` in `view`), so
     /// polling ahead of the frame that reflows them is safe.
-    fn poll_live_bufs(&mut self) -> Dirty {
+    ///
+    /// While a call runs, [`Self::tool_body`] brings what its buf gains.
+    fn poll_watched_bufs(&mut self) -> Dirty {
         let updated: Vec<_> = self
-            .live_bufs
+            .watched_bufs
             .iter_mut()
-            .chain(
-                self.watched_bufs
-                    .iter_mut()
-                    .map(|(id, watch)| (&*id, watch)),
-            )
             .filter_map(|(id, watch)| watch.changed().map(|snapshot| (id.clone(), snapshot)))
             .collect();
-        let dirty = Dirty::from(!updated.is_empty());
+        let mut dirty = Dirty::NO;
         for (tool_id, snapshot) in updated {
-            self.store_snapshot(&tool_id, snapshot, false, None);
+            let is_over = self
+                .find_tool_msg(&tool_id)
+                .is_some_and(|msg| !msg.streams());
+            if is_over {
+                self.store_snapshot(&tool_id, snapshot, false, None);
+                dirty = Dirty::YES;
+            }
         }
         dirty
     }
@@ -1684,7 +1774,16 @@ impl MessagesPanel {
         dirty
     }
 
+    /// A row with no segment yet needs nothing: the line cache builds it from
+    /// the message, whose body is already whole.
+    fn rebuild_patched_bodies(&mut self) {
+        for tool_id in mem::take(&mut self.patched_bodies) {
+            self.rebuild_tool_segment(&tool_id);
+        }
+    }
+
     fn rebuild_tool_segment(&mut self, tool_id: &str) {
+        self.patched_bodies.remove(tool_id);
         let Some(msg) = self
             .messages
             .iter()
@@ -1716,6 +1815,10 @@ impl MessagesPanel {
         let seg = self.cache.get_mut(seg_idx).unwrap();
         seg.update_with_reuse(tl, &self.hl_worker);
         seg.set_images(message_images(msg));
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
 
         if let Some(blocks) = instructions {
             self.upsert_instruction_segment(tool_id, &blocks);
@@ -1868,6 +1971,46 @@ impl MessagesPanel {
         seg.gutter = view.gutter;
         seg.set_lines(view.lines);
         seg.truncation.output = view.collapsed;
+    }
+}
+
+/// Puts `output` on the row. A text output is drawn as it is only where no
+/// body was rendered for it, and whether it was is handed back.
+fn show_output(msg: &mut DisplayMessage, output: Arc<ToolOutput>, max_lines: usize) -> bool {
+    truncate_to_header(&mut msg.text);
+    let falls_back = match output.as_ref() {
+        ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text)
+            if msg.render_snapshot.is_none() =>
+        {
+            let truncated = truncate_output(&text.text, max_lines);
+            msg.truncated_lines = truncated.skipped;
+            if !truncated.kept.is_empty() {
+                msg.text.push('\n');
+                msg.text.push_str(&truncated.kept);
+            }
+            true
+        }
+        ToolOutput::GrepResult { entries } if entries.is_empty() => {
+            msg.text.push('\n');
+            msg.text.push_str(NO_FILES_FOUND);
+            false
+        }
+        _ => false,
+    };
+    msg.tool_output = Some(output);
+    msg.live_output = None;
+    falls_back
+}
+
+/// The images a call returned beside its text. An output that has its own
+/// keeps those, so each is drawn once.
+fn add_images(output: &mut ToolOutput, images: &[ImageSource]) {
+    if !output.images().is_empty() {
+        return;
+    }
+    if let ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text) = output
+    {
+        text.images = images.to_vec();
     }
 }
 

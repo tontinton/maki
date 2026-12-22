@@ -161,7 +161,6 @@ fn event(event: &AgentEvent) -> AgentEvent {
             text: text.clone(),
         },
         AgentEvent::SubagentOpened => AgentEvent::SubagentOpened,
-        AgentEvent::HostOnly(envelope) => AgentEvent::HostOnly(Box::new(envelope.duplicate())),
         AgentEvent::SubagentHistory {
             tool_use_id,
             messages,

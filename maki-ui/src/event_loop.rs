@@ -45,9 +45,10 @@ use maki_lua::{
     PlanRequest, SessionEndReason, SessionRequest, TaskRequest, UiAction, UiReply, WinEvent,
     fetch_provider_usage,
 };
+use maki_protocol::{CompactionStage, RunOutcome, SessionEvent};
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
-use maki_providers::{Message, Model, ModelTier};
+use maki_providers::{Message, Model, ModelTier, Role};
 use maki_server::AttachingHost;
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
@@ -70,8 +71,8 @@ use crate::agent::{
 use crate::app::mode::Mode;
 use crate::app::tasks::TaskWatch;
 use crate::app::{
-    App, Attention, Msg, Notification, QueuedMessage, SubmitOutcome, session_has_content,
-    turn_response,
+    App, Attention, Msg, Notification, QueuedMessage, SubmitOutcome, normalize_preview,
+    session_has_content, turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::color_compat;
@@ -187,31 +188,44 @@ impl RunNotificationState {
         *self = Self::default();
     }
 
+    /// `event` is of the run the tab follows.
+    fn follow(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::Steered { item: Some(_), .. } => self.on_queue_item_consumed(),
+            SessionEvent::MessageCommitted(committed)
+                if committed.message.role == Role::Assistant =>
+            {
+                self.response_candidate = turn_response(&committed.message);
+            }
+            // The summary is a reply no message commits.
+            SessionEvent::Compaction {
+                stage: CompactionStage::Done { summary, .. },
+            } => self.response_candidate = normalize_preview(summary),
+            SessionEvent::RunEnded { outcome, .. } => {
+                self.on_run_ended(matches!(outcome, RunOutcome::Error(_)));
+            }
+            // A failure no run was open to carry.
+            SessionEvent::SessionEnded {
+                failure: Some(_), ..
+            } => self.on_run_ended(true),
+            _ => {}
+        }
+    }
+
     fn on_queue_item_consumed(&mut self) {
         self.response_candidate = None;
         self.pending_completion = None;
         self.outcome = None;
     }
 
-    fn on_turn_complete(&mut self, message: &Message) {
-        self.response_candidate = turn_response(message);
-    }
-
-    fn on_done(&mut self, event: &AgentEvent) {
-        let notification = match event {
-            AgentEvent::Done { .. } => {
-                self.outcome = Some(ProgramState::Done);
-                Notification::TurnComplete {
-                    response: self.response_candidate.take(),
-                }
-            }
-            AgentEvent::Error { .. } => {
-                self.outcome = Some(ProgramState::Error);
-                self.response_candidate = None;
-                Notification::error_completion()
-            }
-            _ => return,
+    fn on_run_ended(&mut self, failed: bool) {
+        let response = self.response_candidate.take();
+        let (outcome, notification) = if failed {
+            (ProgramState::Error, Notification::error_completion())
+        } else {
+            (ProgramState::Done, Notification::TurnComplete { response })
         };
+        self.outcome = Some(outcome);
         self.pending_completion = Some(PendingCompletion::WaitingForQueueDrain(notification));
     }
 
@@ -228,7 +242,7 @@ impl RunNotificationState {
         self.pending_completion = None;
     }
 
-    /// True between `Done`/`Error` and the run's `QueueDrained`. An exit must
+    /// True between a run's end and its `QueueDrained`. An exit must
     /// not fire in that window: a queued follow-up may still start a new run.
     fn waiting_for_drain(&self) -> bool {
         matches!(
@@ -1094,7 +1108,7 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::PluginWindow | Wake::Decor => {}
-            Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
+            Wake::Agent(i, envelope) => self.handle_agent(i, *envelope),
             Wake::Host(i, update) => self.handle_host(i, update),
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             Wake::Warn(warning) => self.focused_app().flash(warning),
@@ -1163,30 +1177,17 @@ impl<'t> EventLoop<'t> {
         dirty
     }
 
-    fn handle_agent(&mut self, idx: usize, envelope: Box<maki_agent::Envelope>) {
+    fn handle_agent(&mut self, idx: usize, envelope: Envelope) {
         let rt = &mut self.sessions[idx];
-        let current = is_current_top_level(rt.app.run_id, &envelope);
-        match &envelope.event {
-            AgentEvent::QueueDrained => {
-                if current {
-                    rt.notifications.on_drain();
-                    rt.app.on_queue_drained();
-                }
-                return;
+        if matches!(envelope.event, AgentEvent::QueueDrained) {
+            if is_current_top_level(rt.app.run_id, &envelope) {
+                rt.notifications.on_drain();
+                rt.app.on_queue_drained();
             }
-            AgentEvent::QueueItemConsumed { .. } if current => {
-                rt.notifications.on_queue_item_consumed();
-                if rt.app.exits_on_done() {
-                    rt.app.clear_exit_request();
-                }
-            }
-            AgentEvent::TurnComplete(turn) if current => {
-                rt.notifications.on_turn_complete(&turn.message);
-            }
-            event if current => rt.notifications.on_done(event),
-            _ => {}
+            return;
         }
-        self.sessions[idx].app.update(Msg::Agent(envelope));
+        rt.app
+            .hear(envelope, |event| rt.notifications.follow(event));
     }
 
     fn handle_host(&mut self, idx: usize, update: HostUpdate) {
@@ -1379,30 +1380,8 @@ impl<'t> EventLoop<'t> {
                     }
                 }
             }
-            UiAction::PluginTaskEvent {
-                session,
-                plugin,
-                envelope,
-            } => {
-                // A straggler after `/new` finds no tab and is dropped.
-                if let Some(idx) = self.sessions.iter().position(|rt| rt.id() == session) {
-                    self.sessions[idx].app.deliver(*envelope, Some(plugin));
-                }
-            }
-            UiAction::PluginTaskOpened {
-                session,
-                plugin,
-                info,
-            } => {
-                if let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) {
-                    rt.app.open_plugin_task(&info, plugin);
-                }
-            }
-            UiAction::PluginTaskEnded { session, id, end } => {
-                if let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) {
-                    rt.app.end_task(&id, end.into());
-                }
-            }
+            // The end of the call comes on the session's stream.
+            UiAction::PluginTaskEvent { .. } => {}
         }
     }
 
@@ -2739,39 +2718,43 @@ fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
 mod tests {
     use super::*;
     use crate::app::tests::{
-        MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_turn,
-        open_question_float, streaming_app, test_app, test_permissions,
+        MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_moved_call,
+        end_turn, open_question_float, streaming_app, test_app, test_permissions,
     };
     use maki_config::{Effect, ToolKey};
 
-    use crate::components::BackgroundOutcome;
-    use maki_agent::DoneReason;
+    use maki_agent::TaskEnd;
     use maki_lua::test_support::call_reply;
-    use maki_providers::TokenUsage;
+    use maki_protocol::{
+        CommittedMessage, DoneReason, EndReason, Failure, FailureKind, MessageId, RunId,
+        SessionTotals,
+    };
     use test_case::test_case;
     use tokio::sync::oneshot;
 
+    const RUN: &str = "run-1";
+    const MESSAGE: &str = "message-1";
+    const SUMMARY: &str = "The build is green, the docs are left.";
     const OBSERVATION: &str = "failed";
     const ASKED_TOOL: &str = "bash";
     const OTHER_TOOL: &str = "write";
     const USER_TEXT: &str = "hello";
     const SHELL_RESULT: &str = "command finished";
 
-    fn done_event() -> AgentEvent {
-        AgentEvent::Done {
-            usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
-            context_size: 0,
-            context_window: 0,
-            num_turns: 1,
-            reason: DoneReason::EndTurn,
+    fn run_ended() -> SessionEvent {
+        SessionEvent::RunEnded {
+            run: RunId(RUN.into()),
+            outcome: RunOutcome::Done {
+                reason: DoneReason::EndTurn,
+                num_turns: 1,
+            },
+            spent: SessionTotals::default(),
         }
     }
 
     fn due_completion() -> RunNotificationState {
         let mut state = RunNotificationState::default();
-        state.on_done(&done_event());
+        state.follow(&run_ended());
         state.on_drain();
         state
     }
@@ -2834,6 +2817,88 @@ mod tests {
         assert_eq!(state.outcome, None);
     }
 
+    fn reply(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            ..Message::user(text.into())
+        }
+    }
+
+    /// The notification quotes the reply the turn ended with, unless that one
+    /// said nothing.
+    #[test_case(reply(SHELL_RESULT), Some(SHELL_RESULT) ; "a_reply")]
+    #[test_case(Message::empty_marker(), None ; "an_empty_reply")]
+    fn the_last_reply_is_what_a_completion_says(last: Message, quoted: Option<&str>) {
+        let mut state = RunNotificationState::default();
+        for message in [reply(OBSERVATION), last] {
+            state.follow(&SessionEvent::MessageCommitted(CommittedMessage {
+                id: MessageId(MESSAGE.into()),
+                message,
+            }));
+        }
+        state.follow(&run_ended());
+        state.on_drain();
+
+        assert_eq!(
+            state.reconcile(&SessionStatus::Idle),
+            Some(Notification::TurnComplete {
+                response: quoted.map(str::to_owned)
+            })
+        );
+    }
+
+    /// No message commits the summary, and it is all a `/compact` has to say.
+    #[test]
+    fn the_summary_is_what_a_compaction_says() {
+        let mut state = RunNotificationState::default();
+        state.follow(&SessionEvent::Compaction {
+            stage: CompactionStage::Done {
+                context_size_before: 0,
+                context_size_after: 0,
+                context_window: 0,
+                summary: SUMMARY.into(),
+                duration_ms: 0,
+                plugin: None,
+            },
+        });
+        state.follow(&run_ended());
+        state.on_drain();
+
+        assert_eq!(
+            state.reconcile(&SessionStatus::Idle),
+            Some(Notification::TurnComplete {
+                response: Some(SUMMARY.into())
+            })
+        );
+    }
+
+    fn failure() -> Failure {
+        Failure {
+            kind: FailureKind::Other,
+            message: OBSERVATION.into(),
+        }
+    }
+
+    /// A failure no run was open to carry ends the session, and the user hears
+    /// of it like of a failed run.
+    #[test_case(SessionEvent::RunEnded { run: RunId(RUN.into()), outcome: RunOutcome::Error(failure()), spent: SessionTotals::default() } ; "in_a_run")]
+    #[test_case(SessionEvent::SessionEnded { reason: EndReason::Failed, failure: Some(failure()), totals: SessionTotals::default() } ; "outside_any_run")]
+    fn a_failure_is_what_a_completion_says(failed: SessionEvent) {
+        let mut state = RunNotificationState {
+            response_candidate: Some(SUMMARY.into()),
+            ..RunNotificationState::default()
+        };
+        state.follow(&failed);
+        assert_eq!(state.outcome, Some(ProgramState::Error));
+        assert!(state.waiting_for_drain());
+        state.on_drain();
+
+        assert_eq!(
+            state.reconcile(&SessionStatus::Idle),
+            Some(Notification::error_completion())
+        );
+    }
+
     #[test]
     fn completion_waits_for_queue_drain() {
         let mut state = RunNotificationState {
@@ -2841,7 +2906,7 @@ mod tests {
             ..RunNotificationState::default()
         };
 
-        state.on_done(&done_event());
+        state.follow(&run_ended());
         assert!(state.waiting_for_drain());
         assert_eq!(state.reconcile(&SessionStatus::Idle), None);
 
@@ -2973,7 +3038,7 @@ mod tests {
         end_turn(&mut app);
         assert_eq!(SessionStatus::of(&app), SessionStatus::Working);
 
-        app.end_task(MOVED_ID, BackgroundOutcome::Done);
+        end_moved_call(&mut app, MOVED_ID, TaskEnd::Finished, Some(SHELL_RESULT));
         assert_eq!(SessionStatus::of(&app), SessionStatus::Idle);
     }
 

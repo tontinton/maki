@@ -319,6 +319,9 @@ impl App {
     /// so no dedup needed.
     pub(super) fn on_queue_item_consumed(&mut self, text: String, images: Vec<ImageSource>) {
         self.plan_answers.yield_to_run();
+        if self.exits_on_done() {
+            self.clear_exit_request();
+        }
         self.status = Status::Streaming;
         self.main_chat().show_user_message(text, images);
     }

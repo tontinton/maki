@@ -23,8 +23,8 @@ use maki_agent::tools::{
     ToolSource, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, ModelSlot, SessionMailbox,
-    ToolOutput, TurnCompleteEvent,
+    AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, Envelope, EventSender, ModelSlot,
+    SessionMailbox, ToolOutput, TurnCompleteEvent,
 };
 use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
@@ -8563,71 +8563,51 @@ impl Provider for TurnThenPark {
     }
 }
 
-/// What this chat session's task tabs were sent since the last drain. The
-/// notice that opens a tab carries no event, so it is skipped.
-fn task_events(
-    ui: &mut UnboundedReceiver<maki_lua::UiAction>,
-    session: MakiId,
-) -> impl Iterator<Item = AgentEvent> {
-    iter::from_fn(|| ui.try_recv().ok()).filter_map(move |action| match action {
-        maki_lua::UiAction::PluginTaskEvent {
-            session: owner,
-            envelope,
-            ..
-        } if owner == session => Some(envelope.event),
-        maki_lua::UiAction::PluginTaskOpened { session: owner, .. } if owner == session => None,
-        _ => panic!("only this chat session's task events go to the UI here"),
-    })
+/// A live chat session and the stream its host reads, where the sessions
+/// plugins open on it report.
+fn hosted_chat() -> (
+    MakiId,
+    SessionMailbox,
+    Arc<AgentSeed>,
+    UnboundedReceiver<Envelope>,
+) {
+    let session = MakiId::generate();
+    let mailbox = SessionMailbox::register(session);
+    let (tx, events) = unbounded_channel();
+    let mut seed = stub_seed(session);
+    seed.events = EventSender::new(tx, 0);
+    let seed = mailbox.publish_seed(seed);
+    (session, mailbox, seed, events)
 }
 
-/// The paid turns the tab was told about, in order.
-fn billed_turns(
-    ui: &mut UnboundedReceiver<maki_lua::UiAction>,
-    session: MakiId,
-) -> Vec<TurnCompleteEvent> {
-    task_events(ui, session)
-        .filter_map(|event| match event {
+/// The paid turns the chat's stream was told about since the last look.
+fn billed_turns(events: &mut UnboundedReceiver<Envelope>) -> Vec<TurnCompleteEvent> {
+    iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|envelope| match envelope.event {
             AgentEvent::TurnComplete(turn) => Some(*turn),
             _ => None,
         })
         .collect()
 }
 
-/// Waits for the relay to hand the tab a paid turn. The relay is its own task,
-/// so the provider being asked for the next turn says nothing about whether
-/// the tab heard of the last one yet.
-fn await_billed_turn(
-    ui: &mut UnboundedReceiver<maki_lua::UiAction>,
-    session: MakiId,
-) -> TurnCompleteEvent {
+/// Waits for the relay to hand on a paid turn. The relay is its own task, so
+/// the provider being asked for the next turn says nothing about whether
+/// anyone heard of the last one yet.
+fn await_billed_turn(events: &mut UnboundedReceiver<Envelope>) -> TurnCompleteEvent {
     let deadline = Instant::now() + CANCEL_TEST_TIMEOUT;
     loop {
-        let action = wait_next(ui, deadline.saturating_duration_since(Instant::now()))
-            .expect("the paid turn must reach the tab while the prompt still runs");
-        match action {
-            maki_lua::UiAction::PluginTaskEvent {
-                session: owner,
-                envelope,
-                ..
-            } if owner == session => {
-                if let AgentEvent::TurnComplete(turn) = envelope.event {
-                    return *turn;
-                }
-            }
-            maki_lua::UiAction::PluginTaskOpened { session: owner, .. } if owner == session => {}
-            _ => panic!("only this chat session's task events go to the UI here"),
+        let envelope = wait_next(events, deadline.saturating_duration_since(Instant::now()))
+            .expect("the paid turn must reach the chat while the prompt still runs");
+        if let AgentEvent::TurnComplete(turn) = envelope.event {
+            return *turn;
         }
     }
 }
 
-/// The transcript the tab was last handed for task `id`.
-fn handed_over_history(
-    ui: &mut UnboundedReceiver<maki_lua::UiAction>,
-    session: MakiId,
-    id: &str,
-) -> Option<Vec<Message>> {
-    task_events(ui, session)
-        .filter_map(|event| match event {
+/// The transcript the chat was last handed for task `id`.
+fn handed_over_history(events: &mut UnboundedReceiver<Envelope>, id: &str) -> Option<Vec<Message>> {
+    iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|envelope| match envelope.event {
             AgentEvent::SubagentHistory {
                 tool_use_id,
                 messages,
@@ -8640,18 +8620,15 @@ fn handed_over_history(
 /// One task opens the session and stays alive, another prompts it and gets
 /// cancelled. The cancel drops the prompt future mid-run, so nothing after its
 /// `await` runs, yet the entry must still go back to idle. The paid turn has to
-/// reach the tab before the cancel, because on quit the UI stops listening
+/// reach the chat before the cancel, because on quit the UI stops listening
 /// before anything gets cancelled. Sending it again on the cancel would count
 /// it twice.
 #[test]
 fn cancelled_background_prompt_goes_idle_and_bills_its_paid_turn() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let session = MakiId::generate();
-    let mailbox = SessionMailbox::register(session);
-    let seed = mailbox.publish_seed(stub_seed(session));
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let (session, _mailbox, seed, mut events) = hosted_chat();
     let parked = TurnThenPark::install(&seed);
-    let mut ui = host.take_ui_action_rx().unwrap();
     host.load_source(
         BACKGROUND_PLUGIN,
         &background_monitor_src(&session.to_string()),
@@ -8666,9 +8643,9 @@ fn cancelled_background_prompt_goes_idle_and_bills_its_paid_turn() {
     parked
         .recv_timeout(CANCEL_TEST_TIMEOUT)
         .expect("the prompt must reach its second turn");
-    let turn = await_billed_turn(&mut ui, session);
+    let turn = await_billed_turn(&mut events);
     assert!(
-        billed_turns(&mut ui, session).is_empty(),
+        billed_turns(&mut events).is_empty(),
         "one paid turn must reach the tab once"
     );
     assert_eq!(turn.usage.input, PAID_TURN_INPUT);
@@ -8691,7 +8668,7 @@ fn cancelled_background_prompt_goes_idle_and_bills_its_paid_turn() {
         listed_cost
     );
     assert!(
-        billed_turns(&mut ui, session).is_empty(),
+        billed_turns(&mut events).is_empty(),
         "the cancel must not bill the turn again"
     );
 }
@@ -8704,12 +8681,9 @@ fn cancelled_background_prompt_goes_idle_and_bills_its_paid_turn() {
 #[test]
 fn stopping_a_plugin_task_from_the_tab_ends_its_prompt_as_stopped_by_user() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let session = MakiId::generate();
-    let mailbox = SessionMailbox::register(session);
-    let seed = mailbox.publish_seed(stub_seed(session));
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let (session, _mailbox, seed, mut events) = hosted_chat();
     let parked = TurnThenPark::install(&seed);
-    let mut ui = host.take_ui_action_rx().unwrap();
     host.load_source(
         BACKGROUND_PLUGIN,
         &background_monitor_src(&session.to_string()),
@@ -8731,7 +8705,7 @@ fn stopping_a_plugin_task_from_the_tab_ends_its_prompt_as_stopped_by_user() {
         .recv_timeout(CANCEL_TEST_TIMEOUT)
         .expect("the stopped prompt must settle");
     assert_eq!(ended, Ok(STOPPED_BY_USER_ERR.to_owned()));
-    let history = handed_over_history(&mut ui, session, &id)
+    let history = handed_over_history(&mut events, &id)
         .expect("the stopped prompt must hand its transcript to the tab");
     assert!(
         history.iter().any(|m| matches!(m.role, Role::Assistant)),
@@ -8749,11 +8723,8 @@ fn stopping_a_plugin_task_from_the_tab_ends_its_prompt_as_stopped_by_user() {
 #[test]
 fn opening_a_background_session_shows_its_task_before_any_prompt() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let session = MakiId::generate();
-    let mailbox = SessionMailbox::register(session);
-    let _seed = mailbox.publish_seed(stub_seed(session));
-    let mut ui = host.take_ui_action_rx().unwrap();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let (session, _mailbox, _seed, mut events) = hosted_chat();
     host.load_source(
         BACKGROUND_PLUGIN,
         &background_monitor_src(&session.to_string()),
@@ -8764,19 +8735,18 @@ fn opening_a_background_session_shows_its_task_before_any_prompt() {
         "nil"
     );
     let id = exec_tool(&reg, "background_id", json!({})).unwrap();
-    let opened: Vec<_> = iter::from_fn(|| ui.try_recv().ok()).collect();
+    let opened: Vec<_> = iter::from_fn(|| events.try_recv().ok()).collect();
     let [
-        maki_lua::UiAction::PluginTaskOpened {
-            session: owner,
-            plugin,
-            info,
+        Envelope {
+            event: AgentEvent::SubagentOpened,
+            subagent: Some(info),
+            ..
         },
     ] = opened.as_slice()
     else {
-        panic!("opening must announce exactly one task");
+        panic!("opening must announce exactly one task: {opened:?}");
     };
-    assert_eq!(*owner, session);
-    assert_eq!(&**plugin, BACKGROUND_PLUGIN);
+    assert_eq!(info.plugin.as_deref(), Some(BACKGROUND_PLUGIN));
     assert_eq!(info.parent_tool_use_id, id);
     assert_eq!(info.prompt, None);
 }
@@ -8787,12 +8757,9 @@ fn opening_a_background_session_shows_its_task_before_any_prompt() {
 #[test]
 fn a_retired_background_session_refuses_later_prompts() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let session = MakiId::generate();
-    let mailbox = SessionMailbox::register(session);
-    let seed = mailbox.publish_seed(stub_seed(session));
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let (session, _mailbox, seed, mut events) = hosted_chat();
     let parked = TurnThenPark::install(&seed);
-    let mut ui = host.take_ui_action_rx().unwrap();
     host.load_source(
         BACKGROUND_PLUGIN,
         &background_monitor_src(&session.to_string()),
@@ -8808,7 +8775,13 @@ fn a_retired_background_session_refuses_later_prompts() {
         .expect("a retired session must reject its next prompt");
     assert_eq!(reply, Ok(CANCELLED_MSG.to_owned()));
     assert!(parked.try_recv().is_err());
-    assert_eq!(task_events(&mut ui, session).count(), 0);
+    let heard: Vec<AgentEvent> = iter::from_fn(|| events.try_recv().ok())
+        .map(|envelope| envelope.event)
+        .collect();
+    assert!(
+        matches!(heard.as_slice(), [AgentEvent::SubagentOpened]),
+        "{heard:?}"
+    );
     assert_eq!(exec_tool(&reg, "list_background", json!({})).unwrap(), "");
 }
 

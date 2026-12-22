@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::SessionExport;
-use maki_agent::{Envelope, SubagentInfo, TaskEnd, Transcript};
+use maki_agent::{Envelope, Transcript};
 use maki_protocol::Viewport;
 use maki_storage::id::MakiId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
@@ -887,27 +887,13 @@ pub enum UiAction {
         caller: PluginReach,
         reply_tx: CallReply<Result<(), String>>,
     },
-    /// An event from a subagent session a plugin opened on a chat session,
-    /// which shows it as a task. A tab keeps its channels across `/new`, so
-    /// the chat session id is the only way to tell if the tab still shows the
-    /// session that owns it.
+    /// The final reply of a moved call. No frontend reads it, since the host
+    /// tells the end on the session's stream (`AgentEvent::MovedCallEnded`).
+    /// It stays until the test suites that wait on it read that instead.
     PluginTaskEvent {
         session: MakiId,
         plugin: Arc<str>,
         envelope: Box<Envelope>,
-    },
-    PluginTaskOpened {
-        session: MakiId,
-        plugin: Arc<str>,
-        info: Box<SubagentInfo>,
-    },
-    /// How moved call `id` ended, when its final reply cannot say. A stopped
-    /// call's reply often reads as a failure, since its process was killed,
-    /// so `Cancelled` comes first. A `Lost` call never replies at all.
-    PluginTaskEnded {
-        session: MakiId,
-        id: String,
-        end: TaskEnd,
     },
     /// A plugin-owned transcript item for one chat session: `running` creates
     /// or re-titles it, `done` / `failed` closes it. The `id` is already

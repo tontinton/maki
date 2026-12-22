@@ -3,16 +3,16 @@
 
 mod common;
 
-use maki_lua::test_support::wait_next;
 use std::iter;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use common::{Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_event, request_move};
+use common::{Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_done, request_move};
 use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::tools::test_support::stub_ctx;
-use maki_agent::{AgentEvent, AgentMode, CancelMap, Envelope, ToolDoneEvent};
+use maki_agent::{AgentEvent, AgentMode, CancelMap, Envelope, SubagentInfo, ToolDoneEvent};
+use maki_lua::test_support::wait_next;
 use maki_lua::{MoveOutcome, PluginHost, UiAction};
 use maki_storage::id::MakiId;
 use serde_json::json;
@@ -105,19 +105,9 @@ impl Host {
         out
     }
 
-    /// What the task tabs heard up to the moved call's final reply, and
-    /// that reply.
-    fn until_task_done(&mut self) -> (Vec<AgentEvent>, ToolDoneEvent) {
-        let mut relayed = Vec::new();
-        loop {
-            let envelope = next_task_event(&mut self.ui);
-            match (envelope.event, envelope.subagent) {
-                (AgentEvent::ToolDone(done), None) if done.id == CALL_ID => {
-                    return (relayed, *done);
-                }
-                (event, _) => relayed.push(event),
-            }
-        }
+    /// The moved call's final reply.
+    fn task_done(&mut self) -> ToolDoneEvent {
+        next_task_done(&mut self.ui)
     }
 }
 
@@ -149,10 +139,20 @@ impl Running {
     }
 }
 
+/// Waits for the next word of a subagent. Its relay is a task of its own, so
+/// what the subagent did already says nothing of what the stream holds.
+fn next_from_subagent(events: &mut UnboundedReceiver<Envelope>) -> (SubagentInfo, AgentEvent) {
+    loop {
+        let envelope = wait_next(events, WAIT).expect("the subagent must speak on the stream");
+        if let Some(info) = envelope.subagent {
+            return (info, envelope.event);
+        }
+    }
+}
+
 /// The run that started the call ends after the move: its token fires and
 /// its `subagent_cancels` drain. The subagent finishes its turn anyway, and
-/// that turn reaches the chat's tab instead of the parent run, which would
-/// drop it as stale.
+/// that turn still reaches the stream of the chat under the subagent's stamp.
 #[test]
 fn a_moved_subagent_outlives_its_run_and_reports_to_the_chat() {
     let mut host = Host::new();
@@ -173,21 +173,15 @@ fn a_moved_subagent_outlives_its_run_and_reports_to_the_chat() {
     cancels.cancel_all();
     parked.release.send(()).unwrap();
 
-    let (relayed, done) = host.until_task_done();
-    assert_eq!(done_text(&done), (ANSWER.to_owned(), false));
-    let turn = relayed
-        .iter()
-        .position(|e| matches!(e, AgentEvent::TurnComplete(_)));
-    let run_done = relayed
-        .iter()
-        .position(|e| matches!(e, AgentEvent::Done { .. }));
+    assert_eq!(done_text(&host.task_done()), (ANSWER.to_owned(), false));
+    let relayed: Vec<AgentEvent> = iter::from_fn(|| Some(next_from_subagent(&mut events).1))
+        .take_while(|event| !matches!(event, AgentEvent::Done { .. }))
+        .collect();
     assert!(
-        matches!((turn, run_done), (Some(turn), Some(run_done)) if turn < run_done),
-        "{turn:?} {run_done:?}"
-    );
-    assert!(
-        !iter::from_fn(|| events.try_recv().ok())
-            .any(|envelope| matches!(envelope.event, AgentEvent::TurnComplete(_)))
+        relayed
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TurnComplete(_))),
+        "the run must bill its turn before it ends: {relayed:?}"
     );
     assert_eq!(chat.mailbox.drain().len(), 1);
 }
@@ -206,34 +200,28 @@ fn an_unmoved_subagent_ends_with_its_run() {
     assert!(chat.mailbox.drain().is_empty());
 }
 
-/// A subagent nested in a moved call already has a chat under the call's row.
-/// The move hands that chat to the task tabs at once: one quiet until the
-/// turn ends would otherwise be taken for dead.
+/// A subagent nested in a call names that call from its first word, which is
+/// how a client knows to keep it once the call moves, however quiet it is.
 #[test]
-fn a_move_opens_the_tab_of_a_nested_subagent_mid_turn() {
+fn a_nested_subagent_names_the_call_it_goes_with() {
     let mut host = Host::new();
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let running = Running::start(&host, chat.id, OUTER, &parked);
     parked.wait_started();
     assert_eq!(host.request(), MoveOutcome::Moved);
-    assert!(running.call.join().expect("call thread").backgrounded);
+    let Running {
+        mut events, call, ..
+    } = running;
+    assert!(call.join().expect("call thread").backgrounded);
 
-    let id = host.opened();
-    let opened = loop {
-        if let UiAction::PluginTaskOpened {
-            session,
-            plugin,
-            info,
-        } = wait_next(&mut host.ui, WAIT).expect("tab opened at the move")
-        {
-            break (session, plugin.to_string(), info.parent_tool_use_id);
-        }
-    };
-    assert_eq!(opened, (chat.id, PLUGIN.to_owned(), id));
+    let (info, _) = next_from_subagent(&mut events);
+    assert_eq!(info.parent_tool_use_id, host.opened());
+    assert_eq!(info.parent_call.as_deref(), Some(CALL_ID));
+    assert_eq!(info.plugin.as_deref(), Some(PLUGIN));
 
     parked.release.send(()).unwrap();
-    host.until_task_done();
+    host.task_done();
 }
 
 /// Esc in the adopted tab stops the subagent by its own id while its turn
@@ -257,7 +245,7 @@ fn stopping_an_adopted_subagent_by_its_id_stops_it(tool: &str, reply: Option<&st
     }
     host.host.event_handle().cancel_plugin_session(&id);
 
-    let (_, done) = host.until_task_done();
+    let done = host.task_done();
     if let Some(reply) = reply {
         assert_eq!(done.output.as_text(), reply);
     }

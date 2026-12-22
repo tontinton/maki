@@ -37,9 +37,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::AgentInput;
 use maki_agent::permissions::PermissionAnswer;
-use maki_agent::{BufferSnapshot, TaskEnd, ToolDoneEvent, ToolInput, ToolOutput};
+use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
-use maki_protocol::{AskId, Cursor};
+use maki_protocol::{AskId, Cursor, TaskEnd as WireTaskEnd, ToolStatus as WireToolStatus};
 use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellWidth};
@@ -453,19 +453,6 @@ pub struct BackgroundBadge {
     pub outcome: Option<BackgroundOutcome>,
 }
 
-impl BackgroundBadge {
-    /// The badge {receipt} puts on its row. It counts from the call's start,
-    /// as the call's own marks do, not from the move.
-    pub fn moved(receipt: &ToolDoneEvent) -> Self {
-        let now = Instant::now();
-        Self {
-            id: receipt.id.clone(),
-            started_at: Some(now.checked_sub(receipt.ran_for()).unwrap_or(now)),
-            outcome: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundOutcome {
     Done,
@@ -473,6 +460,29 @@ pub enum BackgroundOutcome {
     Cancelled,
     /// The task died with the maki that ran it and never reported back.
     Lost,
+}
+
+impl BackgroundOutcome {
+    /// `None` for an end this build cannot name, whose line then stays plain.
+    pub fn told(end: &WireTaskEnd) -> Option<Self> {
+        Some(match end {
+            WireTaskEnd::Finished => Self::Done,
+            WireTaskEnd::Failed => Self::Error,
+            WireTaskEnd::Cancelled => Self::Cancelled,
+            WireTaskEnd::Lost => Self::Lost,
+            WireTaskEnd::Unknown(_) => return None,
+        })
+    }
+
+    /// The status of a moved call that ended. A lost one reads as failed,
+    /// since only its observation says more.
+    pub fn of_ended_call(status: &WireToolStatus) -> Self {
+        match status {
+            WireToolStatus::Error => Self::Error,
+            WireToolStatus::Cancelled => Self::Cancelled,
+            _ => Self::Done,
+        }
+    }
 }
 
 impl From<TaskEnd> for BackgroundOutcome {

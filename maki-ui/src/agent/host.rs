@@ -1,9 +1,9 @@
 //! The tab's end of its session on the host. The host queues, batches,
 //! steers, dispatches and cancels the tab's runs, see [`TabQueue`], and
 //! this follows what it says of the queue and the runs, the session's
-//! settings, its asks and the side questions it answers. Until the tab
-//! renders the rest from `SessionEvent`s it still renders the runtime's own
-//! events, which come on the tab's stream, and the host folds a copy of each.
+//! settings, its asks and the side questions it answers. Until the tab reads
+//! the rest from the host too, it projects the runtime's own events, which
+//! come on the tab's stream, and the host folds a copy of each.
 //!
 //! [`TabQueue`]: super::shared_queue::TabQueue
 
@@ -140,20 +140,11 @@ impl TabStream {
     /// checkpoint it prompts reads an older measure. The session's copy
     /// follows the tab's, so whatever the host says of a run comes after the
     /// run's own last word. A session's own last word goes to the session
-    /// alone, and ends its events. So does what the tab draws from the
-    /// `UiAction`s of its background tasks, or it would draw it twice.
+    /// alone, and ends its events.
     fn pass_on(&self, envelope: Envelope, tab: &UnboundedSender<Envelope>) {
         let run_id = envelope.run_id;
         if envelope.closes_stream() {
             self.unroute(run_id);
-            return;
-        }
-        if matches!(envelope.event, AgentEvent::MovedCallEnded { .. }) {
-            self.tell_session(run_id, envelope);
-            return;
-        }
-        if let AgentEvent::HostOnly(told) = envelope.event {
-            self.tell_session(run_id, *told);
             return;
         }
         let copy = route_of(&self.routes(), run_id).map(|route| {
@@ -163,15 +154,6 @@ impl TabStream {
         let _ = tab.send(envelope);
         if let Some((feed, copy)) = copy {
             let _ = feed.send_envelope(copy);
-        }
-    }
-
-    /// Hands {envelope} to the session of run `run_id`, unless that session
-    /// ended: then its host already ended whatever it had in the background.
-    fn tell_session(&self, run_id: u64, envelope: Envelope) {
-        let routes = self.routes();
-        if let Some(route) = route_of(&routes, run_id) {
-            let _ = route.feed.sender(run_id).send_envelope(envelope);
         }
     }
 }
@@ -638,8 +620,9 @@ mod tests {
     const CLOSE_OVERTOOK: &str = "a session's events ended ahead of a copy tapped before its close";
     const CLOSE_LEAKED: &str = "a session's last word reached the tab or a later session";
     const CALL: &str = "toolu_moved";
-    const NOT_TOLD: &str = "the session whose run started the work hears of it, and no other";
-    const DRAWN_TWICE: &str = "the tab already draws it from a `UiAction`";
+    const NOT_TOLD: &str =
+        "the tab and the session whose run started the work hear of it, and no other";
+    const TOLD_TWICE: &str = "the tab hears each event once";
     const OWN: &str = "sub-own";
     const OTHER: &str = "sub-other";
     const KEPT: &str = "m-kept";
@@ -708,41 +691,31 @@ mod tests {
         assert!(tab_rx.try_recv().is_err(), "{CLOSE_LEAKED}");
     }
 
-    fn moved_call_ended() -> AgentEvent {
-        AgentEvent::MovedCallEnded {
-            id: CALL.into(),
-            end: TaskEnd::Lost,
-            done: None,
-        }
-    }
-
-    fn from_a_task() -> AgentEvent {
-        let tail = AgentEvent::TextDelta { text: TAIL.into() };
-        AgentEvent::HostOnly(Box::new(envelope(tail, OLD_RUNS_FROM)))
-    }
-
-    /// The tab hears both as `UiAction`s, and the session of the run that
-    /// started the work hears them even after the tab took another.
-    #[test_case(moved_call_ended ; "a_moved_calls_end")]
-    #[test_case(from_a_task ; "what_a_task_said")]
-    fn background_work_reaches_the_session_alone(event: fn() -> AgentEvent) {
+    /// The tab draws a moved call's end from its stream, and the session of
+    /// the run that started the work hears it even after the tab took another.
+    #[test]
+    fn a_moved_calls_end_reaches_the_tab_and_the_session_it_is_from() {
         let stream = TabStream::default();
         let mut old = routed(&stream, OLD_RUNS_FROM);
         let mut new = routed(&stream, NEW_RUNS_FROM);
         let (tab, mut tab_rx) = unbounded_channel();
+        let ended = AgentEvent::MovedCallEnded {
+            id: CALL.into(),
+            end: TaskEnd::Lost,
+            done: None,
+        };
 
-        stream.pass_on(envelope(event(), OLD_RUNS_FROM), &tab);
+        stream.pass_on(envelope(ended, OLD_RUNS_FROM), &tab);
 
-        let told = old.next().now_or_never().flatten().map(|told| told.event);
-        assert!(
-            matches!(
-                told,
-                Some(AgentEvent::MovedCallEnded { .. } | AgentEvent::TextDelta { .. })
-            ),
-            "{NOT_TOLD}: {told:?}"
-        );
+        for told in [old.next().now_or_never().flatten(), tab_rx.try_recv().ok()] {
+            let told = told.map(|told| told.event);
+            assert!(
+                matches!(&told, Some(AgentEvent::MovedCallEnded { id, .. }) if id == CALL),
+                "{NOT_TOLD}: {told:?}"
+            );
+        }
         assert!(new.next().now_or_never().is_none(), "{NOT_TOLD}");
-        assert!(tab_rx.try_recv().is_err(), "{DRAWN_TWICE}");
+        assert!(tab_rx.try_recv().is_err(), "{TOLD_TWICE}");
     }
 
     const MODEL: &str = "anthropic/claude-opus-4-6";

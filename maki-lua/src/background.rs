@@ -279,24 +279,12 @@ impl MovedEnd {
         }
     }
 
-    /// A lost call never sends a final result, so nothing else would end its
-    /// tab. Only the one that settles the receipt tells it, so it hears once.
     pub(crate) fn land(mut self, done: Option<ToolDoneEvent>) {
         self.landed = true;
-        let ui = self.ui.take();
-        let Some(done) = done else {
-            if let Some(session) = self.registry.lose(&self.id)
-                && let Some(ui) = ui
-            {
-                let _ = ui.send(UiAction::PluginTaskEnded {
-                    session,
-                    id: self.id.clone(),
-                    end: TaskEnd::Lost,
-                });
-            }
-            return;
-        };
-        self.registry.deliver(&self.id, done, ui);
+        match done {
+            Some(done) => self.registry.deliver(&self.id, done, self.ui.take()),
+            None => self.registry.lose(&self.id),
+        }
     }
 }
 
@@ -578,16 +566,9 @@ impl BackgroundTasks {
                 );
             }
         }
+        // Nothing but tests reads these any more. They go with the WP2 suite's
+        // `background_e2e`, see `UiAction::PluginTaskEvent`.
         if let Some(ui) = ui {
-            // A killed process usually exits with an error, so the tab hears
-            // of the stop first and ends cancelled, not failed.
-            if task.stopped.is_some() {
-                let _ = ui.send(UiAction::PluginTaskEnded {
-                    session: task.session,
-                    id: id.to_owned(),
-                    end: TaskEnd::Cancelled,
-                });
-            }
             for event in [
                 AgentEvent::ToolDone(Box::new(done)),
                 AgentEvent::StreamClosed,
@@ -680,11 +661,9 @@ impl BackgroundTasks {
     }
 
     /// A moved call whose work ended without a final reply, its Lua task
-    /// gone with the host or a panic. Returns its chat session, or `None`
-    /// when something else settled it first.
-    pub(crate) fn lose(&self, id: &str) -> Option<MakiId> {
-        self.settle_unanswered(|e| e.info.id == id, BackgroundTask::report_lost)
-            .pop()
+    /// gone with the host or a panic.
+    pub(crate) fn lose(&self, id: &str) {
+        self.settle_unanswered(|e| e.info.id == id, BackgroundTask::report_lost);
     }
 
     pub(crate) fn end_session(&self, session: MakiId) {
@@ -717,21 +696,16 @@ impl BackgroundTasks {
         self.settle_unanswered(|e| !e.has_final(), BackgroundTask::report_lost);
     }
 
-    /// Returns the chat sessions of the entries it settled.
     fn settle_unanswered(
         &self,
         doomed: impl Fn(&BackgroundTask) -> bool,
         settle: impl Fn(&BackgroundTask, &SessionMailbox),
-    ) -> Vec<MakiId> {
-        self.extract(doomed)
-            .into_iter()
-            .map(|task| {
-                if let Some(mailbox) = &task.mailbox {
-                    settle(&task, mailbox);
-                }
-                task.session
-            })
-            .collect()
+    ) {
+        for task in self.extract(doomed) {
+            if let Some(mailbox) = &task.mailbox {
+                settle(&task, mailbox);
+            }
+        }
     }
 
     /// Hands out a copy, because building Lua tables can run the GC, and a
@@ -1138,26 +1112,22 @@ pub(crate) mod tests {
         assert!(matches!(events[1], AgentEvent::StreamClosed));
     }
 
+    /// A killed process mostly exits with an error, which must not read as a
+    /// failure of its own.
     #[test_case(Cutter::User ; "by_the_user")]
     #[test_case(Cutter::Parent ; "by_the_model")]
-    fn a_stopped_calls_tab_hears_of_the_stop_before_its_reply(stop: Cutter) {
+    fn a_stopped_calls_failed_reply_ends_it_cancelled(stop: Cutter) {
         let session = MakiId::generate();
         let _live = live(session);
-        let (registry, ..) = registry_with_call(session);
-        let (tx, mut rx) = unbounded_channel();
+        let (registry, mut events) = registry_with_hosted_call(session, None);
         registry.stop(CALL_ID, stop);
 
-        registry.deliver(CALL_ID, done(OUTPUT, true), Some(tx));
+        registry.deliver(CALL_ID, done(OUTPUT, true), None);
 
-        let first = rx.try_recv().expect("the tab hears of the stop");
-        assert!(matches!(
-            first,
-            UiAction::PluginTaskEnded { session: chat, id, end: TaskEnd::Cancelled } if chat == session && id == CALL_ID
-        ));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(UiAction::PluginTaskEvent { envelope, .. }) if matches!(envelope.event, AgentEvent::ToolDone(_))
-        ));
+        assert_eq!(
+            host_ends(&mut events),
+            [(TaskEnd::Cancelled, Some(OUTPUT.to_owned()))]
+        );
     }
 
     #[tokio::test]
@@ -1597,14 +1567,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// No UI is attached, and whichever path settles the receipt tells the
-    /// host, once. A call whose receipt nobody read never moved for the host.
+    /// Whichever path settles the receipt tells the host, once. A call whose
+    /// receipt nobody read never moved for the host.
     #[test_case(Ending::Delivered, true,  Some((TaskEnd::Finished, Some(OUTPUT))) ; "delivered_before_the_host_died")]
     #[test_case(Ending::Delivered, false, Some((TaskEnd::Lost, None))             ; "lost_with_the_host_before_its_reply")]
     #[test_case(Ending::Lost,      true,  Some((TaskEnd::Lost, None))             ; "lost_before_the_host_died")]
     #[test_case(Ending::Lost,      false, Some((TaskEnd::Lost, None))             ; "lost_with_the_host")]
     #[test_case(Ending::Abandoned, true,  None                                    ; "abandoned")]
-    fn the_host_hears_of_an_end_once_without_a_ui(
+    fn the_host_hears_of_an_end_once(
         ending: Ending,
         ends_first: bool,
         told: Option<(TaskEnd, Option<&str>)>,
@@ -1674,30 +1644,5 @@ pub(crate) mod tests {
         assert!(mailbox.claim_wake().is_empty());
         let settled = mailbox.drain();
         assert_eq!(settled[0].settles().unwrap().end, TaskEnd::Cancelled);
-    }
-
-    /// When the host died first, it already settled the receipt, so the
-    /// late landing must stay quiet or the tab hears twice.
-    #[test_case(true  ; "lost_on_its_own")]
-    #[test_case(false ; "after_the_host_died")]
-    fn a_lost_calls_tab_hears_of_it_from_whoever_settled_it(settles_it: bool) {
-        let session = MakiId::generate();
-        let _live = live(session);
-        let (registry, ..) = registry_with_call(session);
-        let (tx, mut rx) = unbounded_channel();
-        if !settles_it {
-            registry.lose_all();
-        }
-
-        MovedEnd::new(registry, CALL_ID.to_owned(), Some(tx)).land(None);
-
-        let told = iter::from_fn(|| rx.try_recv().ok()).any(|action| {
-            matches!(
-                action,
-                UiAction::PluginTaskEnded { session: chat, id, end: TaskEnd::Lost }
-                    if chat == session && id == CALL_ID
-            )
-        });
-        assert_eq!(told, settles_it);
     }
 }

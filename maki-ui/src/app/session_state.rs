@@ -48,6 +48,22 @@ pub(crate) struct SessionState {
     pub workflow: bool,
 }
 
+/// What a session had spent when the tab took it. Its host counts from zero.
+#[derive(Clone, Copy)]
+pub(super) struct Spend {
+    pub(super) usage: TokenUsage,
+    pub(super) cost: Option<f64>,
+}
+
+impl Spend {
+    pub(super) fn of(state: &SessionState) -> Self {
+        Self {
+            usage: state.token_usage,
+            cost: state.cost,
+        }
+    }
+}
+
 const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started a new plan";
 
 /// The badge, the cost line and the request all read the same gate, so none of

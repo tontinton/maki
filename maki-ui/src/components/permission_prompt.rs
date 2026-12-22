@@ -146,12 +146,11 @@ impl ProjectAnswers {
 }
 
 /// Who waits on an answer: the call parked on it, the subagent whose call it
-/// is, and the host's ask when the host raised it. A plugin's own session
-/// asks without the host, so its answer goes to that session.
+/// is, and the host's ask that settles it.
 pub struct Asker {
     pub id: String,
     pub subagent_id: Option<String>,
-    pub ask: Option<AskId>,
+    pub ask: AskId,
 }
 
 struct Request {
@@ -159,7 +158,7 @@ struct Request {
     tool: ToolKey,
     scopes: Vec<String>,
     subagent_id: Option<String>,
-    ask: Option<AskId>,
+    ask: AskId,
     allow_scopes: Vec<String>,
     project_answers: ProjectAnswers,
     /// Set when a plugin escalated the call, so the user sees why they are
@@ -167,13 +166,11 @@ struct Request {
     reason: Option<String>,
 }
 
-/// An answer carries the ask it settles: the agent only accepts one naming the
-/// request it is parked on, and the ask on screen is not always the last one in.
+/// An answer carries the ask it settles, since the one on screen is not always
+/// the last one in.
 #[derive(Debug)]
 pub struct AnsweredRequest {
-    pub id: String,
-    pub subagent_id: Option<String>,
-    pub ask: Option<AskId>,
+    pub ask: AskId,
     pub answer: PermissionAnswer,
 }
 
@@ -286,17 +283,14 @@ impl PermissionPrompt {
 
     /// The host's asks it holds, the one on screen first.
     pub(crate) fn asks(&self) -> impl Iterator<Item = &AskId> {
-        self.queue.iter().filter_map(|request| request.ask.as_ref())
+        self.queue.iter().map(|request| &request.ask)
     }
 
     /// The host settled {ask} without this prompt: another client answered
     /// it, or it no longer stands. The ask behind it moves up with a clean
     /// entry state, as after an answer.
     pub(crate) fn withdraw(&mut self, ask: &AskId) -> Option<Withdrawn> {
-        let at = self
-            .queue
-            .iter()
-            .position(|request| request.ask.as_ref() == Some(ask))?;
+        let at = self.queue.iter().position(|request| request.ask == *ask)?;
         let mut draft = None;
         if at == 0 {
             draft = (self.state == PromptState::DenyEditing)
@@ -317,8 +311,6 @@ impl PermissionPrompt {
         let request = self.queue.pop_front()?;
         self.reset_entry();
         Some(AnsweredRequest {
-            id: request.id,
-            subagent_id: request.subagent_id,
             ask: request.ask,
             answer,
         })
@@ -608,7 +600,7 @@ mod tests {
         Asker {
             id: MAIN_ID.into(),
             subagent_id: None,
-            ask: Some(AskId(MAIN_ASK.into())),
+            ask: AskId(MAIN_ASK.into()),
         }
     }
 
@@ -626,7 +618,7 @@ mod tests {
         let asker = Asker {
             id: SUB_ID.into(),
             subagent_id: Some(SUB_AGENT.into()),
-            ask: Some(AskId(SUB_ASK.into())),
+            ask: AskId(SUB_ASK.into()),
         };
         prompt.push(
             asker,
@@ -760,7 +752,7 @@ mod tests {
         let next = prompt
             .handle_key(key(KeyCode::Char('y')))
             .expect("the ask behind it answers at once");
-        assert_eq!(next.ask, Some(AskId(SUB_ASK.into())));
+        assert_eq!(next.ask, AskId(SUB_ASK.into()));
     }
 
     /// An ask behind the one on screen leaves without touching what the user
@@ -792,8 +784,7 @@ mod tests {
         prompt.handle_key(key(KeyCode::Char('n')));
         prompt.handle_paste("main only");
         let first = prompt.handle_key(key(KeyCode::Enter)).expect("an answer");
-        assert_eq!(first.id, MAIN_ID);
-        assert_eq!(first.subagent_id, None);
+        assert_eq!(first.ask.0, MAIN_ASK);
         assert_eq!(
             first.answer,
             PermissionAnswer::DenyWithGuidance("main only".into())
@@ -807,8 +798,7 @@ mod tests {
         let second = prompt
             .handle_key(key(KeyCode::Char('y')))
             .expect("an answer");
-        assert_eq!(second.id, SUB_ID);
-        assert_eq!(second.subagent_id.as_deref(), Some(SUB_AGENT));
+        assert_eq!(second.ask.0, SUB_ASK);
         assert_eq!(second.answer, PermissionAnswer::AllowOnce);
         assert!(!prompt.is_open());
     }
@@ -825,7 +815,7 @@ mod tests {
         let answered = prompt
             .handle_key(key(KeyCode::Char('y')))
             .expect("the ask behind it moves up with a clean entry state");
-        assert_eq!(answered.id, MAIN_ID);
+        assert_eq!(answered.ask.0, MAIN_ASK);
         assert!(!prompt.is_open());
     }
 

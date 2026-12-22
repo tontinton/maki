@@ -13,7 +13,7 @@ use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use std::vec;
 
 use futures::Stream;
@@ -26,6 +26,7 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tokio::time::Instant;
 
 use super::{HostSettings, mint};
+use crate::clock::now_ms;
 
 /// Each feed keeps one slot free for `SessionEnded`, so the end reaches
 /// even a subscriber whose feed is otherwise full.
@@ -522,14 +523,6 @@ fn replay_complete(head: Seq) -> Arc<Sequenced> {
         by: None,
         event: SessionEvent::ReplayComplete,
     })
-}
-
-pub(super) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 fn grace_end(grace: Duration) -> Option<Instant> {

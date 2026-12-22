@@ -2,7 +2,7 @@
 //! background?". Nested calls share the scope, so everything a call started is
 //! one subtree with one `home` to read.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use maki_storage::id::MakiId;
 use thiserror::Error;
@@ -10,7 +10,6 @@ use tokio::sync::SetOnce;
 
 use crate::cancel::{CancelHandle, CancelToken, CancelTrigger};
 use crate::session_control::SessionControl;
-use crate::types::SubagentInfo;
 
 /// Where a moved call lives once its turn no longer owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,8 +31,6 @@ pub struct SessionStub {
     pub plugin: Arc<str>,
     pub name: String,
     pub control: Arc<SessionControl>,
-    /// Set at the session's first prompt, when the UI first hears of it.
-    pub info: Arc<OnceLock<SubagentInfo>>,
 }
 
 pub struct CallScope {

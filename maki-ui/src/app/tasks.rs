@@ -9,20 +9,25 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use maki_agent::SessionMailbox;
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
-use maki_agent::{AgentEvent, PartStatus, SessionMailbox, ToolDoneEvent, ToolPart};
 use maki_lua::MoveOutcome;
+use maki_protocol::{
+    CallState, SessionId, ToolBodyPatch, ToolCall, ToolPart, ToolStatus as CallStatus,
+};
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use strum::IntoStaticStr;
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 
+use crate::app::session_events::EndOutput;
 use crate::app::{App, MAIN_CHAT};
 use crate::chat::{CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, LOST_TEXT};
+use crate::components::messages::CallFacts;
 use crate::components::tool_display::without_timeout;
 use crate::components::{
-    Action, BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, ToolRole, ToolStatus,
+    Action, BackgroundOutcome, DisplayMessage, DisplayRole, ToolRole, ToolStatus,
 };
 use crate::repaint::Dirty;
 
@@ -39,9 +44,9 @@ pub(crate) const NOTHING_TO_MOVE_MSG: &str = "Nothing here can run in the backgr
 const AWAITING_PERMISSION_SUFFIX: &str = " is waiting for your permission answer";
 const PART_SEP: char = '/';
 
-/// How a chat ended, from the vaguest to the most specific. `SubagentHistory`
-/// only sees the transcript close, and the `ToolDone` carrying `is_error`
-/// lands after it, so [`Self::Unknown`] holds the place until then.
+/// How a chat ended, from the vaguest to the most specific. A subagent mostly
+/// closes before the result of its call, which knows whether it failed, so
+/// [`Self::Unknown`] holds the place until then.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TaskOutcome {
     /// Ended, and nobody said how. Reads as done unless a verdict follows.
@@ -136,10 +141,6 @@ pub(crate) struct TaskClock {
 }
 
 impl TaskClock {
-    pub(crate) fn start() -> Self {
-        Self::started_ago(Duration::ZERO)
-    }
-
     pub(crate) fn from_unix(started_at: Option<u64>, ended_at: Option<u64>) -> Option<Self> {
         let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
         Some(Self {
@@ -156,14 +157,18 @@ impl TaskClock {
         self.ended.and_then(unix_secs)
     }
 
-    /// A moved call's task counts from the call's start, as the call's own
-    /// marks do, so `/tasks` and a stop's "after 40s" agree.
-    pub(crate) fn started_ago(ran: Duration) -> Self {
-        let now = SystemTime::now();
+    pub(crate) fn started_at_ms(epoch_ms: u64) -> Self {
         Self {
-            started: now.checked_sub(ran).unwrap_or(now),
+            started: UNIX_EPOCH + Duration::from_millis(epoch_ms),
             ended: None,
         }
+    }
+
+    /// A moved call's task counts from the call's start, as the call's own
+    /// marks do, so `/tasks` and a stop's "after 40s" agree.
+    fn of_call(call: &ToolCall) -> Option<Self> {
+        let ran = call.duration_ms.unwrap_or_default();
+        Some(Self::started_at_ms(call.moved_at?.saturating_sub(ran)))
     }
 
     pub(crate) fn stop(&mut self) {
@@ -291,19 +296,15 @@ pub(crate) fn count_phrase(count: usize, one: &str, many_suffix: &str) -> String
     }
 }
 
-/// Brings the tab of part {id} up to date, so it is safe to run on every
-/// report. A part still working when its call ended ({call_end}) ends with
-/// it: its last report travels apart from the call's result and may never
-/// come.
-fn show_part(chat: &mut Chat, id: &str, part: ToolPart, call_end: Option<TaskOutcome>) {
-    if let Some(body) = part.body {
-        chat.register_live_buf(id.to_owned(), body);
-    }
-    let ending = match part.status {
-        PartStatus::Working => call_end,
-        PartStatus::Done => Some(TaskOutcome::Done),
-        PartStatus::Error => Some(TaskOutcome::Error),
-        PartStatus::Cancelled => Some(TaskOutcome::Cancelled),
+/// Ends the tab of part {id} as its last report says. A part still working
+/// when its call ended ({call_end}) ends with it: its last report travels
+/// apart from the call's result and may never come.
+fn end_part(chat: &mut Chat, id: &str, status: &CallStatus, call_end: Option<TaskOutcome>) {
+    let ending = match status {
+        CallStatus::Done => Some(TaskOutcome::Done),
+        CallStatus::Error => Some(TaskOutcome::Error),
+        CallStatus::Cancelled => Some(TaskOutcome::Cancelled),
+        CallStatus::Pending | CallStatus::Running | CallStatus::Unknown(_) => call_end,
     };
     let Some(outcome) = ending else {
         return;
@@ -322,7 +323,7 @@ fn part_task_id(call: &str, part: &str) -> String {
 
 /// The plugin that registered {tool}, or the tool itself for one no plugin
 /// owns, so the task still has an owner to show.
-fn tool_owner(tool: &Arc<str>) -> Arc<str> {
+pub(super) fn tool_owner(tool: &Arc<str>) -> Arc<str> {
     ToolRegistry::global()
         .get(tool)
         .map_or_else(|| Arc::clone(tool), |entry| entry.source.plugin)
@@ -383,144 +384,209 @@ impl App {
         Dirty::YES
     }
 
-    /// A moved call keeps streaming into the buf its row was drawing. So its
-    /// task tab starts as a copy of that row, holding the same buf: nothing
-    /// is replayed and nothing is lost. The row in {origin} keeps drawing the
-    /// buf's head until its badge gets an outcome. A `task` call already has
-    /// a tab, its subagent's, and that tab is adopted.
-    pub(super) fn open_background_call(&mut self, origin: usize, done: &ToolDoneEvent) {
-        let mut outcome = None;
-        if let Ok(idx) = self.chat_of_task(&done.id) {
-            self.adopt_subagent(idx, &tool_owner(&done.tool));
-            self.chats[idx].backs_moved_call = true;
-            // Its close can beat the receipt, and so can its final result
-            // once its first plugin event adopted it.
-            outcome = match self.chats[idx].task_status() {
-                TaskStatus::Done => Some(BackgroundOutcome::Done),
-                TaskStatus::Error => Some(BackgroundOutcome::Error),
-                TaskStatus::Cancelled => Some(BackgroundOutcome::Cancelled),
-                TaskStatus::Working | TaskStatus::Idle => None,
-            };
-        } else if let Some(mut row) = self.chats[origin].tool_message(&done.id) {
-            row.movable = false;
-            row.annotation = row.annotation.as_deref().and_then(without_timeout);
-            // Esc may have failed the row just before a racing move landed,
-            // as it may have ended a subagent's tab, see `adopt_subagent`.
-            if let DisplayRole::Tool(tool) = &mut row.role {
-                tool.status = ToolStatus::InProgress;
-            }
-            let name = row
-                .text
-                .lines()
-                .next()
-                .filter(|line| !line.is_empty())
-                .unwrap_or(&*done.tool)
-                .to_owned();
-            let buf = self.chats[origin].live_buf(&done.id);
-            let mut chat = Chat::new(
-                self.state.session.id,
-                Some(&done.id),
-                name,
-                self.ui_config.clone(),
-                self.lua_event_handle.clone(),
-            );
-            chat.set_restore_channel(self.restore_event_tx.clone());
-            chat.plugin = Some(tool_owner(&done.tool));
-            chat.backs_moved_call = true;
-            chat.clock = Some(TaskClock::started_ago(done.ran_for()));
-            chat.load_messages(vec![row]);
-            if let Some(buf) = buf {
-                chat.register_live_buf(done.id.clone(), buf);
-            }
-            self.chats.push(chat);
-        }
-        let badge = BackgroundBadge {
-            outcome,
-            ..BackgroundBadge::moved(done)
-        };
-        self.chats[origin].set_tool_background(&done.id, badge);
-        if let Some(early) = self.early_finals.remove(&done.id)
-            && let Ok(idx) = self.chat_of_task(&done.id)
-        {
-            self.finish_background_call(idx, early);
-        }
-        self.sync_parts(&done.id);
+    /// The task tab of call {id}, a call of the thread {child}, or of the
+    /// session's own.
+    pub(super) fn tab_of_call(&self, child: Option<&SessionId>, id: &str) -> Option<usize> {
+        self.chats.iter().position(|chat| {
+            chat.called_in.as_ref() == child && chat.task_id().is_some_and(|task| **task == *id)
+        })
     }
 
-    /// The badge sits on the row the call moved out of. A subagent tab closed
-    /// since took it along, and then there is nothing to update.
-    pub(super) fn set_badge_outcome(&mut self, id: &str, outcome: BackgroundOutcome) {
-        if let Some(chat) = self
-            .chats
-            .iter_mut()
-            .find(|chat| chat.has_background_badge(id))
-        {
-            chat.set_background_outcome(id, outcome);
+    /// The call moved to the background, so it gets a task tab, which starts
+    /// as a copy of its row in {origin}. The row keeps drawing the head of the
+    /// body until its badge gets an outcome. The subagents the call runs are
+    /// adopted, and one of its own is its tab. Every later upsert of the call
+    /// comes here too and finds all that done.
+    pub(super) fn open_background_call(
+        &mut self,
+        origin: usize,
+        child: Option<&SessionId>,
+        call: &ToolCall,
+    ) {
+        if child.is_none() {
+            self.adopt_subagents_of(&call.id);
         }
-    }
-
-    /// The final result of a moved call ends its task. A stopped tab stays
-    /// cancelled whatever the call says, see [`Self::end_task`]. An adopted
-    /// subagent's session may close first, but a close carries no verdict,
-    /// so the result still decides.
-    pub(super) fn finish_background_call(&mut self, idx: usize, event: AgentEvent) {
-        let AgentEvent::ToolDone(done) = &event else {
+        let id = call.id.0.as_str();
+        if let Some(tab) = self.tab_of_call(child, id) {
+            self.chats[tab].backs_moved_call = true;
+            return;
+        }
+        if self.deleted_tasks.contains(id) {
+            return;
+        }
+        let Some(mut row) = self.chats[origin].tool_message(id) else {
             return;
         };
-        let id = done.id.clone();
-        let chat = &mut self.chats[idx];
-        let outcome = if chat.finish_outcome() == Some(TaskOutcome::Cancelled) {
-            BackgroundOutcome::Cancelled
-        } else if done.is_error {
-            BackgroundOutcome::Error
-        } else {
-            BackgroundOutcome::Done
+        row.movable = false;
+        row.annotation = row.annotation.as_deref().and_then(without_timeout);
+        // Esc may have failed the row just before a racing move landed, as it
+        // may have ended a subagent's tab, see `adopt_subagent`.
+        if let DisplayRole::Tool(tool) = &mut row.role {
+            tool.status = ToolStatus::InProgress;
+        }
+        let name = row
+            .text
+            .lines()
+            .next()
+            .filter(|line| !line.is_empty())
+            .unwrap_or(&call.tool)
+            .to_owned();
+        let mut chat = Chat::new(
+            self.state.session.id,
+            Some(id),
+            name,
+            self.ui_config.clone(),
+            self.lua_event_handle.clone(),
+        );
+        chat.set_restore_channel(self.restore_event_tx.clone());
+        chat.plugin = Some(tool_owner(&Arc::from(call.tool.as_str())));
+        chat.backs_moved_call = true;
+        chat.called_in = child.cloned();
+        chat.clock = TaskClock::of_call(call);
+        chat.load_messages(vec![row]);
+        if let Some(buf) = self.chats[origin].live_buf(id) {
+            chat.watch_buf(id.to_owned(), buf);
+        }
+        self.chats.push(chat);
+    }
+
+    /// A subagent's close can beat the receipt of the call it backs, and then
+    /// the badge the receipt brought has an ending to show already.
+    pub(super) fn badge_early_ending(
+        &mut self,
+        origin: usize,
+        child: Option<&SessionId>,
+        call: &ToolCall,
+    ) {
+        let id = call.id.0.as_str();
+        let Some(tab) = self.tab_of_call(child, id) else {
+            return;
+        };
+        let outcome = match self.chats[tab].task_status() {
+            TaskStatus::Done => BackgroundOutcome::Done,
+            TaskStatus::Error => BackgroundOutcome::Error,
+            TaskStatus::Cancelled => BackgroundOutcome::Cancelled,
+            TaskStatus::Working | TaskStatus::Idle => return,
+        };
+        self.chats[origin].set_background_outcome(id, outcome);
+    }
+
+    /// The badge sits on the row the call of {tab} moved out of, in the chat
+    /// of the thread that made the call. A subagent tab closed since took it
+    /// along, and then there is nothing to update.
+    pub(super) fn set_badge_outcome(&mut self, tab: usize, outcome: BackgroundOutcome) {
+        let chat = &self.chats[tab];
+        let origin = match &chat.called_in {
+            None => Some(MAIN_CHAT),
+            Some(child) => self
+                .view
+                .subagents
+                .get(child)
+                .and_then(|subagent| self.chat_of_subagent(&subagent.origin)),
+        };
+        if let Some(origin) = origin
+            && let Some(id) = chat.task_id().cloned()
+        {
+            self.chats[origin].set_background_outcome(&id, outcome);
+        }
+    }
+
+    /// The end of a moved call ends its task. A stopped tab stays cancelled
+    /// whatever the call says, see [`Self::end_task`]. An adopted subagent's
+    /// session may close first, but a close carries no verdict, so the end
+    /// still decides. {left} is `None` for what the call says after its end,
+    /// which has its result on the tab already.
+    pub(super) fn finish_background_call(
+        &mut self,
+        origin: usize,
+        child: Option<&SessionId>,
+        call: &ToolCall,
+        left: Option<EndOutput>,
+    ) {
+        let id = call.id.0.as_str();
+        let Some(tab) = self.tab_of_call(child, id) else {
+            return;
+        };
+        let told = BackgroundOutcome::of_ended_call(&call.status);
+        // What the call started goes down with a call that was stopped or
+        // lost. One that ended by itself leaves its subagents to end by
+        // themselves too.
+        if matches!(left, Some(EndOutput::Receipt)) || told == BackgroundOutcome::Cancelled {
+            self.end_task(tab, told);
+        }
+        let chat = &mut self.chats[tab];
+        if let Some(EndOutput::Result(output)) = &left {
+            let facts = CallFacts {
+                subagent: None,
+                stored: output.as_deref(),
+            };
+            chat.moved_call_ended(call, facts);
+        }
+        let outcome = match chat.finish_outcome() {
+            Some(TaskOutcome::Cancelled) => BackgroundOutcome::Cancelled,
+            _ => told,
         };
         let (ending, text) = tab_ending(outcome);
-        chat.handle_event(event);
         chat.mark_finished(ending, text);
-        self.set_badge_outcome(&id, outcome);
+        self.chats[origin].set_background_outcome(id, outcome);
     }
 
-    /// Its parts get tabs only once the call has one, which a call that never
-    /// moves never gets, see [`Self::forget_untasked_parts`].
-    pub(super) fn set_parts(&mut self, call: String, parts: Vec<ToolPart>) {
-        self.tool_parts.insert(call.clone(), parts);
-        self.sync_parts(&call);
-    }
-
-    /// Makes the tabs of {call}'s parts match its last report: one per listed
-    /// part while the call has a tab, and none otherwise. A part has no run of
-    /// its own, so this is the only writer of its tab.
-    pub(super) fn sync_parts(&mut self, call: &str) {
-        let parts = match self.chat_of_task(call) {
-            Ok(_) => self.tool_parts.get(call).cloned().unwrap_or_default(),
-            Err(_) => Vec::new(),
+    fn moved_call(&self, child: Option<&SessionId>, id: &str) -> Option<&CallState> {
+        let thread = match child {
+            None => &self.view.root,
+            Some(child) => self.view.children.get(child)?,
         };
-        let unlisted = |chat: &Chat| {
-            chat.part_of().is_some_and(|of| **of == *call)
+        thread
+            .calls
+            .iter()
+            .find_map(|(call, state)| (call.0 == id).then_some(state))
+            .filter(|state| state.call.moved_at.is_some())
+    }
+
+    /// Makes the tabs of the parts of {call}, a call of the thread {child},
+    /// match what it said last: one per listed part while the call has a tab,
+    /// and none otherwise. {patch} is what the body of one part gained. A part
+    /// has no run of its own, so this is the only writer of its tab. A call the
+    /// fold let go of has said its last word, so its tabs stay as they are.
+    pub(super) fn sync_parts(
+        &mut self,
+        child: Option<&SessionId>,
+        call: &str,
+        patch: Option<(&str, &ToolBodyPatch)>,
+    ) {
+        let parts = match (self.tab_of_call(child, call), self.moved_call(child, call)) {
+            (None, _) => Vec::new(),
+            (Some(_), Some(state)) => state.call.parts.clone(),
+            (Some(_), None) => return,
+        };
+        self.remove_chats(|chat| {
+            chat.called_in.as_ref() == child
+                && chat.part_of().is_some_and(|of| **of == *call)
                 && chat.task_id().is_some_and(|id| {
                     !parts
                         .iter()
                         .any(|part| **id == part_task_id(call, &part.id))
                 })
-        };
-        self.remove_chats(unlisted);
-        let Ok(parent) = self.chat_of_task(call) else {
+        });
+        let Some(tab) = self.tab_of_call(child, call) else {
             return;
         };
-        let call_end = self.chats[parent].finish_outcome();
-        let started = self.chats[parent].clock.as_ref().map(|clock| clock.started);
+        let call_end = self.chats[tab].finish_outcome();
         for part in parts {
             let id = part_task_id(call, &part.id);
             if self.deleted_tasks.contains(&id) {
                 continue;
             }
-            let idx = match self.chat_of_task(&id) {
-                Ok(idx) => idx,
-                Err(_) => self.open_part(call, &id, &part, started),
+            let idx = match self.tab_of_call(child, &id) {
+                Some(idx) => {
+                    if let Some((_, patch)) = patch.filter(|(of, _)| *of == part.id) {
+                        self.chats[idx].tool_body(&id, patch);
+                    }
+                    idx
+                }
+                None => self.open_part(tab, child, call, &id, &part),
             };
-            show_part(&mut self.chats[idx], &id, part, call_end);
+            end_part(&mut self.chats[idx], &id, &part.status, call_end);
         }
     }
 
@@ -530,42 +596,35 @@ impl App {
     /// instead: one still going under a finished call, or one whose call is
     /// gone.
     pub(crate) fn settle_stranded_parts(&mut self) {
-        let mut stranded: Vec<Arc<str>> = Vec::new();
+        let mut stranded: Vec<(Option<SessionId>, Arc<str>)> = Vec::new();
         for chat in &self.chats {
             let Some(call) = chat.part_of() else {
                 continue;
             };
-            let left_behind = match self.chat_of_task(call) {
-                Ok(idx) => self.chats[idx].is_finished() && !chat.is_finished(),
-                Err(_) => true,
+            let left_behind = match self.tab_of_call(chat.called_in.as_ref(), call) {
+                Some(idx) => self.chats[idx].is_finished() && !chat.is_finished(),
+                None => true,
             };
-            if left_behind && !stranded.contains(call) {
-                stranded.push(Arc::clone(call));
+            let of = (chat.called_in.clone(), Arc::clone(call));
+            if left_behind && !stranded.contains(&of) {
+                stranded.push(of);
             }
         }
-        for call in stranded {
-            self.sync_parts(&call);
+        for (child, call) in stranded {
+            self.sync_parts(child.as_ref(), &call, None);
         }
     }
 
-    /// Runs at every run's end. A call that did not move by then never will,
-    /// and its report holds on to the bodies of all its pieces.
-    pub(super) fn forget_untasked_parts(&mut self) {
-        let chats = &self.chats;
-        self.tool_parts.retain(|call, _| {
-            chats
-                .iter()
-                .any(|chat| chat.task_id().is_some_and(|task| **task == *call))
-        });
-    }
-
+    /// The tab of a part of the call in {tab}, with the body it has so far.
     fn open_part(
         &mut self,
+        tab: usize,
+        child: Option<&SessionId>,
         call: &str,
         id: &str,
         part: &ToolPart,
-        started: Option<SystemTime>,
     ) -> usize {
+        let tool: Arc<str> = Arc::from(part.tool.as_str());
         let mut chat = Chat::new(
             self.state.session.id,
             Some(id),
@@ -573,56 +632,71 @@ impl App {
             self.ui_config.clone(),
             self.lua_event_handle.clone(),
         );
-        chat.plugin = Some(tool_owner(&part.tool));
+        chat.plugin = Some(tool_owner(&tool));
         chat.parent = Some(TaskParent::Part(Arc::from(call)));
-        chat.clock = started.map(|started| TaskClock {
-            started,
+        chat.called_in = child.cloned();
+        chat.clock = self.chats[tab].clock.as_ref().map(|clock| TaskClock {
+            started: clock.started,
             ended: None,
         });
         chat.push(DisplayMessage::new(
             DisplayRole::Tool(Box::new(ToolRole {
                 id: id.to_owned(),
                 status: ToolStatus::InProgress,
-                name: Arc::clone(&part.tool),
+                name: tool,
             })),
             part.name.clone(),
         ));
+        let so_far = self
+            .moved_call(child, call)
+            .and_then(|state| state.part_bodies.get(&part.id));
+        if let Some(body) = so_far {
+            let whole = ToolBodyPatch::Replace {
+                head: body.head,
+                lines: body.lines.clone(),
+            };
+            chat.tool_body(id, &whole);
+        }
         self.chats.push(chat);
         self.chats.len() - 1
     }
 
     /// A subagent whose call moved on becomes a task of {plugin}. Off the
     /// turn's `chat_index`, neither the turn's end nor Esc in the main chat
-    /// sweeps it, and it keeps working. A chat that has an owner keeps it, so
-    /// the receipt and the subagent's first plugin event adopt in either
-    /// order.
+    /// sweeps it, and it keeps working. A chat that has an owner keeps it.
     ///
     /// A move racing Esc is adopted after the turn's sweep ended the chat and
-    /// let go of it. Its own result waits for the adoption, see `deliver`, so
-    /// an ending on a chat the turn no longer holds is the sweep's alone, and
-    /// it is taken back.
+    /// let go of it. A chat the turn no longer holds hears nothing before its
+    /// adoption, so an ending on it is the sweep's alone, and it is taken
+    /// back. A login that lapsed meanwhile found no chat to park, and the
+    /// subagent says no more until it is retried, so it is parked here.
     pub(super) fn adopt_subagent(&mut self, idx: usize, plugin: &Arc<str>) {
         let chat = &mut self.chats[idx];
-        if idx == MAIN_CHAT || chat.plugin.is_some() {
+        let Some(id) = chat.task_id().cloned() else {
+            return;
+        };
+        if chat.plugin.is_some() {
             return;
         }
         chat.plugin = Some(Arc::clone(plugin));
-        let on_turn = chat
-            .task_id()
-            .is_some_and(|id| self.chat_index.remove(&**id).is_some());
-        if !on_turn {
-            chat.reopen();
+        let on_turn = self.chat_index.remove(&*id).is_some();
+        let lapsed = self.lapsed_logins.remove(&*id);
+        if on_turn {
+            return;
+        }
+        chat.reopen();
+        if let Some(info) = lapsed {
+            self.take_handles(idx, &info);
+            self.park_for_auth(idx);
         }
     }
 
-    /// The plugin a task answers to, for an event that came the run's way.
     /// A subagent still on the turn is in `chat_index`, which spares the walk.
-    pub(super) fn task_plugin(&self, id: &str) -> Option<Arc<str>> {
-        if self.chat_index.contains_key(id) {
-            return None;
-        }
-        let idx = self.chat_of_task(id).ok()?;
-        self.chats[idx].plugin.clone()
+    pub(super) fn is_off_the_turn(&self, id: &str) -> bool {
+        !self.chat_index.contains_key(id)
+            && self
+                .chat_of_task(id)
+                .is_ok_and(|idx| self.chats[idx].plugin.is_some())
     }
 
     /// The tasks quitting, `/new` or a rewind would end, as opposed to the
@@ -725,14 +799,22 @@ impl App {
     /// has no run of its own, so stopping it stops its whole call.
     pub(crate) fn stop_task(&mut self, id: &str) -> Result<Action, String> {
         let idx = self.chat_of_task(id)?;
-        if let Some(call) = self.chats[idx].part_of() {
+        let chat = &self.chats[idx];
+        if let Some(call) = chat.part_of() {
+            let whole = self
+                .tab_of_call(chat.called_in.as_ref(), call)
+                .ok_or_else(|| format!("{UNKNOWN_TASK_ERR}{call}"))?;
             let call = Arc::clone(call);
-            return self.stop_task(&call);
+            return self.stop_task_at(whole, &call);
         }
-        if idx == 0 {
+        self.stop_task_at(idx, id)
+    }
+
+    fn stop_task_at(&mut self, idx: usize, id: &str) -> Result<Action, String> {
+        if idx == MAIN_CHAT {
             return Err(MAIN_STOP_ERR.to_owned());
         }
-        let chat = &mut self.chats[idx];
+        let chat = &self.chats[idx];
         let live = !chat.is_finished();
         let action = match &chat.plugin {
             Some(plugin) if live => Action::CancelPluginTask {
@@ -744,30 +826,39 @@ impl App {
             },
             _ => return Err(format!("{NOT_RUNNING_ERR}{id}")),
         };
-        self.end_task(id, BackgroundOutcome::Cancelled);
+        self.end_task(idx, BackgroundOutcome::Cancelled);
         Ok(action)
     }
 
-    /// Ends task `id` before its final result, if one ever comes. The user or
-    /// the model stopped it, or the host lost it (`UiAction::PluginTaskEnded`).
-    /// The subagents it started go down with it, since their own end comes
-    /// later and would read as a plain finish. The badge settles now too,
-    /// because the tab and its final result may be gone before the call
-    /// honours the stop.
-    pub(crate) fn end_task(&mut self, id: &str, outcome: BackgroundOutcome) {
+    /// Ends the task in `tab` before its final result, if one ever comes. The
+    /// user or the model stopped it, or the host lost it. The subagents it
+    /// started go down with it, since their own end comes later and would read
+    /// as a plain finish. The badge settles now too, because the tab and its
+    /// final result may be gone before the call honours the stop.
+    ///
+    /// By position, since a call of a subagent can have the id of a root call.
+    fn end_task(&mut self, tab: usize, outcome: BackgroundOutcome) {
         let (ending, text) = tab_ending(outcome);
-        for chat in &mut self.chats {
-            let Some(task) = chat.task_id() else {
+        let Some(id) = self.chats[tab].task_id().cloned() else {
+            return;
+        };
+        let thread = self.chats[tab].called_in.clone();
+        for (idx, chat) in self.chats.iter_mut().enumerate() {
+            let started_by_it = chat.called_in == thread
+                && matches!(&chat.parent, Some(TaskParent::Started(call)) if *call == id);
+            if (idx != tab && !started_by_it) || chat.is_finished() {
                 continue;
-            };
-            let started_by_it =
-                matches!(&chat.parent, Some(TaskParent::Started(call)) if **call == *id);
-            if (**task == *id || started_by_it) && !chat.is_finished() {
-                self.permission_prompt.drop_subagent(task);
-                chat.end_early(ending, text);
             }
+            // Asks go by the call that opened the asking subagent, which a
+            // subagent's own call never is.
+            if chat.called_in.is_none()
+                && let Some(task) = chat.task_id()
+            {
+                self.permission_prompt.drop_subagent(task);
+            }
+            chat.end_early(ending, text);
         }
-        self.set_badge_outcome(id, outcome);
+        self.set_badge_outcome(tab, outcome);
     }
 
     /// The picker sends the session its row came from. By the time the stop
@@ -803,7 +894,6 @@ impl App {
                 .collect()
         });
         self.deleted_tasks.insert(id.to_owned());
-        self.tool_parts.remove(id);
         Ok(())
     }
 
@@ -926,19 +1016,21 @@ mod tests {
     use super::*;
     use crate::app::Msg;
     use crate::app::tests::{
-        MONITOR_ID, MONITOR_PLUGIN, MOVE_RECEIPT, MOVED_ID, RESEARCH_NAME, SLOW_TOOL,
+        MONITOR_ID, MONITOR_PLUGIN, MOVE_RECEIPT, MOVED_ID, NESTED_ID, RESEARCH_NAME, SLOW_TOOL,
         STARTED_AT_KEY, agent_msg, app_with_moved_call, app_with_plugin_task,
         app_with_subagent_call, app_with_subagent_id, cancel_app, close_subagent_transcript, done,
-        end_turn, error_app, finish_subagent, hold_mailbox, host_asks, moved_done,
-        moved_subagent_event, plugin_event, reload, start_subagent, streaming_app, subagent_info,
-        test_app, tool_start,
+        end_moved_call, end_turn, error_app, finish_subagent, hold_mailbox, host_asks,
+        monitor_turn, moved_done, moved_subagent_event, nested_event, open_plugin_task,
+        plugin_event, reload, start_subagent, streaming_app, subagent_info, test_app, tool_start,
     };
     use crate::chat::{DONE_TEXT, ERROR_TEXT};
     use crate::components::input::Placeholder;
     use crate::components::keybindings::key;
     use crate::components::{Overlay, Status};
     use crate::repaint::Cadence;
-    use maki_agent::{Envelope, SharedBuf, ToolOutput};
+    use maki_agent::{
+        AgentEvent, Envelope, PartStatus, SharedBuf, SnapshotLine, TaskEnd, ToolPart as AgentPart,
+    };
     use test_case::test_case;
     use tokio::sync::oneshot;
 
@@ -1108,7 +1200,7 @@ mod tests {
         end_turn(&mut app);
         assert_eq!(app.cadence(), Cadence::SPINNER);
 
-        app.end_task(MOVED_ID, BackgroundOutcome::Done);
+        finish_call(&mut app);
         assert_eq!(app.cadence(), Cadence::IDLE);
     }
 
@@ -1118,7 +1210,7 @@ mod tests {
     fn a_pending_move_is_looked_for_until_it_answers() {
         let (mut app, _buf) = app_with_moved_call();
         end_turn(&mut app);
-        app.end_task(MOVED_ID, BackgroundOutcome::Done);
+        finish_call(&mut app);
         let (reply, answer) = oneshot::channel();
         app.background_moves.pending = vec![answer];
         assert_eq!(app.cadence(), Cadence::PENDING);
@@ -1130,68 +1222,41 @@ mod tests {
         assert_eq!(app.status_bar.flash_text(), Some(MOVED_ONE_MSG));
     }
 
-    fn final_result(is_error: bool) -> AgentEvent {
-        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            call: None,
-            id: MOVED_ID.into(),
-            tool: SLOW_TOOL.into(),
-            output: Arc::new(ToolOutput::Plain(FINAL_OUTPUT.into())),
-            is_error,
-            annotation: None,
-            written_path: None,
-            backgrounded: false,
-        }))
-    }
-
-    /// The end of a moved call travels the plugin task path: its final
-    /// `ToolDone`, then `StreamClosed`, whether or not the envelope names
-    /// the task.
+    /// A moved call ends once: by itself, or as whoever stopped it left it.
     enum StoppedBy {
         Nobody,
         User,
-        /// `task_stop`, which the tab hears of from the host.
+        /// `task_stop`, which the tab hears of with the end.
         Model,
     }
 
-    #[test_case(false, StoppedBy::Nobody, false, TaskStatus::Done,  BackgroundOutcome::Done      ; "finished")]
-    #[test_case(false, StoppedBy::Nobody, true,  TaskStatus::Done,  BackgroundOutcome::Done      ; "finished_named")]
-    #[test_case(true,  StoppedBy::Nobody, false, TaskStatus::Error, BackgroundOutcome::Error     ; "failed")]
-    #[test_case(true,  StoppedBy::User,   false, TaskStatus::Cancelled, BackgroundOutcome::Cancelled ; "stopped_by_the_user")]
-    #[test_case(true,  StoppedBy::Model,  false, TaskStatus::Cancelled, BackgroundOutcome::Cancelled ; "stopped_by_the_model")]
+    #[test_case(TaskEnd::Finished,  StoppedBy::Nobody, TaskStatus::Done,      BackgroundOutcome::Done      ; "finished")]
+    #[test_case(TaskEnd::Failed,    StoppedBy::Nobody, TaskStatus::Error,     BackgroundOutcome::Error     ; "failed")]
+    #[test_case(TaskEnd::Failed,    StoppedBy::User,   TaskStatus::Cancelled, BackgroundOutcome::Cancelled ; "stopped_by_the_user")]
+    #[test_case(TaskEnd::Cancelled, StoppedBy::Model,  TaskStatus::Cancelled, BackgroundOutcome::Cancelled ; "stopped_by_the_model")]
     fn the_final_result_ends_the_task_and_its_badge(
-        is_error: bool,
+        end: TaskEnd,
         stopped_by: StoppedBy,
-        named: bool,
         status: TaskStatus,
         outcome: BackgroundOutcome,
     ) {
         let (mut app, _buf) = app_with_moved_call();
-        match stopped_by {
-            StoppedBy::Nobody => {}
-            StoppedBy::User => assert!(matches!(
+        if matches!(stopped_by, StoppedBy::User) {
+            assert!(matches!(
                 app.stop_task(MOVED_ID),
                 Ok(Action::CancelPluginTask { id, .. }) if id == MOVED_ID
-            )),
-            StoppedBy::Model => app.end_task(MOVED_ID, BackgroundOutcome::Cancelled),
+            ));
         }
-        for event in [final_result(is_error), AgentEvent::StreamClosed] {
-            app.deliver(
-                Envelope {
-                    event,
-                    subagent: named.then(|| subagent_info(MOVED_ID, SLOW_TOOL)),
-                    run_id: 0,
-                },
-                Some(Arc::from(SLOW_TOOL)),
-            );
-        }
+        end_moved_call(&mut app, MOVED_ID, end, Some(FINAL_OUTPUT));
 
         assert_eq!(app.chats.len(), 2);
         assert_eq!(app.chats[1].task_status(), status);
+        let shown = app.chats[1].tool_message(MOVED_ID).unwrap();
+        assert!(shown.text.contains(FINAL_OUTPUT), "{}", shown.text);
+        let left = app.chats[0].tool_message(MOVED_ID).unwrap();
+        assert!(left.text.contains(MOVE_RECEIPT), "{}", left.text);
         assert_eq!(
-            app.chats[0]
-                .tool_message(MOVED_ID)
-                .and_then(|row| row.background)
-                .and_then(|badge| badge.outcome),
+            left.background.and_then(|badge| badge.outcome),
             Some(outcome)
         );
         assert_eq!(
@@ -1201,32 +1266,46 @@ mod tests {
         );
     }
 
-    fn deliver_final_result(app: &mut App, is_error: bool) {
-        app.deliver(
-            Envelope {
-                event: final_result(is_error),
-                subagent: None,
-                run_id: 0,
-            },
-            Some(Arc::from(SLOW_TOOL)),
-        );
+    /// A call lost with its plugin host has no result. Its tab ends without
+    /// passing the receipt off as one, and takes what the call started along.
+    #[test]
+    fn a_lost_call_ends_its_tab_without_a_result() {
+        let (mut app, _buf) = app_with_moved_call();
+        nested_event(&mut app, AgentEvent::TextDelta { text: "x".into() });
+        let subagent = app.chat_of_task(NESTED_ID).unwrap();
+        assert_eq!(app.chats[subagent].task_status(), TaskStatus::Working);
+
+        end_moved_call(&mut app, MOVED_ID, TaskEnd::Lost, None);
+
+        assert_eq!(app.chats[1].task_status(), TaskStatus::Error);
+        assert_eq!(app.chats[subagent].task_status(), TaskStatus::Error);
+        let row = app.chats[1].tool_message(MOVED_ID).unwrap();
+        assert!(!row.text.contains(MOVE_RECEIPT), "{}", row.text);
     }
 
     const PART_KEY: &str = "1";
     const PART_NAME: &str = "Sleep then greet";
     const FOREGROUND_CALL_ID: &str = "toolu_foreground";
 
-    fn report_part(app: &mut App, status: PartStatus, body: &Arc<SharedBuf>) {
+    fn report_parts(app: &mut App, call: &str, parts: Vec<AgentPart>) {
         app.update(agent_msg(AgentEvent::ToolParts {
-            id: MOVED_ID.into(),
-            parts: vec![ToolPart {
-                id: PART_KEY.into(),
-                name: PART_NAME.into(),
-                tool: SUB_TOOL.into(),
-                status,
-                body: Some(Arc::clone(body)),
-            }],
+            id: call.into(),
+            parts,
         }));
+    }
+
+    fn a_part(status: PartStatus, body: &Arc<SharedBuf>) -> AgentPart {
+        AgentPart {
+            id: PART_KEY.into(),
+            name: PART_NAME.into(),
+            tool: SUB_TOOL.into(),
+            status,
+            body: Some(Arc::clone(body)),
+        }
+    }
+
+    fn report_part(app: &mut App, status: PartStatus, body: &Arc<SharedBuf>) {
+        report_parts(app, MOVED_ID, vec![a_part(status, body)]);
     }
 
     /// The quit flash and the input's wait count what `/tasks` lists: a
@@ -1239,7 +1318,7 @@ mod tests {
         let parts = statuses
             .iter()
             .enumerate()
-            .map(|(i, &status)| ToolPart {
+            .map(|(i, &status)| AgentPart {
                 id: i.to_string(),
                 name: PART_NAME.into(),
                 tool: SUB_TOOL.into(),
@@ -1290,13 +1369,13 @@ mod tests {
         let (mut app, body, part) = app_with_working_part();
 
         app.focus_task(&part).unwrap();
+        body.append(SnapshotLine::plain(FINAL_OUTPUT.into()));
+        assert_eq!(app.tick(), Dirty::YES);
 
         let tab = &app.chats[app.active_chat];
         assert_eq!(tab.part_of().map(|call| &**call), Some(MOVED_ID));
-        assert!(
-            tab.live_buf(&part)
-                .is_some_and(|shared| Arc::ptr_eq(&shared, &body))
-        );
+        let drawn = tab.tool_message(&part).and_then(|row| row.render_snapshot);
+        assert_eq!(drawn.map(|body| body.text()).as_deref(), Some(FINAL_OUTPUT));
         let listed = app.tasks().into_iter().find(|task| *task.id == *part);
         assert!(listed.as_ref().is_some_and(|task| task.part));
         assert_eq!(
@@ -1318,11 +1397,11 @@ mod tests {
     }
 
     fn finish_call(app: &mut App) {
-        deliver_final_result(app, false);
+        end_moved_call(app, MOVED_ID, TaskEnd::Finished, Some(FINAL_OUTPUT));
     }
 
     fn lose_call(app: &mut App) {
-        app.end_task(MOVED_ID, BackgroundOutcome::Lost);
+        end_moved_call(app, MOVED_ID, TaskEnd::Lost, None);
     }
 
     fn delete_call(app: &mut App) {
@@ -1363,29 +1442,27 @@ mod tests {
         let (mut app, _, part) = app_with_working_part();
         app.focus_task(&part).unwrap();
 
-        app.set_parts(MOVED_ID.into(), Vec::new());
+        report_parts(&mut app, MOVED_ID, Vec::new());
 
         assert_eq!(part_status(&app, &part), None);
         assert_eq!(app.active_task_id().as_ref(), MOVED_ID);
     }
 
-    /// A call that never moved never gets tabs for its parts, so its report,
-    /// bodies and all, goes when the run ends. A part is a view of its call
-    /// and is never stored as a task of its own.
+    /// A call that did not move gets no tabs for its parts. Those of one that
+    /// did are views of it, never stored as tasks of their own.
     #[test]
-    fn parts_outlive_neither_their_run_nor_the_session_file() {
-        let (mut app, _, part) = app_with_working_part();
-        app.set_parts(FOREGROUND_CALL_ID.into(), Vec::new());
+    fn a_part_has_a_tab_only_while_its_call_does_and_is_never_stored() {
+        let (mut app, body, part) = app_with_working_part();
+        app.update(agent_msg(tool_start(FOREGROUND_CALL_ID, SLOW_TOOL)));
+        let parts = vec![a_part(PartStatus::Working, &body)];
+        report_parts(&mut app, FOREGROUND_CALL_ID, parts);
+
+        assert_eq!(part_status(&app, &part), Some(TaskStatus::Working));
+        assert_eq!(app.chats.len(), 3, "the main chat, the call and its part");
 
         end_turn(&mut app);
+        app.checkpoint();
 
-        assert_eq!(
-            app.tool_parts
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            [MOVED_ID]
-        );
         assert!(
             app.state
                 .session
@@ -1407,15 +1484,20 @@ mod tests {
         status: TaskStatus,
         outcome: BackgroundOutcome,
     ) {
+        let end = if is_error {
+            TaskEnd::Failed
+        } else {
+            TaskEnd::Finished
+        };
         let mut app = app_with_subagent_call(MOVED_ID);
         app.update(agent_msg(moved_done(MOVED_ID)));
 
         if result_first {
-            deliver_final_result(&mut app, is_error);
+            end_moved_call(&mut app, MOVED_ID, end, Some(FINAL_OUTPUT));
         }
         moved_subagent_event(&mut app, MOVED_ID, AgentEvent::StreamClosed);
         if !result_first {
-            deliver_final_result(&mut app, is_error);
+            end_moved_call(&mut app, MOVED_ID, end, Some(FINAL_OUTPUT));
         }
 
         assert_eq!(app.chats.len(), 2);
@@ -1473,15 +1555,15 @@ mod tests {
     #[test]
     fn plugin_task_is_listed_and_stoppable_before_its_first_prompt() {
         let mut app = test_app();
-        let info = subagent_info(MONITOR_ID, BUILD_NAME);
-        app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
+        open_plugin_task(&mut app, MONITOR_ID, BUILD_NAME);
         let tasks = serde_json::to_value(app.tasks()).unwrap();
         assert_eq!(tasks[1]["id"], MONITOR_ID);
         assert_eq!(tasks[1]["status"], "idle");
         assert_eq!(tasks[1]["plugin"], MONITOR_PLUGIN);
 
         assert!(app.stop_task(MONITOR_ID).is_ok());
-        app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
+        // The bill of a turn announces the subagent again.
+        plugin_event(&mut app, monitor_turn());
         assert_eq!(app.chats.len(), 2);
         assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
     }

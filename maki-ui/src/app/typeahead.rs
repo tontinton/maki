@@ -322,7 +322,9 @@ fn waits(msg: &Msg) -> bool {
             mouse.kind,
             MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
         ),
-        Msg::Scroll { .. } | Msg::Agent(_) => false,
+        Msg::Scroll { .. } => false,
+        #[cfg(test)]
+        Msg::Agent(_) => false,
     }
 }
 

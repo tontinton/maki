@@ -51,7 +51,6 @@ use crate::api::model::stale_tier_err;
 use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
 use crate::api::ui::buf::BufHandle;
-use crate::api::util::command::UiAction;
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
@@ -267,12 +266,10 @@ fn parse_scope(scope: Option<String>, task: u64) -> LuaResult<Option<u64>> {
 
 /// Where a session's events go. A session opened on a tool ctx reports to the
 /// tool's parent agent, until the call that opened it moves to the background:
-/// from then on the parent's next run would drop its events as stale, so they
-/// go to the chat it moved to. One a plugin opened by chat session id reports
-/// to the chat's tab, which shows it as a task owned by that plugin. Headless
-/// there is no tab, so `ui` is `None`. Either way both report to `host`, the
-/// stream of the chat, as a foreground session does, so every host (TUI, ACP,
-/// SDK, `-p`, daemon) folds them in order.
+/// from then on it is a task of the chat. One a plugin opened by chat session
+/// id is one from the start. Both report to `host`, the stream of the chat, as
+/// a foreground session does, so every host (TUI, ACP, SDK, `-p`, daemon)
+/// folds them in order and raises their asks.
 #[derive(Clone)]
 enum Upstream {
     Parent {
@@ -280,10 +277,9 @@ enum Upstream {
         adoption: Option<Adoption>,
     },
     Chat {
-        session: MakiId,
-        plugin: Arc<str>,
-        ui: Option<UnboundedSender<UiAction>>,
         host: Option<EventSender>,
+        /// A UI shows the chat, so a user can retry a lapsed login.
+        watched: bool,
         registry: BackgroundTasks,
         id: String,
     },
@@ -293,12 +289,11 @@ enum Upstream {
 #[derive(Clone)]
 struct Adoption {
     call: Arc<CallScope>,
-    ui: Option<UnboundedSender<UiAction>>,
+    /// See [`Upstream::Chat`].
+    watched: bool,
     registry: BackgroundTasks,
     /// The session's `ui_id`.
     id: String,
-    /// The session's own plugin, which its registry entry names too.
-    plugin: Arc<str>,
 }
 
 impl Adoption {
@@ -318,16 +313,7 @@ impl Adoption {
 /// `task` shares the call's id, so the call's entry takes its control
 /// instead. An entry its chat refuses fires the session as it drops, and its
 /// chat ending ends the session anyway.
-///
-/// A session that already ran has a chat in the UI, under the call's row.
-/// The UI adopts it now rather than at its next event, or a quiet one would
-/// look dead once the turn that started it ends.
-pub(crate) fn adopt_session(
-    registry: &BackgroundTasks,
-    ui: Option<&UnboundedSender<UiAction>>,
-    home: &TaskHome,
-    stub: SessionStub,
-) {
+pub(crate) fn adopt_session(registry: &BackgroundTasks, home: &TaskHome, stub: SessionStub) {
     if stub.ui_id == home.id {
         registry.update(&home.id, |entry| entry.attach(stub.control));
         return;
@@ -335,7 +321,7 @@ pub(crate) fn adopt_session(
     let entry = BackgroundTask {
         info: BackgroundInfo {
             id: stub.ui_id,
-            plugin: Arc::clone(&stub.plugin),
+            plugin: stub.plugin,
             name: stub.name,
             kind: Kind::Nested {
                 parent: home.id.clone(),
@@ -354,88 +340,42 @@ pub(crate) fn adopt_session(
     };
     if let Err(error) = registry.register(entry) {
         tracing::debug!(call = %home.id, %error, "session under a moved call outlived its chat");
-        return;
-    }
-    if let (Some(ui), Some(info)) = (ui, stub.info.get()) {
-        let _ = ui.send(UiAction::PluginTaskOpened {
-            session: home.chat,
-            plugin: stub.plugin,
-            info: Box::new(info.clone()),
-        });
     }
 }
 
 impl Upstream {
-    fn send(&self, envelope: Envelope) {
-        match self {
-            Self::Parent { tx, .. } => {
-                let _ = tx.send_envelope(envelope);
-            }
-            Self::Chat {
-                session,
-                plugin,
-                ui: Some(ui),
-                host,
-                ..
-            } => {
-                if host.is_some() && host_folds(&envelope) {
-                    self.tell_host(envelope.duplicate());
-                }
-                // The tab ends a moved call on its `ToolDone`.
-                if matches!(envelope.event, AgentEvent::MovedCallEnded { .. }) {
-                    return;
-                }
-                let _ = ui.send(UiAction::PluginTaskEvent {
-                    session: *session,
-                    plugin: Arc::clone(plugin),
-                    envelope: Box::new(envelope),
-                });
-            }
-            Self::Chat {
-                ui: None,
-                host: Some(host),
-                ..
-            } => {
-                // An unstamped `StreamClosed` would end the chat's own stream.
-                if !envelope.closes_stream() {
-                    let _ = host.send_envelope(envelope);
-                }
-            }
-            Self::Chat {
-                ui: None,
-                host: None,
-                ..
-            } => {}
-        }
-    }
-
-    /// Tells the host alone what a tab already hears as a `UiAction`, in
-    /// order with the rest of the stream.
-    fn tell_host(&self, envelope: Envelope) {
-        let host = match self {
+    /// Everything goes up under the run its reader routes it by: the one the
+    /// session's call belongs to.
+    fn send(&self, event: AgentEvent, subagent: Option<SubagentInfo>) {
+        let tx = match self {
             Self::Parent { tx, .. } => Some(tx),
-            Self::Chat { host, .. } => host.as_ref(),
+            Self::Chat { host, .. } => host
+                .as_ref()
+                .filter(|_| names_its_session(&event, subagent.as_ref())),
         };
-        if let Some(host) = host {
-            host.try_send(AgentEvent::HostOnly(Box::new(envelope)));
+        if let Some(tx) = tx {
+            let _ = tx.send_envelope(Envelope {
+                event,
+                subagent,
+                run_id: tx.run_id(),
+            });
         }
     }
 
-    /// Nobody can answer an ask sent here: no tab, and no host stream that
-    /// carries the answer back.
+    /// Nobody can answer an ask sent here: no stream that carries it to a
+    /// host, no channel the answer comes back on, or for a lapsed login, which
+    /// the host raises no ask for, no UI that retries it.
     fn unattended(&self, event: &AgentEvent, info: Option<&SubagentInfo>) -> bool {
-        match self {
-            Self::Chat {
-                ui: None,
-                host: Some(_),
-                ..
-            } => {
-                !matches!(event, AgentEvent::PermissionRequest { .. })
-                    || info.is_none_or(|info| info.answer_tx.is_none())
+        let Self::Chat { host, watched, .. } = self else {
+            return false;
+        };
+        host.is_none()
+            || match event {
+                AgentEvent::PermissionRequest { .. } => {
+                    info.is_none_or(|info| info.answer_tx.is_none())
+                }
+                _ => !watched,
             }
-            Self::Chat { ui: None, .. } => true,
-            _ => false,
-        }
     }
 
     /// The chat a ctx session's call moved to, once it has. `None` before the
@@ -448,12 +388,10 @@ impl Upstream {
         else {
             return None;
         };
-        let home = adoption.call.home()?;
+        adoption.call.home()?;
         Some(Self::Chat {
-            session: home.chat,
-            plugin: Arc::clone(&adoption.plugin),
-            ui: adoption.ui.clone(),
             host: Some(tx.clone()),
+            watched: adoption.watched,
             registry: adoption.registry.clone(),
             id: adoption.id.clone(),
         })
@@ -465,58 +403,16 @@ impl Upstream {
         }
     }
 
-    /// A parent drops every run but its own as stale, so the event has to
-    /// carry its run. The tab is not bound to a run at all.
-    fn send_event(&self, event: AgentEvent, subagent: Option<SubagentInfo>) {
-        let run_id = match self {
-            Self::Parent { tx, .. } => tx.run_id(),
-            Self::Chat { .. } => 0,
-        };
-        self.send(Envelope {
-            event,
-            subagent,
-            run_id,
-        });
-    }
-
     /// A plugin task shows up in its chat as soon as it opens, so the user can
     /// find it in `/tasks` and stop it even before its first prompt.
     fn open_task(&self, info: SubagentInfo) {
-        let Self::Chat {
-            session,
-            plugin,
-            ui,
-            host,
-            ..
-        } = self
-        else {
-            return;
-        };
-        if let Some(host) = host {
-            let opened = Envelope {
-                event: AgentEvent::SubagentOpened,
-                subagent: Some(info.clone()),
-                run_id: host.run_id(),
-            };
-            // Wrapped only for a UI, whose tab hears it as a `UiAction`.
-            let _ = match ui {
-                Some(_) => host.send(AgentEvent::HostOnly(Box::new(opened))),
-                None => host.send_envelope(opened),
-            };
-        }
-        if let Some(ui) = ui {
-            let _ = ui.send(UiAction::PluginTaskOpened {
-                session: *session,
-                plugin: Arc::clone(plugin),
-                info: Box::new(info),
-            });
-        }
+        self.send(AgentEvent::SubagentOpened, Some(info));
     }
 
     /// The transcript as of now. A plugin task writes it after every prompt,
     /// so a monitor that dies with the process still leaves what it did.
     fn send_history(&self, tool_use_id: &str, messages: Vec<Message>) {
-        self.send_event(
+        self.send(
             AgentEvent::SubagentHistory {
                 tool_use_id: tool_use_id.to_owned(),
                 messages,
@@ -526,15 +422,10 @@ impl Upstream {
     }
 }
 
-/// What the host folds of a task the UI draws itself. The tab still answers
-/// the task's asks, so the host must not raise them a second time. A
-/// transcript holds only what the host already heard, message by message.
-fn host_folds(envelope: &Envelope) -> bool {
-    !envelope.closes_stream()
-        && !matches!(
-            envelope.event,
-            AgentEvent::PermissionRequest { .. } | AgentEvent::SubagentHistory { .. }
-        )
+/// On the stream of a chat an unstamped event is the chat's own, and an
+/// unstamped close even ends the stream. A transcript names its session itself.
+fn names_its_session(event: &AgentEvent, stamp: Option<&SubagentInfo>) -> bool {
+    stamp.is_some() || matches!(event, AgentEvent::SubagentHistory { .. })
 }
 
 /// Whether `event` ends at this relay. A nested session's ends would end the
@@ -571,10 +462,8 @@ fn stays_here(event: &AgentEvent, handed_up: bool) -> bool {
 /// `feed` gets what this session did itself, never what a nested subagent
 /// handed up, so a card counts only its own session's calls and turns.
 ///
-/// A nested session whose own call moved reports to its own tab, which draws
-/// and bills it, and tells the host through here. That goes on to the host
-/// alone, by the rules of what is handed up, so the host hears what it would
-/// hear without a tab.
+/// A nested session whose own call moved still reports through here, so it
+/// goes up under this session's stamp as it did before the move.
 async fn relay_session_events(
     mut sub_events: SessionEvents,
     mut upstream: Upstream,
@@ -584,7 +473,7 @@ async fn relay_session_events(
     feed: Option<UnboundedSender<SessionActivity>>,
 ) {
     let mut cost = None;
-    while let Some(mut envelope) = sub_events.next().await {
+    while let Some(envelope) = sub_events.next().await {
         upstream.follow_move();
         if upstream.unattended(&envelope.event, subagent_info.get())
             && let Some(answer) = unattended_answer(&envelope.event)
@@ -599,15 +488,6 @@ async fn relay_session_events(
             && let Some(activity) = SessionActivity::of(&envelope.event)
         {
             let _ = feed.send(activity);
-        }
-        if let AgentEvent::HostOnly(told) = envelope.event {
-            if !stays_here(&told.event, true) {
-                upstream.tell_host(Envelope {
-                    subagent: subagent_info.get().cloned(),
-                    ..*told
-                });
-            }
-            continue;
         }
         let handed_up = envelope.subagent.is_some();
         match &envelope.event {
@@ -632,15 +512,14 @@ async fn relay_session_events(
         if stays_here(&envelope.event, handed_up) {
             continue;
         }
-        envelope.subagent = subagent_info.get().cloned();
-        upstream.send(envelope);
+        upstream.send(envelope.event, subagent_info.get().cloned());
     }
     upstream.follow_move();
     // Last, so a host reading the parent's stream sees the end after every
     // event of the session. Unstamped, it would end the parent's stream.
     let info = subagent_info.get().cloned();
     if info.is_some() || matches!(upstream, Upstream::Chat { .. }) {
-        upstream.send_event(AgentEvent::StreamClosed, info);
+        upstream.send(AgentEvent::StreamClosed, info);
     }
 }
 
@@ -1320,23 +1199,20 @@ async fn session(
         .unwrap_or_else(|| format!("session-{}", MakiId::generate()));
     let name = name.unwrap_or_default();
     let registry = BackgroundTasks::of(&lua);
-    let ui = host_ui(&lua);
+    let watched = host_ui(&lua).is_some();
     let adoption = match (&owner, &agent_ctx.call) {
         (None, Some(call)) => Some(Adoption {
             call: Arc::clone(call),
-            ui: ui.clone(),
+            watched,
             registry: registry.clone(),
             id: ui_id.clone(),
-            plugin: Arc::clone(&plugin),
         }),
         _ => None,
     };
     let upstream = match &owner {
         Some((session, ..)) => Upstream::Chat {
-            session: *session,
-            plugin: Arc::clone(&plugin),
-            ui,
             host: AgentSeed::live(*session).map(|seed| seed.events.clone()),
+            watched,
             registry: registry.clone(),
             id: ui_id.clone(),
         },
@@ -1376,12 +1252,11 @@ async fn session(
             plugin: Arc::clone(&plugin),
             name: name.clone(),
             control: Arc::clone(&control),
-            info: Arc::clone(&subagent_info),
         };
         if let Some(stub) = adoption.call.add_session(stub)
             && let Some(home) = adoption.call.home()
         {
-            adopt_session(&adoption.registry, adoption.ui.as_ref(), home, stub);
+            adopt_session(&adoption.registry, home, stub);
         }
     }
 
@@ -3152,9 +3027,8 @@ mod tests {
     const RUN_ID: u64 = 7;
     const PARENT_ID: &str = "task-1";
     const IGNORED_ERROR: &str = "handled by the session caller";
-    const DRAWN_TWICE: &str = "what a tab draws from its `UiAction`s goes to the host alone";
+    const UNSTAMPED: &str = "what a task says names the session it is from";
     const NESTED_ID: &str = "session-nested";
-    const OUTER_STAMP: &str = "a nested session's events go up under the outer session's stamp";
     const DONE_USAGE: TokenUsage = tokens(150, 30);
     const SESSION_MODEL: &str = "test-model";
     const NESTED_MODEL: &str = "nested-model";
@@ -3269,15 +3143,15 @@ mod tests {
         (upstream, parent_rx)
     }
 
-    fn chat_upstream(session: MakiId, ui_tx: UnboundedSender<UiAction>) -> Upstream {
-        Upstream::Chat {
-            session,
-            plugin: Arc::from(PLUGIN),
-            ui: Some(ui_tx),
-            host: None,
+    fn chat_upstream(watched: bool) -> (Upstream, UnboundedReceiver<Envelope>) {
+        let (host_tx, host_rx) = unbounded_channel();
+        let upstream = Upstream::Chat {
+            host: Some(EventSender::new(host_tx, RUN_ID)),
+            watched,
             registry: BackgroundTasks::default(),
             id: PARENT_ID.into(),
-        }
+        };
+        (upstream, host_rx)
     }
 
     fn permission_ask() -> AgentEvent {
@@ -3293,19 +3167,28 @@ mod tests {
         TaggedAnswer::new(REQUEST_ID, PermissionAnswer::Unattended).encode()
     }
 
-    /// Headless, a moved session's chat has no reader, so an ask that parks
-    /// its run would wait forever. The relay answers it in place of the user
-    /// it lacks, and nobody hears the ask. A watched chat's ask reaches the
-    /// tab instead, and its user answers it.
-    #[test_case(permission_ask, unattended_permission(), false ; "unwatched_permission")]
-    #[test_case(|| AgentEvent::AuthRequired, String::new(), false ; "unwatched_auth")]
-    #[test_case(permission_ask, unattended_permission(), true ; "watched_permission")]
-    #[test_case(|| AgentEvent::AuthRequired, String::new(), true ; "watched_auth")]
+    #[derive(Clone, Copy)]
+    enum ChatStream {
+        Gone,
+        Unwatched,
+        Watched,
+    }
+
+    /// An ask parks its run until someone answers. The host raises every
+    /// permission it can answer, and only a UI retries a lapsed login. The
+    /// relay answers the rest in place of a user nobody can reach, so each ask
+    /// is answered by exactly one of them.
+    #[test_case(permission_ask, ChatStream::Gone, Some(unattended_permission()) ; "permission_without_a_stream")]
+    #[test_case(permission_ask, ChatStream::Unwatched, None ; "permission_headless")]
+    #[test_case(permission_ask, ChatStream::Watched, None ; "permission_in_a_ui")]
+    #[test_case(|| AgentEvent::AuthRequired, ChatStream::Gone, Some(String::new()) ; "auth_without_a_stream")]
+    #[test_case(|| AgentEvent::AuthRequired, ChatStream::Unwatched, Some(String::new()) ; "auth_headless")]
+    #[test_case(|| AgentEvent::AuthRequired, ChatStream::Watched, None ; "auth_in_a_ui")]
     #[tokio::test]
-    async fn relay_answers_an_ask_only_when_nobody_watches(
+    async fn an_ask_goes_up_or_is_answered_here_but_never_both(
         ask: fn() -> AgentEvent,
-        unattended: String,
-        watched: bool,
+        stream: ChatStream,
+        answered: Option<String>,
     ) {
         let (answer_tx, mut answer_rx) = unbounded_channel();
         let info = Arc::new(OnceLock::new());
@@ -3314,16 +3197,10 @@ mod tests {
             ..subagent_info().get().unwrap().clone()
         })
         .unwrap();
-        let session = MakiId::generate();
-        let (ui_tx, mut ui_rx) = unbounded_channel();
-        let upstream = Upstream::Chat {
-            session,
-            plugin: Arc::from(PLUGIN),
-            ui: watched.then_some(ui_tx),
-            host: None,
-            registry: BackgroundTasks::default(),
-            id: PARENT_ID.into(),
-        };
+        let (mut upstream, mut host_rx) = chat_upstream(matches!(stream, ChatStream::Watched));
+        if let (ChatStream::Gone, Upstream::Chat { host, .. }) = (stream, &mut upstream) {
+            *host = None;
+        }
         let (guard, sub_events) = event_stream();
         guard.sender(RUN_ID).send(ask()).unwrap();
         drop(guard);
@@ -3338,16 +3215,36 @@ mod tests {
         )
         .await;
 
-        let (answers, shown) = if watched {
-            (Vec::new(), event_names(&[ask(), AgentEvent::StreamClosed]))
-        } else {
-            (vec![unattended], Vec::new())
-        };
+        let went_up = task_events(&mut host_rx)
+            .iter()
+            .any(|event| !matches!(event, AgentEvent::StreamClosed));
+        assert_eq!(went_up, answered.is_none());
         assert_eq!(
             iter::from_fn(|| answer_rx.try_recv().ok()).collect::<Vec<_>>(),
-            answers
+            Vec::from_iter(answered)
         );
-        assert_eq!(event_names(&chat_events(&mut ui_rx, session)), shown);
+    }
+
+    /// A session with no answer channel denies its own asks, so one it sends
+    /// anyway reaches nobody who could answer it.
+    #[tokio::test]
+    async fn an_ask_nobody_can_answer_goes_nowhere() {
+        let (upstream, mut host_rx) = chat_upstream(true);
+        let (guard, sub_events) = event_stream();
+        guard.sender(RUN_ID).send(permission_ask()).unwrap();
+        drop(guard);
+
+        relay_session_events(
+            sub_events,
+            upstream,
+            subagent_info(),
+            unbounded_channel().0,
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(event_names(&task_events(&mut host_rx)), ["stream_closed"]);
     }
 
     /// Dropping the guard is what ends the relay: a Lua tool context keeps a
@@ -3447,82 +3344,23 @@ mod tests {
         ));
     }
 
-    /// What reached the tab of this chat, each event checked to name the
-    /// owning plugin and the subagent.
-    fn chat_events(ui_rx: &mut UnboundedReceiver<UiAction>, session: MakiId) -> Vec<AgentEvent> {
-        iter::from_fn(|| ui_rx.try_recv().ok())
-            .map(|action| match action {
-                UiAction::PluginTaskEvent {
-                    session: owner,
-                    plugin,
-                    envelope,
-                } if owner == session && &*plugin == PLUGIN => envelope,
-                _ => panic!("relay must only send task events for this chat session"),
-            })
-            .map(|envelope| {
-                assert!(
-                    envelope
-                        .subagent
-                        .as_ref()
-                        .is_some_and(|info| info.parent_tool_use_id == PARENT_ID)
-                );
-                envelope.event
-            })
-            .collect()
-    }
-
-    /// What a task the tab draws told the host, each passed under the run its
-    /// call left, so the tab routes it to the session of that run.
-    fn host_events(host_rx: &mut UnboundedReceiver<Envelope>) -> Vec<AgentEvent> {
+    /// What a task told the stream of its chat, each event under the run its
+    /// call left and naming the session it is from.
+    fn task_events(host_rx: &mut UnboundedReceiver<Envelope>) -> Vec<AgentEvent> {
         iter::from_fn(|| host_rx.try_recv().ok())
             .map(|envelope| {
                 assert_eq!(envelope.run_id, RUN_ID);
-                let AgentEvent::HostOnly(inner) = envelope.event else {
-                    panic!("{DRAWN_TWICE}");
+                let from = match &envelope.event {
+                    AgentEvent::SubagentHistory { tool_use_id, .. } => Some(tool_use_id),
+                    _ => envelope
+                        .subagent
+                        .as_ref()
+                        .map(|info| &info.parent_tool_use_id),
                 };
-                assert!(inner.subagent.is_some(), "{DRAWN_TWICE}");
-                inner.event
+                assert_eq!(from.map(String::as_str), Some(PARENT_ID), "{UNSTAMPED}");
+                envelope.event
             })
             .collect()
-    }
-
-    /// The tab answers the asks of a task it draws and saves its transcript,
-    /// so the host hears neither from the copy.
-    #[test_case(true ; "drawn_by_a_ui")]
-    #[test_case(false ; "without_a_ui")]
-    fn a_plugin_task_reaches_the_host(drawn: bool) {
-        let (host_tx, mut host_rx) = unbounded_channel();
-        let (ui_tx, _ui_rx) = unbounded_channel();
-        let upstream = Upstream::Chat {
-            session: MakiId::generate(),
-            plugin: Arc::from(PLUGIN),
-            ui: drawn.then_some(ui_tx),
-            host: Some(EventSender::new(host_tx, RUN_ID)),
-            registry: BackgroundTasks::default(),
-            id: PARENT_ID.into(),
-        };
-        let info = subagent_info().get().unwrap().clone();
-
-        upstream.open_task(info.clone());
-        upstream.send_event(turn(SESSION_MODEL, tokens(1, 1), 0.0), Some(info.clone()));
-        if drawn {
-            upstream.send_event(permission_ask(), Some(info.clone()));
-            upstream.send_history(PARENT_ID, Vec::new());
-        }
-        upstream.send_event(AgentEvent::StreamClosed, Some(info));
-        upstream.send_event(AgentEvent::StreamClosed, None);
-
-        let heard = if drawn {
-            host_events(&mut host_rx)
-        } else {
-            iter::from_fn(|| host_rx.try_recv().ok())
-                .map(|envelope| envelope.event)
-                .collect()
-        };
-        assert_eq!(
-            event_names(&heard),
-            ["subagent_opened", "turn_complete", "stream_closed"]
-        );
     }
 
     fn moved_call_ended() -> AgentEvent {
@@ -3533,42 +3371,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_tab_never_hears_a_moved_calls_end() {
-        let (ui_tx, mut ui_rx) = unbounded_channel();
-        let info = subagent_info().get().cloned();
+    /// The stream of the chat hears all a task says, its asks included, with a
+    /// UI or without one. What names no session would read as the chat's own.
+    #[test_case(true ; "in_a_ui")]
+    #[test_case(false ; "headless")]
+    fn a_plugin_task_reports_on_the_stream_of_its_chat(watched: bool) {
+        let (upstream, mut host_rx) = chat_upstream(watched);
+        let info = subagent_info().get().unwrap().clone();
 
-        chat_upstream(MakiId::generate(), ui_tx).send_event(moved_call_ended(), info);
+        upstream.open_task(info.clone());
+        for event in [
+            turn(SESSION_MODEL, tokens(1, 1), 0.0),
+            permission_ask(),
+            moved_call_ended(),
+        ] {
+            upstream.send(event, Some(info.clone()));
+        }
+        upstream.send_history(PARENT_ID, Vec::new());
+        upstream.send(
+            AgentEvent::TextDelta {
+                text: PARTIAL_TEXT.into(),
+            },
+            None,
+        );
+        upstream.send(AgentEvent::StreamClosed, Some(info));
+        upstream.send(AgentEvent::StreamClosed, None);
 
-        assert!(ui_rx.try_recv().is_err(), "{DRAWN_TWICE}");
+        assert_eq!(
+            event_names(&task_events(&mut host_rx)),
+            [
+                "subagent_opened",
+                "turn_complete",
+                "permission_request",
+                "moved_call_ended",
+                "subagent_history",
+                "stream_closed"
+            ]
+        );
     }
 
-    /// Runs a nested session whose call moved inside an outer one. Returns
-    /// what the host heard and what the outer session's tab did, by name.
-    async fn moved_inside(outer_moved: bool, drawn: bool) -> (Vec<String>, Vec<String>) {
-        let session = MakiId::generate();
-        let chat = |host: EventSender, ui: UnboundedSender<UiAction>, id: &str| Upstream::Chat {
-            session,
-            plugin: Arc::from(PLUGIN),
-            ui: drawn.then_some(ui),
-            host: Some(host),
-            registry: BackgroundTasks::default(),
-            id: id.into(),
-        };
-        let (host_tx, mut host_rx) = unbounded_channel();
-        let (outer_ui, mut outer_drawn) = unbounded_channel();
-        let host = EventSender::new(host_tx, RUN_ID);
-        let outer = if outer_moved {
-            chat(host, outer_ui, PARENT_ID)
+    /// Runs a nested session whose call moved inside an outer one, and returns
+    /// what the host heard, by name.
+    async fn moved_inside(outer_moved: bool, watched: bool) -> Vec<String> {
+        let (outer, mut host_rx) = if outer_moved {
+            chat_upstream(watched)
         } else {
-            Upstream::Parent {
-                tx: host,
-                adoption: None,
-            }
+            parent_upstream()
         };
         let (guard, outer_events) = event_stream();
-        let (inner_ui, _inner_drawn) = unbounded_channel();
-        let inner = chat(guard.sender(RUN_ID), inner_ui, NESTED_ID);
+        let inner = Upstream::Chat {
+            host: Some(guard.sender(RUN_ID)),
+            watched,
+            registry: BackgroundTasks::default(),
+            id: NESTED_ID.into(),
+        };
         let inner_info = SubagentInfo {
             parent_tool_use_id: NESTED_ID.into(),
             ..subagent_info().get().unwrap().clone()
@@ -3588,7 +3444,7 @@ mod tests {
             done,
             AgentEvent::StreamClosed,
         ] {
-            inner.send_event(event, Some(inner_info.clone()));
+            inner.send(event, Some(inner_info.clone()));
         }
         drop(guard);
         let (done_tx, mut done_rx) = unbounded_channel();
@@ -3596,50 +3452,19 @@ mod tests {
         relay_session_events(outer_events, outer, subagent_info(), done_tx, None, None).await;
 
         assert!(done_rx.try_recv().is_err());
-        let mut heard = Vec::new();
-        let mut shown = event_names(&chat_events(&mut outer_drawn, session));
-        while let Ok(Envelope {
-            event,
-            subagent,
-            run_id,
-        }) = host_rx.try_recv()
-        {
-            let (told, host_only) = match event {
-                AgentEvent::HostOnly(told) => (*told, true),
-                event => (
-                    Envelope {
-                        event,
-                        subagent,
-                        run_id,
-                    },
-                    false,
-                ),
-            };
-            assert!(
-                told.subagent
-                    .is_some_and(|info| info.parent_tool_use_id == PARENT_ID),
-                "{OUTER_STAMP}"
-            );
-            let name = event_names(&[told.event]);
-            if !host_only {
-                shown.extend(name.clone());
-            }
-            heard.extend(name);
-        }
-        (heard, shown)
+        event_names(&task_events(&mut host_rx))
     }
 
-    /// With a UI the nested session has a tab of its own, so the outer one
-    /// shows only its own close.
-    #[test_case(true ; "outer_in_the_background")]
-    #[test_case(false ; "outer_in_the_foreground")]
+    /// The nested session goes up under the outer one's stamp, so its ends
+    /// must not end the outer one.
+    #[test_case(true, true ; "outer_in_the_background")]
+    #[test_case(false, true ; "outer_in_the_foreground")]
+    #[test_case(true, false ; "outer_in_the_background_headless")]
+    #[test_case(false, false ; "outer_in_the_foreground_headless")]
     #[tokio::test]
-    async fn the_host_hears_a_moved_nested_session_alike_with_a_ui(outer_moved: bool) {
-        let (heard, shown) = moved_inside(outer_moved, true).await;
-        let (without_a_ui, _) = moved_inside(outer_moved, false).await;
-
+    async fn the_host_hears_a_moved_nested_session(outer_moved: bool, watched: bool) {
         assert_eq!(
-            heard,
+            moved_inside(outer_moved, watched).await,
             [
                 "text_delta",
                 "turn_complete",
@@ -3647,23 +3472,19 @@ mod tests {
                 "stream_closed"
             ]
         );
-        assert_eq!(heard, without_a_ui);
-        assert_eq!(shown, ["stream_closed"], "{DRAWN_TWICE}");
     }
 
     /// A chat tab hears everything a task needs to show itself: the turns,
     /// the error, the run's `Done` (its task goes idle on it) and, once the
-    /// guard drops, `StreamClosed` (its task is done). Every event names the
-    /// owning plugin and chat session.
+    /// guard drops, `StreamClosed` (its task is done).
     #[tokio::test]
     async fn relay_to_chat_forwards_run_ends_and_closes_the_task() {
-        let session = MakiId::generate();
         let (done_tx, mut done_rx) = unbounded_channel();
-        let (ui_tx, mut ui_rx) = unbounded_channel();
+        let (upstream, mut host_rx) = chat_upstream(true);
 
         relay_session_events(
             relayed_run(),
-            chat_upstream(session, ui_tx),
+            upstream,
             subagent_info(),
             done_tx,
             None,
@@ -3673,7 +3494,7 @@ mod tests {
 
         assert_eq!(done_rx.try_recv(), Ok(()));
         assert_eq!(
-            event_names(&chat_events(&mut ui_rx, session)),
+            event_names(&task_events(&mut host_rx)),
             [
                 "turn_complete",
                 "turn_complete",
@@ -3684,10 +3505,9 @@ mod tests {
         );
     }
 
-    /// The first turn reaches the parent while the call is in the
-    /// foreground. Everything after the move goes to the chat, in order, and
-    /// the run's bill so far lands on the moved call's entry, whose id a
-    /// top-level `task` shares.
+    /// The stream of the chat hears the turn before the move and everything
+    /// after it once, in order, and the run's bill so far lands on the moved
+    /// call's entry, whose id a top-level `task` shares.
     #[tokio::test]
     async fn relay_follows_a_moved_call_to_its_chat_in_order() {
         let (chat, _mailbox, _seed) = live_chat();
@@ -3696,15 +3516,13 @@ mod tests {
         let registry = BackgroundTasks::default();
         registry.register(call_entry(chat, PARENT_ID)).unwrap();
         let (parent_tx, mut parent_rx) = unbounded_channel();
-        let (ui_tx, mut ui_rx) = unbounded_channel();
         let upstream = Upstream::Parent {
             tx: EventSender::new(parent_tx, RUN_ID),
             adoption: Some(Adoption {
                 call: Arc::clone(&call),
-                ui: Some(ui_tx),
+                watched: true,
                 registry: registry.clone(),
                 id: PARENT_ID.into(),
-                plugin: Arc::from(PLUGIN),
             }),
         };
         let (guard, sub_events) = event_stream();
@@ -3733,14 +3551,10 @@ mod tests {
         assert!(matches!(before.event, AgentEvent::TurnComplete(_)));
         assert_eq!(before.run_id, RUN_ID);
         assert_eq!(
-            event_names(&host_events(&mut parent_rx)),
+            event_names(&task_events(&mut parent_rx)),
             ["turn_complete", "error", "done", "stream_closed"]
         );
         assert_eq!(done_rx.try_recv(), Ok(()));
-        assert_eq!(
-            event_names(&chat_events(&mut ui_rx, chat)),
-            ["turn_complete", "error", "done", "stream_closed"]
-        );
         let costs = registry
             .list(chat)
             .into_iter()
@@ -3762,25 +3576,12 @@ mod tests {
         drop(settle);
         drop(guard);
         let (done_tx, done_rx) = unbounded_channel();
-        let (ui_tx, mut ui_rx) = unbounded_channel();
+        let (upstream, mut host_rx) = chat_upstream(true);
 
-        relay_session_events(
-            sub_events,
-            chat_upstream(MakiId::generate(), ui_tx),
-            subagent_info(),
-            done_tx,
-            None,
-            None,
-        )
-        .await;
+        relay_session_events(sub_events, upstream, subagent_info(), done_tx, None, None).await;
 
         assert!(done_rx.is_empty());
-        let events = iter::from_fn(|| ui_rx.try_recv().ok())
-            .map(|action| match action {
-                UiAction::PluginTaskEvent { envelope, .. } => envelope.event,
-                _ => panic!("relay must only send task events"),
-            })
-            .collect::<Vec<_>>();
+        let events = task_events(&mut host_rx);
         assert!(
             matches!(
                 events.as_slice(),
@@ -4205,17 +4006,12 @@ mod tests {
     }
 
     /// The runtime's move commit, minus the call's own entry.
-    fn move_call(
-        lua: &Lua,
-        call: &CallScope,
-        chat: MakiId,
-        ui: Option<&UnboundedSender<UiAction>>,
-    ) -> MovedTrigger {
+    fn move_call(lua: &Lua, call: &CallScope, chat: MakiId) -> MovedTrigger {
         let home = home(chat, CALL_ID);
         let trigger = call.move_to(home.clone()).unwrap();
         let registry = BackgroundTasks::of(lua);
         for stub in call.take_sessions() {
-            adopt_session(&registry, ui, &home, stub);
+            adopt_session(&registry, &home, stub);
         }
         trigger
     }
@@ -4255,10 +4051,10 @@ mod tests {
         match opened {
             Opened::BeforeTheMove => {
                 let sess = native_session(lua, ctx).await;
-                (sess, move_call(lua, call, chat, None))
+                (sess, move_call(lua, call, chat))
             }
             Opened::AfterTheMove => {
-                let trigger = move_call(lua, call, chat, None);
+                let trigger = move_call(lua, call, chat);
                 (native_session(lua, ctx).await, trigger)
             }
         }
@@ -4389,40 +4185,6 @@ mod tests {
                 tool: Arc::from(CALL_TOOL)
             }]
         );
-    }
-
-    /// A session that already ran has a chat under the call's row, so the
-    /// move hands it to the UI at once, under the session's own plugin. One
-    /// never prompted has no chat yet and opens on its first event.
-    #[test_case(true ; "one_that_already_ran")]
-    #[test_case(false ; "one_not_prompted_yet")]
-    #[tokio::test]
-    async fn a_move_opens_the_tab_of_a_nested_session_that_ran(prompted: bool) {
-        let lua = Lua::new();
-        let (chat, _mailbox, _seed) = live_chat();
-        let (_run_trigger, run) = CancelToken::new();
-        let (ctx, call) = call_ctx(&run, None);
-        let sess = native_session(&lua, &ctx).await;
-        if prompted {
-            let info = subagent_info().get().cloned().unwrap();
-            session_state(&sess, |state| state.subagent_info.set(info).unwrap());
-        }
-        let (ui_tx, mut ui_rx) = unbounded_channel();
-
-        let _call_trigger = move_call(&lua, &call, chat, Some(&ui_tx));
-
-        let opened = iter::from_fn(|| ui_rx.try_recv().ok())
-            .filter_map(|action| match action {
-                UiAction::PluginTaskOpened {
-                    session,
-                    plugin,
-                    info,
-                } => Some((session, plugin.to_string(), info.parent_tool_use_id)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let expected = prompted.then(|| (chat, PLUGIN.to_owned(), PARENT_ID.to_owned()));
-        assert_eq!(opened, Vec::from_iter(expected));
     }
 
     /// What a request carried, down to the parts the prompt cache keys on.

@@ -1355,10 +1355,9 @@ and without a UI the model's notice was the one trace of it, or nothing was when
   fields it names.
 - **`-p` and the SDK** show no moved call's end, as before, and leave out the sessions
   plugins open by chat session id, since Claude Code names every subagent by its tool call.
-- Until the TUI renders from the log (WP15 commit 5) it draws the same work from
-  `UiAction`s. What it draws so reaches the host inside `AgentEvent::HostOnly`, which the
-  tab and every relay on the way pass on unseen. The tab still answers the permission asks
-  of such work itself, so the host is not told of them.
+- **One source.** What runs in the background speaks on the stream of the session it came
+  from, permission requests included, so the host asks once and every client can answer. A
+  TUI tab draws this work from the same events, not from a channel of its own.
 
 ## 31. Images name their call, and a reset drops the calls it cut
 
@@ -1470,3 +1469,25 @@ a subagent's `call_0` could show its output in place of the root's.
   retry does not use are free again.
 - **Older sessions** can hold an id twice. They stay as they are, so a reader of a stored
   transcript still has to expect it.
+
+## 33. A message a subagent reads is told as `Steered`
+
+**Decision.** When a subagent takes a message, one typed for it (`Command::SubagentSend`) or
+a prompt of the plugin that keeps it open, the host publishes
+`Steered { kind: Interrupted, text, item: None }` under the subagent's origin.
+
+This extends decision 16, whose `Steered` named only queue items of the root. No type
+changes.
+
+**Why.** A client draws the user's bubbles in a subagent's chat, and nothing on the stream
+said where they go. The commits of the thread cannot stand in: a nested session commits
+under the stamp of the subagent above it, so its prompts would read as the user's.
+
+**Consequences.**
+- `item` is `None`, since the message was never in the session's queue. No run's cause
+  changes and no terminal fact follows.
+- The first prompt of a call's subagent is still `Subagent::prompt`, and is not repeated.
+- It is no fold state, like any `Steered`. After a rebuilt catch-up a client reads the
+  subagent's messages from its transcript.
+- Images sent with the message are only in the committed message.
+- ACP v1 and v2 show it to no plain client, and neither `-p` nor the SDK prints it.

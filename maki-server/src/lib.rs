@@ -1,6 +1,7 @@
 //! The session host behind `maki_protocol::SessionApi`.
 
 mod asks;
+pub mod clock;
 mod host;
 mod lua;
 pub mod persist;

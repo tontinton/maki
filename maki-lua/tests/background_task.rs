@@ -202,20 +202,6 @@ impl Host {
         }
         found.into_iter().flatten().collect()
     }
-
-    /// Waits for the moved subagent to ask the user, failing if it ends first.
-    fn wait_permission_request(&mut self) {
-        loop {
-            let envelope = next_task_event(&mut self.ui);
-            match (envelope.event, envelope.subagent) {
-                (AgentEvent::PermissionRequest { .. }, _) => return,
-                (AgentEvent::ToolDone(done), None) if done.id == CALL_ID => {
-                    panic!("the task ended without asking: {}", done.output.as_text())
-                }
-                _ => {}
-            }
-        }
-    }
 }
 
 fn task_source() -> String {
@@ -365,7 +351,9 @@ fn a_subagent_asks_for_permission_only_where_the_answer_comes_back(nested: bool)
         assert!(failed && reply.contains(UNATTENDED), "{reply}");
     } else {
         assert!(result.backgrounded);
-        host.wait_permission_request();
+        next_event(&mut events, |event| {
+            matches!(event, AgentEvent::PermissionRequest { .. }).then_some(())
+        });
         host.host.event_handle().cancel_plugin_session(CALL_ID);
         host.task_done();
     }

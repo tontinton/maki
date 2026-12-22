@@ -974,12 +974,6 @@ pub enum AgentEvent {
     /// its first prompt. No call opened it, so no run's bill holds what it
     /// spends.
     SubagentOpened,
-    /// What background work said that the TUI already draws from its own
-    /// channel. It rides the session's stream so the host hears it in order,
-    /// and the tab passes it on without looking. Goes once the TUI renders
-    /// from `SessionEvent`s (WP15).
-    #[serde(skip)]
-    HostOnly(Box<Envelope>),
     ToolSnapshot {
         id: String,
         snapshot: BufferSnapshot,

@@ -43,7 +43,7 @@ use maki_agent::{
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
     McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
     SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
-    TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
+    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
     result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
@@ -420,7 +420,7 @@ fn subagent_info_with_tx(
         answer_tx,
         control: Arc::default(),
         parent_call: None,
-        plugin: None,
+        plugin: Some(Arc::from(SLOW_TOOL)),
     }
 }
 
@@ -493,9 +493,13 @@ fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEven
     }))
 }
 
+/// The results of the turn's calls joined the history.
 fn tool_results_submitted() -> AgentEvent {
-    AgentEvent::ToolResultsSubmitted {
-        message: Box::new(Message::user(String::new())),
+    AgentEvent::HistoryAppended {
+        message: Box::new(Message {
+            content: vec![ContentBlock::tool_result(TASK_ID, TOOL_OUTPUT_LINE, false)],
+            ..Message::default()
+        }),
     }
 }
 
@@ -2491,19 +2495,34 @@ const MONITOR_NAME: &str = "ci-monitor";
 const MONITOR_PROMPT: &str = "Check CI now.";
 const SECOND_PROMPT: &str = "Check again.";
 
+/// The run whose agent the calls that move in these tests belong to.
+const MOVED_RUN: u64 = 1;
+
+/// What work off the turn says on the session's stream: stamped with the
+/// plugin behind it, under a run that may be over.
+fn task_event(app: &mut App, info: SubagentInfo, plugin: &str, event: AgentEvent, run_id: u64) {
+    app.update(Msg::Agent(Box::new(Envelope {
+        event,
+        subagent: Some(SubagentInfo {
+            plugin: Some(Arc::from(plugin)),
+            ..info
+        }),
+        run_id,
+    })));
+}
+
 /// What the relay of a plugin session sends: every event names the task and
 /// its first prompt, and none is bound to a run of the tab's agent.
 pub(crate) fn plugin_event(app: &mut App, event: AgentEvent) {
     let mut info = subagent_info(MONITOR_ID, MONITOR_NAME);
     info.prompt = Some(MONITOR_PROMPT.into());
-    app.deliver(
-        Envelope {
-            event,
-            subagent: Some(info),
-            run_id: 0,
-        },
-        Some(Arc::from(MONITOR_PLUGIN)),
-    );
+    task_event(app, info, MONITOR_PLUGIN, event, 0);
+}
+
+/// A plugin opened its session, which has yet to say a thing.
+pub(crate) fn open_plugin_task(app: &mut App, id: &str, name: &str) {
+    let info = subagent_info(id, name);
+    task_event(app, info, MONITOR_PLUGIN, AgentEvent::SubagentOpened, 0);
 }
 
 pub(crate) fn app_with_plugin_task() -> App {
@@ -2512,7 +2531,7 @@ pub(crate) fn app_with_plugin_task() -> App {
     app
 }
 
-fn monitor_turn() -> AgentEvent {
+pub(crate) fn monitor_turn() -> AgentEvent {
     turn_complete(
         TokenUsage::from(MONITOR_TURN),
         TEST_MODEL_SPEC,
@@ -2558,23 +2577,6 @@ fn plugin_task_opens_a_chat_by_id_with_its_first_prompt() {
     let tasks = serde_json::to_value(app.tasks()).unwrap();
     assert_eq!(tasks[1]["plugin"], MONITOR_PLUGIN);
     assert_eq!(tasks[0].get("plugin"), None);
-}
-
-/// A plugin session that never prompted has nothing to show, and must not
-/// land in the main chat the way a run-level event does.
-#[test]
-fn plugin_event_without_a_task_shows_nowhere() {
-    let mut app = test_app();
-    app.deliver(
-        Envelope {
-            event: AgentEvent::TextDelta { text: "x".into() },
-            subagent: None,
-            run_id: 0,
-        },
-        Some(Arc::from(MONITOR_PLUGIN)),
-    );
-    assert_eq!(app.chats.len(), 1);
-    assert_eq!(app.chats[0].message_count(), 0);
 }
 
 /// `Done` and `Error` end the prompt, not the session: the task goes idle
@@ -2886,6 +2888,7 @@ pub(crate) fn close_subagent_transcript(app: &mut App, id: &str) {
         tool_use_id: id.into(),
         messages: vec![],
     }));
+    app.update(subagent_msg(AgentEvent::StreamClosed, id, None));
 }
 
 pub(crate) fn finish_subagent(app: &mut App, id: &str, is_error: bool) {
@@ -2954,7 +2957,11 @@ pub(crate) fn streaming_app() -> App {
     app
 }
 
+/// The call `id` of the turn opens a subagent, which says its first word.
 pub(crate) fn start_subagent(app: &mut App, id: &str, name: &str) {
+    if !app.chats[MAIN_CHAT].has_tool(id) {
+        app.update(agent_msg(tool_start(id, TASK_TOOL)));
+    }
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "x".into() },
         id,
@@ -2978,11 +2985,7 @@ fn app_with_subagent() -> App {
 fn tasks_report_main_chat_then_subagent_outcomes() {
     let mut app = app_with_subagent_id("task1");
     for (id, name) in [("task2", "build"), ("task3", "deploy")] {
-        app.update(subagent_msg(
-            AgentEvent::TextDelta { text: "y".into() },
-            id,
-            Some(name),
-        ));
+        start_subagent(&mut app, id, name);
     }
     finish_subagent(&mut app, "task1", false);
     finish_subagent(&mut app, "task2", true);
@@ -2997,9 +3000,9 @@ fn tasks_report_main_chat_then_subagent_outcomes() {
         tasks,
         serde_json::json!([
             { "session": app.state.session.id, "id": "main", "name": "Main", "focused": true },
-            { "session": app.state.session.id, "id": "task1", "name": "research", "status": "done", "focused": false },
-            { "session": app.state.session.id, "id": "task2", "name": "build", "status": "error", "focused": false },
-            { "session": app.state.session.id, "id": "task3", "name": "deploy", "status": "working", "focused": false },
+            { "session": app.state.session.id, "id": "task1", "name": "research", "status": "done", "tool": TASK_TOOL, "focused": false },
+            { "session": app.state.session.id, "id": "task2", "name": "build", "status": "error", "tool": TASK_TOOL, "focused": false },
+            { "session": app.state.session.id, "id": "task3", "name": "deploy", "status": "working", "tool": TASK_TOOL, "focused": false },
         ])
     );
 }
@@ -3854,7 +3857,7 @@ fn open_login_text_field(app: &mut App) -> Style {
 
 fn open_deny_prompt(app: &mut App, scope: &str) {
     app.permission_prompt.push(
-        local_asker(IME_PROMPT_ID),
+        asker(IME_PROMPT_ID),
         ToolKey::native(IME_TOOL),
         vec![scope.into()],
         ProjectAnswers::Saved,
@@ -4352,7 +4355,7 @@ fn an_input_edit_meets_a_prompt_opened_since_the_last_frame() {
     draw_to_buffer(&mut app);
 
     app.permission_prompt.push(
-        local_asker("perm-1"),
+        asker(PROMPTED_ASK),
         maki_config::ToolKey::native("bash"),
         vec!["execute".into()],
         ProjectAnswers::Saved,
@@ -5630,7 +5633,7 @@ fn slash_noncommand_sends_as_prompt() {
     assert!(actions.iter().any(|a| matches!(a, Action::SendMessage(..))));
 }
 
-fn build_rewind_app() -> App {
+pub(super) fn build_rewind_app() -> App {
     let mut app = test_app();
     seed_rewind_session(app.state.session_mut());
     app
@@ -5696,7 +5699,7 @@ fn cursor_before(app: &App, index: usize) -> Cursor {
 }
 
 /// A rewind the host made: asked, then confirmed with what it left.
-fn rewind_confirmed(app: &mut App, entry: RewindEntry) -> Vec<Action> {
+pub(super) fn rewind_confirmed(app: &mut App, entry: RewindEntry) -> Vec<Action> {
     let emptied = entry.turn_index == 0;
     let mut actions = app.rewind_to(entry);
     let measured = app.state.context_size;
@@ -5704,7 +5707,7 @@ fn rewind_confirmed(app: &mut App, entry: RewindEntry) -> Vec<Action> {
     actions
 }
 
-fn rewind_to_second_turn() -> RewindEntry {
+pub(super) fn rewind_to_second_turn() -> RewindEntry {
     rewind_to_prompt("second prompt")
 }
 
@@ -5927,16 +5930,13 @@ fn app_with_subagent_tx(id: &str) -> (App, UnboundedReceiver<String>, UnboundedR
     app.status = Status::Streaming;
     app.run_id = 1;
     app.answer_tx = Some(main_tx);
+    app.update(agent_msg(tool_start(id, TASK_TOOL)));
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::TextDelta { text: "x".into() },
         subagent: Some(subagent_info_with_tx(id, "research", Some(sub_tx))),
         run_id: 1,
     })));
     (app, sub_rx, main_rx)
-}
-
-fn allow_once(ask_id: &str) -> String {
-    TaggedAnswer::new(ask_id, PermissionAnswer::AllowOnce).encode()
 }
 
 /// What the host says when it asks about {call} of {tool}.
@@ -6698,6 +6698,7 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
         output: None,
         render_header: None,
     }))));
+    start_subagent(&mut app, "task1", "research");
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
             id: "child-tool".into(),
@@ -6742,6 +6743,7 @@ fn main_shell_exclusion_does_not_protect_same_id_in_child_chat() {
         id: id.clone(),
         command: "true".into(),
     });
+    start_subagent(&mut app, "task1", "research");
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
             id: id.clone(),
@@ -8074,18 +8076,27 @@ fn open_permission_prompt(app: &mut App) {
     ask_tool_permission(app, "bash");
 }
 
-/// An ask the prompt answers on its own channel, as a plugin session's.
-pub(crate) fn local_asker(id: &str) -> Asker {
+/// The call {id} of the session, asked about under an ask of the same name.
+pub(crate) fn asker(id: &str) -> Asker {
     Asker {
         id: id.into(),
         subagent_id: None,
-        ask: None,
+        ask: AskId(id.into()),
     }
+}
+
+/// The ask [`ask_tool_permission`] opens the prompt with.
+const PROMPTED_ASK: &str = "perm-1";
+
+#[track_caller]
+fn assert_prompt_answered(app: &App) {
+    let answered = app.answered_asks.contains(&AskId(PROMPTED_ASK.into()));
+    assert!(answered, "{ASK_NOT_ANSWERED}");
 }
 
 pub(crate) fn ask_tool_permission(app: &mut App, tool: &str) {
     app.permission_prompt.push(
-        local_asker("perm-1"),
+        asker(PROMPTED_ASK),
         ToolKey::native(tool),
         vec!["execute".into()],
         ProjectAnswers::Saved,
@@ -8119,8 +8130,7 @@ fn permission_waits_for_a_focused_window(focused: bool) {
 /// `<C-c>` with no prompt open still go to the float.
 #[test]
 fn ctrl_c_denies_the_permission_prompt_under_a_focused_float() {
-    let mut app = test_app();
-    let mut answer_rx = answer_channel(&mut app);
+    let mut app = streaming_app();
     let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
 
     app.update(Msg::Key(kb::QUIT.to_key_event()));
@@ -8135,14 +8145,13 @@ fn ctrl_c_denies_the_permission_prompt_under_a_focused_float() {
     app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert!(!took_a_key(&mut events));
     assert!(!app.permission_prompt.is_open());
-    assert!(answer_rx.try_recv().is_ok());
+    assert_prompt_answered(&app);
     assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
 }
 
 #[test]
 fn permission_answers_before_the_plan_form_once_the_float_closes() {
-    let mut app = test_app();
-    let mut answer_rx = answer_channel(&mut app);
+    let mut app = streaming_app();
     open_plan_form(&mut app);
     let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
     open_permission_prompt(&mut app);
@@ -8159,8 +8168,7 @@ fn permission_answers_before_the_plan_form_once_the_float_closes() {
     assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
     let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
     assert!(!app.permission_prompt.is_open());
-    assert!(answer_rx.try_recv().is_ok());
-    assert!(actions.is_empty());
+    assert_allowed(&actions, PROMPTED_ASK);
     assert!(app.plan_form.is_visible());
     assert_eq!(app.state.mode, Mode::Plan);
 }
@@ -8172,8 +8180,7 @@ fn permission_answers_before_the_plan_form_once_the_float_closes() {
 #[test]
 fn a_focused_split_does_not_take_keys_from_the_permission_prompt() {
     for split in [Split::Below, Split::Left] {
-        let mut app = test_app();
-        let mut answer_rx = answer_channel(&mut app);
+        let mut app = streaming_app();
         open_split_window(&mut app, split);
         open_permission_prompt(&mut app);
 
@@ -8181,7 +8188,7 @@ fn a_focused_split_does_not_take_keys_from_the_permission_prompt() {
         assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission, "{split:?}");
         press(&mut app, KeyCode::Char('y'));
         assert!(!app.permission_prompt.is_open(), "{split:?}");
-        assert!(answer_rx.try_recv().is_ok(), "{split:?}");
+        assert_prompt_answered(&app);
         assert_eq!(
             app.keyboard_owner(),
             KeyboardOwner::FocusedSplit,
@@ -8194,8 +8201,7 @@ fn a_focused_split_does_not_take_keys_from_the_permission_prompt() {
 /// `y` meant for the prompt that is the only thing on screen.
 #[test]
 fn a_hidden_focused_float_gives_the_keys_back_to_the_permission_prompt() {
-    let mut app = test_app();
-    let mut answer_rx = answer_channel(&mut app);
+    let mut app = streaming_app();
     let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
     open_permission_prompt(&mut app);
     assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
@@ -8209,15 +8215,14 @@ fn a_hidden_focused_float_gives_the_keys_back_to_the_permission_prompt() {
     press(&mut app, KeyCode::Char('y'));
     assert!(!took_a_key(&mut events));
     assert!(!app.permission_prompt.is_open());
-    assert!(answer_rx.try_recv().is_ok());
+    assert_prompt_answered(&app);
 }
 
 /// A visible float sized to nothing paints nothing, so once a frame has gone
 /// by it is not on screen and the prompt keeps the keys.
 #[test]
 fn a_focused_float_sized_to_nothing_leaves_the_keys_to_the_permission_prompt() {
-    let mut app = test_app();
-    let mut answer_rx = answer_channel(&mut app);
+    let mut app = streaming_app();
     let (event_tx, mut events) = unbounded_channel::<WinEvent>();
     let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
     let config = FloatConfig {
@@ -8235,7 +8240,7 @@ fn a_focused_float_sized_to_nothing_leaves_the_keys_to_the_permission_prompt() {
     press(&mut app, KeyCode::Char('y'));
     assert!(!took_a_key(&mut events));
     assert!(!app.permission_prompt.is_open());
-    assert!(answer_rx.try_recv().is_ok());
+    assert_prompt_answered(&app);
 }
 
 pub(crate) fn answer_permission(app: &mut App) {
@@ -10391,7 +10396,7 @@ fn a_pending_permission_prompt_answers_before_the_package_review() {
         plan: PackPlan::default(),
     });
     app.permission_prompt.push(
-        local_asker("id"),
+        asker("id"),
         maki_config::ToolKey::native("bash"),
         vec!["execute".into()],
         ProjectAnswers::Saved,
@@ -10462,28 +10467,32 @@ fn workflow_toggle_flows_into_agent_input() {
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_OFF_MSG));
 }
 
-/// Workflow sessions have synthetic ids that no ToolDone matches, so
-/// SubagentHistory is what finishes their chat.
-#[test]
-fn subagent_history_finishes_workflow_chat() {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "sub".into() },
-        "session-abc",
-        Some("researcher"),
-    ));
-    assert_eq!(app.chats.len(), 2);
-    assert!(!app.chats[1].is_finished());
+const WORKFLOW_CALL: &str = "toolu_workflow";
+const WORKFLOW_SESSION: &str = "session-abc";
 
-    app.update(agent_msg_with_run_id(
-        AgentEvent::SubagentHistory {
-            tool_use_id: "session-abc".into(),
-            messages: vec![],
-        },
-        1,
-    ));
+/// Workflow sessions have synthetic ids that no ToolDone matches, so their
+/// close is what finishes their chat.
+#[test]
+fn the_close_of_a_workflow_session_finishes_its_chat() {
+    let mut app = streaming_app();
+    app.update(agent_msg(tool_start(WORKFLOW_CALL, SLOW_TOOL)));
+    for event in [
+        AgentEvent::TextDelta { text: "x".into() },
+        AgentEvent::StreamClosed,
+    ] {
+        assert!(!app.chats.last().unwrap().is_finished());
+        let info = SubagentInfo {
+            parent_call: Some(WORKFLOW_CALL.into()),
+            ..subagent_info(WORKFLOW_SESSION, RESEARCH_NAME)
+        };
+        app.update(Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(info),
+            run_id: app.run_id,
+        })));
+        assert_eq!(app.chats.len(), 2);
+    }
+
     assert!(app.chats[1].is_finished());
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
@@ -11248,13 +11257,12 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
     );
 }
 
-/// Ctrl+C denies the ask on screen instead of quitting. A host ask's denial
-/// goes back to the host as a command.
-#[test_case(|app| ask_tool_permission(app, ASKED_TOOL), None ; "a_plugin_sessions_ask")]
-#[test_case(|app| host_asks(app, FIRST_ASK, ASKED_TOOL, None), Some(FIRST_ASK) ; "a_host_ask")]
-fn ctrl_c_denies_permission_prompt(ask: fn(&mut App), denied: Option<&str>) {
+/// Ctrl+C denies the ask on screen instead of quitting, and the denial goes
+/// back to the host as a command.
+#[test]
+fn ctrl_c_denies_permission_prompt() {
     let mut app = test_app();
-    ask(&mut app);
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
     assert!(app.permission_prompt.is_open());
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
@@ -11269,8 +11277,7 @@ fn ctrl_c_denies_permission_prompt(ask: fn(&mut App), denied: Option<&str>) {
         ] => Some(ask.0.as_str()),
         _ => None,
     };
-    assert_eq!(sent, denied);
-    assert_eq!(actions.len(), usize::from(denied.is_some()));
+    assert_eq!(sent, Some(FIRST_ASK));
 }
 
 const TEST_AREA: Rect = Rect {
@@ -11486,7 +11493,7 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
     open_split_window(&mut app, maki_lua::Split::Left);
     open_split_window(&mut app, maki_lua::Split::Above);
     app.permission_prompt.push(
-        local_asker("perm-1"),
+        asker(PROMPTED_ASK),
         maki_config::ToolKey::native("bash"),
         vec!["ls".into()],
         ProjectAnswers::Saved,
@@ -11583,11 +11590,7 @@ fn an_ended_task_lets_go_of_its_answer_sender(setup: fn(&mut App), end: fn(&mut 
 #[test]
 fn multiple_subagents_cancel_one_other_unaffected() {
     let mut app = app_with_subagent_id(TASK_ID);
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "y".into() },
-        "task2",
-        Some("build"),
-    ));
+    start_subagent(&mut app, "task2", "build");
     assert_eq!(app.chats.len(), 3);
 
     app.active_chat = *app.chat_index.get("task2").unwrap();
@@ -11936,7 +11939,7 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
     app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.permission_prompt.push(
-        local_asker("id"),
+        asker("id"),
         maki_config::ToolKey::native("bash"),
         vec!["execute".into()],
         ProjectAnswers::Saved,
@@ -11951,7 +11954,7 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
 
     app.permission_prompt.close();
     app.permission_prompt.push(
-        local_asker("id"),
+        asker("id"),
         maki_config::ToolKey::Wildcard,
         vec![],
         ProjectAnswers::Saved,
@@ -12429,6 +12432,53 @@ fn loading_ends_the_previous_session_only_when_the_id_changes(same: bool) {
 
 const LOADED_MODEL_IGNORED: &str =
     "a load runs on the model the caller resolved, and records it on the session";
+
+const STORED_SPEND: TokenUsage = TokenUsage {
+    input: 4_000,
+    output: 500,
+    cache_creation: 0,
+    cache_read: 0,
+    cost: None,
+};
+const STORED_COST: f64 = 1.5;
+const NEXT_TURN: TokenUsage = TokenUsage {
+    input: 100,
+    output: 20,
+    cache_creation: 0,
+    cache_read: 0,
+    cost: None,
+};
+const NEXT_TURN_COST: f64 = 0.25;
+
+/// The session's events count from zero, on top of what its file says and
+/// without what the session before it spent.
+#[test]
+fn a_loaded_session_goes_on_from_its_stored_spend() {
+    let (_tmp, dir, _writer, mut app) = tempdir_app();
+    let turn = || turn_complete(NEXT_TURN, TEST_MODEL_SPEC, Some(NEXT_TURN_COST));
+    let mut stored = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    stored.push_message(Message::user(STORED_SESSION_TEXT.into()));
+    stored.token_usage = STORED_SPEND;
+    stored.add_model_usage(
+        TEST_MODEL_SPEC,
+        "",
+        STORED_SPEND.billed_with_subsidised_list_cost(Some(STORED_COST), None),
+    );
+    stored
+        .save(&SessionClaim::acquire(stored.id, &dir).unwrap(), &dir)
+        .unwrap();
+    app.update(agent_msg_with_run_id(turn(), app.run_id));
+
+    load_session(&mut app, stored.id, &test_model());
+    assert_eq!(app.state.token_usage, STORED_SPEND);
+    assert_eq!(app.state.cost, Some(STORED_COST));
+
+    app.update(agent_msg_with_run_id(turn(), app.run_id));
+    let mut spent = STORED_SPEND;
+    spent += NEXT_TURN;
+    assert_eq!(app.state.token_usage, spent);
+    assert_eq!(app.state.cost, Some(STORED_COST + NEXT_TURN_COST));
+}
 
 /// Two traps in one switch. `drop_live_history` has to drop the mirror
 /// handle, or the old agent's messages land under the freshly loaded id. And
@@ -13354,11 +13404,7 @@ fn stopping_a_task_cancels_the_subagents_it_started() {
     const DONE_CHILD_ID: &str = "toolu_done_child";
     let (mut app, _buf) = app_with_moved_call();
     for id in [CHILD_ID, DONE_CHILD_ID] {
-        app.update(subagent_msg(
-            AgentEvent::TextDelta { text: "y".into() },
-            id,
-            Some(id),
-        ));
+        start_subagent(&mut app, id, id);
         let idx = app.chat_of_task(id).unwrap();
         app.chats[idx].parent = Some(TaskParent::Started(MOVED_ID.into()));
     }
@@ -13371,21 +13417,15 @@ fn stopping_a_task_cancels_the_subagents_it_started() {
     assert_eq!(status(&app, DONE_CHILD_ID), TaskStatus::Done);
 }
 
-const NESTED_ID: &str = "toolu_batch_child";
+pub(crate) const NESTED_ID: &str = "toolu_batch_child";
 const LATE_SUB_TOOL_ID: &str = "sub_t2";
 const NEXT_RUN_PROMPT: &str = "meanwhile";
 
-/// What a subagent's relay sends once its call moved: the plugin task way,
-/// bound to no run.
+/// What a subagent's relay sends once its call moved, still under the run the
+/// call left.
 pub(crate) fn moved_subagent_event(app: &mut App, id: &str, event: AgentEvent) {
-    app.deliver(
-        Envelope {
-            event,
-            subagent: Some(subagent_info(id, RESEARCH_NAME)),
-            run_id: 0,
-        },
-        Some(Arc::from(SLOW_TOOL)),
-    );
+    let info = subagent_info(id, RESEARCH_NAME);
+    task_event(app, info, SLOW_TOOL, event, MOVED_RUN);
 }
 
 /// A running call of the turn whose subagent already spoke the run's way.
@@ -13404,9 +13444,9 @@ fn receive_moved_event(app: &mut App) {
     moved_subagent_event(app, TASK_ID, AgentEvent::TextDelta { text: "x".into() });
 }
 
-/// The receipt comes the run's way and the subagent's first moved event the
-/// plugin task way, so either can land first. Whichever does adopts the chat,
-/// the rest change nothing, and the turn's end leaves it running.
+/// The subagent switches to the background on its own task and the receipt
+/// comes from the dispatcher, so either can land first. The receipt adopts
+/// the chat, once, and the turn's end leaves it running.
 #[test_case(receive_receipt, receive_moved_event ; "receipt_first")]
 #[test_case(receive_moved_event, receive_receipt ; "moved_event_first")]
 fn a_moved_subagents_chat_is_adopted_once_in_either_order(
@@ -13454,29 +13494,40 @@ fn an_adopted_subagents_events_outlive_its_run() {
     assert_eq!(app.chats[1].in_progress_count(), 2);
 }
 
-/// The sender lives on the chat, not the turn, so a moved subagent asking
-/// after the turn ended still gets its answer, and the main agent none.
+/// The host raises the ask of a moved subagent like any other, after its turn
+/// ended too. The tab asks once, however often it hears of it, and answers
+/// the host alone.
 #[test]
 fn a_moved_subagent_asking_after_its_turn_ended_gets_its_answer() {
-    let (mut app, mut sub_rx, main_rx) = app_with_subagent_tx(TASK_ID);
+    let (mut app, sub_rx, main_rx) = app_with_subagent_tx(TASK_ID);
     receive_receipt(&mut app);
     end_turn(&mut app);
 
+    ask_as_the_moved_subagent(&mut app);
+    let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
+
+    assert_allowed(&actions, FIRST_ASK);
+    assert!(!app.permission_prompt.is_open());
+    assert!(sub_rx.is_empty(), "the host hands the answer on");
+    assert!(main_rx.is_empty());
+}
+
+/// The agent's own request reaches the tab too, and only the host's ask of it
+/// may open a prompt.
+fn ask_as_the_moved_subagent(app: &mut App) {
     moved_subagent_event(
-        &mut app,
+        app,
         TASK_ID,
         AgentEvent::PermissionRequest {
             id: FIRST_ASK.into(),
-            tool: ToolKey::native("bash"),
+            tool: ToolKey::native(ASKED_TOOL),
             scopes: vec!["ls".into()],
             reason: None,
         },
     );
+    assert!(!app.permission_prompt.is_open());
+    host_asks(app, FIRST_ASK, ASKED_TOOL, Some(TASK_ID));
     assert!(app.permission_prompt.is_open());
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-
-    assert_eq!(sub_rx.try_recv().unwrap(), allow_once(FIRST_ASK));
-    assert!(main_rx.is_empty());
 }
 
 /// Cancelling the turn and the rewind picker both clear every queued ask, so
@@ -13484,51 +13535,31 @@ fn a_moved_subagent_asking_after_its_turn_ended_gets_its_answer() {
 /// on one: the prompt takes the keys first, Esc included.
 #[test]
 fn esc_cannot_cancel_the_turn_over_a_moved_subagents_ask() {
-    let (mut app, mut sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
+    let (mut app, _sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
     receive_receipt(&mut app);
-    moved_subagent_event(
-        &mut app,
-        TASK_ID,
-        AgentEvent::PermissionRequest {
-            id: FIRST_ASK.into(),
-            tool: ToolKey::native("bash"),
-            scopes: vec!["ls".into()],
-            reason: None,
-        },
-    );
+    ask_as_the_moved_subagent(&mut app);
 
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
     assert!(actions.is_empty());
     assert_eq!(app.status, Status::Streaming);
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_eq!(sub_rx.try_recv().unwrap(), allow_once(FIRST_ASK));
+    let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
+    assert_allowed(&actions, FIRST_ASK);
 }
 
-fn nested_first_event(app: &mut App) {
-    moved_subagent_event(app, NESTED_ID, AgentEvent::TextDelta { text: "x".into() });
-}
-
-fn nested_opened_by_the_host(app: &mut App) {
-    app.open_plugin_task(
-        &subagent_info(NESTED_ID, RESEARCH_NAME),
-        Arc::from(SLOW_TOOL),
-    );
-}
-
-/// A subagent nested in a moved batch has no receipt of its own. Its first
-/// event the plugin task way adopts its tab, and so does the host opening
-/// it at the move, which keeps a quiet one from failing at the turn's end.
-/// Esc there stops it by its own id, not the batch's.
-#[test_case(nested_first_event        ; "first_event")]
-#[test_case(nested_opened_by_the_host ; "opened_at_the_move")]
-fn esc_in_an_adopted_nested_subagents_tab_stops_it_by_its_own_id(adopt: fn(&mut App)) {
+/// A subagent nested in a moved batch has no receipt of its own. It names the
+/// batch from its first word, so the batch's receipt adopts its tab too, which
+/// keeps a quiet one from failing at the turn's end. Esc there stops it by its
+/// own id, not the batch's.
+#[test_case(|_| {} ; "a_quiet_one")]
+#[test_case(|app: &mut App| nested_event(app, AgentEvent::TextDelta { text: "y".into() }) ; "one_that_goes_on")]
+fn esc_in_an_adopted_nested_subagents_tab_stops_it_by_its_own_id(after_the_move: fn(&mut App)) {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(MOVED_ID, SLOW_TOOL)));
-    start_subagent(&mut app, NESTED_ID, RESEARCH_NAME);
+    nested_event(&mut app, AgentEvent::TextDelta { text: "x".into() });
     app.update(agent_msg(moved_done(MOVED_ID)));
-    adopt(&mut app);
+    after_the_move(&mut app);
     end_turn(&mut app);
 
     app.focus_task(NESTED_ID).unwrap();
@@ -13547,6 +13578,15 @@ fn esc_in_an_adopted_nested_subagents_tab_stops_it_by_its_own_id(adopt: fn(&mut 
         app.chats[app.active_chat].task_status(),
         TaskStatus::Cancelled
     );
+}
+
+/// What a subagent the call [`MOVED_ID`] started says.
+pub(crate) fn nested_event(app: &mut App, event: AgentEvent) {
+    let info = SubagentInfo {
+        parent_call: Some(MOVED_ID.into()),
+        ..subagent_info(NESTED_ID, RESEARCH_NAME)
+    };
+    task_event(app, info, SLOW_TOOL, event, MOVED_RUN);
 }
 
 const NESTED_TASK_ID: &str = "toolu_nested_task";
@@ -13577,30 +13617,16 @@ const MOVED_OPTS: RequestOptions = RequestOptions {
 };
 
 fn speak_after_the_move(app: &mut App, info: SubagentInfo) {
-    app.deliver(
-        Envelope {
-            event: AgentEvent::TextDelta { text: "x".into() },
-            subagent: Some(info),
-            run_id: 0,
-        },
-        Some(Arc::from(SLOW_TOOL)),
-    );
-}
-
-fn opened_at_the_move(app: &mut App, info: SubagentInfo) {
-    app.open_plugin_task(&info, Arc::from(SLOW_TOOL));
+    let event = AgentEvent::TextDelta { text: "x".into() };
+    task_event(app, info, SLOW_TOOL, event, MOVED_RUN);
 }
 
 /// A `task` call that moved before its subagent spoke got a tab copied from
-/// its row. Whatever names the session first, its first event or the host
-/// opening it, completes the tab: it takes messages and answers prompts,
-/// and shows the prompt the subagent was given, once, the way a tab the
-/// subagent opened itself does.
-#[test_case(speak_after_the_move ; "first_event")]
-#[test_case(opened_at_the_move   ; "opened_by_the_host")]
-fn a_task_call_moved_before_its_subagent_spoke_gets_a_full_tab(
-    name_session: fn(&mut App, SubagentInfo),
-) {
+/// its row. The first event of the session completes the tab: it takes
+/// messages and login retries, and shows the prompt the subagent was given,
+/// once, the way a tab the subagent opened itself does.
+#[test]
+fn a_task_call_moved_before_its_subagent_spoke_gets_a_full_tab() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(MOVED_ID, SLOW_TOOL)));
     app.update(agent_msg(moved_done(MOVED_ID)));
@@ -13612,7 +13638,7 @@ fn a_task_call_moved_before_its_subagent_spoke_gets_a_full_tab(
     info.control = Arc::clone(&control);
     info.prompt = Some(SUBAGENT_PROMPT.into());
 
-    name_session(&mut app, info.clone());
+    speak_after_the_move(&mut app, info.clone());
     speak_after_the_move(&mut app, info);
 
     assert_eq!(app.chats.len(), 2);
@@ -13655,16 +13681,32 @@ fn running_subagent_call(app: &mut App) -> Option<Arc<SharedBuf>> {
     None
 }
 
-/// What the plugin that took the call sends when the call ends.
+/// What the plugin that took the call says when it ends, under the run the
+/// call left.
+pub(crate) fn end_moved_call(app: &mut App, id: &str, end: TaskEnd, output: Option<&str>) {
+    let ended = moved_call_ended(id, end, output);
+    app.update(agent_msg_with_run_id(ended, MOVED_RUN));
+}
+
+pub(crate) fn moved_call_ended(id: &str, end: TaskEnd, output: Option<&str>) -> AgentEvent {
+    let done = output.map(|text| {
+        let output = ToolOutput::Plain(text.into());
+        Box::new(ToolDoneEvent::new(
+            id.into(),
+            SLOW_TOOL.into(),
+            output,
+            end == TaskEnd::Failed,
+        ))
+    });
+    AgentEvent::MovedCallEnded {
+        id: id.into(),
+        end,
+        done,
+    }
+}
+
 fn deliver_moved_result(app: &mut App) {
-    app.deliver(
-        Envelope {
-            event: slow_tool_done(MOVED_ID, false),
-            subagent: None,
-            run_id: 0,
-        },
-        Some(Arc::from(SLOW_TOOL)),
-    );
+    end_moved_call(app, MOVED_ID, TaskEnd::Finished, Some(TOOL_OUTPUT_LINE));
 }
 
 fn moved_badge_outcome(app: &App) -> Option<Option<BackgroundOutcome>> {
@@ -13794,21 +13836,12 @@ fn a_call_moved_out_of_a_subagent_gets_its_own_task() {
     };
     assert_eq!(badge_outcome(&app), Some(None));
 
-    for event in [
-        slow_tool_done(SUB_MOVED_ID, false),
-        AgentEvent::StreamClosed,
-    ] {
-        app.deliver(
-            Envelope {
-                event,
-                subagent: None,
-                run_id: 0,
-            },
-            Some(Arc::from(SLOW_TOOL)),
-        );
-    }
+    let ended = moved_call_ended(SUB_MOVED_ID, TaskEnd::Finished, Some(TOOL_OUTPUT_LINE));
+    app.update(subagent_msg(ended, TASK_ID, Some(RESEARCH_NAME)));
 
     assert_eq!(app.chats[tab].task_status(), TaskStatus::Done);
+    let shown = app.chats[tab].tool_message(SUB_MOVED_ID).unwrap();
+    assert!(shown.text.contains(TOOL_OUTPUT_LINE), "{}", shown.text);
     assert_eq!(badge_outcome(&app), Some(Some(BackgroundOutcome::Done)));
     assert_eq!(app.chats[subagent].task_status(), TaskStatus::Working);
 }
@@ -13887,14 +13920,7 @@ fn a_final_result_that_beats_its_receipt_still_ends_the_task() {
         id: MOVED_ID.into(),
         body: Arc::clone(&buf),
     }));
-    app.deliver(
-        Envelope {
-            event: slow_tool_done(MOVED_ID, false),
-            subagent: None,
-            run_id: 0,
-        },
-        Some(Arc::from(SLOW_TOOL)),
-    );
+    deliver_moved_result(&mut app);
 
     app.update(agent_msg(moved_done(MOVED_ID)));
 
@@ -13919,16 +13945,9 @@ fn a_final_result_after_its_tab_was_deleted_is_dropped() {
     app.stop_task(MOVED_ID).unwrap();
     app.remove_task(MOVED_ID).unwrap();
 
-    app.deliver(
-        Envelope {
-            event: slow_tool_done(MOVED_ID, false),
-            subagent: None,
-            run_id: 0,
-        },
-        Some(Arc::from(SLOW_TOOL)),
-    );
+    deliver_moved_result(&mut app);
 
-    assert!(app.early_finals.is_empty());
+    assert!(app.chat_of_task(MOVED_ID).is_err());
     assert_eq!(
         app.chats[MAIN_CHAT]
             .tool_message(MOVED_ID)
@@ -13944,14 +13963,7 @@ fn a_final_result_after_its_tab_was_deleted_is_dropped() {
 fn clicking_a_moved_row_whose_tab_is_gone_takes_the_rows_own_click() {
     let (mut app, _buf) = app_with_moved_call();
     end_turn(&mut app);
-    app.deliver(
-        Envelope {
-            event: slow_tool_done(MOVED_ID, false),
-            subagent: None,
-            run_id: 0,
-        },
-        Some(Arc::from(SLOW_TOOL)),
-    );
+    deliver_moved_result(&mut app);
     app.remove_task(MOVED_ID).unwrap();
     let zone = Rect::new(0, 0, 80, 20);
     set_zone(&mut app, SelectionZone::Messages, zone);
@@ -14011,6 +14023,59 @@ fn one_enter_retries_every_run_parked_on_auth(esc_first: bool) {
     assert_eq!(main_rx.try_recv().is_ok(), !esc_first);
     assert!(!app.chats[MAIN_CHAT].auth_parked);
     assert!(!app.chats[tab].auth_parked);
+}
+
+fn login_lapses() -> AgentEvent {
+    AgentEvent::AuthRequired
+}
+
+fn subagent_goes_on() -> AgentEvent {
+    AgentEvent::TextDelta {
+        text: TOOL_OUTPUT_LINE.into(),
+    }
+}
+
+fn subagent_closes() -> AgentEvent {
+    AgentEvent::StreamClosed
+}
+
+/// What happens before the receipt of a call lands.
+enum BeforeReceipt {
+    Esc,
+    Says(fn() -> AgentEvent),
+}
+
+/// Esc sweeps the chat ahead of the receipt that adopts it, and a chat that was
+/// swept cannot park. The subagent says nothing more until the login is
+/// retried, so the receipt has to park it.
+#[test_case(&[BeforeReceipt::Esc, BeforeReceipt::Says(login_lapses)], true ; "lapsed_after_esc")]
+#[test_case(&[BeforeReceipt::Says(login_lapses), BeforeReceipt::Esc], true ; "lapsed_before_esc")]
+#[test_case(&[BeforeReceipt::Esc, BeforeReceipt::Says(login_lapses), BeforeReceipt::Says(subagent_goes_on)], false ; "went_on")]
+#[test_case(&[BeforeReceipt::Esc, BeforeReceipt::Says(login_lapses), BeforeReceipt::Says(subagent_closes)], false ; "closed")]
+fn a_login_that_lapsed_as_esc_hit_is_retried_once_its_call_moved(
+    steps: &[BeforeReceipt],
+    parked: bool,
+) {
+    let mut app = streaming_app();
+    app.update(agent_msg(tool_start(MOVED_ID, SLOW_TOOL)));
+    let (answer_tx, mut answers) = unbounded_channel();
+    let info = subagent_info_with_tx(MOVED_ID, RESEARCH_NAME, Some(answer_tx));
+    speak_after_the_move(&mut app, info.clone());
+    for step in steps {
+        match step {
+            BeforeReceipt::Esc => cancel_app(&mut app),
+            BeforeReceipt::Says(event) => {
+                task_event(&mut app, info.clone(), SLOW_TOOL, event(), MOVED_RUN);
+            }
+        }
+    }
+    app.update(agent_msg(moved_done(MOVED_ID)));
+
+    let tab = app.chat_of_task(MOVED_ID).unwrap();
+    assert_eq!(app.chats[tab].auth_parked, parked);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(answers.try_recv().is_ok(), parked);
+    assert!(app.lapsed_logins.is_empty());
 }
 
 /// A task off the turn waiting on auth holds nothing of the main session:
@@ -14098,23 +14163,16 @@ fn a_moved_subagent_works_until_its_call_ends() {
     assert_eq!(app.running_background_tasks().count(), 1);
 }
 
-/// A session a moved call opens shows up idle, and no prompt of it says so
-/// when it starts. Its run's own events are what mark it working.
+/// A session a plugin opened on its own shows up idle, and no prompt of it says
+/// so when it starts. Its run's own events are what mark it working.
 #[test]
-fn a_session_opened_under_a_moved_call_works_once_it_runs() {
+fn a_plugins_own_session_works_once_it_runs() {
     let mut app = test_app();
-    app.open_plugin_task(
-        &subagent_info(NESTED_TASK_ID, RESEARCH_NAME),
-        Arc::from(SLOW_TOOL),
-    );
-    let tab = app.chat_of_task(NESTED_TASK_ID).unwrap();
+    open_plugin_task(&mut app, MONITOR_ID, MONITOR_NAME);
+    let tab = app.chat_of_task(MONITOR_ID).unwrap();
     assert_eq!(app.chats[tab].task_status(), TaskStatus::Idle);
 
-    moved_subagent_event(
-        &mut app,
-        NESTED_TASK_ID,
-        AgentEvent::TextDelta { text: "x".into() },
-    );
+    plugin_event(&mut app, AgentEvent::TextDelta { text: "x".into() });
 
     assert_eq!(app.chats[tab].task_status(), TaskStatus::Working);
 }

@@ -197,7 +197,8 @@ pub struct History {
     /// Hears every change to the messages, once and in order. Set once by
     /// whoever owns the session's history, so what a frontend appends between
     /// runs, like the results that close a dropped run's calls, still reaches
-    /// the host, and the channel outlives no session. A run never sets it.
+    /// the host, and the channel outlives no session. A run never sets it, and
+    /// only names itself in it, see [`Self::report_under`].
     reports: Option<EventSender>,
     /// Next to the messages, since it has to live as long as the conversation
     /// and not one run. See [`Self::with_call_ids`].
@@ -236,6 +237,15 @@ impl History {
     pub fn reporting_to(mut self, events: EventSender) -> Self {
         self.reports = Some(events);
         self
+    }
+
+    /// What changes from here on is of run `run_id`, so a frontend can tell
+    /// what the run it follows committed from what a cancelled one still does.
+    /// A change between two runs goes under the one before it.
+    pub(crate) fn report_under(&mut self, run_id: u64) {
+        if let Some(reports) = &mut self.reports {
+            *reports = reports.with_run_id(run_id);
+        }
     }
 
     /// Call before [`Self::with_mirror`], which publishes.

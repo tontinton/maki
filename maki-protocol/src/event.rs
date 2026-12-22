@@ -115,14 +115,15 @@ pub enum SessionEvent {
         message: String,
     },
     /// A plugin changed the run in a way the transcript alone would not show,
-    /// or a queued item joined the run in flight.
+    /// a queued item joined the run in flight, or a subagent read a message.
     Steered {
         kind: SteerKind,
         text: String,
         /// The queued item that joined the run in flight at a turn boundary
         /// (`SteerKind::Interrupted`). It leaves the queue and the open root
         /// run's cause names it from here on, so that run's `RunEnded` is
-        /// its terminal fact, and no `Queue` restates it.
+        /// its terminal fact, and no `Queue` restates it. `None` for a
+        /// message a subagent read, which was never in the queue.
         item: Option<QueueItemId>,
     },
     /// The transcript line of an observation the loop accepted, like a
@@ -576,7 +577,8 @@ pub enum SteerKind {
     CompactDeferred,
     CompactContinued,
     /// A prompt queued behind the run reached the model at a turn
-    /// boundary, so the run answers it. `text` is the prompt.
+    /// boundary, so the run answers it. Under a subagent's origin, a message
+    /// that subagent read. `text` is the prompt.
     Interrupted,
     #[serde(skip)]
     Unknown(Value),

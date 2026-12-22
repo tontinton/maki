@@ -13,6 +13,7 @@ mod mouse;
 mod plan_form;
 mod queue;
 mod session;
+mod session_events;
 pub(crate) mod session_state;
 pub(crate) mod shell;
 pub(crate) mod tasks;
@@ -47,7 +48,7 @@ use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
-use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::permission_prompt::{AnsweredRequest, PermissionPrompt};
 use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
@@ -64,10 +65,11 @@ use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
-use maki_agent::permissions::{PermissionManager, TaggedAnswer};
+use maki_agent::permissions::PermissionManager;
+#[cfg(test)]
+use maki_agent::{AgentEvent, Envelope};
 use maki_agent::{
-    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
-    SharedMessages, ToolPart,
+    McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox, SharedMessages, SubagentInfo,
 };
 use maki_config::PermissionRule;
 use maki_config::UiConfig;
@@ -79,9 +81,9 @@ use maki_lua::{
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
-use maki_protocol::{AskId, BtwId};
+use maki_protocol::{AskId, BtwId, SessionView};
 use maki_providers::models_cache::ModelList;
-use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
+use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_expanded_providers, persist_thinking};
@@ -93,6 +95,7 @@ use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
+use agent_events::TabProjection;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
@@ -104,7 +107,7 @@ use plan_form::PlanAction;
 use plan_form::PlanAnswers;
 pub(crate) use queue::{MessageQueue, SubmitOutcome};
 pub(crate) use session::session_has_content;
-use session_state::SessionState;
+use session_state::{SessionState, Spend};
 use shell::ShellPrefix;
 use typeahead::{Hold, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
@@ -513,17 +516,18 @@ fn notification_preview<'a>(chunks: impl Iterator<Item = &'a str>) -> Option<Str
     (!preview.is_empty()).then_some(preview)
 }
 
-fn normalize_preview(text: &str) -> Option<String> {
+pub(crate) fn normalize_preview(text: &str) -> Option<String> {
     notification_preview(std::iter::once(text))
 }
 
+/// The marker history keeps for a reply without text is nothing to quote.
 pub(crate) fn turn_response(message: &Message) -> Option<String> {
     if message.has_tool_calls() {
         return None;
     }
 
     notification_preview(message.content.iter().filter_map(|block| match block {
-        ContentBlock::Text { text } => Some(text.as_str()),
+        ContentBlock::Text { text } if text != EMPTY_RESPONSE_MARKER => Some(text.as_str()),
         _ => None,
     }))
 }
@@ -532,7 +536,12 @@ pub enum Msg {
     Key(KeyEvent),
     Paste(String),
     Mouse(MouseEvent),
-    Scroll { column: u16, row: u16, delta: i32 },
+    Scroll {
+        column: u16,
+        row: u16,
+        delta: i32,
+    },
+    #[cfg(test)]
     Agent(Box<Envelope>),
 }
 
@@ -607,13 +616,17 @@ pub struct App {
     /// ends too. Only the event loop sees every session, so it keeps this.
     pub(crate) background_elsewhere: usize,
     pub(super) background_moves: BackgroundMoves,
-    /// Final results of moved calls whose receipt has not landed yet. The two
-    /// travel on different channels, and the receipt opens the tab.
-    pub(super) early_finals: HashMap<String, AgentEvent>,
-    /// The last parts each call reported, by call id. Kept from the first
-    /// report, since a call reports before it moves and `/tasks` lists the
-    /// parts only after.
-    pub(super) tool_parts: HashMap<String, Vec<ToolPart>>,
+    /// The session as its events tell it, see [`Self::follow`].
+    pub(super) view: SessionView,
+    pub(super) projection: TabProjection,
+    /// The first run of the session on screen. A session swap keeps the
+    /// stream, on which the one before may go on speaking.
+    pub(crate) runs_from: u64,
+    stored_spend: Spend,
+    /// The subagents that wait on a lapsed login, by the call that opened
+    /// them, with the handles to retry it. A chat that Esc swept cannot be
+    /// parked until the receipt of its call adopts it.
+    lapsed_logins: HashMap<String, SubagentInfo>,
 
     pub(crate) storage: StateDir,
     /// The folder trust state this run was started with. Frozen at startup on
@@ -693,6 +706,7 @@ impl App {
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
         let state = SessionState::from_session(session, model, &storage);
+        let stored_spend = Spend::of(&state);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(
@@ -763,8 +777,11 @@ impl App {
             last_quit: None,
             background_elsewhere: 0,
             background_moves: BackgroundMoves::default(),
-            early_finals: HashMap::new(),
-            tool_parts: HashMap::new(),
+            view: SessionView::default(),
+            projection: agent_events::projection(),
+            runs_from: 0,
+            stored_spend,
+            lapsed_logins: HashMap::new(),
             storage,
             trust: TrustState::Inert,
             usage_slot: Arc::new(ArcSwapOption::empty()),
@@ -1357,27 +1374,19 @@ impl App {
                 self.handle_scroll(column, row, delta);
                 vec![]
             }
+            #[cfg(test)]
             Msg::Agent(envelope) => {
-                self.handle_agent_event(*envelope);
+                self.hear(*envelope, |_| {});
                 vec![]
             }
         }
     }
 
-    fn send_to_agent(&self, subagent_id: Option<&str>, answer: String) {
-        let idx = subagent_id
-            .and_then(|id| self.chat_of_task(id).ok())
-            .unwrap_or(MAIN_CHAT);
-        if let Some(tx) = self.answer_channel(idx) {
-            let _ = tx.send(answer);
-        }
-    }
-
-    /// Who hears the user's answer to an ask from {idx}. A tool task without a
-    /// channel of its own shares its turn's. A plugin task without one has
-    /// nobody to ask, so its run fails rather than park, and its caller hears.
-    /// A finished chat has no run left to answer, and the turn's channel is
-    /// not its to borrow.
+    /// Who hears that the user retries a lapsed login of {idx}. A tool task
+    /// without a channel of its own shares its turn's. A plugin task without
+    /// one has nobody to ask, so its run fails rather than park, and its caller
+    /// hears. A finished chat has no run left to answer, and the turn's channel
+    /// is not its to borrow.
     fn answer_channel(&self, idx: usize) -> Option<&UnboundedSender<String>> {
         let chat = &self.chats[idx];
         if chat.is_finished() {
@@ -1402,10 +1411,14 @@ impl App {
     /// them, and one left out would wait forever.
     fn retry_auth(&mut self) {
         for idx in 0..self.chats.len() {
-            if mem::take(&mut self.chats[idx].auth_parked)
-                && let Some(tx) = self.answer_channel(idx)
-            {
+            if !mem::take(&mut self.chats[idx].auth_parked) {
+                continue;
+            }
+            if let Some(tx) = self.answer_channel(idx) {
                 let _ = tx.send(String::new());
+            }
+            if let Some(id) = self.chats[idx].task_id() {
+                self.lapsed_logins.remove(&**id);
             }
         }
     }
@@ -1537,14 +1550,9 @@ impl App {
                 let Some(answered) = self.permission_prompt.handle_key(key) else {
                     return Some(vec![]);
                 };
-                if let Some(ask) = answered.ask {
-                    self.answered_asks.insert(ask.clone());
-                    let answer = answered.answer;
-                    return Some(vec![Action::AnswerAsk { ask, answer }]);
-                }
-                let encoded = TaggedAnswer::new(&answered.id, answered.answer).encode();
-                self.send_to_agent(answered.subagent_id.as_deref(), encoded);
-                Some(vec![])
+                let AnsweredRequest { ask, answer } = answered;
+                self.answered_asks.insert(ask.clone());
+                Some(vec![Action::AnswerAsk { ask, answer }])
             }
             KeyboardOwner::PackReview => Some(match self.pack_review.handle_key(key) {
                 Some(PackReviewAction::Accept(plan)) => self.quit_with(ExitRequest::Pack(plan)),
@@ -2701,6 +2709,7 @@ impl App {
     pub fn tick(&mut self) -> Dirty {
         // `|` never short-circuits: every poller must run on every tick.
         self.float_mgr.tick()
+            | self.tick_projection()
             | self.tick_typeahead()
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
@@ -2825,7 +2834,6 @@ impl App {
                 false
             }
         });
-        self.forget_untasked_parts();
     }
 
     /// A paste walks the steps of [`Self::handle_key`] as the `<Paste>` key.

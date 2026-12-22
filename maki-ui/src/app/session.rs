@@ -16,7 +16,7 @@ use maki_agent::session::SessionHeader;
 use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
-use maki_protocol::{Cursor, CursorSide, MessageId};
+use maki_protocol::{Cursor, CursorSide, MessageId, SessionView};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage};
 use maki_server::persist::rules_to_stored;
 use maki_server::stored_message_id;
@@ -28,8 +28,8 @@ use crate::{AppSession, OpenSession};
 
 pub(crate) use maki_server::persist::session_has_content;
 
-use super::session_state::{SessionState, stored_to_rules};
-use super::{App, MAIN_CHAT, Mode, PlanState, Sending, Status};
+use super::session_state::{SessionState, Spend, stored_to_rules};
+use super::{App, MAIN_CHAT, Mode, PlanState, Sending, Status, agent_events};
 
 /// The shortest gap between two writes that carry only UI state.
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -271,8 +271,6 @@ impl App {
         self.last_esc = None;
         self.last_quit = None;
         self.background_moves = BackgroundMoves::default();
-        self.early_finals.clear();
-        self.forget_untasked_parts();
         self.restoring = Arc::new(AtomicBool::new(false));
         self.plan_form.reset();
         // The draft this chrome belonged to is gone, and the Lua thread still
@@ -478,9 +476,19 @@ impl App {
     /// Only [`TabSession::attach`](crate::agent::TabSession::attach) hands a
     /// live mirror in.
     fn drop_live_history(&mut self) {
+        self.start_view();
         self.shared_history = None;
         self.pending_rewind = None;
         self.keeper.detach();
+    }
+
+    /// The fold of the session just swapped in starts here, on top of what the
+    /// session spent before.
+    pub(super) fn start_view(&mut self) {
+        self.view = SessionView::default();
+        self.projection = agent_events::projection();
+        self.stored_spend = Spend::of(&self.state);
+        self.lapsed_logins.clear();
     }
 
     /// `/new` swaps a fresh session under this tab, `Ctrl-N` spawns a new tab

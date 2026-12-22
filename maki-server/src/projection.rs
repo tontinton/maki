@@ -30,7 +30,6 @@ use maki_protocol::{
     ToolPart, ToolStatus,
 };
 use maki_providers::{Message, RequestOptions, Role};
-use tracing::warn;
 
 /// Events of a nested subagent come up stamped with the top-level subagent
 /// above it, so every child the projection sees is one of the root's.
@@ -40,10 +39,10 @@ const LINE_SEPARATOR: char = '\n';
 const REWIND_MISSED: &str =
     "The rewind was skipped: the history changed before it landed, so pick the point again";
 const NUDGED: &str = "Model stalled after tool calls, nudging...";
-const WRAPPED_DROPPED: &str =
-    "an event for the host alone reached it still wrapped, so its log lacks it";
 /// Per session, enough that a part report still on its way finds its call.
 const ENDED_CALLS_KEPT: usize = 16;
+/// How far a live buffer may fall behind while other events keep coming.
+const SAMPLE_EVERY_MS: u64 = 100;
 
 /// One fact the host learned, fed in the order it learned them.
 #[derive(Debug)]
@@ -104,6 +103,8 @@ pub struct Projection<M> {
     /// Every live tool buffer wakes it, so a call that writes while nothing
     /// else happens still reaches the clients.
     waker: UiWaker,
+    /// When an event last had every live buffer read, by the host's clock.
+    sampled_at: u64,
 }
 
 /// What one session of the tree is in the middle of.
@@ -114,8 +115,7 @@ struct Stream {
     message: Option<MessageId>,
     /// `AutoCompacting` came, so the next compaction started on its own.
     auto_compact: bool,
-    /// Calls still open, and moved ones, which can still change. Keyed per
-    /// session, since a child repeats its parent's ids.
+    /// Calls still open, and moved ones, which can still change.
     calls: HashMap<String, Call>,
     /// The newest moved calls that ended with parts, oldest first. Their
     /// last part report travels apart from their result and may come after
@@ -196,6 +196,49 @@ impl Stream {
         let calls = &self.calls;
         self.bodies.retain(|id, _| calls.contains_key(id));
         events
+    }
+
+    /// The same for one call and its parts.
+    fn sample_call(&mut self, id: &str) -> Vec<SessionEvent> {
+        let body = self.bodies.get_mut(id).and_then(Body::sample);
+        if !self.calls.contains_key(id) {
+            self.bodies.remove(id);
+        }
+        let parts = self
+            .call(id)
+            .filter(|call| call.moved())
+            .map(Call::sample_parts);
+        body.map(|patch| tool_body(id, patch))
+            .into_iter()
+            .chain(parts.into_iter().flatten())
+            .collect()
+    }
+
+    /// What must land ahead of `event`. Most say nothing of a call, so a
+    /// stream of deltas costs no look per delta.
+    fn sample_before(&mut self, event: &AgentEvent) -> Vec<SessionEvent> {
+        match event {
+            AgentEvent::ToolPending { id, .. }
+            | AgentEvent::ToolOutput { id, .. }
+            | AgentEvent::MovedCallEnded { id, .. }
+            | AgentEvent::ToolMovable { id, .. }
+            | AgentEvent::ToolParts { id, .. }
+            | AgentEvent::PermissionRequest { id, .. }
+            | AgentEvent::AllowedByPlugin { id, .. }
+            | AgentEvent::ToolSnapshot { id, .. }
+            | AgentEvent::ToolHeaderSnapshot { id, .. }
+            | AgentEvent::LiveToolBuf { id, .. } => self.sample_call(id),
+            AgentEvent::ToolStart(start) => self.sample_call(&start.id),
+            AgentEvent::ToolDone(done) => self.sample_call(&done.id),
+            // Each may settle or drop any call of the session.
+            AgentEvent::Done { .. }
+            | AgentEvent::Error { .. }
+            | AgentEvent::Retry { .. }
+            | AgentEvent::HistoryReplaced { .. }
+            | AgentEvent::HistoryCut { .. }
+            | AgentEvent::StreamClosed => self.sample(),
+            _ => Vec::new(),
+        }
     }
 
     fn body(&mut self, id: &str) -> &mut Body {
@@ -505,6 +548,7 @@ impl<M: FnMut() -> String> Projection<M> {
             },
             subagents: HashMap::new(),
             waker: UiWaker::default(),
+            sampled_at: 0,
         }
     }
 
@@ -516,6 +560,18 @@ impl<M: FnMut() -> String> Projection<M> {
             .map(|subagent| &subagent.announced.origin)
     }
 
+    /// The result of a moved call whose end beat its receipt here, so no
+    /// event told it yet. `session` is the stamp of the thread, as in
+    /// [`Self::origin`], `None` for the root.
+    pub fn held_result(&self, session: Option<&str>, call: &str) -> Option<&Arc<AgentToolOutput>> {
+        let stream = match session {
+            Some(key) => &self.subagents.get(key)?.stream,
+            None => &self.root,
+        };
+        let end = stream.calls.get(call)?.early_end.as_ref()?;
+        end.done.as_ref().map(|done| &done.output)
+    }
+
     /// Adds spend from before this open that was priced only now to the
     /// root's totals, and returns them.
     pub fn settle(&mut self, priced: &SessionTotals) -> &SessionTotals {
@@ -523,10 +579,12 @@ impl<M: FnMut() -> String> Projection<M> {
         &self.root.totals
     }
 
-    /// Live tool buffers are sampled on every input, so what a call wrote
-    /// lands before what happened next.
+    /// The live buffers of a call are sampled ahead of an event about it, so
+    /// what it wrote lands before what happened to it next. All others wait
+    /// for [`Self::sample`], but no longer than [`SAMPLE_EVERY_MS`]: the host
+    /// takes events first, so a flood of them would keep it from ever looking.
     pub fn project(&mut self, input: Input<'_>) -> Vec<Projected> {
-        let mut projected = self.sample();
+        let mut projected = Vec::new();
         let mut out = Out::default();
         let session = match input {
             Input::Agent {
@@ -538,6 +596,12 @@ impl<M: FnMut() -> String> Projection<M> {
                     .as_ref()
                     .map(|child| child.info)
                     .map(|info| info.parent_tool_use_id.as_str());
+                projected = if at.abs_diff(self.sampled_at) >= SAMPLE_EVERY_MS {
+                    self.sampled_at = at;
+                    self.sample()
+                } else {
+                    self.sample_before(session, &event)
+                };
                 match &subagent {
                     Some(child) => {
                         self.enter(child, &mut out);
@@ -596,23 +660,23 @@ impl<M: FnMut() -> String> Projection<M> {
 
     /// What the live tool buffers gained since the last input or sample.
     pub fn sample(&mut self) -> Vec<Projected> {
-        let mut projected: Vec<Projected> = self
-            .root
-            .sample()
-            .into_iter()
-            .map(|event| Projected {
-                origin: None,
-                event,
-            })
-            .collect();
+        let mut projected = stamped(None, self.root.sample());
         for subagent in self.subagents.values_mut() {
             let events = subagent.stream.sample();
-            projected.extend(events.into_iter().map(|event| Projected {
-                origin: Some(subagent.announced.origin.clone()),
-                event,
-            }));
+            projected.extend(stamped(Some(&subagent.announced.origin), events));
         }
         projected
+    }
+
+    fn sample_before(&mut self, session: Option<&str>, event: &AgentEvent) -> Vec<Projected> {
+        let Some(key) = session else {
+            return stamped(None, self.root.sample_before(event));
+        };
+        let Some(subagent) = self.subagents.get_mut(key) else {
+            return Vec::new();
+        };
+        let events = subagent.stream.sample_before(event);
+        stamped(Some(&subagent.announced.origin), events)
     }
 
     fn agent(&mut self, event: AgentEvent, at: u64, session: Option<&str>, out: &mut Out) {
@@ -716,9 +780,19 @@ impl<M: FnMut() -> String> Projection<M> {
                     messages: Vec::new(),
                 });
             }
-            // The prompt lands as `HistoryAppended`, and the host's queue
-            // says it left.
-            AgentEvent::QueueItemConsumed { .. } => {}
+            // The root's prompt lands as `HistoryAppended`, and the host's
+            // queue says it left. A subagent has no queue here, and its
+            // commits cannot tell what the user typed for it, since a nested
+            // session commits under the same stamp.
+            AgentEvent::QueueItemConsumed { text, images: _ } => {
+                if session.is_some() {
+                    out.push(SessionEvent::Steered {
+                        kind: SteerKind::Interrupted,
+                        text,
+                        item: None,
+                    });
+                }
+            }
             // The host's queue fold emits `Queue`.
             AgentEvent::QueueDrained => {}
             AgentEvent::Done {
@@ -831,16 +905,6 @@ impl<M: FnMut() -> String> Projection<M> {
             AgentEvent::SubagentHistory { .. } => {}
             // Its stamp announced it.
             AgentEvent::SubagentOpened => {}
-            // The tab and the relays unwrap it on its way here.
-            AgentEvent::HostOnly(told) => warn!(
-                run_id = told.run_id,
-                subagent = session,
-                nested = told
-                    .subagent
-                    .as_ref()
-                    .map(|info| info.parent_tool_use_id.as_str()),
-                "{WRAPPED_DROPPED}"
-            ),
             AgentEvent::ToolSnapshot {
                 id,
                 snapshot,
@@ -859,7 +923,8 @@ impl<M: FnMut() -> String> Projection<M> {
                 theme_gen: _,
             } => self.tool_header(&id, &snapshot, session, out),
             // A shared buffer is a pointer, sampled into `ToolBody` patches
-            // now, on every later input and whenever it wakes the host.
+            // now, ahead of every later event of the call and whenever it
+            // wakes the host.
             AgentEvent::LiveToolBuf { id, body: buf } => {
                 buf.wake_on_change(&self.waker);
                 let body = self.stream(session).0.body(&id);
@@ -1276,7 +1341,6 @@ fn opens_run(event: &AgentEvent, root: bool) -> bool {
         | AgentEvent::RewindMissed
         | AgentEvent::SubagentHistory { .. }
         | AgentEvent::SubagentOpened
-        | AgentEvent::HostOnly(_)
         | AgentEvent::ToolSnapshot { .. }
         | AgentEvent::ToolHeaderSnapshot { .. }
         | AgentEvent::LiveToolBuf { .. }
@@ -1293,6 +1357,16 @@ pub(crate) fn named(message: &mut Message, mint: impl FnOnce() -> MessageId) -> 
     let id = mint();
     message.message_id = Some(id.0.clone());
     id
+}
+
+fn stamped(origin: Option<&Origin>, events: Vec<SessionEvent>) -> Vec<Projected> {
+    events
+        .into_iter()
+        .map(|event| Projected {
+            origin: origin.cloned(),
+            event,
+        })
+        .collect()
 }
 
 fn tool_body(id: &str, body: ToolBodyPatch) -> SessionEvent {
@@ -1668,6 +1742,10 @@ mod tests {
     const OUTPUT_LAST: &str = "Running tests";
     const NOT_WOKEN: &str = "a change to a live buffer wakes the host";
     const WOKEN_PER_LINE: &str = "changes before a look wake the host once";
+    const CHATTY_EVENTS: usize = 100;
+    const FLOOD_TICKS: u64 = 5;
+    const EVENTS_PER_TICK: u64 = 10;
+    const LOOKED_PER_EVENT: &str = "a live buffer is read once per tick, not per event";
     const WOKEN_UNMOVED: &str = "a part of a call that never moved wakes nobody";
 
     const RUN_STARTED: &str = "run_started";
@@ -2186,6 +2264,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_message_a_subagent_reads_is_told_under_its_origin() {
+        let consumed = AgentEvent::QueueItemConsumed {
+            text: PROMPT.into(),
+            images: Vec::new(),
+        };
+        let projected = project_all(vec![Step::Started, child(consumed)]);
+
+        let last = projected.last().unwrap();
+        assert_eq!(
+            last.event,
+            SessionEvent::Steered {
+                kind: SteerKind::Interrupted,
+                text: PROMPT.into(),
+                item: None,
+            }
+        );
+        let origin = last.origin.as_ref();
+        assert_eq!(
+            origin.map(|origin| origin.parent_tool_call.0.as_str()),
+            Some(TASK_CALL)
+        );
+    }
+
     fn output(content: &str) -> Step {
         root(AgentEvent::ToolOutput {
             id: CALL.into(),
@@ -2273,7 +2375,11 @@ mod tests {
         );
         projected.extend(projection.sample());
         buf.set_lines(vec![SnapshotLine::plain(OUTPUT_NEXT.into())]);
-        projected.extend(projection.project(root(AgentEvent::Nudge).input(&explorer)));
+        let movable = AgentEvent::ToolMovable {
+            id: CALL.into(),
+            movable: true,
+        };
+        projected.extend(projection.project(root(movable).input(&explorer)));
         assert_eq!(
             bodies(&projected),
             [
@@ -2282,6 +2388,91 @@ mod tests {
                 replaced(&[OUTPUT_NEXT]),
             ]
         );
+    }
+
+    /// A running call and the buffer it writes to.
+    fn streaming_call() -> (Projection<impl FnMut() -> String>, Arc<SharedBuf>) {
+        let mut projection = projection();
+        let buf = Arc::new(SharedBuf::default());
+        let live = AgentEvent::LiveToolBuf {
+            id: CALL.into(),
+            body: Arc::clone(&buf),
+        };
+        for step in [Step::Started, root(start(CALL, TOOL)), root(live)] {
+            projection.project(step.input(&explorer()));
+        }
+        (projection, buf)
+    }
+
+    /// Another call is as good as text: neither says anything about this one.
+    fn beside_the_call(step: usize) -> Step {
+        if step.is_multiple_of(2) {
+            root(text(ANSWER))
+        } else {
+            root(start(READ_CALL, READ_TOOL))
+        }
+    }
+
+    /// The buffer grows with every event, so each look that reads it sends a
+    /// patch, and the patches count the looks.
+    #[test_case(None, vec![] ; "events_of_others_take_no_look")]
+    #[test_case(Some(tool_done(finished(CALL, TOOL, FILE_TEXT))), vec![TOOL_BODY, TOOL_CALL] ; "its_own_result_comes_after_its_body")]
+    #[test_case(Some(done(AgentDoneReason::EndTurn, 1)), vec![TOOL_BODY, RUN_ENDED] ; "the_end_of_the_run_comes_after_its_body")]
+    fn a_body_is_read_per_tick_and_ahead_of_what_ends_its_call(
+        last: Option<AgentEvent>,
+        expected: Vec<&str>,
+    ) {
+        let explorer = explorer();
+        let (mut projection, buf) = streaming_call();
+
+        let mut looks = 0;
+        for step in 0..CHATTY_EVENTS {
+            write_to(&buf, OUTPUT_NEXT);
+            let projected = projection.project(beside_the_call(step).input(&explorer));
+            looks += bodies(&projected).len();
+        }
+        assert_eq!(looks, 0, "{LOOKED_PER_EVENT}");
+
+        let told = match last {
+            Some(event) => kinds(&projection.project(root(event).input(&explorer))),
+            None => Vec::new(),
+        };
+        assert_eq!(told, expected);
+        let ticked = bodies(&projection.sample()).len();
+        assert_eq!(
+            ticked,
+            usize::from(expected.is_empty()),
+            "{LOOKED_PER_EVENT}"
+        );
+    }
+
+    /// The host takes events ahead of [`Projection::changed`], so while a
+    /// subagent streams without a pause nothing else would send the body.
+    #[test]
+    fn a_body_keeps_up_with_a_flood_of_other_events() {
+        let explorer = explorer();
+        let (mut projection, buf) = streaming_call();
+
+        let mut looked_at = Vec::new();
+        for step in 0..=FLOOD_TICKS * EVENTS_PER_TICK {
+            let at = STARTED_AT + step * SAMPLE_EVERY_MS / EVENTS_PER_TICK;
+            write_to(&buf, OUTPUT_NEXT);
+            let projected = projection.project(Input::Agent {
+                event: text(SUBAGENT_ANSWER),
+                subagent: Some(Child {
+                    info: &explorer,
+                    started_at: STARTED_AT,
+                }),
+                at,
+            });
+            if !bodies(&projected).is_empty() {
+                looked_at.push(at);
+            }
+        }
+        let due: Vec<u64> = (1..=FLOOD_TICKS)
+            .map(|tick| STARTED_AT + tick * SAMPLE_EVERY_MS)
+            .collect();
+        assert_eq!(looked_at, due, "{LOOKED_PER_EVENT}");
     }
 
     fn calls(projected: &[Projected]) -> Vec<&ToolCall> {

@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::slice;
 use std::sync::{Arc, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use maki_agent::agent::live_snapshot;
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
@@ -38,7 +37,7 @@ use tokio::task::{self, AbortHandle};
 use tokio::time::{self, sleep_until};
 
 use super::acks::{Acks, digest};
-use super::log::{EventLog, Gone, now_ms};
+use super::log::{EventLog, Gone};
 use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
@@ -48,6 +47,7 @@ use super::{
 use crate::asks::{
     AskKind, AskRouter, Audience, RaisedQuestion, Waiter, allowed_once, answers, file_context,
 };
+use crate::clock::{epoch_ms, now_ms};
 use crate::lua::LuaHost;
 use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
@@ -2333,15 +2333,6 @@ fn background_task(call: &ToolCall) -> Option<BackgroundTask> {
         name: call.summary.clone().unwrap_or_else(|| call.tool.clone()),
         status: ToolStatus::Running,
         started_at,
-    })
-}
-
-/// `at` by the host's wall clock.
-fn epoch_ms(at: Instant) -> u64 {
-    let now = SystemTime::now();
-    let then = now.checked_sub(at.elapsed()).unwrap_or(now);
-    then.duration_since(UNIX_EPOCH).map_or(0, |since| {
-        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
     })
 }
 
