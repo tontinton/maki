@@ -445,10 +445,10 @@ pub enum Command {
         /// Only models from this provider (the part before the first '/')
         #[arg(long, value_name = "PROVIDER")]
         provider: Option<String>,
-        /// Only sessions started on or after this date (YYYY, YYYY-MM or YYYY-MM-DD)
+        /// Only rounds billed on or after this date (YYYY, YYYY-MM or YYYY-MM-DD)
         #[arg(long, value_name = "DATE")]
         since: Option<String>,
-        /// Only sessions started before this date (YYYY, YYYY-MM or YYYY-MM-DD)
+        /// Only rounds billed before this date (YYYY, YYYY-MM or YYYY-MM-DD)
         #[arg(long, value_name = "DATE")]
         before: Option<String>,
         /// Print JSON instead of a table
