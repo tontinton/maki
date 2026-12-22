@@ -18,6 +18,8 @@ use cli::Cli;
 
 /// How long a final telemetry export may take before maki stops waiting.
 const TELEMETRY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// A command that returned an error, or a `--print` run that ended in one.
+const FAILURE_EXIT_CODE: i32 = 1;
 /// What Rust's own panic path exits with.
 const PANIC_EXIT_CODE: i32 = 101;
 
@@ -39,16 +41,20 @@ async fn main() {
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
     let result = cmd::dispatch(Cli::parse()).await;
-    // Detached export tasks die with the process; drain them here, before
-    // the `exit` below skips every destructor.
-    maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
     let code = match result {
         Ok(()) => 0,
         Err(e) => {
             print_error(&e);
-            1
+            FAILURE_EXIT_CODE
         }
     };
+    exit(code)
+}
+
+/// Detached export tasks die with the process, and exiting skips every
+/// destructor, so they are drained first.
+fn exit(code: i32) -> ! {
+    maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
     std::process::exit(code)
 }
 

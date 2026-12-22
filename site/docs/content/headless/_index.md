@@ -43,6 +43,10 @@ because every turn after the first reads the prompt from cache.
 
 Add `--verbose` to include full turn-by-turn messages in the output.
 
+The exit code is 0 when the run succeeds and 1 when it ends with
+`"is_error":true`, in every output format. A run [stopped by a
+signal](#stopping-a-run) has its own exit codes.
+
 ## Sessions
 
 A `--print` run stores its session, so `maki session list` shows it and the next
