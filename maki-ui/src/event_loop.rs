@@ -2382,19 +2382,16 @@ impl<'t> EventLoop<'t> {
             && SessionStatus::of(&focused.app) == SessionStatus::Idle
             && focused.app.is_blank()
         {
-            // The opened session takes the blank tab's place, so the blank
-            // session's id — and its plugin paints — retire with it.
+            // The opened session takes the blank tab's place; its paints went
+            // with the retired id inside apply_loaded_session, so only the
+            // focus follows here.
             let idx = self.focused;
-            let retired = self.sessions[idx].id();
             let history = self.sessions[idx]
                 .app
                 .apply_loaded_session(open, &slot.model);
             self.apply_model(idx, slot);
             self.respawn_agent(idx, history, Respawn::Load);
-            if self.sessions[idx].id() != retired {
-                crate::theme::drop_session_layer(retired);
-                self.sync_theme_layer();
-            }
+            self.sync_theme_layer();
         } else {
             let idx = self.push_runtime(self.ctx.spawn_runtime(open, slot));
             self.set_focused(idx);
@@ -2637,19 +2634,7 @@ impl<'t> EventLoop<'t> {
                 self.ctx.lua_event_handle.cancel_plugin_session(&id);
                 self.emit_task_stopped(idx, &id, Some(&plugin));
             }
-            Action::RestartAgent(history) => {
-                // `/new` and the plan form reset the session in place: the
-                // runtime keeps its index but trades its id for a fresh one,
-                // so the retired id's plugin paints go with it.
-                let before = self.sessions[idx].id();
-                self.respawn_agent(idx, history, Respawn::Restart);
-                if self.sessions[idx].id() != before {
-                    crate::theme::drop_session_layer(before);
-                    if idx == self.focused {
-                        self.sync_theme_layer();
-                    }
-                }
-            }
+            Action::RestartAgent(history) => self.respawn_agent(idx, history, Respawn::Restart),
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::ChangeModel(spec) => self.change_model(spec, PickOrigin::Picker),
             Action::ReapplyModel => self.apply_model(idx, Arc::clone(&self.sessions[idx].base)),

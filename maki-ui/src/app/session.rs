@@ -646,6 +646,9 @@ impl App {
         self.fire_session_event(HostEvent::SessionReset {});
         self.lua_event_handle
             .end_session(self.state.session.id, SessionEndReason::Reset);
+        // The fresh session takes this tab, so the retired id's plugin paints
+        // go with it; the theme clears here, where the retired id is in hand.
+        crate::theme::drop_session_layer(self.state.session.id);
         // Swapping the claim is what gives the old session back: the snapshot
         // `checkpoint_now` just queued holds its own clone until it lands.
         let OpenSession { session, claim } = self.blank_session();
@@ -816,6 +819,7 @@ impl App {
         if previous != self.state.session.id {
             self.lua_event_handle
                 .end_session(previous, SessionEndReason::Load);
+            crate::theme::drop_session_layer(previous);
         }
         for w in self.state.warnings.drain(..) {
             self.status_bar.flash(w);
@@ -833,8 +837,47 @@ mod tests {
     use crate::app::tests::test_app;
     use crate::app::{App, FAST_OFF_MSG, FAST_PENDING_MSG};
     use crate::components::command::ParsedCommand;
+    use crate::theme;
+    use maki_agent::types::InlineStyle;
+    use maki_agent::{SpanColor, SpanStyle};
     use maki_providers::model::FastSupport;
     use test_case::test_case;
+
+    /// `/new` trades the tab's session id for a fresh one; the retired id's
+    /// plugin paints must go with it, so the fresh session starts clean
+    /// instead of showing a dead session's colours.
+    #[test]
+    fn a_reset_drops_the_retired_sessions_theme_layer() {
+        let _lock = theme::theme_test_lock();
+        theme::clear_all_style_overrides_for_test();
+        theme::set(
+            theme::load_by_name(theme::BUNDLED_THEMES[0].name)
+                .expect("the bundled default theme must parse"),
+        );
+        let mut app = test_app();
+        let old = app.state.session.id;
+        theme::set_style_override(
+            old,
+            "reset_test",
+            "separator",
+            Some(SpanStyle::Inline(InlineStyle {
+                fg: Some(SpanColor::Rgb((1, 2, 3))),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        assert!(theme::current().separator.is_some());
+
+        let actions = app.reset_session();
+
+        assert!(matches!(&actions[..], [crate::components::Action::RestartAgent(_)]));
+        assert_ne!(app.state.session.id, old);
+        assert_eq!(
+            theme::current().separator,
+            None,
+            "the retired id's paint died with it"
+        );
+    }
 
     fn pending_app() -> App {
         let mut app = test_app();
