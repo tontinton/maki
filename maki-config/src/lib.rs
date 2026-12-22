@@ -1630,19 +1630,7 @@ pub struct ProviderConfig {
 
 impl Default for ProviderConfig {
     fn default() -> Self {
-        Self {
-            default_model: None,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
-            model_policy: ModelPolicy::allow_all(),
-            connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
-            low_speed_timeout: Duration::from_secs(DEFAULT_LOW_SPEED_TIMEOUT_SECS),
-            stream_timeout: Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS),
-            retry_base_ms: DEFAULT_RETRY_BASE_MS,
-            retry_max_ms: DEFAULT_RETRY_MAX_MS,
-            max_retries: DEFAULT_MAX_RETRIES,
-            max_timeout_retries: DEFAULT_MAX_TIMEOUT_RETRIES,
-        }
+        Self::from_file(ProviderFileConfig::default()).expect("empty model policy is valid")
     }
 }
 
@@ -1751,11 +1739,7 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        Self {
-            max_log_bytes: DEFAULT_MAX_LOG_BYTES_MB * 1024 * 1024,
-            max_log_files: DEFAULT_MAX_LOG_FILES,
-            input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
-        }
+        Self::from_file(StorageFileConfig::default())
     }
 }
 
@@ -1889,7 +1873,7 @@ impl InstructionsConfig {
         for entry in file.overrides {
             resolved.push(ProjectOverride {
                 path_matcher: compiled_matcher(entry.path.as_deref(), compile_path_glob)?,
-                remote_matcher: compiled_matcher(entry.remote.as_deref(), compile_remote_glob)?,
+                remote_matcher: compiled_matcher(entry.remote.as_deref(), compile_glob)?,
                 path: entry.path,
                 remote: entry.remote,
                 files: entry.files,
@@ -1959,13 +1943,10 @@ fn compiled_matcher(
 /// `path` patterns name local directories, so `~` expands like
 /// `trust.paths`; `remote` patterns match the normalized URL instead.
 fn compile_path_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
-    GlobBuilder::new(&expand_home(pattern))
-        .literal_separator(true)
-        .build()
-        .map(|glob| glob.compile_matcher())
+    compile_glob(&expand_home(pattern))
 }
 
-fn compile_remote_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+fn compile_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
@@ -2466,6 +2447,17 @@ fn parse_mcp_server_table(
     }
 }
 
+fn push_mcp_rules(rules: &mut Vec<PermissionRule>, mcp_rules: &[PermissionRule]) {
+    for effect in [Effect::Deny, Effect::Allow] {
+        rules.extend(
+            mcp_rules
+                .iter()
+                .filter(|rule| rule.effect == effect)
+                .cloned(),
+        );
+    }
+}
+
 fn build_permissions(
     global: PermissionsFileConfig,
     project: PermissionsFileConfig,
@@ -2517,30 +2509,12 @@ fn build_permissions(
     }
 
     let mut rules = Vec::new();
-    for rule in &global.mcp_rules {
-        if rule.effect == Effect::Deny {
-            rules.push(rule.clone());
-        }
-    }
-    for rule in &global.mcp_rules {
-        if rule.effect == Effect::Allow {
-            rules.push(rule.clone());
-        }
-    }
+    push_mcp_rules(&mut rules, &global.mcp_rules);
     for tools in [&global.tools, &project.tools] {
         push_rules(&mut rules, tools, Effect::Deny);
         push_rules(&mut rules, tools, Effect::Allow);
     }
-    for rule in &project.mcp_rules {
-        if rule.effect == Effect::Deny {
-            rules.push(rule.clone());
-        }
-    }
-    for rule in &project.mcp_rules {
-        if rule.effect == Effect::Allow {
-            rules.push(rule.clone());
-        }
-    }
+    push_mcp_rules(&mut rules, &project.mcp_rules);
     PermissionsConfig {
         default,
         tool_defaults,
@@ -3271,16 +3245,6 @@ mod tests {
         assert_eq!(provider.excluded_models, ["*/*-preview"]);
         assert!(provider.model_policy.allows("openai/gpt-5"));
         assert!(!provider.model_policy.allows("openai/gpt-5-preview"));
-    }
-
-    /// `ProviderConfig::default()` is written by hand while a config file goes
-    /// through `into_config`, and the two once disagreed on what an omitted
-    /// `max_retries` meant: five on one path, retry forever on the other.
-    #[test]
-    fn an_omitted_max_retries_is_bounded_on_every_path() {
-        let from_file = RawConfig::default().into_config(&[]).unwrap().provider;
-        assert_eq!(from_file.max_retries, DEFAULT_MAX_RETRIES);
-        assert_eq!(from_file.max_retries, ProviderConfig::default().max_retries);
     }
 
     #[test]
