@@ -262,9 +262,10 @@ impl ResolvedPrompts {
             // `{{instructions}}{{after_instructions}}` would glue a section onto
             // the last line of the one before it, e.g. the model name.
             if touches_insertion && !content.is_empty() {
-                start_block(&mut out);
+                join_blocks(&mut out, &content);
+            } else {
+                out.push_str(&content);
             }
-            out.push_str(&content);
             after_insertion = !content.is_empty();
         }
         out.push_str(&vars.apply(remaining));
@@ -301,9 +302,12 @@ impl ResolvedPrompts {
     }
 }
 
-fn start_block(out: &mut String) {
-    let newlines = out.len() - out.trim_end_matches('\n').len();
-    out.push_str(&BLOCK_GAP[newlines.min(BLOCK_GAP.len())..]);
+/// Some inserts already bring their own blank line (the memory hint starts
+/// with one), so the newlines on both sides are replaced, not added to.
+fn join_blocks(out: &mut String, content: &str) {
+    out.truncate(out.trim_end_matches('\n').len());
+    out.push_str(BLOCK_GAP);
+    out.push_str(content.trim_start_matches('\n'));
 }
 
 /// Render without environment variables, for callers that supply none.
@@ -704,6 +708,8 @@ mod tests {
     #[test_case("{{instructions}}{{after_instructions}}", "ENV", "RULES", "ENV\n\nRULES" ; "glued_line_gets_blank_line")]
     #[test_case("{{instructions}}{{after_instructions}}", "ENV\n", "RULES", "ENV\n\nRULES" ; "one_newline_becomes_blank_line")]
     #[test_case("{{instructions}}{{after_instructions}}", "ENV\n\n", "RULES", "ENV\n\nRULES" ; "existing_blank_line_kept")]
+    #[test_case("{{instructions}}{{after_instructions}}", "ENV", "\n\nRULES", "ENV\n\nRULES" ; "section_blank_line_not_doubled")]
+    #[test_case("{{instructions}}{{after_instructions}}", "ENV\n", "\nRULES\n", "ENV\n\nRULES\n" ; "newlines_on_both_sides_make_one_blank_line")]
     #[test_case("{{instructions}}{{after_instructions}}", "ENV", "", "ENV" ; "empty_section_adds_nothing")]
     #[test_case("{{instructions}}{{after_instructions}}", "", "RULES", "RULES" ; "empty_instructions_add_no_gap")]
     #[test_case("Mode: {{after_instructions}}", "", "RULES", "Mode: RULES" ; "inline_text_untouched")]
