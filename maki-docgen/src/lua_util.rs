@@ -9,6 +9,10 @@ fn window() -> MutexGuard<'static, ()> {
     WINDOW.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub fn builtin_host() -> PluginHost {
+    PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).expect("loading builtins")
+}
+
 /// Runs a plugin load inside its own provider registration window.
 ///
 /// Booting a host stages the providers its bundled plugins declare into one
@@ -28,8 +32,7 @@ pub fn in_registration_window<T>(load: impl FnOnce() -> T) -> T {
 pub fn with_bundled_providers<T>(read: impl FnOnce() -> T) -> T {
     let _guard = window();
     maki_providers::plugin::begin_load();
-    let _host =
-        PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).expect("loading builtins");
+    let _host = builtin_host();
     maki_providers::plugin::commit_load();
     read()
 }
