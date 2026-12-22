@@ -35,6 +35,7 @@ use maki_storage::sessions::SessionClaim;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::FAILURE_EXIT_CODE;
 use crate::interrupt::Interrupt;
 use crate::sdk_mode::NOTICE_SUBTYPE;
 use crate::subagent_tasks::{SubagentTasks, TaskMessage};
@@ -387,9 +388,25 @@ pub struct PrintParams {
     pub background_wait: Option<Duration>,
 }
 
-/// Hands back the interrupt it ran under, for the caller to exit with once
-/// the plugin host is down.
-pub async fn run(params: PrintParams) -> Result<Interrupt> {
+/// How the run ended, for the caller to exit with once the plugin host is
+/// down.
+pub struct Finished {
+    interrupt: Interrupt,
+    is_error: bool,
+}
+
+impl Finished {
+    /// A caught signal picks the exit code before a failed run does, and a
+    /// run that did neither returns.
+    pub fn exit_if_failed(&self) {
+        self.interrupt.exit_if_caught();
+        if self.is_error {
+            crate::exit(FAILURE_EXIT_CODE);
+        }
+    }
+}
+
+pub async fn run(params: PrintParams) -> Result<Finished> {
     let PrintParams {
         model,
         prompt,
@@ -599,7 +616,10 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         }
     }
 
-    Ok(interrupt)
+    Ok(Finished {
+        interrupt,
+        is_error,
+    })
 }
 
 /// Nothing reached the model, so the reason is the only answer there is. A
