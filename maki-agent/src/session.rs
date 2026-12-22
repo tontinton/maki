@@ -396,9 +396,15 @@ impl SessionStore {
             pending_background: self.mailbox.unsettled(),
             ..self.session.meta.clone()
         };
-        StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, |m| {
-            m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-        });
+        // No running tasks to name: only the TUI stores what they do.
+        StoredSession::checkpoint(
+            &mut self.session,
+            Some(snapshot),
+            meta,
+            usage,
+            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+            Vec::new,
+        );
         self.claim.persist(&self.session)
     }
 }
