@@ -13,7 +13,7 @@ use maki_agent::SessionMailbox;
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    CallState, SessionId, ToolBodyPatch, ToolCall, ToolPart, ToolStatus as CallStatus,
+    CallState, SessionId, ToolBodyPatch, ToolCall, ToolCallId, ToolPart, ToolStatus as CallStatus,
 };
 use maki_storage::id::MakiId;
 use serde::Serialize;
@@ -444,7 +444,10 @@ impl App {
         chat.called_in = child.cloned();
         chat.clock = TaskClock::of_call(call);
         chat.load_messages(vec![row]);
-        if let Some(buf) = self.chats[origin].live_buf(id) {
+        let buf = self.chats[origin].live_buf(id);
+        let call_state = self.call_in(child, id);
+        chat.mirrors_body = buf.is_some() || call_state.is_some_and(|state| state.body.is_some());
+        if let Some(buf) = buf {
             chat.watch_buf(id.to_owned(), buf);
         }
         self.chats.push(chat);
@@ -515,10 +518,10 @@ impl App {
             self.end_task(tab, told);
         }
         let chat = &mut self.chats[tab];
-        if let Some(EndOutput::Result(output)) = &left {
+        if let Some(EndOutput::Result(stored)) = &left {
             let facts = CallFacts {
                 subagent: None,
-                stored: output.as_deref(),
+                stored: stored.as_deref(),
             };
             chat.moved_call_ended(call, facts);
         }
@@ -531,15 +534,18 @@ impl App {
         self.chats[origin].set_background_outcome(id, outcome);
     }
 
-    fn moved_call(&self, child: Option<&SessionId>, id: &str) -> Option<&CallState> {
+    /// Call `id` of the thread `child`, or of the session's own, as the fold
+    /// has it.
+    pub(super) fn call_in(&self, child: Option<&SessionId>, id: &str) -> Option<&CallState> {
         let thread = match child {
             None => &self.view.root,
             Some(child) => self.view.children.get(child)?,
         };
-        thread
-            .calls
-            .iter()
-            .find_map(|(call, state)| (call.0 == id).then_some(state))
+        thread.calls.get(&ToolCallId(id.to_owned()))
+    }
+
+    fn moved_call(&self, child: Option<&SessionId>, id: &str) -> Option<&CallState> {
+        self.call_in(child, id)
             .filter(|state| state.call.moved_at.is_some())
     }
 
@@ -669,7 +675,7 @@ impl App {
     /// let go of it. A chat the turn no longer holds hears nothing before its
     /// adoption, so an ending on it is the sweep's alone, and it is taken
     /// back. A login that lapsed meanwhile found no chat to park, and the
-    /// subagent says no more until it is retried, so it is parked here.
+    /// subagent says no more until it is retried, so it parks again.
     pub(super) fn adopt_subagent(&mut self, idx: usize, plugin: &Arc<str>) {
         let chat = &mut self.chats[idx];
         let Some(id) = chat.task_id().cloned() else {
@@ -679,16 +685,11 @@ impl App {
             return;
         }
         chat.plugin = Some(Arc::clone(plugin));
-        let on_turn = self.chat_index.remove(&*id).is_some();
-        let lapsed = self.lapsed_logins.remove(&*id);
-        if on_turn {
+        if self.chat_index.remove(&*id).is_some() {
             return;
         }
         chat.reopen();
-        if let Some(info) = lapsed {
-            self.take_handles(idx, &info);
-            self.park_for_auth(idx);
-        }
+        self.resume_chat(idx, &id);
     }
 
     /// A subagent still on the turn is in `chat_index`, which spares the walk.

@@ -2,7 +2,8 @@
 //! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
 //! `run_id` invalidates in-flight agent events. It bumps in exactly four
 //! places, one per transition: `start_run`, `handle_cancel`, `rewound`
-//! and `TabSession::attach`. Everything else only reads it.
+//! and `TabSession::attach`. `enter_run` catches up with a run sent behind a
+//! rewind. Everything else only reads it.
 
 mod agent_events;
 mod btw;
@@ -66,11 +67,10 @@ use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, s
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
+use maki_agent::tools::MAIN_TASK_ID;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
-use maki_agent::{
-    McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox, SharedMessages, SubagentInfo,
-};
+use maki_agent::{McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox, SharedMessages};
 use maki_config::PermissionRule;
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
@@ -95,7 +95,9 @@ use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
+#[cfg(test)]
 use agent_events::TabProjection;
+use agent_events::Tapped;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
@@ -129,7 +131,7 @@ const RELOAD_ONE_RUNNING: &str = "1 background task would stop. /reload! reloads
 const RELOAD_MANY_RUNNING_SUFFIX: &str = " background tasks would stop. /reload! reloads anyway";
 const NEW_ONE_RUNNING: &str = "1 background task would stop. /new! starts anyway";
 const NEW_MANY_RUNNING_SUFFIX: &str = " background tasks would stop. /new! starts anyway";
-const AUTH_EXPIRED_MSG: &str =
+pub(crate) const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `maki auth login` in another terminal, then press Enter to retry.";
 const FLASH_NO_PLAN: &str = "No plan file";
 const FLASH_PLAN_ACTION_LOST: &str = "The plugin host never took that plan action";
@@ -545,6 +547,13 @@ pub enum Msg {
     Agent(Box<Envelope>),
 }
 
+/// A rewind the tab asked for.
+pub(super) struct PendingRewind {
+    entry: RewindEntry,
+    /// The newest run id the cut covers.
+    through: u64,
+}
+
 /// `--exit-on-done`: the end of a turn exits the app.
 struct ExitOnDone {
     /// How long a successful exit waits for background work, `None` for not
@@ -570,7 +579,11 @@ pub struct App {
     pub(super) rewind_picker: RewindPicker,
     /// The rewind the host has yet to confirm or refuse, see
     /// [`Self::rewind_to`].
-    pub(super) pending_rewind: Option<RewindEntry>,
+    pub(super) pending_rewind: Option<PendingRewind>,
+    /// What the tab sends goes under no lower run id: a rewind asked for cuts
+    /// those before it, and a cancel covers all the host gave out so far, the
+    /// runs of other clients included. See [`Self::queue_run`].
+    least_run: u64,
     pub(super) alert_modal: AlertModal,
     pub(super) help_modal: HelpModal,
     pub(super) usage_modal: UsageModal,
@@ -616,17 +629,19 @@ pub struct App {
     /// ends too. Only the event loop sees every session, so it keeps this.
     pub(crate) background_elsewhere: usize,
     pub(super) background_moves: BackgroundMoves,
-    /// The session as its events tell it, see [`Self::follow`].
+    /// The session as its host tells it, see [`Self::follow`].
     pub(super) view: SessionView,
+    /// The session is in a run the tab stopped following, or between that and
+    /// the next.
+    root_cut: bool,
+    #[cfg(test)]
     pub(super) projection: TabProjection,
     /// The first run of the session on screen. A session swap keeps the
     /// stream, on which the one before may go on speaking.
     pub(crate) runs_from: u64,
     stored_spend: Spend,
-    /// The subagents that wait on a lapsed login, by the call that opened
-    /// them, with the handles to retry it. A chat that Esc swept cannot be
-    /// parked until the receipt of its call adopts it.
-    lapsed_logins: HashMap<String, SubagentInfo>,
+    /// What the agent's own events say ahead of the host's stream.
+    tapped: Tapped,
 
     pub(crate) storage: StateDir,
     /// The folder trust state this run was started with. Frozen at startup on
@@ -744,6 +759,7 @@ impl App {
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             rewind_picker: RewindPicker::new(),
             pending_rewind: None,
+            least_run: 0,
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),
             usage_modal: UsageModal::new(),
@@ -778,10 +794,12 @@ impl App {
             background_elsewhere: 0,
             background_moves: BackgroundMoves::default(),
             view: SessionView::default(),
+            root_cut: false,
+            #[cfg(test)]
             projection: agent_events::projection(),
+            tapped: Tapped::default(),
             runs_from: 0,
             stored_spend,
-            lapsed_logins: HashMap::new(),
             storage,
             trust: TrustState::Inert,
             usage_slot: Arc::new(ArcSwapOption::empty()),
@@ -839,7 +857,7 @@ impl App {
     /// background task is not, since a prompt starts right away.
     pub(super) fn active_chat_working(&self) -> bool {
         if self.is_main_chat() {
-            self.status == Status::Streaming
+            self.in_turn()
         } else {
             self.chats[self.active_chat].task_status() == TaskStatus::Working
         }
@@ -1417,9 +1435,8 @@ impl App {
             if let Some(tx) = self.answer_channel(idx) {
                 let _ = tx.send(String::new());
             }
-            if let Some(id) = self.chats[idx].task_id() {
-                self.lapsed_logins.remove(&**id);
-            }
+            let thread = self.chats[idx].task_id_or_main();
+            self.tapped.forget_login(&thread);
         }
     }
 
@@ -1479,7 +1496,7 @@ impl App {
                 return Some(vec![]);
             }
             return Some(if !self.chat_accepts_input() || self.input_box.is_empty() {
-                if self.status == Status::Streaming {
+                if self.in_turn() {
                     return Some(self.handle_cancel());
                 }
                 self.quit()
@@ -2076,7 +2093,7 @@ impl App {
     /// above, so the popup takes the first `Esc` and the next one, with the
     /// popup gone, arms the cancel.
     fn reserved_by_host(&self, key: KeyEvent) -> bool {
-        is_reserved(key) || (self.status == Status::Streaming && key.code == KeyCode::Esc)
+        is_reserved(key) || (self.in_turn() && key.code == KeyCode::Esc)
     }
 
     /// Whether a plugin binding in {buffer}'s scope, or a global one when it is
@@ -2391,7 +2408,7 @@ impl App {
     /// and restored queue items never pass through `start_run`, so the status
     /// alone would miss them.
     fn runs_turn(&self) -> bool {
-        self.status == Status::Streaming || !self.queue.is_empty()
+        self.in_turn() || !self.queue.is_empty()
     }
 
     /// Whether a pending wake may start its run now. [`Self::is_working`] and
@@ -2568,8 +2585,8 @@ impl App {
     }
 
     fn handle_cancel(&mut self) -> Vec<Action> {
-        let cancelled_run = self.run_id;
-        self.run_id += 1;
+        let cancelled_run = self.queue_run();
+        self.leave_run(cancelled_run);
         self.retry_info = None;
         self.close_all_overlays();
         self.finish_subagents(TaskOutcome::Cancelled, CANCELLED_TEXT);
@@ -2581,12 +2598,20 @@ impl App {
         }
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
-        self.queue.clear();
+        self.queue.cancel();
         self.recoverable_queue.clear();
         self.status = Status::Idle;
         vec![Action::CancelAgent {
             run_id: cancelled_run,
         }]
+    }
+
+    /// The tab stops following every run through `through`: what they still
+    /// say draws nothing, see [`Self::follow`].
+    fn leave_run(&mut self, through: u64) {
+        self.run_id = self.run_id.max(through + 1);
+        self.root_cut = true;
+        self.tapped.forget_login(MAIN_TASK_ID);
     }
 
     fn handle_subagent_cancel(&mut self) -> Vec<Action> {
@@ -2708,8 +2733,12 @@ impl App {
     /// see [`crate::repaint`] for why.
     pub fn tick(&mut self) -> Dirty {
         // `|` never short-circuits: every poller must run on every tick.
-        self.float_mgr.tick()
-            | self.tick_projection()
+        #[cfg(test)]
+        let projected = self.tick_projection();
+        #[cfg(not(test))]
+        let projected = Dirty::NO;
+        projected
+            | self.float_mgr.tick()
             | self.tick_typeahead()
             | self.tick_edge_scroll()
             | self.tick_error_expiry()

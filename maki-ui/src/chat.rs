@@ -21,8 +21,8 @@ use crate::selection::{DocPos, RowPos, Selection};
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::{
-    AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, ToolDoneEvent, ToolOutput,
-    ToolStartEvent, display_order, observation_detail,
+    AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SubagentInfo,
+    ToolDoneEvent, ToolOutput, ToolStartEvent, display_order, observation_detail,
 };
 use maki_config::{ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, ChatItemStatus, LuaCommandInfo, WinView};
@@ -99,6 +99,9 @@ pub struct Chat {
     /// Shows a call moved off its turn. The call is out until its final
     /// result, whatever its runs do in between, so it never reads idle.
     pub(crate) backs_moved_call: bool,
+    /// The call had a body by the time it moved, so the row this tab opened
+    /// with goes on showing it.
+    pub(crate) mirrors_body: bool,
     /// The moved call `/tasks` lists this task under.
     pub(crate) parent: Option<TaskParent>,
     /// The subagent whose thread made the call of this tab, `None` for the
@@ -153,6 +156,7 @@ impl Chat {
             idle: false,
             auth_parked: false,
             backs_moved_call: false,
+            mirrors_body: false,
             parent: None,
             called_in: None,
             clock: None,
@@ -208,6 +212,21 @@ impl Chat {
     /// A run waits on a login only until its own next event.
     pub(crate) fn unpark(&mut self, event: &AgentEvent) {
         self.auth_parked &= !is_of_a_run(event);
+    }
+
+    /// A chat can open before its session speaks, and an ending takes the
+    /// handles along, so each fills in from the first stamp that brings it.
+    pub(crate) fn take_handles(&mut self, info: &SubagentInfo) {
+        if self.is_finished() {
+            return;
+        }
+        if self.answer_tx.is_none() {
+            self.answer_tx.clone_from(&info.answer_tx);
+        }
+        if self.control.is_none() {
+            self.control = Some(Arc::clone(&info.control));
+        }
+        self.opts = self.opts.or(info.opts);
     }
 
     pub fn set_pending_turn_usage(&mut self, usage: String) {
@@ -317,6 +336,7 @@ impl Chat {
     /// The subagent of the call this tab opened with speaks here from now on,
     /// so the card that summed it up goes from the row above its transcript.
     pub fn taken_by_subagent(&mut self, call: &str) {
+        self.mirrors_body = false;
         if self.messages_panel.opens_with_tool(call) {
             self.messages_panel.drop_tool_body(call);
         }
@@ -786,6 +806,13 @@ impl Chat {
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.running_calls.clear();
         self.messages_panel.load_messages(msgs);
+    }
+
+    /// Replaces everything shown, what is still streaming included.
+    pub fn redraw(&mut self, msgs: Vec<DisplayMessage>) {
+        self.pending_turn_usage = None;
+        self.messages_panel.stream_reset();
+        self.load_messages(msgs);
     }
 
     /// Whether the transcript already shows what the subagent was asked.

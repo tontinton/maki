@@ -8,7 +8,6 @@ use std::iter;
 use std::mem;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::slice;
 use std::sync::{Arc, Weak};
 
 use maki_agent::agent::live_snapshot;
@@ -823,7 +822,7 @@ impl Driver {
             return;
         };
         if self.steering.closed() {
-            for item in cause_items(&dispatch.cause) {
+            for item in dispatch.cause.items() {
                 self.drop_item(item.clone(), DropReason::SessionEnded, None);
             }
             return;
@@ -1220,7 +1219,8 @@ impl Driver {
     /// only run the frontend still follows. `None` for work no in-process
     /// frontend queued.
     fn local_run(&self, cause: &RunCause) -> Option<InputId> {
-        cause_items(cause)
+        cause
+            .items()
             .iter()
             .filter_map(|item| self.local.get(item))
             .map(|local| local.run)
@@ -2312,15 +2312,7 @@ impl LocalInput {
 
 /// Whether a run of `cause` runs `item`.
 fn runs(cause: &RunCause, item: &QueueItemId) -> bool {
-    cause_items(cause).contains(item)
-}
-
-fn cause_items(cause: &RunCause) -> &[QueueItemId] {
-    match cause {
-        RunCause::Prompt { items } => items,
-        RunCause::Compact { item } => slice::from_ref(item),
-        RunCause::Wake | RunCause::Unknown(_) => &[],
-    }
+    cause.items().contains(item)
 }
 
 /// What the background list says of a root call, `None` unless it runs there.

@@ -2,6 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use maki_agent::CompactTrigger;
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
 use maki_storage::input_history::InputHistory;
@@ -56,7 +57,7 @@ impl App {
             "/compact" => {
                 let instructions = (!cmd.args.is_empty()).then(|| cmd.args.clone());
                 if self.status == Status::Streaming {
-                    self.queue_compact(instructions);
+                    self.queue_compact(CompactTrigger::Manual(instructions));
                     return vec![];
                 }
                 self.mark_compacting();
@@ -214,7 +215,7 @@ impl App {
         });
         input.prompt = Some(Box::new(prompt_ref));
 
-        if self.status == Status::Streaming {
+        if self.in_turn() {
             self.flash(AGENT_BUSY_MSG.into());
             vec![]
         } else {

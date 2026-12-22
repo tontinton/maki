@@ -267,6 +267,12 @@ impl AttachingHost {
         }
     }
 
+    /// Where another client reaches the sessions attached here.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn api(&self) -> &LocalHost {
+        &self.host
+    }
+
     /// A new tab's own permissions, as the process started them.
     pub fn permissions(&self) -> Arc<PermissionManager> {
         Arc::new(self.stack.permissions.fork())

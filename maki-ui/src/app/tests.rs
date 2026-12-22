@@ -39,12 +39,12 @@ use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, Permissio
 use maki_agent::session::NOTHING_TO_STORE;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
-    AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
-    HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
-    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
-    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
-    result_notice,
+    AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, CompactTrigger, Cutter, DoneReason,
+    EndReason, HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg,
+    McpPromptInfo, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin,
+    RunTotals, SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind,
+    SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript,
+    TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -372,6 +372,12 @@ fn agent_msg_with_run_id(event: AgentEvent, run_id: u64) -> Msg {
         subagent: None,
         run_id,
     }))
+}
+
+/// Every chat with all it streamed drawn, the main one first.
+pub(crate) fn drawn_chats(app: &mut App) -> &[Chat] {
+    app.chats.iter_mut().for_each(Chat::flush);
+    &app.chats
 }
 
 pub(crate) fn done() -> AgentEvent {
@@ -5109,7 +5115,7 @@ fn checkpoint_keeps_pending_background(held: bool, expected: &[&str]) {
 /// holds the wake back leaves Maki waiting on the user, except queued input,
 /// which runs on its own and takes the notices with it.
 #[test_case(|_| {}, true, true ; "wake_starts_a_run")]
-#[test_case(|app| app.queue_compact(None), true, false ; "queued_input_runs_first")]
+#[test_case(|app| app.queue_compact(CompactTrigger::Manual(None)), true, false ; "queued_input_runs_first")]
 #[test_case(|app| app.recoverable_queue = vec![RECOVERED_PROMPT.into()], false, false ; "recovery_text_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
 #[test_case(|app| app.chats[MAIN_CHAT].auth_parked = true, false, false ; "prompt_holds_the_wake")]
@@ -6824,7 +6830,7 @@ fn implement_msg(app: &App, parallel: bool) -> String {
 
 /// Puts {app} in plan mode on a plan file holding {content}, which lives as
 /// long as the returned dir.
-fn draft_plan(app: &mut App, content: &str) -> TempDir {
+pub(crate) fn draft_plan(app: &mut App, content: &str) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(PLAN_FILE_NAME);
     fs::write(&path, content).unwrap();
@@ -14075,7 +14081,7 @@ fn a_login_that_lapsed_as_esc_hit_is_retried_once_its_call_moved(
     assert_eq!(app.chats[tab].auth_parked, parked);
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert_eq!(answers.try_recv().is_ok(), parked);
-    assert!(app.lapsed_logins.is_empty());
+    assert!(app.tapped.awaits_no_login());
 }
 
 /// A task off the turn waiting on auth holds nothing of the main session:

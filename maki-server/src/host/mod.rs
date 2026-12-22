@@ -324,9 +324,14 @@ impl LocalSession {
         };
         let by = self.subscription().clone();
         let item = QueueItemId(key.0.clone());
-        let queues = matches!(
+        // A rewind too, or a prompt posted behind it could join the run it cuts,
+        // and go with that run.
+        let holds_order = matches!(
             command,
-            Command::Prompt { .. } | Command::Steer { .. } | Command::Compact { .. }
+            Command::Prompt { .. }
+                | Command::Steer { .. }
+                | Command::Compact { .. }
+                | Command::Rewind { .. }
         );
         let prompt = match (&command, local.as_ref().map(|local| &local.input)) {
             (Command::Prompt { .. }, Some(LocalInput::Prompt { input, .. })) => {
@@ -345,7 +350,7 @@ impl LocalSession {
         };
         let sent = if refused.is_some() {
             false
-        } else if queues {
+        } else if holds_order {
             self.steering.post(item, prompt, |posted| {
                 self.requests.send(request(posted)).is_ok()
             })
@@ -1567,8 +1572,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::{FutureExt, StreamExt};
-    use maki_agent::ToolOutput;
     use maki_agent::tools::ToolRegistry;
+    use maki_agent::{InputSource, InterruptSource, ToolOutput};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
@@ -1679,6 +1684,7 @@ maki.api.register_tool({
     const NOT_SEEN: &str = "the stream ended before the event the test waits for";
     const HUNG: &str = "the event the test waits for never came";
     const NOT_ONE_END: &str = "a moved call ends exactly once";
+    const JOINED_THE_CUT: &str = "a prompt posted behind a rewind joined the run it cuts";
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
         local_host(
@@ -1686,6 +1692,48 @@ maki.api.register_tool({
             StateDir::from_path(state.path().to_path_buf()),
             settings,
         )
+    }
+
+    /// The run reaches its next turn before the host read either post.
+    #[test]
+    fn a_prompt_posted_behind_a_rewind_never_joins_the_run_it_cuts() {
+        let steering = Arc::<Steering>::default();
+        let (requests, _unread) = unbounded_channel();
+        let by = SubscriptionId(CLIENT.into());
+        let session = LocalSession {
+            info: SessionInfo {
+                id: SessionId(CLIENT.into()),
+                cwd: PathBuf::new(),
+                history_cwd: None,
+                host: HostInfo::default(),
+            },
+            subscriber: interactive(),
+            subscription: Mutex::new(by.clone()),
+            requests,
+            steering: Arc::clone(&steering),
+            model_policy: Arc::default(),
+        };
+        let input = AgentInput::from_defaults(
+            FIRST.into(),
+            AgentMode::Build,
+            Vec::new(),
+            SessionDefaults::default(),
+            InputSource::Tui,
+        );
+        steering.offer(Vec::new(), batch_key(&input).map(|key| (Some(by), key)));
+
+        let to = at(PROMPTED, CursorSide::Before).unwrap();
+        drop(session.post(CommandKey(FIRST.into()), Command::Rewind { to }, None));
+        let local = LocalWork {
+            run: 1,
+            input: LocalInput::Prompt {
+                input,
+                shown: false,
+            },
+        };
+        drop(session.post(CommandKey(SECOND.into()), prompt(), Some(local)));
+
+        assert!(steering.poll().is_none(), "{JOINED_THE_CUT}");
     }
 
     fn scripted_host(script: Vec<Turn>, state: &TempDir) -> LocalHost {

@@ -560,18 +560,6 @@ impl<M: FnMut() -> String> Projection<M> {
             .map(|subagent| &subagent.announced.origin)
     }
 
-    /// The result of a moved call whose end beat its receipt here, so no
-    /// event told it yet. `session` is the stamp of the thread, as in
-    /// [`Self::origin`], `None` for the root.
-    pub fn held_result(&self, session: Option<&str>, call: &str) -> Option<&Arc<AgentToolOutput>> {
-        let stream = match session {
-            Some(key) => &self.subagents.get(key)?.stream,
-            None => &self.root,
-        };
-        let end = stream.calls.get(call)?.early_end.as_ref()?;
-        end.done.as_ref().map(|done| &done.output)
-    }
-
     /// Adds spend from before this open that was priced only now to the
     /// root's totals, and returns them.
     pub fn settle(&mut self, priced: &SessionTotals) -> &SessionTotals {

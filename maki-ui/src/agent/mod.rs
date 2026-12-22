@@ -35,7 +35,7 @@ use tracing::{info, warn};
 
 use crate::app::{App, RESTORE_RUN_ID};
 
-pub(crate) use self::host::HostUpdate;
+pub(crate) use self::host::{HostUpdate, Resync, Told};
 use self::host::{TabHost, TabStream};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 
@@ -96,9 +96,8 @@ pub(crate) struct TabSession {
     pub(crate) agent_tx: UnboundedSender<Envelope>,
     /// What the sessions say, which the serving host passes on to `agent_tx`.
     stream: TabStream,
-    /// What the host tells the tab besides the sessions' events: settings
-    /// another client changed, refusals, the answers to its side questions
-    /// and what a rewind left.
+    /// All the host tells the tab, in order: every event of the session, and
+    /// right behind it what the tab has to do about it.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
     /// Where the main chat retries a lapsed login, which the agent waits on
     /// until the host raises auth asks. Permissions are host asks the tab
@@ -163,19 +162,6 @@ impl TabSession {
         self.queue.sync_config(app.session_config());
     }
 
-    /// The tab shows the host's settings under its own changes the host has
-    /// not shown yet, and the host announced new ones or refused a change.
-    pub(crate) fn follow_config(&self, app: &mut App) {
-        self.sync_config(app);
-        let Some(shown) = self.queue.shown_config() else {
-            return;
-        };
-        if shown != app.session_config() {
-            app.adopt_config(&shown);
-            self.queue.adopted_config(app.session_config());
-        }
-    }
-
     /// Connects the session's model again at its next run, which is how a
     /// login or new provider settings reach it.
     pub(crate) fn reconnect(&self, app: &App) {
@@ -222,7 +208,7 @@ impl TabSession {
         // The output channel survives the swap, so this bump is the only
         // thing that makes the old session's in-flight envelopes stale. It
         // lives here so no caller can swap without it.
-        app.run_id += 1;
+        app.run_id = app.queue_run() + 1;
         app.runs_from = app.run_id;
         let resumed = Resumed {
             id: SessionRef::from(app.state.session.id),
@@ -265,6 +251,21 @@ impl TabSession {
     /// per tab.
     pub(crate) fn into_task(self) -> AbortOnDropHandle<()> {
         self.task
+    }
+}
+
+impl TabQueue {
+    /// The tab shows the host's settings under its own changes the host has
+    /// not shown yet, and the host announced new ones or refused a change.
+    pub(crate) fn follow_config(&self, app: &mut App) {
+        self.sync_config(app.session_config());
+        let Some(shown) = self.shown_config() else {
+            return;
+        };
+        if shown != app.session_config() {
+            app.adopt_config(&shown);
+            self.adopted_config(app.session_config());
+        }
     }
 }
 
@@ -362,13 +363,12 @@ fn attach_session(
     let (updates, host_rx) = unbounded_channel();
     let host = TabHost::new(
         (stream.clone(), agent_tx.clone()),
-        session,
         (Arc::clone(&facts), Arc::clone(&mirror)),
         (queue_feed, posted),
         runs_from,
         updates,
     );
-    let task = AbortOnDropHandle::new(tokio::spawn(host.serve(events)));
+    let task = AbortOnDropHandle::new(tokio::spawn(host.serve(session, events)));
 
     TabSession {
         agent_rx,
@@ -422,29 +422,41 @@ mod tests {
     #[expect(clippy::default_constructed_unit_structs)]
     mod respawn_e2e;
 
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::iter;
     use std::panic::panic_any;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Instant;
 
     use crossterm::event::KeyCode;
+    use futures::StreamExt;
+    use maki_agent::channel::try_recv;
     use maki_agent::headless::Connector;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
     use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, HostPrompt, InputSource,
-        ModelSlot, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
+        AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, BufferSnapshot, CompactTrigger,
+        HostPrompt, InputSource, ModelSlot, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
     };
     use maki_config::project::{self, TrustMode};
     use maki_config::{PermissionsConfig, ToolKey};
-    use maki_lua::test_support::wait_next;
-    use maki_protocol::{Mode as SessionMode, SessionEvent};
+    use maki_lua::MoveOutcome;
+    use maki_lua::test_support::{probed_event_handle, runtime, wait_next, wait_reply};
+    use maki_protocol::{
+        CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
+        PromptInput, QueuedWork, RunCause, SessionApi, SessionEvent, SessionId, SessionView,
+        SubscribeRequest, SubscriptionId,
+    };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
         AgentError, ContentBlock, ImageMediaType, ImageSource, ModelInfo, ProviderEvent,
         RequestOptions, Role, StreamResponse, TaskEnd, ThinkingConfig, Timeouts, TokenUsage,
     };
-    use maki_server::{AttachedStack, HostParams};
+    use maki_server::{AttachedStack, HostParams, LocalHost};
     use maki_storage::StateDir;
     use serde_json::json;
     use test_case::test_case;
@@ -454,15 +466,22 @@ mod tests {
     use tokio::task::yield_now;
 
     use self::harness::{Step, World, answer, call};
-    use super::shared_queue::{QueueItem, QueuedInput};
+    use super::shared_queue::{QueueItem, QueuedInput, mint_key};
     use super::*;
-    use crate::OpenSession;
+    use crate::app::tasks::TaskStatus;
     use crate::app::tests::{
-        MOVED_ID, RESEARCH_NAME, SLOW_TOOL, cancel_app, enter_runtime, moved_done, subagent_info,
-        test_app, tool_start,
+        MOVED_ID, RESEARCH_NAME, SLOW_TOOL, cancel_app, draft_plan, drawn_chats, enter_runtime,
+        moved_done, subagent_info, test_app, tool_start,
     };
-    use crate::app::{Mode, Msg, QueuedMessage, SubmitOutcome, turn_response};
-    use crate::components::{Action, key, test_model};
+    use crate::app::{
+        AUTH_EXPIRED_MSG, Attention, Mode, Msg, Notification, QueuedMessage, SubmitOutcome,
+        turn_response,
+    };
+    use crate::chat::Chat;
+    use crate::components::rewind_picker::RewindEntry;
+    use crate::components::{Action, DisplayRole, ExitRequest, Status, key, test_model};
+    use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
+    use crate::{AppSession, OpenSession};
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -489,7 +508,27 @@ maki.api.register_tool({
     return "echo"
   end,
 })
+maki.api.register_tool({
+  name = "helper_probe",
+  description = "Asks a subagent and can move to the background",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  handler = function(_, ctx)
+    local buf = maki.ui.buf()
+    buf:set_lines({ "asking around" })
+    ctx:live_buf(buf)
+    ctx:on_background(function() return "still asking" end)
+    local helper = assert(maki.agent.session(ctx, { name = "Helper" }))
+    local reply = assert(helper:prompt("look around"))
+    helper:close()
+    return reply.text
+  end,
+})
 "#;
+    const HELPER_TOOL: &str = "helper_probe";
+    const HELPER_CALL: &str = "toolu_helper";
+    const HELPER_ANSWER: &str = "nothing in the attic";
+    const HELPER_BODY: &str = "asking around";
     const RECORDER_TOOL: &str = "recording-provider";
     const TURN_OVER: &str = "model recorded, nothing left to stream";
     const NO_CALL: &str = "the agent never reached the provider";
@@ -519,6 +558,20 @@ maki.api.register_tool({
     const SWITCH_IN_FLIGHT: &str = "a switch posted mid-flight must still land on the next turn";
     const UNREACHABLE: &str = "no provider serves this model";
     const MODEL_NOT_KEPT: &str = "the tab never took back the model the session stayed on";
+    const HOST_SILENT: &str = "the host never told what the test waits for";
+    const PHONE: &str = "phone";
+    const NO_REPLY_LEFT: &str = "the model was asked for more replies than the test has";
+    const LOGIN_LAPSED: &str = "the token expired";
+    const UNAUTHORIZED: u16 = 401;
+    const STORED_INPUT: u64 = 70_000;
+    const SPEND_LOST: &str = "a resume counts on from what the file says was spent";
+    const READS_IDLE: &str = "the tab reads as idle while the session works";
+    const NOTHING_TO_STOP: &str = "no host update here ends a task";
+    const TURN_EVENTS: &str = "Turn";
+    const TOOL_EVENTS: &str = "Tool";
+    const NEVER_FELL_BEHIND: &str = "the test needs a tab the host's log left behind";
+    const NOT_ASKED_TO_CUT: &str = "the tab asks the host for one cut";
+    const PARKED_EARLY: &str = "the login row must wait for what the agent said before it";
     /// No room for one live event, so every event drops the tab's stream.
     const NO_FEED_ROOM: usize = 0;
 
@@ -589,6 +642,61 @@ maki.api.register_tool({
             _reason: Respawn,
         ) {
             self.attach(history, app);
+        }
+    }
+
+    /// Answers in order, streaming each reply first.
+    struct Replies {
+        texts: Mutex<VecDeque<&'static str>>,
+        /// The first request finds the login expired.
+        lapsed: AtomicBool,
+    }
+
+    impl Replies {
+        const INPUT: u64 = 1_000;
+
+        fn of(texts: &[&'static str]) -> Self {
+            Self {
+                texts: Mutex::new(texts.iter().copied().collect()),
+                lapsed: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Provider for Replies {
+        fn stream_message<'a>(
+            &'a self,
+            _model: &'a Model,
+            _messages: &'a [Message],
+            _system: &'a str,
+            _tools: &'a serde_json::Value,
+            event_tx: &'a UnboundedSender<ProviderEvent>,
+            _opts: RequestOptions,
+            _session_id: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                if self.lapsed.swap(false, Ordering::SeqCst) {
+                    return Err(AgentError::Api {
+                        status: UNAUTHORIZED,
+                        message: LOGIN_LAPSED.into(),
+                        retry_after: None,
+                        retry_refused: false,
+                    });
+                }
+                let text = self.texts.lock().unwrap().pop_front().expect(NO_REPLY_LEFT);
+                let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
+                Ok(StreamResponse {
+                    usage: TokenUsage {
+                        input: Self::INPUT,
+                        ..TokenUsage::default()
+                    },
+                    ..answer(text)
+                })
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 
@@ -1111,6 +1219,1019 @@ maki.api.register_tool({
         assert_eq!(answers, quoted);
     }
 
+    /// What a tab gets of a stretch of its session.
+    #[derive(Default)]
+    struct Said {
+        tapped: Vec<Envelope>,
+        told: Vec<HostUpdate>,
+    }
+
+    /// Which of the two the tab reads first. The event loop can meet either.
+    #[derive(Clone, Copy)]
+    enum Order {
+        TapFirst,
+        HostFirst,
+        InTurn,
+    }
+
+    /// All the tab gets up to the first update `is_last` picks.
+    fn said_until(handles: &mut TabSession, is_last: impl Fn(&HostUpdate) -> bool) -> Said {
+        let mut said = Said::default();
+        loop {
+            let update = wait_next(&mut handles.host_rx, LONG_TIMEOUT).expect(HOST_SILENT);
+            let last = is_last(&update);
+            said.told.push(update);
+            if last {
+                break;
+            }
+        }
+        while let Ok(envelope) = try_recv(&mut handles.agent_rx) {
+            said.tapped.push(envelope);
+        }
+        said
+    }
+
+    fn is_drained(run_id: u64) -> impl Fn(&HostUpdate) -> bool {
+        move |update| matches!(update, HostUpdate::Drained { run_id: ended } if *ended == Some(run_id))
+    }
+
+    fn is_told(update: &HostUpdate, pick: impl Fn(&SessionEvent) -> bool) -> bool {
+        matches!(update, HostUpdate::Session(told) if pick(&told.event.event))
+    }
+
+    /// The tab hears all of `said`, as in the event loop. Returns what it would
+    /// notify of.
+    fn take(app: &mut App, handles: &TabSession, said: Said, order: Order) -> RunNotificationState {
+        let mut notifications = RunNotificationState::default();
+        let mut tapped = said.tapped.into_iter();
+        let mut told = said.told.into_iter();
+        if matches!(order, Order::TapFirst) {
+            tapped.by_ref().for_each(|envelope| app.record(envelope));
+        }
+        for update in &mut told {
+            let actions = follow_host(app, &handles.queue, &mut notifications, update);
+            assert!(actions.is_empty(), "{NOTHING_TO_STOP}");
+            if matches!(order, Order::InTurn)
+                && let Some(envelope) = tapped.next()
+            {
+                app.record(envelope);
+            }
+        }
+        tapped.for_each(|envelope| app.record(envelope));
+        app.main_chat().flush();
+        notifications
+    }
+
+    /// Submits as the event loop does, at once or behind the run in flight.
+    fn submit(app: &mut App, text: &str, images: Vec<ImageSource>) {
+        let typed = QueuedMessage {
+            text: text.into(),
+            images,
+        };
+        let started = match app.submit_prompt(typed) {
+            SubmitOutcome::Started(actions) => actions,
+            SubmitOutcome::Queued => return,
+            SubmitOutcome::Rejected(why) => panic!("{why}"),
+        };
+        for action in started {
+            send_out(app, action);
+        }
+    }
+
+    fn send_out(app: &mut App, action: Action) {
+        if let Action::SendMessage(input) = action {
+            app.queue.send(QueuedInput {
+                text: input.message.clone(),
+                input: *input,
+                run_id: app.run_id,
+                displayed: true,
+            });
+        }
+    }
+
+    /// Esc on the run the tab follows.
+    fn esc(app: &mut App, handles: &TabSession) {
+        let cut = app.queue_run();
+        cancel_app(app);
+        handles.cancel_run(cut);
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Row {
+        role: DisplayRole,
+        text: String,
+        images: usize,
+        annotation: Option<String>,
+        usage: Option<String>,
+        body: Option<String>,
+    }
+
+    fn rows(app: &mut App) -> Vec<Row> {
+        rows_of(app.main_chat())
+    }
+
+    fn rows_of(chat: &Chat) -> Vec<Row> {
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .map(|row| Row {
+                role: row.role.clone(),
+                text: row.text.clone(),
+                images: row.images.len(),
+                annotation: row.annotation.clone(),
+                usage: row.turn_usage.clone(),
+                body: row.render_snapshot.as_ref().map(BufferSnapshot::text),
+            })
+            .collect()
+    }
+
+    /// Every chat: its name, how its task stands and its rows.
+    fn chats(app: &mut App) -> Vec<(String, TaskStatus, Vec<Row>)> {
+        let chats = drawn_chats(app).iter();
+        chats
+            .map(|chat| (chat.name.clone(), chat.task_status(), rows_of(chat)))
+            .collect()
+    }
+
+    fn texts(app: &mut App) -> Vec<String> {
+        rows(app).into_iter().map(|row| row.text).collect()
+    }
+
+    fn bubbles(app: &mut App, text: &str) -> Vec<usize> {
+        rows(app)
+            .into_iter()
+            .filter(|row| row.role == DisplayRole::User && row.text == text)
+            .map(|row| row.images)
+            .collect()
+    }
+
+    /// A tab that hears what it hears in production, so no deltas on its own
+    /// stream.
+    fn world(steps: impl IntoIterator<Item = Step>) -> World {
+        let world = World::start(ECHO_PLUGIN, ECHO_SOURCE, steps.into_iter().collect());
+        world.handles.stream.keep_deltas_from_the_tab();
+        world
+    }
+
+    fn tab_of(world: &World) -> App {
+        let mut app = test_app();
+        world.handles.apply_to_app(&mut app);
+        app
+    }
+
+    fn echo() -> Step {
+        Step::new(call(ECHO_CALL, ECHO_TOOL, json!({})))
+    }
+
+    fn picture() -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
+    }
+
+    /// The shim stands in for the host in every test that feeds the tab agent
+    /// events alone, so both have to draw the same. The run holds a steered
+    /// prompt and a call that writes a body, opens a subagent and moves to the
+    /// background, where it ends after the run.
+    #[test_case(Order::TapFirst ; "the_tap_ahead")]
+    #[test_case(Order::HostFirst ; "the_host_ahead")]
+    #[test_case(Order::InTurn ; "in_turn")]
+    fn one_trace_draws_alike_through_the_shim_and_the_host(order: Order) {
+        let (release, hold) = unbounded_channel();
+        let (release_helper, hold_helper) = unbounded_channel();
+        let steps = vec![
+            echo().streaming(FIRST_ANSWER).held(hold),
+            Step::new(call(HELPER_CALL, HELPER_TOOL, json!({}))),
+            Step::new(answer(HELPER_ANSWER))
+                .streaming(HELPER_ANSWER)
+                .held(hold_helper),
+            Step::new(answer(LAST_ANSWER)),
+        ];
+        // The shim draws from the agent's own events, deltas included.
+        let mut world = World::start(ECHO_PLUGIN, ECHO_SOURCE, steps);
+        let mut hosted = tab_of(&world);
+        let mut shimmed = test_app();
+        for app in [&mut hosted, &mut shimmed] {
+            submit(app, FIRST_PROMPT, Vec::new());
+        }
+        let _ = world.next_request();
+        for app in [&mut hosted, &mut shimmed] {
+            submit(app, SECOND_PROMPT, vec![picture()]);
+        }
+        release.send(()).expect(GATE_CLOSED);
+        // The call, then its subagent, which only asks once the call can move.
+        for _ in 0..2 {
+            let _ = world.next_request();
+        }
+        let plugins = world.host.event_handle();
+        let moved = plugins.request_background(HELPER_CALL.to_owned());
+        assert_eq!(wait_reply(moved, LONG_TIMEOUT), Some(MoveOutcome::Moved));
+        let _ = world.next_request();
+        release_helper.send(()).expect(GATE_CLOSED);
+        let (drained, ended) = (Cell::new(false), Cell::new(false));
+        let is_over = |update: &HostUpdate| {
+            drained.set(drained.get() || is_drained(hosted.run_id)(update));
+            let ends = |event: &SessionEvent| matches!(event, SessionEvent::ToolCall { call } if call.ended_at.is_some());
+            ended.set(ended.get() || is_told(update, ends));
+            drained.get() && ended.get()
+        };
+        let said = said_until(&mut world.handles, is_over);
+
+        for envelope in &said.tapped {
+            shimmed.hear(envelope.duplicate(), |_| {});
+        }
+        let _ = shimmed.tick();
+        let _ = take(&mut hosted, &world.handles, said, order);
+
+        let drawn = chats(&mut hosted);
+        assert_eq!(drawn, chats(&mut shimmed));
+        let [main, helper] = &drawn[..] else {
+            panic!("the session and the helper: {drawn:?}");
+        };
+        let texts: Vec<&str> = main.2.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts[..2], [FIRST_PROMPT, FIRST_ANSWER]);
+        assert_eq!(texts[3], SECOND_PROMPT);
+        assert_eq!(main.2[4].body.as_deref(), Some(HELPER_BODY));
+        assert_eq!(helper.1, TaskStatus::Done);
+        assert!(helper.2.iter().any(|row| row.text == HELPER_ANSWER));
+        assert_eq!(hosted.status, Status::Idle);
+        assert_eq!(hosted.state.token_usage, shimmed.state.token_usage);
+        assert_eq!(hosted.state.cost, shimmed.state.cost);
+        assert_eq!(
+            hosted.state.session.tool_outputs().len(),
+            shimmed.state.session.tool_outputs().len()
+        );
+    }
+
+    /// The host may have told the start of the run by the Esc, or the tab has
+    /// yet to read of it. Neither run nor bubble of the cut one comes back.
+    #[test_case(false ; "before_the_tab_heard_it_start")]
+    #[test_case(true ; "while_it_streams")]
+    fn a_run_cut_by_esc_stays_quiet_on_the_hosts_stream(heard: bool) {
+        let steps = [
+            Step::stuck().streaming(FIRST_ANSWER),
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let _ = world.next_request();
+        if heard {
+            let said = said_until(&mut world.handles, |update| {
+                is_told(update, |event| {
+                    matches!(event, SessionEvent::MessageChunk { .. })
+                })
+            });
+            take(&mut app, &world.handles, said, Order::InTurn);
+        }
+        submit(&mut app, PROBE_TEXT, Vec::new());
+        esc(&mut app, &world.handles);
+        let left = texts(&mut app);
+        assert!(!app.is_working());
+
+        submit(&mut app, SECOND_PROMPT, Vec::new());
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        take(&mut app, &world.handles, said, Order::InTurn);
+
+        assert_eq!(left.contains(&FIRST_ANSWER.to_owned()), heard);
+        let drawn = texts(&mut app);
+        assert_eq!(drawn[..left.len()], left);
+        assert_eq!(drawn[left.len()..], [SECOND_PROMPT, LAST_ANSWER]);
+        assert_eq!(app.status, Status::Idle);
+    }
+
+    /// Picks the `n`th end of a run of the session.
+    fn is_nth_end(n: usize) -> impl Fn(&HostUpdate) -> bool {
+        let ends = Cell::new(0);
+        move |update| {
+            let ended = is_told(update, |event| {
+                matches!(event, SessionEvent::RunEnded { .. })
+            });
+            ends.set(ends.get() + usize::from(ended));
+            ended && ends.get() == n
+        }
+    }
+
+    fn queue_behind(_world: &World, app: &mut App) {
+        // Another mode shares no run, so the prompt gets one of its own.
+        app.set_mode(Mode::Plan);
+        submit(app, SECOND_PROMPT, vec![picture()]);
+        app.set_mode(Mode::Build);
+    }
+
+    fn steer(_world: &World, app: &mut App) {
+        submit(app, SECOND_PROMPT, vec![picture()]);
+    }
+
+    fn send_from_a_phone(world: &World, _app: &mut App) {
+        Phone::attach(&world.handles).prompt();
+    }
+
+    /// Another client of the tab's session.
+    struct Phone<'a> {
+        host: &'a LocalHost,
+        subscription: SubscriptionId,
+        transcript: Vec<MessageId>,
+    }
+
+    impl<'a> Phone<'a> {
+        fn attach(handles: &'a TabSession) -> Self {
+            let host = handles.deps.host.api();
+            let request = SubscribeRequest {
+                session: SessionId(handles.mailbox().session_id().to_string()),
+                subscriber: Subscriber {
+                    client: ClientInfo {
+                        name: PHONE.into(),
+                        version: String::new(),
+                        kind: ClientKind::Acp,
+                    },
+                    ..tui_subscriber()
+                },
+                resume: None,
+                rebind: None,
+            };
+            runtime().block_on(async {
+                let mut subscription = host.subscribe(request).await.expect(PHONE);
+                let mut view = SessionView::default();
+                while let Some(told) = subscription.events.next().await {
+                    if matches!(told.event, SessionEvent::ReplayComplete) {
+                        break;
+                    }
+                    view.apply(&told);
+                }
+                Self {
+                    host,
+                    subscription: subscription.id,
+                    transcript: view.root.transcript.into_iter().map(|it| it.id).collect(),
+                }
+            })
+        }
+
+        fn prompt(&self) {
+            self.send(Command::Prompt {
+                input: PromptInput {
+                    text: SECOND_PROMPT.into(),
+                    images: vec![Image::from(&picture())],
+                },
+            });
+        }
+
+        fn send(&self, command: Command) {
+            let sent = self.host.send(&self.subscription, mint_key(), command);
+            runtime().block_on(sent).expect(PHONE);
+        }
+    }
+
+    /// Whichever way a prompt reaches a run, its bubble is drawn once, with its
+    /// image. It joins the run in flight or gets one of its own.
+    #[test_case(queue_behind, false, Order::TapFirst ; "queued_the_tap_ahead")]
+    #[test_case(queue_behind, false, Order::HostFirst ; "queued_the_host_ahead")]
+    #[test_case(steer, true, Order::TapFirst ; "steered_the_tap_ahead")]
+    #[test_case(steer, true, Order::HostFirst ; "steered_the_host_ahead")]
+    #[test_case(send_from_a_phone, false, Order::TapFirst ; "from_another_client_the_tap_ahead")]
+    #[test_case(send_from_a_phone, false, Order::HostFirst ; "from_another_client_the_host_ahead")]
+    fn a_prompt_gets_one_bubble(send: fn(&World, &mut App), joins: bool, order: Order) {
+        let (release, hold) = unbounded_channel();
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)).held(hold),
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let _ = world.next_request();
+
+        send(&world, &mut app);
+        release.send(()).expect(GATE_CLOSED);
+        let runs = if joins { 1 } else { 2 };
+        let said = said_until(&mut world.handles, is_nth_end(runs));
+        let steers = said.told.iter().filter(|update| {
+            is_told(update, |event| {
+                matches!(event, SessionEvent::Steered { item: Some(_), .. })
+            })
+        });
+        assert_eq!(steers.count(), usize::from(joins));
+        let _ = take(&mut app, &world.handles, said, order);
+
+        assert_eq!(bubbles(&mut app, FIRST_PROMPT), [0]);
+        assert_eq!(bubbles(&mut app, SECOND_PROMPT), [1]);
+        assert_eq!(app.main_chat().last_message_text(), LAST_ANSWER);
+        assert_eq!(app.status, Status::Idle);
+        assert!(!app.is_working());
+    }
+
+    /// Hears the host up to the update `is_last` picks. The tab has to read as
+    /// busy all along, and as in a turn for as long as the host has a run open.
+    fn stay_busy_until(
+        app: &mut App,
+        handles: &mut TabSession,
+        is_last: impl Fn(&HostUpdate) -> bool,
+    ) {
+        let mut in_run = false;
+        for update in said_until(handles, is_last).told {
+            let starts = |event: &SessionEvent| matches!(event, SessionEvent::RunStarted { .. });
+            let ends = |event: &SessionEvent| matches!(event, SessionEvent::RunEnded { .. });
+            in_run = is_told(&update, starts) || (in_run && !is_told(&update, ends));
+            assert!(app.is_working(), "{READS_IDLE}");
+            let said = Said {
+                told: vec![update],
+                ..Said::default()
+            };
+            let _ = take(app, handles, said, Order::HostFirst);
+            assert!(!in_run || app.status == Status::Streaming, "{READS_IDLE}");
+        }
+    }
+
+    fn type_next(_world: &World, app: &mut App) {
+        submit(app, SECOND_PROMPT, Vec::new());
+    }
+
+    /// The event loop looks for a wake on every pass, and claims it once the
+    /// compaction is over.
+    fn wake(world: &World, app: &mut App) {
+        let session = world.handles.mailbox().session_id();
+        SessionMailbox::notify(session, PROBE_TEXT.into(), None, true).unwrap();
+        assert!(app.start_woken_run().is_empty(), "{READS_IDLE}");
+    }
+
+    /// The compaction runs under the id of the run it was queued in, whose end
+    /// left the tab idle. What comes next must neither hide it nor be hidden.
+    #[test_case(type_next ; "then_a_prompt")]
+    #[test_case(wake ; "then_a_wake")]
+    fn a_compaction_queued_mid_run_keeps_the_tab_busy(next: fn(&World, &mut App)) {
+        let (release, hold) = unbounded_channel();
+        let (release_summary, hold_summary) = unbounded_channel();
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)).held(hold),
+            Step::new(answer(LAST_ANSWER)).held(hold_summary),
+            Step::new(answer(PROBE_TEXT)).streaming(PROBE_TEXT),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        app.state.session_mut().id = world.handles.mailbox().session_id();
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let _ = world.next_request();
+        app.queue_compact(CompactTrigger::Manual(None));
+        release.send(()).expect(GATE_CLOSED);
+        stay_busy_until(&mut app, &mut world.handles, |update| {
+            is_told(update, |event| {
+                let compacts = |cause: &RunCause| matches!(cause, RunCause::Compact { .. });
+                matches!(event, SessionEvent::RunStarted { cause, .. } if compacts(cause))
+            })
+        });
+        assert_eq!(app.status, Status::Streaming, "{READS_IDLE}");
+
+        next(&world, &mut app);
+        release_summary.send(()).expect(GATE_CLOSED);
+        stay_busy_until(&mut app, &mut world.handles, is_nth_end(1));
+        for action in app.start_woken_run() {
+            send_out(&mut app, action);
+        }
+        assert!(app.is_working(), "{READS_IDLE}");
+        stay_busy_until(&mut app, &mut world.handles, is_nth_end(1));
+
+        app.main_chat().flush();
+        assert_eq!(app.main_chat().last_message_text(), PROBE_TEXT);
+        assert!(!app.is_working());
+    }
+
+    /// The user types before the tab heard of the other client's run, whose end
+    /// comes as theirs starts.
+    #[test]
+    fn a_run_behind_another_clients_keeps_the_tab_busy() {
+        let (release, hold) = unbounded_channel();
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)).held(hold),
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        Phone::attach(&world.handles).prompt();
+        let _ = world.next_request();
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        release.send(()).expect(GATE_CLOSED);
+
+        stay_busy_until(&mut app, &mut world.handles, is_nth_end(2));
+
+        assert_eq!(app.main_chat().last_message_text(), LAST_ANSWER);
+        assert!(!app.is_working());
+    }
+
+    /// Another client's prompt left the queue and its run has no name yet, so
+    /// Esc stops it by its item. The run still shows as that client's, cut.
+    #[test_case(false ; "from_idle")]
+    #[test_case(true ; "with_a_prompt_typed_behind")]
+    fn esc_stops_another_clients_prompt_as_it_is_handed_over(typed: bool) {
+        let mut world = world([Step::stuck()]);
+        let mut app = tab_of(&world);
+        let listed = Cell::new(false);
+        Phone::attach(&world.handles).prompt();
+        let handed = said_until(&mut world.handles, |update| {
+            is_told(update, |event| match event {
+                SessionEvent::Queue { items } => {
+                    listed.replace(!items.is_empty()) && items.is_empty()
+                }
+                _ => false,
+            })
+        });
+        let _ = take(&mut app, &world.handles, handed, Order::HostFirst);
+        assert!(app.is_working());
+        if typed {
+            submit(&mut app, FIRST_PROMPT, Vec::new());
+        }
+
+        esc(&mut app, &world.handles);
+        assert!(!app.is_working());
+        let said = said_until(&mut world.handles, is_nth_end(1));
+        let _ = take(&mut app, &world.handles, said, Order::HostFirst);
+
+        assert_eq!(bubbles(&mut app, SECOND_PROMPT), [1]);
+        assert_eq!(app.status, Status::Idle);
+        assert!(!app.is_working());
+    }
+
+    /// Nothing the tab sent ran, and the user still hears that it is done.
+    #[test_case(Order::TapFirst ; "the_tap_ahead")]
+    #[test_case(Order::HostFirst ; "the_host_ahead")]
+    fn another_clients_run_drains_too(order: Order) {
+        let mut world = world([Step::new(answer(LAST_ANSWER))]);
+        let mut app = tab_of(&world);
+        app.exit_when_done(None);
+        Phone::attach(&world.handles).prompt();
+
+        let said = said_until(&mut world.handles, |update| {
+            matches!(update, HostUpdate::Drained { run_id: None })
+        });
+        let mut notifications = take(&mut app, &world.handles, said, order);
+
+        assert!(!notifications.waiting_for_drain());
+        assert_eq!(app.exit_request, ExitRequest::Success);
+        let response = Some(LAST_ANSWER.to_owned());
+        assert_eq!(
+            notifications.reconcile(&SessionStatus::of(&app)),
+            Some(Notification::TurnComplete { response })
+        );
+    }
+
+    /// The host says nothing is left to run right behind the last end, and only
+    /// then the plan is the one to approve.
+    #[test_case(Order::TapFirst ; "the_tap_ahead")]
+    #[test_case(Order::HostFirst ; "the_host_ahead")]
+    fn a_drained_queue_offers_the_plan(order: Order) {
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)),
+            Step::new(answer(LAST_ANSWER)),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        let _dir = draft_plan(&mut app, PROBE_TEXT);
+        for (prompt, reply) in [(FIRST_PROMPT, FIRST_ANSWER), (SECOND_PROMPT, LAST_ANSWER)] {
+            submit(&mut app, prompt, Vec::new());
+            let said = said_until(&mut world.handles, is_drained(app.run_id));
+            let mut notifications = take(&mut app, &world.handles, said, order);
+
+            assert_eq!(app.attention(), Some(Attention::PlanReady));
+            let response = Some(reply.to_owned());
+            assert_eq!(
+                notifications.reconcile(&SessionStatus::Idle),
+                Some(Notification::TurnComplete { response })
+            );
+        }
+    }
+
+    /// When the user typed the prompt that is not to be cut. The one ahead of
+    /// the rewind is typed in plan mode, which it keeps.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Typed {
+        WhileIdle,
+        MidRun,
+        MidRunAheadOfTheRewind,
+    }
+
+    /// The user goes on while the host still cuts, also when it has a run to
+    /// stop first. The cut takes that run, and what was queued runs after it.
+    #[test_case(Typed::WhileIdle, Order::TapFirst ; "idle_the_tap_ahead")]
+    #[test_case(Typed::WhileIdle, Order::HostFirst ; "idle_the_host_ahead")]
+    #[test_case(Typed::MidRun, Order::TapFirst ; "mid_run_the_tap_ahead")]
+    #[test_case(Typed::MidRun, Order::HostFirst ; "mid_run_the_host_ahead")]
+    #[test_case(Typed::MidRunAheadOfTheRewind, Order::TapFirst ; "ahead_of_it_the_tap_ahead")]
+    #[test_case(Typed::MidRunAheadOfTheRewind, Order::HostFirst ; "ahead_of_it_the_host_ahead")]
+    fn a_rewind_leaves_the_prompts_that_wait(typed: Typed, order: Order) {
+        let mid_run = typed != Typed::WhileIdle;
+        let second = if mid_run {
+            Step::stuck().streaming(PROBE_TEXT)
+        } else {
+            Step::new(answer(PROBE_TEXT)).streaming(PROBE_TEXT)
+        };
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)).streaming(FIRST_ANSWER),
+            second,
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        let _ = take(&mut app, &world.handles, said, order);
+        submit(&mut app, SECOND_PROMPT, Vec::new());
+        let run_id = app.run_id;
+        let said = said_until(&mut world.handles, |update| {
+            let streams = |event: &SessionEvent| matches!(event, SessionEvent::MessageChunk { .. });
+            is_drained(run_id)(update) || (mid_run && is_told(update, streams))
+        });
+        let _ = take(&mut app, &world.handles, said, order);
+        app.checkpoint();
+
+        if typed == Typed::MidRunAheadOfTheRewind {
+            app.set_mode(Mode::Plan);
+            submit(&mut app, RESTORED_TEXT, vec![picture()]);
+            app.set_mode(Mode::Build);
+        }
+        let to = ask_to_rewind(&mut app);
+        app.send_rewind(to);
+        if typed != Typed::MidRunAheadOfTheRewind {
+            submit(&mut app, RESTORED_TEXT, vec![picture()]);
+        }
+        let said = said_until(&mut world.handles, is_drained(app.queue_run()));
+        let told = said.told.iter();
+        for mode in told.filter_map(|update| queued_mode(update, RESTORED_TEXT)) {
+            let is_plan = matches!(mode, SessionMode::Plan { .. });
+            assert_eq!(is_plan, typed == Typed::MidRunAheadOfTheRewind);
+        }
+        let _ = take(&mut app, &world.handles, said, order);
+
+        assert_eq!(bubbles(&mut app, RESTORED_TEXT), [1]);
+        let expected = [FIRST_PROMPT, FIRST_ANSWER, RESTORED_TEXT, LAST_ANSWER];
+        assert_eq!(texts(&mut app), expected);
+        assert_eq!(app.input_box.buffer.value(), SECOND_PROMPT);
+        assert_eq!(app.status, Status::Idle);
+        assert!(!app.is_working());
+    }
+
+    /// The mode the prompt `text` waits under, when `update` lists it.
+    fn queued_mode<'a>(update: &'a HostUpdate, text: &str) -> Option<&'a SessionMode> {
+        let HostUpdate::Session(told) = update else {
+            return None;
+        };
+        let SessionEvent::Queue { items } = &told.event.event else {
+            return None;
+        };
+        items.iter().find_map(|item| match &item.work {
+            QueuedWork::Prompt { input, mode, .. } if input.text == text => Some(mode),
+            _ => None,
+        })
+    }
+
+    /// Picks the second prompt in the rewind picker. Returns where the host is
+    /// to cut.
+    fn ask_to_rewind(app: &mut App) -> Cursor {
+        let entry = RewindEntry {
+            turn_index: 2,
+            prompt_preview: String::new(),
+            prompt_text: SECOND_PROMPT.into(),
+        };
+        match <[Action; 1]>::try_from(app.rewind_to(entry)) {
+            Ok([Action::Rewind(to)]) => to,
+            _ => panic!("{NOT_ASKED_TO_CUT}"),
+        }
+    }
+
+    /// The host refuses to cut, so the run goes on and reads what was typed
+    /// behind the rewind. Its end is still the one the tab waits for.
+    #[test]
+    fn a_run_that_reads_a_prompt_behind_a_refused_rewind_drains() {
+        let (release, hold) = unbounded_channel();
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)),
+            Step::new(answer(PROBE_TEXT)).held(hold),
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        let _ = take(&mut app, &world.handles, said, Order::HostFirst);
+        submit(&mut app, SECOND_PROMPT, Vec::new());
+        for _ in 0..2 {
+            let _ = world.next_request();
+        }
+        app.checkpoint();
+
+        let to = ask_to_rewind(&mut app);
+        app.send_rewind(Cursor {
+            message: MessageId(LOST_ID.into()),
+            ..to
+        });
+        submit(&mut app, RESTORED_TEXT, Vec::new());
+        let said = said_until(&mut world.handles, |update| {
+            queued_mode(update, RESTORED_TEXT).is_some()
+        });
+        let _ = take(&mut app, &world.handles, said, Order::HostFirst);
+        release.send(()).expect(GATE_CLOSED);
+        let said = said_until(&mut world.handles, is_drained(app.queue_run()));
+        let notifications = take(&mut app, &world.handles, said, Order::HostFirst);
+
+        assert_eq!(bubbles(&mut app, RESTORED_TEXT), [0]);
+        assert_eq!(app.main_chat().last_message_text(), LAST_ANSWER);
+        assert!(!notifications.waiting_for_drain());
+        assert!(!app.is_working());
+    }
+
+    /// The host numbers the runs of other clients on from the tab's, and an Esc
+    /// covers them all, but not what the tab sends next.
+    #[test]
+    fn a_prompt_runs_after_esc_cut_another_clients_run() {
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)),
+            Step::stuck().streaming(PROBE_TEXT),
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        Phone::attach(&world.handles).prompt();
+        let said = said_until(&mut world.handles, is_nth_end(1));
+        let _ = take(&mut app, &world.handles, said, Order::HostFirst);
+        Phone::attach(&world.handles).prompt();
+        let said = said_until(&mut world.handles, |update| {
+            is_told(update, |event| {
+                matches!(event, SessionEvent::MessageChunk { .. })
+            })
+        });
+        let _ = take(&mut app, &world.handles, said, Order::HostFirst);
+
+        esc(&mut app, &world.handles);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        let _ = take(&mut app, &world.handles, said, Order::HostFirst);
+
+        assert_eq!(app.main_chat().last_message_text(), LAST_ANSWER);
+    }
+
+    /// The tab falls behind on every event, so the fold is all it gets and
+    /// nothing in there says what became of the prompt.
+    #[test]
+    fn a_prompt_dropped_unheard_holds_nothing_up() {
+        let _runtime = enter_runtime();
+        let (provider, reported, _release) = gated_recorder();
+        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
+        let mut params = host_params();
+        params.settings.feed_capacity = NO_FEED_ROOM;
+        params.settings.retained_events = 0;
+        let mut handles = spawn_with(&cell, Vec::new(), deps_on(params));
+        handles.stream.keep_deltas_from_the_tab();
+        let mut app = test_app();
+        handles.apply_to_app(&mut app);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        reported.recv_timeout(LONG_TIMEOUT).expect(NO_CALL);
+        app.set_mode(Mode::Plan);
+        submit(&mut app, SECOND_PROMPT, Vec::new());
+        app.set_mode(Mode::Build);
+
+        Phone::attach(&handles).send(Command::Cancel {
+            target: CancelTarget::All,
+        });
+        let said = said_until(&mut handles, is_drained(app.run_id));
+        let _ = take(&mut app, &handles, said, Order::HostFirst);
+
+        assert_eq!(app.status, Status::Idle);
+        assert!(!app.is_working());
+    }
+
+    /// Plugins hear of two turns queued up in the order they went, however far
+    /// ahead of the screen the agent is.
+    #[test_case(Order::TapFirst ; "the_tap_ahead")]
+    #[test_case(Order::HostFirst ; "the_host_ahead")]
+    #[test_case(Order::InTurn ; "in_turn")]
+    fn plugins_hear_the_turns_in_order(order: Order) {
+        let (release, hold) = unbounded_channel();
+        let steps = [
+            echo().held(hold),
+            Step::new(answer(FIRST_ANSWER)),
+            Step::new(answer(LAST_ANSWER)),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        let (handle, probe) = probed_event_handle();
+        app.lua_event_handle = handle;
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let _ = world.next_request();
+        queue_behind(&world, &mut app);
+        release.send(()).expect(GATE_CLOSED);
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        let _ = take(&mut app, &world.handles, said, order);
+
+        let heard: Vec<String> = iter::from_fn(|| probe.try_recv_autocmd())
+            .map(|(event, _)| event)
+            .filter(|event| event.starts_with(TURN_EVENTS) || event.starts_with(TOOL_EVENTS))
+            .collect();
+        let expected = [
+            "TurnStart",
+            "TurnComplete",
+            "ToolStart",
+            "ToolDone",
+            "TurnComplete",
+            "TurnEnd",
+            "TurnStart",
+            "TurnComplete",
+            "TurnEnd",
+        ];
+        assert_eq!(heard, expected);
+    }
+
+    /// The restored prompt starts a run by itself, and shows once it does. What
+    /// the session before still says goes with its channel.
+    #[test]
+    fn a_loaded_session_draws_its_own_events_alone() {
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)).streaming(FIRST_ANSWER),
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let _ = world.next_request();
+
+        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
+        session.push_message(Message::user(RESUMED_HISTORY_TEXT.into()));
+        session.meta.queued_messages = vec![RESTORED_TEXT.into()];
+        let storage = StateDir::from_path(env::temp_dir());
+        let open = OpenSession::claimed(session, &storage);
+        let history = app.apply_loaded_session(open, &test_model());
+        world.handles.attach(history, &mut app);
+        assert!(app.is_working(), "{RESTORED_NOT_ONCE}");
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        take(&mut app, &world.handles, said, Order::InTurn);
+
+        let expected = [RESUMED_HISTORY_TEXT, RESTORED_TEXT, LAST_ANSWER];
+        assert_eq!(texts(&mut app), expected, "{OLD_SESSION_HEARD}");
+        assert_eq!(app.status, Status::Idle);
+    }
+
+    /// The host starts from what the file holds, so the tab neither draws the
+    /// history again nor forgets what the session cost.
+    #[test]
+    fn a_resumed_session_goes_on_from_its_file() {
+        let _runtime = enter_runtime();
+        let provider: Arc<dyn Provider> = Arc::new(Replies::of(&[LAST_ANSWER]));
+        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
+        let history = vec![
+            Message::user(RESUMED_HISTORY_TEXT.into()),
+            answer(FIRST_ANSWER).message,
+        ];
+        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
+        session.push_message(history[0].clone());
+        session.push_message(history[1].clone());
+        session.token_usage.input = STORED_INPUT;
+        let mut app = test_app();
+        app.apply_loaded_session(
+            OpenSession::claimed(session, &StateDir::from_path(env::temp_dir())),
+            &test_model(),
+        );
+        let mut handles = spawn_on(&cell, history);
+        handles.stream.keep_deltas_from_the_tab();
+        handles.apply_to_app(&mut app);
+
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let said = said_until(&mut handles, is_drained(app.run_id));
+        take(&mut app, &handles, said, Order::InTurn);
+
+        let expected = [
+            RESUMED_HISTORY_TEXT,
+            FIRST_ANSWER,
+            FIRST_PROMPT,
+            LAST_ANSWER,
+        ];
+        assert_eq!(texts(&mut app), expected);
+        assert_eq!(
+            app.state.token_usage.input,
+            STORED_INPUT + Replies::INPUT,
+            "{SPEND_LOST}"
+        );
+    }
+
+    /// The host holds no event back and keeps none, so each one costs the tab
+    /// its stream and it takes the fold instead. What the user typed never
+    /// leaves the screen meanwhile.
+    #[test]
+    fn a_tab_that_missed_the_log_draws_from_the_fold() {
+        let _runtime = enter_runtime();
+        let provider: Arc<dyn Provider> = Arc::new(Replies::of(&[FIRST_ANSWER, LAST_ANSWER]));
+        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
+        let mut params = host_params();
+        params.settings.feed_capacity = NO_FEED_ROOM;
+        params.settings.retained_events = 0;
+        let mut handles = spawn_with(&cell, Vec::new(), deps_on(params));
+        handles.stream.keep_deltas_from_the_tab();
+        let mut app = test_app();
+        handles.apply_to_app(&mut app);
+
+        let mut resyncs = 0;
+        let mut notifications = RunNotificationState::default();
+        for prompt in [FIRST_PROMPT, SECOND_PROMPT] {
+            submit(&mut app, prompt, vec![picture()]);
+            let said = said_until(&mut handles, is_drained(app.run_id));
+            said.tapped
+                .into_iter()
+                .for_each(|envelope| app.record(envelope));
+            for update in said.told {
+                resyncs +=
+                    usize::from(matches!(&update, HostUpdate::Resync(resync) if !resync.attached));
+                let _ = follow_host(&mut app, &handles.queue, &mut notifications, update);
+                assert_eq!(bubbles(&mut app, prompt), [1]);
+            }
+            assert_eq!(app.status, Status::Idle);
+            assert!(!app.is_working());
+        }
+
+        assert!(resyncs > 0, "{NEVER_FELL_BEHIND}");
+        app.main_chat().flush();
+        let expected = [FIRST_PROMPT, FIRST_ANSWER, SECOND_PROMPT, LAST_ANSWER];
+        assert_eq!(texts(&mut app), expected);
+        assert_eq!(app.state.token_usage.input, 2 * Replies::INPUT);
+    }
+
+    /// The tab shows what is left. It takes back no prompt it did not ask to
+    /// rewind to, and its queue stays.
+    #[test]
+    fn another_clients_rewind_redraws_what_is_left() {
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)).streaming(FIRST_ANSWER),
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+            Step::new(answer(PROBE_TEXT)).streaming(PROBE_TEXT),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        for prompt in [FIRST_PROMPT, SECOND_PROMPT] {
+            submit(&mut app, prompt, Vec::new());
+            let said = said_until(&mut world.handles, is_drained(app.run_id));
+            take(&mut app, &world.handles, said, Order::InTurn);
+        }
+        let phone = Phone::attach(&world.handles);
+        let second = phone.transcript[phone.transcript.len() - 2].clone();
+        phone.send(Command::Rewind {
+            to: Cursor {
+                message: second,
+                side: CursorSide::Before,
+            },
+        });
+        let said = said_until(&mut world.handles, |update| {
+            matches!(update, HostUpdate::CutElsewhere)
+        });
+        take(&mut app, &world.handles, said, Order::InTurn);
+        assert_eq!(texts(&mut app), [FIRST_PROMPT, FIRST_ANSWER]);
+        assert!(app.input_box.is_empty());
+
+        submit(&mut app, RESTORED_TEXT, Vec::new());
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        take(&mut app, &world.handles, said, Order::InTurn);
+        let expected = [FIRST_PROMPT, FIRST_ANSWER, RESTORED_TEXT, PROBE_TEXT];
+        assert_eq!(texts(&mut app), expected);
+    }
+
+    /// The agent waits for the user, and only its own event says so. The row
+    /// goes below all it said before, whichever the tab read first.
+    #[test_case(Order::TapFirst ; "the_tap_ahead")]
+    #[test_case(Order::HostFirst ; "the_host_ahead")]
+    fn a_lapsed_login_waits_below_what_came_before(order: Order) {
+        let _runtime = enter_runtime();
+        let provider: Arc<dyn Provider> = Arc::new(Replies {
+            lapsed: AtomicBool::new(true),
+            ..Replies::of(&[LAST_ANSWER])
+        });
+        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
+        let mut handles = spawn_on(&cell, Vec::new());
+        handles.stream.keep_deltas_from_the_tab();
+        let mut app = test_app();
+        handles.apply_to_app(&mut app);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+
+        let mut said = said_until(&mut handles, |update| {
+            is_told(update, |event| {
+                matches!(event, SessionEvent::MessageCommitted(_))
+            })
+        });
+        while !matches!(
+            said.tapped.last().map(|envelope| &envelope.event),
+            Some(AgentEvent::AuthRequired)
+        ) {
+            let tapped = wait_next(&mut handles.agent_rx, LONG_TIMEOUT).expect(NOT_ASKED);
+            said.tapped.push(tapped);
+        }
+        let ahead = matches!(order, Order::TapFirst);
+        if ahead {
+            said.tapped.drain(..).for_each(|it| app.record(it));
+            assert_eq!(texts(&mut app), [FIRST_PROMPT], "{PARKED_EARLY}");
+        }
+        take(&mut app, &handles, said, order);
+        assert_eq!(texts(&mut app), [FIRST_PROMPT, AUTH_EXPIRED_MSG]);
+        assert!(app.awaiting_input());
+
+        app.update(Msg::Key(key(KeyCode::Enter)));
+        assert!(!app.awaiting_input());
+        let said = said_until(&mut handles, is_drained(app.run_id));
+        take(&mut app, &handles, said, order);
+        let expected = [FIRST_PROMPT, AUTH_EXPIRED_MSG, LAST_ANSWER];
+        assert_eq!(texts(&mut app), expected);
+        assert!(!app.awaiting_input());
+    }
+
     /// Both the tab and its host hear a subagent of a moved call ask. The host
     /// alone puts it to the user, and the answer goes back through it.
     #[test]
@@ -1302,7 +2423,7 @@ maki.api.register_tool({
         while app.state.model.spec() != kept {
             let update = wait_next(&mut handles.host_rx, LONG_TIMEOUT).expect(MODEL_NOT_KEPT);
             if matches!(update, HostUpdate::Config { .. }) {
-                handles.follow_config(&mut app);
+                handles.queue.follow_config(&mut app);
             }
         }
     }

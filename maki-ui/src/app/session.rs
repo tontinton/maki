@@ -28,8 +28,10 @@ use crate::{AppSession, OpenSession};
 
 pub(crate) use maki_server::persist::session_has_content;
 
+#[cfg(test)]
+use super::agent_events;
 use super::session_state::{SessionState, Spend, stored_to_rules};
-use super::{App, MAIN_CHAT, Mode, PlanState, Sending, Status, agent_events};
+use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
 
 /// The shortest gap between two writes that carry only UI state.
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -241,10 +243,11 @@ impl App {
     pub(super) fn reset_ui_chrome(&mut self) {
         let session = self.state.session.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
+        self.queue.clear();
     }
 
-    /// [`Self::reset_ui_chrome`] that keeps every task tab {keep} accepts, as
-    /// it is. The main chat always goes.
+    /// [`Self::reset_ui_chrome`] that keeps the queue and every task tab
+    /// {keep} accepts, as it is. The main chat always goes.
     fn reset_ui_chrome_keeping(&mut self, keep: impl Fn(&Chat) -> bool) {
         // Brings the main draft back to the box before the chats holding it go.
         self.set_active_chat(MAIN_CHAT);
@@ -264,7 +267,6 @@ impl App {
         self.deleted_tasks.clear();
         self.status = Status::Idle;
         self.clear_exit_request();
-        self.queue.clear();
         self.recoverable_queue.clear();
         self.close_all_overlays();
         self.status_bar.clear_flash();
@@ -486,9 +488,13 @@ impl App {
     /// session spent before.
     pub(super) fn start_view(&mut self) {
         self.view = SessionView::default();
-        self.projection = agent_events::projection();
+        #[cfg(test)]
+        {
+            self.projection = agent_events::projection();
+        }
+        self.root_cut = false;
         self.stored_spend = Spend::of(&self.state);
-        self.lapsed_logins.clear();
+        self.forget_tapped();
     }
 
     /// `/new` swaps a fresh session under this tab, `Ctrl-N` spawns a new tab
@@ -668,7 +674,7 @@ impl App {
     /// names, a run still open too. The tab changes nothing until the host
     /// says it cut, see [`Self::rewound`], so a rewind it refused or skipped
     /// leaves the tab as it was.
-    pub(super) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+    pub(crate) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
         if self.pending_rewind.is_some() {
             self.status_bar.flash(REWIND_PENDING_MSG.into());
             return vec![];
@@ -676,14 +682,16 @@ impl App {
         let Some(cursor) = self.cursor_before(entry.turn_index) else {
             return vec![];
         };
-        self.pending_rewind = Some(entry);
+        let through = self.queue_run();
+        self.least_run = through + 1;
+        self.pending_rewind = Some(PendingRewind { entry, through });
         vec![Action::Rewind(cursor)]
     }
 
     /// Where the host cuts to keep everything before the message at
     /// `index`. A message stored before ids were kept goes by the name the
     /// host gives it.
-    fn cursor_before(&self, index: usize) -> Option<Cursor> {
+    pub(super) fn cursor_before(&self, index: usize) -> Option<Cursor> {
         let session = &self.state.session;
         let id = stored_message_id(session.messages(), session.id, index)?;
         Some(Cursor {
@@ -703,8 +711,10 @@ impl App {
     /// notice still queued reaches the next run. Its late events find no tab
     /// to bring back. Every other task keeps its tab as it was, ending and
     /// all, and its receipt row in the rebuilt main chat keeps its badge.
+    ///
+    /// A prompt sent since the tab asked runs after the cut, so it stays.
     pub(crate) fn rewound(&mut self, context_size: u32, emptied: bool) -> Vec<Action> {
-        let Some(entry) = self.pending_rewind.take() else {
+        let Some(PendingRewind { entry, through }) = self.pending_rewind.take() else {
             return vec![];
         };
         let messages = self.state.session.messages();
@@ -734,8 +744,8 @@ impl App {
         let session = self.state.session_mut();
         truncate_to_turn(session, entry.turn_index);
         session.update_title_if_default(None);
-        // What the cut run still says never shows.
-        self.run_id += 1;
+        self.leave_run(through);
+        self.queue.leave(through);
 
         // A tool task still running belongs to a turn that is over.
         self.reset_ui_chrome_keeping(|chat| {
@@ -745,8 +755,12 @@ impl App {
         self.deleted_tasks = deleted;
         self.deleted_tasks
             .extend(dropped.iter().map(|id| id.to_string()));
+        if self.queue.awaits_run() {
+            self.status = Status::Streaming;
+        }
         self.set_context_size(MAIN_CHAT, context_size);
         self.restore_display();
+        self.show_untold_prompts();
         for badge in badges {
             let id = badge.id.clone();
             self.chats[MAIN_CHAT].set_tool_background(&id, badge);

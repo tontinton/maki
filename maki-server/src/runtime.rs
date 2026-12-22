@@ -235,8 +235,8 @@ impl Steering {
         self.offer_guard().closed
     }
 
-    /// An in-process frontend posts a command that queues `item` with
-    /// `send`, under the lock, so the posts the host has yet to hear of
+    /// An in-process frontend posts a command that queues `item`, or a rewind,
+    /// with `send`, under the lock, so the posts the host has yet to hear of
     /// keep the order they reach it in. A `prompt` that joins the run in
     /// flight is offered at once. Returns what `send` did.
     pub(crate) fn post(

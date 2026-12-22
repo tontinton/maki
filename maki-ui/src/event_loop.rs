@@ -29,8 +29,8 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::user_shell::ShellEvent;
 use maki_agent::{
-    AgentEvent, CallIds, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox,
-    Transcript, UiWaker,
+    CallIds, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox, Transcript,
+    UiWaker,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, PermissionRule, UiConfig};
@@ -45,7 +45,7 @@ use maki_lua::{
     PlanRequest, SessionEndReason, SessionRequest, TaskRequest, UiAction, UiReply, WinEvent,
     fetch_provider_usage,
 };
-use maki_protocol::{CompactionStage, RunOutcome, SessionEvent};
+use maki_protocol::{CompactionStage, RunCause, RunOutcome, SessionEvent, SessionView};
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
 use maki_providers::{Message, Model, ModelTier, Role};
@@ -65,8 +65,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, info, warn};
 
 use crate::agent::{
-    AgentDeps, HostUpdate, TabSession, TabStart,
-    shared_queue::{Compaction, QueueItem, QueuedInput},
+    AgentDeps, HostUpdate, TabQueue, TabSession, TabStart, shared_queue::QueuedInput,
 };
 use crate::app::mode::Mode;
 use crate::app::tasks::TaskWatch;
@@ -164,7 +163,7 @@ pub struct EventLoopParams {
 /// and a status diff also sees one prompt follow another with no gap between
 /// them.
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum SessionStatus {
+pub(crate) enum SessionStatus {
     Working,
     NeedsInput(Attention),
     Idle,
@@ -176,7 +175,7 @@ enum PendingCompletion {
 }
 
 #[derive(Default)]
-struct RunNotificationState {
+pub(crate) struct RunNotificationState {
     response_candidate: Option<String>,
     pending_completion: Option<PendingCompletion>,
     last_attention: Option<Attention>,
@@ -188,10 +187,22 @@ impl RunNotificationState {
         *self = Self::default();
     }
 
+    /// New work cancels an `exit_on_done` exit still waiting on its drain.
+    fn restart(&mut self, app: &mut App) {
+        if self.waiting_for_drain() {
+            app.clear_exit_request();
+        }
+        self.reset();
+    }
+
     /// `event` is of the run the tab follows.
     fn follow(&mut self, event: &SessionEvent) {
         match event {
-            SessionEvent::Steered { item: Some(_), .. } => self.on_queue_item_consumed(),
+            SessionEvent::Steered { item: Some(_), .. } => self.on_prompt_read(),
+            SessionEvent::RunStarted {
+                cause: RunCause::Prompt { items },
+                ..
+            } if !items.is_empty() => self.on_prompt_read(),
             SessionEvent::MessageCommitted(committed)
                 if committed.message.role == Role::Assistant =>
             {
@@ -212,7 +223,15 @@ impl RunNotificationState {
         }
     }
 
-    fn on_queue_item_consumed(&mut self) {
+    /// The tab never heard the events behind `view`, only where they led.
+    fn resync(&mut self, view: &SessionView) {
+        let last = view.root.transcript.last();
+        let reply = last.filter(|told| told.message.role == Role::Assistant);
+        self.response_candidate = reply.and_then(|reply| turn_response(&reply.message));
+    }
+
+    /// A run starts with a prompt, or takes one at a turn boundary.
+    fn on_prompt_read(&mut self) {
         self.response_candidate = None;
         self.pending_completion = None;
         self.outcome = None;
@@ -242,16 +261,16 @@ impl RunNotificationState {
         self.pending_completion = None;
     }
 
-    /// True between a run's end and its `QueueDrained`. An exit must
+    /// True between a run's end and its `Drained`. An exit must
     /// not fire in that window: a queued follow-up may still start a new run.
-    fn waiting_for_drain(&self) -> bool {
+    pub(crate) fn waiting_for_drain(&self) -> bool {
         matches!(
             self.pending_completion,
             Some(PendingCompletion::WaitingForQueueDrain(_))
         )
     }
 
-    fn reconcile(&mut self, status: &SessionStatus) -> Option<Notification> {
+    pub(crate) fn reconcile(&mut self, status: &SessionStatus) -> Option<Notification> {
         let settled = *status == SessionStatus::Idle;
         let attention = status.attention();
         let prompt = if attention == self.last_attention.as_ref() {
@@ -279,7 +298,7 @@ impl RunNotificationState {
 impl SessionStatus {
     /// Background work keeps the session working, like the status bar, so a
     /// picker never flashes finished while a result is still to come.
-    fn of(app: &App) -> Self {
+    pub(crate) fn of(app: &App) -> Self {
         match app.attention() {
             Some(attention) => Self::NeedsInput(attention),
             None if app.is_working() => Self::Working,
@@ -321,10 +340,6 @@ fn live_entry(app: &App, focused: bool) -> serde_json::Value {
 fn prepend_preamble(preamble: &mut Vec<Message>, mut leading: Vec<Message>) {
     leading.append(preamble);
     *preamble = leading;
-}
-
-fn is_current_top_level(current_run_id: u64, envelope: &Envelope) -> bool {
-    envelope.run_id == current_run_id && envelope.subagent.is_none()
 }
 
 fn select_notification(
@@ -485,13 +500,69 @@ impl SessionTab {
         }
     }
 
-    /// New work cancels an `exit_on_done` exit still waiting on its drain.
     fn reset_run_notifications(&mut self) {
-        if self.notifications.waiting_for_drain() {
-            self.app.clear_exit_request();
-        }
-        self.notifications.reset();
+        self.notifications.restart(&mut self.app);
     }
+}
+
+/// What a tab does about an update of its host, short of the actions it
+/// returns.
+pub(crate) fn follow_host(
+    app: &mut App,
+    queue: &TabQueue,
+    notifications: &mut RunNotificationState,
+    update: HostUpdate,
+) -> Vec<Action> {
+    match update {
+        HostUpdate::Session(told) => app.follow(*told, |event| notifications.follow(event)),
+        HostUpdate::Resync(resync) => {
+            if !resync.attached {
+                notifications.resync(&resync.view);
+            }
+            app.resync(resync);
+        }
+        HostUpdate::Drained { run_id } => {
+            if app.follows_drain(run_id) {
+                notifications.on_drain();
+                app.on_queue_drained();
+            }
+        }
+        HostUpdate::CutElsewhere => app.redraw(),
+        HostUpdate::ItemGone { item } => {
+            app.queue.stop_awaiting(&[item]);
+            app.settle_status();
+        }
+        HostUpdate::Config { note } => {
+            queue.follow_config(app);
+            if let Some(note) = note {
+                app.flash(note);
+            }
+        }
+        HostUpdate::Refused { message } => app.flash(message),
+        HostUpdate::Btw { id, update } => {
+            if !app.btw_update(&id, update) {
+                queue.cancel_btw(id);
+            }
+        }
+        HostUpdate::Rewound {
+            context_size,
+            emptied,
+        } => {
+            notifications.restart(app);
+            return app.rewound(context_size, emptied);
+        }
+        HostUpdate::RewindSkipped { message } => app.rewind_skipped(message),
+        HostUpdate::Ask {
+            id,
+            subagent,
+            permission,
+        } => app.host_permission(id, subagent, *permission),
+        HostUpdate::AskResolved { id, note } => app.ask_resolved(&id, note),
+        HostUpdate::SubagentRefused { reason } => app.subagent_refused(&reason),
+        HostUpdate::AnswerLost { id } => app.answer_lost(&id),
+        HostUpdate::AsksStanding { asks } => app.asks_standing(&asks),
+    }
+    Vec::new()
 }
 
 /// Everything needed to bring up a new session runtime after startup.
@@ -702,7 +773,7 @@ enum Wake {
     /// Nothing to handle either. The tick takes in what the worker finished
     /// for the chat input.
     Decor,
-    Agent(usize, Box<maki_agent::Envelope>),
+    Agent(usize, Box<Envelope>),
     Host(usize, HostUpdate),
     Shell(usize, ShellEvent),
     Warn(String),
@@ -1108,7 +1179,7 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::PluginWindow | Wake::Decor => {}
-            Wake::Agent(i, envelope) => self.handle_agent(i, *envelope),
+            Wake::Agent(i, envelope) => self.sessions[i].app.record(*envelope),
             Wake::Host(i, update) => self.handle_host(i, update),
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             Wake::Warn(warning) => self.focused_app().flash(warning),
@@ -1177,53 +1248,15 @@ impl<'t> EventLoop<'t> {
         dirty
     }
 
-    fn handle_agent(&mut self, idx: usize, envelope: Envelope) {
-        let rt = &mut self.sessions[idx];
-        if matches!(envelope.event, AgentEvent::QueueDrained) {
-            if is_current_top_level(rt.app.run_id, &envelope) {
-                rt.notifications.on_drain();
-                rt.app.on_queue_drained();
-            }
-            return;
-        }
-        rt.app
-            .hear(envelope, |event| rt.notifications.follow(event));
-    }
-
     fn handle_host(&mut self, idx: usize, update: HostUpdate) {
-        let rt = &mut self.sessions[idx];
-        match update {
-            HostUpdate::Config { note } => {
-                rt.session.follow_config(&mut rt.app);
-                if let Some(note) = note {
-                    rt.app.flash(note);
-                }
-            }
-            HostUpdate::Refused { message } => rt.app.flash(message),
-            HostUpdate::Btw { id, update } => {
-                if !rt.app.btw_update(&id, update) {
-                    rt.session.queue.cancel_btw(id);
-                }
-            }
-            HostUpdate::Rewound {
-                context_size,
-                emptied,
-            } => {
-                rt.reset_run_notifications();
-                let actions = rt.app.rewound(context_size, emptied);
-                self.dispatch(idx, actions);
-            }
-            HostUpdate::RewindSkipped { message } => rt.app.rewind_skipped(message),
-            HostUpdate::Ask {
-                id,
-                subagent,
-                permission,
-            } => rt.app.host_permission(id, subagent, *permission),
-            HostUpdate::AskResolved { id, note } => rt.app.ask_resolved(&id, note),
-            HostUpdate::SubagentRefused { reason } => rt.app.subagent_refused(&reason),
-            HostUpdate::AnswerLost { id } => rt.app.answer_lost(&id),
-            HostUpdate::AsksStanding { asks } => rt.app.asks_standing(&asks),
-        }
+        let SessionTab {
+            app,
+            session,
+            notifications,
+            ..
+        } = &mut self.sessions[idx];
+        let actions = follow_host(app, &session.queue, notifications, update);
+        self.dispatch(idx, actions);
     }
 
     async fn drain_channels(&mut self) -> Result<Dirty> {
@@ -1260,13 +1293,14 @@ impl<'t> EventLoop<'t> {
         self.emit_task_changes();
         self.emit_notifications();
         self.emit_program_status();
-        // An `exit_on_done` exit waits on `QueueDrained`; a dead agent loop
-        // can never send it, so fail instead of hanging forever.
+        // An `exit_on_done` exit waits on `Drained`. A dead host task can
+        // never send it, so fail instead of hanging forever.
         if let Some(runtime) = self.sessions.iter().find(|rt| {
             rt.app.exit_request != ExitRequest::None
                 && rt.notifications.waiting_for_drain()
                 && rt.session.is_finished()
                 && rt.session.agent_rx.is_empty()
+                && rt.session.host_rx.is_empty()
         }) {
             return Err(eyre!(
                 "agent for session {} stopped before queue drain",
@@ -1591,12 +1625,7 @@ impl<'t> EventLoop<'t> {
     fn queue_compact(&mut self, idx: usize, trigger: CompactTrigger) {
         let rt = &mut self.sessions[idx];
         rt.reset_run_notifications();
-        rt.session.sync_config(&rt.app);
-        rt.session.queue.push(QueueItem::Compact(Compaction {
-            run_id: rt.app.run_id,
-            trigger,
-            workflow: rt.app.state.workflow,
-        }));
+        rt.app.queue_compact(trigger);
     }
 
     /// `List` replies from a background task (the scan can be slow); every
@@ -2319,12 +2348,12 @@ impl<'t> EventLoop<'t> {
                 prepend_preamble(&mut input.preamble, rt.app.shell.drain_results());
                 let run_id = rt.app.run_id;
                 rt.session.sync_config(&rt.app);
-                rt.session.queue.push(QueueItem::Message(QueuedInput {
+                rt.app.queue.send(QueuedInput {
                     text: input.message.clone(),
                     input,
                     run_id,
                     displayed: true,
-                }));
+                });
             }
             Action::CancelAgent { run_id } => {
                 let rt = &mut self.sessions[idx];
@@ -2341,7 +2370,7 @@ impl<'t> EventLoop<'t> {
                 self.ctx.lua_event_handle.cancel_plugin_session(&id);
                 self.emit_task_stopped(idx, &id, Some(&plugin));
             }
-            Action::Rewind(cursor) => self.sessions[idx].session.queue.rewind(cursor),
+            Action::Rewind(cursor) => self.sessions[idx].app.send_rewind(cursor),
             Action::AnswerAsk { ask, answer } => {
                 self.sessions[idx].session.queue.answer(ask, answer);
             }
@@ -2813,7 +2842,7 @@ mod tests {
     fn outcome_survives_drain_and_clears_on_next_run() {
         let mut state = due_completion();
         assert_eq!(state.outcome, Some(ProgramState::Done));
-        state.on_queue_item_consumed();
+        state.on_prompt_read();
         assert_eq!(state.outcome, None);
     }
 
@@ -2927,7 +2956,7 @@ mod tests {
         assert_eq!(state.reconcile(&SessionStatus::Working), None);
 
         if new_work {
-            state.on_queue_item_consumed();
+            state.on_prompt_read();
         }
 
         assert_eq!(state.reconcile(&SessionStatus::Idle).is_some(), fires);

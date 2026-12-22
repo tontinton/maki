@@ -1,5 +1,6 @@
 use std::ops::Not;
 use std::path::PathBuf;
+use std::slice;
 
 use maki_providers::{Message, StopReason as ProviderStopReason, TaskEnd as ProviderTaskEnd};
 use serde::{Deserialize, Serialize};
@@ -304,6 +305,16 @@ pub enum RunCause {
     Wake,
     #[serde(skip)]
     Unknown(Value),
+}
+
+impl RunCause {
+    pub fn items(&self) -> &[QueueItemId] {
+        match self {
+            Self::Prompt { items } => items,
+            Self::Compact { item } => slice::from_ref(item),
+            Self::Wake | Self::Unknown(_) => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]

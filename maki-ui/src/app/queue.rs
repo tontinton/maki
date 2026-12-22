@@ -6,7 +6,10 @@ use std::borrow::Cow;
 use maki_agent::{
     AgentInput, AgentMode, CompactTrigger, Delivery, ImageSource, InputSource, SessionMailbox,
 };
-use maki_protocol::{Image, PromptInput, SessionId};
+use maki_protocol::{
+    Cursor, Image, PromptInput, QueueItem as HostItem, QueueItemId, QueuedWork, RunRecord,
+    SessionId,
+};
 
 use super::{Action, App, Status};
 
@@ -26,15 +29,186 @@ pub(crate) enum SubmitOutcome {
     Rejected(&'static str),
 }
 
+/// The user's side of a prompt in the main chat.
+#[derive(Clone)]
+pub(super) struct Bubble {
+    pub(super) text: String,
+    pub(super) images: Vec<ImageSource>,
+}
+
+impl Bubble {
+    /// `None` for a wake, which asks nothing.
+    fn of(prompt: &QueuedInput) -> Option<Self> {
+        let images = &prompt.input.images;
+        (!prompt.text.is_empty() || !images.is_empty()).then(|| Self {
+            text: prompt.text.clone(),
+            images: images.clone(),
+        })
+    }
+}
+
+/// A prompt or compaction from the moment it is sent, or another client's
+/// prompt from the moment it leaves the host's queue, until its run ends or it
+/// drops. It keeps what the host's `RunStarted` leaves out, so each bubble is
+/// drawn once.
+struct InFlight {
+    item: QueueItemId,
+    /// The run the tab sent it under, `None` for another client's.
+    sent_under: Option<u64>,
+    /// `None` for a compaction and a wake, which have none.
+    bubble: Option<Bubble>,
+    /// Drawn as it was typed, or since a run took it.
+    drawn: bool,
+    /// What the tab sent to wait in the panel, to send it again behind a rewind.
+    resend: Option<QueueItem>,
+    /// Its run has yet to start, and the tab waits for that.
+    awaited: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct MessageQueue {
     shared: Option<TabQueue>,
     focus: Option<usize>,
+    in_flight: Vec<InFlight>,
 }
 
 impl MessageQueue {
     pub(crate) fn set_shared(&mut self, shared: TabQueue) {
         self.shared = Some(shared);
+        self.in_flight.clear();
+    }
+
+    /// `false` when there is no shared queue, so the prompt went nowhere.
+    pub(crate) fn send(&mut self, prompt: QueuedInput) -> bool {
+        self.post(QueueItem::Message(prompt))
+    }
+
+    fn post(&mut self, queued: QueueItem) -> bool {
+        let Some(shared) = &self.shared else {
+            return false;
+        };
+        let sent_under = Some(queued.run_id());
+        let (bubble, drawn) = match &queued {
+            QueueItem::Message(prompt) => (Bubble::of(prompt), prompt.displayed),
+            QueueItem::Compact(_) => (None, false),
+        };
+        let resend = (!drawn).then(|| queued.clone());
+        if let Some(item) = shared.push(queued) {
+            self.in_flight.push(InFlight {
+                item,
+                sent_under,
+                bubble,
+                drawn,
+                resend,
+                awaited: true,
+            });
+        }
+        true
+    }
+
+    /// A run is about to take `queued`, or took it. One the tab sent itself
+    /// is in flight already, unless Esc let go of it.
+    pub(super) fn handed(&mut self, queued: &HostItem) {
+        let input = match &queued.work {
+            QueuedWork::Prompt { input, .. } => Some(input),
+            QueuedWork::Compact { .. } | QueuedWork::Unknown(_) => None,
+        };
+        self.taken(&queued.id, input);
+    }
+
+    pub(super) fn taken(&mut self, item: &QueueItemId, input: Option<&PromptInput>) {
+        let is_own = self.shared.as_ref().is_some_and(|shared| shared.sent(item));
+        if is_own || self.in_flight.iter().any(|known| known.item == *item) {
+            return;
+        }
+        let bubble = input.map(|input| Bubble {
+            text: input.text.clone(),
+            images: input
+                .images
+                .iter()
+                .cloned()
+                .filter_map(|image| ImageSource::try_from(image).ok())
+                .collect(),
+        });
+        self.in_flight.push(InFlight {
+            item: item.clone(),
+            sent_under: None,
+            bubble,
+            drawn: false,
+            resend: None,
+            awaited: true,
+        });
+    }
+
+    /// The bubble a run brings with `item`, unless it is on screen already.
+    pub(super) fn draw(&mut self, item: &QueueItemId) -> Option<Bubble> {
+        let taken = self
+            .in_flight
+            .iter_mut()
+            .find(|sent| sent.item == *item && !sent.drawn)?;
+        taken.drawn = true;
+        taken.bubble.clone()
+    }
+
+    /// The prompts on screen that may have no message in the transcript yet.
+    pub(super) fn drawn(&self) -> impl Iterator<Item = (&QueueItemId, &Bubble)> {
+        self.in_flight
+            .iter()
+            .filter(|sent| sent.drawn)
+            .filter_map(|sent| Some((&sent.item, sent.bubble.as_ref()?)))
+    }
+
+    /// Their run started, or none is coming. They stay until the host said
+    /// which, so a run that takes one after all still finds its bubble.
+    pub(crate) fn stop_awaiting(&mut self, items: &[QueueItemId]) {
+        for sent in &mut self.in_flight {
+            sent.awaited &= !items.contains(&sent.item);
+        }
+    }
+
+    pub(crate) fn settled(&mut self, items: &[QueueItemId]) {
+        self.in_flight.retain(|sent| !items.contains(&sent.item));
+    }
+
+    /// Whether something waits for its run. Between leaving the host's queue
+    /// and its run it is in neither, and work started then would take a newer
+    /// run id and hide that run.
+    pub(super) fn awaits_run(&self) -> bool {
+        self.in_flight.iter().any(|sent| sent.awaited)
+    }
+
+    /// The tab stops following all it sent through run `through`. What it did
+    /// not draw yet, it never will.
+    pub(super) fn leave(&mut self, through: u64) {
+        if let Some(shared) = &self.shared {
+            let removed = shared.clear_through(through);
+            self.settled(&removed);
+        }
+        self.focus = None;
+        self.in_flight
+            .retain(|sent| sent.drawn || sent.sent_under.is_none_or(|sent| sent > through));
+    }
+
+    /// Esc: nothing in flight is waited for. The run another client's prompt
+    /// went to is cut too, but still shows, like any run of that client.
+    pub(super) fn cancel(&mut self) {
+        self.leave(u64::MAX);
+        for sent in &mut self.in_flight {
+            sent.awaited = false;
+        }
+    }
+
+    /// The item of the waiting prompt that says `text`, which the agent's own
+    /// events do not name.
+    #[cfg(test)]
+    pub(super) fn waiting(&self, text: &str) -> Option<QueueItemId> {
+        self.in_flight
+            .iter()
+            .find(|sent| {
+                let bubble = sent.bubble.as_ref().filter(|_| !sent.drawn);
+                bubble.is_some_and(|bubble| bubble.text == text)
+            })
+            .map(|sent| sent.item.clone())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -47,17 +221,28 @@ impl MessageQueue {
 
     pub(crate) fn remove(&mut self, index: usize) {
         if let Some(ref shared) = self.shared
-            && shared.remove(index)
+            && let Some(item) = shared.remove(index)
         {
+            self.stop_awaiting(&[item]);
             self.clamp_focus();
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        if let Some(ref shared) = self.shared {
-            shared.clear();
-        }
+        let cleared = |shared: &TabQueue| shared.clear_through(u64::MAX);
+        let removed = self.shared.as_ref().map(cleared);
+        self.stop_awaiting(&removed.unwrap_or_default());
         self.focus = None;
+    }
+
+    /// Takes back all that waits in the panel, in its order.
+    fn take_waiting(&mut self) -> Vec<QueueItem> {
+        let removed = self.shared.as_ref().map(TabQueue::clear_panel);
+        let removed = removed.unwrap_or_default();
+        self.in_flight
+            .extract_if(.., |sent| removed.contains(&sent.item))
+            .filter_map(|sent| sent.resend)
+            .collect()
     }
 
     pub(crate) fn focus(&self) -> Option<usize> {
@@ -142,7 +327,7 @@ impl App {
         if msg.text.trim().is_empty() && msg.images.is_empty() {
             return SubmitOutcome::Rejected(EMPTY_PROMPT_ERR);
         }
-        if self.status == Status::Streaming {
+        if self.in_turn() {
             if self.queue_and_notify(msg) {
                 SubmitOutcome::Queued
             } else {
@@ -168,7 +353,7 @@ impl App {
 
     /// A message typed in a subagent's chat is for that subagent: it waits in
     /// the subagent's inbox until its loop reaches a turn boundary, and the
-    /// `QueueItemConsumed` relayed from there draws it in this chat. The
+    /// `Steered` the host tells then draws it in this chat. The
     /// subagent runs its own settings, which the host applies to a message
     /// it delivers. A chat without an inbox shows no input box, see
     /// `App::chat_accepts_input`. A session can end before its chat hears
@@ -261,22 +446,20 @@ impl App {
         }
     }
 
-    /// Deferred path: the agent is busy, so park the message and let
-    /// `QueueItemConsumed` draw it once the agent picks it up. Returns
+    /// Deferred path: the agent is busy, so park the message until a run
+    /// takes it, which draws it, see [`Self::run_takes`]. Returns
     /// false when there is no shared queue, meaning the message was dropped.
     pub(super) fn queue_and_notify(&mut self, msg: QueuedMessage) -> bool {
-        let Some(ref shared) = self.queue.shared else {
-            return false;
-        };
         let input = self.build_agent_input(&msg);
-        shared.sync_config(self.session_config());
-        shared.push(QueueItem::Message(QueuedInput {
+        if let Some(shared) = &self.queue.shared {
+            shared.sync_config(self.session_config());
+        }
+        self.queue.send(QueuedInput {
             text: msg.text,
             input,
-            run_id: self.run_id,
+            run_id: self.queue_run(),
             displayed: false,
-        }));
-        true
+        })
     }
 
     /// Push restored queue items only here, never in `restore_display`: on
@@ -301,29 +484,78 @@ impl App {
         self.status = Status::Streaming;
     }
 
-    pub(super) fn queue_compact(&mut self, instructions: Option<String>) {
-        let Some(ref shared) = self.queue.shared else {
+    pub(crate) fn queue_compact(&mut self, trigger: CompactTrigger) {
+        let Some(shared) = &self.queue.shared else {
             return;
         };
         shared.sync_config(self.session_config());
-        shared.push(QueueItem::Compact(Compaction {
-            run_id: self.run_id,
-            trigger: CompactTrigger::Manual(instructions),
+        let compaction = Compaction {
+            run_id: self.queue_run(),
+            trigger,
             workflow: self.state.workflow,
-        }));
+        };
+        self.queue.post(QueueItem::Compact(compaction));
     }
 
-    /// Agent reached a deferred message: time to draw the bubble. Restored
-    /// queue items start runs without `start_run`, so this is where the app
-    /// learns the agent is busy. Immediate-dispatch items skip this event,
-    /// so no dedup needed.
-    pub(super) fn on_queue_item_consumed(&mut self, text: String, images: Vec<ImageSource>) {
-        self.plan_answers.yield_to_run();
+    /// The run id of what is queued now.
+    pub(crate) fn queue_run(&self) -> u64 {
+        self.run_id.max(self.least_run)
+    }
+
+    /// What waits in the queue runs after the cut. It goes out again behind the
+    /// rewind, under a run id the cut does not cover.
+    pub(crate) fn send_rewind(&mut self, to: Cursor) {
+        let waiting = self.queue.take_waiting();
+        if let Some(shared) = &self.queue.shared {
+            shared.rewind(to);
+        }
+        for mut queued in waiting {
+            queued.set_run_id(self.queue_run());
+            self.queue.post(queued);
+        }
+    }
+
+    /// A run took `items`: time to draw the bubbles of those that waited.
+    pub(super) fn run_takes(&mut self, items: &[QueueItemId]) {
+        for item in items {
+            if let Some(Bubble { text, images }) = self.queue.draw(item) {
+                self.plan_answers.yield_to_run();
+                self.run_began();
+                self.main_chat().show_user_message(text, images);
+            }
+        }
+    }
+
+    /// The session is in the run the tab knows as `run`, `None` for one it did
+    /// not send. What went out behind a rewind runs under a newer id than the
+    /// tab is at.
+    pub(super) fn enter_run(&mut self, run: Option<u64>) {
+        self.root_cut = run.is_some_and(|run| run < self.run_id);
+        self.run_id = self.run_id.max(run.unwrap_or_default());
+    }
+
+    /// Whether the session runs a turn or is about to.
+    pub(super) fn in_turn(&self) -> bool {
+        self.status == Status::Streaming || self.queue.awaits_run()
+    }
+
+    /// What the tab waited on is gone, and no run ends to say so.
+    pub(crate) fn settle_status(&mut self) {
+        let is_open = |run: &RunRecord| run.ended.is_none();
+        let runs = self.view.root.runs.last().is_some_and(is_open);
+        if self.status == Status::Streaming && !runs && !self.queue.awaits_run() {
+            self.status = Status::Idle;
+        }
+    }
+
+    /// Most runs start without [`Self::start_run`]: queued and restored
+    /// prompts, compactions, another client's. The end of the run before set
+    /// the tab idle, so this is where it learns the agent is busy.
+    pub(super) fn run_began(&mut self) {
         if self.exits_on_done() {
             self.clear_exit_request();
         }
         self.status = Status::Streaming;
-        self.main_chat().show_user_message(text, images);
     }
 
     /// Immediate path: kick off the agent and draw the bubble in the same
@@ -364,7 +596,7 @@ impl App {
     /// once per run.
     pub(super) fn start_run(&mut self, input: AgentInput, display: String) -> Vec<Action> {
         self.plan_answers.yield_to_run();
-        self.run_id += 1;
+        self.run_id = self.queue_run() + 1;
         self.clear_exit_request();
         // New work supersedes text held for recovery after an agent error.
         self.recoverable_queue.clear();

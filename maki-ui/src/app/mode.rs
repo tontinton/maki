@@ -86,6 +86,14 @@ impl PlanState {
 }
 
 impl App {
+    /// Whether the run that left nothing to run is one the tab follows.
+    /// `run_id` is the tab's own id of it, `None` for a run it did not send. It
+    /// is newer than the run the tab is at when that one read a prompt typed
+    /// behind a rewind the host then refused.
+    pub(crate) fn follows_drain(&self, run_id: Option<u64>) -> bool {
+        run_id.map_or(!self.root_cut, |run_id| run_id >= self.run_id)
+    }
+
     /// The agent has nothing left to do, so the plan on disk is the one it
     /// hands over. Waiting for this instead of the first write means the user
     /// never approves a half-edited plan. After an error the user has that to
