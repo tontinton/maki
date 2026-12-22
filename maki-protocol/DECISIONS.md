@@ -110,20 +110,45 @@ subscriber, not the session.
 answering policies.
 
 **Consequences.**
-- An ask follows the policy of the client whose prompt started the run.
+- An ask follows the policy of the client whose prompt started the run the asking work
+  started in. A call or a subagent keeps that client for life, also once it moved to the
+  background and the run ended, whoever's run is open by then. Else an `AutoAllow` script
+  that starts a run would allow, unseen, what an interactive client's background work
+  asks. A subagent nested in a call or another subagent has the client of what opened it.
+- A client that messages a subagent gave it work too. So a subagent's asks are allowed at
+  once only while every client that gave it work is `AutoAllow`. A message from an
+  `Interactive` client holds for the subagent's life, also once that client left, and for
+  what the subagent opens, which asks under its stamp or not at all. A message from an
+  `AutoAllow` client never loosens the work of an `Interactive` one. An ask that is not
+  allowed goes to whoever may answer it.
+- The `task_message` tool follows the same rule: the message is the work of the client
+  whose run's model sent it. The subagent's control notes that run, and the host reads its
+  sender. A wake has no sender, so once its model messages a subagent, the asks of that
+  subagent follow the session default. With only scripts attached they then wait, as the
+  wake's own asks do.
+- The host finds the client by the agent's id of the run, which every event of the work
+  carries, and reads the sender off that run in the fold. A question goes the same way.
+- A run's end withdraws the asks of its own calls only. A question from a call that moved
+  to the background waits until it is answered or that call ends.
+- Once a client that gave the work is gone, the asks wait for any `Interactive`
+  subscriber, else `unattended_asks` decides (decision 7). They never pass to an
+  `AutoAllow` client whose run is open.
+- A session a plugin opened by itself, by chat session id (decision 30), never asks: it
+  has no answer channel, so the agent denies what would need one. The host's own check,
+  which gives such an ask no sender, is defensive.
 - Background wakes follow the session default: only `Interactive` subscribers attend
   their asks. With none attached, `unattended_asks` decides (decision 7).
 - `AutoAllow` answers allow-once. It never writes `session_rules` or `yolo`.
-- `AutoAllow` attends only the runs it started. With only such scripts attached, the
-  asks of other runs count as unattended for `needs_input`, `AskPending` and
-  `deny_after`.
+- `AutoAllow` attends only the runs it started and the work they left behind, while no
+  other client gave to that work. With only such scripts attached, all other asks count
+  as unattended for `needs_input`, `AskPending` and `deny_after`.
 - A subscriber changes its own attendance and `AskKinds` with `Command::Attend`, like
   an SDK permission-mode switch. It is a command on its subscription, not a new
   subscribe, so nothing replays and its queued items and asks keep their sender.
   `Clients` announces the change, pending asks reroute at once as on a detach, and a
   subscriber that is now `AutoAllow` allows once the pending permissions of runs it
-  started. The SDK frontend's rebind-based switch moves to it in WP9 commit 2 or a
-  follow-up.
+  started and their background work, unless a client that is not gave to that work too.
+  The SDK frontend's rebind-based switch moves to it in WP9 commit 2 or a follow-up.
 - A rebind applies its `Subscriber` on that same path. So a reconnect never undoes an
   `Attend`, nor leaves its own run waiting on a permission it now allows. A
   reconnecting client sends its current attendance, so `RemoteHost` (WP11) remembers

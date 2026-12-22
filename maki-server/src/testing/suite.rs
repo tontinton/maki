@@ -34,9 +34,9 @@ use super::EXCLUDED_MODEL;
 use super::provider::Turn;
 use super::tools::{
     ANSWERABLE_FIELD, DELEGATE_TOOL, DETACHED_RAN, DETACHED_RECEIPT, DETACHED_TOOL, DetachedEnd,
-    END_FIELD, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, LINES_FIELD, LIVE_LINES, LIVE_TOOL,
-    NESTED_FIELD, NO_ANSWER, OUTLIVE_TOOL, STOPPED, SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD,
-    subagent_options, took,
+    END_FIELD, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, INQUIRE_TOOL, LINES_FIELD, LIVE_LINES,
+    LIVE_TOOL, MESSAGE_TOOL, NO_ANSWER, OUTLIVE_TOOL, Outliving, STOPPED, SUBAGENT_CALL,
+    SUBAGENT_FIELD, TARGET_FIELD, UNDER_FIELD, subagent_options, took,
 };
 use super::ui::{
     BIND_KEY, BROADCAST_KEY, CALL_KEY, FLASH_KEY, FLOAT_KEY, REFUSED, hint, keymap, plugin_command,
@@ -62,6 +62,8 @@ const DELEGATE_CALL: &str = "toolu_delegate";
 const HELD_CALL: &str = "toolu_held";
 const LIVE_CALL: &str = "toolu_live";
 const MOVED_CALL: &str = "toolu_moved";
+const MESSAGE_CALL: &str = "toolu_message";
+const COLOR: &str = "red";
 /// What streams before the provider fails and the agent retries.
 const PARTIAL: &str = "half an answer";
 const UNKNOWN_CALL: &str = "toolu_never_made";
@@ -141,6 +143,11 @@ const NOT_LISTED_WHILE_IT_RAN: &str =
 const BACKGROUND_LOST: &str = "a client that attaches later folds the same background work";
 const NOT_ANNOUNCED: &str = "a subagent is announced as it opens";
 const ENDED_WITH_ITS_RUN: &str = "the run's end leaves this subagent running";
+const WRONG_CLIENT: &str = "an ask follows every client that gave the work, not the open run";
+const LOOSENED: &str = "no later message makes a subagent's asks allowed unseen again";
+const NOT_SWITCHED: &str = "a client that switches settles the asks of its own work alone";
+const QUESTION_LOST: &str = "a background question outlives the runs that end meanwhile";
+const ANSWER_LOST: &str = "the answer reaches the subagent that asked";
 const ENDED_TOO_LATE: &str = "a session's end ends its background work first";
 const CONTEXT_CAP: u32 = 50_000;
 /// Any window: the scripted plugin only closes it.
@@ -205,6 +212,21 @@ pub enum Case {
     MovedCallEndsWithItsSession,
     CancelSubagentStopsAPluginSession,
     CancelSubagentStopsANestedSession,
+    AutoRunNeverAllowsAMovedSubagent,
+    AutoRunNeverAllowsANestedSubagent,
+    AutoRunNeverAllowsAPluginSession,
+    AutoRunNeverAllowsAGoneClientsSubagent,
+    AutoAllowCoversItsMovedSubagent,
+    AutoAllowCoversItsNestedSubagent,
+    AutoAllowLeavesAPluginSession,
+    GoneAutoAllowAllowsNothing,
+    InteractiveMessageEndsAutoAllow,
+    ModelMessageEndsAutoAllow,
+    AutoAllowMessageLoosensNothing,
+    AttendCoversItsBackgroundAsk,
+    RebindCoversItsBackgroundAsk,
+    BackgroundQuestionFollowsItsClient,
+    BackgroundQuestionOutlivesAnotherRun,
 }
 
 /// Runs a test once per [`Case`], which the caller has in scope, so a case
@@ -264,6 +286,21 @@ macro_rules! every_case {
         #[test_case::test_case(Case::MovedCallEndsWithItsSession ; "moved_call_ends_with_its_session")]
         #[test_case::test_case(Case::CancelSubagentStopsAPluginSession ; "cancel_subagent_stops_a_plugin_session")]
         #[test_case::test_case(Case::CancelSubagentStopsANestedSession ; "cancel_subagent_stops_a_nested_session")]
+        #[test_case::test_case(Case::AutoRunNeverAllowsAMovedSubagent ; "auto_run_never_allows_a_moved_subagent")]
+        #[test_case::test_case(Case::AutoRunNeverAllowsANestedSubagent ; "auto_run_never_allows_a_nested_subagent")]
+        #[test_case::test_case(Case::AutoRunNeverAllowsAPluginSession ; "auto_run_never_allows_a_plugin_session")]
+        #[test_case::test_case(Case::AutoRunNeverAllowsAGoneClientsSubagent ; "auto_run_never_allows_a_gone_clients_subagent")]
+        #[test_case::test_case(Case::AutoAllowCoversItsMovedSubagent ; "auto_allow_covers_its_moved_subagent")]
+        #[test_case::test_case(Case::AutoAllowCoversItsNestedSubagent ; "auto_allow_covers_its_nested_subagent")]
+        #[test_case::test_case(Case::AutoAllowLeavesAPluginSession ; "auto_allow_leaves_a_plugin_session")]
+        #[test_case::test_case(Case::GoneAutoAllowAllowsNothing ; "gone_auto_allow_allows_nothing")]
+        #[test_case::test_case(Case::InteractiveMessageEndsAutoAllow ; "interactive_message_ends_auto_allow")]
+        #[test_case::test_case(Case::ModelMessageEndsAutoAllow ; "model_message_ends_auto_allow")]
+        #[test_case::test_case(Case::AutoAllowMessageLoosensNothing ; "auto_allow_message_loosens_nothing")]
+        #[test_case::test_case(Case::AttendCoversItsBackgroundAsk ; "attend_covers_its_background_ask")]
+        #[test_case::test_case(Case::RebindCoversItsBackgroundAsk ; "rebind_covers_its_background_ask")]
+        #[test_case::test_case(Case::BackgroundQuestionFollowsItsClient ; "background_question_follows_its_client")]
+        #[test_case::test_case(Case::BackgroundQuestionOutlivesAnotherRun ; "background_question_outlives_another_run")]
         $(#[$attr])*
         async fn $name($case: Case) $body
     };
@@ -310,8 +347,32 @@ impl Case {
             Self::CancelSubagentStopsIt | Self::SubagentSendReachesIt => {
                 held_then_reply(true).into()
             }
-            Self::CancelSubagentStopsAPluginSession => outlive_then_reply(false).into(),
-            Self::CancelSubagentStopsANestedSession => outlive_then_reply(true).into(),
+            Self::CancelSubagentStopsAPluginSession => {
+                outlive_then_reply(Outliving::PluginSession).into()
+            }
+            Self::CancelSubagentStopsANestedSession => outlive_then_reply(Outliving::Nested).into(),
+            Self::AutoRunNeverAllowsAMovedSubagent
+            | Self::AutoRunNeverAllowsAGoneClientsSubagent
+            | Self::AutoAllowCoversItsMovedSubagent
+            | Self::GoneAutoAllowAllowsNothing
+            | Self::InteractiveMessageEndsAutoAllow
+            | Self::AutoAllowMessageLoosensNothing
+            | Self::AttendCoversItsBackgroundAsk
+            | Self::RebindCoversItsBackgroundAsk => outlive_then_stall(Outliving::Task),
+            Self::ModelMessageEndsAutoAllow => {
+                messaged_then_stall(outlive_then_reply(Outliving::Task))
+            }
+            Self::BackgroundQuestionFollowsItsClient
+            | Self::BackgroundQuestionOutlivesAnotherRun => messaged_then_stall([
+                Turn::tool(MOVED_CALL, INQUIRE_TOOL, json!({})),
+                Turn::Text(REPLY),
+            ]),
+            Self::AutoRunNeverAllowsANestedSubagent | Self::AutoAllowCoversItsNestedSubagent => {
+                outlive_then_stall(Outliving::Nested)
+            }
+            Self::AutoRunNeverAllowsAPluginSession | Self::AutoAllowLeavesAPluginSession => {
+                outlive_then_stall(Outliving::PluginSession)
+            }
             Self::QueuedPromptSteersTheRun
             | Self::SteerJoinsTheRun
             | Self::RemoveNeverCutsTheRun => held_then_reply(false).into(),
@@ -443,6 +504,52 @@ impl Case {
             Self::CancelSubagentStopsANestedSession => {
                 cancel_stops_an_outliving_subagent(api, cwd, true).await;
             }
+            Self::AutoRunNeverAllowsAMovedSubagent
+            | Self::AutoRunNeverAllowsANestedSubagent
+            | Self::AutoRunNeverAllowsAPluginSession => {
+                let opener = Attendance::Interactive;
+                outliving_work_asks(api, cwd, opener, Messenger::Opener, false).await;
+            }
+            Self::AutoRunNeverAllowsAGoneClientsSubagent => {
+                let opener = Attendance::Interactive;
+                outliving_work_asks(api, cwd, opener, Messenger::OtherAlone, false).await;
+            }
+            Self::AutoAllowMessageLoosensNothing => {
+                let opener = Attendance::Interactive;
+                outliving_work_asks(api, cwd, opener, Messenger::Other, false).await;
+            }
+            Self::AutoAllowCoversItsMovedSubagent | Self::AutoAllowCoversItsNestedSubagent => {
+                let opener = Attendance::AutoAllow;
+                outliving_work_asks(api, cwd, opener, Messenger::Opener, true).await;
+            }
+            Self::AutoAllowLeavesAPluginSession => {
+                let opener = Attendance::AutoAllow;
+                outliving_work_asks(api, cwd, opener, Messenger::Opener, false).await;
+            }
+            Self::GoneAutoAllowAllowsNothing => {
+                let opener = Attendance::AutoAllow;
+                outliving_work_asks(api, cwd, opener, Messenger::OtherAlone, false).await;
+            }
+            Self::InteractiveMessageEndsAutoAllow => {
+                let opener = Attendance::AutoAllow;
+                outliving_work_asks(api, cwd, opener, Messenger::Other, false).await;
+            }
+            Self::ModelMessageEndsAutoAllow => {
+                let opener = Attendance::AutoAllow;
+                outliving_work_asks(api, cwd, opener, Messenger::OthersModel, false).await;
+            }
+            Self::AttendCoversItsBackgroundAsk => {
+                switch_covers_a_background_ask(api, cwd, false).await;
+            }
+            Self::RebindCoversItsBackgroundAsk => {
+                switch_covers_a_background_ask(api, cwd, true).await;
+            }
+            Self::BackgroundQuestionFollowsItsClient => {
+                background_question_follows_its_client(api, cwd).await;
+            }
+            Self::BackgroundQuestionOutlivesAnotherRun => {
+                background_question_outlives_another_run(api, cwd).await;
+            }
         }
     }
 }
@@ -476,11 +583,31 @@ fn moved_then_reply(end: DetachedEnd) -> [Turn; 2] {
     ]
 }
 
-fn outlive_then_reply(nested: bool) -> [Turn; 2] {
+fn outlive_then_reply(under: Outliving) -> [Turn; 2] {
     [
-        Turn::tool(MOVED_CALL, OUTLIVE_TOOL, json!({ NESTED_FIELD: nested })),
+        Turn::tool(MOVED_CALL, OUTLIVE_TOOL, json!({ UNDER_FIELD: under })),
         Turn::Text(REPLY),
     ]
+}
+
+/// The second run stays open while the first one's work asks.
+fn outlive_then_stall(under: Outliving) -> Vec<Turn> {
+    outlive_then_reply(under)
+        .into_iter()
+        .chain([Turn::Stall(THINKING)])
+        .collect()
+}
+
+/// The model of the second run messages the work `first` left behind, and
+/// that run stays open while the work asks.
+fn messaged_then_stall(first: [Turn; 2]) -> Vec<Turn> {
+    first
+        .into_iter()
+        .chain([
+            Turn::tool(MESSAGE_CALL, MESSAGE_TOOL, json!({})),
+            Turn::Stall(THINKING),
+        ])
+        .collect()
 }
 
 fn delegate_then_reply(answerable: bool) -> [Turn; 2] {
@@ -737,6 +864,13 @@ fn permissions() -> AskKinds {
     AskKinds {
         permission: true,
         ..AskKinds::default()
+    }
+}
+
+fn questions() -> AskKinds {
+    AskKinds {
+        question: true,
+        ..permissions()
     }
 }
 
@@ -2339,6 +2473,261 @@ async fn cancel_stops_an_outliving_subagent(api: &dyn SessionApi, cwd: &Path, ne
 
     let again = api.send(&watch.id, key(THIRD), stop_subagent(&child)).await;
     assert!(rejected_with(&again, &RejectCode::NotRunning), "{again:?}");
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// Who sends the message that makes the work a run left behind ask.
+#[derive(Clone, Copy, PartialEq)]
+enum Messenger {
+    /// The client whose run started the work.
+    Opener,
+    /// The client whose run is open.
+    Other,
+    /// `Other`, once the opener left.
+    OtherAlone,
+    /// The model of the open run, as `task_message` does.
+    OthersModel,
+}
+
+/// A subagent that outlived the run it was opened in, as another client's
+/// run starts.
+struct Outlived {
+    session: SessionId,
+    /// Whose run opened it.
+    opener: Watch,
+    /// Whose run starts now.
+    other: Watch,
+    child: SessionId,
+}
+
+impl Outlived {
+    async fn open(api: &dyn SessionApi, cwd: &Path, opener: Attendance, other: Attendance) -> Self {
+        let session = open(api, cwd).await;
+        let opener = Watch::attach(api, &session, subscriber(opener, permissions())).await;
+        let mut other = Watch::attach(api, &session, subscriber(other, permissions())).await;
+        api.send(&opener.id, key(FIRST), prompt())
+            .await
+            .expect(SEND_FAILED);
+        other.run_ended().await;
+        let subagents = &other.view.subagents;
+        let child = subagents.keys().next().expect(NOT_ANNOUNCED).clone();
+        api.send(&other.id, key(SECOND), prompt_text(FOLLOW_UP))
+            .await
+            .expect(SEND_FAILED);
+        Self {
+            session,
+            opener,
+            other,
+            child,
+        }
+    }
+
+    /// What the subagent answers next, or the ask it waits on first.
+    async fn says(&mut self) -> Result<String, AskId> {
+        let child = &self.child;
+        self.other
+            .find(|event| match &event.event {
+                SessionEvent::Ask { id, .. } => Some(Err(id.clone())),
+                SessionEvent::MessageChunk { delta, .. } => {
+                    let origin = event.origin.as_ref()?;
+                    (origin.child == *child).then(|| Ok(delta.clone()))
+                }
+                _ => None,
+            })
+            .await
+    }
+}
+
+/// The asks a client that attaches now finds waiting.
+async fn waiting_asks(api: &dyn SessionApi, session: &SessionId) -> Vec<AskId> {
+    let newcomer = subscriber(Attendance::Interactive, questions());
+    Watch::attach(api, session, newcomer).await.pending()
+}
+
+/// A subagent opened in a run of a client that attends as `opener` asks while
+/// a client of the other attendance runs the session. Only work that
+/// `AutoAllow` clients still there gave has it `allowed` unseen. Any other
+/// ask waits for someone to answer it, whoever's run is open, and so does
+/// the next one, whoever sends the message then (decision 5).
+async fn outliving_work_asks(
+    api: &dyn SessionApi,
+    cwd: &Path,
+    opener: Attendance,
+    messenger: Messenger,
+    allowed: bool,
+) {
+    let opener_left = messenger == Messenger::OtherAlone;
+    let nobody_answers = opener == Attendance::Interactive && opener_left;
+    let other = match opener {
+        Attendance::AutoAllow => Attendance::Interactive,
+        _ => Attendance::AutoAllow,
+    };
+    let mut work = Outlived::open(api, cwd, opener, other).await;
+    if opener_left {
+        api.detach(&work.opener.id).await.expect(DETACH_FAILED);
+    }
+    let sender = match messenger {
+        Messenger::Opener => Some(work.opener.id.clone()),
+        Messenger::Other | Messenger::OtherAlone => Some(work.other.id.clone()),
+        Messenger::OthersModel => None,
+    };
+    if let Some(sender) = sender {
+        streaming_run(&mut work.other).await;
+        api.send(&sender, key(THIRD), send_to_subagent(&work.child))
+            .await
+            .expect(SEND_FAILED);
+    }
+
+    let answered = work.says().await;
+    assert_eq!(answered.is_ok(), allowed, "{WRONG_CLIENT}: {answered:?}");
+    match answered {
+        Ok(answer) => assert_eq!(answer, AgentAnswer::AllowOnce.encode()),
+        Err(ask) => {
+            assert_eq!(
+                needs_input(api, &work.session).await,
+                nobody_answers,
+                "{WRONG_CLIENT}"
+            );
+            let returning = Watch::attach(api, &work.session, interactive()).await;
+            assert_eq!(returning.pending(), slice::from_ref(&ask));
+            api.send(
+                &returning.id,
+                key(FOURTH),
+                answer(&ask, PermissionAnswer::Deny),
+            )
+            .await
+            .expect(SEND_FAILED);
+            let denied = work.says().await;
+            assert_eq!(denied, Ok(AgentAnswer::Deny.encode()), "{ANSWER_LOST}");
+            if !opener_left {
+                let again = send_to_subagent(&work.child);
+                api.send(&work.opener.id, key(FIFTH), again)
+                    .await
+                    .expect(SEND_FAILED);
+                let answered = work.says().await;
+                assert!(answered.is_err(), "{LOOSENED}: {answered:?}");
+            }
+        }
+    }
+
+    api.close(work.session).await.expect(CLOSE_FAILED);
+}
+
+/// A client that turns `AutoAllow`, by `Attend` or as it `rebinds`, allows
+/// once the pending ask of its own background work, though it came up in
+/// another client's run. That other client's own switch leaves it.
+async fn switch_covers_a_background_ask(api: &dyn SessionApi, cwd: &Path, rebinds: bool) {
+    let interactive = Attendance::Interactive;
+    let mut work = Outlived::open(api, cwd, interactive.clone(), interactive).await;
+    streaming_run(&mut work.other).await;
+    api.send(&work.opener.id, key(THIRD), send_to_subagent(&work.child))
+        .await
+        .expect(SEND_FAILED);
+    let ask = work.says().await.expect_err(NOT_ASKED);
+
+    api.send(&work.other.id, key(FOURTH), attend(Attendance::AutoAllow))
+        .await
+        .expect(SEND_FAILED);
+    let waiting = waiting_asks(api, &work.session).await;
+    assert_eq!(waiting, slice::from_ref(&ask), "{NOT_SWITCHED}");
+
+    let Outlived {
+        session,
+        opener,
+        mut other,
+        ..
+    } = work;
+    let me = opener.id.clone();
+    // Held to the end, so the client that came back stays attached.
+    let _back = if rebinds {
+        let (_, resume, view) = opener.drop_stream();
+        let auto_allow = subscriber(Attendance::AutoAllow, permissions());
+        let request = subscribe_request(&session, auto_allow, Some(resume), Some(me.clone()));
+        Watch::subscribe(api, request, view).await
+    } else {
+        api.send(&me, key(FIFTH), attend(Attendance::AutoAllow))
+            .await
+            .expect(SEND_FAILED);
+        opener
+    };
+    let waiting = waiting_asks(api, &session).await;
+    assert_eq!(waiting, Vec::<AskId>::new(), "{NOT_SWITCHED}");
+    assert_eq!(
+        other.resolved(&ask).await,
+        (AskResolver::Answered, Some(me))
+    );
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// A call one client's run moved to the background asks a question while an
+/// `AutoAllow` client's run is open. Returns the session, the client whose
+/// call it is, unless it `leaves` first, the other one, and the question.
+async fn background_question(
+    api: &dyn SessionApi,
+    cwd: &Path,
+    leaves: bool,
+) -> (SessionId, Watch, Watch, AskId) {
+    let mut asking = new_session(cwd, None, StartConfig::default());
+    if let OpenSession::New { policy, .. } = &mut asking {
+        policy.questions = QuestionMode::Ask;
+    }
+    let session = api.open(asking).await.expect(OPEN_FAILED).id;
+    let tui = subscriber(Attendance::Interactive, questions());
+    let opener = Watch::attach(api, &session, tui).await;
+    let script = subscriber(Attendance::AutoAllow, questions());
+    let mut other = Watch::attach(api, &session, script).await;
+    api.send(&opener.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    other.run_ended().await;
+    if leaves {
+        api.detach(&opener.id).await.expect(DETACH_FAILED);
+    }
+    api.send(&other.id, key(SECOND), prompt_text(FOLLOW_UP))
+        .await
+        .expect(SEND_FAILED);
+    let ask = other
+        .find(|event| match &event.event {
+            SessionEvent::Ask {
+                id,
+                ask: Ask::Question { .. },
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .await;
+    (session, opener, other, ask)
+}
+
+/// The `AutoAllow` client attends the questions of its own runs, so one that
+/// went by the open run would not need input.
+async fn background_question_follows_its_client(api: &dyn SessionApi, cwd: &Path) {
+    let (session, _opener, _other, _) = background_question(api, cwd, true).await;
+    assert!(needs_input(api, &session).await, "{WRONG_CLIENT}");
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// Another client's run ends while the question waits, and the answer still
+/// reaches the call that asked.
+async fn background_question_outlives_another_run(api: &dyn SessionApi, cwd: &Path) {
+    let (session, opener, mut other, ask) = background_question(api, cwd, false).await;
+    api.send(&other.id, key(THIRD), cancel(CancelTarget::All))
+        .await
+        .expect(SEND_FAILED);
+    other.run_ended().await;
+    let waiting = waiting_asks(api, &session).await;
+    assert_eq!(waiting, slice::from_ref(&ask), "{QUESTION_LOST}");
+
+    let answer = AskAnswer::Question {
+        answers: vec![vec![COLOR.into()]],
+    };
+    api.send(&opener.id, key(FOURTH), Command::Answer { ask, answer })
+        .await
+        .expect(SEND_FAILED);
+    moved_call_ended(&mut other).await;
+    let output = other.call(MOVED_CALL).output.as_ref().expect(NO_SUCH_CALL);
+    assert!(output.text.contains(COLOR), "{output:?}");
+
     api.close(session).await.expect(CLOSE_FAILED);
 }
 

@@ -2,22 +2,25 @@
 //! prompt, one that stands in for a subagent asking through the root, one
 //! that works until it is stopped or its stand-in subagent takes a message,
 //! one that streams to a live buffer while the run is otherwise quiet, like a
-//! chatty `bash`, one that moves to the background and ends there, and one
-//! whose stand-in subagent outlives its run.
+//! chatty `bash`, one that moves to the background and ends there, one whose
+//! stand-in subagent outlives its run, one that asks a question from the
+//! background, and one that messages the work of the last two.
 
 use std::borrow::Cow;
-use std::future::ready;
-use std::sync::Arc;
+use std::future::{Future, ready};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use maki_agent::permissions::TaggedAnswer;
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-    PermissionScopes, Tool, ToolContext, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
+    PermissionScopes, QUESTION_TOOL_NAME, Tool, ToolContext, ToolExecResult, ToolInvocation,
+    ToolRegistry, ToolSource,
 };
 use maki_agent::{
-    AgentEvent, AgentInput, Envelope, EventSender, SessionControl, SessionMailbox, SharedBuf,
-    SnapshotLine, SubagentInfo, TaskEnd, TaskHome, TaskLabel, ToolDoneEvent, ToolOutput,
+    AgentEvent, AgentInput, AgentMode, Delivery, Envelope, EventSender, InputSource,
+    SessionControl, SessionDefaults, SessionMailbox, SharedBuf, SnapshotLine, SubagentInfo,
+    TaskEnd, TaskHome, TaskLabel, ToolDoneEvent, ToolOutput,
 };
 use maki_config::ToolKey;
 use maki_providers::{RequestOptions, ThinkingConfig};
@@ -34,9 +37,10 @@ pub(super) const DETACHED_TOOL: &str = "detached";
 /// How a detached call ends, a [`DetachedEnd`].
 pub(super) const END_FIELD: &str = "end";
 pub(super) const OUTLIVE_TOOL: &str = "outlive";
-/// `true` nests the outliving subagent in its call, which moves to the
-/// background. Else it is as a plugin opens one by chat session id.
-pub(super) const NESTED_FIELD: &str = "nested";
+pub(super) const INQUIRE_TOOL: &str = "inquire";
+pub(super) const MESSAGE_TOOL: &str = "message";
+/// What an outliving subagent runs under, an [`Outliving`].
+pub(super) const UNDER_FIELD: &str = "under";
 /// What the model gets as a detached call moves.
 pub(super) const DETACHED_RECEIPT: &str = "moved to the background";
 /// What a detached call answers when nothing stops it.
@@ -72,6 +76,13 @@ const HOLD_DESCRIPTION: &str = "Works until it is stopped.";
 const LIVE_DESCRIPTION: &str = "Streams its output until it is stopped.";
 const DETACHED_DESCRIPTION: &str = "Works in the background.";
 const OUTLIVE_DESCRIPTION: &str = "Opens a subagent that outlives the run.";
+const INQUIRE_DESCRIPTION: &str = "Asks the user from the background once it gets a message.";
+const MESSAGE_DESCRIPTION: &str = "Messages the work in the background.";
+const MESSAGE: &str = "go on";
+const MESSAGED: &str = "messaged";
+const NOBODY_TO_MESSAGE: &str = "no work waits for a message";
+const INQUIRY: &str = "Which color?";
+const NO_QUESTIONS: &str = "the session asks no questions";
 /// Names no call of the model's, as the id of such a session does.
 const OUTLIVING_SUBAGENT: &str = "session-outliving";
 const OPENED: &str = "opened";
@@ -91,13 +102,16 @@ pub(super) fn registry() -> Arc<ToolRegistry> {
     let source = ToolSource {
         plugin: Arc::from(PLUGIN),
     };
-    let tools: [Arc<dyn Tool>; 6] = [
+    let waiting = Waiting::default();
+    let tools: [Arc<dyn Tool>; 8] = [
         Arc::new(Guarded),
         Arc::new(Delegate),
         Arc::new(Hold),
         Arc::new(Live),
         Arc::new(Detached),
-        Arc::new(Outlive),
+        Arc::new(Outlive(waiting.clone())),
+        Arc::new(Inquire(waiting.clone())),
+        Arc::new(Message(waiting)),
     ];
     for tool in tools {
         registry
@@ -195,12 +209,7 @@ impl ToolInvocation for DelegateCall {
                 plugin: None,
             };
             let request = Envelope {
-                event: AgentEvent::PermissionRequest {
-                    id: SUBAGENT_CALL.into(),
-                    tool: ToolKey::native(GUARDED_TOOL),
-                    scopes: vec![SUBAGENT_SCOPE.into()],
-                    reason: None,
-                },
+                event: subagent_ask(),
                 subagent: Some(subagent),
                 run_id: ctx.event_tx.run_id(),
             };
@@ -214,6 +223,15 @@ impl ToolInvocation for DelegateCall {
                 .map_or_else(|| NO_ANSWER.to_owned(), |tagged| tagged.answer.encode());
             ToolExecResult::from(Ok(ToolOutput::Plain(text.into())))
         })
+    }
+}
+
+fn subagent_ask() -> AgentEvent {
+    AgentEvent::PermissionRequest {
+        id: SUBAGENT_CALL.into(),
+        tool: ToolKey::native(GUARDED_TOOL),
+        scopes: vec![SUBAGENT_SCOPE.into()],
+        reason: None,
     }
 }
 
@@ -485,28 +503,8 @@ impl Receipt {
 
 /// `None` outside a session's model call, which has nowhere to move from.
 fn detach(ctx: &ToolContext, end: DetachedEnd) -> Option<ToolExecResult> {
-    let call = ctx.call.as_ref()?;
-    let mailbox = ctx.mailbox.clone()?;
-    let home = TaskHome {
-        chat: ctx.session_id.as_ref()?.id(),
-        id: call.id().to_owned(),
-        plugin: Arc::from(PLUGIN),
-    };
-    let trigger = call.move_to(home).ok()?;
-    mailbox.track(call.id());
-    let receipt = Receipt {
-        id: call.id().to_owned(),
-        events: ctx.event_tx.clone(),
-        mailbox,
-    };
-    let mut unsettled = Some(receipt);
-    if matches!(end, DetachedEnd::LostAsItMoves)
-        && let Some(receipt) = unsettled.take()
-    {
-        receipt.settle(TaskEnd::Lost, None);
-    }
-    let cancel = call.cancel().clone();
-    let result = async move {
+    let cancel = ctx.call.as_ref()?.cancel().clone();
+    let work = async move {
         match end {
             DetachedEnd::Finished => {
                 sleep(DETACHED_WORK).await;
@@ -525,6 +523,34 @@ fn detach(ctx: &ToolContext, end: DetachedEnd) -> Option<ToolExecResult> {
             DetachedEnd::LostAsItMoves => None,
         }
     };
+    move_call(ctx, work, matches!(end, DetachedEnd::LostAsItMoves))
+}
+
+/// Moves the call to the background, where `work` goes on. `None` as for
+/// [`detach`].
+fn move_call(
+    ctx: &ToolContext,
+    work: impl Future<Output = Option<ToolExecResult>> + Send + 'static,
+    lost_as_it_moves: bool,
+) -> Option<ToolExecResult> {
+    let call = ctx.call.as_ref()?;
+    let mailbox = ctx.mailbox.clone()?;
+    let home = TaskHome {
+        chat: ctx.session_id.as_ref()?.id(),
+        id: call.id().to_owned(),
+        plugin: Arc::from(PLUGIN),
+    };
+    let trigger = call.move_to(home).ok()?;
+    mailbox.track(call.id());
+    let receipt = Receipt {
+        id: call.id().to_owned(),
+        events: ctx.event_tx.clone(),
+        mailbox,
+    };
+    let mut unsettled = Some(receipt);
+    if lost_as_it_moves && let Some(receipt) = unsettled.take() {
+        receipt.settle(TaskEnd::Lost, None);
+    }
     let land = move |done: Option<ToolDoneEvent>| {
         let end = match &done {
             None => TaskEnd::Lost,
@@ -537,20 +563,38 @@ fn detach(ctx: &ToolContext, end: DetachedEnd) -> Option<ToolExecResult> {
     };
     Some(ToolExecResult {
         moved: Some(MovedCall {
-            result: Box::pin(result),
+            result: Box::pin(work),
             land: Box::new(land),
         }),
         ..ToolExecResult::from(Ok(ToolOutput::Plain(DETACHED_RECEIPT.into())))
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Outliving {
+    /// As a plugin opens one by chat session id. The call ends with its run.
+    #[default]
+    PluginSession,
+    /// Its call is its own `task`, which moves to the background.
+    Task,
+    /// Nested in its call, which moves to the background.
+    Nested,
+}
+
 /// Opens a stand-in subagent that waits for its stop after the call's run
-/// ended, when only its control still reaches it.
-struct Outlive;
+/// ended, when only its control still reaches it. A message makes it ask for
+/// permission, and it says the answer it got.
+struct Outlive(Waiting);
 
 struct OutliveCall {
-    nested: bool,
+    under: Outliving,
+    waiting: Waiting,
 }
+
+/// The inbox of the session's background work, which the model messages
+/// without a plugin host's registry to find it in.
+type Waiting = Arc<OnceLock<Weak<SessionControl>>>;
 
 impl Tool for Outlive {
     fn name(&self) -> &str {
@@ -562,12 +606,13 @@ impl Tool for Outlive {
     }
 
     fn schema(&self) -> Value {
-        json!({"type": "object", "properties": {NESTED_FIELD: {"type": "boolean"}}})
+        json!({"type": "object", "properties": {UNDER_FIELD: {"type": "string"}}})
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        let nested = input[NESTED_FIELD].as_bool().unwrap_or_default();
-        Ok(Box::new(OutliveCall { nested }))
+        let under = Outliving::deserialize(&input[UNDER_FIELD]).unwrap_or_default();
+        let waiting = Arc::clone(&self.0);
+        Ok(Box::new(OutliveCall { under, waiting }))
     }
 }
 
@@ -577,38 +622,48 @@ impl ToolInvocation for OutliveCall {
     }
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
-        open_outliving(ctx, self.nested);
-        let result = if self.nested {
-            detach(ctx, DetachedEnd::Stopped)
-                .unwrap_or_else(|| ToolExecResult::from(Err(NOT_A_MODEL_CALL.to_owned())))
-        } else {
-            ToolExecResult::from(Ok(ToolOutput::Plain(OPENED.into())))
+        let _ = self.waiting.set(open_outliving(ctx, self.under));
+        let result = match self.under {
+            Outliving::PluginSession => ToolExecResult::from(Ok(ToolOutput::Plain(OPENED.into()))),
+            Outliving::Task | Outliving::Nested => detach(ctx, DetachedEnd::Stopped)
+                .unwrap_or_else(|| ToolExecResult::from(Err(NOT_A_MODEL_CALL.to_owned()))),
         };
         Box::pin(ready(result))
     }
 }
 
-/// A nested one is also stopped by the run's cancel map until the run ends,
-/// and names the call it runs under. Closes its stream once it is stopped.
-fn open_outliving(ctx: &ToolContext, nested: bool) {
-    let control = if nested {
-        let control = Arc::new(SessionControl::new(&ctx.cancel));
-        ctx.subagent_cancels
-            .insert_handle(OUTLIVING_SUBAGENT.into(), control.handle());
-        control
-    } else {
-        Arc::default()
+/// One under a call is also stopped by the run's cancel map until the run
+/// ends, and names that call. Closes its stream once it is stopped. Cases open
+/// it in the session's first run, whose id a plugin's own session can speak
+/// under whenever it opens. Returns its inbox.
+fn open_outliving(ctx: &ToolContext, under: Outliving) -> Weak<SessionControl> {
+    let call = ctx.tool_use_id.clone();
+    let id = match under {
+        Outliving::Task => call.clone().unwrap_or_default(),
+        Outliving::PluginSession | Outliving::Nested => OUTLIVING_SUBAGENT.to_owned(),
+    };
+    let control = match under {
+        Outliving::PluginSession => Arc::default(),
+        Outliving::Task | Outliving::Nested => {
+            let control = Arc::new(SessionControl::new(&ctx.cancel));
+            ctx.subagent_cancels
+                .insert_handle(id.clone(), control.handle());
+            control
+        }
     };
     let stop = control.token();
+    let inbox = Arc::clone(&control);
+    let waiting = Arc::downgrade(&control);
+    let (answer_tx, mut answers) = unbounded_channel();
     let info = SubagentInfo {
-        parent_tool_use_id: OUTLIVING_SUBAGENT.into(),
+        parent_tool_use_id: id,
         name: SUBAGENT_NAME.into(),
         prompt: None,
         model: None,
         opts: None,
-        answer_tx: None,
+        answer_tx: Some(answer_tx),
         control,
-        parent_call: ctx.tool_use_id.clone().filter(|_| nested),
+        parent_call: call.filter(|_| under == Outliving::Nested),
         plugin: Some(Arc::from(PLUGIN)),
     };
     let events = ctx.event_tx.clone();
@@ -621,7 +676,133 @@ fn open_outliving(ctx: &ToolContext, nested: bool) {
     };
     say(AgentEvent::SubagentOpened);
     tokio::spawn(async move {
-        stop.cancelled().await;
+        let asks = async {
+            loop {
+                inbox.wait_nonempty().await;
+                inbox.remove(0);
+                say(subagent_ask());
+                let Some(raw) = answers.recv().await else {
+                    return;
+                };
+                let answer = TaggedAnswer::decode(&raw)
+                    .map_or_else(|| NO_ANSWER.to_owned(), |tagged| tagged.answer.encode());
+                say(AgentEvent::TextDelta { text: answer });
+            }
+        };
+        let _ = stop.race(asks).await;
         say(AgentEvent::StreamClosed);
     });
+    waiting
+}
+
+/// Moves to the background, asks the user a question there once it gets a
+/// message, as a `batch` does for its `question` child, and ends with the
+/// answer.
+struct Inquire(Waiting);
+
+struct InquireCall(Waiting);
+
+impl Tool for Inquire {
+    fn name(&self) -> &str {
+        INQUIRE_TOOL
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        INQUIRE_DESCRIPTION.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        Ok(Box::new(InquireCall(Arc::clone(&self.0))))
+    }
+}
+
+impl ToolInvocation for InquireCall {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(INQUIRE_TOOL.into()))
+    }
+
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        let inbox = Arc::new(SessionControl::new(&ctx.cancel));
+        let _ = self.0.set(Arc::downgrade(&inbox));
+        let child = ToolContext {
+            tool_use_id: None,
+            ..ctx.clone()
+        };
+        let work = async move {
+            let _ = child.cancel.race(inbox.wait_nonempty()).await;
+            Some(ToolExecResult::from(inquire(child).await))
+        };
+        let moved = move_call(ctx, work, false)
+            .unwrap_or_else(|| ToolExecResult::from(Err(NOT_A_MODEL_CALL.to_owned())));
+        Box::pin(ready(moved))
+    }
+}
+
+async fn inquire(ctx: ToolContext) -> Result<ToolOutput, String> {
+    let question = ctx
+        .local_tools
+        .get(QUESTION_TOOL_NAME)
+        .cloned()
+        .ok_or(NO_QUESTIONS)?;
+    let input = json!({"questions": [{"question": INQUIRY}]});
+    let answer = (question.handler)(input, ctx).await?;
+    Ok(ToolOutput::Plain(answer.into()))
+}
+
+/// Messages the background work of the session in its run's name, as
+/// `task_message` does.
+struct Message(Waiting);
+
+struct MessageCall(Waiting);
+
+impl Tool for Message {
+    fn name(&self) -> &str {
+        MESSAGE_TOOL
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        MESSAGE_DESCRIPTION.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        Ok(Box::new(MessageCall(Arc::clone(&self.0))))
+    }
+}
+
+impl ToolInvocation for MessageCall {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(MESSAGE_TOOL.into()))
+    }
+
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        let messaged = message(&self.0, ctx.event_tx.run_id());
+        Box::pin(ready(ToolExecResult::from(messaged)))
+    }
+}
+
+fn message(waiting: &Waiting, run_id: u64) -> Result<ToolOutput, String> {
+    let inbox = waiting
+        .get()
+        .and_then(Weak::upgrade)
+        .ok_or(NOBODY_TO_MESSAGE)?;
+    let input = AgentInput::from_defaults(
+        MESSAGE.into(),
+        AgentMode::Build,
+        Vec::new(),
+        SessionDefaults::default(),
+        InputSource::Plugin,
+    );
+    inbox.note_sender_run(run_id);
+    inbox
+        .send(input, Delivery::NextTurn)
+        .map_err(|reason| reason.to_string())?;
+    Ok(ToolOutput::Plain(MESSAGED.into()))
 }

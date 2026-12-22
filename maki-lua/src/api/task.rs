@@ -14,7 +14,7 @@ use crate::api::agent::{delivery, plugin_input};
 use crate::api::session::newest_messages_table;
 use crate::api::util::command::{TaskRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
-use crate::api::util::ctx::LuaCtx;
+use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::background::BackgroundTasks;
 use crate::plugin_permissions::PluginPermissions;
@@ -171,11 +171,15 @@ async fn stop(
     roundtrip(lua, tx, TaskRequest::Stop { id, session }).await
 }
 
-/// Whose tasks `stop`, `send` and `messages` may touch from a tool handler:
-/// the mailbox its agent reads. `None` outside a run.
 fn asker(ctx: &LuaCtx, method: &str) -> Result<Option<MakiId>, String> {
     let agent = ctx.agent().ok_or_else(|| ctx.cap_err(method))?;
-    Ok(agent.mailbox.as_ref().map(SessionMailbox::session_id))
+    Ok(mailbox_of(agent))
+}
+
+/// Whose tasks `stop`, `send` and `messages` may touch from a tool handler:
+/// the mailbox its agent reads. `None` outside a run.
+fn mailbox_of(agent: &AgentContext) -> Option<MakiId> {
+    agent.mailbox.as_ref().map(SessionMailbox::session_id)
 }
 
 /// Messages a background subagent that the calling agent moved, the way the
@@ -214,10 +218,12 @@ async fn send(
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
     let delivery = delivery(opts.as_ref());
-    let asker = try_pair!(asker(&ctx, "maki.task.send"));
+    let agent = try_pair!(ctx.agent().ok_or_else(|| ctx.cap_err("maki.task.send")));
     // A sent message never picks the run's settings, so these are inert.
     let input = || plugin_input(text.clone(), RequestOptions::default());
-    let names = try_pair!(BackgroundTasks::of(&lua).send(asker, &id, input, delivery));
+    let run_id = agent.event_tx.run_id();
+    let names =
+        try_pair!(BackgroundTasks::of(&lua).send(mailbox_of(agent), run_id, &id, input, delivery));
     let sent = lua.create_table()?;
     sent.set(NAME_KEY, names.join(NAMES_SEP))?;
     Ok((Some(sent), None))
