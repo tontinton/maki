@@ -1239,23 +1239,17 @@ impl TextBuffer {
         self.edit(at..end, "", at);
     }
 
-    fn wrap_to_prev_line(&mut self) -> bool {
+    fn wrap_to_prev_line(&mut self) {
         if self.cursor_y > 0 {
             self.cursor_y -= 1;
             self.raw_x = self.current_line_len();
-            true
-        } else {
-            false
         }
     }
 
-    fn wrap_to_next_line(&mut self) -> bool {
+    fn wrap_to_next_line(&mut self) {
         if self.cursor_y < self.line_count() - 1 {
             self.cursor_y += 1;
             self.raw_x = 0;
-            true
-        } else {
-            false
         }
     }
 

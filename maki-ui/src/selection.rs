@@ -27,7 +27,6 @@
 //! machine through [`crate::wrap`] and marks the rows that start after a
 //! swallowed space, then `append_rows` calls `needs_space()`.
 
-use std::cmp::Ordering;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -47,8 +46,8 @@ use maki_markdown::render::{CODE_BAR, CODE_BAR_WRAP};
 /// Position in the full logical document, not just the visible window. For
 /// the messages zone `seg` is the transcript segment and `row` counts inside
 /// it, which is what survives a resize; flat zones leave `seg` at 0. `col` is
-/// a screen x coordinate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// a screen x coordinate. Field order is document order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DocPos {
     pub seg: usize,
     pub row: u16,
@@ -59,18 +58,6 @@ impl DocPos {
     /// A position in a zone whose document is one flat list of rows.
     pub fn flat(row: u16, col: u16) -> Self {
         Self { seg: 0, row, col }
-    }
-}
-
-impl PartialOrd for DocPos {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for DocPos {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.seg, self.row, self.col).cmp(&(other.seg, other.row, other.col))
     }
 }
 
