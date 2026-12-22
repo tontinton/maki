@@ -376,7 +376,7 @@ maki.setup({
 | `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
 | `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model. |
-| `keep_days` | integer | `7` | 1 | Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. |
+| `keep_days` | integer | `7` | -1 | Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. -1 keeps it forever. |
 | `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
 | `live_lines` | integer | `3` | 1 | Rows of the newest steps (tool calls, thoughts and the text the model wrote) the card shows while the subagent runs, in a batch too, plus a stats row once they fill it. Click a row to expand it. At most 12. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |

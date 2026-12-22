@@ -178,7 +178,9 @@ end
 
 -- Most cut tasks are never resumed, and a chat killed in its first turn cannot
 -- even be deleted, so without this their files would pile up forever.
-local expiry_due = true
+-- 0 counts as forever too: taken literally, it would delete the files of tasks
+-- that run in another process right now.
+local expiry_due = Runner.keep_days > 0
 local function drop_expired(saved)
   if not expiry_due then
     return
