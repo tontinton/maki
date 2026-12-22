@@ -2484,15 +2484,9 @@ mod tests {
         drop(rx);
         let inv = LuaToolInvocation {
             tool: Arc::from("bash"),
-            plugin: Arc::from("test"),
-            has_header_fn: false,
-            input: serde_json::json!({"command": "ls"}),
             tx,
             permission_state: PermissionState::NeedsCompute,
-            mutable_path_field: None,
-            timeout: None,
-            start_annotation: None,
-            has_start_fn: false,
+            ..invocation(serde_json::json!({"command": "ls"}))
         };
         let scopes = inv.permission_scopes().await.expect("should fallback");
         assert!(scopes.force_prompt);
@@ -2502,15 +2496,9 @@ mod tests {
         let (tx2, mut rx2) = unbounded_channel();
         let inv2 = LuaToolInvocation {
             tool: Arc::from("bash"),
-            plugin: Arc::from("test"),
-            has_header_fn: false,
-            input: serde_json::json!({"command": "echo hi"}),
             tx: tx2,
             permission_state: PermissionState::NeedsCompute,
-            mutable_path_field: None,
-            timeout: None,
-            start_annotation: None,
-            has_start_fn: false,
+            ..invocation(serde_json::json!({"command": "echo hi"}))
         };
         std::thread::spawn(move || {
             if let Some(Request::ComputePermissionScopes { reply, .. }) = rx2.blocking_recv() {
@@ -2526,15 +2514,9 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         let inv = LuaToolInvocation {
             tool: Arc::from("bash"),
-            plugin: Arc::from("test"),
-            has_header_fn: false,
-            input: serde_json::json!({"command": "cargo test"}),
             tx,
             permission_state: PermissionState::NeedsCompute,
-            mutable_path_field: None,
-            timeout: None,
-            start_annotation: None,
-            has_start_fn: false,
+            ..invocation(serde_json::json!({"command": "cargo test"}))
         };
         std::thread::spawn(move || {
             if let Some(Request::ComputePermissionScopes { reply, .. }) = rx.blocking_recv() {
