@@ -16,10 +16,10 @@ use crate::api::keymap::{
     CursorShape, CursorStyle, InputMode, accept_key, switch_cursor, switch_mode,
 };
 use crate::api::util::command::{
-    Anchor, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
+    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
     HintEntry, HintWriter, InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit,
-    SegmentEntry, Split, TextEdit, TitlePos, UiAction, WinCommand, WinEvent, ui_json_roundtrip,
-    ui_roundtrip, ui_send,
+    SegmentEntry, TextEdit, UiAction, WinCommand, WinEvent, ui_json_roundtrip, ui_roundtrip,
+    ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -45,7 +45,7 @@ const CHAT_ITEM_DEFAULT_LABEL: &str = "item";
 const STATUS_SEGMENT_ID_ERR: &str = "status_segment: id must be a non-blank string";
 const STATUS_SEGMENT_TEXT_ERR: &str = "status_segment: 'text' is required unless removing";
 const STATUS_SEGMENT_DEFAULT_STYLE: &str = "status_dim";
-use win::{WinHandle, WinSender};
+use win::{WinHandle, WinSender, parse_config_patch};
 
 /// `fg`, `bg` and six modifiers.
 const UI_STYLE_FIELDS: usize = 8;
@@ -1343,49 +1343,20 @@ fn open_win(
 ) -> LuaResult<WinHandle> {
     let buf_handle = buf.borrow::<buf::BufHandle>()?;
     let session = session_opt(OPEN_WIN, &opts)?.or_else(|| Lineage::current(lua).session);
-    let title: String = opts.get("title").unwrap_or_default();
-    let cursor_line = opts.opt_bool("cursor_line").unwrap_or(false);
-    let footer = parse_footer(&opts)?;
-    let reserved_bottom: usize = opts.get("reserved_bottom").unwrap_or(0);
-    let reserved_top: usize = opts.get("reserved_top").unwrap_or(0);
     let focus = opts.opt_bool("focus").unwrap_or(true);
-    let keys = parse_claimed_keys(&opts, focus)?;
-    let zindex: u16 = opts.get("zindex").unwrap_or(50);
-
-    let width = parse_dimension(&opts, "width", Dimension::Percent(60));
-    let height = parse_dimension(&opts, "height", Dimension::Percent(70));
-    let row: Option<i16> = opts.opt("row").ok().flatten();
-    let col: Option<i16> = opts.opt("col").ok().flatten();
-    let anchor = parse_anchor(&opts);
-    let border = parse_border(&opts);
-    let title_pos = parse_title_pos(&opts);
-    let split = parse_split(&opts);
-    let order: u16 = opts.get("order").unwrap_or(50);
     let visible = opts.opt_bool("visible").unwrap_or(true);
-    let needs_input = opts.opt_bool("needs_input").unwrap_or(false);
-    let stack = opts.opt_bool("stack").unwrap_or(false);
 
-    let config = FloatConfig {
-        width,
-        height,
-        row,
-        col,
-        anchor,
-        border,
-        title,
-        title_pos,
-        footer,
-        zindex,
-        cursor_line,
-        reserved_bottom,
-        reserved_top,
-        split,
-        order,
+    let mut config = FloatConfig {
+        footer: parse_footer(&opts)?,
+        row: opts.opt("row").ok().flatten(),
+        col: opts.opt("col").ok().flatten(),
+        reserved_bottom: opts.get("reserved_bottom").unwrap_or(0),
         visible,
-        needs_input,
-        stack,
-        keys,
+        stack: opts.opt_bool("stack").unwrap_or(false),
+        keys: parse_claimed_keys(&opts, focus)?,
+        ..FloatConfig::default()
     };
+    config.apply_patch(parse_config_patch(&opts));
 
     let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
     let border_chrome = match config.border {
@@ -1726,34 +1697,6 @@ pub(crate) fn try_parse_dimension(tbl: &Table, key: &str) -> Option<Dimension> {
     None
 }
 
-pub(crate) fn parse_dimension(tbl: &Table, key: &str, default: Dimension) -> Dimension {
-    try_parse_dimension(tbl, key).unwrap_or(default)
-}
-
-fn parse_anchor(tbl: &Table) -> Anchor {
-    tbl.get::<String>("anchor")
-        .map(|s| Anchor::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_split(tbl: &Table) -> Split {
-    tbl.get::<String>("split")
-        .map(|s| Split::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_border(tbl: &Table) -> Border {
-    tbl.get::<String>("border")
-        .map(|s| Border::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_title_pos(tbl: &Table) -> TitlePos {
-    tbl.get::<String>("title_pos")
-        .map(|s| TitlePos::parse(&s))
-        .unwrap_or_default()
-}
-
 /// Palette colors stay symbolic (`"4"`, `"12"`, `"default"`) so the terminal
 /// picks the actual shade; only true RGB is written as hex. Every spelling
 /// here round-trips back through a span's `fg`/`bg`.
@@ -1867,7 +1810,7 @@ fn markdown_lines_to_lua(lua: &Lua, lines: &[maki_markdown::render::Line]) -> Lu
 mod tests {
     use super::*;
     use crate::api::ui::marks::CONTROL_CHAR_ERR;
-    use crate::api::util::command::{HintSnapshot, NO_UI_ERR, UiReply};
+    use crate::api::util::command::{Anchor, HintSnapshot, NO_UI_ERR, Split, TitlePos, UiReply};
     use crate::api::util::convert::{REQUIRED_ERR, UNKNOWN_FIELD_ERR, lua_to_json};
     use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
     use crate::runtime::mark_loaded;
@@ -1878,6 +1821,12 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     const MISSING_KEY: &str = "missing";
+    const EVERY_WIN_OPTION: &str = r#"{
+        width = 40, height = "50%", row = 2, col = -3, anchor = "SE", border = "none",
+        title = "t", title_pos = "center", footer = { { "q", "quit" } }, zindex = 7,
+        cursor_line = true, reserved_top = 1, reserved_bottom = 2, split = "panel", order = 9,
+        focus = false, keys = { "<Tab>" }, visible = false, needs_input = true, stack = true,
+    }"#;
     const ORANGE_HEX: &str = "#ff8000";
 
     fn footer_entry(lua: &Lua, key: &str, label: &str) -> Table {
@@ -2050,71 +1999,71 @@ mod tests {
         assert!(try_parse_dimension(&tbl, "width").is_none());
     }
 
-    #[test]
-    fn parse_dimension_missing_key_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        let default = Dimension::Percent(60);
-        assert_eq!(parse_dimension(&tbl, MISSING_KEY, default), default);
+    fn every_win_option() -> FloatConfig {
+        FloatConfig {
+            width: Dimension::Abs(40),
+            height: Dimension::Percent(50),
+            row: Some(2),
+            col: Some(-3),
+            anchor: Anchor::SE,
+            border: Border::None,
+            title: "t".into(),
+            title_pos: TitlePos::Center,
+            footer: vec![("q".into(), "quit".into())],
+            zindex: 7,
+            cursor_line: true,
+            reserved_bottom: 2,
+            reserved_top: 1,
+            split: Split::Panel,
+            order: 9,
+            visible: false,
+            needs_input: true,
+            stack: true,
+            keys: vec![Key::parse("<Tab>").unwrap()],
+        }
     }
 
-    #[test]
-    fn parse_dimension_invalid_value_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("width", "garbage").unwrap();
-        let default = Dimension::Abs(80);
-        assert_eq!(parse_dimension(&tbl, "width", default), default);
+    fn default_win_config() -> FloatConfig {
+        FloatConfig {
+            width: Dimension::Percent(60),
+            height: Dimension::Percent(70),
+            row: None,
+            col: None,
+            anchor: Anchor::NW,
+            border: Border::Rounded,
+            title: String::new(),
+            title_pos: TitlePos::Left,
+            footer: Vec::new(),
+            zindex: 50,
+            cursor_line: false,
+            reserved_bottom: 0,
+            reserved_top: 0,
+            split: Split::None,
+            order: 50,
+            visible: true,
+            needs_input: false,
+            stack: false,
+            keys: Vec::new(),
+        }
     }
 
-    #[test_case("NW", Anchor::NW ; "nw")]
-    #[test_case("NE", Anchor::NE ; "ne")]
-    #[test_case("SW", Anchor::SW ; "sw")]
-    #[test_case("SE", Anchor::SE ; "se")]
-    #[test_case("input_caret", Anchor::InputCaret ; "input_caret")]
-    #[test_case("garbage", Anchor::NW ; "invalid_falls_back_to_default")]
-    fn parse_anchor_cases(input: &str, expected: Anchor) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("anchor", input).unwrap();
-        assert_eq!(parse_anchor(&tbl), expected);
-    }
+    #[test_case("{}", default_win_config() ; "bare_opts_take_the_defaults")]
+    #[test_case(r#"{ row = "x", col = "y" }"#, FloatConfig::default() ; "mistyped_offsets_are_ignored")]
+    #[test_case(EVERY_WIN_OPTION, every_win_option() ; "every_option_is_read")]
+    fn open_win_reads_its_config(opts: &str, expected: FloatConfig) {
+        let (tx, mut rx) = unbounded_channel::<UiAction>();
+        let lua = lua_with_ui(Some(tx));
+        let buf = lua.create_userdata(buf::BufHandle::scratch()).unwrap();
+        lua.globals().set("buf", buf).unwrap();
 
-    #[test]
-    fn parse_anchor_missing_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        assert_eq!(parse_anchor(&tbl), Anchor::default());
-    }
+        lua.load(format!("ui.open_win(buf, {opts})"))
+            .exec()
+            .unwrap();
 
-    #[test_case("none", Border::None ; "none")]
-    #[test_case("single", Border::Single ; "single")]
-    #[test_case("double", Border::Double ; "double")]
-    #[test_case("rounded", Border::Rounded ; "rounded")]
-    #[test_case("garbage", Border::Rounded ; "invalid_falls_back_to_default")]
-    fn parse_border_cases(input: &str, expected: Border) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("border", input).unwrap();
-        assert_eq!(parse_border(&tbl), expected);
-    }
-
-    #[test]
-    fn parse_border_missing_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        assert_eq!(parse_border(&tbl), Border::default());
-    }
-
-    #[test_case("left", TitlePos::Left ; "left")]
-    #[test_case("center", TitlePos::Center ; "center")]
-    #[test_case("right", TitlePos::Right ; "right")]
-    #[test_case("garbage", TitlePos::Left ; "invalid_falls_back_to_default")]
-    fn parse_title_pos_cases(input: &str, expected: TitlePos) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("title_pos", input).unwrap();
-        assert_eq!(parse_title_pos(&tbl), expected);
+        let Ok(UiAction::OpenWin { config, .. }) = rx.try_recv() else {
+            panic!("expected OpenWin action");
+        };
+        assert_eq!(config, expected);
     }
 
     fn seg(text: &str, bold: bool) -> StyledSegment {
