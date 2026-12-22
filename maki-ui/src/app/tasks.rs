@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
-use maki_agent::{AgentEvent, PartStatus, SessionMailbox, ToolDoneEvent, ToolPart};
+use maki_agent::{
+    AgentEvent, Cutter, EndReason, PartStatus, SessionMailbox, ToolDoneEvent, ToolPart,
+};
 use maki_lua::MoveOutcome;
 use maki_storage::id::MakiId;
 use serde::Serialize;
@@ -732,7 +734,7 @@ impl App {
         if idx == 0 {
             return Err(MAIN_STOP_ERR.to_owned());
         }
-        let chat = &mut self.chats[idx];
+        let chat = &self.chats[idx];
         let live = !chat.is_finished();
         let action = match &chat.plugin {
             Some(plugin) if live => Action::CancelPluginTask {
@@ -744,6 +746,14 @@ impl App {
             },
             _ => return Err(format!("{NOT_RUNNING_ERR}{id}")),
         };
+        // The handle `CancelSubagent` fires gives no reason, so the parent
+        // would be told how to resume what the user just stopped. A subagent
+        // that has no control yet still ends by that handle.
+        if chat.plugin.is_none()
+            && let Some(control) = &chat.control
+        {
+            control.end(EndReason::Stopped(Cutter::User));
+        }
         self.end_task(id, BackgroundOutcome::Cancelled);
         Ok(action)
     }
@@ -1458,10 +1468,18 @@ mod tests {
     #[test]
     fn stop_tool_task_routes_cancellation_without_changing_focus_or_siblings() {
         let mut app = app_with_two_subagents();
+        let [stopped, sibling] = [1, 2].map(|idx| {
+            app.chats[idx]
+                .control
+                .clone()
+                .expect("a subagent's control")
+        });
         assert!(matches!(
             app.stop_task(TASK_ID),
             Ok(Action::CancelSubagent { tool_use_id }) if tool_use_id == TASK_ID
         ));
+        assert_eq!(stopped.ended(), Some(EndReason::Stopped(Cutter::User)));
+        assert_eq!(sibling.ended(), None);
         assert_eq!(app.active_task_id().as_ref(), MAIN_TASK_ID);
         assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
         assert_eq!(app.chats[1].last_message_text(), CANCELLED_TEXT);

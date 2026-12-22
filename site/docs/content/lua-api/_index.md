@@ -2114,20 +2114,23 @@ Session:save_to({path})
 
 Keep the conversation in a file while the session runs. The file is
 rewritten after every round and once more at `:close()`, so a process that
-dies mid-run leaves the rounds that finished. Read it back with
-`maki.agent.load_checkpoint`. Requires `fs_write`.
+dies mid-run leaves the finished rounds, except possibly the newest one.
+Read it back with `maki.agent.load_checkpoint`. Requires `fs_write`.
 
 Call it before the first prompt. For a session opened from a `checkpoint`
 it returns once the messages it already holds are written, an empty one
 writes nothing until its first round. A failed write never stops the
-session, and one after a round is only logged.
+session, and one after a round is only logged. Calling it again finishes the
+earlier file and moves on to the new one.
 
 **Parameters:**
 
-- `{path}` (`string`) File to write. Missing parent directories are created.
+- `{path}` (`string`) File to write. Missing parent directories are created by
+  this call only, so a directory removed later stays gone.
 
-**Returns:** (`true?`, `string?`) `true`, or nil and an error when that first write failed.
-Later rounds are still tried.
+**Returns:** (`true?`, `string?`) `true`, or nil and an error. When only that first
+write failed, later rounds are still tried. An ended session answers with
+the reason it ended, like `:prompt()`.
 
 **Example:**
 
@@ -10181,11 +10184,16 @@ function Toast.show(text: unknown, opts: Opts?)
 -- with notes only the model reads: how to resume the task, and why it ran in
 -- the foreground. The line after them says why the task ended.
 ToolView.RESUME_LEAD = "After the problem clears, call task with "
+
+-- A cancel can be the user's own Esc, so the model must not restart that work
+-- unasked.
+ToolView.CUT_RESUME_LEAD = "If the user asks to continue, call task with "
 ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
 
 -- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,
 -- `task_stop`) did not fail, and batch draws it as stopped.
 ToolView.STOPPED_LEAD = "sub-agent stopped by "
+function ToolView.is_resume_hint(line: string): boolean
 
 -- The reason a task's reply gives, past the model's notes, and the lines
 -- that follow it.

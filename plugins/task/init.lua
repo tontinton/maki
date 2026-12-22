@@ -29,11 +29,11 @@ local STEER_NOTE = ". Message it with task_message while it runs"
 local FOREGROUND_NOTE = ToolView.FOREGROUND_LEAD .. "%s). Ran in the foreground.]"
 
 local CONTINUE = "Continue the original task from where you stopped."
-local RESUME_HINT = ToolView.RESUME_LEAD
-  .. '{"resume":%q,"description":"resume","prompt":"'
+local RESUME_CALL = '{"resume":%q,"description":"resume","prompt":"'
   .. CONTINUE
   .. '"}. `prompt` can carry new instructions instead.'
 local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
+local STILL_RUNNING = "Task %s is still running."
 local SAVED_TRANSCRIPT = "%s.json"
 local SAVED_TASK = "%s.task.json"
 local UNSAFE_ID_CHARS = "[^%w_%-]"
@@ -122,25 +122,39 @@ end
 -- subagent keeps its conversation and the call that started it in the chat's
 -- data dir, and a resume reads only from there, whichever process it runs in.
 -- The model picks the id of a resume, so an id must not reach outside the dir.
-local function saved_paths(sid, id)
+local function saved_paths(sid, id: string)
   local dir = sid and maki.session.data_dir({ session = sid })
   if not dir then
     return nil
   end
   local name = id:gsub(UNSAFE_ID_CHARS, "_")
   return {
-    dir = dir,
     transcript = maki.fs.joinpath(dir, SAVED_TRANSCRIPT:format(name)),
     task = maki.fs.joinpath(dir, SAVED_TASK:format(name)),
   }
 end
 
+-- The checkpoints live handlers work on, by record path, each with the token of
+-- its handler. Only one process can own a chat, so a table is enough. The host
+-- can drop a handler without running any more Lua, so the values are weak: the
+-- token goes with the handler's stack, and the claim with the token.
+local in_use = setmetatable({}, { __mode = "v" })
+
+-- Nothing here yields, so of two callers one wins.
+local function claim(saved, token)
+  local holder = in_use[saved.task]
+  if holder and holder ~= token then
+    return false
+  end
+  in_use[saved.task] = token
+  return true
+end
+
+-- Leaves making the dir to `save_to`, or a chat deleted while its task runs
+-- would get the dir back.
 local function write_record(saved, record)
   local text, err = maki.json.encode(record)
   if text then
-    _, err = maki.fs.mkdir(saved.dir, { parents = true })
-  end
-  if not err then
     _, err = maki.fs.atomic_write(saved.task, text)
   end
   if err then
@@ -158,9 +172,8 @@ local function forget_saved(saved)
   end
 end
 
-local function load_saved(sid, id)
-  local saved = saved_paths(sid, id)
-  local text = saved and maki.fs.read(saved.task)
+local function load_saved(saved)
+  local text = maki.fs.read(saved.task)
   local record = text and maki.json.decode(text)
   local checkpoint = record and maki.agent.load_checkpoint(saved.transcript)
   if not checkpoint then
@@ -169,11 +182,15 @@ local function load_saved(sid, id)
   return { record = record, checkpoint = checkpoint, saved = saved }
 end
 
-local function handler(input, ctx)
+local function run_task(input, ctx, token)
   local sid = ctx:session_id()
   local previous
   if input.resume then
-    previous = load_saved(sid, input.resume)
+    local old = saved_paths(sid, input.resume)
+    if old and not claim(old, token) then
+      return { llm_output = STILL_RUNNING:format(input.resume), is_error = true }
+    end
+    previous = old and load_saved(old)
     if not previous or previous.record.owner ~= ctx:task_id() then
       return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
     end
@@ -213,28 +230,28 @@ local function handler(input, ctx)
   end
   local id = sess:id()
   local saved = saved_paths(sid, id)
+  -- Some providers repeat call ids. A live task keeps its files, and this one
+  -- runs without any.
+  if saved and not claim(saved, token) then
+    saved = nil
+  end
   local record = { owner = ctx:task_id(), input = task_input, value = previous and previous.record.value }
-  -- Saved under the new id before the old files go, so a process killed in
-  -- between still leaves a copy to resume.
   if saved then
+    local same_files = previous and previous.saved.task == saved.task
+    if not same_files then
+      -- A repeated id can find the files of an ended task here, and its
+      -- transcript must not end up beside the new record.
+      forget_saved(saved)
+    end
     local _, save_err = sess:save_to(saved.transcript)
     if save_err then
       maki.log.warn("task: could not save " .. saved.transcript .. ": " .. save_err)
     end
-    write_record(saved, record)
-  end
-  if previous then
-    -- Two calls can race for one checkpoint. The first whose remove lands
-    -- takes it.
-    local _, taken_err = maki.fs.rm(previous.saved.task)
-    if taken_err then
-      sess:close()
-      if saved then
-        forget_saved(saved)
-      end
-      return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
+    -- The old files go only once the new ones are complete, so a failed save or
+    -- a process killed in between still leaves a copy to resume.
+    if write_record(saved, record) and not save_err and previous and not same_files then
+      forget_saved(previous.saved)
     end
-    forget_saved(previous.saved)
   end
   local function receipt()
     local note = Runner.allow_background and STEER_NOTE or ""
@@ -276,9 +293,8 @@ local function handler(input, ctx)
     return Runner.run(sess, prepared, card)
   end)
 
-  local reply = ok and out or { llm_output = tostring(out), is_error = true }
   -- Closing finishes the transcript file, so only now is it known to exist.
-  sess:close(reply)
+  sess:close(ok and out or { llm_output = tostring(out), is_error = true })
   if permit then
     permit:release()
   end
@@ -286,19 +302,21 @@ local function handler(input, ctx)
     -- A cancelled run counts as failed: the host keeps this reply in the
     -- parent's history, so after a restart the model still finds the id here.
     -- A stop was someone's choice, and the model should not undo it.
-    local resumable = reply.is_error
-      and not ToolView.is_stopped(reply.llm_output)
+    local resumable = ok
+      and out.is_error
+      and not ToolView.is_stopped(out.llm_output)
       and maki.fs.metadata(saved.transcript)
     record.value = prepared.capture and prepared.capture.value
-    if resumable and write_record(saved, record) then
-      -- First, so the reply's last line is one the failure body shows.
-      reply.llm_output = RESUME_HINT:format(id) .. "\n" .. reply.llm_output
-    else
+    if not resumable then
       forget_saved(saved)
+    elseif write_record(saved, record) then
+      -- First, so the reply's last line is one the failure body shows.
+      local lead = ctx:cancelled() and ToolView.CUT_RESUME_LEAD or ToolView.RESUME_LEAD
+      out.llm_output = lead .. RESUME_CALL:format(id) .. "\n" .. out.llm_output
     end
   end
   if not ok then
-    error(reply.llm_output, 0)
+    error(out, 0)
   end
   -- The card stays on the row until the reply's body replaces it: a good run
   -- shows its result, a failed one the card's last frame above why it failed.
@@ -309,6 +327,20 @@ local function handler(input, ctx)
   end
   if foreground_note then
     out.llm_output = foreground_note .. "\n\n" .. out.llm_output
+  end
+  return out
+end
+
+local function handler(input, ctx)
+  local token = {}
+  local ok, out = pcall(run_task, input, ctx, token)
+  for path, holder in pairs(in_use) do
+    if holder == token then
+      in_use[path] = nil
+    end
+  end
+  if not ok then
+    error(out, 0)
   end
   return out
 end
@@ -326,7 +358,7 @@ local function restore(_input, output, is_error, ctx)
     local lines = maki.split(output, "\n")
     for i = #lines, 1, -1 do
       if lines[i]:find("%S") then
-        if lines[i]:sub(1, #ToolView.RESUME_LEAD) == ToolView.RESUME_LEAD then
+        if ToolView.is_resume_hint(lines[i]) then
           return nil
         end
         break

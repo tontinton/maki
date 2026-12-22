@@ -134,6 +134,7 @@ impl Run {
             id: session,
             mailbox,
             seed,
+            ..
         } = Chat::live();
         let call_id = format!("toolu_{}", MakiId::generate());
         let (events_tx, events) = unbounded_channel();
