@@ -974,6 +974,22 @@ pub(crate) fn apply_theme_style_override(
     let _ = reply_tx.send(result);
 }
 
+
+/// The session a plugin paint belongs to: the one it names — which must be
+/// live, the convention every other session-keyed request follows — or, when
+/// it names none, the focused tab.
+pub(crate) fn resolve_paint_session(
+    live: &[MakiId],
+    focused: MakiId,
+    session: Option<MakiId>,
+) -> Result<MakiId, String> {
+    match session {
+        Some(id) if live.contains(&id) => Ok(id),
+        Some(id) => Err(format!("{NOT_LIVE_ERR}: {id}")),
+        None => Ok(focused),
+    }
+}
+
 impl<'t> EventLoop<'t> {
     pub(crate) async fn new(terminal: &'t mut Tui, params: EventLoopParams) -> Result<Self> {
         let EventLoopParams {
@@ -1462,20 +1478,14 @@ impl<'t> EventLoop<'t> {
                 style,
                 reply_tx,
             } => {
-                // An explicit session a plugin names must be live, the
-                // convention every other session-keyed request follows;
-                // none at all means the focused tab.
-                let session = match session {
-                    Some(id) => match self.position(id) {
-                        Some(_) => id,
-                        None => {
-                            let _ = reply_tx.send(Err(format!("{NOT_LIVE_ERR}: {id}")));
-                            return;
-                        }
-                    },
-                    None => self.sessions[self.focused].id(),
-                };
-                apply_theme_style_override(session, plugin, name, style, reply_tx);
+                let live: Vec<MakiId> = self.sessions.iter().map(|rt| rt.id()).collect();
+                match resolve_paint_session(&live, self.sessions[self.focused].id(), session) {
+                    Ok(session) => apply_theme_style_override(session, plugin, name, style, reply_tx),
+                    Err(error) => {
+                        warn!(%error, "set_theme_style named a session that is not live");
+                        let _ = reply_tx.send(Err(error));
+                    }
+                }
             }
             UiAction::SetWindowTitle(title) => {
                 if let Err(error) = terminal::set_window_title(&title) {
@@ -3645,4 +3655,19 @@ fn a_set_theme_style_action_paints_the_theme_and_answers() {
     );
     let refusal = reply_rx.blocking_recv().unwrap().unwrap_err();
     assert!(refusal.contains(BAD_NAME), "{refusal}");
+}
+
+/// The session a plugin paint belongs to: named must be live, unnamed means
+/// the focused tab.
+#[test]
+fn a_paint_session_is_the_named_live_one_or_the_focused_tab() {
+    let a: MakiId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
+    let b: MakiId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
+    let dead: MakiId = "33333333-3333-3333-3333-333333333333".parse().unwrap();
+    let live = [a, b];
+
+    assert_eq!(resolve_paint_session(&live, a, Some(b)), Ok(b));
+    assert_eq!(resolve_paint_session(&live, a, None), Ok(a));
+    let refusal = resolve_paint_session(&live, a, Some(dead)).unwrap_err();
+    assert!(refusal.contains(NOT_LIVE_ERR) && refusal.contains(&dead.to_string()), "{refusal}");
 }
