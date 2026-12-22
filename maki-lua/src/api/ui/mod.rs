@@ -601,6 +601,12 @@ fn set_cursor_shape(
     Ok(())
 }
 
+fn non_blank(opts: &Table, key: &str, err: &'static str) -> LuaResult<String> {
+    opts.opt::<String>(key)?
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| mlua::Error::runtime(err))
+}
+
 /// Adds or updates a plugin-owned item in the transcript of one chat
 /// session. Call with `status = "running"` to create it, then with a
 /// terminal status to close it. A terminal call for an id the transcript has
@@ -640,24 +646,14 @@ fn chat_item(
     #[ctx] plugin: Arc<str>,
     opts: Table,
 ) -> LuaResult<()> {
-    let id: String = opts
-        .opt("id")?
-        .ok_or_else(|| mlua::Error::runtime(CHAT_ITEM_ID_ERR))?;
-    if id.trim().is_empty() {
-        return Err(mlua::Error::runtime(CHAT_ITEM_ID_ERR));
-    }
+    let id = non_blank(&opts, "id", CHAT_ITEM_ID_ERR)?;
     let session_raw: String = opts
         .opt("session")?
         .ok_or_else(|| mlua::Error::runtime(CHAT_ITEM_SESSION_ERR))?;
     let session: MakiId = session_raw
         .parse()
-        .map_err(|e: maki_storage::id::MakiIdParseError| mlua::Error::runtime(e.to_string()))?;
-    let title: String = opts
-        .opt("title")?
-        .ok_or_else(|| mlua::Error::runtime(CHAT_ITEM_TITLE_ERR))?;
-    if title.trim().is_empty() {
-        return Err(mlua::Error::runtime(CHAT_ITEM_TITLE_ERR));
-    }
+        .map_err(|e: MakiIdParseError| mlua::Error::runtime(e.to_string()))?;
+    let title = non_blank(&opts, "title", CHAT_ITEM_TITLE_ERR)?;
     let label: Option<String> = opts.opt("label")?;
     let detail: Option<String> = opts.opt("detail")?;
     let status = match opts.opt::<String>("status")? {
@@ -724,12 +720,7 @@ fn status_segment(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> Lu
         publish_hint_snapshot(lua);
         return Ok(());
     };
-    let id: String = opts
-        .opt("id")?
-        .ok_or_else(|| mlua::Error::runtime(STATUS_SEGMENT_ID_ERR))?;
-    if id.trim().is_empty() {
-        return Err(mlua::Error::runtime(STATUS_SEGMENT_ID_ERR));
-    }
+    let id = non_blank(&opts, "id", STATUS_SEGMENT_ID_ERR)?;
     let remove: bool = opts.opt_bool("remove").unwrap_or(false);
     let text = if remove {
         String::new()
@@ -1774,6 +1765,23 @@ fn segment_color_to_lua(c: SegmentColor) -> String {
     }
 }
 
+fn highlight_style(
+    lua: &Lua,
+    fg: SegmentColor,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+) -> LuaResult<Table> {
+    let style = lua.create_table_with_capacity(0, 4)?;
+    style.raw_set("fg", segment_color_to_lua(fg))?;
+    for (name, on) in [("bold", bold), ("italic", italic), ("underline", underline)] {
+        if on {
+            style.raw_set(name, true)?;
+        }
+    }
+    Ok(style)
+}
+
 fn segments_to_lua_lines(
     lua: &Lua,
     lines: &[Vec<maki_highlight::StyledSegment>],
@@ -1784,18 +1792,10 @@ fn segments_to_lua_lines(
         for (j, seg) in segs.iter().enumerate() {
             let span = lua.create_table_with_capacity(2, 0)?;
             span.raw_set(1, seg.text.as_str())?;
-            let style = lua.create_table_with_capacity(0, 4)?;
-            style.raw_set("fg", segment_color_to_lua(seg.fg))?;
-            if seg.bold {
-                style.raw_set("bold", true)?;
-            }
-            if seg.italic {
-                style.raw_set("italic", true)?;
-            }
-            if seg.underline {
-                style.raw_set("underline", true)?;
-            }
-            span.raw_set(2, style)?;
+            span.raw_set(
+                2,
+                highlight_style(lua, seg.fg, seg.bold, seg.italic, seg.underline)?,
+            )?;
             line_tbl.raw_set(i32::try_from(j + 1).unwrap(), span)?;
         }
         result.raw_set(i32::try_from(i + 1).unwrap(), line_tbl)?;
@@ -1811,38 +1811,24 @@ fn segments_to_lua_lines(
 fn span_style_to_lua(lua: &Lua, span: &maki_markdown::render::Span) -> LuaResult<mlua::Value> {
     use maki_markdown::render::StyleToken;
 
-    let v = match &span.style {
-        StyleToken::Text => {
-            let name = emphasis_style_name(span.emphasis);
-            mlua::Value::String(lua.create_string(name)?)
-        }
-        StyleToken::InlineCode => mlua::Value::String(lua.create_string("inline_code")?),
+    let name = match &span.style {
+        StyleToken::Text => emphasis_style_name(span.emphasis),
+        StyleToken::InlineCode => "inline_code",
         StyleToken::Highlight {
             fg,
             bold,
             italic,
             underline,
         } => {
-            let tbl = lua.create_table()?;
-            tbl.set("fg", segment_color_to_lua(*fg))?;
-            if *bold {
-                tbl.set("bold", true)?;
-            }
-            if *italic {
-                tbl.set("italic", true)?;
-            }
-            if *underline {
-                tbl.set("underline", true)?;
-            }
-            mlua::Value::Table(tbl)
+            return highlight_style(lua, *fg, *bold, *italic, *underline).map(mlua::Value::Table);
         }
-        StyleToken::CodeBar => mlua::Value::String(lua.create_string("code_gutter")?),
-        StyleToken::Heading => mlua::Value::String(lua.create_string("heading")?),
-        StyleToken::ListMarker => mlua::Value::String(lua.create_string("list_marker")?),
-        StyleToken::TableBorder => mlua::Value::String(lua.create_string("table_border")?),
-        StyleToken::HorizontalRule => mlua::Value::String(lua.create_string("horizontal_rule")?),
+        StyleToken::CodeBar => "code_gutter",
+        StyleToken::Heading => "heading",
+        StyleToken::ListMarker => "list_marker",
+        StyleToken::TableBorder => "table_border",
+        StyleToken::HorizontalRule => "horizontal_rule",
     };
-    Ok(v)
+    lua.create_string(name).map(mlua::Value::String)
 }
 
 /// Flatten `Emphasis` to a single named style. Strike wins over bold/italic
