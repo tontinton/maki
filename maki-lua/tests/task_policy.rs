@@ -7,14 +7,14 @@ mod common;
 use std::fs;
 use std::future::pending;
 use std::iter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use common::{
-    Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_done, poll_until,
-    request_move, wait_live_buf, wait_movable,
+    Chat, Parked, WAIT, call_ctx, done_text, end_session, exec, next_event, next_task_done,
+    poll_until, request_move, wait_live_buf, wait_movable,
 };
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
@@ -23,7 +23,7 @@ use maki_agent::{
     ToolDoneEvent, ToolOutput,
 };
 use maki_lua::test_support::{BundledLoad, FINISHED_MARK, load_source_as_bundled, runtime};
-use maki_lua::{MoveOutcome, PluginError, PluginHost};
+use maki_lua::{MoveOutcome, PluginError, PluginHost, SessionEndReason, UiAction};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -56,8 +56,12 @@ const PARTIAL_LABEL: &str = "\nPartial output:\n";
 const STOPPED_BY_USER_ERR: &str = "stopped by user";
 /// `ToolView.STOPPED_LEAD` and who stopped it.
 const STOPPED_REPLY: &str = "sub-agent stopped by user";
-/// Mirrors the task plugin's `RESUME_LEAD`.
+/// The same lead when the parent agent stopped it.
+const STOPPED_BY_PARENT_REPLY: &str = "sub-agent stopped by parent agent";
+/// Mirrors `ToolView.RESUME_LEAD`.
 const RESUME_LEAD: &str = "After the problem clears, call task with ";
+/// Mirrors `ToolView.CUT_RESUME_LEAD`.
+const CUT_RESUME_LEAD: &str = "If the user asks to continue, call task with ";
 
 const TASK_TOOL: &str = "task";
 const BATCH_TOOL: &str = "batch";
@@ -67,6 +71,11 @@ const RESUME_FIELDS: &str =
 const RESUME_PROMPT: &str = "Report the result you already found.";
 const PEEK_RESULT: &str = "peeked";
 const NO_CHECKPOINT: &str = "No failed task to resume";
+const STILL_RUNNING: &str = "is still running";
+const TRACEBACK: &str = "stack traceback";
+const SAVED_TRANSCRIPT_EXT: &str = "json";
+const SAVED_TASK_EXT: &str = "task.json";
+const STOP_TOOL: &str = "task_stop";
 const PROBE_TOOL: &str = "probe";
 const WAIT_TOOL: &str = "wait";
 const RELEASE_TOOL: &str = "release";
@@ -82,6 +91,7 @@ const PARTIAL_TEXT: &str = "half a transcript";
 const LONG_LINE_BYTES: usize = 600;
 const CANCELLED_ERR: &str = "cancelled";
 const SESSION_OPEN_ERR: &str = "session admission failed";
+const SAVE_ERR: &str = "disk full";
 const ASSIGNED_TIER: &str = "weak";
 const DEFAULT_TIER: &str = "medium";
 const UNKNOWN_TIER: &str = "mediums";
@@ -94,6 +104,8 @@ const TASK_DEFAULT_MAX_CONCURRENT: u64 = 8;
 
 const FIRST_CALL_ID: &str = "toolu_first";
 const SECOND_CALL_ID: &str = "toolu_second";
+const THIRD_CALL_ID: &str = "toolu_third";
+const NEXT_SUB_CALL_ID: &str = "toolu_sub_call_next";
 const MOVED_RECEIPT: &str = "Subagent parked";
 const WAITING_FOR_SLOT: &str = "○ waiting for a free subagent slot";
 /// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
@@ -117,6 +129,9 @@ const SCENARIO_PARKED: &str = "parked";
 const SCENARIO_PARKED_SECOND: &str = "parked_second";
 const SCENARIO_SESSION_ERROR: &str = "session_error";
 const SCENARIO_OPEN_PARKED: &str = "open_parked";
+const SCENARIO_ERROR_THEN_PARKED: &str = "error_then_parked";
+/// Fails, and its resume cannot save either.
+const SCENARIO_SAVE_ERROR: &str = "save_error";
 
 /// Stubs keyed by `opts.name` (the task's `description`). `maki.json` and
 /// `maki.async` stay real so schema validation and semaphore behavior are tested.
@@ -232,6 +247,7 @@ end
 behaviors.prompt_error = function(sess, msg)
   return nil, "@PROMPT_ERR@"
 end
+behaviors.save_error = behaviors.prompt_error
 
 behaviors.partial_error = function(sess, msg)
   return { text = "@PARTIAL_TEXT@" }, "@CANCELLED_ERR@"
@@ -265,6 +281,10 @@ behaviors.parked = function(sess, msg)
 end
 behaviors.parked_second = behaviors.parked
 
+behaviors.error_then_parked = function(sess, msg)
+  return (sess.opts.checkpoint and behaviors.parked or behaviors.prompt_error)(sess, msg)
+end
+
 maki.agent.load_checkpoint = function(path)
   return maki.fs.read(path)
 end
@@ -288,6 +308,13 @@ maki.agent.session = function(ctx, opts)
   sessions[opts.name] = sess
   function sess:id() return call_id or opts.name end
   function sess:save_to(path)
+    if opts.checkpoint and opts.name == "@SAVE_ERROR_SCENARIO@" then
+      return nil, "@SAVE_ERR@"
+    end
+    assert(maki.fs.mkdir(maki.fs.dirname(path), { parents = true }))
+    if opts.checkpoint then
+      assert(maki.fs.write(path, opts.checkpoint))
+    end
     self.saved_to = path
     return true
   end
@@ -302,7 +329,6 @@ maki.agent.session = function(ctx, opts)
     -- Like the real one, whatever ended the run: which files stay is the
     -- plugin's choice.
     if self.saved_to then
-      assert(maki.fs.mkdir(maki.fs.dirname(self.saved_to), { parents = true }))
       assert(maki.fs.write(self.saved_to, "saved conversation"))
     end
   end
@@ -437,7 +463,9 @@ fn try_load_task_host_with_opts(
         .replace("@LONG_LINE_BYTES@", &LONG_LINE_BYTES.to_string())
         .replace("@SESSION_ERROR_SCENARIO@", SCENARIO_SESSION_ERROR)
         .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
-        .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR);
+        .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR)
+        .replace("@SAVE_ERROR_SCENARIO@", SCENARIO_SAVE_ERROR)
+        .replace("@SAVE_ERR@", SAVE_ERR);
     load_source_as_bundled(
         &host,
         TASK_PLUGIN,
@@ -785,13 +813,27 @@ fn saved_dir(chat: MakiId) -> PathBuf {
     session_data_dir(&state_dir().unwrap(), chat).join(TASK_PLUGIN)
 }
 
-/// Every file the task plugin keeps for a chat, in order.
+fn saved_file(chat: MakiId, id: &str, ext: &str) -> PathBuf {
+    saved_dir(chat).join(format!("{id}.{ext}"))
+}
+
+/// The transcript and the record that make up the checkpoint of task {id}.
+fn checkpoint_files(chat: MakiId, id: &str) -> [PathBuf; 2] {
+    [SAVED_TRANSCRIPT_EXT, SAVED_TASK_EXT].map(|ext| saved_file(chat, id, ext))
+}
+
+/// Every file the task plugin keeps for a chat, in order. An atomic write in
+/// flight has a temp file beside them, which is not one of them.
 fn saved_files(chat: MakiId) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(saved_dir(chat))
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == SAVED_TRANSCRIPT_EXT)
+        })
         .collect();
     files.sort();
     files
@@ -803,13 +845,19 @@ fn resume_input(id: &str) -> Value {
 
 /// The `task` call a reply tells the model to make, copied as is.
 fn offered_resume(reply: &str) -> Option<Value> {
-    let (_, hint) = reply.split_once(RESUME_LEAD)?;
+    let (_, hint) = [RESUME_LEAD, CUT_RESUME_LEAD]
+        .into_iter()
+        .find_map(|lead| reply.split_once(lead))?;
     let call = Deserializer::from_str(hint)
         .into_iter::<Value>()
         .next()
         .expect("the hint opens with a task call")
         .unwrap();
     Some(call)
+}
+
+fn shows_hint(text: &str) -> bool {
+    text.contains(RESUME_LEAD) || text.contains(CUT_RESUME_LEAD)
 }
 
 /// A failure leaves a checkpoint and tells the model how to resume it ahead
@@ -838,7 +886,7 @@ fn only_a_failure_offers_the_model_a_resume(scenario: &str, reason: String, resu
         body.contains(reply.lines().next_back().unwrap_or_default()),
         "{body}"
     );
-    assert!(!body.contains(RESUME_LEAD), "{body}");
+    assert!(!shows_hint(body), "{body}");
 
     let resume = offered_resume(&reply).unwrap_or_else(|| resume_input(FIRST_CALL_ID));
     let (resumed, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
@@ -871,6 +919,53 @@ fn a_resume_id_is_never_followed_as_a_path() {
     let (refused, failed) = done_text(&exec(&reg, TASK_TOOL, resume_input(&path), &second));
     assert!(failed && refused.contains(NO_CHECKPOINT), "{refused}");
     assert_eq!(saved_files(chat.id), kept);
+}
+
+/// The checkpoint only moves once its new copy is on disk. Without one the
+/// task still runs, and the old copy stays the one to resume.
+#[test]
+fn a_resume_that_cannot_save_still_runs_and_keeps_the_old_files() {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let (first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    let input = task_input(SCENARIO_SAVE_ERROR, None);
+    exec(&reg, TASK_TOOL, input, &first);
+    let kept = checkpoint_files(chat.id, FIRST_CALL_ID);
+    assert_eq!(saved_files(chat.id), kept);
+
+    let (second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    exec(&reg, TASK_TOOL, resume_input(FIRST_CALL_ID), &second);
+    assert_eq!(probe(&reg)["prompts"][1], json!(CONTINUE_PROMPT));
+    assert_eq!(saved_files(chat.id), kept);
+}
+
+/// A provider may repeat a call id. A fresh task must not run beside the
+/// transcript of the older one, and a resume must not drop the copy it just
+/// saved. Checked mid-run, before the end of the task writes its files again.
+#[test_case::test_case(task_input(SCENARIO_PARKED, None), SCENARIO_PARKED, &[SAVED_TASK_EXT] ; "a_fresh_task_drops_the_old_transcript")]
+#[test_case::test_case(resume_input(FIRST_CALL_ID), SCENARIO_ERROR_THEN_PARKED, &[SAVED_TRANSCRIPT_EXT, SAVED_TASK_EXT] ; "a_resume_keeps_what_it_saved")]
+fn a_call_that_repeats_the_id_of_a_kept_checkpoint(input: Value, parked: &str, kept: &[&str]) {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let (first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    let failing = task_input(SCENARIO_ERROR_THEN_PARKED, None);
+    exec(&reg, TASK_TOOL, failing, &first);
+    assert_eq!(
+        saved_files(chat.id),
+        checkpoint_files(chat.id, FIRST_CALL_ID)
+    );
+
+    let again = ModelCall::start(&reg, &chat, &run, FIRST_CALL_ID, input);
+    wait(&reg, json!({ "parked": parked }));
+    let expected: Vec<PathBuf> = kept
+        .iter()
+        .map(|ext| saved_file(chat.id, FIRST_CALL_ID, ext))
+        .collect();
+    assert_eq!(saved_files(chat.id), expected);
+    release(&reg, parked);
+    assert_eq!(reply_text(again.finish()), PLAIN_TEXT);
 }
 
 /// The result was recorded before the run failed, so the resumed run neither
@@ -1184,18 +1279,35 @@ maki.agent.resolve_model = function() return {{}} end
     )
 }
 
-fn load_live_host() -> (Arc<ToolRegistry>, PluginHost) {
+/// Every live host loads into the process-wide registry, so under plain
+/// `cargo test` they take turns. Bind the turn first: it has to outlive the
+/// host.
+static LIVE_HOST_TURN: Mutex<()> = Mutex::new(());
+
+type LiveHost = (MutexGuard<'static, ()>, Arc<ToolRegistry>, PluginHost);
+
+fn load_live_host() -> LiveHost {
+    load_live_host_with_slots(TASK_DEFAULT_MAX_CONCURRENT)
+}
+
+fn load_live_host_with_slots(slots: u64) -> LiveHost {
+    let turn = LIVE_HOST_TURN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let reg = Arc::clone(ToolRegistry::global_arc());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     load_source_as_bundled(
         &host,
         TASK_PLUGIN,
         &live_task_source(),
-        BundledLoad::default(),
+        BundledLoad {
+            opts: serde_json::Map::from_iter([("max_concurrent".into(), json!(slots))]),
+            ..BundledLoad::default()
+        },
     )
     .unwrap();
     host.load_source(PEEK_PLUGIN, &peek_src()).unwrap();
-    (reg, host)
+    (turn, reg, host)
 }
 
 fn start_live_task(
@@ -1248,7 +1360,7 @@ fn peek_call() -> ContentBlock {
 
 #[test]
 fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
-    let (reg, _host) = load_live_host();
+    let (_turn, reg, _host) = load_live_host();
     let chat = Chat::live();
     let (_run, run) = CancelToken::new();
     let parked = Parked::with_first_turn(LIVE_ANSWER, Some(peek_call()));
@@ -1291,6 +1403,10 @@ enum Turn {
 }
 
 struct Scripted(Mutex<Vec<Turn>>);
+
+fn scripted(turns: Vec<Turn>) -> Arc<dyn Provider> {
+    Arc::new(Scripted(Mutex::new(turns)))
+}
 
 impl Provider for Scripted {
     fn stream_message<'a>(
@@ -1357,24 +1473,35 @@ impl Provider for Scripted {
     }
 }
 
+/// The final reply of moved call {id}. A subagent's own calls report to the
+/// same tab.
+fn task_done(ui: &mut UnboundedReceiver<UiAction>, id: &str) -> ToolDoneEvent {
+    loop {
+        let done = next_task_done(ui);
+        if done.id == id {
+            return done;
+        }
+    }
+}
+
 #[test_case::test_case(false, None ; "foreground_with_id_only")]
 #[test_case::test_case(true, Some(RESUME_PROMPT) ; "background_with_new_instructions")]
 fn rate_limited_task_resumes_after_its_completed_tool_call(
     background: bool,
     prompt: Option<&'static str>,
 ) {
-    let (reg, mut host) = load_live_host();
+    let (_turn, reg, mut host) = load_live_host();
     let mut ui = host.take_ui_action_rx().unwrap();
     let chat = Chat::live();
     let (_trigger, run) = CancelToken::new();
-    let script = Arc::new(Scripted(Mutex::new(vec![
+    let script = scripted(vec![
         Turn::Call(peek_call()),
         Turn::RateLimit,
         Turn::Resume(prompt.unwrap_or(CONTINUE_PROMPT)),
-    ])));
+    ]);
     let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
     first.timeouts.retry.max_retries = 0;
-    first.provider = script.clone();
+    first.provider = Arc::clone(&script);
     let mut input = task_input(LIVE_NAME, None);
     input["background"] = json!(background);
     let mut finish = |done: ToolDoneEvent| {
@@ -1382,12 +1509,7 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
             return done;
         }
         assert!(done.backgrounded);
-        loop {
-            let result = next_task_done(&mut ui);
-            if result.id == done.id {
-                return result;
-            }
-        }
+        task_done(&mut ui, &done.id)
     };
     let done = finish(exec(&reg, TASK_TOOL, input, &first));
     let (failure, failed) = done_text(&done);
@@ -1420,12 +1542,27 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
     assert!(reused.is_error && reused.output.as_text().contains(NO_CHECKPOINT));
 }
 
-const NEXT_SUB_CALL_ID: &str = "toolu_sub_call_next";
-const SAVED_TRANSCRIPT_EXT: &str = "json";
-const SAVED_TASK_EXT: &str = "task.json";
-
 fn batch_of_one(task: Value) -> Value {
     json!({ "tool_calls": [{ "tool": TASK_TOOL, "parameters": task }] })
+}
+
+/// Whether {file} is a transcript that holds the round of a finished peek.
+fn holds_the_round(file: &Path) -> bool {
+    fs::read_to_string(file).is_ok_and(|saved| saved.contains(PEEK_RESULT))
+}
+
+/// Resumes a run that finished one peek, and the model finds that round in
+/// its history.
+fn assert_resumes(reg: &Arc<ToolRegistry>, chat: &Chat, resume: Value) {
+    let (_trigger, run) = CancelToken::new();
+    let (mut ctx, _events) = call_ctx(reg, chat.id, &run, THIRD_CALL_ID);
+    ctx.provider = scripted(vec![Turn::Resume(CONTINUE_PROMPT)]);
+    assert_eq!(reply_text(exec(reg, TASK_TOOL, resume, &ctx)), LIVE_ANSWER);
+    let left = saved_files(chat.id);
+    assert!(
+        left.is_empty(),
+        "a resumed and a finished task leave no files: {left:?}"
+    );
 }
 
 /// What a deploy does to `maki -p`: the run is cut while a subagent waits on
@@ -1436,7 +1573,7 @@ fn batch_of_one(task: Value) -> Value {
 #[test_case::test_case(TASK_TOOL, task_input(LIVE_NAME, None) ; "on_its_own")]
 #[test_case::test_case(BATCH_TOOL, batch_of_one(task_input(LIVE_NAME, None)) ; "inside_a_batch")]
 fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved(tool: &'static str, input: Value) {
-    let (reg, host) = load_live_host();
+    let (_turn, reg, host) = load_live_host();
     load_source_as_bundled(
         &host,
         BATCH_PLUGIN,
@@ -1446,53 +1583,235 @@ fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved(tool: &'static str, input
     .unwrap();
     let chat = Chat::live();
     let (cut, run) = CancelToken::new();
-    let next_peek = ContentBlock::tool_use(
-        NEXT_SUB_CALL_ID,
-        PEEK_TOOL,
-        json!({ "target": PEEK_TARGET }),
-    );
-    let script = Scripted(Mutex::new(vec![
-        Turn::Call(peek_call()),
-        Turn::Call(next_peek),
-        Turn::Hang,
-    ]));
-    let first = ModelCall::start_shaped(&reg, &chat, &run, tool, FIRST_CALL_ID, input, |ctx| {
-        ctx.provider = Arc::new(script)
+    let script = hangs_after_a_saved_round();
+    let mut first = ModelCall::start_shaped(&reg, &chat, &run, tool, FIRST_CALL_ID, input, |ctx| {
+        ctx.provider = script
     });
     poll_until("the finished round never reached disk", || {
         saved_files(chat.id)
             .iter()
-            .any(|file| fs::read_to_string(file).is_ok_and(|saved| saved.contains(PEEK_RESULT)))
+            .any(|file| holds_the_round(file))
             .then_some(())
     });
     cut.cancel();
     let (reply, _) = done_text(&first.finish());
     let alone = tool == TASK_TOOL;
-    assert_eq!(reply.starts_with(RESUME_LEAD), alone, "{reply}");
+    assert!(reply.contains(CUT_RESUME_LEAD), "{reply}");
+    assert_eq!(reply.starts_with(CUT_RESUME_LEAD), alone, "{reply}");
+    let bodies = bodies_of(&mut first.events, FIRST_CALL_ID);
+    assert!(!bodies.iter().any(|body| shows_hint(body)), "{bodies:?}");
     let resume = offered_resume(&reply).expect("a cut offers a resume");
     let id = resume["resume"].as_str().expect("the hint names the task");
     assert_eq!(id == FIRST_CALL_ID, alone, "{reply}");
     assert_eq!(
         saved_files(chat.id),
-        [SAVED_TRANSCRIPT_EXT, SAVED_TASK_EXT]
-            .map(|ext| saved_dir(chat.id).join(format!("{id}.{ext}"))),
+        checkpoint_files(chat.id, id),
         "a cut keeps the files its reply names"
     );
 
+    assert_resumes(&reg, &chat, resume.clone());
     let (_trigger, run) = CancelToken::new();
-    let (mut second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
-    second.provider = Arc::new(Scripted(Mutex::new(vec![Turn::Resume(CONTINUE_PROMPT)])));
-    assert_eq!(
-        reply_text(exec(&reg, TASK_TOOL, resume.clone(), &second)),
-        LIVE_ANSWER
-    );
-    let left = saved_files(chat.id);
-    assert!(
-        left.is_empty(),
-        "a resumed and a finished task leave no files: {left:?}"
-    );
+    let (second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
     let (again, _) = done_text(&exec(&reg, TASK_TOOL, resume, &second));
     assert!(again.contains(NO_CHECKPOINT), "{again}");
+}
+
+/// A round is sure to be on disk only once the model answered the request
+/// after it, so the first one needs a second before the model goes quiet.
+fn hangs_after_a_saved_round() -> Arc<dyn Provider> {
+    let next_peek = ContentBlock::tool_use(
+        NEXT_SUB_CALL_ID,
+        PEEK_TOOL,
+        json!({ "target": PEEK_TARGET }),
+    );
+    scripted(vec![
+        Turn::Call(peek_call()),
+        Turn::Call(next_peek),
+        Turn::Hang,
+    ])
+}
+
+/// Background task {LIVE_CALL_ID}, back once its first round is on disk. Its
+/// model never answers after that. Keep the events for as long as it runs.
+fn hang_in_background(
+    reg: &Arc<ToolRegistry>,
+    chat: &Chat,
+    run: &CancelToken,
+) -> UnboundedReceiver<Envelope> {
+    let (mut ctx, events) = call_ctx(reg, chat.id, run, LIVE_CALL_ID);
+    ctx.provider = hangs_after_a_saved_round();
+    let receipt = exec(reg, TASK_TOOL, background_input(LIVE_NAME, None), &ctx);
+    assert!(receipt.backgrounded, "{}", receipt.output.as_text());
+    let [transcript, _] = checkpoint_files(chat.id, LIVE_CALL_ID);
+    poll_until("the finished round never reached disk", || {
+        holds_the_round(&transcript).then_some(())
+    });
+    events
+}
+
+fn stop_as_the_user(_: &Arc<ToolRegistry>, host: &PluginHost, _: &Chat) {
+    host.event_handle().cancel_plugin_session(LIVE_CALL_ID);
+}
+
+fn stop_as_the_model(reg: &Arc<ToolRegistry>, _: &PluginHost, chat: &Chat) {
+    let mut agent = chat.seed.tool_context(CancelToken::none());
+    agent.mailbox = Some(chat.mailbox.clone());
+    exec(reg, STOP_TOOL, json!({ "id": LIVE_CALL_ID }), &agent);
+}
+
+#[test]
+fn a_running_task_refuses_a_resume_and_keeps_its_files() {
+    let (_turn, reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let _running = hang_in_background(&reg, &chat, &run);
+
+    let (ctx, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    let resume = resume_input(LIVE_CALL_ID);
+    let (refused, failed) = done_text(&exec(&reg, TASK_TOOL, resume, &ctx));
+    assert!(failed && refused.contains(STILL_RUNNING), "{refused}");
+    assert_eq!(
+        saved_files(chat.id),
+        checkpoint_files(chat.id, LIVE_CALL_ID)
+    );
+}
+
+/// The script holds one resumed turn, so a second winner would have nothing
+/// to answer with. The loser comes either while the winner runs or after it.
+#[test]
+fn of_two_resumes_of_one_task_only_one_runs() {
+    let (_turn, reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let script = scripted(vec![
+        Turn::Call(peek_call()),
+        Turn::Fault(FAULT_MSG),
+        Turn::Resume(CONTINUE_PROMPT),
+    ]);
+    let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    first.provider = Arc::clone(&script);
+    exec(&reg, TASK_TOOL, task_input(LIVE_NAME, None), &first);
+
+    let resumes = [SECOND_CALL_ID, THIRD_CALL_ID].map(|id| {
+        let provider = Arc::clone(&script);
+        let input = resume_input(FIRST_CALL_ID);
+        ModelCall::start_shaped(&reg, &chat, &run, TASK_TOOL, id, input, |ctx| {
+            ctx.provider = provider
+        })
+    });
+    let mut replies = resumes.map(|call| done_text(&call.finish()));
+    replies.sort_by_key(|(_, failed)| *failed);
+    let [(answer, false), (refused, true)] = &replies else {
+        panic!("one winner and one loser: {replies:?}");
+    };
+    assert_eq!(answer, LIVE_ANSWER);
+    assert!(
+        refused.contains(STILL_RUNNING) || refused.contains(NO_CHECKPOINT),
+        "{refused}"
+    );
+}
+
+/// A stop was on purpose, so the reply opens with who stopped the task and
+/// not with a way to undo it.
+#[test_case::test_case(stop_as_the_user, STOPPED_REPLY ; "by_the_user")]
+#[test_case::test_case(stop_as_the_model, STOPPED_BY_PARENT_REPLY ; "by_the_model")]
+fn a_stopped_task_leaves_no_files_and_no_hint(
+    stop: fn(&Arc<ToolRegistry>, &PluginHost, &Chat),
+    reason: &str,
+) {
+    let (_turn, reg, mut host) = load_live_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let _running = hang_in_background(&reg, &chat, &run);
+
+    stop(&reg, &host, &chat);
+    let (reply, failed) = done_text(&task_done(&mut ui, LIVE_CALL_ID));
+    assert!(failed && !shows_hint(&reply), "{reply}");
+    assert_eq!(reply.lines().next(), Some(reason));
+    let left = saved_files(chat.id);
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Nobody chose to stop the task, so whoever opens the chat again can still
+/// continue it.
+#[test]
+fn a_task_cut_by_the_end_of_its_chat_resumes_afterwards() {
+    let (_turn, reg, mut host) = load_live_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let _running = hang_in_background(&reg, &chat, &run);
+
+    end_session(&host, chat.id, SessionEndReason::Shutdown);
+    task_done(&mut ui, LIVE_CALL_ID);
+    assert_eq!(
+        saved_files(chat.id),
+        checkpoint_files(chat.id, LIVE_CALL_ID)
+    );
+    assert_resumes(&reg, &chat, resume_input(LIVE_CALL_ID));
+}
+
+/// A killed process never closes its sessions, so what it leaves is the files
+/// as they were mid-run.
+#[test]
+fn a_resume_reads_the_files_as_a_killed_process_left_them() {
+    let (_turn, reg, mut host) = load_live_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let _running = hang_in_background(&reg, &chat, &run);
+    let files = checkpoint_files(chat.id, LIVE_CALL_ID);
+    let mid_run = files.each_ref().map(|file| fs::read(file).unwrap());
+
+    stop_as_the_user(&reg, &host, &chat);
+    task_done(&mut ui, LIVE_CALL_ID);
+    let left = saved_files(chat.id);
+    assert!(left.is_empty(), "{left:?}");
+    for (file, bytes) in files.iter().zip(mid_run) {
+        fs::write(file, bytes).unwrap();
+    }
+    assert_resumes(&reg, &chat, resume_input(LIVE_CALL_ID));
+}
+
+/// A task cancelled before it got a slot never ran, so a fresh one has
+/// nothing to continue. A resumed one still holds the rounds it came with.
+#[test_case::test_case(false ; "a_fresh_task_leaves_nothing")]
+#[test_case::test_case(true ; "a_resumed_task_keeps_its_checkpoint")]
+fn a_cancel_while_queued_for_a_slot_replies_with_the_reason(resumed: bool) {
+    let (_turn, reg, mut host) = load_live_host_with_slots(1);
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let mut input = task_input(LIVE_NAME, None);
+    if resumed {
+        let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+        first.provider = scripted(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)]);
+        let (failure, _) = done_text(&exec(&reg, TASK_TOOL, input, &first));
+        input = offered_resume(&failure).expect("a failure offers a resume");
+    }
+    let _running = hang_in_background(&reg, &chat, &run);
+
+    let (cut, queued_run) = CancelToken::new();
+    let mut queued = ModelCall::start(&reg, &chat, &queued_run, SECOND_CALL_ID, input);
+    let card = wait_live_buf(&mut queued.events, SECOND_CALL_ID);
+    assert_eq!(buf_text(&card), WAITING_FOR_SLOT);
+    cut.cancel();
+    let (reply, failed) = done_text(&queued.finish());
+    assert!(failed && reply.contains(CANCELLED_ERR), "{reply}");
+    assert!(!reply.contains(TRACEBACK), "{reply}");
+    let hint = offered_resume(&reply);
+    assert_eq!(hint.is_some(), resumed, "{reply}");
+    assert_eq!(
+        checkpoint_files(chat.id, SECOND_CALL_ID).map(|file| file.exists()),
+        [resumed; 2]
+    );
+
+    if let Some(resume) = hint {
+        stop_as_the_user(&reg, &host, &chat);
+        task_done(&mut ui, LIVE_CALL_ID);
+        assert_resumes(&reg, &chat, resume);
+    }
 }
 
 /// A finished task hands its row one body, and the card keeps its last frame
@@ -1504,10 +1823,10 @@ fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved(tool: &'static str, input
 #[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], true, FAULT_MSG ; "a_fault_keeps_the_card")]
 #[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], false, FAULT_MSG ; "a_fault_before_any_call_leaves_no_call_row")]
 fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, verdict: &str) {
-    let (reg, _host) = load_live_host();
+    let (_turn, reg, _host) = load_live_host();
     let chat = Chat::live();
     let (_run, run) = CancelToken::new();
-    let mut call = start_live_task(&reg, &chat, &run, Arc::new(Scripted(Mutex::new(turns))));
+    let mut call = start_live_task(&reg, &chat, &run, scripted(turns));
 
     let card = wait_live_buf(&mut call.events, LIVE_CALL_ID);
     let (reply, failed) = done_text(&call.finish());
@@ -1535,10 +1854,7 @@ fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, ver
     let [body] = bodies.as_slice() else {
         panic!("one body per finished task: {bodies:?}");
     };
-    assert!(
-        body.contains(verdict) && !body.contains(RESUME_LEAD),
-        "{body}"
-    );
+    assert!(body.contains(verdict) && !shows_hint(body), "{body}");
     if card_kept {
         assert_eq!(body.starts_with(&shown.join("\n")), failed, "{body}");
     }

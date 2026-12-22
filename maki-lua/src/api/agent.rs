@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::ready;
-use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -46,11 +45,12 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tracing::info;
 
 use crate::api::card::{Card, Painter, SessionActivity, View, owed_paints};
 use crate::api::checkpoint_file::{self, CheckpointFile};
+use crate::api::fs::make_absolute;
 use crate::api::model::stale_tier_err;
 use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
@@ -1472,6 +1472,11 @@ async fn session(
             .mailbox
             .track_task(&cancellation.ui_id, session.id());
     }
+    // The calls behind them ended with the session that moved them, so the
+    // model would wait for results that never come.
+    cancellation
+        .mailbox
+        .restore_lost(&unsettled_receipts(history.as_slice()), history.as_slice());
     cancellation.end_mailbox_on_cancel();
     let background = match owner {
         Some((session, task, cancel)) => {
@@ -1937,6 +1942,20 @@ fn messages_since(history: &History, start: usize) -> &[Message] {
     &history.as_slice()[start.min(history.len())..]
 }
 
+fn unsettled_receipts(history: &[Message]) -> Vec<String> {
+    let settled: HashSet<&String> = history
+        .iter()
+        .filter_map(Message::settles)
+        .map(|settled| &settled.task)
+        .collect();
+    history
+        .iter()
+        .flat_map(|message| &message.receipts)
+        .filter(|id| !settled.contains(id))
+        .cloned()
+        .collect()
+}
+
 /// Hooks one `:prompt()` into [`run_turns`]. For a background session it also
 /// keeps the tab told how each run went.
 struct PromptHost<'a> {
@@ -2053,16 +2072,30 @@ impl Drop for SessionCancellation {
     }
 }
 
+impl LuaSession {
+    /// Waits for a prompt in flight, writes the checkpoint and hands the
+    /// history upstream. A task of its own, because a handler can be dropped
+    /// while it awaits `:close()`, and the history would be stuck here.
+    fn finish(&self) -> JoinHandle<()> {
+        let inner = Arc::clone(&self.inner);
+        let checkpoints = Arc::clone(&self.cancellation.checkpoints);
+        tokio::spawn(async move {
+            let mut state = inner.lock().await;
+            checkpoints.finish().await;
+            state.run.close();
+        })
+    }
+}
+
 impl Drop for LuaSession {
     fn drop(&mut self) {
         self.cancellation.close();
         match self.inner.try_lock() {
-            Ok(mut s) => s.run.close(),
-            // Prompt still in flight: close asynchronously so history
-            // and cancel entry are never silently leaked.
-            Err(_) => {
-                let inner = Arc::clone(&self.inner);
-                tokio::spawn(async move { inner.lock().await.run.close() });
+            Ok(mut s) if !self.cancellation.checkpoints.is_kept() => s.run.close(),
+            // A prompt is still in flight or the checkpoint has a last write
+            // to do, and a drop cannot wait for either.
+            _ => {
+                self.finish();
             }
         }
     }
@@ -2409,7 +2442,8 @@ async fn load_checkpoint(
 ) -> LuaResult<Pair<SessionCheckpoint>> {
     require(&lua, &perms, Permission::FsRead)?;
     require(&lua, &perms, Permission::SessionRead)?;
-    let read = spawn_blocking(move || checkpoint_file::load(Path::new(&path)))
+    let path = try_pair!(make_absolute(&path));
+    let read = spawn_blocking(move || checkpoint_file::load(&path))
         .await
         .map_err(mlua::Error::external)?;
     Ok(pair(
@@ -2434,17 +2468,20 @@ fn checkpoint(_lua: &Lua, this: &LuaSession) -> LuaResult<Option<SessionCheckpoi
 
 /// Keep the conversation in a file while the session runs. The file is
 /// rewritten after every round and once more at `:close()`, so a process that
-/// dies mid-run leaves the rounds that finished. Read it back with
-/// `maki.agent.load_checkpoint`. Requires `fs_write`.
+/// dies mid-run leaves the finished rounds, except possibly the newest one.
+/// Read it back with `maki.agent.load_checkpoint`. Requires `fs_write`.
 ///
 /// Call it before the first prompt. For a session opened from a `checkpoint`
 /// it returns once the messages it already holds are written, an empty one
 /// writes nothing until its first round. A failed write never stops the
-/// session, and one after a round is only logged.
+/// session, and one after a round is only logged. Calling it again finishes the
+/// earlier file and moves on to the new one.
 ///
-/// @param path string File to write. Missing parent directories are created.
-/// @return (true?, string?) `true`, or nil and an error when that first write failed.
-/// Later rounds are still tried.
+/// @param path string File to write. Missing parent directories are created by
+/// this call only, so a directory removed later stays gone.
+/// @return (true?, string?) `true`, or nil and an error. When only that first
+/// write failed, later rounds are still tried. An ended session answers with
+/// the reason it ended, like `:prompt()`.
 /// @example
 /// local sess, err = maki.agent.session(ctx, { tools = tools })
 /// if not sess then error(err) end
@@ -2461,12 +2498,13 @@ async fn save_to(
     require(&lua, &this.perms, Permission::FsWrite)?;
     let cancellation = Arc::clone(&this.cancellation);
     drop(this);
+    if let Some(reason) = cancellation.control.ended() {
+        return Ok(err_pair(reason));
+    }
+    let path = try_pair!(make_absolute(&path));
     let saved = cancellation
         .checkpoints
-        .keep(
-            PathBuf::from(path),
-            Arc::clone(cancellation.control.transcript()),
-        )
+        .keep(path, Arc::clone(cancellation.control.transcript()))
         .await;
     Ok(pair(saved.map(|()| true)))
 }
@@ -2501,13 +2539,9 @@ async fn close(
         this.cancellation.control.report(result);
     }
     this.cancellation.close();
-    let inner = Arc::clone(&this.inner);
-    let checkpoints = Arc::clone(&this.cancellation.checkpoints);
+    let finished = this.finish();
     drop(this);
-    let mut state = inner.lock().await;
-    checkpoints.finish().await;
-    state.run.close();
-    Ok(())
+    finished.await.map_err(mlua::Error::external)
 }
 
 /// The task id of this session. A session opened by chat session id goes by
@@ -2571,6 +2605,7 @@ mod tests {
     use std::iter;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Sender, channel};
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::time::timeout;
@@ -2588,6 +2623,7 @@ mod tests {
     const TOOL_OUTPUT: &str = "auth lives in src/auth.rs";
     const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
     const CLOSE_SESSION: &str = "function(sess) sess:close() end";
+    const CHECKPOINT_FILE: &str = "toolu_1.json";
     const THINKING_BUDGET: u32 = 2048;
     const CALL_ID: &str = "toolu_call";
     const CALL_TOOL: &str = "task";
@@ -2782,6 +2818,52 @@ mod tests {
             .control
             .result();
         assert_eq!(reported, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn a_close_dropped_mid_wait_still_hands_the_history_upstream() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(CHECKPOINT_FILE).display().to_string();
+        let lua = Lua::new();
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, RUN_ID);
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(PARENT_ID));
+        let sess = native_session(&lua, &ctx).await;
+        let (saved, error) = save_to(lua.clone(), sess.borrow().unwrap(), path.clone())
+            .await
+            .unwrap();
+        assert_eq!(saved, Some(true), "{error:?}");
+
+        let dropped = close(lua.clone(), sess.borrow().unwrap(), None).now_or_never();
+        assert!(dropped.is_none());
+        timeout(SESSION_TIMEOUT, async {
+            while !matches!(
+                events.recv().await.unwrap().event,
+                AgentEvent::SubagentHistory { .. }
+            ) {}
+        })
+        .await
+        .expect("the dropped close left the history behind");
+
+        let (saved, error) = save_to(lua.clone(), sess.borrow().unwrap(), path)
+            .await
+            .unwrap();
+        assert_eq!(saved, None);
+        assert_eq!(error, Some(EndReason::Closed.to_string()));
+    }
+
+    #[test]
+    fn only_receipts_nothing_settled_count_as_unsettled() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(CALL_ID);
+        mailbox.settle(CALL_ID, Some(moved_call_notice(false)));
+        let mut history = vec![Message {
+            receipts: vec![CALL_ID.into(), MOVED_CALL_ID.into()],
+            ..Default::default()
+        }];
+        history.extend(mailbox.drain());
+
+        assert_eq!(unsettled_receipts(&history), [MOVED_CALL_ID]);
     }
 
     #[test_case(false ; "close_during_prompt")]

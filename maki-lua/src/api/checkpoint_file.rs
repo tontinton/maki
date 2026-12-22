@@ -10,6 +10,7 @@ use maki_providers::Message;
 use maki_storage::atomic_write;
 use maki_storage::frame::StoredFrame;
 use serde::{Deserialize, Serialize};
+use tokio::fs::create_dir_all;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tracing::warn;
@@ -28,7 +29,7 @@ pub(super) fn load(path: &Path) -> Result<HistorySnapshot, String> {
     let stored: StoredCheckpoint =
         serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?;
     if stored.messages.is_empty() {
-        return Err(EMPTY_CHECKPOINT.into());
+        return Err(format!("{}: {EMPTY_CHECKPOINT}", path.display()));
     }
     let mut snapshot = HistorySnapshot::new(Arc::unwrap_or_clone(stored.messages));
     snapshot.frame = stored.frame;
@@ -36,9 +37,6 @@ pub(super) fn load(path: &Path) -> Result<HistorySnapshot, String> {
 }
 
 fn save(path: &Path, snapshot: &HistorySnapshot) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     let stored = StoredCheckpoint {
         messages: Arc::clone(&snapshot.messages),
         frame: snapshot.frame.clone(),
@@ -62,11 +60,21 @@ impl CheckpointFile {
     /// Returns once what the transcript already holds is written: the caller
     /// of a session opened from a checkpoint may drop the old file next.
     /// A failed first write does not stop the later ones.
+    ///
+    /// Only this creates the directory. A chat deleted while its subagent
+    /// unwinds takes the directory along, and a later write must not bring it
+    /// back.
     pub(super) async fn keep(
         &self,
         path: PathBuf,
         transcript: SharedMessages,
     ) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            create_dir_all(dir)
+                .await
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        self.finish().await;
         let mut rounds = Rounds {
             path,
             transcript,
@@ -90,9 +98,16 @@ impl CheckpointFile {
         }
     }
 
+    pub(super) fn is_kept(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Writes the transcript as it is now and stops. The caller must still
-    /// hold the full transcript, which is why `:close()` runs this before
-    /// the session hands its history upstream and clears it.
+    /// hold the full transcript, which is why a session runs this before it
+    /// hands its history upstream and clears it.
     pub(super) async fn finish(&self) {
         let writer = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(Writer { nudge, task }) = writer {
@@ -133,14 +148,21 @@ impl Rounds {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use arc_swap::ArcSwap;
     use tempfile::TempDir;
+    use tokio::task::yield_now;
+    use tokio::time::timeout;
 
     use super::*;
 
     const FIRST: &str = "find the bug";
     const SECOND: &str = "it is in parser.rs";
+    const THIRD: &str = "fixed";
     const FILE: &str = "sub/toolu_1.json";
+    const OTHER_FILE: &str = "sub/toolu_2.json";
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
     fn transcript(texts: &[&str]) -> HistorySnapshot {
         HistorySnapshot::new(texts.iter().map(|t| Message::user((*t).into())).collect())
@@ -162,11 +184,56 @@ mod tests {
         let file = CheckpointFile::default();
         file.keep(path.clone(), Arc::clone(&shared)).await.unwrap();
 
-        file.nudge();
         shared.store(Arc::new(transcript(&[FIRST, SECOND])));
+        file.nudge();
+        timeout(WRITE_TIMEOUT, async {
+            while !load(&path).is_ok_and(|saved| texts(&saved) == [FIRST, SECOND]) {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("a nudge alone writes");
+
+        shared.store(Arc::new(transcript(&[FIRST, SECOND, THIRD])));
+        file.finish().await;
+        assert_eq!(texts(&load(&path).unwrap()), [FIRST, SECOND, THIRD]);
+    }
+
+    #[tokio::test]
+    async fn keeping_again_finishes_the_earlier_file_first() {
+        let tmp = TempDir::new().unwrap();
+        let (earlier, later) = (tmp.path().join(FILE), tmp.path().join(OTHER_FILE));
+        let shared: SharedMessages = Arc::new(ArcSwap::from_pointee(transcript(&[FIRST])));
+        let file = CheckpointFile::default();
+        file.keep(earlier.clone(), Arc::clone(&shared))
+            .await
+            .unwrap();
+
+        shared.store(Arc::new(transcript(&[FIRST, SECOND])));
+        file.keep(later.clone(), Arc::clone(&shared)).await.unwrap();
+        assert_eq!(texts(&load(&earlier).unwrap()), [FIRST, SECOND]);
+
+        shared.store(Arc::new(transcript(&[FIRST, SECOND, THIRD])));
+        file.finish().await;
+        assert_eq!(texts(&load(&earlier).unwrap()), [FIRST, SECOND]);
+        assert_eq!(texts(&load(&later).unwrap()), [FIRST, SECOND, THIRD]);
+    }
+
+    #[tokio::test]
+    async fn a_directory_removed_after_keep_stays_gone() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(FILE);
+        let dir = path.parent().unwrap();
+        let shared: SharedMessages = Arc::new(ArcSwap::from_pointee(transcript(&[FIRST])));
+        let file = CheckpointFile::default();
+        file.keep(path.clone(), Arc::clone(&shared)).await.unwrap();
+        fs::remove_dir_all(dir).unwrap();
+
+        shared.store(Arc::new(transcript(&[FIRST, SECOND])));
+        file.nudge();
         file.finish().await;
 
-        assert_eq!(texts(&load(&path).unwrap()), [FIRST, SECOND]);
+        assert!(!dir.exists());
     }
 
     #[tokio::test]
@@ -184,7 +251,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_transcript_leaves_no_file() {
+    async fn an_empty_transcript_makes_the_directory_but_no_file() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(FILE);
         let file = CheckpointFile::default();
@@ -192,6 +259,7 @@ mod tests {
         file.nudge();
         file.finish().await;
 
+        assert!(path.parent().unwrap().is_dir());
         assert!(!path.exists());
         assert!(load(&path).is_err());
     }

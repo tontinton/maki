@@ -25,6 +25,7 @@ use maki_providers::{
     StopReason, StreamResponse, TokenUsage,
 };
 use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::paths::{session_data_dir, state_dir};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::Mutex as AsyncMutex;
@@ -42,6 +43,19 @@ pub struct Chat {
     pub id: MakiId,
     pub mailbox: SessionMailbox,
     pub seed: Arc<AgentSeed>,
+    _data: ChatData,
+}
+
+/// Removes what plugins kept for the chat, or a plain `cargo test` would
+/// leave it in the developer's own state dir.
+struct ChatData(MakiId);
+
+impl Drop for ChatData {
+    fn drop(&mut self) {
+        if let Ok(state) = state_dir() {
+            fs::remove_dir_all(session_data_dir(&state, self.0)).ok();
+        }
+    }
 }
 
 impl Chat {
@@ -49,7 +63,12 @@ impl Chat {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
         let seed = mailbox.publish_seed(stub_seed(id));
-        Self { id, mailbox, seed }
+        Self {
+            id,
+            mailbox,
+            seed,
+            _data: ChatData(id),
+        }
     }
 }
 

@@ -17,6 +17,9 @@ ToolView.__index = ToolView
 -- with notes only the model reads: how to resume the task, and why it ran in
 -- the foreground. The line after them says why the task ended.
 ToolView.RESUME_LEAD = "After the problem clears, call task with "
+-- A cancel can be the user's own Esc, so the model must not restart that work
+-- unasked.
+ToolView.CUT_RESUME_LEAD = "If the user asks to continue, call task with "
 ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
 -- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,
 -- `task_stop`) did not fail, and batch draws it as stopped.
@@ -26,16 +29,16 @@ local function starts_with(text: string, lead: string): boolean
   return text:sub(1, #lead) == lead
 end
 
+function ToolView.is_resume_hint(line: string): boolean
+  return starts_with(line, ToolView.RESUME_LEAD) or starts_with(line, ToolView.CUT_RESUME_LEAD)
+end
+
 -- The reason a task's reply gives, past the model's notes, and the lines
 -- that follow it.
 function ToolView.task_reply(output: string): (string, { string })
   local lines = maki.split(output, "\n")
   for i, line in ipairs(lines) do
-    if
-      line:find("%S")
-      and not starts_with(line, ToolView.RESUME_LEAD)
-      and not starts_with(line, ToolView.FOREGROUND_LEAD)
-    then
+    if line:find("%S") and not ToolView.is_resume_hint(line) and not starts_with(line, ToolView.FOREGROUND_LEAD) then
       return line, table.move(lines, i + 1, #lines, 1, {})
     end
   end

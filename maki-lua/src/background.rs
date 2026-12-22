@@ -90,9 +90,8 @@ pub(crate) struct BackgroundTask {
     pub(crate) session: MakiId,
     /// `None` under session scope: nothing but the chat and the plugin ends it.
     pub(crate) task: Option<u64>,
-    /// Who stopped it. Only [`Self::stop`] writes it, the first stop sticks,
-    /// and it is written before the cancel fires, so the work cut short can
-    /// tell who did it.
+    /// Who ended it early. The first one sticks, and it is written before the
+    /// cancel fires, so the work cut short can tell who did it.
     pub(crate) stopped: Option<Cutter>,
     /// The subagent session it runs. A session's own entry has it from the
     /// start. A moved `task` call gets it when the session it runs under the
@@ -437,7 +436,9 @@ impl BackgroundTasks {
     /// The stop is recorded before the work is cut short, so the work sees
     /// who stopped it. A moved call stays listed until [`Self::deliver`],
     /// which needs its session, plugin and stop. Its work is fired right away,
-    /// outside the lock.
+    /// outside the lock. The sessions nested in it are stopped by name too: the
+    /// call's token alone would end them as cancelled, and a `task` in a
+    /// stopped `batch` would tell the model how to resume it.
     pub(crate) fn stop(&self, id: &str, by: Cutter) {
         let fired = {
             let mut entries = self.locked();
@@ -445,7 +446,11 @@ impl BackgroundTasks {
                 return;
             };
             entry.stop(by);
-            entry.is_call().then(|| entry.cancel.disarm())
+            let fired = entry.is_call().then(|| entry.cancel.disarm());
+            for nested in entries.iter_mut().filter(|e| e.parent() == Some(id)) {
+                nested.stop(by);
+            }
+            fired
         };
         if fired.is_none() {
             self.remove(id);
@@ -723,10 +728,14 @@ impl BackgroundTasks {
             .collect()
     }
 
-    /// A moved call ends as a user stop does: fired now and kept until its
-    /// final reply, so [`Self::deliver`] stays the one place that settles its
-    /// receipt and closes its task tab. [`Self::lose_all`] covers a host that
-    /// dies before the reply.
+    /// A moved call is fired now and kept until its final reply, so
+    /// [`Self::deliver`] stays the one place that settles its receipt and
+    /// closes its task tab, quietly as after a user stop. [`Self::lose_all`]
+    /// covers a host that dies before the reply.
+    ///
+    /// Nobody chose to stop the work itself, so its session is not ended as
+    /// stopped. It hangs off the call's token and ends as cancelled, which
+    /// lets a `task` keep the checkpoint it can be resumed from.
     fn retire(&self, doomed: impl Fn(&BackgroundTask) -> bool) {
         let (fired, retired): (Vec<_>, Vec<_>) = {
             let mut entries = self.locked();
@@ -734,7 +743,7 @@ impl BackgroundTasks {
                 .iter_mut()
                 .filter(|e| doomed(e) && is_running_call(e))
                 .map(|e| {
-                    e.stop(Cutter::User);
+                    e.stopped = Some(Cutter::User);
                     e.cancel.disarm()
                 })
                 .collect();
@@ -1350,6 +1359,19 @@ pub(crate) mod tests {
         assert!(!registry.contains(NESTED_ID));
     }
 
+    #[test]
+    fn stopping_a_call_stops_the_sessions_nested_in_it() {
+        let chat = MakiId::generate();
+        let _live = live(chat);
+        let (registry, controls) = registry_with_nested(chat);
+
+        registry.stop(CALL_ID, Cutter::User);
+
+        for control in controls {
+            assert_eq!(control.ended(), Some(EndReason::Stopped(Cutter::User)));
+        }
+    }
+
     /// The session a moved call runs hears of the call's stop whichever came
     /// first, and the stop still counts when that session was already over.
     #[test_case(true, false ; "session_attached_before_the_stop")]
@@ -1403,14 +1425,17 @@ pub(crate) mod tests {
         assert_eq!(chat_mailbox.unsettled(), [OTHER_CALL_ID]);
     }
 
-    /// Retiring ends a moved call the way a user stop does, so its final
-    /// reply still settles the receipt quietly and closes its task tab.
+    /// The final reply of a retired call still settles the receipt quietly and
+    /// closes its task tab, as after a user stop. Its session reads as
+    /// cancelled, not stopped, so a `task` keeps its checkpoint.
     #[test_case(Retire::Session ; "session_end")]
     #[test_case(Retire::Mailbox ; "run_end")]
     fn a_retired_moved_call_reports_its_end_quietly(retire: Retire) {
         let session = MakiId::generate();
         let (mailbox, _seed) = live(session);
         let (registry, token) = registry_with_call(session);
+        let control = Arc::new(SessionControl::new(&token));
+        registry.update(CALL_ID, |e| e.attach(Arc::clone(&control)));
         let (tx, mut rx) = unbounded_channel();
 
         match retire {
@@ -1419,6 +1444,7 @@ pub(crate) mod tests {
         }
 
         assert!(token.is_cancelled());
+        assert_eq!(control.ended(), Some(EndReason::Cancelled));
         assert_eq!(registry.stopped_by(CALL_ID), Some(Cutter::User));
         assert!(registry.contains(CALL_ID), "{KEPT_UNTIL_DELIVER}");
 
