@@ -14,7 +14,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::{
-    CancelToken, CancelTrigger, Envelope, EventSender, HistorySnapshot, SessionMailbox,
+    CallIds, CancelToken, CancelTrigger, Envelope, EventSender, HistorySnapshot, SessionMailbox,
     SharedMessages,
 };
 #[cfg(test)]
@@ -229,6 +229,7 @@ impl TabSession {
             context_size: app.state.context_size,
             frame: app.state.session.frame().cloned(),
             session: None,
+            call_ids: CallIds::stored(&app.state.session),
         };
         let new = attach_session(
             (
@@ -306,7 +307,8 @@ fn attach_session(
         history,
         context_size,
         frame,
-        ..
+        call_ids,
+        session: _,
     } = resumed;
     let TabStart {
         model,
@@ -334,6 +336,7 @@ fn attach_session(
         mailbox: mailbox.clone(),
         transcript: history,
         frame,
+        call_ids,
         mirror: Arc::clone(&mirror),
         gauge: ContextGauge::restored(context_size),
         events: stream.sender(),

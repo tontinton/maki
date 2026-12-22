@@ -55,8 +55,9 @@ pub struct SessionView {
     pub tools: Vec<ToolInfo>,
 }
 
-/// What one session of the tree said: the root's, or a subagent's. Tool
-/// call ids repeat across sessions, so each thread keys its own.
+/// What one session of the tree said: the root's, or a subagent's. In a tree
+/// stored before decision 32 two of them can use one tool call id, so each
+/// thread keys its own.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThreadView {
     pub transcript: Vec<CommittedMessage>,

@@ -588,7 +588,8 @@ impl Encoder {
         let Some(thread) = thread else {
             return Vec::new();
         };
-        // Some providers use an id again, for a call with images of its own.
+        // A session stored before decision 32 can hold an id twice, for a call
+        // with images of its own.
         for (id, ..) in message.tool_uses() {
             self.pictured
                 .remove(&(session.clone(), ToolCallId(id.to_owned()), None));

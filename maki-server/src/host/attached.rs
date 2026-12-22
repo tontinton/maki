@@ -12,9 +12,9 @@ use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::user_shell::{self, ShellEvent};
 use maki_agent::{
-    AgentConfig, AgentMode, AgentSeed, CancelToken, Envelope, EventSender, EventStreamGuard,
-    History, HostPrompt, InputId, McpCommand, McpHandle, McpServerStatus, McpSnapshotReader,
-    SessionDefaults, SessionMailbox, SharedMessages, ToolOutputLines,
+    AgentConfig, AgentMode, AgentSeed, CallIds, CancelToken, Envelope, EventSender,
+    EventStreamGuard, History, HostPrompt, InputId, McpCommand, McpHandle, McpServerStatus,
+    McpSnapshotReader, SessionDefaults, SessionMailbox, SharedMessages, ToolOutputLines,
 };
 use maki_config::ModelPolicy;
 use maki_protocol::{Mode, ProjectAnswers, SessionConfig, SessionId, Subscriber, Subscription};
@@ -72,6 +72,8 @@ pub struct AttachRequest {
     /// What the session starts from, and the prefix it was sent under.
     pub transcript: Vec<Message>,
     pub frame: Option<Arc<StoredFrame>>,
+    /// See [`CallIds::stored`].
+    pub call_ids: CallIds,
     /// Where the frontend reads the transcript, published before
     /// [`AttachingHost::attach`] returns.
     pub mirror: SharedMessages,
@@ -150,6 +152,7 @@ impl AttachingHost {
             mailbox,
             transcript,
             frame,
+            call_ids,
             mirror,
             gauge,
             events,
@@ -181,6 +184,7 @@ impl AttachingHost {
         };
         let context_window = model.context_window;
         let history = History::new(opened_history(transcript, session_ref.id()))
+            .with_call_ids(call_ids)
             .with_frame(frame)
             .with_mirror(mirror)
             .reporting_to(EventSender::new(events.clone(), runs_from));

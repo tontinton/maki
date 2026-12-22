@@ -845,8 +845,8 @@ that already came.
   control, as it reaches their inbox, and says the user did it. The call a nested one runs
   under goes on. A plugin that keeps an idle session open closes it in its own time, so
   its end can come after the ack, and a second cancel until then gets `NotRunning`.
-- Only root calls are named: ids repeat across sessions of the tree, so a child's call
-  is reached by cancelling the child.
+- Only root calls are named: before decision 32 ids could repeat across sessions of the
+  tree, so a child's call is reached by cancelling the child.
 - The host decides "not running" from what it can stop now, not from the fold alone, so
   a call that ended between the event and the cancel is refused, never acknowledged
   with nothing done.
@@ -1400,3 +1400,48 @@ ran, also after a resync, and a long session would keep every call it ever made.
   reset. No `tool_use` names it, so it has no row, but its task tab may still be open. The
   fold dropped the part bodies with the call, so after a reset the host sends each one as a
   `Replace` again. ACP v1 then tells the call's end once more, with the same fields.
+
+## 32. A tool call id names one call
+
+**Decision.** Within one session, its subagents included, a tool call id names one call.
+When a provider sends an id the session already used, the agent replaces it as the reply
+enters maki, before any event, dispatch or history sees it. An id that is not repeated
+stays as it is.
+
+This backs decisions 11, 25, 29, 30 and 31, which all name a call by its id.
+
+**Why.** Some local and OpenAI-compatible servers number their calls from zero on every
+turn. With `call_0` still in the background, the next `call_0` took its row, its asks and its
+end, and no client could tell the two apart. A session also keeps the outputs of all its
+conversations in one map and names a subagent by the bare id of its call. So after a reload
+a subagent's `call_0` could show its output in place of the root's.
+
+**Consequences.**
+- **Where.** `stream_with_retry`, which every provider passes, plugins included. The streamed
+  start of a call and the finished reply get the same id. Two calls of one reply that share
+  an id come apart by their order.
+- **What counts as used.** Every id a history of the session held since it was opened, also
+  after a compaction or a rewind took it out, and every id a cancelled reply announced. A
+  resume starts from the loaded history and the ids of the stored tool outputs, subagents,
+  their transcripts and open receipts. The work of the old process is gone, but its state is
+  not: a moved `task` that a compaction took out of the history can still have a tab, a
+  transcript and an output under its id.
+- **Subagents** share the set of their session, also while they run in parallel. So do
+  nested ones and the sessions plugins open on a chat. A reader still keeps threads apart,
+  for sessions stored before this.
+- **Requests** stay append-only. The call and its result both carry the new id from the
+  start, and nothing sent before changes.
+- **The new id** is the old one with a number behind it, cut to the 40 characters OpenAI
+  takes: `call_0` becomes `call_0_7`. Its characters stay, since the first id went out with
+  them anyway.
+- **Kimi's ids** keep their shape and are never cut: `functions.bash:0` becomes
+  `functions.bash:57`. Servers such as vLLM count them by the calls in the request, so after
+  a compaction they start at 0 again, and the parser there needs `.+:\d+`. Ids of another
+  shape in the history teach the model calls that fail to parse.
+- **Mistral's** 9-character ids get no rule of their own, since none of its servers repeats
+  an id.
+- **A retry** gives the same ids as the attempt it replaces, so its calls land on the rows
+  that attempt announced. No other conversation can take them in between, and those the
+  retry does not use are free again.
+- **Older sessions** can hold an id twice. They stay as they are, so a reader of a stored
+  transcript still has to expect it.

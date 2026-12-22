@@ -40,7 +40,7 @@ use maki_config::ProjectConfig;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::agent::{CallInstructions, LoadedInstructions, default_instruction_files};
+use crate::agent::{CallIds, CallInstructions, LoadedInstructions, default_instruction_files};
 use crate::call_scope::CallScope;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::live_session::SessionMailbox;
@@ -425,6 +425,8 @@ pub struct ToolContext {
     /// clears it, and each caller sets it for its own call only.
     pub live_sink: Option<UnboundedSender<ToolLive>>,
     pub model_policy: Arc<ModelPolicy>,
+    /// The session's, for the history of a subagent this call opens.
+    pub call_ids: CallIds,
 }
 
 /// Live progress of a dispatched child tool, streamed while it runs.
@@ -696,6 +698,7 @@ pub fn interpreter_ctx(
         local_tools: LocalTools::default(),
         live_sink: None,
         model_policy: Arc::new(ModelPolicy::default()),
+        call_ids: CallIds::default(),
     }
 }
 
@@ -743,9 +746,9 @@ pub mod test_support {
     use crate::{Envelope, EventSender, ModelSlot, ToolOutput};
 
     use super::{
-        AgentConfig, AgentMode, Arc, CancelToken, DescriptionContext, FileAccess, LazyLock, Path,
-        PermissionManager, ProjectConfig, SessionRef, ToolAudience, ToolContext, ToolOutputLines,
-        ToolOutputMode, ToolRegistry, Value, interpreter_ctx, registry,
+        AgentConfig, AgentMode, Arc, CallIds, CancelToken, DescriptionContext, FileAccess,
+        LazyLock, Path, PermissionManager, ProjectConfig, SessionRef, ToolAudience, ToolContext,
+        ToolOutputLines, ToolOutputMode, ToolRegistry, Value, interpreter_ctx, registry,
     };
 
     pub const GUARDED_TOOL_NAME: &str = "guarded_mock";
@@ -909,6 +912,7 @@ pub mod test_support {
             Arc::default(),
             EventSender::new(unbounded_channel().0, 0),
             Arc::default(),
+            CallIds::default(),
         )
     }
 

@@ -1051,6 +1051,7 @@ impl Summarizer<'_> {
                 output_budget: OutputBudget::Planned(SUMMARY_OUTPUT_BUDGET),
                 session_id,
                 retry: self.retry,
+                call_ids: None,
             },
             Route::Fork(live) => StreamRequest {
                 provider: self.session_provider,
@@ -1062,6 +1063,7 @@ impl Summarizer<'_> {
                 output_budget: OutputBudget::Replayed(live.output_budget),
                 session_id,
                 retry: self.retry.without_waits(),
+                call_ids: None,
             },
         }
     }

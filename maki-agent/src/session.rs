@@ -14,7 +14,8 @@ use maki_storage::sessions::{
 use thiserror::Error;
 
 use crate::agent::{
-    History, HistorySnapshot, RunContextBuilder, SharedHeader, SharedMessages, publish_live_session,
+    CallIds, History, HistorySnapshot, RunContextBuilder, SharedHeader, SharedMessages,
+    publish_live_session,
 };
 use crate::types::EventSender;
 use crate::{
@@ -144,6 +145,8 @@ pub struct Resumed {
     /// a second parse of the file. `None` when nothing is stored under the id
     /// yet, or when the driver owns the session and persists it itself.
     pub session: Option<StoredSession>,
+    /// What the state stored beside `history` uses, see [`CallIds::stored`].
+    pub call_ids: CallIds,
 }
 
 impl Resumed {
@@ -162,6 +165,7 @@ impl Resumed {
             context_size: 0,
             frame: None,
             session: None,
+            call_ids: CallIds::default(),
         }
     }
 
@@ -172,6 +176,7 @@ impl Resumed {
             history: session.drain_messages(),
             context_size: session.meta.context_size,
             frame: session.frame().cloned(),
+            call_ids: CallIds::stored(&session),
             session: Some(session),
         }
     }
@@ -244,6 +249,7 @@ impl SessionTrack {
         let unborn = resumed.session.is_none() && resumed.history.is_empty();
         let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
         let history = History::restored(resumed.history)
+            .with_call_ids(resumed.call_ids)
             .with_frame(resumed.frame)
             .with_mirror(Arc::clone(&mirror))
             .reporting_to(events);
@@ -266,6 +272,10 @@ impl SessionTrack {
             unborn,
             just_born: false,
         }
+    }
+
+    pub(crate) fn call_ids(&self) -> &CallIds {
+        self.history.call_ids()
     }
 
     /// One turn against this transcript. The returned guard is the only way to
@@ -549,7 +559,7 @@ mod tests {
     use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Role};
     use maki_storage::frame::PromptFacts;
     use maki_storage::id::MakiId;
-    use maki_storage::sessions::{SESSIONS_DIR, generate_title};
+    use maki_storage::sessions::{SESSIONS_DIR, StoredSubagent, generate_title};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -581,6 +591,8 @@ mod tests {
     const LINKED_LOG: &str = "linked.jsonl";
     const ORPHAN_TOOL_ID: &str = "tool-nobody-called";
     const ORPHAN_RESULT: &str = "ok";
+    const STATE_CALL: &str = "call_0";
+    const STATE_CALL_USED: &str = "a new call must not take an id that stored state still uses";
     const IMAGE_CALL: &str = "toolu_image";
     const IMAGE_TOOL: &str = "view_image";
     const IMAGE_RESULT: &str = "[image: pic.png 1KB]";
@@ -771,6 +783,53 @@ mod tests {
             loaded.meta.context_size, CONTEXT_SIZE,
             "a resumed session seeds its gauge from this, so it has to be stored"
         );
+    }
+
+    /// A compaction can take a moved call out of the messages and leave its
+    /// tab, transcript, output and receipt behind.
+    #[test_case(|session: &mut StoredSession| session.insert_tool_output(STATE_CALL.into(), Arc::new(ToolOutput::Plain(ORPHAN_RESULT.into()))) ; "a_tool_output")]
+    #[test_case(|session: &mut StoredSession| session.set_subagents(vec![stored_subagent(STATE_CALL)]) ; "a_subagent")]
+    #[test_case(|session: &mut StoredSession| session.set_subagent_messages(STATE_CALL.into(), vec![Message::user(PROMPT.into())], tool_use_ids) ; "a_subagent_transcript")]
+    #[test_case(|session: &mut StoredSession| session.set_subagent_messages(BACKGROUND_TASK_ID.into(), vec![calling(STATE_CALL)], tool_use_ids) ; "a_call_in_a_transcript")]
+    #[test_case(|session: &mut StoredSession| session.meta.pending_background.push(STATE_CALL.into()) ; "a_receipt")]
+    fn a_resume_counts_the_ids_of_stored_state_as_used(store: fn(&mut StoredSession)) {
+        let tmp = TempDir::new().unwrap();
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.id = session_id();
+        store(&mut session);
+
+        let track = open_track(
+            Resumed::stored(SessionRef::from(session_id()), session),
+            claim(&tmp),
+        );
+
+        assert!(track.call_ids().contains(STATE_CALL), "{STATE_CALL_USED}");
+    }
+
+    fn calling(id: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                id,
+                IMAGE_TOOL,
+                serde_json::json!({}),
+            )],
+            ..Default::default()
+        }
+    }
+
+    fn stored_subagent(id: &str) -> StoredSubagent {
+        StoredSubagent {
+            tool_use_id: id.into(),
+            name: TITLE.into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: None,
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        }
     }
 
     /// A reopened session draws each image under its call again, so the link

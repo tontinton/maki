@@ -1103,6 +1103,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 Arc::clone(&params.model_policy),
                 base_tx.clone(),
                 apart,
+                track.call_ids().clone(),
             )
         });
         let file_access = seed
@@ -1334,6 +1335,7 @@ pub fn spawn_attached(
         Arc::clone(&model_policy),
         EventSender::new(events.clone(), runs_from),
         Arc::clone(&spend.apart),
+        history.call_ids().clone(),
     );
     let (opts, mode) = chat;
     seed.set_chat_settings(opts, &mode);

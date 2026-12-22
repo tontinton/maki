@@ -14,6 +14,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::sleep;
 use tracing::warn;
 
+use super::call_ids::{CallIds, ReplyIds};
 use crate::cancel::CancelToken;
 use crate::{AgentError, AgentEvent, EventSender};
 
@@ -105,15 +106,16 @@ impl CutReply {
 }
 
 /// Returns what the attempt streamed, or `None` when the server sent nothing
-/// back at all. A call announces itself only where it `runs_tools`: a fork
-/// lists the session's tools only to share its prompt cache. The reply
-/// announces `message_id` before the first thing it streams.
+/// back at all, and `ids` with the calls it announced. Without `ids` a call
+/// announces nothing, since it never runs: a fork lists the session's tools
+/// only to share its prompt cache. The reply announces `message_id` before the
+/// first thing it streams.
 async fn forward_provider_events(
     mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
-    runs_tools: bool,
+    mut ids: Option<ReplyIds>,
     message_id: String,
-) -> Option<Streamed> {
+) -> (Option<Streamed>, Option<ReplyIds>) {
     let mut streamed: Option<Streamed> = None;
     while let Some(pe) = prx.recv().await {
         if streamed.is_none()
@@ -136,11 +138,13 @@ async fn forward_provider_events(
                 AgentEvent::ThinkingDelta { text }
             }
             ProviderEvent::ProgressUpdate { text } => AgentEvent::ProgressUpdate { text },
-            ProviderEvent::ToolUseStart { .. } if !runs_tools => continue,
-            ProviderEvent::ToolUseStart { id, name } => AgentEvent::ToolPending {
-                id,
-                name: canonical_tool_name(&name).to_owned(),
-            },
+            ProviderEvent::ToolUseStart { id, name } => {
+                let Some(ids) = &mut ids else { continue };
+                AgentEvent::ToolPending {
+                    id: ids.announce(id),
+                    name: canonical_tool_name(&name).to_owned(),
+                }
+            }
             ProviderEvent::PromptProgress {
                 processed,
                 total,
@@ -168,7 +172,7 @@ async fn forward_provider_events(
             break;
         }
     }
-    streamed
+    (streamed, ids)
 }
 
 /// Cancelling mid-stream carries what the user still sees on screen, so the
@@ -314,12 +318,13 @@ pub(crate) struct StreamRequest<'a> {
     pub output_budget: OutputBudget,
     pub session_id: Option<&'a SessionRef>,
     pub retry: RetryPolicy,
+    /// `None` when no call of the reply runs.
+    pub call_ids: Option<&'a CallIds>,
 }
 
 /// `gauge` is `None` for a request whose messages are not the session's, as
 /// compaction's stripped and collapsed rewrite and a fork are: neither its
-/// size nor the count it comes back with says anything about the session,
-/// and no tool call it streams runs.
+/// size nor the count it comes back with says anything about the session.
 pub(crate) async fn stream_with_retry(
     req: StreamRequest<'_>,
     mut gauge: Option<&mut ContextGauge>,
@@ -336,8 +341,8 @@ pub(crate) async fn stream_with_retry(
         output_budget,
         session_id,
         retry,
+        call_ids,
     } = req;
-    let runs_tools = gauge.is_some();
     let opts = opts.clamped(model);
     // The session's own size wins where it is larger, being a count a provider
     // made rather than a byte estimate.
@@ -360,6 +365,7 @@ pub(crate) async fn stream_with_retry(
         .map_err(|_| StreamError::Cancelled { cut: None })?;
     let messages = &*adapted;
     let mut retry = RetryState::new(retry, provider.keys().map_or(1, |keys| keys.key_count()));
+    let mut ids = call_ids.map(CallIds::reply);
     loop {
         // The turn budget is all that moves. What the model declares stays put:
         // the thinking a request may spend is read off the `max_tokens` this
@@ -374,7 +380,8 @@ pub(crate) async fn stream_with_retry(
         let forwarder = tokio::spawn({
             let event_tx = event_tx.clone();
             let message_id = message_id.clone();
-            async move { forward_provider_events(prx, &event_tx, runs_tools, message_id).await }
+            let ids = ids.take();
+            async move { forward_provider_events(prx, &event_tx, ids, message_id).await }
         });
         // `race` checks the token before it polls, so a run cancelled while a
         // retry slept on a server `Retry-After` never pays for the attempt it
@@ -384,10 +391,14 @@ pub(crate) async fn stream_with_retry(
             .await
             .unwrap_or(Err(AgentError::Cancelled));
         drop(ptx);
-        let streamed = forwarder.await.expect("provider event forwarder panicked");
+        let (streamed, returned) = forwarder.await.expect("provider event forwarder panicked");
+        ids = returned;
         match result {
             Ok(mut r) => {
                 canonicalize_tool_names(&mut r.message);
+                if let Some(ids) = ids {
+                    ids.settle(&mut r.message);
+                }
                 // A reply that streamed nothing is announced now, so its
                 // `Usage` and its commit still share the id.
                 if streamed.is_none() {
@@ -485,7 +496,10 @@ pub(crate) async fn stream_with_retry(
                 // `AgentEvent::Retry` is the view's only cue to drop what the
                 // failed attempt streamed (`stream_reset`). A path that looped
                 // in silence would leave that text for the next attempt to be
-                // appended to.
+                // appended to. The next attempt announces its calls again.
+                if let Some(ids) = &mut ids {
+                    ids.retract();
+                }
                 let delay_ms = delay.as_millis() as u64;
                 warn!(attempt, delay_ms, rotated, error = %e, "retryable, will retry");
                 event_tx.send(AgentEvent::Retry {
@@ -853,6 +867,7 @@ mod tests {
                 output_budget,
                 session_id: None,
                 retry,
+                call_ids: None,
             },
             gauge,
             &EventSender::new(tx, 0),
@@ -905,6 +920,7 @@ mod tests {
                 output_budget: OutputBudget::Planned(TURN_BUDGET),
                 session_id: None,
                 retry: RetryPolicy::default(),
+                call_ids: None,
             },
             None,
             &EventSender::new(tx, 0),

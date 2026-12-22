@@ -29,8 +29,8 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::user_shell::ShellEvent;
 use maki_agent::{
-    AgentEvent, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox, Transcript,
-    UiWaker,
+    AgentEvent, CallIds, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox,
+    Transcript, UiWaker,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, PermissionRule, UiConfig};
@@ -514,6 +514,7 @@ impl SpawnCtx {
             // `StorageWriter`, so the agent only gets the transcript and
             // the frame it was sent under.
             session: None,
+            call_ids: CallIds::stored(session),
         };
         let restored = !resumed.history.is_empty();
         let mut app = App::new(

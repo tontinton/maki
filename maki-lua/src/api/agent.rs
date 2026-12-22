@@ -1481,6 +1481,7 @@ async fn session(
             .filter(|_| mcp_enabled)
             .map(McpSession::fresh),
         history: History::new(Vec::new())
+            .with_call_ids(agent_ctx.call_ids.clone())
             .with_mirror(Arc::clone(cancellation.control.transcript()))
             .reporting_to(sub_event_tx.clone()),
         gauge: ContextGauge::default(),
@@ -2846,6 +2847,7 @@ mod tests {
     const INTERRUPT_OPEN: &str = "<parent-interrupt>";
     const HANG_TOOL: &str = "hang";
     const HANG_CALL_ID: &str = "toolu_hang";
+    const ONE_CALL_PER_ID: &str = "an id names one call of the session, its subagents included";
     const TOOL_CUT: &str = "cut short";
 
     /// Hands the texts of each request's closing user messages to the test,
@@ -4088,6 +4090,65 @@ mod tests {
                 assert_eq!(resolved, Err(stale_tier_err(ModelTier::Weak, spec, cause)));
             }
         }
+    }
+
+    enum OpenedBy {
+        ACall,
+        APlugin,
+    }
+
+    /// The provider brings an id the session already used, and all outputs of
+    /// a session are stored in one map.
+    #[test_case(OpenedBy::ACall ; "opened_by_a_call")]
+    #[test_case(OpenedBy::APlugin ; "opened_by_a_plugin_on_the_chat")]
+    #[tokio::test]
+    async fn a_subagent_never_takes_a_call_id_of_its_session(opened_by: OpenedBy) {
+        let lua = Lua::new();
+        let (_, _mailbox, seed) = live_chat();
+        let mut ctx = match opened_by {
+            OpenedBy::ACall => stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID)),
+            OpenedBy::APlugin => seed.tool_context(CancelToken::none()),
+        };
+        let used = match opened_by {
+            OpenedBy::ACall => ctx.call_ids.clone(),
+            OpenedBy::APlugin => seed.call_ids.clone(),
+        };
+        let _root = History::new(vec![Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(HANG_CALL_ID, HANG_TOOL, json!({}))],
+            ..Default::default()
+        }])
+        .with_call_ids(used);
+        let (requests_tx, requests) = channel();
+        ctx.provider = Arc::new(HangingToolProvider {
+            requests: requests_tx,
+        });
+        let sess = native_session(&lua, &ctx).await;
+        let answering = maki_agent::tools::local_tool(ToolAudience::all(), |_, _| {
+            Box::pin(async { Ok(TOOL_OUTPUT.into()) })
+        });
+        sess.borrow::<LuaSession>()
+            .unwrap()
+            .inner
+            .lock()
+            .await
+            .run
+            .local_tools = Arc::new(HashMap::from([(HANG_TOOL.to_owned(), answering)]));
+
+        let result = prompt_text(&lua, &sess).await;
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(result, (Some(CHILD_RESPONSE.to_owned()), None));
+        let last = requests.try_iter().last().unwrap();
+        let called: Vec<&str> = last
+            .iter()
+            .flat_map(Message::tool_uses)
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(called.len(), 1);
+        assert_ne!(called[0], HANG_CALL_ID, "{ONE_CALL_PER_ID}");
     }
 
     fn live_chat() -> (MakiId, SessionMailbox, Arc<AgentSeed>) {

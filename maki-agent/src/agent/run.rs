@@ -751,6 +751,7 @@ impl<'h> Agent<'h> {
                 output_budget: OutputBudget::Planned(self.config.max_turn_output),
                 session_id: self.session_id.as_ref(),
                 retry: self.timeouts.retry,
+                call_ids: Some(self.history.call_ids()),
             },
             Some(self.gauge),
             &self.event_tx,
@@ -1232,6 +1233,7 @@ impl<'h> Agent<'h> {
             local_tools: Arc::clone(&self.local_tools),
             live_sink: None,
             model_policy: Arc::clone(&self.model_policy),
+            call_ids: self.history.call_ids().clone(),
         }
     }
 
@@ -1538,9 +1540,11 @@ mod tests {
         ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, ThinkingSupport,
         TokenUsage, adapt_images_for_model,
     };
+    use maki_storage::StateDir;
     use maki_storage::frame::{FactsUpdate, PlanChange};
     use maki_storage::id::MakiId;
     use serde_json::Value;
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::UnboundedSender;
@@ -1565,14 +1569,14 @@ mod tests {
     use crate::mcp::tool_names;
     use crate::permissions::PermissionAnswer;
     use crate::prompt::{PromptId, Slot, SlotEntry};
-    use crate::session::StoredSession;
+    use crate::session::{Resumed, StoredSession, store_new};
     use crate::template::Vars;
     use crate::tools::RequestTools;
     use crate::tools::{
         DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError, Tool,
         ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
     };
-    use crate::{EarlierInput, Envelope, ToolOutput};
+    use crate::{CallIds, EarlierInput, Envelope, ToolOutput};
 
     const MOVING_TOOL: &str = "moving_probe";
     const MOVING_RECEIPT: &str = "Moved to the background. End your turn.";
@@ -1592,6 +1596,13 @@ mod tests {
         "TurnComplete, Done, and the compaction trigger must read one context gauge";
     const NOTICE_BODY: &str = "Background task find auth finished:\n\nok";
     const NOTICE_LINE: &str = "Background agent finished: find auth";
+    /// What a provider that numbers its calls from zero sends every turn.
+    const REPEATED_ID: &str = "call_0";
+    const OTHER_ID: &str = "call_1";
+    const FRESH_ID: &str = "call_0_1";
+    const ONE_ID_PER_CALL_MSG: &str = "rows, results and requests must name a call alike";
+    const STORED_AS_IT_WAS: &str = "stored messages must go out as they were sent before";
+    const OVERLOADED: u16 = 529;
 
     struct MockInterruptSource {
         commands: Mutex<VecDeque<ExtractedCommand>>,
@@ -5205,6 +5216,262 @@ mod tests {
         }
     }
 
+    /// Streams the start of each call before the reply is done, and breaks
+    /// off once before it answers request number `breaks_at`.
+    struct StreamingProvider {
+        inner: MockProvider,
+        breaks_at: Mutex<Option<usize>>,
+    }
+
+    impl Provider for StreamingProvider {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            system: &'a str,
+            tools: &'a Value,
+            ptx: &'a UnboundedSender<ProviderEvent>,
+            opts: RequestOptions,
+            session_id: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let reply = self.inner.responses.lock().unwrap()[0].message.clone();
+            for (id, name, _) in reply.tool_uses() {
+                ptx.send(ProviderEvent::ToolUseStart {
+                    id: id.into(),
+                    name: name.into(),
+                })
+                .unwrap();
+            }
+            let answered = self.inner.requests.lock().unwrap().len();
+            let breaks = self
+                .breaks_at
+                .lock()
+                .unwrap()
+                .take_if(|at| *at == answered)
+                .is_some();
+            if breaks {
+                return Box::pin(ready(Err(AgentError::api(OVERLOADED, "stub"))));
+            }
+            self.inner
+                .stream_message(model, messages, system, tools, ptx, opts, session_id)
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    /// `turns` holds the call ids of each turn. A final answer follows.
+    fn calling_provider(turns: &[&[&str]], breaks_at: Option<usize>) -> StreamingProvider {
+        let responses = turns
+            .iter()
+            .map(|ids| {
+                let calls = ids
+                    .iter()
+                    .map(|id| ContentBlock::tool_use(*id, MOVING_TOOL, json!({})));
+                assistant_response(calls.collect())
+            })
+            .chain([text_response(StopReason::EndTurn)])
+            .collect();
+        StreamingProvider {
+            inner: MockProvider::new(responses),
+            breaks_at: Mutex::new(breaks_at),
+        }
+    }
+
+    fn moving_registry() -> Arc<ToolRegistry> {
+        let registry = ToolRegistry::new();
+        registry
+            .register(
+                Arc::new(MovingTool),
+                ToolSource {
+                    plugin: MOVING_TOOL.into(),
+                },
+            )
+            .unwrap();
+        Arc::new(registry)
+    }
+
+    fn pending_ids(events: &[Envelope]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|envelope| match &envelope.event {
+                AgentEvent::ToolPending { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn call_ids(messages: &[Message]) -> Vec<&str> {
+        messages
+            .iter()
+            .flat_map(Message::tool_uses)
+            .map(|(id, ..)| id)
+            .collect()
+    }
+
+    fn result_ids(messages: &[Message]) -> Vec<&str> {
+        messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every call here moves to the background, so the first one still runs
+    /// when its id comes back.
+    #[test_case(&[&[REPEATED_ID], &[OTHER_ID]], None, &[REPEATED_ID, OTHER_ID], &[REPEATED_ID, OTHER_ID] ; "unique_ids_stay")]
+    #[test_case(&[&[REPEATED_ID], &[REPEATED_ID]], None, &[REPEATED_ID, FRESH_ID], &[REPEATED_ID, FRESH_ID] ; "repeated_on_the_next_turn")]
+    #[test_case(&[&[REPEATED_ID, REPEATED_ID]], None, &[REPEATED_ID, FRESH_ID], &[REPEATED_ID, FRESH_ID] ; "twice_in_one_reply")]
+    #[test_case(&[&[REPEATED_ID]], Some(0), &[REPEATED_ID, REPEATED_ID], &[REPEATED_ID] ; "a_retry_keeps_a_unique_id")]
+    #[test_case(&[&[REPEATED_ID], &[REPEATED_ID]], Some(1), &[REPEATED_ID, FRESH_ID, FRESH_ID], &[REPEATED_ID, FRESH_ID] ; "a_retry_announces_the_same_new_id")]
+    #[tokio::test]
+    async fn an_id_names_one_call(
+        turns: &[&[&str]],
+        breaks_at: Option<usize>,
+        announced: &[&str],
+        called: &[&str],
+    ) {
+        let provider = calling_provider(turns, breaks_at);
+        let requests = Arc::clone(&provider.inner.requests);
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        agent.registry = moving_registry();
+        agent.timeouts.retry.base_delay = Duration::ZERO;
+
+        agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        let events = drain_events(&mut event_rx);
+        assert_eq!(pending_ids(&events), announced, "{ONE_ID_PER_CALL_MSG}");
+        let mut moved: Vec<&str> = events
+            .iter()
+            .filter_map(|envelope| match &envelope.event {
+                AgentEvent::ToolDone(done) if done.backgrounded => Some(done.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        moved.sort_unstable();
+        assert_eq!(moved, called, "{ONE_ID_PER_CALL_MSG}");
+        assert_eq!(call_ids(history.as_slice()), called);
+        assert_eq!(result_ids(history.as_slice()), called);
+        let requests = requests.lock().unwrap();
+        for pair in requests.windows(2) {
+            assert_append_only(&pair[0], &pair[1]);
+        }
+        let sent: Vec<Message> = requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| serde_json::from_value(m.clone()).unwrap())
+            .collect();
+        assert_eq!(call_ids(&sent), called, "{ONE_ID_PER_CALL_MSG}");
+    }
+
+    /// The compaction takes the call out of the history, not out of the
+    /// background.
+    #[tokio::test]
+    async fn an_id_a_compaction_removed_is_not_used_again() {
+        let provider = calling_provider(&[&[REPEATED_ID]], None);
+        provider.inner.responses.lock().unwrap().extend([
+            text_response(StopReason::EndTurn),
+            assistant_response(vec![ContentBlock::tool_use(
+                REPEATED_ID,
+                MOVING_TOOL,
+                json!({}),
+            )]),
+            text_response(StopReason::EndTurn),
+        ]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(provider, &mut history);
+        agent.registry = moving_registry();
+
+        agent.run(default_input()).await.unwrap();
+        agent.compact_now(CompactTrigger::Overflow).await.unwrap();
+        assert!(call_ids(agent.history.as_slice()).is_empty());
+        agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        assert_eq!(call_ids(history.as_slice()), [FRESH_ID]);
+    }
+
+    /// Runs one prompt whose model calls [`REPEATED_ID`], and hands back the
+    /// ids a subagent opened under a call of that run gets.
+    async fn run_repeated_call(history: &mut History) -> CallIds {
+        let provider = calling_provider(&[&[REPEATED_ID]], None);
+        let (mut agent, _event_rx) = make_agent(provider, history);
+        agent.registry = moving_registry();
+        agent.run(default_input()).await.unwrap();
+        agent.tool_context(Arc::default()).call_ids
+    }
+
+    #[tokio::test]
+    async fn a_session_and_its_subagents_share_their_call_ids() {
+        let mut root = History::new(Vec::new());
+        let ids = run_repeated_call(&mut root).await;
+        let mut child = History::new(Vec::new()).with_call_ids(ids);
+        let ids = run_repeated_call(&mut child).await;
+        let mut nested = History::new(Vec::new()).with_call_ids(ids);
+        run_repeated_call(&mut nested).await;
+        run_repeated_call(&mut root).await;
+
+        assert_eq!(call_ids(child.as_slice()), [FRESH_ID]);
+        assert_eq!(call_ids(nested.as_slice()), ["call_0_2"]);
+        assert_eq!(call_ids(root.as_slice()), [REPEATED_ID, "call_0_3"]);
+    }
+
+    /// An older build stored the id of the provider as it came.
+    #[tokio::test]
+    async fn a_session_stored_with_an_id_twice_runs_on() {
+        let turn = || {
+            let call = ContentBlock::tool_use(REPEATED_ID, MOVING_TOOL, json!({}));
+            let result = Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    REPEATED_ID,
+                    MOVING_RECEIPT,
+                    false,
+                )],
+                ..Default::default()
+            };
+            [assistant_response(vec![call]).message, result]
+        };
+        let mut messages = vec![Message::user(QUEUED_MESSAGES[0].into())];
+        messages.extend(turn().into_iter().chain(turn()));
+        messages.push(text_response(StopReason::EndTurn).message);
+        let stored: Vec<Value> = messages
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap())
+            .collect();
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = StoredSession::new(&default_model().spec(), HERE_CWD);
+        session.replace_messages(messages);
+        let id = store_new(session, &dir).unwrap();
+
+        let loaded = StoredSession::load(id, &dir).unwrap();
+        let resumed = Resumed::stored(SessionRef::from(id), loaded);
+        let mut history = History::restored(resumed.history).with_call_ids(resumed.call_ids);
+        let provider = calling_provider(&[&[REPEATED_ID]], None);
+        let requests = Arc::clone(&provider.inner.requests);
+        let (mut agent, _event_rx) = make_agent(provider, &mut history);
+        agent.registry = moving_registry();
+        agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        for request in requests.lock().unwrap().iter() {
+            assert!(request.messages.starts_with(&stored), "{STORED_AS_IT_WAS}");
+        }
+        assert_eq!(
+            call_ids(history.as_slice()),
+            [REPEATED_ID, REPEATED_ID, FRESH_ID]
+        );
+    }
+
     /// The receipt tells the model to end its turn, so a reply with only
     /// thinking after it is the answer asked for, not a stall to nudge.
     #[test_case(MOVING_TOOL, 0 ; "no_nudge_after_a_moved_call")]
@@ -5218,16 +5485,7 @@ mod tests {
         ];
         let mut history = History::new(Vec::new());
         let (mut agent, mut event_rx) = make_agent(MockProvider::new(responses), &mut history);
-        let registry = ToolRegistry::new();
-        registry
-            .register(
-                Arc::new(MovingTool),
-                ToolSource {
-                    plugin: MOVING_TOOL.into(),
-                },
-            )
-            .unwrap();
-        agent.registry = Arc::new(registry);
+        agent.registry = moving_registry();
         let _ = agent.run(default_input()).await;
         drop(agent);
 

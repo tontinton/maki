@@ -9,7 +9,7 @@ use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::agent::default_instruction_files;
+use crate::agent::{CallIds, default_instruction_files};
 use crate::cancel::{CancelHandle, CancelToken};
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
@@ -346,6 +346,8 @@ pub struct AgentSeed {
     ///
     /// [`SessionSpend::apart`]: crate::SessionSpend::apart
     pub apart: Arc<RunLedger>,
+    /// The session's, which those sessions share.
+    pub call_ids: CallIds,
     /// The chat's thinking and whether it plans, as the user has them right
     /// now. The UI keeps them fresh even before the first message, so
     /// background work never thinks harder than the user asked. We keep a bool
@@ -817,6 +819,7 @@ impl AgentSeed {
         model_policy: Arc<ModelPolicy>,
         events: EventSender,
         apart: Arc<RunLedger>,
+        call_ids: CallIds,
     ) -> Self {
         Self {
             session_id,
@@ -830,6 +833,7 @@ impl AgentSeed {
             model_policy,
             events,
             apart,
+            call_ids,
             chat_settings: Mutex::default(),
             instruction_files: ArcSwap::from_pointee(default_instruction_files()),
         }
@@ -888,6 +892,7 @@ impl AgentSeed {
             model_policy: Arc::clone(&self.model_policy),
             instruction_files: self.instruction_files.load_full(),
             ledger: Arc::clone(&self.apart),
+            call_ids: self.call_ids.clone(),
             ..interpreter_ctx(
                 &AgentMode::Build,
                 &EventSender::new(sink, UNATTENDED_RUN_ID),

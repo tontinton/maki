@@ -1,3 +1,4 @@
+mod call_ids;
 mod compaction;
 mod display_order;
 mod frame;
@@ -9,6 +10,7 @@ mod streaming;
 pub mod tool_dispatch;
 mod transcript;
 
+pub use call_ids::CallIds;
 pub use compaction::{CompactReason, CompactTrigger, compact};
 pub use display_order::{DisplayItem, display_order, observation_detail, observation_line};
 pub use frame::{HostPrompt, RunContext, RunContextBuilder, plan_mode_update};

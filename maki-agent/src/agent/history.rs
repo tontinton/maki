@@ -15,6 +15,7 @@ use serde_json::Value;
 use strum::Display;
 use tracing::warn;
 
+use super::call_ids::CallIds;
 use super::frame::{LiveFrame, NewFrame};
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::session::SessionHeader;
@@ -198,17 +199,35 @@ pub struct History {
     /// runs, like the results that close a dropped run's calls, still reaches
     /// the host, and the channel outlives no session. A run never sets it.
     reports: Option<EventSender>,
+    /// Next to the messages, since it has to live as long as the conversation
+    /// and not one run. See [`Self::with_call_ids`].
+    call_ids: CallIds,
 }
 
 impl History {
     pub fn new(messages: Vec<Message>) -> Self {
+        let call_ids = CallIds::default();
+        call_ids.claim(&messages);
         Self {
             snapshot: HistorySnapshot::new(messages),
             mirror: None,
             live: None,
             sent: None,
             reports: None,
+            call_ids,
         }
+    }
+
+    /// Counts the calls of this history in `used` too, for a subagent the ids
+    /// of its session, for a resumed session the ones its stored state uses.
+    pub fn with_call_ids(mut self, used: CallIds) -> Self {
+        used.claim(self.as_slice());
+        self.call_ids = used;
+        self
+    }
+
+    pub(crate) fn call_ids(&self) -> &CallIds {
+        &self.call_ids
     }
 
     /// Every later change goes to `events` as [`AgentEvent::HistoryAppended`]
@@ -548,14 +567,16 @@ impl History {
     }
 
     /// Every change goes through here, so the mirror never misses one. The
-    /// messages from `changed_from` on get an id if a host hears of them.
+    /// messages from `changed_from` on get an id if a host hears of them, and
+    /// their call ids count as used.
     fn change(&mut self, changed_from: usize, f: impl FnOnce(&mut Vec<Message>)) {
         let messages = Arc::make_mut(&mut self.snapshot.messages);
         f(messages);
-        if self.reports.is_some()
-            && let Some(changed) = messages.get_mut(changed_from..)
-        {
-            name_unnamed(changed);
+        if let Some(changed) = messages.get_mut(changed_from..) {
+            if self.reports.is_some() {
+                name_unnamed(changed);
+            }
+            self.call_ids.claim(changed);
         }
         self.publish();
     }
@@ -879,6 +900,24 @@ mod tests {
         };
         assert_eq!(keep_through.as_deref(), Some(FIRST));
         assert_eq!(context_size, gauge.size());
+    }
+
+    /// The call can still run in the background, or have a row on screen.
+    #[test_case(|_: &mut History| () ; "loaded")]
+    #[test_case(|history: &mut History| history.truncate(0) ; "truncated")]
+    #[test_case(|history: &mut History| history.replace(Vec::new()) ; "replaced")]
+    #[test_case(|history: &mut History| assert!(history.rewind(None, &mut ContextGauge::default())) ; "rewound")]
+    fn a_call_id_stays_used(change: fn(&mut History)) {
+        let mut history = History::restored(vec![make_tool_use_msg(&[FIRST])]);
+        history.push(make_tool_use_msg(&[SECOND]));
+
+        change(&mut history);
+
+        let mut reply = history.call_ids().reply();
+        for used in [FIRST, SECOND] {
+            assert_ne!(reply.announce(used.into()), used);
+        }
+        assert_eq!(reply.announce(GO.into()), GO);
     }
 
     fn make_mirror() -> SharedMessages {
