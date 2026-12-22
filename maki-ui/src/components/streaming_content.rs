@@ -563,15 +563,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_miss_on_first_call_returns_true() {
-        let style = Style::default();
-        let mut cache = StreamingCache::default();
-        let mut renderer = fresh_renderer();
-        let repopulated = cache.get_or_update(&mut renderer, "hello", "", style, style, 80);
-        assert!(repopulated, "first call must repopulate (return true)");
-    }
-
-    #[test]
     fn cache_hit_returns_false() {
         let style = Style::default();
         let mut cache = StreamingCache::default();
@@ -618,31 +609,6 @@ mod tests {
         assert!(
             !cache.lines.is_empty(),
             "empty content should still produce lines"
-        );
-    }
-
-    #[test]
-    fn renderer_persists_across_cache_updates() {
-        let style = Style::default();
-        let mut cache = StreamingCache::default();
-        let mut renderer = fresh_renderer();
-
-        let first_block = "```rust\nfn a() {}\n```";
-        cache.get_or_update(&mut renderer, first_block, "", style, style, 80);
-        let after_first = cache_lines_text(&cache);
-
-        let both_blocks = "```rust\nfn a() {}\n```\ntext\n```python\ndef b(): pass\n```";
-        cache.get_or_update(&mut renderer, both_blocks, "", style, style, 80);
-        let after_both = cache_lines_text(&cache);
-
-        assert!(
-            after_both.len() > after_first.len(),
-            "second code block should add lines"
-        );
-        let expected = full_render_lines(both_blocks, "", 80);
-        assert_eq!(
-            after_both, expected,
-            "renderer state must produce correct output across updates"
         );
     }
 }

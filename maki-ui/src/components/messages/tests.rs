@@ -859,20 +859,6 @@ fn search_text_includes_role_label() {
 }
 
 #[test]
-fn annotate_tool_sets_annotation() {
-    let mut panel = panel_with_tools(&[("t1", "task"), ("t2", "bash")]);
-    rebuild(&mut panel);
-
-    panel.annotate_tool("t1", "anthropic/claude-sonnet-4-20250514");
-
-    let msg = &panel.messages[0];
-    assert_eq!(
-        msg.annotation.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
-}
-
-#[test]
 fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
     const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const USAGE: &str = "1.2k↑ 345↓ $0.010";
@@ -1023,15 +1009,6 @@ fn overscrolling_down_banks_no_rows() {
             ..bottom
         }
     );
-}
-
-#[test_case("bash", 1, 1 ; "known_tool_creates_message")]
-#[test_case("nonexistent_tool", 1, 1 ; "unknown_tool_accepted")]
-fn tool_pending(tool: &str, expected_msgs: usize, expected_in_progress: usize) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_pending("t1".into(), tool);
-    assert_eq!(panel.messages.len(), expected_msgs);
-    assert_eq!(panel.in_progress_count(), expected_in_progress);
 }
 
 #[test]

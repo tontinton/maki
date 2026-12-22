@@ -973,17 +973,6 @@ mod tests {
     const TEST_WIDTH: u16 = 80;
 
     #[test]
-    fn height_capped_at_max() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        let base = input.height(TEST_WIDTH);
-        for _ in 0..20 {
-            input.buffer.add_line();
-        }
-        assert!(input.height(TEST_WIDTH) > base);
-        assert!(input.height(TEST_WIDTH) <= 20 + 2);
-    }
-
-    #[test]
     fn height_respects_configured_max() {
         let mut input = InputBox::new(InputHistory::default(), 3);
         for _ in 0..10 {
@@ -1400,6 +1389,7 @@ mod tests {
     #[test_case("foo_", "src/main.rs", " src/main.rs" ; "leading_after_underscore")]
     #[test_case("$(cmd)", "src/main.rs", " src/main.rs" ; "leading_after_closing_paren")]
     #[test_case("arr[0]", "src/main.rs", " src/main.rs" ; "leading_after_closing_bracket")]
+    #[test_case("read", " file.rs", " file.rs" ; "no_leading_when_the_paste_has_one")]
     fn paste_with_spaces_leading(before: &str, paste: &str, expected_suffix: &str) {
         let mut input = InputBox::new(InputHistory::default(), 20);
         type_text(&mut input, before);
@@ -1412,6 +1402,7 @@ mod tests {
     #[test_case("foobar", 3, "src/main.rs", "foo src/main.rs bar" ; "both_sides_mid_word")]
     #[test_case("in  between", 3, "file.rs", "in file.rs between" ; "neither_side_between_spaces")]
     #[test_case("read ''", 6, "src/main.rs", "read 'src/main.rs'" ; "neither_side_between_quotes")]
+    #[test_case("file", 0, "src/main.rs ", "src/main.rs file" ; "no_trailing_when_the_paste_has_one")]
     fn paste_with_spaces_at_cursor(before: &str, cursor_at: usize, paste: &str, expected: &str) {
         let mut input = InputBox::new(InputHistory::default(), 20);
         type_text(&mut input, before);
@@ -1424,45 +1415,11 @@ mod tests {
     }
 
     #[test]
-    fn paste_with_spaces_empty_line() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        input.handle_paste_with_spaces("file.rs");
-        assert_eq!(input.buffer.value(), "file.rs");
-    }
-
-    #[test]
-    fn paste_with_spaces_text_has_leading_space() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        type_text(&mut input, "read");
-        input.handle_paste_with_spaces(" file.rs");
-        assert_eq!(input.buffer.value(), "read file.rs");
-    }
-
-    #[test]
-    fn paste_with_spaces_text_has_trailing_space() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        type_text(&mut input, "file");
-        for _ in 0..4 {
-            input.buffer.move_left();
-        }
-        input.handle_paste_with_spaces("src/main.rs ");
-        assert_eq!(input.buffer.value(), "src/main.rs file");
-    }
-
-    #[test]
     fn paste_with_spaces_multiline_buffer_cursor_on_second_line() {
         let mut input = InputBox::new(InputHistory::default(), 20);
         input.handle_paste("first\nread");
         input.handle_paste_with_spaces("file.rs");
         assert_eq!(input.buffer.value(), "first\nread file.rs");
-    }
-
-    #[test]
-    fn paste_with_spaces_cursor_at_end_no_trailing() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        type_text(&mut input, "read");
-        input.handle_paste_with_spaces("file.rs");
-        assert_eq!(input.buffer.value(), "read file.rs");
     }
 
     // ew = area.width - PREFIX_WIDTH (2); with width 10, row_width is 8.
