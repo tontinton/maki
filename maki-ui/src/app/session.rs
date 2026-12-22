@@ -330,14 +330,7 @@ impl App {
         self.set_active_chat(MAIN_CHAT);
         self.chats
             .retain(|chat| chat.task_id().is_some() && keep(chat));
-        let mut main = Chat::new(
-            self.state.session.id,
-            None,
-            "Main".into(),
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        main.set_restore_channel(self.restore_event_tx.clone());
+        let main = self.new_chat(None, "Main".into());
         self.chats.insert(MAIN_CHAT, main);
         self.active_chat = MAIN_CHAT;
         self.chat_index.clear();
@@ -410,14 +403,7 @@ impl App {
                 self.chat_index
                     .insert(sa.tool_use_id.clone(), self.chats.len());
             }
-            let mut chat = Chat::new(
-                self.state.session.id,
-                Some(&sa.tool_use_id),
-                sa.name,
-                self.ui_config.clone(),
-                self.lua_event_handle.clone(),
-            );
-            chat.set_restore_channel(self.restore_event_tx.clone());
+            let mut chat = self.new_chat(Some(&sa.tool_use_id), sa.name);
             chat.plugin = sa.plugin;
             chat.parent = sa
                 .parent_call

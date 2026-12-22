@@ -2791,33 +2791,37 @@ impl App {
         ])
     }
 
+    /// A chat of this session that can ask Lua to restore its tool bodies.
+    fn new_chat(&self, id: Option<&str>, name: String) -> Chat {
+        let mut chat = Chat::new(
+            self.state.session.id,
+            id,
+            name,
+            self.ui_config.clone(),
+            self.lua_event_handle.clone(),
+        );
+        chat.set_restore_channel(self.restore_event_tx.clone());
+        chat
+    }
+
+    /// Marks the subagent chats of the turn that are still running as ended.
     fn finish_subagents(&mut self, outcome: TaskOutcome, text: &str) {
-        self.retain_resolved_subagents(outcome, text);
-        self.chat_index.clear();
+        for (_, idx) in self.chat_index.drain() {
+            if !self.chats[idx].is_finished() {
+                self.chats[idx].mark_finished(outcome, text);
+            }
+        }
+        self.forget_untasked_parts();
     }
 
     /// Terminalizes every tool left in progress when a turn ends, sparing
     /// shell commands that outlive the agent.
     fn terminalize_turn(&mut self, message: &str) {
-        self.retain_resolved_subagents(TaskOutcome::Error, ERROR_TEXT);
+        self.finish_subagents(TaskOutcome::Error, ERROR_TEXT);
         self.chats[MAIN_CHAT].fail_in_progress_except(message.into(), self.shell.active_ids());
         for chat in self.chats.iter_mut().skip(1).filter(|c| c.plugin.is_none()) {
             chat.fail_in_progress_with_message(message.into());
         }
-    }
-
-    /// Marks unfinished subagent chats as ended and drops them from
-    /// `chat_index`.
-    fn retain_resolved_subagents(&mut self, outcome: TaskOutcome, text: &str) {
-        self.chat_index.retain(|_, &mut sub_idx| {
-            if self.chats[sub_idx].is_finished() {
-                true
-            } else {
-                self.chats[sub_idx].mark_finished(outcome, text);
-                false
-            }
-        });
-        self.forget_untasked_parts();
     }
 
     /// A paste walks the steps of [`Self::handle_key`] as the `<Paste>` key.
