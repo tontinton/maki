@@ -116,6 +116,7 @@ end
 maki.api.register_tool({
   name = "view_image",
   kind = "read",
+  parallel = true,
   description = DESCRIPTION,
   -- No interpreter audience: the code_execution bridge flattens tool output
   -- to text, so the pixels could never reach the model from there.
