@@ -300,12 +300,12 @@ fn a_flush_leaves_one_copy_of_the_text() {
 fn thinking_delta_separate_from_text() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.thinking_delta("reasoning");
-    assert_eq!(panel.streaming_thinking, "reasoning");
+    assert_eq!(panel.streaming_thinking.buffer(), "reasoning");
     assert!(panel.streaming_text.is_empty());
 
     panel.text_delta("output");
     assert!(panel.streaming_thinking.is_empty());
-    assert_eq!(panel.streaming_text, "output");
+    assert_eq!(panel.streaming_text.buffer(), "output");
     assert_eq!(panel.messages[0].role, DisplayRole::Thinking);
     assert_eq!(panel.messages[0].text, "reasoning");
 }
