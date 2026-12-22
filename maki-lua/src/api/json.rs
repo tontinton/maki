@@ -111,10 +111,7 @@ fn encode(lua: &Lua, value: Value) -> LuaResult<Pair<String>> {
 /// print(u.y) -- nil
 #[lua_fn]
 fn decode(lua: &Lua, str: LuaString, opts: Option<Table>) -> LuaResult<Pair<Value>> {
-    let luanil = match opts {
-        Some(opts) => opts.opt::<Table>("luanil")?,
-        None => None,
-    };
+    let luanil: Option<Table> = opts.as_ref().opt("luanil")?;
     let luanil = luanil.map_or(Luanil::NONE, |luanil| Luanil {
         object: luanil.opt_bool("object").unwrap_or(false),
         array: luanil.opt_bool("array").unwrap_or(false),

@@ -399,10 +399,7 @@ async fn read(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
-    let session = match opts {
-        Some(opts) => opts.opt("session")?,
-        None => None,
-    };
+    let session = opts.as_ref().opt("session")?;
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Plan {
         req: PlanRequest::Read { session },
         reply_tx,

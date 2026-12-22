@@ -247,10 +247,7 @@ async fn messages(
     id: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
-    let last = opts
-        .map(|opts| opts.opt::<usize>(LAST_KEY))
-        .transpose()?
-        .flatten();
+    let last: Option<usize> = opts.as_ref().opt(LAST_KEY)?;
     let asker = try_pair!(asker(&ctx, "maki.task.messages"));
     drop(ctx);
     let control = try_pair!(BackgroundTasks::of(&lua).subagent(asker, &id));
