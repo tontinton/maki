@@ -225,12 +225,12 @@ impl BtwModal {
 
     #[cfg(test)]
     pub fn answer_eq(&self, expected: &str) -> bool {
-        self.answer == expected
+        self.answer.buffer() == expected
     }
 
     #[cfg(test)]
     pub fn thinking_eq(&self, expected: &str) -> bool {
-        self.thinking == expected
+        self.thinking.buffer() == expected
     }
 }
 

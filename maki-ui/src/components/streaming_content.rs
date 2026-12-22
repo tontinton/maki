@@ -115,11 +115,7 @@ impl StreamingContent {
     }
 
     pub fn clear(&mut self) {
-        self.typewriter.clear();
-        self.cache.invalidate();
-        self.tail = None;
-        self.live_tail = LiveTail::default();
-        self.renderer = Renderer::streaming();
+        self.take_all();
     }
 
     pub fn take_all(&mut self) -> String {
@@ -195,23 +191,13 @@ impl StreamingContent {
     }
 
     #[cfg(test)]
+    pub fn buffer(&self) -> &str {
+        self.typewriter.buffer()
+    }
+
+    #[cfg(test)]
     pub fn set_buffer(&mut self, text: &str) {
         self.typewriter.set_buffer(text);
-    }
-}
-
-impl PartialEq<&str> for StreamingContent {
-    fn eq(&self, other: &&str) -> bool {
-        self.typewriter == *other
-    }
-}
-
-impl std::fmt::Debug for StreamingContent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StreamingContent")
-            .field("typewriter", &self.typewriter)
-            .field("prefix", &self.prefix)
-            .finish()
     }
 }
 
