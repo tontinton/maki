@@ -275,9 +275,10 @@ Mutable host state kept beside the log drifts from what clients see.
   state instead.
 - No event restates what others imply. Running or idle follows from `RunStarted` and
   `RunEnded`, waiting on a person from `Ask` and `AskResolved`, the stop reason from
-  `RunOutcome`. There is no `State` event. Nor does an event restate its envelope: the
-  subagent an ask is from is the `Sequenced::origin` it came in, which the fold keeps
-  as `PendingAsk::origin`, and who answered is `Sequenced::by`.
+  `RunOutcome`. There is no `State` event. `Background` is the one exception
+  (decision 30). Nor does an event restate its envelope: the subagent an ask is from is
+  the `Sequenced::origin` it came in, which the fold keeps as `PendingAsk::origin`, and
+  who answered is `Sequenced::by`.
 - `Usage` carries the turn's spend, its provider stop reason, and the cumulative
   `SessionTotals` of the session its origin names. The root's totals include every
   descendant's, summed by the host, and start from what a stored session spent. A fold
@@ -298,7 +299,9 @@ Mutable host state kept beside the log drifts from what clients see.
   outcome and bill. A nested session's ends stay with the subagent above it, whose stamp
   its events carry. A subagent ends as a session on its own stamped `StreamClosed`, the
   last event it sends, never by polling its control, so its end never overtakes its last
-  commit. A frontend never takes a stamped end for the root's.
+  commit. A frontend never takes a stamped end for the root's. One still open when the
+  root's stream closes was stopped with it, so the host ends it as cancelled, its open run
+  first, ahead of `SessionEnded`.
 - Every session of the tree, root or child, runs between a `RunStarted` and its one
   `RunEnded`. A root run starts when the host dispatches its items, so a run that fails
   to start still ends. An error with no run to carry it ends the session as
@@ -834,8 +837,13 @@ that already came.
   settles. So the same cancel stops background work, and `Command::TaskStop` stays for
   what a plugin owns.
 - Subagents are stopped through the session's subagent cancel map, keyed by the call
-  that opened them, as the TUI does. The run's end clears that map, so the subagents of
-  a call moved to the background are stopped through the call.
+  that opened them, as the TUI does. The run's end clears that map, so the subagent a
+  moved call shares its id with is stopped through the call.
+- That leaves two kinds the map misses: a session a plugin opened by chat session id, and
+  one nested in a moved call whose run ended. The host stops them through their own
+  control, as it reaches their inbox, and says the user did it. The call a nested one runs
+  under goes on. A plugin that keeps an idle session open closes it in its own time, so
+  its end can come after the ack, and a second cancel until then gets `NotRunning`.
 - Only root calls are named: ids repeat across sessions of the tree, so a child's call
   is reached by cancelling the child.
 - The host decides "not running" from what it can stop now, not from the fold alone, so
@@ -1256,3 +1264,71 @@ would have lost its colors, its time, the files its call loaded and the tabs of 
 - On v2, `title` stays the plain `summary`. A maki client reads the header, the times and
   the plugin in the event its update's `_meta` already carries, and gets each `PartBody` as
   `_sh.maki/part_body`. Any other client gets neither, since v2 has no parts of a call.
+
+## 30. Background work ends on the log
+
+**Decision.** The end of a moved call is a `ToolCall` upsert on the log of every host, UI
+or not, exactly one per move. Sessions that plugins run in the background report there as
+any subagent does. The host publishes `Background` whenever the root's moved calls change.
+
+This extends decisions 11, 21, 25 and 29.
+
+**Why.** The end used to reach only the in-process TUI. On the log such a call ran forever,
+and without a UI the model's notice was the one trace of it, or nothing was when a
+`task_stop` took the output.
+
+**Consequences.**
+- **Status.** The upsert sets `ended_at`, clears `backgrounded` and carries the final output.
+  A call that finished is `Done`, one that failed `Error`, and one that anybody stopped
+  `Cancelled`, though a killed process mostly exits with an error. A lost call, whose work
+  died with its plugin host, is `Error`, and the observation its next run commits says
+  `TaskEnd::Lost`. A call that left no result keeps its receipt as its output.
+- **One end.** Whatever takes the call's entry out of the plugins' registry tells the host
+  and settles the receipt. Only one taker finds the entry, so a cancel, a waiter or a dying
+  plugin host never adds a second end. The projection ends only a call that is in the
+  background.
+- **Order.** The work races its receipt, so its end can come first. The projection holds it
+  until the receipt and tells both in order. A receipt an output layer denied never moved
+  the call for anyone, and the held end goes with it.
+- **Before the notice.** The host hears of the end before the receipt settles, since a
+  keep-alive session may end right after, and its log takes nothing more.
+- **Session end.** Ending a session stops its background work, whose own word would come too
+  late. So once the agent's stream closed, and ahead of `SessionEnded`, the host ends each
+  subagent still open, then each call still in the background, as `Cancelled`. The calls
+  come last, since a subagent may run under one. A subagent that closes ends the calls it
+  moved the same way.
+- **A host's cancel** (decision 25) of a moved call reads as the user's stop: the call ends
+  `Cancelled`, and its result waits for the next run rather than waking one.
+- **`Background`** lists the moved calls of the root, in the order they moved, each
+  `Running` since its `moved_at`. A child's moved calls stay in the child's thread, since
+  ids repeat across the tree.
+- **It restates the calls**, the one exception to "no event restates what others imply"
+  (decision 11). v2 tells an idle session's background work as one whole list, and a
+  client that keeps no calls still shows what runs. It cannot drift from the calls, since
+  the host derives it from the fold right after the upsert that changed it. A maki client
+  has the calls and draws from those.
+- **A plugin's own sessions**, opened by chat session id, have no call to name, so the list
+  leaves them out. `SessionView::is_plugin_session` tells them from the other subagents,
+  and is the one place that does: `plugin` is set on a call's subagent too. It asks only of
+  a running session, whose call would still be in the fold however many settled ones are
+  let go. A reader that needs the answer after the session ended keeps it.
+- **In the prefix** `Background` follows the root's calls, unlike the other full-replace
+  state, so it never names a call the client was not told of, which v2 asks for.
+- **Memory.** The projection forgets a call once it ended, except the 16 newest with parts
+  (decision 29).
+- **Sessions plugins open by chat session id** are announced as they open, before any
+  prompt. No run's bill holds what they spend, nor does the budget cap. They bill a ledger
+  of their own, `SessionSpend::apart`, which the totals of `SessionEnded` and the stored
+  usage both add once, as the root's `Usage` totals already have it. So a resume starts
+  from what the close said. A TUI tab bills and stores these turns itself.
+- **Nested sessions.** A nested session whose call moved reports through the session it was
+  opened in, under that one's stamp, with a UI attached or not.
+- **ACP v1** ends a moved call twice: `completed` with the receipt, then an update with the
+  result, maybe after the turn. v1 allows an update at any time, and a client replaces the
+  fields it names.
+- **`-p` and the SDK** show no moved call's end, as before, and leave out the sessions
+  plugins open by chat session id, since Claude Code names every subagent by its tool call.
+- Until the TUI renders from the log (WP15 commit 5) it draws the same work from
+  `UiAction`s. What it draws so reaches the host inside `AgentEvent::HostOnly`, which the
+  tab and every relay on the way pass on unseen. The tab still answers the permission asks
+  of such work itself, so the host is not told of them.

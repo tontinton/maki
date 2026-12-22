@@ -16,17 +16,18 @@ use maki_agent::agent::live_snapshot;
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, CompactTrigger, Delivery, Envelope, InputId, InputSource,
-    McpCommand, RunLedger, RunTotals, SessionControl, SessionDefaults, SessionEndReason,
-    SubagentInfo,
+    AgentEvent, AgentInput, AgentMode, CompactTrigger, Cutter, Delivery, EndReason as ControlEnd,
+    Envelope, InputId, InputSource, McpCommand, RunTotals, SessionControl, SessionDefaults,
+    SessionEndReason, SessionSpend, SubagentInfo,
 };
 use maki_protocol::{
-    ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, BtwId, BtwUpdate, CancelTarget,
-    ClientKind, Command, CommandAck, CommandInfo, CommandKey, CommittedMessage, ConfigChange,
-    Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk,
-    ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint,
-    RunCause, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals, SteerKind,
-    Subscriber, Subscription, SubscriptionId, ToolCallId, ToolInfo, feature,
+    ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, BackgroundTask, BtwId, BtwUpdate,
+    CancelTarget, ClientKind, Command, CommandAck, CommandInfo, CommandKey, CommittedMessage,
+    ConfigChange, Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin,
+    PermissionAsk, ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode,
+    ResumePoint, RunCause, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals,
+    SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo,
+    ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, RequestOptions, Role};
@@ -203,7 +204,7 @@ pub(super) struct Driver {
     events_ended: bool,
     /// The runtime's, so a run that wakes while it finishes still cancels.
     canceller: Canceller,
-    spend: Arc<RunLedger>,
+    spend: SessionSpend,
     settled: SessionTotals,
     pricing: Option<Pricing>,
     defaults: SessionDefaults,
@@ -406,7 +407,7 @@ impl Driver {
             canceller: runtime.canceller(),
             steering: runtime.steering(),
             kept_model: runtime.kept_model(),
-            spend: Arc::clone(runtime.spend()),
+            spend: runtime.spend().clone(),
             lifecycle: Lifecycle::Running(Box::new(runtime)),
             events,
             events_ended: false,
@@ -460,6 +461,8 @@ impl Driver {
                     Some(envelope) => self.on_envelope(envelope).await,
                     None => {
                         self.events_ended = true;
+                        let cut = self.projection.finish(now_ms());
+                        self.publish_projected(cut, None);
                         self.fail_unstarted();
                         self.begin_finishing();
                     }
@@ -665,6 +668,15 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
+    /// Ends the subagent `call` opened, for one whose stop the runtime no
+    /// longer holds. `false` when it had ended.
+    fn end_subagent(&self, call: &str) -> bool {
+        self.inboxes
+            .get(call)
+            .and_then(|inbox| inbox.control.upgrade())
+            .is_some_and(|control| control.end(ControlEnd::Stopped(Cutter::User)))
+    }
+
     /// Opens the run of dispatched work, as its sender's.
     fn start(&mut self, dispatch: Dispatch) {
         let projected = self.projection.project(Input::Started {
@@ -818,14 +830,45 @@ impl Driver {
                         self.end_if_drained();
                     }
                 }
-                SessionEvent::ToolCall { .. } => {
+                SessionEvent::ToolCall { ref call } => {
+                    let root_call = origin.is_none().then(|| call.id.clone());
                     self.log.publish(origin, by.cloned(), event);
+                    if let Some(call) = root_call {
+                        self.list_background(&call);
+                    }
                     let withdrawn = self.router.withdraw_settled(&self.log.view);
                     self.publish_withdrawn(withdrawn);
                 }
                 _ => self.log.publish(origin, by.cloned(), event),
             }
         }
+    }
+
+    /// Keeps the background list in step with the root call `id`, read off the
+    /// fold like the rest of the host's state (decision 11). It follows the
+    /// call's own event, so a list never names a call nobody announced.
+    fn list_background(&mut self, id: &ToolCallId) {
+        let view = &self.log.view;
+        let running = view
+            .root
+            .calls
+            .get(id)
+            .and_then(|state| background_task(&state.call));
+        let listed = view.background.iter().position(|task| task.call == *id);
+        if listed.map(|at| &view.background[at]) == running.as_ref() {
+            return;
+        }
+        let mut tasks = view.background.clone();
+        match (listed, running) {
+            (Some(at), Some(task)) => tasks[at] = task,
+            (Some(at), None) => {
+                tasks.remove(at);
+            }
+            (None, Some(task)) => tasks.push(task),
+            (None, None) => {}
+        }
+        self.log
+            .publish(None, None, SessionEvent::Background { tasks });
     }
 
     fn publish_withdrawn(&mut self, asks: Vec<(AskId, Option<Origin>)>) {
@@ -1721,7 +1764,7 @@ impl Driver {
                     .map(|subagent| subagent.origin.parent_tool_call.0.clone())
                     .ok_or_else(not_running)?;
                 let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
-                if !runtime.cancel_subagent(&call) {
+                if !runtime.cancel_subagent(&call) && !self.end_subagent(&call) {
                     return Err(not_running());
                 }
             }
@@ -2210,6 +2253,19 @@ fn cause_items(cause: &RunCause) -> &[QueueItemId] {
         RunCause::Compact { item } => slice::from_ref(item),
         RunCause::Wake | RunCause::Unknown(_) => &[],
     }
+}
+
+/// What the background list says of a root call, `None` unless it runs there.
+/// Its status is the work's, where the call's own is its receipt's.
+fn background_task(call: &ToolCall) -> Option<BackgroundTask> {
+    let started_at = call.moved_at.filter(|_| call.backgrounded)?;
+    Some(BackgroundTask {
+        call: call.id.clone(),
+        tool: call.tool.clone(),
+        name: call.summary.clone().unwrap_or_else(|| call.tool.clone()),
+        status: ToolStatus::Running,
+        started_at,
+    })
 }
 
 /// `at` by the host's wall clock.

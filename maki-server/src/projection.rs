@@ -17,7 +17,7 @@ use maki_agent::{
     AgentEvent, BufWatch, BufferSnapshot, DoneReason as AgentDoneReason, EndReason as ControlEnd,
     GrepFileEntry, GrepLine as AgentGrepLine, InstructionBlock, PartStatus, RunOrigin, RunTotals,
     SessionControl, SharedBuf, SnapshotLine, SpanColor as AgentSpanColor,
-    SpanStyle as AgentSpanStyle, SteerKind as AgentSteerKind, SubagentInfo, ToolDoneEvent,
+    SpanStyle as AgentSpanStyle, SteerKind as AgentSteerKind, SubagentInfo, TaskEnd, ToolDoneEvent,
     ToolOutput as AgentToolOutput, ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent,
     UiWaker,
 };
@@ -30,6 +30,7 @@ use maki_protocol::{
     ToolPart, ToolStatus,
 };
 use maki_providers::{Message, RequestOptions, Role};
+use tracing::warn;
 
 /// Events of a nested subagent come up stamped with the top-level subagent
 /// above it, so every child the projection sees is one of the root's.
@@ -39,6 +40,8 @@ const LINE_SEPARATOR: char = '\n';
 const REWIND_MISSED: &str =
     "The rewind was skipped: the history changed before it landed, so pick the point again";
 const NUDGED: &str = "Model stalled after tool calls, nudging...";
+const WRAPPED_DROPPED: &str =
+    "an event for the host alone reached it still wrapped, so its log lacks it";
 /// Per session, enough that a part report still on its way finds its call.
 const ENDED_CALLS_KEPT: usize = 16;
 
@@ -194,6 +197,9 @@ impl Stream {
 /// A call as the clients were last told, and what they were not.
 struct Call {
     told: ToolCall,
+    /// How the call ended, when its work beat the receipt here. Told once
+    /// the receipt is, or the receipt would open it as moved for good.
+    early_end: Option<MovedEnd>,
     /// The annotation it started with. Each result adds its own note to it,
     /// so a moved call's final one takes the place of its receipt's.
     start_note: Option<String>,
@@ -202,9 +208,17 @@ struct Call {
     parts: HashMap<String, Body>,
 }
 
+/// How a moved call ended, see [`AgentEvent::MovedCallEnded`].
+struct MovedEnd {
+    end: TaskEnd,
+    done: Option<Box<ToolDoneEvent>>,
+    at: u64,
+}
+
 impl Call {
     fn new(id: String, tool: String) -> Self {
         Self {
+            early_end: None,
             told: ToolCall {
                 id: ToolCallId(id),
                 tool,
@@ -236,6 +250,56 @@ impl Call {
     /// Whether it ever moved, which its final result does not undo.
     fn moved(&self) -> bool {
         self.told.moved_at.is_some()
+    }
+
+    /// What a result says of the call, a receipt and a final one alike. A
+    /// final one carries no record, so the time the receipt measured stands.
+    fn take_result(&mut self, done: ToolDoneEvent) {
+        let written_path = done.written_path().map(PathBuf::from);
+        let ToolDoneEvent {
+            id: _,
+            tool: _,
+            output,
+            is_error,
+            annotation,
+            written_path: _,
+            call: record,
+            backgrounded: _,
+        } = done;
+        let told = &mut self.told;
+        told.status = if is_error {
+            ToolStatus::Error
+        } else {
+            ToolStatus::Done
+        };
+        told.annotation.clone_from(&self.start_note);
+        if let Some(note) = annotation.or_else(|| output.annotation()) {
+            append_annotation(&mut told.annotation, &note);
+        }
+        if let Some(record) = record {
+            let ran = u64::try_from(record.duration.as_millis());
+            told.duration_ms = Some(ran.unwrap_or(u64::MAX));
+            told.raw_input = Some(record.input);
+        }
+        told.written_path = written_path;
+        told.output = Some(tool_output(&output));
+    }
+
+    /// The end of a moved call. One that left no result keeps its receipt as
+    /// its output, the only thing the model ever got for it.
+    fn end_moved(&mut self, MovedEnd { end, done, at }: MovedEnd) {
+        if let Some(done) = done {
+            self.take_result(*done);
+        }
+        let told = &mut self.told;
+        told.status = match end {
+            TaskEnd::Finished => ToolStatus::Done,
+            TaskEnd::Failed | TaskEnd::Lost => ToolStatus::Error,
+            TaskEnd::Cancelled => ToolStatus::Cancelled,
+        };
+        told.backgrounded = false;
+        // An end that beat its receipt was taken in before the move.
+        told.ended_at = told.moved_at.map(|moved_at| moved_at.max(at));
     }
 
     fn report_parts(&mut self, parts: Vec<AgentToolPart>) {
@@ -463,7 +527,8 @@ impl<M: FnMut() -> String> Projection<M> {
                     Some(child) => {
                         self.enter(child, &mut out);
                         if matches!(event, AgentEvent::StreamClosed) {
-                            self.close(child.info, &mut out);
+                            let key = child.info.parent_tool_use_id.as_str();
+                            self.close(key, subagent_end(&child.info.control), at, &mut out);
                         } else {
                             self.agent(event, at, session, &mut out);
                         }
@@ -478,6 +543,34 @@ impl<M: FnMut() -> String> Projection<M> {
             }
         };
         projected.extend(self.stamp(session, out));
+        projected
+    }
+
+    /// The root's stream closed. Its moved calls and the subagents still open
+    /// are stopped with the session, and nothing said after this is heard. So
+    /// each ends here as cancelled, the subagents in the order they started
+    /// and ahead of the calls, which they may run under.
+    pub fn finish(&mut self, at: u64) -> Vec<Projected> {
+        let mut projected = self.sample();
+        let mut open: Vec<(u64, String)> = self
+            .subagents
+            .iter()
+            .filter(|(_, subagent)| subagent.announced.ended.is_none())
+            .map(|(key, subagent)| (subagent.announced.started_at, key.clone()))
+            .collect();
+        open.sort_unstable();
+        for (_, key) in open {
+            let cut = SubagentEnd {
+                status: SubagentStatus::Cancelled,
+                summary: Some(ControlEnd::Cancelled.to_string()),
+            };
+            let mut out = Out::default();
+            self.close(&key, cut, at, &mut out);
+            projected.extend(self.stamp(Some(&key), out));
+        }
+        let mut out = Out::default();
+        self.cut_moved(None, at, &mut out);
+        projected.extend(self.stamp(None, out));
         projected
     }
 
@@ -575,6 +668,9 @@ impl<M: FnMut() -> String> Projection<M> {
                 }
             }
             AgentEvent::ToolDone(done) => self.tool_done(*done, at, session, out),
+            AgentEvent::MovedCallEnded { id, end, done } => {
+                self.moved_ended(&id, MovedEnd { end, done, at }, session, out);
+            }
             AgentEvent::ToolMovable { id, movable } => out.push(SessionEvent::ToolMovable {
                 call: ToolCallId(id),
                 movable,
@@ -720,6 +816,18 @@ impl<M: FnMut() -> String> Projection<M> {
             // A plugin task's transcript so far, for the session file. Its
             // history already reported every message.
             AgentEvent::SubagentHistory { .. } => {}
+            // Its stamp announced it.
+            AgentEvent::SubagentOpened => {}
+            // The tab and the relays unwrap it on its way here.
+            AgentEvent::HostOnly(told) => warn!(
+                run_id = told.run_id,
+                subagent = session,
+                nested = told
+                    .subagent
+                    .as_ref()
+                    .map(|info| info.parent_tool_use_id.as_str()),
+                "{WRAPPED_DROPPED}"
+            ),
             AgentEvent::ToolSnapshot {
                 id,
                 snapshot,
@@ -762,11 +870,11 @@ impl<M: FnMut() -> String> Projection<M> {
         }
     }
 
-    /// A subagent's stream closed after everything it said, so its end can
-    /// never overtake its last commit. A run it left open was cut, and still
-    /// gets its one `RunEnded`.
-    fn close(&mut self, info: &SubagentInfo, out: &mut Out) {
-        let key = info.parent_tool_use_id.as_str();
+    /// Subagent `key` closed as `end`, after everything it said, so its end
+    /// can never overtake its last commit. A run it left open was cut, and
+    /// still gets its one `RunEnded`. The end of a call it moved would only
+    /// come after the close, so that is told here too.
+    fn close(&mut self, key: &str, end: SubagentEnd, at: u64, out: &mut Out) {
         let Some(subagent) = self
             .subagents
             .get(key)
@@ -781,8 +889,9 @@ impl<M: FnMut() -> String> Projection<M> {
             };
             self.end_run(Some(key), cut, SessionTotals::default(), out);
         }
+        self.cut_moved(Some(key), at, out);
         if let Some(subagent) = self.subagents.get_mut(key) {
-            subagent.announced.ended = Some(subagent_end(&info.control));
+            subagent.announced.ended = Some(end);
             out.push_root(subagent.event());
         }
     }
@@ -956,29 +1065,18 @@ impl<M: FnMut() -> String> Projection<M> {
     }
 
     /// A moved call's output is its receipt, and the call stays known for
-    /// the parts it reports from the background. Its final result carries no
-    /// record, so the time the receipt measured stands.
+    /// the parts it reports from the background, until its end.
     fn tool_done(&mut self, done: ToolDoneEvent, at: u64, session: Option<&str>, out: &mut Out) {
-        let written_path = done.written_path().map(PathBuf::from);
-        let ToolDoneEvent {
-            id,
-            tool,
-            output,
-            is_error,
-            annotation,
-            written_path: _,
-            call: record,
-            backgrounded,
-        } = done;
+        let id = done.id.clone();
+        let backgrounded = done.backgrounded;
         let waker = self.waker.clone();
         let (stream, _) = self.stream(session);
         let call = stream
             .calls
             .entry(id.clone())
-            .or_insert_with_key(|id| Call::new(id.clone(), tool.to_string()));
-        let told = &mut call.told;
+            .or_insert_with_key(|id| Call::new(id.clone(), done.tool.to_string()));
         if backgrounded {
-            told.moved_at = Some(at);
+            call.told.moved_at = Some(at);
             // The move lifted its deadline.
             if call
                 .start_note
@@ -987,31 +1085,55 @@ impl<M: FnMut() -> String> Projection<M> {
             {
                 call.start_note = None;
             }
-        } else if told.moved_at.is_some() {
-            told.ended_at = Some(at);
         }
-        told.status = if is_error {
-            ToolStatus::Error
-        } else {
-            ToolStatus::Done
-        };
-        told.annotation.clone_from(&call.start_note);
-        if let Some(note) = annotation.or_else(|| output.annotation()) {
-            append_annotation(&mut told.annotation, &note);
-        }
-        if let Some(record) = record {
-            let ran = u64::try_from(record.duration.as_millis());
-            told.duration_ms = Some(ran.unwrap_or(u64::MAX));
-            told.raw_input = Some(record.input);
-        }
-        told.written_path = written_path;
-        told.backgrounded = backgrounded;
-        told.output = Some(tool_output(&output));
+        call.take_result(done);
+        call.told.backgrounded = backgrounded;
         out.push(call.event());
-        if backgrounded {
-            call.stream_parts(&waker, out);
-        } else {
+        if !backgrounded {
+            // An early end goes with it: its receipt was denied, so as far
+            // as anyone was told the call never moved.
             stream.end_call(&id);
+            return;
+        }
+        call.stream_parts(&waker, out);
+        if let Some(early) = call.early_end.take() {
+            self.moved_ended(&id, early, session, out);
+        }
+    }
+
+    /// Only a call in the background can end so, which makes a second end say
+    /// nothing. One whose receipt is still on its way waits for it.
+    fn moved_ended(&mut self, id: &str, ended: MovedEnd, session: Option<&str>, out: &mut Out) {
+        let (stream, _) = self.stream(session);
+        let Some(call) = stream.calls.get_mut(id) else {
+            return;
+        };
+        if !call.told.backgrounded {
+            call.early_end.get_or_insert(ended);
+            return;
+        }
+        call.end_moved(ended);
+        out.push(call.event());
+        stream.end_call(id);
+    }
+
+    /// Ends the calls `session` still has in the background, oldest first.
+    fn cut_moved(&mut self, session: Option<&str>, at: u64, out: &mut Out) {
+        let (stream, _) = self.stream(session);
+        let mut moved: Vec<(Option<u64>, String)> = stream
+            .calls
+            .iter()
+            .filter(|(_, call)| call.told.backgrounded)
+            .map(|(id, call)| (call.told.moved_at, id.clone()))
+            .collect();
+        moved.sort_unstable();
+        for (_, id) in moved {
+            let cut = MovedEnd {
+                end: TaskEnd::Cancelled,
+                done: None,
+                at,
+            };
+            self.moved_ended(&id, cut, session, out);
         }
     }
 
@@ -1113,6 +1235,7 @@ fn opens_run(event: &AgentEvent, root: bool) -> bool {
         // frontend edits the history between runs.
         | AgentEvent::ToolOutput { .. }
         | AgentEvent::ToolDone(_)
+        | AgentEvent::MovedCallEnded { .. }
         | AgentEvent::ToolMovable { .. }
         | AgentEvent::ToolParts { .. }
         | AgentEvent::PermissionRequest { .. }
@@ -1126,6 +1249,8 @@ fn opens_run(event: &AgentEvent, root: bool) -> bool {
         | AgentEvent::Notice { .. }
         | AgentEvent::RewindMissed
         | AgentEvent::SubagentHistory { .. }
+        | AgentEvent::SubagentOpened
+        | AgentEvent::HostOnly(_)
         | AgentEvent::ToolSnapshot { .. }
         | AgentEvent::ToolHeaderSnapshot { .. }
         | AgentEvent::LiveToolBuf { .. }
@@ -1424,8 +1549,8 @@ mod tests {
     use futures::FutureExt;
     use maki_agent::types::{ANNOTATION_SEP, tool_results};
     use maki_agent::{
-        CallRecord, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, TaskEnd,
-        TextOutput, USER_CANCEL_MARKER,
+        CallRecord, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, TextOutput,
+        USER_CANCEL_MARKER,
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
@@ -1471,6 +1596,7 @@ mod tests {
     const MOVED_AT: u64 = STARTED_AT + 5_000;
     const ENDED_AT: u64 = MOVED_AT + 60_000;
     const LATE_AT: u64 = ENDED_AT + 1_000;
+    const OPEN_SUBAGENTS: u32 = 3;
     const READ_CALL: &str = "toolu_read";
     const READ_TOOL: &str = "read";
     const FILE_PATH: &str = "src/auth.rs";
@@ -1977,6 +2103,8 @@ mod tests {
     #[test_case(start(CALL, TOOL), &[TOOL_CALL] ; "tool_start")]
     #[test_case(AgentEvent::ToolOutput { id: CALL.into(), content: FILE_TEXT.into() }, &[TOOL_BODY] ; "tool_output")]
     #[test_case(tool_done(finished(CALL, TOOL, FILE_TEXT)), &[TOOL_CALL] ; "tool_done")]
+    #[test_case(moved_end(CALL, TaskEnd::Lost, None), &[] ; "moved_call_ended_before_its_receipt")]
+    #[test_case(AgentEvent::SubagentOpened, &[] ; "subagent_opened")]
     #[test_case(AgentEvent::ToolMovable { id: CALL.into(), movable: true }, &[TOOL_MOVABLE] ; "tool_movable")]
     #[test_case(AgentEvent::ToolParts { id: CALL.into(), parts: vec![part()] }, &[TOOL_CALL] ; "tool_parts")]
     #[test_case(turn(assistant(ANSWER)), &[USAGE] ; "turn_complete")]
@@ -2175,15 +2303,27 @@ mod tests {
         }
     }
 
-    #[test_case(Some(TIMEOUT_NOTE), vec![noted(Some(DONE_NOTE))], &[TIMEOUT_NOTE, DONE_NOTE] ; "start_and_done")]
-    #[test_case(Some(TIMEOUT_NOTE), vec![noted(None)], &[TIMEOUT_NOTE, LINE_COUNT] ; "a_line_count_stands_in_for_a_done_note")]
-    #[test_case(None, vec![noted(None)], &[LINE_COUNT] ; "line_count_alone")]
-    #[test_case(Some(DONE_NOTE), vec![noted(Some(DONE_NOTE))], &[DONE_NOTE] ; "the_same_note_once")]
-    #[test_case(Some(COUNT_NOTE), vec![receipt(noted(Some(DONE_NOTE))), noted(None)], &[COUNT_NOTE, LINE_COUNT] ; "a_final_result_replaces_the_receipts_note")]
-    #[test_case(Some(TIMEOUT_NOTE), vec![receipt(noted(Some(DONE_NOTE)))], &[DONE_NOTE] ; "a_moved_call_has_no_timeout")]
-    #[test_case(Some(TIMEOUT_NOTE), vec![receipt(noted(Some(DONE_NOTE))), noted(None)], &[LINE_COUNT] ; "a_moved_call_that_ended_has_no_timeout")]
-    fn a_calls_notes_are_joined(start: Option<&str>, results: Vec<ToolDoneEvent>, notes: &[&str]) {
-        let results = results.into_iter().map(tool_done).map(root);
+    fn moved_end(id: &str, end: TaskEnd, done: Option<ToolDoneEvent>) -> AgentEvent {
+        AgentEvent::MovedCallEnded {
+            id: id.into(),
+            end,
+            done: done.map(Box::new),
+        }
+    }
+
+    fn moved_done(done: ToolDoneEvent) -> AgentEvent {
+        moved_end(&done.id.clone(), TaskEnd::Finished, Some(done))
+    }
+
+    #[test_case(Some(TIMEOUT_NOTE), vec![tool_done(noted(Some(DONE_NOTE)))], &[TIMEOUT_NOTE, DONE_NOTE] ; "start_and_done")]
+    #[test_case(Some(TIMEOUT_NOTE), vec![tool_done(noted(None))], &[TIMEOUT_NOTE, LINE_COUNT] ; "a_line_count_stands_in_for_a_done_note")]
+    #[test_case(None, vec![tool_done(noted(None))], &[LINE_COUNT] ; "line_count_alone")]
+    #[test_case(Some(DONE_NOTE), vec![tool_done(noted(Some(DONE_NOTE)))], &[DONE_NOTE] ; "the_same_note_once")]
+    #[test_case(Some(COUNT_NOTE), vec![tool_done(receipt(noted(Some(DONE_NOTE)))), moved_done(noted(None))], &[COUNT_NOTE, LINE_COUNT] ; "a_final_result_replaces_the_receipts_note")]
+    #[test_case(Some(TIMEOUT_NOTE), vec![tool_done(receipt(noted(Some(DONE_NOTE))))], &[DONE_NOTE] ; "a_moved_call_has_no_timeout")]
+    #[test_case(Some(TIMEOUT_NOTE), vec![tool_done(receipt(noted(Some(DONE_NOTE)))), moved_done(noted(None))], &[LINE_COUNT] ; "a_moved_call_that_ended_has_no_timeout")]
+    fn a_calls_notes_are_joined(start: Option<&str>, results: Vec<AgentEvent>, notes: &[&str]) {
+        let results = results.into_iter().map(root);
         let steps = [Step::Started, started_as(SUMMARY, start)];
         let projected = project_all(steps.into_iter().chain(results).collect());
         let expected = notes.join(ANNOTATION_SEP);
@@ -2225,7 +2365,7 @@ mod tests {
         vec![
             (STARTED_AT, part_report()),
             (MOVED_AT, tool_done(receipt(noted(None)))),
-            (ENDED_AT, tool_done(noted(None))),
+            (ENDED_AT, moved_done(noted(None))),
             (LATE_AT, part_report()),
         ],
         &[
@@ -2235,6 +2375,31 @@ mod tests {
             (false, Some(MOVED_AT), Some(ENDED_AT)),
         ]
         ; "ended"
+    )]
+    #[test_case(
+        vec![
+            (STARTED_AT, moved_done(noted(None))),
+            (MOVED_AT, tool_done(receipt(noted(None)))),
+        ],
+        &[(true, Some(MOVED_AT), None), (false, Some(MOVED_AT), Some(MOVED_AT))]
+        ; "ended_before_its_receipt"
+    )]
+    #[test_case(
+        vec![
+            (STARTED_AT, moved_end(CALL, TaskEnd::Lost, None)),
+            (ENDED_AT, tool_done(noted(None))),
+        ],
+        &[(false, None, None)]
+        ; "its_receipt_was_denied"
+    )]
+    #[test_case(
+        vec![
+            (MOVED_AT, tool_done(receipt(noted(None)))),
+            (ENDED_AT, moved_done(noted(None))),
+            (LATE_AT, moved_end(CALL, TaskEnd::Lost, None)),
+        ],
+        &[(true, Some(MOVED_AT), None), (false, Some(MOVED_AT), Some(ENDED_AT))]
+        ; "ended_twice"
     )]
     fn a_moved_call_says_when_it_moved_and_ended(
         events: Vec<(u64, AgentEvent)>,
@@ -2273,7 +2438,7 @@ mod tests {
             Step::Started,
             root(start(CALL, TOOL)),
             root(tool_done(timed)),
-            root(tool_done(noted(None))),
+            root(moved_done(noted(None))),
         ]);
         let ran: Vec<Option<u64>> = calls(&projected)
             .iter()
@@ -2386,8 +2551,168 @@ mod tests {
             root(start(id, TOOL)),
             reported(id, parts),
             root(tool_done(receipt(finished(id, TOOL, RECEIPT)))),
-            root(tool_done(finished(id, TOOL, FILE_TEXT))),
+            root(moved_done(finished(id, TOOL, FILE_TEXT))),
         ]
+    }
+
+    #[test_case(TaskEnd::Finished, true, ToolStatus::Done, FILE_TEXT ; "finished")]
+    #[test_case(TaskEnd::Failed, true, ToolStatus::Error, FILE_TEXT ; "failed")]
+    #[test_case(TaskEnd::Cancelled, true, ToolStatus::Cancelled, FILE_TEXT ; "cancelled")]
+    #[test_case(TaskEnd::Lost, false, ToolStatus::Error, RECEIPT ; "lost")]
+    fn a_moved_calls_end_sets_its_status_and_output(
+        end: TaskEnd,
+        replied: bool,
+        status: ToolStatus,
+        text: &str,
+    ) {
+        let done = replied.then(|| finished(CALL, TOOL, FILE_TEXT));
+        let projected = project_all(vec![
+            Step::Started,
+            root(start(CALL, TOOL)),
+            root(tool_done(receipt(finished(CALL, TOOL, RECEIPT)))),
+            root(moved_end(CALL, end, done)),
+        ]);
+        let last = calls(&projected).pop().unwrap();
+        assert_eq!(last.status, status);
+        assert_eq!(last.output.as_ref().unwrap().text, text);
+        assert!(!last.backgrounded);
+    }
+
+    /// Each end, with whether it is a child's.
+    fn cut_calls(projected: &[Projected]) -> Vec<(bool, ToolStatus, Option<u64>)> {
+        projected
+            .iter()
+            .filter_map(|projected| match &projected.event {
+                SessionEvent::ToolCall { call } if !call.backgrounded => Some((
+                    projected.origin.is_some(),
+                    call.status.clone(),
+                    call.ended_at,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_session_that_ends_ends_its_moved_calls_once() {
+        let explorer = explorer();
+        let mut projection = projection();
+        for step in [
+            Step::Started,
+            root(start(CALL, TOOL)),
+            root(tool_done(receipt(finished(CALL, TOOL, RECEIPT)))),
+            child(start(CALL, TOOL)),
+            child(tool_done(receipt(finished(CALL, TOOL, RECEIPT)))),
+        ] {
+            projection.project(step.input(&explorer));
+        }
+
+        let ended = projection.finish(ENDED_AT);
+
+        let cut = |of_child| (of_child, ToolStatus::Cancelled, Some(ENDED_AT));
+        assert_eq!(cut_calls(&ended), [cut(true), cut(false)]);
+        assert!(projection.finish(LATE_AT).is_empty());
+    }
+
+    /// Each subagent still open ends with the session: its run, then the calls
+    /// it moved, then itself, in the order they started.
+    #[test]
+    fn a_session_that_ends_ends_its_open_subagents_once() {
+        let mut projection = projection();
+        projection.project(Step::Started.input(&explorer()));
+        for nth in (0..OPEN_SUBAGENTS).rev() {
+            let info = SubagentInfo {
+                parent_tool_use_id: minted_id(nth),
+                ..explorer()
+            };
+            for event in [
+                start(CALL, TOOL),
+                tool_done(receipt(finished(CALL, TOOL, RECEIPT))),
+            ] {
+                projection.project(Input::Agent {
+                    event,
+                    subagent: Some(Child {
+                        info: &info,
+                        started_at: STARTED_AT + u64::from(nth),
+                    }),
+                    at: STARTED_AT,
+                });
+            }
+        }
+
+        let ended = projection.finish(ENDED_AT);
+
+        assert_eq!(
+            kinds(&ended),
+            [RUN_ENDED, TOOL_CALL, SUBAGENT].repeat(OPEN_SUBAGENTS as usize)
+        );
+        let closed: Vec<(String, SubagentStatus)> = ended
+            .into_iter()
+            .filter_map(|projected| match projected.event {
+                SessionEvent::Subagent {
+                    origin,
+                    ended: Some(end),
+                    ..
+                } => Some((origin.parent_tool_call.0, end.status)),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<_> = (0..OPEN_SUBAGENTS)
+            .map(|nth| (minted_id(nth), SubagentStatus::Cancelled))
+            .collect();
+        assert_eq!(closed, expected);
+        assert!(projection.finish(LATE_AT).is_empty());
+    }
+
+    #[test]
+    fn a_subagent_that_closes_ends_its_moved_calls() {
+        let projected = project_all(vec![
+            Step::Started,
+            root(start(TASK_CALL, TASK_TOOL)),
+            child(start(CALL, TOOL)),
+            child(tool_done(receipt(finished(CALL, TOOL, RECEIPT)))),
+            Step::ChildEnded,
+        ]);
+        let last = calls(&projected).pop().unwrap();
+        assert_eq!(last.id.0, CALL);
+        assert_eq!(last.status, ToolStatus::Cancelled);
+        assert!(!last.backgrounded);
+        assert_eq!(kinds(&projected).pop().as_deref(), Some(SUBAGENT));
+    }
+
+    /// However many calls a session moves, the projection holds those still
+    /// running and the few ended ones a late part report may name.
+    #[test]
+    fn ended_moved_calls_are_forgotten() {
+        let explorer = explorer();
+        let mut projection = projection();
+        let steps = (0..=2 * ENDED_CALLS_KEPT).flat_map(|nth| {
+            let id = minted_id(nth as u32);
+            let mut steps = ended_moved_call(&id, vec![working(PART, &written(OUTPUT_FIRST))]);
+            steps.insert(
+                1,
+                root(AgentEvent::LiveToolBuf {
+                    id,
+                    body: written(OUTPUT_FIRST),
+                }),
+            );
+            steps
+        });
+        for step in steps {
+            projection.project(step.input(&explorer));
+        }
+        projection.sample();
+
+        let Stream {
+            calls,
+            ended,
+            bodies,
+            ..
+        } = &projection.root;
+        assert_eq!(
+            (calls.len(), ended.len(), bodies.len()),
+            (0, ENDED_CALLS_KEPT, 0)
+        );
     }
 
     #[test]

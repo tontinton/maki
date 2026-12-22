@@ -95,7 +95,7 @@ pub struct Attached {
     pub session: LocalSession,
     pub events: Subscription,
     /// Where the frontend hands the host a copy of every event the session
-    /// speaks on the frontend's stream, see [`super::duplicate`]. Dropping
+    /// speaks on the frontend's stream, see [`Envelope::duplicate`]. Dropping
     /// it ends the session's events, so the frontend drops it once the
     /// session's last word came through, see [`AttachedParams::runs_from`].
     pub feed: EventStreamGuard,

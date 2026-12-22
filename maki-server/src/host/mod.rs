@@ -10,7 +10,6 @@ mod acks;
 mod attached;
 mod driver;
 mod log;
-mod tap;
 mod ui;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -55,7 +54,6 @@ use tokio::time::sleep_until;
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 use self::driver::{Carried, Driver, Opening, PendingCost};
 use self::log::{Ended, EndedLogs};
-pub use self::tap::duplicate;
 use self::ui::CallHold;
 pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
@@ -1570,12 +1568,15 @@ mod tests {
 
     use futures::{FutureExt, StreamExt};
     use maki_agent::ToolOutput;
+    use maki_agent::tools::ToolRegistry;
+    use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
-        ExcludedTools, MessageId, PermissionAnswer, PromptInput, SessionEvent, UiEvent, UiSupport,
-        WinId,
+        AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
+        ClientKind, ExcludedTools, MessageId, PermissionAnswer, PromptInput, Sequenced,
+        SessionEvent, TokenUsage, ToolCall, ToolCallId, ToolStatus, UiEvent, UiSupport, WinId,
     };
     use maki_providers::{ContentBlock, Role};
+    use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::time;
@@ -1623,6 +1624,61 @@ mod tests {
     const NOT_CAUGHT_UP: &str = "the stream ended before its catch-up";
     const KEPT_PAST_GRACE: &str = "an ended log outlived its last grace";
     const KEPT_UNASKED: &str = "a host whose clients cannot rebind kept an ended log";
+    const TEST_PLUGIN: &str = "host-tests";
+    const PARK_TOOL: &str = "park";
+    const PARKED_CALL: &str = "toolu_parked";
+    /// What the plugin's own cancel hook answers, see [`PARK_SRC`].
+    const PARK_STOPPED: &str = "parked until it was stopped";
+    const PARK_SRC: &str = r#"
+-- Held, or the GC takes the callback and fails the wait.
+local parked
+maki.api.register_tool({
+  name = "park",
+  description = "moves to the background and waits there to be stopped",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  handler = function(_, ctx)
+    ctx:on_background(function()
+      return "parked in the background"
+    end)
+    maki.async.on_cancel(function()
+      ctx:finish({ llm_output = "parked until it was stopped" })
+    end)
+    local moved, err = ctx:background()
+    if not moved then
+      return { llm_output = err, is_error = true }
+    end
+    maki.async.await(1, function(done)
+      parked = done
+    end)
+  end,
+})
+"#;
+    const ASK_TOOL: &str = "ask";
+    const ASKING_CALL: &str = "toolu_asking";
+    /// The call, the plugin session's one prompt, and the reply.
+    const ASKING_REQUESTS: usize = 3;
+    const ASK_SRC: &str = r#"
+maki.api.register_tool({
+  name = "ask",
+  description = "asks a session of the plugin's own",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  handler = function(_, ctx)
+    local sess = assert(maki.agent.session({ session = ctx:session_id(), name = "own" }))
+    local reply, err = sess:prompt("look around")
+    sess:close()
+    if err then
+      return { llm_output = err, is_error = true }
+    end
+    return reply.text
+  end,
+})
+"#;
+    const SPEND_MOVED: &str = "a session costs the same live, closed and opened again";
+    const NOT_SEEN: &str = "the stream ended before the event the test waits for";
+    const HUNG: &str = "the event the test waits for never came";
+    const NOT_ONE_END: &str = "a moved call ends exactly once";
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
         local_host(
@@ -1748,6 +1804,181 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// What the stream says up to the first event `last` holds for.
+    async fn events_until(
+        subscription: &mut Subscription,
+        last: impl Fn(&Sequenced) -> bool,
+    ) -> Vec<Sequenced> {
+        let mut seen = Vec::new();
+        let read = async {
+            while let Some(event) = subscription.events.next().await {
+                let found = last(&event);
+                seen.push(event);
+                if found {
+                    return;
+                }
+            }
+            panic!("{NOT_SEEN}");
+        };
+        time::timeout(HANG_GUARD, read).await.expect(HUNG);
+        seen
+    }
+
+    fn root_run_ended(event: &Sequenced) -> bool {
+        event.origin.is_none() && matches!(event.event, SessionEvent::RunEnded { .. })
+    }
+
+    /// What the root's last `Usage` says its turn and the session spent.
+    fn last_usage(events: &[Sequenced]) -> (TokenUsage, TokenUsage) {
+        events
+            .iter()
+            .rev()
+            .filter(|event| event.origin.is_none())
+            .find_map(|event| match &event.event {
+                SessionEvent::Usage { turn, totals, .. } => {
+                    Some((turn.usage.clone(), totals.usage.clone()))
+                }
+                _ => None,
+            })
+            .expect(NOT_SEEN)
+    }
+
+    /// A host whose sessions run the tools of the plugin `source`, which
+    /// lives as long as the returned plugin host does.
+    fn plugin_host(
+        source: &str,
+        provider: ScriptedProvider,
+        state: &TempDir,
+    ) -> (PluginHost, LocalHost) {
+        let registry = Arc::new(ToolRegistry::new());
+        let plugins = PluginHost::start(Arc::clone(&registry), Interaction::None, true).unwrap();
+        plugins.load_source(TEST_PLUGIN, source).unwrap();
+        let stack = ScriptedStack::with_registry(provider, registry);
+        let host = LocalHost::new(HostParams {
+            lua: Some(LuaHost::shared(plugins.event_handle())),
+            ..HostParams::new(
+                Arc::new(stack),
+                StateDir::from_path(state.path().to_path_buf()),
+            )
+        });
+        (plugins, host)
+    }
+
+    /// [`subscribed`] to a session whose calls can move.
+    async fn detached(host: &LocalHost, cwd: &TempDir) -> (SessionId, Subscription) {
+        let info = host
+            .open(OpenSession::New {
+                id: None,
+                cwd: cwd.path().to_path_buf(),
+                policy: Policy {
+                    background: BackgroundMode::Detached,
+                    ..policy()
+                },
+                config: StartConfig::default(),
+                mcp_servers: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let subscription = attach(host, &info.id, interactive()).await;
+        (info.id, subscription)
+    }
+
+    /// The calls each background list names.
+    fn background_lists(events: &[Sequenced]) -> Vec<Vec<&str>> {
+        events
+            .iter()
+            .filter_map(|event| match &event.event {
+                SessionEvent::Background { tasks } => {
+                    Some(tasks.iter().map(|task| task.call.0.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The suite's detached tool stands in for the plugins' registry. Here a
+    /// plugin moves its own call, and a cancel reaches the hook that ends it.
+    /// On the real clock, since Lua runs on its own thread.
+    #[tokio::test]
+    async fn a_lua_call_that_moves_ends_on_the_log() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Turn::tool(PARKED_CALL, PARK_TOOL, json!({})),
+            Turn::Text(REPLY),
+        ]);
+        let (_plugins, host) = plugin_host(PARK_SRC, provider, &state);
+        let (session, mut subscription) = detached(&host, &cwd).await;
+
+        send(&host, &subscription, FIRST, prompt()).await;
+        let ran = events_until(&mut subscription, root_run_ended).await;
+        assert_eq!(background_lists(&ran), [[PARKED_CALL]]);
+
+        let stop = Command::Cancel {
+            target: CancelTarget::Tool {
+                call: ToolCallId(PARKED_CALL.into()),
+            },
+        };
+        send(&host, &subscription, SECOND, stop).await;
+        let stopped = events_until(
+            &mut subscription,
+            |event| matches!(&event.event, SessionEvent::Background { tasks } if tasks.is_empty()),
+        )
+        .await;
+
+        let ends: Vec<&ToolCall> = stopped
+            .iter()
+            .filter_map(|event| match &event.event {
+                SessionEvent::ToolCall { call } if call.ended_at.is_some() => Some(call),
+                _ => None,
+            })
+            .collect();
+        let [end] = ends[..] else {
+            panic!("{NOT_ONE_END}: {ends:?}");
+        };
+        assert_eq!(end.status, ToolStatus::Cancelled);
+        assert_eq!(
+            end.output.as_ref().map(|output| output.text.as_str()),
+            Some(PARK_STOPPED)
+        );
+        assert_eq!(background_lists(&stopped), [Vec::<&str>::new()]);
+        host.close(session).await.unwrap();
+    }
+
+    /// A session a plugin opens by chat session id is on no run's bill. The
+    /// live totals, the close and the next open still say the same, so it is
+    /// stored, and counted once.
+    #[tokio::test]
+    async fn a_resume_starts_from_what_a_plugins_session_spent_too() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Turn::tool(ASKING_CALL, ASK_TOOL, json!({})),
+            Turn::Text(REPLY),
+            Turn::Text(REPLY),
+        ]);
+        let (_plugins, host) = plugin_host(ASK_SRC, provider.clone(), &state);
+        let (session, mut subscription) = detached(&host, &cwd).await;
+
+        send(&host, &subscription, FIRST, prompt()).await;
+        let ran = events_until(&mut subscription, root_run_ended).await;
+        let (turn, live) = last_usage(&ran);
+        assert_eq!(provider.requests(), ASKING_REQUESTS);
+        assert_eq!(live.input, turn.input * ASKING_REQUESTS as u64);
+
+        let closed = host.close(session.clone()).await.unwrap();
+        assert_eq!(closed.usage, live, "{SPEND_MOVED}");
+
+        let resumed = resume_id(&host, session).await;
+        let mut subscription = attach(&host, &resumed, interactive()).await;
+        let caught_up = events_until(&mut subscription, |event| {
+            matches!(event.event, SessionEvent::ReplayComplete)
+        })
+        .await;
+        assert_eq!(last_usage(&caught_up).1, live, "{SPEND_MOVED}");
+        host.close(resumed).await.unwrap();
     }
 
     fn live() -> ListFilter {

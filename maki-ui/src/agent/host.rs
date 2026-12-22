@@ -19,8 +19,8 @@ use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, LogEpoch, Mode, Origin, PermissionAsk,
     RejectCode, ResumePoint, Seq, SessionConfig, SessionEvent, Subscription, SubscriptionId,
 };
+use maki_server::LocalSession;
 use maki_server::persist::HostFacts;
-use maki_server::{LocalSession, duplicate};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -140,26 +140,46 @@ impl TabStream {
     /// checkpoint it prompts reads an older measure. The session's copy
     /// follows the tab's, so whatever the host says of a run comes after the
     /// run's own last word. A session's own last word goes to the session
-    /// alone, and ends its events.
+    /// alone, and ends its events. So does what the tab draws from the
+    /// `UiAction`s of its background tasks, or it would draw it twice.
     fn pass_on(&self, envelope: Envelope, tab: &UnboundedSender<Envelope>) {
+        let run_id = envelope.run_id;
         if envelope.closes_stream() {
-            self.unroute(envelope.run_id);
+            self.unroute(run_id);
             return;
         }
-        let copy = self
-            .routes()
-            .iter()
-            .rev()
-            .find(|route| route.runs_from <= envelope.run_id)
-            .map(|route| {
-                route.facts.observe(&envelope);
-                (route.feed.sender(envelope.run_id), duplicate(&envelope))
-            });
+        if matches!(envelope.event, AgentEvent::MovedCallEnded { .. }) {
+            self.tell_session(run_id, envelope);
+            return;
+        }
+        if let AgentEvent::HostOnly(told) = envelope.event {
+            self.tell_session(run_id, *told);
+            return;
+        }
+        let copy = route_of(&self.routes(), run_id).map(|route| {
+            route.facts.observe(&envelope);
+            (route.feed.sender(run_id), envelope.duplicate())
+        });
         let _ = tab.send(envelope);
         if let Some((feed, copy)) = copy {
             let _ = feed.send_envelope(copy);
         }
     }
+
+    /// Hands {envelope} to the session of run `run_id`, unless that session
+    /// ended: then its host already ended whatever it had in the background.
+    fn tell_session(&self, run_id: u64, envelope: Envelope) {
+        let routes = self.routes();
+        if let Some(route) = route_of(&routes, run_id) {
+            let _ = route.feed.sender(run_id).send_envelope(envelope);
+        }
+    }
+}
+
+/// The session run `run_id` belongs to: the last one whose runs start no
+/// later.
+fn route_of(routes: &[Route], run_id: u64) -> Option<&Route> {
+    routes.iter().rev().find(|route| route.runs_from <= run_id)
 }
 
 pub(super) struct TabHost {
@@ -601,7 +621,7 @@ fn described(config: &SessionConfig) -> [String; 7] {
 #[cfg(test)]
 mod tests {
     use futures::FutureExt;
-    use maki_agent::{SessionEvents, SessionMailbox, event_stream};
+    use maki_agent::{SessionEvents, SessionMailbox, TaskEnd, event_stream};
     use maki_protocol::{CommittedMessage, MessageId, ProjectAnswers, SessionId, ToolCallId};
     use maki_providers::Message;
     use maki_storage::id::MakiId;
@@ -617,6 +637,9 @@ mod tests {
     const TAIL: &str = "the tapped tail";
     const CLOSE_OVERTOOK: &str = "a session's events ended ahead of a copy tapped before its close";
     const CLOSE_LEAKED: &str = "a session's last word reached the tab or a later session";
+    const CALL: &str = "toolu_moved";
+    const NOT_TOLD: &str = "the session whose run started the work hears of it, and no other";
+    const DRAWN_TWICE: &str = "the tab already draws it from a `UiAction`";
     const OWN: &str = "sub-own";
     const OTHER: &str = "sub-other";
     const KEPT: &str = "m-kept";
@@ -683,6 +706,43 @@ mod tests {
             "{CLOSE_LEAKED}"
         );
         assert!(tab_rx.try_recv().is_err(), "{CLOSE_LEAKED}");
+    }
+
+    fn moved_call_ended() -> AgentEvent {
+        AgentEvent::MovedCallEnded {
+            id: CALL.into(),
+            end: TaskEnd::Lost,
+            done: None,
+        }
+    }
+
+    fn from_a_task() -> AgentEvent {
+        let tail = AgentEvent::TextDelta { text: TAIL.into() };
+        AgentEvent::HostOnly(Box::new(envelope(tail, OLD_RUNS_FROM)))
+    }
+
+    /// The tab hears both as `UiAction`s, and the session of the run that
+    /// started the work hears them even after the tab took another.
+    #[test_case(moved_call_ended ; "a_moved_calls_end")]
+    #[test_case(from_a_task ; "what_a_task_said")]
+    fn background_work_reaches_the_session_alone(event: fn() -> AgentEvent) {
+        let stream = TabStream::default();
+        let mut old = routed(&stream, OLD_RUNS_FROM);
+        let mut new = routed(&stream, NEW_RUNS_FROM);
+        let (tab, mut tab_rx) = unbounded_channel();
+
+        stream.pass_on(envelope(event(), OLD_RUNS_FROM), &tab);
+
+        let told = old.next().now_or_never().flatten().map(|told| told.event);
+        assert!(
+            matches!(
+                told,
+                Some(AgentEvent::MovedCallEnded { .. } | AgentEvent::TextDelta { .. })
+            ),
+            "{NOT_TOLD}: {told:?}"
+        );
+        assert!(new.next().now_or_never().is_none(), "{NOT_TOLD}");
+        assert!(tab_rx.try_recv().is_err(), "{DRAWN_TWICE}");
     }
 
     const MODEL: &str = "anthropic/claude-opus-4-6";

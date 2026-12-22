@@ -193,6 +193,12 @@ impl MovedTrigger {
     pub fn finish(&self) {
         self.owner.unlink(&self.call.token());
     }
+
+    /// Whether something stopped the work through its [`CancelHandle`], which
+    /// leaves the trigger with its holder.
+    pub fn is_cancelled(&self) -> bool {
+        self.call.is_cancelled()
+    }
 }
 
 /// Fires the call's trigger when the call ends, unless a move took it first.

@@ -27,8 +27,8 @@ use maki_agent::tools::{
     ToolSource,
 };
 use maki_agent::{
-    AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox, SharedBuf,
-    SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker, receipt_tag,
+    AgentSeed, BufferSnapshot, CallScope, Cutter, EventSender, SessionEndReason, SessionMailbox,
+    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker, receipt_tag,
 };
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
 use mlua::{Function, Lua, MaybeSend, MultiValue, RegistryKey, Table, Value as LuaValue, ffi};
@@ -1136,6 +1136,8 @@ struct LiveTask {
     chat: Option<MakiId>,
     /// The run the moved call reports to. `None` outside a run: never moves.
     mailbox: Option<SessionMailbox>,
+    /// The run's stream, where the host hears how the moved call ended.
+    events: Option<EventSender>,
     /// The call of a subagent, not of the agent owning the session.
     subagent: bool,
     answer: Rc<CallAnswer>,
@@ -1329,6 +1331,7 @@ impl LiveTask {
             replied: false,
             cancel: Fire::Call(cancel),
             mailbox: Some(mailbox.clone()),
+            events: self.events.clone(),
         };
         let registry = BackgroundTasks::of(lua);
         // A refused entry fires the trigger it holds, so the call ends as
@@ -5799,6 +5802,7 @@ async fn run_tool_call(
         .and_then(|a| a.session_id.as_ref())
         .map(SessionRef::id);
     let mailbox = agent.and_then(|a| a.mailbox.clone());
+    let events = agent.map(|a| a.event_tx.clone());
     let subagent = agent.is_some_and(|a| a.task_id.is_some());
     let ctx_ud = match lua.create_userdata(*ctx) {
         Ok(u) => u,
@@ -5823,6 +5827,7 @@ async fn run_tool_call(
             input,
             chat,
             mailbox,
+            events,
             subagent,
             answer,
             move_lock: AsyncMutex::new(()),

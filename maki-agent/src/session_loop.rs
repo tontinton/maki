@@ -479,7 +479,9 @@ mod tests {
         let end = async move {
             started.notified().await;
             match ender {
-                Ender::Control(reason) => control.end(reason),
+                Ender::Control(reason) => {
+                    control.end(reason);
+                }
                 Ender::Parent => parent.fire(),
             }
         };

@@ -1,16 +1,16 @@
-//! The copy of an attached session's events the host folds. Its frontend
-//! renders the events themselves until it reads `SessionEvent`s (WP15), and
-//! `AgentEvent` is no `Clone` on purpose, so the copy is spelled out here,
-//! where a new variant has to be classified.
+//! The copy a host folds of what an in-process UI renders itself, until the
+//! UI reads `SessionEvent`s (WP15). `AgentEvent` is no `Clone` on purpose, so
+//! the copy is spelled out here, where a new variant has to be classified.
 
-use maki_agent::{AgentEvent, Envelope, TurnCompleteEvent};
+use crate::types::{AgentEvent, Envelope, TurnCompleteEvent};
 
-/// A copy of {envelope} for the host's [`crate::Attached::feed`].
-pub fn duplicate(envelope: &Envelope) -> Envelope {
-    Envelope {
-        event: event(&envelope.event),
-        subagent: envelope.subagent.clone(),
-        run_id: envelope.run_id,
+impl Envelope {
+    pub fn duplicate(&self) -> Self {
+        Self {
+            event: event(&self.event),
+            subagent: self.subagent.clone(),
+            run_id: self.run_id,
+        }
     }
 }
 
@@ -33,6 +33,11 @@ fn event(event: &AgentEvent) -> AgentEvent {
             content: content.clone(),
         },
         AgentEvent::ToolDone(done) => AgentEvent::ToolDone(done.clone()),
+        AgentEvent::MovedCallEnded { id, end, done } => AgentEvent::MovedCallEnded {
+            id: id.clone(),
+            end: *end,
+            done: done.clone(),
+        },
         AgentEvent::ToolMovable { id, movable } => AgentEvent::ToolMovable {
             id: id.clone(),
             movable: *movable,
@@ -155,6 +160,8 @@ fn event(event: &AgentEvent) -> AgentEvent {
             kind: *kind,
             text: text.clone(),
         },
+        AgentEvent::SubagentOpened => AgentEvent::SubagentOpened,
+        AgentEvent::HostOnly(envelope) => AgentEvent::HostOnly(Box::new(envelope.duplicate())),
         AgentEvent::SubagentHistory {
             tool_use_id,
             messages,

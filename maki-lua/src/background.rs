@@ -15,8 +15,8 @@ use std::time::Duration;
 use maki_agent::cancel::{CancelHandle, CancelToken, CancelTrigger};
 use maki_agent::{
     Activity, AgentEvent, AgentInput, AgentSeed, BackgroundNotice, Cutter, Delivery, EndReason,
-    Envelope, MovedTrigger, SessionControl, SessionMailbox, TaskEnd, TaskLabel, ToolDoneEvent,
-    result_notice,
+    Envelope, EventSender, MovedTrigger, SessionControl, SessionMailbox, TaskEnd, TaskLabel,
+    ToolDoneEvent, result_notice,
 };
 use maki_storage::id::MakiId;
 use mlua::Lua;
@@ -75,6 +75,12 @@ impl Fire {
             trigger.finish();
         }
     }
+
+    /// Whether a host stopped the work by its call id. That goes through the
+    /// mailbox, past the registry, and only fires the call's token.
+    fn stopped_by_host(&self) -> bool {
+        matches!(self, Self::Call(trigger) if trigger.is_cancelled())
+    }
 }
 
 impl Drop for Fire {
@@ -106,6 +112,9 @@ pub(crate) struct BackgroundTask {
     /// open while the work is out, so the run's receipt survives an agent
     /// respawn.
     pub(crate) mailbox: Option<SessionMailbox>,
+    /// The stream of the run a moved call left, where the host hears how the
+    /// call ended, UI or not. `None` for a session, whose relay tells its end.
+    pub(crate) events: Option<EventSender>,
 }
 
 impl BackgroundTask {
@@ -137,10 +146,24 @@ impl BackgroundTask {
         TaskLabel::new(tool, Some(&self.info.name))
     }
 
+    /// For whoever took the entry out to settle its receipt, so the host hears
+    /// one end per receipt. It goes ahead of the mailbox: once that is settled
+    /// a keep-alive session may end, and its stream takes nothing after.
+    fn tell_host(&self, end: TaskEnd, done: Option<&ToolDoneEvent>) {
+        if let Some(events) = &self.events {
+            events.try_send(AgentEvent::MovedCallEnded {
+                id: self.info.id.clone(),
+                end,
+                done: done.cloned().map(Box::new),
+            });
+        }
+    }
+
     /// Only a moved call holds a receipt, so a session entry has nothing to
     /// report.
     fn report_lost(&self, mailbox: &SessionMailbox) {
         if let Kind::Call { tool } = &self.info.kind {
+            self.tell_host(TaskEnd::Lost, None);
             mailbox.lose(&self.info.id, &self.label(tool));
         }
     }
@@ -513,9 +536,9 @@ impl BackgroundTasks {
         Ok((reply, stopped))
     }
 
-    /// The final reply of a moved call: settles its receipt in the run it
-    /// reports to, closes its task tab and retires the entry, which ends the
-    /// call but not what it left running past its reply. A model's
+    /// The final reply of a moved call: tells the host, settles its receipt in
+    /// the run it reports to, closes its task tab and retires the entry, which
+    /// ends the call but not what it left running past its reply. A model's
     /// `task_stop` that is waiting takes the output instead of the run
     /// getting a notice. Needs no Lua host, so it can land after the host
     /// died.
@@ -525,17 +548,21 @@ impl BackgroundTasks {
         done: ToolDoneEvent,
         ui: Option<UnboundedSender<UiAction>>,
     ) {
-        let Some(task) = self.take(id) else {
+        let Some(mut task) = self.take(id) else {
             tracing::debug!(id, "final reply of a background task that already settled");
             return;
         };
+        if task.cancel.stopped_by_host() {
+            task.stopped.get_or_insert(Cutter::User);
+        }
         task.cancel.finish();
+        let output = done.output.as_text();
+        let (text, display, end) = task.notice(&done, &output);
+        task.tell_host(end, Some(&done));
         if let Some(mailbox) = &task.mailbox {
-            let output = done.output.as_text();
             if self.hand_to_waiter(id, &output) {
                 mailbox.settle(id, None);
             } else {
-                let (text, display, end) = task.notice(&done, &output);
                 mailbox.settle(
                     id,
                     Some(BackgroundNotice {
@@ -772,11 +799,11 @@ pub(crate) mod tests {
     use maki_providers::{RequestOptions, TaskSettled};
     use std::iter;
     use test_case::test_case;
-    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
     use crate::api::agent::plugin_input;
-    use crate::runtime::test_support::call_scope;
+    use crate::runtime::test_support::{call_scope, moved_home};
     use crate::runtime::{TaskCell, TaskScope, lock_cell};
 
     const PLUGIN: &str = "monitor";
@@ -797,6 +824,7 @@ pub(crate) mod tests {
     const KEPT_UNTIL_DELIVER: &str = "a stopped call stays until its final reply";
     const TAB_CLOSED: &str = "the final reply and the stream end reach the task tab";
     const SETTLED_ONCE: &str = "a receipt settles exactly once";
+    const HOST_TOLD_ONCE: &str = "the host hears one end per receipt";
 
     enum Retire {
         Session,
@@ -827,6 +855,7 @@ pub(crate) mod tests {
             replied: false,
             cancel: Fire::Owned(cancel),
             mailbox: None,
+            events: None,
         };
         (entry, token)
     }
@@ -921,6 +950,35 @@ pub(crate) mod tests {
             call: None,
             backgrounded: false,
         }
+    }
+
+    /// A registered call whose ends the returned receiver hears as the host
+    /// does.
+    fn registry_with_hosted_call(
+        session: MakiId,
+        cancel: Option<Fire>,
+    ) -> (BackgroundTasks, UnboundedReceiver<Envelope>) {
+        let registry = BackgroundTasks::default();
+        let (mut call, _token) = call_entry(session, CALL_ID);
+        let (tx, rx) = unbounded_channel();
+        call.events = Some(EventSender::new(tx, TASK_EVENT_RUN_ID));
+        if let Some(cancel) = cancel {
+            call.cancel = cancel;
+        }
+        registry.register(call).unwrap();
+        (registry, rx)
+    }
+
+    /// Each end the host heard, with the output it came with.
+    fn host_ends(events: &mut UnboundedReceiver<Envelope>) -> Vec<(TaskEnd, Option<String>)> {
+        iter::from_fn(|| events.try_recv().ok())
+            .map(|envelope| match envelope.event {
+                AgentEvent::MovedCallEnded { id, end, done } if id == CALL_ID => {
+                    (end, done.map(|done| done.output.as_text()))
+                }
+                other => panic!("{HOST_TOLD_ONCE}: {other:?}"),
+            })
+            .collect()
     }
 
     fn registry_with_call(session: MakiId) -> (BackgroundTasks, CancelToken) {
@@ -1525,6 +1583,85 @@ pub(crate) mod tests {
                 assert!(mailbox.unsettled().is_empty());
             }
         }
+    }
+
+    /// No UI is attached, and whichever path settles the receipt tells the
+    /// host, once. A call whose receipt nobody read never moved for the host.
+    #[test_case(Ending::Delivered, true,  Some((TaskEnd::Finished, Some(OUTPUT))) ; "delivered_before_the_host_died")]
+    #[test_case(Ending::Delivered, false, Some((TaskEnd::Lost, None))             ; "lost_with_the_host_before_its_reply")]
+    #[test_case(Ending::Lost,      true,  Some((TaskEnd::Lost, None))             ; "lost_before_the_host_died")]
+    #[test_case(Ending::Lost,      false, Some((TaskEnd::Lost, None))             ; "lost_with_the_host")]
+    #[test_case(Ending::Abandoned, true,  None                                    ; "abandoned")]
+    fn the_host_hears_of_an_end_once_without_a_ui(
+        ending: Ending,
+        ends_first: bool,
+        told: Option<(TaskEnd, Option<&str>)>,
+    ) {
+        let session = MakiId::generate();
+        let _live = live(session);
+        let (registry, mut events) = registry_with_hosted_call(session, None);
+        let end = MovedEnd::new(registry.clone(), CALL_ID.to_owned(), None);
+        let finish = move || match ending {
+            Ending::Delivered => end.land(Some(done(OUTPUT, false))),
+            Ending::Lost => end.land(None),
+            Ending::Abandoned => drop(end),
+        };
+
+        if ends_first {
+            finish();
+            registry.lose_all();
+        } else {
+            registry.lose_all();
+            finish();
+        }
+
+        let told: Vec<_> = told
+            .into_iter()
+            .map(|(end, output)| (end, output.map(str::to_owned)))
+            .collect();
+        assert_eq!(host_ends(&mut events), told, "{HOST_TOLD_ONCE}");
+    }
+
+    #[tokio::test]
+    async fn the_host_hears_of_an_end_a_waiter_took() {
+        let session = MakiId::generate();
+        let _live = live(session);
+        let (registry, mut events) = registry_with_hosted_call(session, None);
+
+        let (stopped, ()) = tokio::join!(
+            registry.stop_by_model(Some(session), CALL_ID, FOREVER),
+            async { registry.deliver(CALL_ID, done(OUTPUT, true), None) },
+        );
+
+        assert_eq!(stopped.map(|stop| stop.output), Ok(Some(OUTPUT.to_owned())));
+        assert_eq!(
+            host_ends(&mut events),
+            [(TaskEnd::Cancelled, Some(OUTPUT.to_owned()))]
+        );
+    }
+
+    /// A host's cancel reaches the work by the call's id alone, and still
+    /// reads as the user's stop: quiet, and cancelled rather than failed.
+    #[test]
+    fn a_call_the_host_cancelled_ends_cancelled_and_quiet() {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (call, _run, _) = call_scope(false);
+        let handle = call.handle().expect("running");
+        let trigger = call.move_to(moved_home()).expect("first move");
+        let (registry, mut events) = registry_with_hosted_call(session, Some(Fire::Call(trigger)));
+
+        handle.fire();
+        assert!(call.cancel().is_cancelled());
+        registry.deliver(CALL_ID, done(OUTPUT, true), None);
+
+        assert_eq!(
+            host_ends(&mut events),
+            [(TaskEnd::Cancelled, Some(OUTPUT.to_owned()))]
+        );
+        assert!(mailbox.claim_wake().is_empty());
+        let settled = mailbox.drain();
+        assert_eq!(settled[0].settles().unwrap().end, TaskEnd::Cancelled);
     }
 
     /// When the host died first, it already settled the receipt, so the

@@ -62,7 +62,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--session-id <ID>` | Write this run under a chosen id. Errors if a session already exists under it, unless `-r` / `-c` is continuing that same session |
 | `--fork-session` | Copy the resumed session's history under a new id, leaving the original untouched. See [Sessions](/docs/headless/#sessions) |
 | `--max-turns <N>` | Cap agent turns (`--print` and SDK). The result is then `error_max_turns` |
-| `--max-budget-usd <USD>` | Stop the session once its spend, subagents included, reaches this many dollars (`--print` and SDK). The request that crosses the cap finishes, the next one does not start, and the result is `error_max_budget_usd`. A model Maki has no price for never counts toward the cap, and Maki warns once when that happens |
+| `--max-budget-usd <USD>` | Stop the session once its spend, subagents included, reaches this many dollars (`--print` and SDK). The request that crosses the cap finishes, the next one does not start, and the result is `error_max_budget_usd`. Sessions a plugin opens by chat session id with [`maki.agent.session`](/docs/lua-api/#maki-agent-session) are not capped, though the cost `--print` reports includes them. A model Maki has no price for never counts toward the cap, and Maki warns once when that happens |
 | `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, so project instructions are dropped too. Subagents keep their own |
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |

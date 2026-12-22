@@ -20,8 +20,8 @@ use maki_agent::session::{Persist, StoredSession};
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand,
-    HistorySnapshot, InputId, InterruptInput, InterruptSource, ModelSlot, RunLedger, RunOrigin,
-    RunTracker, SessionEndReason, SessionEvents,
+    HistorySnapshot, InputId, InterruptInput, InterruptSource, ModelSlot, RunOrigin, RunTracker,
+    SessionEndReason, SessionEvents, SessionSpend,
 };
 use maki_protocol::{
     BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
@@ -529,7 +529,7 @@ impl SessionRuntime {
     }
 
     /// What the session spends in this process. Final once it ended.
-    pub(crate) fn spend(&self) -> &Arc<RunLedger> {
+    pub(crate) fn spend(&self) -> &SessionSpend {
         &self.handle.spend
     }
 
@@ -571,10 +571,11 @@ impl SessionRuntime {
     }
 
     /// Stops the subagent sessions the root call `call` opened. `false` when
-    /// nothing runs under it.
+    /// it finds none: a session a plugin opened by chat session id, and one
+    /// nested in a moved call whose run ended, answer only to their control.
     pub(crate) fn cancel_subagent(&self, call: &str) -> bool {
-        // The map forgets a call when its run ends, so the subagents of a
-        // call moved to the background are stopped through the call.
+        // The map forgets a call when its run ends, so the subagent a moved
+        // call shares its id with is stopped through the call.
         self.handle.subagent_cancels.cancel(call.to_owned()) || self.cancel_call(call)
     }
 

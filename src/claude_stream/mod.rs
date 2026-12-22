@@ -250,6 +250,10 @@ pub struct ClaudeStream {
     /// A subagent streams its own message, and a background one can do so
     /// while the chat streams another.
     children: HashMap<SessionId, Thread>,
+    /// The sessions plugins opened by chat session id, which this stream
+    /// leaves out: they are no tool call's, and Claude Code names every
+    /// subagent by its call.
+    apart: HashSet<SessionId>,
     tasks: SubagentTasks,
     /// Oldest first. A prompt's result waits for every earlier one's, so an
     /// interrupt never answers a queued prompt before the running one.
@@ -294,6 +298,7 @@ impl ClaudeStream {
             tool_name,
             root: Thread::default(),
             children: HashMap::new(),
+            apart: HashSet::new(),
             tasks: SubagentTasks::new(tool_name),
             owed: VecDeque::new(),
             run: Run::default(),
@@ -614,10 +619,24 @@ impl ClaudeStream {
             Role::User => {}
         }
     }
+
+    /// Whether `event` is about a session in [`Self::apart`]. The view tells
+    /// only while the session runs, so the answer is kept for its end.
+    fn is_apart(&mut self, view: &SessionView, event: &Sequenced) -> bool {
+        let child = match (&event.event, &event.origin) {
+            (SessionEvent::Subagent { origin, .. }, _) | (_, Some(origin)) => &origin.child,
+            _ => return false,
+        };
+        self.apart.contains(child)
+            || (view.is_plugin_session(child) && self.apart.insert(child.clone()))
+    }
 }
 
 impl Encoder for ClaudeStream {
     fn on_event(&mut self, view: &SessionView, event: &Sequenced) {
+        if self.is_apart(view, event) {
+            return;
+        }
         let stamp = event.origin.as_ref();
         match &event.event {
             SessionEvent::RunStarted { cause, .. } if stamp.is_none() => self.run_started(cause),
@@ -771,7 +790,10 @@ fn context_tokens(usage: &TokenUsage) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::{CompactionStage, EndReason, FailureKind, RejectCode, RunId, Seq};
+    use maki_protocol::{
+        CompactionStage, EndReason, FailureKind, RejectCode, RunId, Seq, SubagentEnd,
+        SubagentStatus,
+    };
     use test_case::test_case;
 
     use super::*;
@@ -783,6 +805,9 @@ mod tests {
     const USAGE_LINE: &str = "usage: /review <path>";
     const STREAMED: &str = "Thinking it over";
     const TOOL_CALL: &str = "toolu_1";
+    const MONITOR: &str = "session-1";
+    const PLUGIN: &str = "monitor";
+    const STARTED_AT: u64 = 1_765_000_000_000;
     const MAKI_TOOL: &str = "read";
     const CLAUDE_TOOL: &str = "Read";
     const MODEL: &str = "anthropic/claude-sonnet-4-5";
@@ -1066,6 +1091,49 @@ mod tests {
         let result = only_result(&outputs);
         assert_eq!(result.items, [item(RUNNING)]);
         assert_eq!(result.totals.usage.input, COMPACTION_INPUT);
+    }
+
+    /// A session a plugin opened by chat session id is no tool call's, so
+    /// neither it, what it says nor its end shows. One under a call does.
+    #[test_case(MONITOR, None, false ; "opened_by_chat_id")]
+    #[test_case(MONITOR, Some(TOOL_CALL), true ; "opened_under_a_call")]
+    fn only_a_calls_subagents_show(id: &str, parent_call: Option<&str>, shows: bool) {
+        let origin = Origin {
+            parent_tool_call: ToolCallId(id.into()),
+            child: SessionId(id.into()),
+            depth: 1,
+        };
+        let announced = |ended| SessionEvent::Subagent {
+            origin: origin.clone(),
+            name: PLUGIN.into(),
+            prompt: None,
+            model: None,
+            parent_call: parent_call.map(|call| ToolCallId(call.into())),
+            options: None,
+            started_at: STARTED_AT,
+            context_tokens: None,
+            ended,
+            plugin: Some(PLUGIN.into()),
+        };
+        let end = SubagentEnd {
+            status: SubagentStatus::Done,
+            summary: None,
+        };
+        let said = turn(ANSWER).into_iter().map(|event| Sequenced {
+            origin: Some(origin.clone()),
+            ..root(event)
+        });
+        let mut stream = ClaudeStream::new(true, maki_tool_name);
+        let mut view = SessionView::default();
+        for event in [root(announced(None))]
+            .into_iter()
+            .chain(said)
+            .chain([root(announced(Some(end)))])
+        {
+            view.apply(&event);
+            stream.on_event(&view, &event);
+        }
+        assert_eq!(stream.drain().next().is_some(), shows);
     }
 
     /// An interrupt drops the queued prompt before the running one's run

@@ -18,7 +18,8 @@ use crate::agent::{
 };
 use crate::types::EventSender;
 use crate::{
-    AgentInput, AgentMode, AgentRunParams, RunLedger, RunTotals, SessionMailbox, ToolOutput,
+    AgentInput, AgentMode, AgentRunParams, RunLedger, RunTotals, SessionMailbox, SessionSpend,
+    ToolOutput,
 };
 
 pub const NOTHING_TO_STORE: &str = "session has no messages, nothing to store";
@@ -193,12 +194,13 @@ pub struct SessionTrack {
     history: History,
     gauge: ContextGauge,
     store: SessionStore,
-    /// Every turn's ledger is its child, so a round lands here once, when it
-    /// is paid, even from work that moved off a turn that ended long ago.
-    spend: Arc<RunLedger>,
+    /// Every turn's ledger is a child of its runs' one, so a round lands here
+    /// once, when it is paid, even from work that moved off a turn that ended
+    /// long ago.
+    spend: SessionSpend,
     /// What the session had spent before this process opened it.
     opened_usage: TokenUsage,
-    /// The part of `spend` some turn's ledger reported.
+    /// The part of its runs' spend some turn's ledger reported.
     reported: RunTotals,
     /// A new session hands the keeper nothing until a turn gives it birth,
     /// see [`Self::settle_birth`], so no file is left for a session no model
@@ -234,7 +236,7 @@ impl SessionTrack {
         resumed: Resumed,
         claim: SessionClaim,
         mailbox: SessionMailbox,
-        spend: Arc<RunLedger>,
+        spend: SessionSpend,
         events: EventSender,
         cwd: &str,
         persist: Box<dyn Persist>,
@@ -305,8 +307,8 @@ impl SessionTrack {
     /// A [`Self::turn`] with no input, like a `/compact`, so the settings
     /// stay what the last turn ran under.
     pub fn turn_as_before(&mut self, model_spec: String) -> SessionTurn<'_> {
-        let unreported = self.spend.totals().since(&self.reported);
-        let ledger = RunLedger::carrying(&self.spend, unreported);
+        let unreported = self.spend.runs.totals().since(&self.reported);
+        let ledger = RunLedger::carrying(&self.spend.runs, unreported);
         Arc::make_mut(&mut self.store.session).set_model(model_spec);
         self.store.publish_header(true);
         SessionTurn {
@@ -598,6 +600,7 @@ mod tests {
     const LATE_INPUT_TOKENS: u64 = 300;
     const LATE_REPORTED: &str = "the next turn must report what moved work spent after its turn";
     const LATE_REPORTED_ONCE: &str = "late spend already reported must not be billed twice";
+    const APART_ON_NO_BILL: &str = "what a plugin's own session spends is on no run's bill or cap";
     const LATE_STORED: &str =
         "what moved work spent after the last turn must count once, with no turn to carry it";
 
@@ -657,7 +660,7 @@ mod tests {
             resumed,
             claim,
             mailbox,
-            Arc::default(),
+            SessionSpend::default(),
             unheard(),
             CWD,
             Box::new(WriteThrough),
@@ -1198,13 +1201,13 @@ mod tests {
     #[test_case(1 ; "a turn carried part of it")]
     fn spend_after_the_last_turn_lands_when_the_track_drops(turns_after_move: u32) {
         let tmp = TempDir::new().unwrap();
-        let spend = Arc::<RunLedger>::default();
+        let spend = SessionSpend::default();
         let mailbox = SessionMailbox::register(session_id());
         let mut track = SessionTrack::open(
             resumed(),
             claim(&tmp),
             mailbox,
-            Arc::clone(&spend),
+            spend.clone(),
             unheard(),
             CWD,
             Box::new(WriteThrough),
@@ -1233,6 +1236,47 @@ mod tests {
         );
     }
 
+    /// A session a plugin opened by the chat's id bills apart from every run,
+    /// and the budget cap never sees it. The file holds it all the same, so a
+    /// resume starts from what the last close reported, and adds to that.
+    #[test]
+    fn spend_apart_from_every_run_is_stored_once_and_resumed() {
+        let tmp = TempDir::new().unwrap();
+        let mut held = resumed();
+        for opened in 1..=TURNS {
+            let spend = SessionSpend {
+                runs: Arc::new(RunLedger::capped(TURN_COST + LATE_COST)),
+                ..SessionSpend::default()
+            };
+            let mut track = SessionTrack::open(
+                held,
+                claim(&tmp),
+                SessionMailbox::register(session_id()),
+                spend.clone(),
+                unheard(),
+                CWD,
+                Box::new(WriteThrough),
+            );
+            drop(turn_leaving_moved_work(&mut track));
+            let plugin = RunLedger::child(&spend.apart);
+            plugin.add(tokens(LATE_INPUT_TOKENS), Some(LATE_COST), None);
+            let next = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
+            assert_eq!(next.ledger().totals().usage.input, 0, "{APART_ON_NO_BILL}");
+            assert!(!next.ledger().exhausted(), "{APART_ON_NO_BILL}");
+            drop(next);
+            drop(track);
+
+            assert_eq!(spend.totals().cost, Some(TURN_COST + LATE_COST));
+            let stored = load(&tmp);
+            assert_eq!(
+                stored.token_usage.input,
+                opened * (TURN_INPUT_TOKENS + LATE_INPUT_TOKENS),
+                "{LATE_STORED}"
+            );
+            held = Resumed::stored(SessionRef::from(session_id()), stored);
+        }
+    }
+
     /// `-p` lapsing with a moved call out: the driver's mailbox clones are
     /// gone by the time late spend makes the dropped track write. That write
     /// must still store the receipt, or a resume never tells the model its
@@ -1247,7 +1291,7 @@ mod tests {
             Resumed::empty(SessionRef::from(id)),
             claim,
             mailbox.clone(),
-            Arc::default(),
+            SessionSpend::default(),
             unheard(),
             CWD,
             Box::new(WriteThrough),

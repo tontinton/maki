@@ -183,8 +183,9 @@ impl Chat {
     /// A run is working from any event of its own to its `Done` or `Error`.
     /// A run woken by a moved call's result opens without a prompt, so no
     /// single event marks the start. What trails a run, its transcript, its
-    /// close and frozen renders, says nothing either way. Only a plugin task
-    /// goes idle, but any run's own event means it no longer waits on auth.
+    /// close, frozen renders, what its moved calls report and what is the
+    /// host's alone, says nothing either way. Only a plugin task goes idle,
+    /// but any run's own event means it no longer waits on auth.
     pub(crate) fn track_run(&mut self, event: &AgentEvent) {
         let idle = match event {
             AgentEvent::Done { .. } | AgentEvent::Error { .. } => true,
@@ -194,6 +195,10 @@ impl Chat {
             | AgentEvent::HistoryCut { .. }
             | AgentEvent::RewindMissed
             | AgentEvent::StreamClosed
+            | AgentEvent::MovedCallEnded { .. }
+            | AgentEvent::ToolParts { .. }
+            | AgentEvent::ToolMovable { .. }
+            | AgentEvent::HostOnly(_)
             | AgentEvent::ToolSnapshot { .. }
             | AgentEvent::ToolHeaderSnapshot { .. }
             | AgentEvent::LiveToolBuf { .. } => return,
@@ -298,6 +303,11 @@ impl Chat {
             }
             // Parts belong to `/tasks`, which the App keeps, never to a transcript.
             AgentEvent::ToolParts { .. } => {}
+            // The host's, see `TabStream::pass_on`. The App hears the same as
+            // `UiAction`s.
+            AgentEvent::MovedCallEnded { .. }
+            | AgentEvent::SubagentOpened
+            | AgentEvent::HostOnly(_) => {}
             AgentEvent::Done { .. } => {
                 self.messages_panel.flush();
                 return ChatEventResult::Done;
@@ -1053,7 +1063,7 @@ mod tests {
     use super::*;
     use crate::components::{IMAGE_PLACEHOLDER, PluginItemRole};
     use maki_agent::{
-        AgentEvent, DoneReason, RunTotals, ToolDoneEvent, ToolOutput, ToolStartEvent,
+        AgentEvent, DoneReason, Envelope, RunTotals, ToolDoneEvent, ToolOutput, ToolStartEvent,
         TurnCompleteEvent,
     };
     use maki_config::UiConfig;
@@ -1869,6 +1879,10 @@ mod tests {
     #[test_case(AgentEvent::ObservationLine { text: USER_TEXT.into(), detail: None, markdown: false, end: None }, TaskStatus::Working ; "a_woken_run_lands_its_notice")]
     #[test_case(AgentEvent::SubagentHistory { tool_use_id: TASK_ID.into(), messages: Vec::new() }, TaskStatus::Idle ; "transcript_trails_the_run")]
     #[test_case(AgentEvent::StreamClosed, TaskStatus::Idle ; "close_trails_the_run")]
+    #[test_case(moved_call_ended(), TaskStatus::Idle ; "a_call_it_moved_ends")]
+    #[test_case(parts_reported(), TaskStatus::Idle ; "a_call_it_moved_reports_parts")]
+    #[test_case(movable_told(), TaskStatus::Idle ; "a_call_tells_if_it_can_move")]
+    #[test_case(host_only(), TaskStatus::Idle ; "the_host_alone_is_told")]
     fn only_a_run_event_brings_an_idle_task_back(event: AgentEvent, status: TaskStatus) {
         let mut sub = subagent_chat();
         sub.plugin = Some(TASK_PLUGIN.into());
@@ -1882,6 +1896,53 @@ mod tests {
         sub.track_run(&event);
 
         assert_eq!(sub.task_status(), status);
+    }
+
+    fn moved_call_ended() -> AgentEvent {
+        AgentEvent::MovedCallEnded {
+            id: TASK_ID.into(),
+            end: TaskEnd::Finished,
+            done: None,
+        }
+    }
+
+    fn parts_reported() -> AgentEvent {
+        AgentEvent::ToolParts {
+            id: TASK_ID.into(),
+            parts: Vec::new(),
+        }
+    }
+
+    fn movable_told() -> AgentEvent {
+        AgentEvent::ToolMovable {
+            id: TASK_ID.into(),
+            movable: false,
+        }
+    }
+
+    fn host_only() -> AgentEvent {
+        AgentEvent::HostOnly(Box::new(Envelope {
+            event: AgentEvent::TextDelta {
+                text: USER_TEXT.into(),
+            },
+            subagent: None,
+            run_id: 0,
+        }))
+    }
+
+    #[test_case(moved_call_ended() ; "a_call_it_moved_ends")]
+    #[test_case(parts_reported() ; "a_call_it_moved_reports_parts")]
+    #[test_case(movable_told() ; "a_call_tells_if_it_can_move")]
+    #[test_case(host_only() ; "the_host_alone_is_told")]
+    fn a_task_parked_on_a_login_stays_parked(event: AgentEvent) {
+        let mut sub = subagent_chat();
+        sub.plugin = Some(TASK_PLUGIN.into());
+        sub.auth_parked = true;
+
+        sub.track_run(&event);
+
+        assert!(sub.auth_parked);
+        assert_eq!(sub.task_status(), TaskStatus::Working);
     }
 
     const STEER_TEXT: &str = "keep going";

@@ -1419,9 +1419,11 @@ fn subagent_update(
 
 /// Whether a cancel can still stop the call's work, or with `terminal` the
 /// process of its terminal, as v2 `tool_call/cancel` and `terminal/cancel`
-/// ask.
+/// ask. A moved call has its receipt's status, and its work runs on until
+/// its end.
 pub fn cancellable(call: &ToolCall, terminal: bool) -> bool {
-    let runs = matches!(call.status, ToolStatus::Pending | ToolStatus::Running);
+    let runs =
+        call.backgrounded || matches!(call.status, ToolStatus::Pending | ToolStatus::Running);
     runs && (!terminal || (call.tool == BASH_TOOL && !exited(call)))
 }
 
@@ -2703,6 +2705,36 @@ mod tests {
             .event(tool_call(GREP_TOOL, None, Some(output)))
             .remove(0);
         assert_eq!(done.pointer(CAPABILITIES_POINTER), Some(&Value::Null));
+    }
+
+    /// A process is offered on its terminal as well as on its call.
+    #[test_case(TOOL, &[TERMINAL_UPDATE, TOOL_CALL_UPDATE] ; "a_process")]
+    #[test_case(GREP_TOOL, &[TOOL_CALL_UPDATE] ; "other_work")]
+    fn a_moved_call_can_be_cancelled_until_its_end(tool: &str, told: &[&str]) {
+        let cancelling = Abilities {
+            cancel_tool: true,
+            ..Abilities::default()
+        };
+        let mut wired = Wired::able(Peer::Plain, cancelling);
+        let mut tell = |backgrounded| {
+            let mut event = tool_call(tool, None, Some(output(TEXT, Vec::new())));
+            if let SessionEvent::ToolCall { call } = &mut event {
+                call.backgrounded = backgrounded;
+            }
+            wired.event(event)
+        };
+
+        let moved = tell(true);
+        let ended = tell(false);
+
+        assert_eq!(kinds(&moved), told);
+        assert_eq!(kinds(&ended), told);
+        for update in &moved {
+            assert_eq!(update.pointer(CANCEL_POINTER), Some(&json!({})));
+        }
+        for update in &ended {
+            assert_eq!(update.pointer(CAPABILITIES_POINTER), Some(&Value::Null));
+        }
     }
 
     #[test]

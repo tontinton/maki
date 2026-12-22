@@ -598,7 +598,9 @@ impl Drop for GoneGuard {
 
 /// Ordinary events, all at `seq`, that fold to `view` from an empty one
 /// (decision 11): the full-replace state, then each thread's history, runs,
-/// calls, spend and what is still streaming, then the asks.
+/// calls, spend and what is still streaming, then the asks. The background
+/// list follows the root's calls, as it does live, so it names only calls the
+/// client heard of.
 fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     let mut prefix = Prefix {
         seq,
@@ -646,13 +648,13 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     prefix.replace(&view.mcp, |servers| SessionEvent::Mcp { servers });
     prefix.replace(&view.plan, |entries| SessionEvent::Plan { entries });
     prefix.replace(&view.queue, |items| SessionEvent::Queue { items });
-    prefix.replace(&view.background, |tasks| SessionEvent::Background { tasks });
     prefix.replace(&view.clients, |clients| SessionEvent::Clients { clients });
     let model = view
         .config
         .as_ref()
         .map_or("", |config| config.model.as_str());
     prefix.thread(None, &view.root, view.context.as_ref(), model);
+    prefix.replace(&view.background, |tasks| SessionEvent::Background { tasks });
     for subagent in view.subagents.values() {
         prefix.push(
             None,

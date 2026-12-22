@@ -15,7 +15,7 @@ use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
 use crate::tools::registry::HeaderFuture;
 use crate::tools::{BackgroundFor, FileAccess, ToolContext, ToolRegistry, interpreter_ctx};
-use crate::{AgentConfig, AgentMode, EventSender, ModelSlot, ToolOutputLines};
+use crate::{AgentConfig, AgentMode, EventSender, ModelSlot, RunLedger, ToolOutputLines};
 
 pub const BACKGROUND_PLAN_WRITE_DENIED: &str =
     "the chat is in plan mode, so background sessions can't change files";
@@ -339,6 +339,13 @@ pub struct AgentSeed {
     pub timeouts: Timeouts,
     pub file_access: Arc<FileAccess>,
     pub model_policy: Arc<ModelPolicy>,
+    /// The session's own stream, where a host hears of the sessions plugins
+    /// open on it by its id.
+    pub events: EventSender,
+    /// What those sessions bill, see [`SessionSpend::apart`].
+    ///
+    /// [`SessionSpend::apart`]: crate::SessionSpend::apart
+    pub apart: Arc<RunLedger>,
     /// The chat's thinking and whether it plans, as the user has them right
     /// now. The UI keeps them fresh even before the first message, so
     /// background work never thinks harder than the user asked. We keep a bool
@@ -808,6 +815,8 @@ impl AgentSeed {
         mcp: Option<McpSession>,
         timeouts: Timeouts,
         model_policy: Arc<ModelPolicy>,
+        events: EventSender,
+        apart: Arc<RunLedger>,
     ) -> Self {
         Self {
             session_id,
@@ -819,6 +828,8 @@ impl AgentSeed {
             timeouts,
             file_access: FileAccess::fresh(),
             model_policy,
+            events,
+            apart,
             chat_settings: Mutex::default(),
             instruction_files: ArcSwap::from_pointee(default_instruction_files()),
         }
@@ -876,6 +887,7 @@ impl AgentSeed {
             opts: self.chat_opts(),
             model_policy: Arc::clone(&self.model_policy),
             instruction_files: self.instruction_files.load_full(),
+            ledger: Arc::clone(&self.apart),
             ..interpreter_ctx(
                 &AgentMode::Build,
                 &EventSender::new(sink, UNATTENDED_RUN_ID),
@@ -1529,6 +1541,13 @@ mod tests {
             seed.tool_context(CancelToken::none()).instruction_files,
             resolved
         );
+    }
+
+    #[test]
+    fn work_on_the_seed_bills_apart_from_the_runs() {
+        let seed = stub_seed(MakiId::generate());
+        let ledger = seed.tool_context(CancelToken::none()).ledger;
+        assert!(Arc::ptr_eq(&ledger, &seed.apart));
     }
 
     /// A chat that is gone can't tell us it stopped planning.

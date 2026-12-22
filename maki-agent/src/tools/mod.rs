@@ -907,6 +907,8 @@ pub mod test_support {
             None,
             Timeouts::default(),
             Arc::default(),
+            EventSender::new(unbounded_channel().0, 0),
+            Arc::default(),
         )
     }
 

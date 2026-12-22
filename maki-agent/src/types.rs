@@ -823,6 +823,15 @@ pub enum AgentEvent {
         content: String,
     },
     ToolDone(Box<ToolDoneEvent>),
+    /// A call that moved to the background ended, told once by whatever
+    /// settled its receipt. The work races its receipt on another task, so
+    /// this may come before the `ToolDone` that says the call moved.
+    MovedCallEnded {
+        id: String,
+        end: TaskEnd,
+        /// The final result, `None` for a call that ended without one.
+        done: Option<Box<ToolDoneEvent>>,
+    },
     /// A running top-level call gained (`true`) or lost a background hook, so
     /// a Ctrl+B press would move it now.
     ToolMovable {
@@ -960,6 +969,16 @@ pub enum AgentEvent {
         tool_use_id: String,
         messages: Vec<Message>,
     },
+    /// Stamped with a session a plugin opened by chat session id, ahead of
+    /// its first prompt. No call opened it, so no run's bill holds what it
+    /// spends.
+    SubagentOpened,
+    /// What background work said that the TUI already draws from its own
+    /// channel. It rides the session's stream so the host hears it in order,
+    /// and the tab passes it on without looking. Goes once the TUI renders
+    /// from `SessionEvent`s (WP15).
+    #[serde(skip)]
+    HostOnly(Box<Envelope>),
     ToolSnapshot {
         id: String,
         snapshot: BufferSnapshot,
@@ -1509,6 +1528,23 @@ impl RunLedger {
     }
 }
 
+/// What a session spends in this process: its runs, and apart from them the
+/// sessions plugins open by its id. No run's bill holds what those spend and
+/// no budget cap stops them, but the session's totals and its file count it.
+#[derive(Debug, Clone, Default)]
+pub struct SessionSpend {
+    pub runs: Arc<RunLedger>,
+    pub apart: Arc<RunLedger>,
+}
+
+impl SessionSpend {
+    pub fn totals(&self) -> RunTotals {
+        let mut totals = self.runs.totals();
+        totals += self.apart.totals();
+        totals
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SubagentInfo {
     pub parent_tool_use_id: String,
@@ -1612,10 +1648,16 @@ impl Envelope {
     }
 
     /// Whether this is the chat's own turn speaking: not a subagent, and not
-    /// a finished subagent's transcript, which a moved task hands over
-    /// between turns.
+    /// what a moved call says between turns: its parts, its end and a
+    /// finished subagent's transcript.
     pub fn is_chat_turn(&self) -> bool {
-        self.subagent.is_none() && !matches!(self.event, AgentEvent::SubagentHistory { .. })
+        self.subagent.is_none()
+            && !matches!(
+                self.event,
+                AgentEvent::SubagentHistory { .. }
+                    | AgentEvent::MovedCallEnded { .. }
+                    | AgentEvent::ToolParts { .. }
+            )
     }
 
     /// The marker that ends the stream it rides. A subagent's own close is

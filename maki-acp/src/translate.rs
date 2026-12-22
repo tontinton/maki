@@ -126,17 +126,22 @@ pub fn tool_pending(id: &str, name: &str) -> SessionUpdate {
 }
 
 /// A call's update as its status moves: announced, started, then ended.
-/// `before` is the status the client last heard, `None` for a call it never
-/// heard of. Anything else about a call is not something v1 says.
+/// `before` is the call as the client last heard of it, `None` for one it
+/// never did. A call that moved to the background ended with its receipt, and
+/// ends again with its result, maybe after its turn: v1 lets an update come at
+/// any time and replaces the fields it names. Anything else about a call is
+/// not something v1 says.
 pub fn tool_call(
     call: &HostToolCall,
-    before: Option<&ToolStatus>,
+    before: Option<&HostToolCall>,
     cwd: &Path,
     home: Option<&Path>,
 ) -> Option<SessionUpdate> {
-    let was_open =
-        before.is_none_or(|status| matches!(status, ToolStatus::Pending | ToolStatus::Running));
-    match (&call.status, before) {
+    let status = before.map(|before| &before.status);
+    let was_open = status
+        .is_none_or(|status| matches!(status, ToolStatus::Pending | ToolStatus::Running))
+        || before.is_some_and(|before| before.backgrounded && !call.backgrounded);
+    match (&call.status, status) {
         (ToolStatus::Pending, None) => Some(tool_pending(&call.id.0, &call.tool)),
         (ToolStatus::Running, None | Some(ToolStatus::Pending)) => {
             Some(tool_start(call, cwd, home))
@@ -790,6 +795,7 @@ mod tests {
     const HOME: &str = "/home/user";
     const EDIT_TOOL: &str = "edit";
     const CALL_ID: &str = "t-1";
+    const MOVED_AT: u64 = 1_765_000_000_000;
     const PERMISSION_ID: &str = "tu-perm";
     const PERMISSION_TITLE: &str = "write: src/main.rs";
     const REL_PATH: &str = "src/main.rs";
@@ -1025,8 +1031,41 @@ mod tests {
     }
 
     fn update_json(call: &HostToolCall, before: Option<&ToolStatus>) -> Option<Value> {
+        let before = before.map(|status| HostToolCall {
+            status: status.clone(),
+            ..call.clone()
+        });
+        update_after(call, before.as_ref())
+    }
+
+    fn update_after(call: &HostToolCall, before: Option<&HostToolCall>) -> Option<Value> {
         tool_call(call, before, Path::new(CWD), Some(Path::new(HOME)))
             .map(|update| serde_json::to_value(update).unwrap())
+    }
+
+    /// A client hears a moved call end a second time, with its result, and
+    /// nothing of what the call still says after that.
+    #[test_case(ToolStatus::Done, "completed" ; "finished")]
+    #[test_case(ToolStatus::Error, "failed" ; "failed")]
+    #[test_case(ToolStatus::Cancelled, "failed" ; "cancelled")]
+    fn a_moved_calls_end_updates_the_call(status: ToolStatus, told: &str) {
+        let receipt = HostToolCall {
+            backgrounded: true,
+            moved_at: Some(MOVED_AT),
+            ..call("bash", ToolStatus::Done, None)
+        };
+        let ended = HostToolCall {
+            status,
+            backgrounded: false,
+            ended_at: Some(MOVED_AT),
+            ..receipt.clone()
+        };
+
+        let update = update_after(&ended, Some(&receipt)).unwrap();
+
+        assert_eq!(update["status"], told);
+        assert_eq!(update_after(&receipt, Some(&receipt)), None);
+        assert_eq!(update_after(&ended, Some(&ended)), None);
     }
 
     fn start_locations(tool: &str, raw_input: Option<Value>) -> Option<Value> {

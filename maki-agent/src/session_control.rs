@@ -152,14 +152,18 @@ impl SessionControl {
         Ok(())
     }
 
-    /// The first reason sticks, whoever ends the session after it.
-    pub fn end(&self, reason: EndReason) {
+    /// The first reason sticks, whoever ends the session after it. Says
+    /// whether this one did, so a host can tell a stop that landed from one
+    /// that came after the end.
+    pub fn end(&self, reason: EndReason) -> bool {
         let mut state = self.lock();
-        if self.end_reason(&state).is_none() {
+        let first = self.end_reason(&state).is_none();
+        if first {
             state.ended = Some(reason);
         }
         drop(state);
         self.cancel.handle().fire();
+        first
     }
 
     /// Durations count from here, since a host can first hear of the session
@@ -390,8 +394,8 @@ mod tests {
     #[test_case(EndReason::Stopped(Cutter::Parent), EndReason::Closed ; "stopped_then_closed")]
     fn the_first_end_reason_sticks_and_refuses_every_send(first: EndReason, second: EndReason) {
         let control = SessionControl::default();
-        control.end(first);
-        control.end(second);
+        assert!(control.end(first));
+        assert!(!control.end(second));
 
         assert!(control.token().is_cancelled());
         assert_eq!(control.ended(), Some(first));
@@ -404,7 +408,7 @@ mod tests {
         let (parent_trigger, parent) = CancelToken::new();
         let control = SessionControl::new(&parent);
         parent_trigger.cancel();
-        control.end(EndReason::Closed);
+        assert!(!control.end(EndReason::Closed));
 
         assert_eq!(control.ended(), Some(EndReason::Cancelled));
         assert_eq!(queue(&control, FIRST), Err(EndReason::Cancelled));

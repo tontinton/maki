@@ -22,8 +22,8 @@ use maki_protocol::{
     PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode, ResumePoint,
     RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
     SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind, SubagentStatus,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolStatus,
-    UiEvent, UiRequest, UiSupport, WinId, feature,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall, ToolCallId,
+    ToolStatus, UiEvent, UiRequest, UiSupport, WinId, feature,
 };
 use maki_providers::Role;
 use maki_storage::id::MakiId;
@@ -33,8 +33,10 @@ use tokio::task::unconstrained;
 use super::EXCLUDED_MODEL;
 use super::provider::Turn;
 use super::tools::{
-    ANSWERABLE_FIELD, DELEGATE_TOOL, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, LINES_FIELD, LIVE_LINES,
-    LIVE_TOOL, NO_ANSWER, SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD, subagent_options, took,
+    ANSWERABLE_FIELD, DELEGATE_TOOL, DETACHED_RAN, DETACHED_RECEIPT, DETACHED_TOOL, DetachedEnd,
+    END_FIELD, GUARDED_RAN, GUARDED_TOOL, HOLD_TOOL, LINES_FIELD, LIVE_LINES, LIVE_TOOL,
+    NESTED_FIELD, NO_ANSWER, OUTLIVE_TOOL, STOPPED, SUBAGENT_CALL, SUBAGENT_FIELD, TARGET_FIELD,
+    subagent_options, took,
 };
 use super::ui::{
     BIND_KEY, BROADCAST_KEY, CALL_KEY, FLASH_KEY, FLOAT_KEY, REFUSED, hint, keymap, plugin_command,
@@ -59,6 +61,7 @@ const SECOND_GUARDED_CALL: &str = "toolu_guarded_again";
 const DELEGATE_CALL: &str = "toolu_delegate";
 const HELD_CALL: &str = "toolu_held";
 const LIVE_CALL: &str = "toolu_live";
+const MOVED_CALL: &str = "toolu_moved";
 /// What streams before the provider fails and the agent retries.
 const PARTIAL: &str = "half an answer";
 const UNKNOWN_CALL: &str = "toolu_never_made";
@@ -131,6 +134,13 @@ const BTW_ID: &str = "btw-1";
 const BTW_QUESTION: &str = "what did the last turn change";
 const BTW_NOT_OURS: &str = "a side question's updates name who asked it";
 const BTW_NOT_ENDED: &str = "a cancel is the last word of the side question it stops";
+const NOT_ONE_FINAL: &str = "a moved call ends exactly once";
+const NOT_LISTED_WHILE_IT_RAN: &str =
+    "the background list names a moved call from its move to its end, and no longer";
+const BACKGROUND_LOST: &str = "a client that attaches later folds the same background work";
+const NOT_ANNOUNCED: &str = "a subagent is announced as it opens";
+const ENDED_WITH_ITS_RUN: &str = "the run's end leaves this subagent running";
+const ENDED_TOO_LATE: &str = "a session's end ends its background work first";
 const CONTEXT_CAP: u32 = 50_000;
 /// Any window: the scripted plugin only closes it.
 const WINDOW: WinId = WinId(0);
@@ -187,6 +197,13 @@ pub enum Case {
     ConfigChangesApply,
     BtwRunsBesideTheSession,
     McpToggleNeedsServers,
+    MovedCallFinishes,
+    MovedCallIsCancelled,
+    MovedCallIsLost,
+    MovedCallEndsAsItMoves,
+    MovedCallEndsWithItsSession,
+    CancelSubagentStopsAPluginSession,
+    CancelSubagentStopsANestedSession,
 }
 
 /// Runs a test once per [`Case`], which the caller has in scope, so a case
@@ -239,6 +256,13 @@ macro_rules! every_case {
         #[test_case::test_case(Case::ConfigChangesApply ; "config_changes_apply")]
         #[test_case::test_case(Case::BtwRunsBesideTheSession ; "btw_runs_beside_the_session")]
         #[test_case::test_case(Case::McpToggleNeedsServers ; "mcp_toggle_needs_servers")]
+        #[test_case::test_case(Case::MovedCallFinishes ; "moved_call_finishes")]
+        #[test_case::test_case(Case::MovedCallIsCancelled ; "moved_call_is_cancelled")]
+        #[test_case::test_case(Case::MovedCallIsLost ; "moved_call_is_lost")]
+        #[test_case::test_case(Case::MovedCallEndsAsItMoves ; "moved_call_ends_as_it_moves")]
+        #[test_case::test_case(Case::MovedCallEndsWithItsSession ; "moved_call_ends_with_its_session")]
+        #[test_case::test_case(Case::CancelSubagentStopsAPluginSession ; "cancel_subagent_stops_a_plugin_session")]
+        #[test_case::test_case(Case::CancelSubagentStopsANestedSession ; "cancel_subagent_stops_a_nested_session")]
         $(#[$attr])*
         async fn $name($case: Case) $body
     };
@@ -273,9 +297,20 @@ impl Case {
                 vec![Turn::Text(REPLY)]
             }
             Self::CancelToolStopsOneCall => held_then_reply(false).into(),
+            Self::MovedCallFinishes => moved_then_reply(DetachedEnd::Finished).into(),
+            Self::MovedCallIsCancelled | Self::MovedCallEndsWithItsSession => {
+                moved_then_reply(DetachedEnd::Stopped).into()
+            }
+            Self::MovedCallIsLost => moved_then_reply(DetachedEnd::Lost)
+                .into_iter()
+                .chain([Turn::Text(REPLY)])
+                .collect(),
+            Self::MovedCallEndsAsItMoves => moved_then_reply(DetachedEnd::LostAsItMoves).into(),
             Self::CancelSubagentStopsIt | Self::SubagentSendReachesIt => {
                 held_then_reply(true).into()
             }
+            Self::CancelSubagentStopsAPluginSession => outlive_then_reply(false).into(),
+            Self::CancelSubagentStopsANestedSession => outlive_then_reply(true).into(),
             Self::QueuedPromptSteersTheRun
             | Self::SteerJoinsTheRun
             | Self::RemoveNeverCutsTheRun => held_then_reply(false).into(),
@@ -390,6 +425,23 @@ impl Case {
             Self::ConfigChangesApply => config_changes_apply(api, cwd).await,
             Self::BtwRunsBesideTheSession => btw_runs_beside_the_session(api, cwd).await,
             Self::McpToggleNeedsServers => mcp_toggle_needs_servers(api, cwd).await,
+            Self::MovedCallFinishes => {
+                moved_call_ends_on_its_own(api, cwd, ToolStatus::Done, DETACHED_RAN).await;
+            }
+            Self::MovedCallIsCancelled => moved_call_is_cancelled(api, cwd).await,
+            Self::MovedCallIsLost => moved_call_is_lost(api, cwd).await,
+            Self::MovedCallEndsAsItMoves => {
+                moved_call_ends_on_its_own(api, cwd, ToolStatus::Error, DETACHED_RECEIPT).await;
+            }
+            Self::MovedCallEndsWithItsSession => {
+                moved_call_ends_with_its_session(api, cwd).await;
+            }
+            Self::CancelSubagentStopsAPluginSession => {
+                cancel_stops_an_outliving_subagent(api, cwd, false).await;
+            }
+            Self::CancelSubagentStopsANestedSession => {
+                cancel_stops_an_outliving_subagent(api, cwd, true).await;
+            }
         }
     }
 }
@@ -412,6 +464,20 @@ fn guarded_then_reply(call: &'static str) -> [Turn; 2] {
 fn held_then_reply(subagent: bool) -> [Turn; 2] {
     [
         Turn::tool(HELD_CALL, HOLD_TOOL, json!({ SUBAGENT_FIELD: subagent })),
+        Turn::Text(REPLY),
+    ]
+}
+
+fn moved_then_reply(end: DetachedEnd) -> [Turn; 2] {
+    [
+        Turn::tool(MOVED_CALL, DETACHED_TOOL, json!({ END_FIELD: end })),
+        Turn::Text(REPLY),
+    ]
+}
+
+fn outlive_then_reply(nested: bool) -> [Turn; 2] {
+    [
+        Turn::tool(MOVED_CALL, OUTLIVE_TOOL, json!({ NESTED_FIELD: nested })),
         Turn::Text(REPLY),
     ]
 }
@@ -2235,6 +2301,43 @@ async fn cancel_tool_stops_one_call(api: &dyn SessionApi, cwd: &Path) {
     api.close(info.id).await.expect(CLOSE_FAILED);
 }
 
+async fn subagent_ended(watch: &mut Watch, child: &SessionId) -> SubagentStatus {
+    watch
+        .find(|event| match &event.event {
+            SessionEvent::Subagent {
+                origin,
+                ended: Some(end),
+                ..
+            } if origin.child == *child => Some(end.status.clone()),
+            _ => None,
+        })
+        .await
+}
+
+/// A subagent that outlived the run it was opened in, which no longer holds
+/// its stop, is cancelled like any other. The moved call it is `nested` in
+/// runs on.
+async fn cancel_stops_an_outliving_subagent(api: &dyn SessionApi, cwd: &Path, nested: bool) {
+    let (session, mut watch) = moved_run(api, cwd).await;
+    let subagents = &watch.view.subagents;
+    let child = subagents.keys().next().expect(NOT_ANNOUNCED).clone();
+    assert_eq!(subagents[&child].ended, None, "{ENDED_WITH_ITS_RUN}");
+
+    let stopped = api
+        .send(&watch.id, key(SECOND), stop_subagent(&child))
+        .await;
+    assert_eq!(stopped, Ok(CommandAck::Accepted));
+    assert_eq!(
+        subagent_ended(&mut watch, &child).await,
+        SubagentStatus::Cancelled
+    );
+    assert_eq!(watch.view.background.len(), usize::from(nested));
+
+    let again = api.send(&watch.id, key(THIRD), stop_subagent(&child)).await;
+    assert!(rejected_with(&again, &RejectCode::NotRunning), "{again:?}");
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
 /// A cancel stops the one subagent it names, which ends cancelled, and its
 /// parent run goes on to its end. A subagent that ended, or was never
 /// announced, is refused as not running.
@@ -2263,17 +2366,10 @@ async fn cancel_subagent_stops_it(api: &dyn SessionApi, cwd: &Path) {
         .send(&watch.id, key(SECOND), stop_subagent(&child))
         .await;
     assert_eq!(stopped, Ok(CommandAck::Accepted));
-    let status = watch
-        .find(|event| match &event.event {
-            SessionEvent::Subagent {
-                origin,
-                ended: Some(end),
-                ..
-            } if origin.child == child => Some(end.status.clone()),
-            _ => None,
-        })
-        .await;
-    assert_eq!(status, SubagentStatus::Cancelled);
+    assert_eq!(
+        subagent_ended(&mut watch, &child).await,
+        SubagentStatus::Cancelled
+    );
     let (outcome, _) = watch.run_ended().await;
     assert!(ended_on_its_own(&outcome), "{outcome:?}");
     let again = api.send(&watch.id, key(THIRD), stop_subagent(&child)).await;
@@ -2713,4 +2809,141 @@ async fn retry_and_cancel_keep_the_transcript(api: &dyn SessionApi, cwd: &Path) 
         "{TRANSCRIPT_DIVERGED}"
     );
     api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// Runs the prompt whose call moves, to the end of its run.
+async fn moved_run(api: &dyn SessionApi, cwd: &Path) -> (SessionId, Watch) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    (session, watch)
+}
+
+/// Reads until the moved call ended and left the background list.
+async fn moved_call_ended(watch: &mut Watch) {
+    while watch.call(MOVED_CALL).backgrounded || !watch.view.background.is_empty() {
+        watch.find(|_| Some(())).await;
+    }
+}
+
+/// The moved call ended once, as `status` with `text`, and the list named it
+/// from its move to its end.
+fn assert_ended_once(watch: &Watch, status: &ToolStatus, text: &str) {
+    let ends = watch
+        .seen
+        .iter()
+        .filter(|event| {
+            matches!(&event.event, SessionEvent::ToolCall { call } if call.ended_at.is_some())
+        })
+        .count();
+    assert_eq!(ends, 1, "{NOT_ONE_FINAL}");
+    let call = watch.call(MOVED_CALL);
+    assert_eq!(call.status, *status);
+    assert_eq!(
+        call.output.as_ref().map(|output| output.text.as_str()),
+        Some(text)
+    );
+    assert!(!call.backgrounded);
+    assert!(call.moved_at.is_some() && call.moved_at <= call.ended_at);
+    let lists: Vec<Vec<(&str, Option<u64>)>> = watch
+        .seen
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::Background { tasks } => Some(
+                tasks
+                    .iter()
+                    .map(|task| (task.call.0.as_str(), Some(task.started_at)))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lists,
+        [vec![(MOVED_CALL, call.moved_at)], Vec::new()],
+        "{NOT_LISTED_WHILE_IT_RAN}"
+    );
+}
+
+/// A moved call's end reaches a client with no UI attached to the session,
+/// also when its work ended before the client heard that it moved.
+async fn moved_call_ends_on_its_own(
+    api: &dyn SessionApi,
+    cwd: &Path,
+    status: ToolStatus,
+    text: &str,
+) {
+    let (session, mut watch) = moved_run(api, cwd).await;
+    moved_call_ended(&mut watch).await;
+    assert_ended_once(&watch, &status, text);
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// A cancel stops a call whose run is over. A client that attaches meanwhile
+/// finds it in the background, and one that attaches after finds it ended.
+async fn moved_call_is_cancelled(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = moved_run(api, cwd).await;
+    assert_eq!(watch.view.background.len(), 1, "{NOT_LISTED_WHILE_IT_RAN}");
+    let during = Watch::attach(api, &session, interactive()).await;
+    assert_eq!(
+        during.view.background, watch.view.background,
+        "{BACKGROUND_LOST}"
+    );
+
+    let stopped = api
+        .send(&watch.id, key(SECOND), stop_call(MOVED_CALL))
+        .await;
+    assert_eq!(stopped, Ok(CommandAck::Accepted));
+    moved_call_ended(&mut watch).await;
+    assert_ended_once(&watch, &ToolStatus::Cancelled, STOPPED);
+    let again = api.send(&watch.id, key(THIRD), stop_call(MOVED_CALL)).await;
+    assert!(rejected_with(&again, &RejectCode::NotRunning), "{again:?}");
+
+    let after = Watch::attach(api, &session, interactive()).await;
+    assert!(after.view.background.is_empty(), "{BACKGROUND_LOST}");
+    assert_eq!(
+        after.view.root.calls, watch.view.root.calls,
+        "{BACKGROUND_LOST}"
+    );
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// A lost call reads as failed, and the line its next run commits says why.
+async fn moved_call_is_lost(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = moved_run(api, cwd).await;
+    moved_call_ended(&mut watch).await;
+    assert_ended_once(&watch, &ToolStatus::Error, DETACHED_RECEIPT);
+
+    api.send(&watch.id, key(SECOND), prompt_text(FOLLOW_UP))
+        .await
+        .expect(SEND_FAILED);
+    let end = watch
+        .find(|event| match &event.event {
+            SessionEvent::Observation { end, .. } => Some(end.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(end, Some(TaskEnd::Lost));
+    watch.run_ended().await;
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// Closing a session stops its background work, whose own word would come too
+/// late, so the host ends it before the session.
+async fn moved_call_ends_with_its_session(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = moved_run(api, cwd).await;
+    api.close(session).await.expect(CLOSE_FAILED);
+    watch.rest().await;
+    assert_ended_once(&watch, &ToolStatus::Cancelled, DETACHED_RECEIPT);
+    assert!(
+        matches!(
+            watch.seen.last().map(|event| &event.event),
+            Some(SessionEvent::SessionEnded { .. })
+        ),
+        "{ENDED_TOO_LATE}"
+    );
 }

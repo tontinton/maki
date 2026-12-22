@@ -232,6 +232,24 @@ impl SessionView {
         }
     }
 
+    /// Whether `child` is a running session a plugin opened by chat session
+    /// id, which no call of the root opened. `plugin` alone does not tell, as
+    /// a call's subagent names its plugin too. Only a running one is asked
+    /// for: its call still runs, in the background or not, so this holds in a
+    /// fold that lets settled calls go. Whoever needs it past the session's
+    /// end keeps the answer.
+    pub fn is_plugin_session(&self, child: &SessionId) -> bool {
+        self.subagents.get(child).is_some_and(|subagent| {
+            subagent.ended.is_none()
+                && subagent.plugin.is_some()
+                && subagent.parent_call.is_none()
+                && !self
+                    .root
+                    .calls
+                    .contains_key(&subagent.origin.parent_tool_call)
+        })
+    }
+
     /// An ask outside any run, like the folder's trust, leaves the session
     /// idle: no run waits on it. `SessionSummary::needs_input` still flags it.
     pub fn state(&self) -> LiveState {
@@ -452,8 +470,8 @@ mod tests {
     use crate::{
         AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, DropReason, EndReason,
         EventStream, HostInfo, QueueItemId, QueuedWork, ResumePoint, Seq, SessionApi, SessionInfo,
-        SpanStyle, SteerKind, StyledSpan, SubscribeRequest, Subscriber, Subscription, TokenUsage,
-        ToolPart, UiSupport,
+        SpanStyle, SteerKind, StyledSpan, SubagentStatus, SubscribeRequest, Subscriber,
+        Subscription, TokenUsage, ToolPart, UiSupport,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -523,6 +541,45 @@ mod tests {
                 ended_at: None,
             },
         }
+    }
+
+    fn opened(plugin: Option<&str>, parent_call: Option<&str>, ended: bool) -> SessionEvent {
+        SessionEvent::Subagent {
+            origin: child(),
+            name: PLUGIN.into(),
+            prompt: None,
+            model: None,
+            parent_call: parent_call.map(|call| ToolCallId(call.into())),
+            options: None,
+            started_at: 0,
+            context_tokens: None,
+            ended: ended.then_some(SubagentEnd {
+                status: SubagentStatus::Done,
+                summary: None,
+            }),
+            plugin: plugin.map(str::to_owned),
+        }
+    }
+
+    #[test_case(None, opened(Some(PLUGIN), None, false), true ; "by_chat_session_id")]
+    #[test_case(Some(ToolStatus::Running), opened(Some(PLUGIN), None, false), false ; "by_a_call")]
+    #[test_case(None, opened(Some(PLUGIN), Some(CALL), false), false ; "nested_in_a_call")]
+    #[test_case(None, opened(None, None, false), false ; "by_no_plugin")]
+    #[test_case(None, opened(Some(PLUGIN), None, true), false ; "by_a_settled_call_let_go")]
+    fn a_plugin_session_is_one_no_call_opened(
+        status: Option<ToolStatus>,
+        opened: SessionEvent,
+        expected: bool,
+    ) {
+        let view = fold(
+            &status
+                .map(call)
+                .into_iter()
+                .chain(once(opened))
+                .map(|event| at(None, event))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(view.is_plugin_session(&child().child), expected);
     }
 
     fn spent(input: u64) -> SessionTotals {

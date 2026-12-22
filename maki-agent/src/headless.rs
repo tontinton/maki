@@ -40,7 +40,7 @@ use crate::{
     AgentSeed, CompactRequest, DoneReason, EarlierInput, Envelope, EventStreamGuard, History,
     ImageSource, InputId, InputSource, InterruptSource, McpHandle, McpSession, ModelSlot,
     PermissionsConfig, RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox,
-    ToolDeferral, ToolOutputLines, event_stream,
+    SessionSpend, ToolDeferral, ToolOutputLines, event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -955,7 +955,7 @@ pub struct InteractiveHandle {
     pub task: SessionTask,
     /// What the session spends in this process, background work included.
     /// Final once that work is stopped.
-    pub spend: Arc<RunLedger>,
+    pub spend: SessionSpend,
     /// Stops one subagent by the call id that opened it. Each run's end
     /// stops what is left.
     pub subagent_cancels: Arc<CancelMap<String>>,
@@ -1057,13 +1057,17 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let subagent_cancels = Arc::new(CancelMap::new());
     let session_subagents = Arc::clone(&subagent_cancels);
     let handle_mailbox = mailbox.clone();
-    let spend = Arc::new(
-        params
-            .config
-            .max_budget_usd
-            .map_or_else(RunLedger::default, RunLedger::capped),
-    );
-    let track_spend = Arc::clone(&spend);
+    let spend = SessionSpend {
+        runs: Arc::new(
+            params
+                .config
+                .max_budget_usd
+                .map_or_else(RunLedger::default, RunLedger::capped),
+        ),
+        ..SessionSpend::default()
+    };
+    let track_spend = spend.clone();
+    let apart = Arc::clone(&spend.apart);
     let task = tokio::spawn(run_session(guard, params.mcp_handle.clone(), async move {
         let mut model = params.model;
         let provider = match connect(&mut model, params.timeouts, connector.as_deref()).await {
@@ -1097,6 +1101,8 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 mcp.clone(),
                 params.timeouts,
                 Arc::clone(&params.model_policy),
+                base_tx.clone(),
+                apart,
             )
         });
         let file_access = seed
@@ -1315,6 +1321,8 @@ pub fn spawn_attached(
             .unwrap_or_else(|| model.clone()),
         provider: Arc::from(provider::unconfigured(CONNECTING.into())),
     }));
+    // Its frontend bills the runs, so only what plugins spend lands here.
+    let spend = SessionSpend::default();
     let seed = AgentSeed::new(
         session_id.clone(),
         Arc::clone(&slot),
@@ -1324,6 +1332,8 @@ pub fn spawn_attached(
         mcp.clone(),
         timeouts,
         Arc::clone(&model_policy),
+        EventSender::new(events.clone(), runs_from),
+        Arc::clone(&spend.apart),
     );
     let (opts, mode) = chat;
     seed.set_chat_settings(opts, &mode);
@@ -1426,7 +1436,7 @@ pub fn spawn_attached(
             session_id: handle_session,
             permissions: handle_permissions,
             task: AbortOnDropHandle::new(task),
-            spend: Arc::default(),
+            spend,
             subagent_cancels: handle_cancels,
             mailbox: handle_mailbox,
             connection,
@@ -3308,7 +3318,7 @@ mod tests {
             Resumed::empty(SessionRef::from(id)),
             claim,
             mailbox,
-            Arc::default(),
+            SessionSpend::default(),
             retained.clone(),
             CWD,
             Box::new(WriteThrough),

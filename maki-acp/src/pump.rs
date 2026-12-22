@@ -16,7 +16,7 @@ use futures::StreamExt;
 use maki_protocol::{
     Ask, AskAnswer, AskId, ChunkKind, Command, CommandKey, DropReason, EventStream, Failure,
     FailureKind, Origin, PermissionAsk, QueueItemId, RunCause, RunId, RunOutcome, Sequenced,
-    SessionApi, SessionEvent, SessionView, SubscriptionId, ToolStatus,
+    SessionApi, SessionEvent, SessionView, SubscriptionId, ToolCall,
 };
 use maki_server::services::models::ModelCatalog;
 use maki_storage::id::MakiId;
@@ -146,7 +146,7 @@ impl Pump {
     /// A subagent's content stays out of the client's transcript. Only its
     /// asks reach it, on the `task` call the client can see.
     fn on_event(&mut self, sequenced: Sequenced) -> ControlFlow<()> {
-        let before = self.root_call_status(&sequenced);
+        let before = self.root_call(&sequenced);
         self.params.view.apply(&sequenced);
         let Sequenced { origin, event, .. } = sequenced;
         match event {
@@ -165,7 +165,9 @@ impl Pump {
             SessionEvent::Models { .. } => self.announce_models(),
             SessionEvent::RunEnded { run, outcome, .. } => self.run_ended(&run, &outcome),
             SessionEvent::ItemDropped { item, reason } => self.item_dropped(&item, &reason),
-            _ if self.in_unasked_compaction() => {}
+            // A moved call can end during one, and its end is told only once.
+            _ if self.in_unasked_compaction()
+                && !matches!(event, SessionEvent::ToolCall { .. }) => {}
             event => {
                 if let Some(update) = self.update(event, before.as_ref()) {
                     self.notify(update);
@@ -175,9 +177,9 @@ impl Pump {
         ControlFlow::Continue(())
     }
 
-    /// The status the client last heard for the root call `sequenced`
-    /// upserts, before the view takes the new one.
-    fn root_call_status(&self, sequenced: &Sequenced) -> Option<ToolStatus> {
+    /// The root call `sequenced` upserts as the client last heard of it,
+    /// before the view takes the new state.
+    fn root_call(&self, sequenced: &Sequenced) -> Option<ToolCall> {
         let SessionEvent::ToolCall { call } = &sequenced.event else {
             return None;
         };
@@ -185,11 +187,11 @@ impl Pump {
             return None;
         }
         let state = self.params.view.root.calls.get(&call.id)?;
-        Some(state.call.status.clone())
+        Some(state.call.clone())
     }
 
     /// A compaction no prompt of this client's asked for, like a plugin's.
-    /// Only its bill and its failure show.
+    /// Of its own, only its bill and its failure show.
     fn in_unasked_compaction(&self) -> bool {
         self.params.view.root.runs.last().is_some_and(|record| {
             record.ended.is_none()
@@ -198,7 +200,7 @@ impl Pump {
         })
     }
 
-    fn update(&self, event: SessionEvent, before: Option<&ToolStatus>) -> Option<SessionUpdate> {
+    fn update(&self, event: SessionEvent, before: Option<&ToolCall>) -> Option<SessionUpdate> {
         let PumpParams { cwd, home, .. } = &self.params;
         match event {
             SessionEvent::MessageChunk { kind, delta, .. } => match kind {
@@ -473,15 +475,18 @@ fn notice(line: &str) -> SessionUpdate {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::{DoneReason, EndReason, Seq, SessionTotals};
+    use maki_protocol::{
+        DoneReason, EndReason, MessageId, Seq, SessionTotals, ToolCallId as HostToolCallId,
+        ToolStatus,
+    };
     use maki_server::LocalHost;
     use serde_json::json;
     use test_case::test_case;
     use tokio::io::{duplex, split};
-    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use super::*;
-    use crate::connection::{Handler, Request, ResponseFuture};
+    use crate::connection::{Handler, Notification, Request, ResponseFuture};
     use crate::testing::PIPE_CAPACITY;
 
     const PEER: &str = "peer";
@@ -498,6 +503,12 @@ mod tests {
     const OTHER_DROPPED: &str = "another item's drop leaves the prompt waiting";
     const END_TURN: &str = "end_turn";
     const CANCELLED: &str = "cancelled";
+    const CALL: &str = "toolu_moved";
+    const TOOL: &str = "bash";
+    const COMPACT_RUN: &str = "r-compact";
+    const COMPACT_SUMMARY: &str = "the summary so far";
+    const CALL_POINTER: &str = "/update/toolCallId";
+    const STATUS_POINTER: &str = "/update/status";
 
     struct Capture(UnboundedSender<Request>);
 
@@ -508,9 +519,13 @@ mod tests {
         }
     }
 
-    struct Silent;
+    struct Hearing(UnboundedSender<Notification>);
 
-    impl Handler for Silent {}
+    impl Handler for Hearing {
+        fn notification(&self, notification: Notification) {
+            let _ = self.0.send(notification);
+        }
+    }
 
     /// A pump holding a real `session/prompt` of a client on the other end of
     /// a pipe, and that client's wait for the answer.
@@ -520,7 +535,8 @@ mod tests {
         let (client_read, client_write) = split(client_io);
         let (requests_tx, mut requests) = unbounded_channel();
         let agent = Connection::new(PEER, agent_read, agent_write, |_| Capture(requests_tx));
-        let client = Connection::new(PEER, client_read, client_write, |_| Silent);
+        let (heard_tx, heard) = unbounded_channel();
+        let client = Connection::new(PEER, client_read, client_write, |_| Hearing(heard_tx));
         let answer = client.request(PROMPT_METHOD, Value::Null);
         let request = requests.recv().await.unwrap();
         let (_, models) = watch::channel(ModelCatalog::default());
@@ -547,6 +563,7 @@ mod tests {
             pump,
             ResponseWait {
                 answer,
+                heard,
                 _client: client,
             },
         )
@@ -554,6 +571,8 @@ mod tests {
 
     struct ResponseWait {
         answer: ResponseFuture,
+        /// What the client was notified of.
+        heard: UnboundedReceiver<Notification>,
         _client: Connection,
     }
 
@@ -613,6 +632,60 @@ mod tests {
         assert!(!waiting(&pump));
         let answer = wait.answer.await.unwrap();
         assert_eq!(answer.pointer(STOP_REASON), Some(&json!(END_TURN)));
+    }
+
+    fn moved_call(status: ToolStatus, backgrounded: bool) -> SessionEvent {
+        SessionEvent::ToolCall {
+            call: ToolCall {
+                id: HostToolCallId(CALL.into()),
+                tool: TOOL.into(),
+                status,
+                summary: None,
+                raw_input: None,
+                annotation: None,
+                allowed_by: None,
+                written_path: None,
+                backgrounded,
+                parts: Vec::new(),
+                output: None,
+                header: None,
+                duration_ms: None,
+                moved_at: None,
+                ended_at: None,
+            },
+        }
+    }
+
+    /// A call's end is told once, so a client that missed it would show the
+    /// receipt for good. What the compaction streams stays hidden.
+    #[tokio::test]
+    async fn a_moved_call_ends_through_a_plugins_compaction() {
+        let (mut pump, mut wait) = prompted().await;
+        let compacting = SessionEvent::RunStarted {
+            run: RunId(COMPACT_RUN.into()),
+            cause: RunCause::Compact {
+                item: QueueItemId(PLUGIN_ITEM.into()),
+            },
+        };
+        let summary = SessionEvent::MessageChunk {
+            message: MessageId(COMPACT_RUN.into()),
+            kind: ChunkKind::Text,
+            delta: COMPACT_SUMMARY.into(),
+        };
+        for event in [
+            moved_call(ToolStatus::Done, true),
+            compacting,
+            summary,
+            moved_call(ToolStatus::Error, false),
+        ] {
+            assert!(pump.on_event(at(event)).is_continue());
+        }
+
+        for status in ["completed", "failed"] {
+            let Notification { params, .. } = wait.heard.recv().await.unwrap();
+            assert_eq!(params.pointer(CALL_POINTER), Some(&json!(CALL)));
+            assert_eq!(params.pointer(STATUS_POINTER), Some(&json!(status)));
+        }
     }
 
     #[tokio::test]

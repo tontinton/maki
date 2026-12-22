@@ -95,10 +95,15 @@ pub struct ScriptedStack {
 
 impl ScriptedStack {
     pub fn new(provider: ScriptedProvider) -> Self {
+        Self::with_registry(provider, tools::registry())
+    }
+
+    /// Runs the tools of `registry`, like a plugin host's, not the suite's.
+    pub fn with_registry(provider: ScriptedProvider, registry: Arc<ToolRegistry>) -> Self {
         let policy = ModelPolicy::new(&[], &[EXCLUDED_MODEL.into()]).expect(INVALID_POLICY);
         Self {
             provider,
-            registry: tools::registry(),
+            registry,
             model_policy: Arc::new(policy),
             ask_trust: None,
         }
