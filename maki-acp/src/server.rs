@@ -549,20 +549,19 @@ async fn load_session(
     let project_config = session_project_config(srv, settings, &req.cwd);
     let mcp = start_mcp(&req.cwd, &req.mcp_servers, project_config.clone()).await;
     let home = maki_storage::paths::home();
-    let replay_cwd = restored.cwd.as_deref().unwrap_or(&req.cwd);
-    let replay =
-        translate::replay_history(restored.session.messages(), replay_cwd, home.as_deref());
+    let replay_cwd = recorded_cwd(&restored).unwrap_or(&req.cwd);
+    let replay = translate::replay_history(restored.messages(), replay_cwd, home.as_deref());
     // Priced against the model the session recorded, not the one selected now
     // (which may cost 10x more or less). Later turns add their own exact cost.
-    let recorded_model = Model::from_spec_or_warm_catalog(&restored.session.model)
+    let recorded_model = Model::from_spec_or_warm_catalog(&restored.model)
         .await
         .unwrap_or_else(|_| srv.stack.model.clone());
     // Settling writes today's estimate into entries that never recorded a cost.
     // The run saves this session back, so we settle a copy and keep that
     // estimate off disk.
-    let mut by_model = restored.session.usage_by_spec().clone();
+    let mut by_model = restored.usage_by_spec().clone();
     let restored_cost = settle_session(
-        &restored.session.token_usage,
+        &restored.token_usage,
         &mut by_model,
         &recorded_model,
         RESTORED_FAST,
@@ -571,7 +570,7 @@ async fn load_session(
         srv,
         settings,
         req.cwd,
-        Resumed::stored(session_ref, restored.session),
+        Resumed::stored(session_ref, restored),
         claim,
         mcp,
         project_config,
@@ -642,11 +641,9 @@ async fn list_sessions(raw: &Value, storage: &StateDir) -> Result<AgentResponse,
     let sessions = summaries
         .into_iter()
         .map(|s| {
-            let info = SessionInfo::new(s.id.to_string(), s.cwd).title(s.title);
-            match iso_from_epoch(s.updated_at) {
-                Some(ts) => info.updated_at(ts),
-                None => info,
-            }
+            SessionInfo::new(s.id.to_string(), s.cwd)
+                .title(s.title)
+                .updated_at(iso_from_epoch(s.updated_at))
         })
         .collect();
     Ok(AgentResponse::ListSessionsResponse(
@@ -988,27 +985,23 @@ async fn end_session(srv: &mut Server, state: SessionState, reason: SessionEndRe
     srv.closing.insert(id, teardown);
 }
 
-#[derive(Debug)]
-struct Restored {
-    /// Handed to the run whole, so the turns that follow write back into the
-    /// session this read rather than into a blank one under the same id.
-    session: StoredSession,
-    /// Only set when the session recorded an absolute cwd.
-    cwd: Option<PathBuf>,
+/// The absolute cwd the session recorded in its header. Tool inputs from a past
+/// run resolve against that cwd, not the client's current one; a non-absolute
+/// recording falls back to the caller's cwd.
+fn recorded_cwd(session: &StoredSession) -> Option<&Path> {
+    Some(Path::new(&session.cwd)).filter(|cwd| cwd.is_absolute())
 }
 
-/// History plus the absolute cwd the session recorded in its header. Tool
-/// inputs from a past run resolve against that cwd, not the client's current
-/// one; a non-absolute recording falls back to the caller's cwd.
-///
 /// Reads from the server's state dir, the one the run writes back to, rather
-/// than resolving a second answer to where sessions live.
+/// than resolving a second answer to where sessions live. The session is handed
+/// to the run whole, so the turns that follow write back into it rather than
+/// into a blank one under the same id.
 ///
 /// Claims before it reads, since the turns that follow replace this transcript.
 async fn claim_history(
     storage: &StateDir,
     session_id: MakiId,
-) -> Result<(Restored, SessionClaim), AcpError> {
+) -> Result<(StoredSession, SessionClaim), AcpError> {
     let claim = SessionClaim::acquire_async(session_id, storage)
         .await
         .map_err(|e| load_error(e, session_id))?;
@@ -1017,12 +1010,14 @@ async fn claim_history(
 
 /// [`claim_history`] for the session this server already holds. Parsing a
 /// long transcript is CPU work, so it runs on the blocking pool.
-async fn reload_history(storage: &StateDir, claim: &SessionClaim) -> Result<Restored, AcpError> {
+async fn reload_history(
+    storage: &StateDir,
+    claim: &SessionClaim,
+) -> Result<StoredSession, AcpError> {
     let (storage, held) = (storage.clone(), claim.clone());
     spawn_blocking(move || StoredSession::load_claimed(&held, &storage))
         .await
         .map_err(|e| internal_error(&e))?
-        .map(Restored::from)
         .map_err(|e| load_error(e, claim.id()))
 }
 
@@ -1035,15 +1030,6 @@ fn load_error(e: SessionError, session_id: MakiId) -> AcpError {
             warn!(error = %e, %session_id, "session/load found no session to resume");
             AcpError::session_not_found(SessionId::from(session_id.to_string()))
         }
-    }
-}
-
-impl From<StoredSession> for Restored {
-    fn from(session: StoredSession) -> Self {
-        let cwd = Path::new(&session.cwd)
-            .is_absolute()
-            .then(|| PathBuf::from(&session.cwd));
-        Self { cwd, session }
     }
 }
 
@@ -1257,7 +1243,7 @@ fn extract_prompt_content(blocks: &[ContentBlock]) -> (String, Vec<ImageSource>)
             ContentBlock::Image(ImageContent {
                 data, mime_type, ..
             }) => images.push(ImageSource::new(
-                image_media_type(mime_type),
+                ImageMediaType::from_mime(mime_type).unwrap_or(ImageMediaType::Jpeg),
                 Arc::from(data.as_str()),
             )),
             ContentBlock::Resource(res) => {
@@ -1278,15 +1264,6 @@ fn append(text: &mut String, part: &str) {
         text.push('\n');
     }
     text.push_str(part);
-}
-
-fn image_media_type(mime: &str) -> ImageMediaType {
-    match mime {
-        "image/png" => ImageMediaType::Png,
-        "image/gif" => ImageMediaType::Gif,
-        "image/webp" => ImageMediaType::Webp,
-        _ => ImageMediaType::Jpeg,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3647,13 +3624,13 @@ mod tests {
 
         let id: MakiId = session.id;
         let restored = claim_history(&dir, id).await.unwrap().0;
-        assert_eq!(restored.session.model, "anthropic/test-model");
+        assert_eq!(restored.model, "anthropic/test-model");
         assert_eq!(
-            serde_json::to_value(restored.session.messages()).unwrap(),
+            serde_json::to_value(restored.messages()).unwrap(),
             serde_json::to_value(&messages).unwrap()
         );
-        assert_eq!(restored.cwd, Some(PathBuf::from("/project")));
-        assert_eq!(restored.session.token_usage, session.token_usage);
+        assert_eq!(recorded_cwd(&restored), Some(Path::new("/project")));
+        assert_eq!(restored.token_usage, session.token_usage);
     }
 
     /// Resuming must bill what the session actually paid. If the per-model
@@ -3685,7 +3662,7 @@ mod tests {
             .unwrap();
 
         let restored = claim_history(&dir, session.id).await.unwrap().0;
-        let mut by_model = restored.session.usage_by_spec().clone();
+        let mut by_model = restored.usage_by_spec().clone();
         assert_eq!(
             by_model[&format!("anthropic/{RETIRED_MODEL_ID}")].cost,
             Some(RECORDED_COST),
@@ -3694,15 +3671,10 @@ mod tests {
 
         // Mirrors `load_session`: the recorded spec no longer parses, so the
         // selected model stands in, and that must not change the bill.
-        let recorded_model = Model::from_spec(&restored.session.model)
+        let recorded_model = Model::from_spec(&restored.model)
             .unwrap_or_else(|_| Model::from_spec(SELECTED_SPEC).expect("a shipped model"));
         assert_eq!(
-            settle_session(
-                &restored.session.token_usage,
-                &mut by_model,
-                &recorded_model,
-                false
-            ),
+            settle_session(&restored.token_usage, &mut by_model, &recorded_model, false),
             Some(RECORDED_COST)
         );
     }
@@ -3716,7 +3688,8 @@ mod tests {
         session
             .save(&SessionClaim::acquire(session.id, &dir).unwrap(), &dir)
             .unwrap();
-        assert_eq!(claim_history(&dir, session.id).await.unwrap().0.cwd, None);
+        let restored = claim_history(&dir, session.id).await.unwrap().0;
+        assert_eq!(recorded_cwd(&restored), None);
     }
 
     #[tokio::test]

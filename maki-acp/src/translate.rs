@@ -8,7 +8,7 @@ use agent_client_protocol_schema::v1::{
 use maki_agent::tools::ToolRegistry;
 use maki_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
 use maki_agent::{DisplayItem, DoneReason, display_order};
-use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
+use maki_providers::{ContentBlock as MsgBlock, Message, Role as MsgRole};
 use tokio::fs;
 
 const MIN_FENCE_LEN: usize = 3;
@@ -46,15 +46,16 @@ fn fenced(text: &str) -> String {
     format!("{fence}\n{text}\n{fence}")
 }
 
+fn fenced_content(text: &str) -> ToolCallContent {
+    ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(fenced(
+        text,
+    )))))
+}
+
 pub fn tool_kind(name: &str) -> ToolKind {
-    let entry = match ToolRegistry::global().get(name) {
-        Some(e) => e,
-        None => return ToolKind::Other,
-    };
-    entry
-        .tool
-        .tool_kind()
-        .map(parse_tool_kind)
+    ToolRegistry::global()
+        .get(name)
+        .and_then(|entry| entry.tool.tool_kind().map(parse_tool_kind))
         .unwrap_or(ToolKind::Other)
 }
 
@@ -111,11 +112,8 @@ pub fn tool_pending(id: &str, name: &str) -> SessionUpdate {
 pub fn tool_start(event: &ToolStartEvent, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
     let mut fields = ToolCallUpdateFields::new()
         .status(ToolCallStatus::InProgress)
-        .title(event.summary.clone());
-
-    if let Some(raw) = &event.raw_input {
-        fields = fields.raw_input(raw.clone());
-    }
+        .title(event.summary.clone())
+        .raw_input(event.raw_input.clone());
 
     let locations = tool_locations(&event.tool, event.raw_input.as_ref(), cwd, home);
     if !locations.is_empty() {
@@ -214,7 +212,7 @@ fn tool_locations(
     let Some(resolved) = resolve_path(path, cwd, home) else {
         return Vec::new();
     };
-    vec![location(resolved, input_line(tool, raw))]
+    vec![ToolCallLocation::new(resolved).line(input_line(tool, raw))]
 }
 
 /// The target file: `path`, or its schema alias `file_path` when the model
@@ -272,14 +270,6 @@ fn as_number(v: &serde_json::Value) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
-fn location(path: PathBuf, line: Option<u32>) -> ToolCallLocation {
-    let mut loc = ToolCallLocation::new(path);
-    if let Some(l) = line {
-        loc = loc.line(l);
-    }
-    loc
-}
-
 /// A finished call's location comes from what it wrote. File tools already
 /// reported that path at start, sometimes with a line, and an update replaces
 /// locations instead of merging them, so re-reporting would drop the line the
@@ -295,13 +285,11 @@ fn done_locations(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Vec
     let Some(resolved) = resolve_path(path, cwd, home) else {
         return Vec::new();
     };
-    vec![location(resolved, None)]
+    vec![ToolCallLocation::new(resolved)]
 }
 
 pub fn tool_output(id: &str, content: &str) -> SessionUpdate {
-    let fields = ToolCallUpdateFields::new().content(vec![ToolCallContent::Content(Content::new(
-        ContentBlock::Text(TextContent::new(fenced(content))),
-    ))]);
+    let fields = ToolCallUpdateFields::new().content(vec![fenced_content(content)]);
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
         ToolCallId::from(id.to_string()),
         fields,
@@ -322,21 +310,17 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
             after,
             ..
         } => {
-            let diff = if before.is_empty() {
-                Diff::new(path.as_str(), after.clone())
-            } else {
-                Diff::new(path.as_str(), after.clone()).old_text(before.clone())
-            };
-            vec![ToolCallContent::Diff(diff)]
+            let old_text = (!before.is_empty()).then(|| before.clone());
+            vec![ToolCallContent::Diff(
+                Diff::new(path.as_str(), after.clone()).old_text(old_text),
+            )]
         }
         _ => {
             let text = event.output.as_text();
             if text.is_empty() {
                 vec![]
             } else {
-                vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
-                    TextContent::new(fenced(&text)),
-                )))]
+                vec![fenced_content(&text)]
             }
         }
     };
@@ -382,11 +366,10 @@ pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> Sessi
     let used = event
         .context_size
         .map_or_else(|| event.usage.context_tokens(), u64::from);
-    let mut update = UsageUpdate::new(used, u64::from(event.context_window));
-    if let Some(cost) = cost_total {
-        update = update.cost(Cost::new(cost, CURRENCY));
-    }
-    SessionUpdate::UsageUpdate(update)
+    SessionUpdate::UsageUpdate(
+        UsageUpdate::new(used, u64::from(event.context_window))
+            .cost(cost_total.map(|cost| Cost::new(cost, CURRENCY))),
+    )
 }
 
 /// A replayed card is named by its observation's place in history, which
@@ -428,7 +411,7 @@ fn replay_user(msg: &Message, updates: &mut Vec<SessionUpdate>) {
                 updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
                     ContentBlock::Image(ImageContent::new(
                         source.data.to_string(),
-                        mime_type(&source.media_type),
+                        source.media_type.mime(),
                     )),
                 )));
             }
@@ -485,9 +468,7 @@ fn replay_tool_result(id: &str, content: &str, is_error: bool) -> SessionUpdate 
     };
     let mut fields = ToolCallUpdateFields::new().status(status);
     if !content.is_empty() {
-        fields = fields.content(vec![ToolCallContent::Content(Content::new(
-            ContentBlock::Text(TextContent::new(fenced(content))),
-        ))]);
+        fields = fields.content(vec![fenced_content(content)]);
     }
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
         ToolCallId::from(id.to_string()),
@@ -495,21 +476,12 @@ fn replay_tool_result(id: &str, content: &str, is_error: bool) -> SessionUpdate 
     ))
 }
 
-fn mime_type(media: &ImageMediaType) -> &'static str {
-    match media {
-        ImageMediaType::Png => "image/png",
-        ImageMediaType::Jpeg => "image/jpeg",
-        ImageMediaType::Gif => "image/gif",
-        ImageMediaType::Webp => "image/webp",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use maki_providers::ImageSource;
+    use maki_providers::{ImageMediaType, ImageSource};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
