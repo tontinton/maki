@@ -3,16 +3,6 @@ use std::sync::Arc;
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::Lua;
 
-fn log_emit(plugin: &str, level: &str, msg: &str) {
-    match level {
-        "debug" => tracing::debug!(plugin = %plugin, "{}", msg),
-        "info" => tracing::info!(plugin = %plugin, "{}", msg),
-        "warn" => tracing::warn!(plugin = %plugin, "{}", msg),
-        "error" => tracing::error!(plugin = %plugin, "{}", msg),
-        _ => unreachable!(),
-    }
-}
-
 /// Emit a DEBUG-level log message. Useful for development and troubleshooting.
 /// The message is tagged with the plugin name automatically.
 ///
@@ -21,7 +11,7 @@ fn log_emit(plugin: &str, level: &str, msg: &str) {
 /// maki.log.debug("loaded " .. #items .. " items")
 #[lua_fn]
 fn debug(_lua: &Lua, #[ctx] plugin: Arc<str>, msg: String) -> mlua::Result<()> {
-    log_emit(&plugin, "debug", &msg);
+    tracing::debug!(plugin = %plugin, "{msg}");
     Ok(())
 }
 
@@ -32,7 +22,7 @@ fn debug(_lua: &Lua, #[ctx] plugin: Arc<str>, msg: String) -> mlua::Result<()> {
 /// maki.log.info("plugin initialized")
 #[lua_fn]
 fn info(_lua: &Lua, #[ctx] plugin: Arc<str>, msg: String) -> mlua::Result<()> {
-    log_emit(&plugin, "info", &msg);
+    tracing::info!(plugin = %plugin, "{msg}");
     Ok(())
 }
 
@@ -43,7 +33,7 @@ fn info(_lua: &Lua, #[ctx] plugin: Arc<str>, msg: String) -> mlua::Result<()> {
 /// maki.log.warn("config file missing, using defaults")
 #[lua_fn]
 fn warn(_lua: &Lua, #[ctx] plugin: Arc<str>, msg: String) -> mlua::Result<()> {
-    log_emit(&plugin, "warn", &msg);
+    tracing::warn!(plugin = %plugin, "{msg}");
     Ok(())
 }
 
@@ -54,7 +44,7 @@ fn warn(_lua: &Lua, #[ctx] plugin: Arc<str>, msg: String) -> mlua::Result<()> {
 /// maki.log.error("failed to connect to API")
 #[lua_fn]
 fn error(_lua: &Lua, #[ctx] plugin: Arc<str>, msg: String) -> mlua::Result<()> {
-    log_emit(&plugin, "error", &msg);
+    tracing::error!(plugin = %plugin, "{msg}");
     Ok(())
 }
 
