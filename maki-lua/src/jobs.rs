@@ -1401,7 +1401,7 @@ mod tests {
     fn reader_cuts_at_the_read_limit_by_default() {
         let over = MAX_READ_BYTES + 1;
         let mut store = make_store();
-        let cmd = format!("head -c {over} /dev/zero | tr '\\0' x");
+        let cmd = format!("head -c {over} /dev/zero");
         let id = start_job(&mut store, JobSpec::new(task_owner(1), cmd.as_str()));
 
         let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
