@@ -3942,7 +3942,7 @@ impl LuaRuntime {
         lua.set_app_data(KeymapStore::new());
         lua.set_app_data(ActionStore::default());
         lua.set_app_data(keymap_writer);
-        lua.set_app_data(HintStore::new());
+        lua.set_app_data(HintStore::default());
         lua.set_app_data(WinStore::default());
         lua.set_app_data(hint_writer);
         lua.set_app_data(PlanRowHandlers::default());
