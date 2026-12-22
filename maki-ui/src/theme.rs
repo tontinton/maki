@@ -252,7 +252,7 @@ pub fn set_style_override(
     name: &str,
     style: Option<SpanStyle>,
 ) -> Result<(), String> {
-    if style.is_some() && !is_settable_style(name) {
+    if !is_settable_style(name) {
         return Err(format!("{name} is not a style a theme can paint"));
     }
     if let Some(SpanStyle::Named(named)) = &style
@@ -1943,6 +1943,10 @@ diff_old = { fg = "#ff0000" }
         let _lock = lock();
         set(dracula());
         assert!(set_style_override(test_session(), "a", "nope", Some(rgb(1))).is_err());
+        assert!(
+            set_style_override(test_session(), "a", "nope", None).is_err(),
+            "a clear of a name the theme cannot paint is refused too"
+        );
         assert!(
             set_style_override(test_session(), "a", "separator", Some(SpanStyle::Named("nope".into()))).is_err()
         );
