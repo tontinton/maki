@@ -1229,8 +1229,8 @@ impl PluginProvider {
     /// The single place `map_error` is applied, so it cannot cover streaming
     /// and miss the rest. The hook may restate the status and the message and
     /// nothing else: `retry_after` and `retry_refused` are what the server
-    /// actually said, and retryability is derived from the status by
-    /// `retry_kind`.
+    /// actually said, `uncapped` is what the codec sent, and retryability is
+    /// derived from the status by `retry_kind`.
     fn mapped<'a, T: Send + 'a>(
         &'a self,
         result: Result<T, AgentError>,
@@ -1244,6 +1244,7 @@ impl PluginProvider {
                 message,
                 retry_after,
                 retry_refused,
+                uncapped,
             }) = result
             else {
                 return result;
@@ -1262,6 +1263,7 @@ impl PluginProvider {
                 message,
                 retry_after,
                 retry_refused,
+                uncapped,
             })
         })
     }
@@ -3506,6 +3508,7 @@ mod tests {
             message: UPSTREAM_SAID_NO.to_string(),
             retry_after,
             retry_refused: false,
+            uncapped: false,
         }
     }
 
@@ -3548,6 +3551,7 @@ mod tests {
                 message: UPSTREAM_SAID_NO.to_string(),
                 retry_after: Some(RETRY_AFTER),
                 retry_refused,
+                uncapped: false,
             }))
             .await
             .unwrap_err();
