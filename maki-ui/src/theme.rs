@@ -343,7 +343,11 @@ pub fn focus_layer(id: MakiId) {
 pub fn drop_session_layer(id: MakiId) {
     let removed = layers_lock().remove(&id);
     if removed.is_some() && showing_session() == Some(id) {
-        apply(id, Layer::new());
+        // An empty showing layer already left the screen at the theme's own
+        // styles, so republishing would rebake the transcript for nothing.
+        if removed.is_some_and(|layer| !layer.is_empty()) {
+            apply(id, Layer::new());
+        }
         if focused_lock().is_none() {
             // Nothing is focused, so no layer shows any more. Leaving LAST on
             // the retired id would keep reporting it as the showing session.
@@ -1311,7 +1315,10 @@ pub(crate) fn clear_all_style_overrides_for_test() {
 
 /// TEST_LOCK held for a test, clearing the layer state on the way out: a
 /// layer test must not leak its paints into the `theme::set` callers that
-/// take no lock, and `set` re-applies the showing session's layer.
+/// take no lock, and `set` re-applies the showing session's layer. That
+/// isolation is why the layer tests run under nextest, which gives each
+/// test its own process: plain `cargo test` shares one process, where an
+/// unlocked `theme::set` caller can race a layer test.
 #[cfg(test)]
 pub(crate) struct ThemeLock(#[allow(dead_code)] MutexGuard<'static, ()>);
 
