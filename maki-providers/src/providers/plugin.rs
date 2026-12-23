@@ -1206,11 +1206,10 @@ impl BodyHook for BodyAdapter {
         self.0.call(BodyInput {
             body,
             model: ctx.model.id.clone(),
-            thinking: ctx
-                .opts
-                .thinking
-                .is_enabled()
-                .then(|| ctx.opts.thinking.to_string()),
+            // A hook that leaves the field out has to be able to tell "the user
+            // asked for no thinking" from "the user asked for the provider's
+            // own", so `default` reaches the hook as the string it is.
+            thinking: (!ctx.opts.thinking.is_off()).then(|| ctx.opts.thinking.to_string()),
             model_info: ctx.discovered.as_ref().and_then(|info| info.extra.clone()),
         })
     }
@@ -1749,6 +1748,10 @@ mod tests {
     const TOKEN_ENDPOINT_ERROR: &str = r#"{"error": "invalid_grant"}"#;
     const NOT_AN_API_ERROR: &str = "an auth hook's HTTP error must stay an API error";
     const INNER_UNUSED: &str = "the inner provider is not exercised here";
+    /// What [`ThinkingRecorder`] stores when a hook was handed no level at all.
+    const HOOK_TOLD_NOTHING: &str = "<none>";
+    const HOOK_TOLD_THE_LEVEL: &str =
+        "a body hook has to be able to tell no thinking from the provider's own level";
 
     const DISPLAY_NAME: &str = "Plugin";
     const THINKING_ROUTE: &str = "thinking-fields-route";
@@ -1926,6 +1929,20 @@ mod tests {
     impl<In, Out> Hook<In, Out> for PanicHook {
         fn call(&self, _input: In) -> BoxFuture<'_, Result<Out, AgentError>> {
             panic!("{HOOK_CALLED}");
+        }
+    }
+
+    #[derive(Default)]
+    struct ThinkingRecorder(Mutex<Option<String>>);
+
+    impl Hook<BodyInput, Value> for ThinkingRecorder {
+        fn call(&self, input: BodyInput) -> BoxFuture<'_, Result<Value, AgentError>> {
+            *self.0.lock().unwrap() = Some(
+                input
+                    .thinking
+                    .unwrap_or_else(|| HOOK_TOLD_NOTHING.to_owned()),
+            );
+            std::future::ready(Ok(input.body)).boxed()
         }
     }
 
@@ -2614,6 +2631,43 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1, "{MISSED_ORIGIN}");
     }
 
+    /// A hook that leaves a field out has to be told which of the two it is
+    /// looking at, or a plugin turns `default` into an explicit disable.
+    #[test_case(ThinkingConfig::ProviderDefault, Some("default"), "body-hook-default" ; "default")]
+    #[test_case(ThinkingConfig::Off, Some(HOOK_TOLD_NOTHING), "body-hook-off" ; "off")]
+    #[test_case(ThinkingConfig::Effort(Effort::Max), Some("max"), "body-hook-level" ; "a_level")]
+    #[tokio::test]
+    async fn a_body_hook_is_told_the_level_or_that_there_is_none(
+        choice: ThinkingConfig,
+        expected: Option<&'static str>,
+        slug: &str,
+    ) {
+        let mut reg = registration(slug);
+        reg.decl.models[0].supports_thinking = Some(true);
+        let recorder = Arc::new(ThinkingRecorder::default());
+        reg.hooks.build_body = Some(recorder.clone());
+        register_loaded(reg).unwrap();
+
+        let model = Model::from_spec(&format!("{slug}/{MODEL_ID}")).unwrap();
+        let ctx = RequestCtx {
+            model: &model,
+            opts: RequestOptions {
+                thinking: choice,
+                ..Default::default()
+            }
+            .clamped(&model),
+            discovered: None,
+        };
+        let hook: Arc<dyn Hook<BodyInput, Value>> = recorder.clone();
+        let _ = BodyAdapter(hook).call(serde_json::json!({}), &ctx).await;
+
+        assert_eq!(
+            recorder.0.lock().unwrap().as_deref(),
+            expected,
+            "{HOOK_TOLD_THE_LEVEL}"
+        );
+    }
+
     /// One declaration spelling, the same id in every header and the body
     /// field, whichever codec builds the request.
     #[test_case(Protocol::Anthropic, "anthropic-session-plugin" ; "anthropic")]
@@ -2980,6 +3034,7 @@ mod tests {
                     let expected: Vec<_> = [
                         (!required).then_some("off"),
                         Some("adaptive"),
+                        Some("default"),
                         (!toggle_only).then_some("max"),
                     ]
                     .into_iter()
@@ -3055,7 +3110,7 @@ mod tests {
                     .iter()
                     .map(|option| option.name)
                     .collect::<Vec<_>>(),
-                ["adaptive"]
+                ["adaptive", "default"]
             );
         }
     }

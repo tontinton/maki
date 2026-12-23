@@ -75,6 +75,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     api_key_env: ENV_VAR,
     family: ModelFamily::Glm,
     supports_thinking: false,
+    omission_is_off: false,
     supports_deferred_tools: false,
     sends_thinking: |_, choice| dialect::GLM.sends(choice),
     thinking_fields_fallback: |_| None,

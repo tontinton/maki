@@ -215,7 +215,7 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 | `prompt` | string | yes | Detailed task prompt for the agent, or new instructions on resume. |
 | `resume` | string | no | Failed, interrupted or lost task id. Reuses the original input and tool results. |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
-| `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
+| `thinking` | any | no | Thinking: off\|adaptive\|default\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
 
 ### `task_stop` {#task_stop}
 

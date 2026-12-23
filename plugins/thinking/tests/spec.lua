@@ -10,6 +10,7 @@ local WIDE = 52
 local NARROW = 30
 local MEDIUM = "medium"
 local ADAPTIVE = "adaptive"
+local DEFAULT = "default"
 local HIGH = "high"
 local RAW_BUDGET = "8192"
 local TOKENS_LABEL = " tokens"
@@ -53,6 +54,16 @@ local FIXED_LADDER = {}
 for _, option in ipairs(LADDER) do
   if option.name ~= ADAPTIVE then
     FIXED_LADDER[#FIXED_LADDER + 1] = option
+  end
+end
+
+-- What a model on a wire that applies its own level offers: the host's ladder
+-- with the `default` row after `adaptive`.
+local OMITTING_LADDER = {}
+for _, option in ipairs(LADDER) do
+  OMITTING_LADDER[#OMITTING_LADDER + 1] = option
+  if option.name == ADAPTIVE then
+    OMITTING_LADDER[#OMITTING_LADDER + 1] = { name = DEFAULT }
   end
 end
 
@@ -349,6 +360,8 @@ case("a_step_never_enters_or_leaves_a_mode", function()
   eq(step_from("off", MORE), nil)
   eq(step_from(ADAPTIVE, LESS), nil)
   eq(step_from(ADAPTIVE, MORE, TOGGLE_LADDER), nil)
+  eq(step_from(DEFAULT, MORE, OMITTING_LADDER), nil, "`default` is no rung of the ladder")
+  eq(step_from("minimal", LESS, OMITTING_LADDER), nil, "nor is it below the lowest level")
   eq(step_from(RAW_BUDGET, MORE), nil, "a raw budget is on no row")
 end)
 

@@ -72,7 +72,10 @@ fn clamp(
     .clamped(model);
     (
         opts.thinking,
-        (thinking.is_enabled() && !model.supports_thinking()).then_some(thinking),
+        // `default` parks too, since a model whose thinking support arrives
+        // with discovery reports none yet and `RequestOptions::clamped` snaps
+        // anything it cannot honour to off.
+        (!thinking.is_off() && !model.supports_thinking()).then_some(thinking),
         opts.fast,
         fast && model.fast_pending(),
     )
@@ -357,6 +360,8 @@ mod tests {
         "a switch follows the entry for the model it moves to, unless the user picked the level";
     const REAPPLY_LEAVES_THE_LEVEL: &str =
         "a re-apply carries the model the session already has, so the level must not move";
+    const A_DEFAULT_LEVEL_PARKS: &str =
+        "a default level has to park on a model whose thinking support has not arrived yet";
     const PARKED_LEVEL_STEPS_ASIDE: &str =
         "a level parked for a model that could not hold it must not answer for the next one";
 
@@ -523,6 +528,24 @@ mod tests {
             state.thinking,
             ThinkingConfig::Effort(Effort::Medium),
             "{PARKED_LEVEL_STEPS_ASIDE}"
+        );
+    }
+
+    /// A model whose thinking support arrives with discovery reports none until
+    /// it answers, and `RequestOptions::clamped` snaps anything it cannot honour
+    /// to off. Parking the wish is what lets `default` come back.
+    #[test]
+    fn a_default_level_parks_on_a_model_that_cannot_think_yet() {
+        let _restore = RestoreModelSettings;
+        let mut session = AppSession::new("test-model", "/tmp");
+        session.meta.thinking = Some(StoredThinking::ProviderDefault);
+        let mut blind = test_model();
+        blind.thinking_override = Some(ThinkingSupport::No);
+        let state = resumed(session, &blind);
+        assert_eq!(
+            state.pending_thinking,
+            Some(ThinkingConfig::ProviderDefault),
+            "{A_DEFAULT_LEVEL_PARKS}"
         );
     }
 

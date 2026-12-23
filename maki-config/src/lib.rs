@@ -442,7 +442,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Str("none"),
         min: None,
         env: None,
-        description: "Pin the thinking level of every new session: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level",
+        description: "Pin the thinking level of every new session: true/\"adaptive\", false/\"off\", \"default\" for the provider's own, \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level",
     },
     ConfigField {
         name: "context_window",
@@ -3800,6 +3800,7 @@ mod tests {
     #[test_case(AlwaysThinking::Budget(8192), StoredThinking::Budget { tokens: 8192 } ; "budget_number")]
     #[test_case(AlwaysThinking::Mode("xhigh".into()), StoredThinking::Effort { level: Effort::XHigh } ; "effort_xhigh")]
     #[test_case(AlwaysThinking::Mode("minimal".into()), StoredThinking::Effort { level: Effort::Minimal } ; "effort_minimal")]
+    #[test_case(AlwaysThinking::Mode("default".into()), StoredThinking::ProviderDefault ; "default")]
     fn always_thinking_toggle_resolve(input: AlwaysThinking, expected: StoredThinking) {
         assert_eq!(input.resolve(), Ok(expected));
     }

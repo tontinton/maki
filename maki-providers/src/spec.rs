@@ -54,6 +54,15 @@ pub struct ProviderSpec {
 
     pub family: ModelFamily,
     pub supports_thinking: bool,
+    /// What a request that leaves the reasoning field out means here: no
+    /// thinking at all, or the provider's own level. [`ThinkingConfig`] with no
+    /// level of its own asks for the provider's level, so a wire that reads the
+    /// missing field as off has to be told something instead.
+    ///
+    /// [`crate::Model::omission_is_off`] reads it for the picker and the
+    /// request, so the two cannot disagree. A slug that borrows this row's
+    /// protocol inherits the fact, since the wire is the same one.
+    pub omission_is_off: bool,
     /// The endpoint honours `defer_loading` and expands `tool_reference`
     /// blocks. A property of the backend, not the protocol, so a slug that
     /// borrows this row's protocol does not inherit it; see

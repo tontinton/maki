@@ -10860,6 +10860,16 @@ fn set_thinking_toggles_on_blank_input() {
 }
 
 #[test]
+fn set_thinking_default_states_no_level() {
+    let mut app = test_app();
+    assert_eq!(
+        app.set_thinking("default").unwrap(),
+        ThinkingConfig::ProviderDefault
+    );
+    assert_eq!(app.state.thinking, ThinkingConfig::ProviderDefault);
+}
+
+#[test]
 fn set_thinking_toggles_back_on_where_off_rises_to_minimal() {
     let mut app = test_app();
     app.state.model.id = "claude-opus-5".into();

@@ -416,6 +416,11 @@ pub(crate) fn build_request_body_with_system(
     display: ThinkingDisplay,
     top_p: Option<f64>,
 ) -> Value {
+    // On a wire that reads a missing reasoning field as no thinking the mode
+    // goes out as adaptive, so the sampling gate below has to read the mode the
+    // request will carry rather than the one the session holds.
+    let thinking = thinking.omission_is_off(model);
+
     let wire_messages = build_wire_messages(messages, tools);
     let wire_tools = build_wire_tools(tools);
 
@@ -696,6 +701,8 @@ mod tests {
     #[test_case("claude-test", ThinkingConfig::Off, true ; "off_sends_top_p")]
     #[test_case("claude-test", ThinkingConfig::Adaptive, false ; "thinking_omits_top_p")]
     #[test_case("claude-opus-4-7", ThinkingConfig::Off, false ; "adaptive_only_model_omits_top_p")]
+    #[test_case("claude-test", ThinkingConfig::ProviderDefault, false ; "default_goes_out_as_adaptive")]
+    #[test_case("claude-opus-4-7", ThinkingConfig::ProviderDefault, false ; "default_on_an_adaptive_model")]
     fn top_p_is_sent_unless_thinking_or_adaptive_only(
         model_id: &str,
         thinking: ThinkingConfig,
