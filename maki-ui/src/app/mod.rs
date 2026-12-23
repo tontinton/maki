@@ -81,7 +81,7 @@ use maki_lua::{
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
-use maki_protocol::{AskId, BtwId, SessionView};
+use maki_protocol::{AskId, BtwId, CommandKey, SessionView};
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
 use maki_storage::StateDir;
@@ -550,6 +550,11 @@ pub enum Msg {
 /// A rewind the tab asked for.
 pub(super) struct PendingRewind {
     entry: RewindEntry,
+    /// The command that asks for it, once it went out.
+    key: Option<CommandKey>,
+    /// A rebuilt catch-up came since, which may have swallowed the host's word of
+    /// the cut.
+    resynced: bool,
     /// The newest run id the cut covers.
     through: u64,
 }
@@ -634,6 +639,9 @@ pub struct App {
     /// The session is in a run the tab stopped following, or between that and
     /// the next.
     root_cut: bool,
+    /// The line Esc and a rewind move: the tab follows no run of its own under
+    /// it. Not the newest run, since another client can reorder the queue.
+    first_live: u64,
     #[cfg(test)]
     pub(super) projection: TabProjection,
     /// The first run of the session on screen. A session swap keeps the
@@ -795,6 +803,7 @@ impl App {
             background_moves: BackgroundMoves::default(),
             view: SessionView::default(),
             root_cut: false,
+            first_live: 0,
             #[cfg(test)]
             projection: agent_events::projection(),
             tapped: Tapped::default(),
@@ -2598,7 +2607,8 @@ impl App {
         }
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
-        self.queue.cancel();
+        let open = self.open_run().map(|record| record.run.clone());
+        self.queue.cancel(open);
         self.recoverable_queue.clear();
         self.status = Status::Idle;
         vec![Action::CancelAgent {
@@ -2610,6 +2620,7 @@ impl App {
     /// say draws nothing, see [`Self::follow`].
     fn leave_run(&mut self, through: u64) {
         self.run_id = self.run_id.max(through + 1);
+        self.first_live = self.first_live.max(through + 1);
         self.root_cut = true;
         self.tapped.forget_login(MAIN_TASK_ID);
     }

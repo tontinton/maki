@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -350,6 +350,8 @@ pub struct HostFacts {
     /// The first run this runtime serves. The tab's stream outlives the
     /// runtime, so what an older one still reports is not this one's measure.
     runs_from: u64,
+    /// A rewind cut the transcript to nothing. It may have been filled since.
+    emptied: AtomicBool,
     /// Set once the host stops the loop.
     stopped: Mutex<Option<Stopped>>,
 }
@@ -393,6 +395,7 @@ impl HostFacts {
             queue,
             context_size: AtomicU32::new(context_size),
             runs_from,
+            emptied: AtomicBool::new(false),
             stopped: Mutex::default(),
         })
     }
@@ -417,6 +420,12 @@ impl HostFacts {
             _ => return,
         };
         self.context_size.store(measured, Ordering::Relaxed);
+        if let AgentEvent::HistoryCut {
+            keep_through: None, ..
+        } = &envelope.event
+        {
+            self.emptied.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Called before the loop is told to stop. The loop is offered nothing
@@ -456,7 +465,8 @@ impl HostFacts {
     /// cut-off note among it, came after the client's last checkpoint, so
     /// the host writes the session handed over once more with the
     /// transcript as the loop left it, and waits until that is on disk. It
-    /// holds the writer only to queue that write.
+    /// holds the writer only to queue that write. One a rewind emptied leaves
+    /// disk instead, as the client may have left before it heard of the cut.
     pub async fn settle(&self, transcript: &HistorySnapshot) {
         let handed = lock(&self.stopped)
             .as_mut()
@@ -481,7 +491,11 @@ impl HostFacts {
             if let Some(stopped) = lock(&self.stopped).as_mut() {
                 stopped.settled = Some(Arc::clone(&session));
             }
-            if session_has_content(&session) && (unsent || session.revision() != revision) {
+            if !session_has_content(&session) {
+                if self.emptied.load(Ordering::Relaxed) {
+                    writer.delete(session.id, Some(claim), |_| {});
+                }
+            } else if unsent || session.revision() != revision {
                 writer.send(session, claim);
             }
             writer.flush()
@@ -539,6 +553,15 @@ impl SessionKeeper {
     /// A runtime serves the session from here on.
     pub fn attach(&mut self, host: Arc<HostFacts>) {
         self.host = Some(host);
+    }
+
+    /// The owner is about to take another session. The host hands nothing more
+    /// over from here on, and finishes the owner's last checkpoint, which comes
+    /// after this, once its session ended, see [`HostFacts::settle`].
+    pub fn leave(&self) {
+        if let Some(host) = &self.host {
+            host.withdraw_queue();
+        }
     }
 
     /// The session was replaced under its owner (a load, a new session), so
@@ -1284,6 +1307,46 @@ mod tests {
             !emptied,
             "{EMPTIED_DELETES}"
         );
+    }
+
+    /// The client left the session before it heard of a cut that emptied it. A
+    /// history that is empty for another reason still wipes nothing.
+    #[test_case(true ; "by_a_rewind")]
+    #[test_case(false ; "by_a_repair")]
+    #[tokio::test]
+    async fn a_session_left_as_it_was_emptied(rewound: bool) {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let writer = Arc::new(writer);
+        let (session, claim) = fresh(&dir);
+        let id = session.id;
+        let facts = host_facts(id, Vec::new(), 0);
+        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
+        keeper.attach(Arc::clone(&facts));
+
+        facts.withdraw_queue();
+        keeper.checkpoint(
+            &mut Arc::new(session),
+            &claim,
+            Some(&HistorySnapshot::new(vec![user_message(0)])),
+            SessionMeta::default(),
+            TokenUsage::default(),
+            Duration::ZERO,
+        );
+        if rewound {
+            facts.observe(&Envelope {
+                event: AgentEvent::HistoryCut {
+                    keep_through: None,
+                    context_size: 0,
+                },
+                subagent: None,
+                run_id: RUNS_FROM,
+            });
+        }
+        facts.settle(&HistorySnapshot::default()).await;
+
+        let is_stored = StoredSession::load(id, &dir).is_ok();
+        assert_eq!(is_stored, !rewound, "{EMPTIED_DELETES}");
     }
 
     /// The tab's stream outlives the runtime, so a measure the old one still

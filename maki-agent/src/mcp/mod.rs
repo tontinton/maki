@@ -1304,6 +1304,7 @@ pub mod test_support {
     use tokio::sync::watch;
 
     use std::collections::HashMap;
+    use std::future::pending;
 
     use super::config::McpServerStatus;
     use super::error::McpError;
@@ -1316,13 +1317,22 @@ pub mod test_support {
     /// Goes through the real `publish` path, so it cannot drift from how the
     /// index is built in production. Tools are named `server.tool`.
     pub fn stub_session(tools: &[(&str, &str)]) -> McpSession {
+        session_over(StubTransport { silent: false }, tools)
+    }
+
+    /// [`stub_session`] on a server that never answers a call.
+    pub fn silent_session(tools: &[(&str, &str)]) -> McpSession {
+        session_over(StubTransport { silent: true }, tools)
+    }
+
+    fn session_over(transport: StubTransport, tools: &[(&str, &str)]) -> McpSession {
         let entry = ServerEntry {
             name: "stub".into(),
             config: None,
             transport_kind: "stub",
             origin: PathBuf::new(),
             status: McpServerStatus::Running,
-            transport: Some(Arc::new(StubTransport)),
+            transport: Some(Arc::new(transport)),
             tools: tools
                 .iter()
                 .map(|(qualified, description)| McpToolDef {
@@ -1358,7 +1368,9 @@ pub mod test_support {
 
     /// Fails every call with `UnknownTool`, which is how a test proves the call
     /// reached MCP at all.
-    struct StubTransport;
+    struct StubTransport {
+        silent: bool,
+    }
 
     impl McpTransport for StubTransport {
         fn call_tool<'a>(
@@ -1366,7 +1378,12 @@ pub mod test_support {
             name: &'a str,
             _args: &'a Value,
         ) -> BoxFuture<'a, Result<ToolReply, McpError>> {
-            Box::pin(async move { Err(McpError::UnknownTool { name: name.into() }) })
+            Box::pin(async move {
+                if self.silent {
+                    pending::<()>().await;
+                }
+                Err(McpError::UnknownTool { name: name.into() })
+            })
         }
         fn get_prompt<'a>(
             &'a self,

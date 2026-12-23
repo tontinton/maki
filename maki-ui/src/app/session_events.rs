@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use maki_agent::ToolOutput;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    CallBody, CallState, CompactionStage, Origin, PromptInput, QueueItemId, Sequenced,
+    CallBody, CallState, CommandKey, CompactionStage, Origin, PromptInput, QueueItemId, Sequenced,
     SessionEvent, SessionId, SessionTotals, SessionView, Subagent, SubagentEnd, SubscriptionId,
     ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
 };
@@ -25,6 +25,7 @@ use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, history_to_displ
 use crate::components::messages::CallFacts;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
+    ToolStatus as RowStatus,
 };
 use crate::markdown::TRUNCATION_PREFIX;
 
@@ -148,7 +149,11 @@ impl App {
             None => {
                 match &event {
                     SessionEvent::RunStarted { cause, .. } => {
+                        if !cut {
+                            self.hold_back_prompts(cause.items());
+                        }
                         self.queue.stop_awaiting(cause.items());
+                        self.queue.forget_lost(cause.items());
                         if !cut {
                             self.run_began();
                             if run.is_none() {
@@ -298,11 +303,20 @@ impl App {
             SessionEvent::Notice { .. } if by.is_some() => {}
             event => {
                 if let SessionEvent::RunStarted { cause, .. } = &event {
+                    self.queue.expect_commits(cause.items());
                     self.run_takes(cause.items());
                 }
+                if let SessionEvent::MessageCommitted(committed) = &event
+                    && let Some(text) = committed.message.user_text()
+                    && let item = QueueItemId(committed.id.0.clone())
+                    && let Some(Bubble { text, images }) = self.queue.draw_committed(&item, text)
+                {
+                    self.main_chat().show_user_message(text, images);
+                }
                 self.measure_compaction(MAIN_CHAT, &event);
+                let is_over = matches!(event, SessionEvent::SessionEnded { .. });
                 let result = self.chats[MAIN_CHAT].draw(&event);
-                self.end_main_turn(result);
+                self.end_main_turn(result, is_over);
             }
         }
     }
@@ -640,6 +654,7 @@ impl App {
             run,
             attached,
             missed_end,
+            rewind_taken,
         }: Resync,
     ) {
         let before = mem::replace(&mut self.view, *view);
@@ -651,6 +666,12 @@ impl App {
                 self.queue.handed(handed);
             }
         }
+        if let Some(record) = self.view.root.runs.last()
+            && self.view.root.runs.len() > before.root.runs.len()
+        {
+            self.queue.forget_lost(record.cause.items());
+        }
+        let transcript = &self.view.root.transcript;
         let mut is_open = false;
         for record in &self.view.root.runs {
             is_open = record.ended.is_none();
@@ -658,25 +679,41 @@ impl App {
                 self.queue.settled(record.cause.items());
                 continue;
             }
-            self.queue.stop_awaiting(record.cause.items());
+            self.queue.expect_commits(record.cause.items());
             for item in record.cause.items() {
                 // Drawn below, with all the rest.
-                let _ = self.queue.draw(item);
+                if transcript.iter().any(|told| told.id.0 == item.0) {
+                    self.queue.is_told(item);
+                } else if self.queue.is_unheard(item) {
+                    break;
+                } else {
+                    let _ = self.queue.draw(item);
+                }
             }
         }
+        let running = self.open_run().map(|record| record.cause.items().to_vec());
+        let running = running.unwrap_or_default();
+        self.queue.lose_unnamed(&running, &self.view.queue);
         let totals = self.view.root.totals.clone();
         self.show_spend(&totals);
         let context = self.view.context.as_ref();
         let size = context.and_then(|context| context.size);
-        self.settle_rewind(size.unwrap_or_default());
+        if let Some(asked) = &mut self.pending_rewind {
+            asked.resynced = true;
+        }
+        self.settle_rewind(rewind_taken.as_ref());
         if let Some(size) = size {
             self.set_context_size(MAIN_CHAT, size);
         }
-        if is_open || missed_end {
+        let last = |view: &SessionView| view.root.runs.last().map(|record| record.run.clone());
+        // One the tab was in already stays cut, or not.
+        if (is_open || missed_end) && last(&before) != last(&self.view) {
             self.enter_run(run);
         }
         if is_open && !self.root_cut {
             self.run_began();
+            // Their rows go anyway, below.
+            let _ = self.queue.hold_back(&running);
         }
 
         self.redraw();
@@ -699,12 +736,18 @@ impl App {
         }
         self.announce_told();
         self.park_lapsed();
+        // A client emptied it while the tab was behind.
+        if !before.root.transcript.is_empty() && self.view.root.transcript.is_empty() {
+            self.delete_if_emptied();
+        }
     }
 
-    /// The tab asked for a cut and the fold has it, so the host's word of it
-    /// was missed.
-    fn settle_rewind(&mut self, context_size: u32) {
+    /// The host took the rewind `taken`. If that is the one the tab waits on and
+    /// a rebuilt catch-up swallowed the word of its cut, the fold has no more
+    /// what the tab goes back to.
+    pub(crate) fn settle_rewind(&mut self, taken: Option<&CommandKey>) {
         let asked = self.pending_rewind.as_ref();
+        let asked = asked.filter(|asked| asked.resynced && asked.key.as_ref() == taken);
         let Some(cursor) = asked.and_then(|asked| self.cursor_before(asked.entry.turn_index))
         else {
             return;
@@ -712,8 +755,28 @@ impl App {
         let transcript = &self.view.root.transcript;
         if !transcript.iter().any(|told| told.id == cursor.message) {
             let emptied = transcript.is_empty();
-            let actions = self.rewound(context_size, emptied);
+            let context = self.view.context.as_ref();
+            let context_size = context.and_then(|context| context.size);
+            // The host cuts between runs, so one that is open came after.
+            let open = self.open_run().map(|record| record.cause.items().to_vec());
+            let actions = self.rewound(context_size.unwrap_or_default(), emptied);
             self.pending_actions.extend(actions);
+            if let Some(items) = open {
+                self.enter_run(self.queue.run_of(&items));
+                if !self.root_cut {
+                    self.run_began();
+                }
+            }
+            self.redraw();
+        }
+    }
+
+    /// Another client cut the session. One it emptied leaves disk, as for a
+    /// rewind of the tab, unless a prompt filled it again.
+    pub(crate) fn cut_elsewhere(&mut self) {
+        self.redraw();
+        if self.view.root.transcript.is_empty() {
+            self.delete_if_emptied();
         }
     }
 
@@ -729,12 +792,21 @@ impl App {
     pub(super) fn show_untold_prompts(&mut self) {
         let transcript = &self.view.root.transcript;
         let is_told = |item: &QueueItemId| transcript.iter().any(|told| told.id.0 == item.0);
-        let untold: Vec<Bubble> = self
+        let running = self
+            .open_run()
+            .map_or(&[][..], |record| record.cause.items());
+        let mut untold: Vec<(&QueueItemId, Bubble)> = self
             .queue
             .drawn()
             .filter(|(item, _)| !is_told(item))
-            .map(|(_, bubble)| bubble.clone())
+            .map(|(item, bubble)| (item, bubble.clone()))
             .collect();
+        // In the order the run has them, which need not be the one sent.
+        untold.sort_by_key(|(item, _)| {
+            let at = running.iter().position(|running| running == *item);
+            at.unwrap_or(running.len())
+        });
+        let untold: Vec<Bubble> = untold.into_iter().map(|(_, bubble)| bubble).collect();
         for Bubble { text, images } in untold {
             self.main_chat().show_user_message(text, images);
         }
@@ -784,6 +856,21 @@ impl App {
         let Some(idx) = idx else {
             return;
         };
+        // One that ended and that a cut then took out of the transcript is in the
+        // fold no more, and nothing will say how it ended.
+        let is_running =
+            |state: &&CallState| state.call.moved_at.is_some() && state.call.ended_at.is_none();
+        let before = known.into_iter().flat_map(|thread| thread.calls.values());
+        for state in before.filter(is_running) {
+            let id = &state.call.id.0;
+            if self.call_in(child, id).is_none()
+                && let Some(tab) = self.tab_of_call(child, id)
+                && !self.chats[tab].is_finished()
+            {
+                self.chats[tab].mark_finished(TaskOutcome::Unknown, DONE_TEXT);
+                self.set_badge_outcome(tab, BackgroundOutcome::Done);
+            }
+        }
         let opened_by = self.thread_of(child).to_owned();
         for state in moved {
             let id = &state.call.id;
@@ -827,6 +914,16 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
         );
+        // The transcript shows a call without a result as done, and one still
+        // to start would open a second row beside that.
+        for row in &mut rows {
+            if let DisplayRole::Tool(tool) = &mut row.role
+                && let Some(state) = thread.calls.get(&ToolCallId(tool.id.clone()))
+                && is_open(&state.call)
+            {
+                tool.status = RowStatus::InProgress;
+            }
+        }
         if let Some(subagent) = child.and_then(|child| self.view.subagents.get(child)) {
             if let (true, Some(prompt)) = (rows.is_empty(), &subagent.prompt) {
                 rows.push(DisplayMessage::new(DisplayRole::User, prompt.clone()));
@@ -903,7 +1000,9 @@ impl App {
         }
     }
 
-    fn end_main_turn(&mut self, result: ChatEventResult) {
+    /// `is_over` when the session ended with the turn. Only then nothing queued
+    /// runs any more, or it goes on after a turn that failed.
+    fn end_main_turn(&mut self, result: ChatEventResult, is_over: bool) {
         match result {
             ChatEventResult::Done => {
                 self.status_bar.clear_flash();
@@ -925,8 +1024,10 @@ impl App {
                     cap_error_text(&message),
                 ));
                 self.terminalize_turn(&message);
-                self.recoverable_queue = self.queue.text_messages();
-                self.queue.clear();
+                if is_over {
+                    self.recoverable_queue = self.queue.text_messages();
+                    self.queue.clear();
+                }
                 self.chat_index.clear();
                 if self.exits_on_done() {
                     self.exit_request = ExitRequest::Error;
@@ -965,7 +1066,6 @@ mod tests {
     use super::*;
     use crate::app::Msg;
     use crate::app::queue::{QueuedMessage, SubmitOutcome};
-    use crate::components::ToolStatus as RowStatus;
 
     const PROMPT: &str = "run the build";
     const NEXT_PROMPT: &str = "never mind, run the tests";
@@ -2099,6 +2199,7 @@ mod tests {
                 run: Some(1),
                 attached: false,
                 missed_end: false,
+                rewind_taken: None,
             });
 
             assert_eq!(drawn(&mut app), whole, "after {heard}");
@@ -2124,6 +2225,7 @@ mod tests {
             run: None,
             attached: false,
             missed_end: false,
+            rewind_taken: None,
         });
 
         assert!(app.pending_rewind.is_none());

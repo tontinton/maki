@@ -1,9 +1,12 @@
 mod host;
+#[cfg(test)]
+mod model;
 mod settings;
 pub(crate) mod shared_queue;
 
 use std::env;
 use std::mem;
+use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +31,7 @@ use maki_providers::provider::BoxFuture;
 use maki_providers::{ContextGauge, Message, Model};
 use maki_server::persist::HostFacts;
 use maki_server::{AttachRequest, Attached, AttachingHost};
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
@@ -85,6 +88,14 @@ impl TabStart {
     }
 }
 
+/// A session a tab left. Its host holds it until it wrote what the session
+/// ended with.
+struct Leaving {
+    session: MakiId,
+    task: AbortOnDropHandle<()>,
+    let_go: CancelToken,
+}
+
 /// The tab's session on the host. What the tab asks of it (`queue`) goes
 /// out per session, so an old one can never take new input. The output
 /// channels are per-tab: [`Self::attach`] reuses them, so anyone still
@@ -115,6 +126,9 @@ pub(crate) struct TabSession {
     /// keeper stamps over the tab's own view on every checkpoint.
     facts: Arc<HostFacts>,
     task: AbortOnDropHandle<()>,
+    /// Fires as `task` ends, however it does.
+    let_go: CancelToken,
+    leaving: Vec<Leaving>,
 }
 
 impl TabSession {
@@ -208,7 +222,7 @@ impl TabSession {
         // The output channel survives the swap, so this bump is the only
         // thing that makes the old session's in-flight envelopes stale. It
         // lives here so no caller can swap without it.
-        app.run_id = app.queue_run() + 1;
+        app.run_id = app.queue_run().max(self.queue.close()) + 1;
         app.runs_from = app.run_id;
         let resumed = Resumed {
             id: SessionRef::from(app.state.session.id),
@@ -239,6 +253,34 @@ impl TabSession {
         app.restore_lost_background();
         app.flush_restored_queue();
         old.cancel_all();
+        let session = old.mailbox.session_id();
+        let Self {
+            task,
+            let_go,
+            leaving,
+            ..
+        } = old;
+        self.leaving = leaving;
+        self.leaving.retain(|left| !left.task.is_finished());
+        self.leaving.push(Leaving {
+            session,
+            task,
+            let_go,
+        });
+    }
+
+    /// Fires once the host of `session` let go of it. `None` for one this tab did
+    /// not leave.
+    pub(crate) fn leaving(&self, session: MakiId) -> Option<CancelToken> {
+        let mut leaving = self.leaving.iter();
+        let left = leaving.find(|left| left.session == session)?;
+        Some(left.let_go.clone())
+    }
+
+    /// The tab of `closed` goes, and its session with it. What that tab left
+    /// before still has its end to write.
+    pub(crate) fn take_leaving(&mut self, closed: Self) {
+        self.leaving.extend(closed.leaving);
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -248,9 +290,22 @@ impl TabSession {
     /// Hand back the host task, dropping every channel so the runtime can
     /// wind down. The caller sends `CancelAll` first and then awaits all
     /// tabs at once via [`join_all`] instead of paying a serial timeout
-    /// per tab.
+    /// per tab. What the tab left before and still writes is waited for too.
     pub(crate) fn into_task(self) -> AbortOnDropHandle<()> {
-        self.task
+        let Self { task, leaving, .. } = self;
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            let ended = task.await;
+            for left in leaving {
+                if let Err(error) = left.task.await {
+                    warn!(%error, "the host task of a session the tab left failed");
+                }
+            }
+            if let Err(error) = ended
+                && error.is_panic()
+            {
+                resume_unwind(error.into_panic());
+            }
+        }))
     }
 }
 
@@ -368,7 +423,11 @@ fn attach_session(
         runs_from,
         updates,
     );
-    let task = AbortOnDropHandle::new(tokio::spawn(host.serve(session, events)));
+    let (ended, let_go) = CancelToken::new();
+    let task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let _ended = ended;
+        host.serve(session, events).await;
+    }));
 
     TabSession {
         agent_rx,
@@ -383,6 +442,8 @@ fn attach_session(
         mailbox,
         facts,
         task,
+        let_go,
+        leaving: Vec::new(),
     }
 }
 
@@ -544,6 +605,8 @@ maki.api.register_tool({
         "a checkpoint right after attach must not see the seeded empty snapshot";
     const LOST_ID: &str = "toolu_lost_on_exit";
     const HOST_CWD: &str = "/tmp";
+    const NOT_LEAVING: &str = "the tab forgot the session it just left";
+    const NOT_LET_GO: &str = "the host still holds the session it let go of";
     const TURN_COST: f64 = 0.25;
     const ASKING_CALL: &str = "toolu_asking";
     const ALLOW_ONCE_KEY: char = 'y';
@@ -2062,6 +2125,40 @@ maki.api.register_tool({
         let expected = [RESUMED_HISTORY_TEXT, RESTORED_TEXT, LAST_ANSWER];
         assert_eq!(texts(&mut app), expected, "{OLD_SESSION_HEARD}");
         assert_eq!(app.status, Status::Idle);
+    }
+
+    fn load_blank(app: &mut App, handles: &mut TabSession) -> MakiId {
+        let open = OpenSession::fresh(&test_model().spec(), HOST_CWD, &app.storage);
+        let id = open.session.id;
+        let history = app.apply_loaded_session(open, &test_model());
+        handles.attach(history, app);
+        id
+    }
+
+    /// Whoever opens the session next finds it free, with the reply its end cut
+    /// in it, also when the tab that left it closed meanwhile.
+    #[test_case(false ; "the_tab_stays")]
+    #[test_case(true ; "the_tab_closes")]
+    fn a_session_left_is_let_go_with_its_end_on_disk(closes: bool) {
+        let mut world = world([Step::stuck().streaming(FIRST_ANSWER)]);
+        let mut app = test_app();
+        let left = load_blank(&mut app, &mut world.handles);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let _ = world.next_request();
+        assert!(world.handles.leaving(left).is_none());
+
+        load_blank(&mut app, &mut world.handles);
+        let let_go = world.handles.leaving(left).expect(NOT_LEAVING);
+        let (mut other_tab, _model_slot) = stub_spawn();
+        if closes {
+            other_tab.take_leaving(world.handles);
+        }
+        runtime().block_on(let_go.cancelled());
+
+        let reopened = OpenSession::load(left, &app.storage).expect(NOT_LET_GO);
+        let messages = reopened.session.messages().iter();
+        let mut said = messages.filter_map(Message::first_text_content);
+        assert!(said.any(|text| text.starts_with(FIRST_ANSWER)));
     }
 
     /// The host starts from what the file holds, so the tab neither draws the

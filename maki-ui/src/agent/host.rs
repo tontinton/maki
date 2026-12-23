@@ -7,10 +7,9 @@
 //!
 //! [`TabQueue`]: super::shared_queue::TabQueue
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{pending, ready};
 use std::mem;
-use std::pin::pin;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
@@ -19,9 +18,9 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use maki_agent::{AgentEvent, Envelope, EventStreamGuard, SharedMessages};
 use maki_protocol::{
-    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, LogEpoch, Mode, Origin, PermissionAsk,
-    QueueItemId, RejectCode, ResumePoint, RunRecord, Seq, Sequenced, SessionConfig, SessionEvent,
-    SessionView, Subscription, SubscriptionId, ToolBodyPatch,
+    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, CommandKey, DropReason, LogEpoch, Mode,
+    Origin, PermissionAsk, QueueItemId, RejectCode, ResumePoint, RunRecord, Seq, Sequenced,
+    SessionConfig, SessionEvent, SessionView, Subscription, SubscriptionId, ToolBodyPatch,
 };
 use maki_server::LocalSession;
 use maki_server::persist::HostFacts;
@@ -32,6 +31,8 @@ use tokio::time::{Instant, sleep_until};
 use super::shared_queue::{Asked, Drain, Posted, QueueFeed};
 use crate::animation::SPINNER_FRAME;
 
+const DROPPED: &str = "Not sent";
+const DROPPED_ON: &str = "dropped on";
 const CHANGED_ON: &str = "changed on";
 const ANSWERED_ON: &str = "answered on";
 const ANOTHER_CLIENT: &str = "another client";
@@ -65,6 +66,9 @@ pub(crate) struct Resync {
     /// Nothing runs any more, and the end of the last run comes right behind
     /// this, since the tab was in a run it never saw end.
     pub(crate) missed_end: bool,
+    /// The last rewind the host took from the tab, by its command. This may have
+    /// swallowed how it ended.
+    pub(crate) rewind_taken: Option<CommandKey>,
 }
 
 /// What the host says, in the order it says it.
@@ -89,6 +93,9 @@ pub(crate) enum HostUpdate {
     /// heard of it: what the rest measures, and whether nothing is left, so
     /// its file may go.
     Rewound { context_size: u32, emptied: bool },
+    /// The host took the tab's rewind. Its word of the cut follows, unless a
+    /// catch-up swallowed it.
+    RewindTaken(CommandKey),
     /// Another client cut the session.
     CutElsewhere,
     /// The host refused the tab's rewind, or the agent skipped it, so
@@ -114,8 +121,12 @@ pub(crate) enum HostUpdate {
     /// only ones still pending.
     AsksStanding { asks: Vec<AskId> },
     /// No run will take the item: the host refused it, or it dropped while the
-    /// tab was behind.
-    ItemGone { item: QueueItemId },
+    /// tab was behind. `note` says so when the user still waited on it, unless
+    /// a run may yet take it.
+    ItemGone {
+        item: QueueItemId,
+        note: Option<String>,
+    },
 }
 
 /// What every runtime of the tab says, kept by the tab rather than by any
@@ -346,6 +357,8 @@ pub(super) struct TabHost {
     /// The catch-up after a subscribe, until it completes.
     catch_up: Option<CatchUp>,
     bodies: LiveBodies,
+    /// The last rewind the host took from the tab.
+    rewind_taken: Option<CommandKey>,
 }
 
 impl TabHost {
@@ -371,6 +384,7 @@ impl TabHost {
             replaying: false,
             catch_up: Some(CatchUp::attaching()),
             bodies: LiveBodies::default(),
+            rewind_taken: None,
         }
     }
 
@@ -392,13 +406,13 @@ impl TabHost {
             mut events,
             ..
         } = subscription;
-        self.own.push(id);
+        self.subscribed(id);
         let mut resume = ResumePoint { epoch, seq: Seq(0) };
         let mut ended = false;
         // Pipelined, so the stream is read while the host answers.
         let mut acks = FuturesUnordered::new();
         let mut taken = Vec::new();
-        let mut lock = pin!(Arc::clone(&self.stream.rx).lock_owned());
+        let mut lock = Box::pin(Arc::clone(&self.stream.rx).lock_owned());
         let mut stream = None;
         loop {
             tokio::select! {
@@ -440,23 +454,37 @@ impl TabHost {
                 },
             }
         }
-        // Released before the write below, so the next host reads on.
+        // Released before the write below, its place in line too, so the next
+        // host reads on.
+        drop(lock);
         if let Some(mut stream) = stream {
             while let Ok(envelope) = stream.try_recv() {
                 self.stream.pass_on(envelope, &self.agent_tx);
             }
         }
         self.stream.unroute(self.runs_from);
+        let transcript = self.history.load_full();
+        let ids: HashSet<&str> = transcript
+            .messages
+            .iter()
+            .filter_map(|message| message.message_id.as_deref())
+            .collect();
+        self.queue.ended(|item| ids.contains(item.0.as_str()));
         self.facts.retake_queue();
-        self.facts.settle(&self.history.load_full()).await;
+        self.facts.settle(&transcript).await;
     }
 
     /// The stream goes on as subscription `id`, from `catch_up` on.
     fn rebound(&mut self, id: SubscriptionId, catch_up: CatchUp) {
         self.catch_up = Some(catch_up);
         if !self.own.contains(&id) {
-            self.own.push(id);
+            self.subscribed(id);
         }
+    }
+
+    fn subscribed(&mut self, id: SubscriptionId) {
+        self.queue.subscribed(id.clone());
+        self.own.push(id);
     }
 
     /// Only its later events tell a rebuilt catch-up from a replay, so either
@@ -491,11 +519,41 @@ impl TabHost {
             return;
         }
         self.tell_bodies();
+        let gone = self.dropped_elsewhere(&told);
         let (run, update) = self.note(&told);
         self.tell_event(told, run);
-        if let Some(update) = update {
+        for update in gone.into_iter().chain(update) {
             self.tell(update);
         }
+    }
+
+    /// The host dropped a prompt the tab still waits on, which no command of
+    /// the tab asked for.
+    fn dropped_elsewhere(&self, told: &Sequenced) -> Option<HostUpdate> {
+        let SessionEvent::ItemDropped { item, reason } = &told.event else {
+            return None;
+        };
+        let why = match reason {
+            DropReason::SessionEnded => return None,
+            DropReason::Failed { message } => Some(message.clone()),
+            _ => self
+                .elsewhere(told.by.as_ref())
+                .map(|client| format!("{DROPPED_ON} {client}")),
+        };
+        let note = Some(self.drop_note(item, why.as_deref())?);
+        Some(HostUpdate::ItemGone {
+            item: item.clone(),
+            note,
+        })
+    }
+
+    /// `None` unless the tab still waits on `item`.
+    fn drop_note(&self, item: &QueueItemId, why: Option<&str>) -> Option<String> {
+        let text = self.queue.waiting(item)?;
+        Some(match why {
+            Some(why) => format!("{DROPPED} ({why}): {text}"),
+            None => format!("{DROPPED}: {text}"),
+        })
     }
 
     fn tell_event(&self, event: Sequenced, run: Option<u64>) {
@@ -544,6 +602,7 @@ impl TabHost {
             run,
             attached,
             missed_end: missed_end.is_some(),
+            rewind_taken: self.rewind_taken.clone(),
         }));
         if let Some((ended, end)) = missed_end {
             let event = SessionEvent::RunEnded {
@@ -560,6 +619,8 @@ impl TabHost {
             self.tell_event(event, None);
         }
         self.replaying = true;
+        // Only the last end can have left nothing to run.
+        let mut drain = None;
         for told in &catch_up.told {
             let is_known = match &told.event {
                 SessionEvent::RunStarted { run, .. } | SessionEvent::RunEnded { run, .. } => {
@@ -567,9 +628,18 @@ impl TabHost {
                 }
                 _ => false,
             };
-            if !is_known && let (_, Some(update)) = self.note(told) {
-                self.tell(update);
+            if is_known {
+                continue;
             }
+            match self.note(told) {
+                (_, Some(update @ HostUpdate::Drained { .. })) => drain = Some(update),
+                (_, Some(update)) => self.tell(update),
+                (_, None) if is_root_start(told) => drain = None,
+                (_, None) => {}
+            }
+        }
+        if let Some(drain) = drain {
+            self.tell(drain);
         }
         self.replaying = false;
         let unnamed = self.queue.drop_unnamed();
@@ -587,7 +657,7 @@ impl TabHost {
 
     fn tell_gone(&self, items: Vec<QueueItemId>) {
         for item in items {
-            self.tell(HostUpdate::ItemGone { item });
+            self.tell(HostUpdate::ItemGone { item, note: None });
         }
         if let Some(drain) = drained(self.queue.drained()) {
             self.tell(drain);
@@ -710,11 +780,16 @@ impl TabHost {
 
     /// A setting change the host announced before it answered, so only one
     /// it did not show still moves what the tab shows.
-    fn accepted(&self, asked: Asked) {
-        if let Asked::Change(key) = asked
-            && self.queue.settled(&key)
-        {
-            self.tell(HostUpdate::Config { note: None });
+    fn accepted(&mut self, asked: Asked) {
+        match asked {
+            Asked::Change(key) if self.queue.settled(&key) => {
+                self.tell(HostUpdate::Config { note: None });
+            }
+            Asked::Rewind(key) => {
+                self.rewind_taken = Some(key.clone());
+                self.tell(HostUpdate::RewindTaken(key));
+            }
+            _ => {}
         }
     }
 
@@ -725,8 +800,12 @@ impl TabHost {
         let message = error.to_string();
         let update = match asked {
             Asked::Item(item) => {
+                let note = match error {
+                    ApiError::Ended { .. } => None,
+                    _ => self.drop_note(&item, Some(&message)),
+                };
                 let drain = drained(self.queue.refused(&item, error));
-                self.tell(HostUpdate::ItemGone { item });
+                self.tell(HostUpdate::ItemGone { item, note });
                 drain
             }
             Asked::Btw(id) => Some(HostUpdate::Btw {
@@ -739,7 +818,7 @@ impl TabHost {
                 Some(HostUpdate::Config { note })
             }
             Asked::McpToggle => Some(HostUpdate::Refused { message }),
-            Asked::Rewind => Some(HostUpdate::RewindSkipped { message }),
+            Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
             Asked::SubagentSend => {
                 let reason = subagent_refusal(error);
                 Some(HostUpdate::SubagentRefused { reason })
@@ -756,6 +835,10 @@ impl TabHost {
             self.tell(update);
         }
     }
+}
+
+fn is_root_start(told: &Sequenced) -> bool {
+    told.origin.is_none() && matches!(told.event, SessionEvent::RunStarted { .. })
 }
 
 fn drained(drain: Option<Drain>) -> Option<HostUpdate> {

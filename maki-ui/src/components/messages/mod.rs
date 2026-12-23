@@ -292,6 +292,16 @@ impl MessagesPanel {
         self.live_thinking_expanded = false;
     }
 
+    pub fn remove_bubble(&mut self, text: &str) {
+        let mut newest_first = self.messages.iter().rev();
+        let is_bubble = |row: &DisplayMessage| row.role == DisplayRole::User && row.text == text;
+        if let Some(behind) = newest_first.position(is_bubble) {
+            self.messages.remove(self.messages.len() - 1 - behind);
+            self.cache.clear();
+            self.highlight_segment = None;
+        }
+    }
+
     pub fn thinking_delta(&mut self, text: &str) {
         self.streaming_thinking.push(text);
     }
@@ -879,6 +889,11 @@ impl MessagesPanel {
     #[cfg(test)]
     pub fn streaming_text_is_empty(&self) -> bool {
         self.streaming_text.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn streaming_text(&self) -> &str {
+        self.streaming_text.text()
     }
 
     #[cfg(test)]

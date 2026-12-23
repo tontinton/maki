@@ -967,6 +967,9 @@ async fn run_native_tool(
         None => None,
     };
 
+    if let Err(e) = refuse_cancelled(ctx) {
+        return done_error(e);
+    }
     let result = invocation.execute(ctx).await;
 
     // Nothing else could have touched the file while the guard was held, so the
@@ -1164,7 +1167,11 @@ async fn run_local_tool(
         tool_use_id: Some(id.clone()),
         ..ctx.clone()
     };
-    let (output, is_error) = match local(input.clone(), tool_ctx).await {
+    let ended = match refuse_cancelled(ctx) {
+        Ok(()) => local(input.clone(), tool_ctx).await,
+        Err(e) => Err(e),
+    };
+    let (output, is_error) = match ended {
         Ok(output) => (output, false),
         Err(e) => {
             warn!(tool = %name, error = %e, "local tool failed");
@@ -1199,6 +1206,16 @@ async fn enforce_permission(
         (None, Some(_)) => gate_on_input(ctx, &ToolKey::native(name), id, input, ask, hook).await,
         (None, None) => Ok(()),
     }
+}
+
+/// Work that ends as the cancel comes counts, see [`CancelToken::race`]. So a
+/// reply can still bring calls and the user an allow, and neither may start
+/// anything.
+fn refuse_cancelled(ctx: &ToolContext) -> Result<(), String> {
+    if ctx.cancel.is_cancelled() {
+        return Err(ERROR_CANCELLED.to_owned());
+    }
+    Ok(())
 }
 
 /// Every permission check passes through here, so this is where the clock
@@ -1327,17 +1344,21 @@ async fn execute_mcp_tool(
             return done(format!("invalid MCP tool key '{tool}': {e}").into(), true);
         }
     };
-    if let Err(e) = gate_on_input(ctx, &perm_tool, id, input, ask, hook).await {
+    let allowed = gate_on_input(ctx, &perm_tool, id, input, ask, hook).await;
+    if let Err(e) = allowed.and_then(|()| refuse_cancelled(ctx)) {
         return done(e.into(), true);
     }
 
     // Only a permitted call loads the tool.
     let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
-    let (reply, is_error) = match mcp.call_tool(&tool, input).await {
+    // A call dropped here is cancelled on its server too, and the connection
+    // lives on.
+    let called = ctx.cancel.race(mcp.call_tool(&tool, input)).await;
+    let (reply, is_error) = match called.and_then(|reply| reply.map_err(|e| e.to_string())) {
         Ok(reply) => (reply, false),
-        Err(e) => (
+        Err(text) => (
             ToolReply {
-                text: e.to_string(),
+                text,
                 images: Vec::new(),
             },
             true,
@@ -1567,7 +1588,7 @@ mod tests {
     use crate::call_scope::{MovedTrigger, TaskHome};
     use crate::cancel::CancelToken;
     use crate::live_session::{BACKGROUND_PLAN_WRITE_DENIED, SessionMailbox};
-    use crate::mcp::test_support::stub_session;
+    use crate::mcp::test_support::{silent_session, stub_session};
     use crate::mcp::{ToolDeferral, tool_names};
     use crate::permissions::{
         PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, TaggedAnswer,
@@ -1645,6 +1666,7 @@ mod tests {
     const MOVED_FINAL: &str = "the secret result";
     const MOVED_PANIC: &str = "the moved work blew up";
     const PARSE_ERROR: &str = "expected value at line 1 column 12";
+    const HELD_BY_THE_SERVER: &str = "a cancelled call still waits for its MCP server";
 
     fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
         let mut rc = RecentCalls::new();
@@ -2158,7 +2180,7 @@ mod tests {
     /// comes would only keep the call alive. Each stage keeps what it has: no
     /// input was judged, and an output already produced stands.
     #[test_case(&[HookStage::Input],  true,  ERROR_CANCELLED.to_owned() ; "input")]
-    #[test_case(&[HookStage::Output], false, ran(HOOK_PLAIN)            ; "output")]
+    #[test_case(&[HookStage::Output], false, ran(HOOK_SLOW_COMMAND)     ; "output")]
     #[tokio::test]
     async fn a_cancelled_call_does_not_wait_for_a_verdict(
         wrapped: &'static [HookStage],
@@ -2166,10 +2188,15 @@ mod tests {
         expected: String,
     ) {
         let mut ctx = build_ctx();
-        ctx.cancel = cancelled_token();
+        let (trigger, cancel) = CancelToken::new();
+        ctx.cancel = cancel;
         let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::never_answering(wrapped));
 
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
+        let input = call_input(HOOK_SLOW_COMMAND);
+        let mut call = pin!(dispatch(&ctx, HOOK_TOOL_NAME, &input));
+        assert!(call.as_mut().now_or_never().is_none());
+        trigger.cancel();
+        let done = call.await;
 
         assert_eq!(done.is_error, is_error);
         assert_eq!(done.output.as_text(), expected);
@@ -2870,6 +2897,59 @@ mod tests {
         let done = done.await;
         assert!(done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX));
         assert!(channel.try_lock().is_ok());
+    }
+
+    /// The wait on the prompt finds the answer and the cancel at once, and the
+    /// answer counts.
+    #[test_case(build_ctx,      HOOK_TOOL_NAME ; "a_native_tool")]
+    #[test_case(mcp_route_ctx,  PROBE_WIRE     ; "an_mcp_tool")]
+    #[test_case(host_route_ctx, CLIENT_NAME    ; "a_host_tool")]
+    #[tokio::test]
+    async fn an_allow_that_ties_with_a_cancel_starts_nothing(
+        build: fn() -> ToolContext,
+        name: &str,
+    ) {
+        let (event_tx, mut events) = unbounded_channel();
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let (trigger, cancel) = CancelToken::new();
+        let mut ctx = build();
+        ctx.event_tx = EventSender::new(event_tx, 0);
+        ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(answer_rx)));
+        ctx.cancel = cancel;
+        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::answering(ask_as_is));
+
+        let input = call_input(HOOK_PLAIN);
+        let mut call = pin!(dispatch(&ctx, name, &input));
+        assert!(call.as_mut().now_or_never().is_none());
+        assert_eq!(prompts(&mut events).len(), 1);
+        answer_tx
+            .send(TaggedAnswer::new(TEST_ID, PermissionAnswer::AllowOnce).encode())
+            .unwrap();
+        trigger.cancel();
+        let done = call.await;
+
+        assert!(done.is_error);
+        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
+        assert!(done.output.loaded_tools().is_empty());
+    }
+
+    /// The server never answers. What the call loaded stays on its result, which
+    /// the next request reads it from.
+    #[tokio::test]
+    async fn a_cancel_ends_the_wait_for_an_mcp_server() {
+        let (trigger, cancel) = CancelToken::new();
+        let mut ctx = mcp_ctx(&silent_session(&[(PROBE_QUALIFIED, "")]));
+        ctx.cancel = cancel;
+
+        let input = json!({});
+        let mut call = pin!(dispatch(&ctx, PROBE_WIRE, &input));
+        assert!(call.as_mut().now_or_never().is_none());
+        trigger.cancel();
+        let done = call.now_or_never().expect(HELD_BY_THE_SERVER);
+
+        assert!(done.is_error);
+        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
+        assert_eq!(done.output.loaded_tools(), [PROBE_WIRE]);
     }
 
     fn scopeless_route_ctx() -> ToolContext {

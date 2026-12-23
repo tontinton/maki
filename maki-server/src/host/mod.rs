@@ -30,10 +30,10 @@ use maki_agent::{
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
-    EndReason, HostInfo, ListFilter, LiveState, LoginFlow, LoginProvider, LoginRequest, LoginSite,
-    McpServerConfig, Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint,
-    SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    ApiError, Ask, AskAnswer, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor,
+    CursorSide, EndReason, HostInfo, ListFilter, LiveState, LoginFlow, LoginProvider, LoginRequest,
+    LoginSite, McpServerConfig, Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode,
+    ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
     SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
@@ -324,14 +324,19 @@ impl LocalSession {
         };
         let by = self.subscription().clone();
         let item = QueueItemId(key.0.clone());
-        // A rewind too, or a prompt posted behind it could join the run it cuts,
-        // and go with that run.
+        // A rewind and a cancel too, or a prompt posted behind one could join the
+        // run it cuts, and go with that run.
         let holds_order = matches!(
             command,
             Command::Prompt { .. }
                 | Command::Steer { .. }
                 | Command::Compact { .. }
                 | Command::Rewind { .. }
+                | Command::Cancel {
+                    target: CancelTarget::Run { .. }
+                        | CancelTarget::Item { .. }
+                        | CancelTarget::All
+                }
         );
         let prompt = match (&command, local.as_ref().map(|local| &local.input)) {
             (Command::Prompt { .. }, Some(LocalInput::Prompt { input, .. })) => {
@@ -371,9 +376,10 @@ impl LocalSession {
 
     /// The frontend is stopping the session: the host takes nothing more
     /// off the queue, so what is queued stays queued for the frontend to
-    /// keep, and what a post adds from here on too.
-    pub fn withdraw(&self) {
-        self.steering.close();
+    /// keep, and what a post adds from here on too. Returns the newest run of
+    /// the session, which the runs of the next one are numbered on from.
+    pub fn withdraw(&self) -> InputId {
+        self.steering.close()
     }
 
     /// Takes over the subscription again once its stream was dropped, from
@@ -1576,9 +1582,9 @@ mod tests {
     use maki_agent::{InputSource, InterruptSource, ToolOutput};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
-        ClientKind, ExcludedTools, MessageId, PermissionAnswer, PromptInput, Sequenced,
-        SessionEvent, TokenUsage, ToolCall, ToolCallId, ToolStatus, UiEvent, UiSupport, WinId,
+        AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
+        ExcludedTools, MessageId, PermissionAnswer, PromptInput, Sequenced, SessionEvent,
+        TokenUsage, ToolCall, ToolCallId, ToolStatus, UiEvent, UiSupport, WinId,
     };
     use maki_providers::{ContentBlock, Role};
     use serde_json::json;

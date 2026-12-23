@@ -59,6 +59,8 @@ maki-server = { workspace = true, features = ["testing"] }
 test-case = { workspace = true }
 insta = { workspace = true }
 tempfile = { workspace = true }
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 criterion = { workspace = true }
 fastrand = { workspace = true }
 

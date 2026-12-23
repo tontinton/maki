@@ -266,6 +266,7 @@ impl App {
         self.chat_index.clear();
         self.deleted_tasks.clear();
         self.status = Status::Idle;
+        self.retry_info = None;
         self.clear_exit_request();
         self.recoverable_queue.clear();
         self.close_all_overlays();
@@ -565,6 +566,7 @@ impl App {
     }
 
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
+        self.keeper.leave();
         self.checkpoint_now();
         self.state.token_usage = TokenUsage::default();
         self.state.cost = None;
@@ -684,7 +686,12 @@ impl App {
         };
         let through = self.queue_run();
         self.least_run = through + 1;
-        self.pending_rewind = Some(PendingRewind { entry, through });
+        self.pending_rewind = Some(PendingRewind {
+            entry,
+            key: None,
+            resynced: false,
+            through,
+        });
         vec![Action::Rewind(cursor)]
     }
 
@@ -714,7 +721,10 @@ impl App {
     ///
     /// A prompt sent since the tab asked runs after the cut, so it stays.
     pub(crate) fn rewound(&mut self, context_size: u32, emptied: bool) -> Vec<Action> {
-        let Some(PendingRewind { entry, through }) = self.pending_rewind.take() else {
+        let Some(PendingRewind { entry, through, .. }) = self.pending_rewind.take() else {
+            // The tab settled it by a fold that another client had cut first.
+            // What ran since went with this cut.
+            self.cut_elsewhere();
             return vec![];
         };
         let messages = self.state.session.messages();
@@ -755,6 +765,7 @@ impl App {
         self.deleted_tasks = deleted;
         self.deleted_tasks
             .extend(dropped.iter().map(|id| id.to_string()));
+        self.resend_cut();
         if self.queue.awaits_run() {
             self.status = Status::Streaming;
         }
@@ -769,19 +780,26 @@ impl App {
         self.restore_input(&entry.prompt_text, turn_writers(&entry.prompt_text));
 
         if emptied {
-            // Adopts the mirror, which holds a prompt queued behind the
-            // rewind once that ran, and then the file stays.
-            self.checkpoint_now();
-            self.keeper
-                .delete_if_emptied(&self.state.session, &self.state.claim);
+            self.delete_if_emptied();
         }
         actions
     }
 
+    /// Adopts the mirror first, which holds a prompt queued behind the rewind
+    /// once that ran, and then the file stays.
+    pub(super) fn delete_if_emptied(&mut self) {
+        self.checkpoint_now();
+        self.keeper
+            .delete_if_emptied(&self.state.session, &self.state.claim);
+    }
+
     /// The host refused the rewind, or the agent skipped it, so nothing was
-    /// cut and the tab stays as it was.
+    /// cut and the tab stays as it was. Another client's cut may be why, and
+    /// the tab adopted none while it waited.
     pub(crate) fn rewind_skipped(&mut self, message: String) {
         self.pending_rewind = None;
+        self.queue.take_resend();
+        self.delete_if_emptied();
         self.flash(message);
     }
 
@@ -804,6 +822,7 @@ impl App {
         model: &Model,
     ) -> Vec<Message> {
         let previous = self.state.session.id;
+        self.keeper.leave();
         self.checkpoint_now();
         self.apply_stored_permissions(&open.session.meta);
         self.state = SessionState::from_session(open, model, &self.storage);

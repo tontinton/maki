@@ -91,7 +91,7 @@ impl App {
     /// is newer than the run the tab is at when that one read a prompt typed
     /// behind a rewind the host then refused.
     pub(crate) fn follows_drain(&self, run_id: Option<u64>) -> bool {
-        run_id.map_or(!self.root_cut, |run_id| run_id >= self.run_id)
+        run_id.map_or(!self.root_cut, |run_id| run_id >= self.first_live)
     }
 
     /// The agent has nothing left to do, so the plan on disk is the one it

@@ -9,9 +9,9 @@
 //! it runs under `block_on` on the main thread.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::future::{pending, ready};
+use std::future::{Future, pending, ready};
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
@@ -29,8 +29,8 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::user_shell::ShellEvent;
 use maki_agent::{
-    CallIds, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox, Transcript,
-    UiWaker,
+    AgentInput, CallIds, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox,
+    Transcript, UiWaker,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, PermissionRule, UiConfig};
@@ -50,10 +50,10 @@ use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
 use maki_providers::{Message, Model, ModelTier, Role};
 use maki_server::AttachingHost;
-use maki_storage::StateDir;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
 use maki_storage::sessions::{SessionError, normalize_title};
+use maki_storage::{StateDir, blocking};
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::Notify;
@@ -98,6 +98,9 @@ const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
 const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\" or \"plan\"";
 const PACK_PANIC_ERR: &str = "the package command stopped unexpectedly";
+const LEAVING_MSG: &str = "That session is still ending, waiting for it...";
+/// Short enough that the flash stays up until the wait is over.
+const LEAVING_MSG_EVERY: Duration = Duration::from_secs(1);
 const FORKED_MSG: &str = "Forked, {key} to switch back";
 const MODEL_POLICY_ERR: &str = "Model is not allowed by policy";
 const INVALID_MODEL_ERR: &str = "Invalid model";
@@ -470,18 +473,33 @@ fn parse_mode(mode: &str) -> Result<Mode, String> {
 }
 
 /// One tab: a session's UI state and the agent that runs it.
-struct SessionTab {
-    app: App,
-    session: TabSession,
+pub(crate) struct SessionTab {
+    pub(crate) app: App,
+    pub(crate) session: TabSession,
     shell_tx: UnboundedSender<ShellEvent>,
     shell_rx: UnboundedReceiver<ShellEvent>,
     last_status: SessionStatus,
     last_title: String,
     last_tasks: TaskWatch,
-    notifications: RunNotificationState,
+    pub(crate) notifications: RunNotificationState,
 }
 
 impl SessionTab {
+    pub(crate) fn new(app: App, session: TabSession) -> Self {
+        let (shell_tx, shell_rx) = unbounded_channel::<ShellEvent>();
+        let last_title = app.state.session.title.clone();
+        Self {
+            app,
+            session,
+            shell_tx,
+            shell_rx,
+            last_status: SessionStatus::Idle,
+            last_title,
+            last_tasks: TaskWatch::default(),
+            notifications: RunNotificationState::default(),
+        }
+    }
+
     fn id(&self) -> MakiId {
         self.app.state.session.id
     }
@@ -503,6 +521,56 @@ impl SessionTab {
     fn reset_run_notifications(&mut self) {
         self.notifications.restart(&mut self.app);
     }
+
+    pub(crate) fn follow(&mut self, update: HostUpdate) -> Vec<Action> {
+        let queue = &self.session.queue;
+        follow_host(&mut self.app, queue, &mut self.notifications, update)
+    }
+
+    /// Sends the run the app just started.
+    pub(crate) fn send(&mut self, mut input: AgentInput) {
+        self.reset_run_notifications();
+        prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
+        self.session.sync_config(&self.app);
+        self.app.queue.send(QueuedInput {
+            text: input.message.clone(),
+            input,
+            run_id: self.app.run_id,
+            displayed: true,
+        });
+    }
+
+    pub(crate) fn cancel(&mut self, run_id: u64) {
+        self.notifications.reset();
+        self.session.cancel_run(run_id);
+    }
+
+    /// Pushes a compaction to the queue, so a mid-run request lands at the
+    /// run's next boundary instead of racing its history.
+    pub(crate) fn queue_compact(&mut self, trigger: CompactTrigger) {
+        self.reset_run_notifications();
+        self.app.queue_compact(trigger);
+    }
+
+    /// The tab swapped another session in, which the host runs from here.
+    pub(crate) fn attach(&mut self, history: Vec<Message>) {
+        self.reset_run_notifications();
+        self.session.attach(history, &mut self.app);
+    }
+
+    /// The compaction a plugin asked for, then the run of a pending wake.
+    /// `None` when neither is due.
+    pub(crate) fn wake(&mut self) -> Option<Vec<Action>> {
+        self.session.sync_config(&self.app);
+        let request = self.app.take_requested_compact();
+        let compacts = request.is_some();
+        if let Some(request) = request {
+            self.app.mark_compacting();
+            self.queue_compact(CompactTrigger::Requested(request));
+        }
+        let actions = self.app.start_woken_run();
+        (compacts || !actions.is_empty()).then_some(actions)
+    }
 }
 
 /// What a tab does about an update of its host, short of the actions it
@@ -522,15 +590,19 @@ pub(crate) fn follow_host(
             app.resync(resync);
         }
         HostUpdate::Drained { run_id } => {
+            // Also after a run Esc cut: an end the user saw may wait for this.
+            notifications.on_drain();
             if app.follows_drain(run_id) {
-                notifications.on_drain();
                 app.on_queue_drained();
             }
         }
-        HostUpdate::CutElsewhere => app.redraw(),
-        HostUpdate::ItemGone { item } => {
-            app.queue.stop_awaiting(&[item]);
+        HostUpdate::CutElsewhere => app.cut_elsewhere(),
+        HostUpdate::ItemGone { item, note } => {
+            app.queue.lose(&item);
             app.settle_status();
+            if let Some(note) = note {
+                app.flash(note);
+            }
         }
         HostUpdate::Config { note } => {
             queue.follow_config(app);
@@ -551,6 +623,7 @@ pub(crate) fn follow_host(
             notifications.restart(app);
             return app.rewound(context_size, emptied);
         }
+        HostUpdate::RewindTaken(key) => app.settle_rewind(Some(&key)),
         HostUpdate::RewindSkipped { message } => app.rewind_skipped(message),
         HostUpdate::Ask {
             id,
@@ -637,18 +710,7 @@ impl SpawnCtx {
         if restored {
             app.restore_resumed_session();
         }
-        let (shell_tx, shell_rx) = unbounded_channel::<ShellEvent>();
-        let last_title = app.state.session.title.clone();
-        SessionTab {
-            app,
-            session,
-            shell_tx,
-            shell_rx,
-            last_status: SessionStatus::Idle,
-            last_title,
-            last_tasks: TaskWatch::default(),
-            notifications: RunNotificationState::default(),
-        }
+        SessionTab::new(app, session)
     }
 
     /// A session always comes up: on its own model, or on the one the
@@ -820,6 +882,46 @@ async fn answered<T>(task: &mut Option<AbortOnDropHandle<T>>) -> Option<T> {
     let answer = handle.await.ok();
     *task = None;
     answer
+}
+
+/// The host of a session a tab left holds it until its end is on disk, for
+/// seconds when a call ignores the stop. Resolves once it let go, and tells the
+/// user what the wait is for.
+async fn until_let_go(left: Option<CancelToken>, tell: UnboundedSender<String>) {
+    let Some(left) = left else {
+        return;
+    };
+    while timeout(LEAVING_MSG_EVERY, left.cancelled()).await.is_err() {
+        let _ = tell.send(LEAVING_MSG.into());
+    }
+}
+
+/// A session another maki owns is refused here, where it costs a flash, rather
+/// than at the first write, after a whole conversation.
+async fn open_stored(
+    id: MakiId,
+    storage: StateDir,
+    let_go: impl Future<Output = ()>,
+) -> Result<OpenSession, String> {
+    let_go.await;
+    OpenSession::load_async(id, storage)
+        .await
+        .map_err(|e| format!("Failed to load session: {e}"))
+}
+
+/// A session another process owns is refused as busy. The writer is only
+/// borrowed for the moment it takes to queue this, or a shutdown meanwhile
+/// could not drain it.
+async fn delete_stored(
+    id: MakiId,
+    writer: Weak<StorageWriter>,
+    let_go: impl Future<Output = ()>,
+    done: impl FnOnce(Result<(), SessionError>) + Send + 'static,
+) {
+    let_go.await;
+    if let Some(writer) = writer.upgrade() {
+        writer.delete(id, None, done);
+    }
 }
 
 /// The first agent envelope, host update or shell event from any session.
@@ -1249,13 +1351,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_host(&mut self, idx: usize, update: HostUpdate) {
-        let SessionTab {
-            app,
-            session,
-            notifications,
-            ..
-        } = &mut self.sessions[idx];
-        let actions = follow_host(app, &session.queue, notifications, update);
+        let actions = self.sessions[idx].follow(update);
         self.dispatch(idx, actions);
     }
 
@@ -1606,26 +1702,12 @@ impl<'t> EventLoop<'t> {
     fn start_woken_runs(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         for index in 0..self.sessions.len() {
-            let rt = &self.sessions[index];
-            rt.session.sync_config(&rt.app);
-            if let Some(request) = self.sessions[index].app.take_requested_compact() {
-                self.sessions[index].app.mark_compacting();
-                self.queue_compact(index, CompactTrigger::Requested(request));
+            if let Some(actions) = self.sessions[index].wake() {
+                self.dispatch(index, actions);
                 dirty = Dirty::YES;
             }
-            let actions = self.sessions[index].app.start_woken_run();
-            dirty |= Dirty::from(!actions.is_empty());
-            self.dispatch(index, actions);
         }
         dirty
-    }
-
-    /// Pushes a compaction to the queue, so a mid-run request lands at the
-    /// run's next boundary instead of racing its history.
-    fn queue_compact(&mut self, idx: usize, trigger: CompactTrigger) {
-        let rt = &mut self.sessions[idx];
-        rt.reset_run_notifications();
-        rt.app.queue_compact(trigger);
     }
 
     /// `List` replies from a background task (the scan can be slow); every
@@ -1677,9 +1759,14 @@ impl<'t> EventLoop<'t> {
                         rt.session.cancel_all();
                         let claim = rt.app.state.claim.clone();
                         rt.app.keeper.delete(claim, done);
+                        self.sessions[self.focused].session.take_leaving(rt.session);
                     }
-                    // A session another process owns is refused as busy.
-                    None => self.ctx.storage_writer.delete(id, None, done),
+                    None => {
+                        let writer = Arc::downgrade(&self.ctx.storage_writer);
+                        let let_go = self.until_let_go(id);
+                        self.stored_writes
+                            .spawn(delete_stored(id, writer, let_go, done));
+                    }
                 }
             }
             SessionRequest::Live => {
@@ -1765,10 +1852,14 @@ impl<'t> EventLoop<'t> {
                 }
                 // No tab has it, so the claim the host takes is the only writer.
                 let storage = self.ctx.storage.clone();
-                self.stored_writes.spawn_blocking(move || {
-                    let reply = storage_writer::retitle_unopened(id, title, &storage)
-                        .map(|()| json!(true))
-                        .map_err(|e| e.to_string());
+                let let_go = self.until_let_go(id);
+                self.stored_writes.spawn(async move {
+                    let_go.await;
+                    let reply =
+                        blocking(move || storage_writer::retitle_unopened(id, title, &storage))
+                            .await
+                            .map(|()| json!(true))
+                            .map_err(|e| e.to_string());
                     let _ = reply_tx.send(reply);
                 });
             }
@@ -1963,6 +2054,11 @@ impl<'t> EventLoop<'t> {
         });
     }
 
+    fn until_let_go(&self, id: MakiId) -> impl Future<Output = ()> + Send + use<> {
+        let left = self.sessions.iter().find_map(|rt| rt.session.leaving(id));
+        until_let_go(left, self.warn_tx.clone())
+    }
+
     fn position(&self, id: MakiId) -> Option<usize> {
         self.sessions.iter().position(|rt| rt.id() == id)
     }
@@ -2062,14 +2158,9 @@ impl<'t> EventLoop<'t> {
             reply_tx,
             from: self.sessions[self.focused].id(),
         };
-        let storage = self.ctx.storage.clone();
+        let opened = open_stored(id, self.ctx.storage.clone(), self.until_let_go(id));
         self.opening = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            // A session another maki owns is refused here, where it costs a
-            // flash, rather than at the first write, after a whole conversation.
-            let opened = OpenSession::load_async(id, storage)
-                .await
-                .map_err(|e| format!("Failed to load session: {e}"));
-            Box::new(OpenedSession(focus, opened))
+            Box::new(OpenedSession(focus, opened.await))
         })));
     }
 
@@ -2117,7 +2208,7 @@ impl<'t> EventLoop<'t> {
             let app = &mut self.sessions[idx].app;
             let history = app.apply_loaded_session(open, model);
             app.usage_slot.store(None);
-            self.attach_session(idx, history);
+            self.sessions[idx].attach(history);
         } else {
             let idx = self.push_runtime(self.ctx.spawn_runtime(open, model));
             self.set_focused(idx);
@@ -2321,13 +2412,6 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// The tab swapped another session in, which the host runs from here.
-    fn attach_session(&mut self, idx: usize, history: Vec<Message>) {
-        let rt = &mut self.sessions[idx];
-        rt.reset_run_notifications();
-        rt.session.attach(history, &mut rt.app);
-    }
-
     /// The fork runs on the model of the session it came from.
     fn open_fork(&mut self, idx: usize, open: OpenSession) {
         let model = self.sessions[idx].app.state.catalog_model().clone();
@@ -2341,25 +2425,8 @@ impl<'t> EventLoop<'t> {
 
     fn handle_action(&mut self, idx: usize, action: Action) {
         match action {
-            Action::SendMessage(input) => {
-                let rt = &mut self.sessions[idx];
-                rt.reset_run_notifications();
-                let mut input = *input;
-                prepend_preamble(&mut input.preamble, rt.app.shell.drain_results());
-                let run_id = rt.app.run_id;
-                rt.session.sync_config(&rt.app);
-                rt.app.queue.send(QueuedInput {
-                    text: input.message.clone(),
-                    input,
-                    run_id,
-                    displayed: true,
-                });
-            }
-            Action::CancelAgent { run_id } => {
-                let rt = &mut self.sessions[idx];
-                rt.notifications.reset();
-                rt.session.cancel_run(run_id);
-            }
+            Action::SendMessage(input) => self.sessions[idx].send(*input),
+            Action::CancelAgent { run_id } => self.sessions[idx].cancel(run_id),
             Action::CancelSubagent { tool_use_id } => {
                 self.sessions[idx]
                     .session
@@ -2376,7 +2443,7 @@ impl<'t> EventLoop<'t> {
             }
             Action::NewSession => {
                 let history = self.sessions[idx].app.state.session.messages().to_vec();
-                self.attach_session(idx, history);
+                self.sessions[idx].attach(history);
             }
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::ChangeModel(spec) => self.change_model(self.focused, spec, PickOrigin::Picker),
@@ -2393,7 +2460,7 @@ impl<'t> EventLoop<'t> {
                 self.persist_tiers(model_registry::unset(&spec, tier));
             }
             Action::Compact(instructions) => {
-                self.queue_compact(idx, CompactTrigger::Manual(instructions));
+                self.sessions[idx].queue_compact(CompactTrigger::Manual(instructions));
             }
             Action::ToggleMcp(server, enabled) => {
                 self.sessions[idx].session.queue.toggle_mcp(server, enabled);
@@ -2685,6 +2752,15 @@ impl<'t> EventLoop<'t> {
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT).await;
         let join_agents_ms = lap();
+        // Ahead of the writer, which a delete that waited for a host just now
+        // still goes to.
+        self.stored_writes.close();
+        if timeout(AGENT_SHUTDOWN_TIMEOUT, self.stored_writes.wait())
+            .await
+            .is_err()
+        {
+            warn!("stored session writes did not finish within {AGENT_SHUTDOWN_TIMEOUT:?}");
+        }
         let unsaved = match Arc::try_unwrap(self.ctx.storage_writer) {
             Ok(writer) => writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await,
             Err(_) => {
@@ -2709,13 +2785,6 @@ impl<'t> EventLoop<'t> {
                 }
             })
             .collect();
-        self.stored_writes.close();
-        if timeout(AGENT_SHUTDOWN_TIMEOUT, self.stored_writes.wait())
-            .await
-            .is_err()
-        {
-            warn!("stored session writes did not finish within {AGENT_SHUTDOWN_TIMEOUT:?}");
-        }
         let storage_drain_ms = lap();
         info!(
             session_end_ms,
@@ -2752,12 +2821,14 @@ mod tests {
     };
     use maki_config::{Effect, ToolKey};
 
+    use crate::components::test_model;
     use maki_agent::TaskEnd;
     use maki_lua::test_support::call_reply;
     use maki_protocol::{
         CommittedMessage, DoneReason, EndReason, Failure, FailureKind, MessageId, RunId,
         SessionTotals,
     };
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::oneshot;
 
@@ -3146,6 +3217,58 @@ mod tests {
         answer_tx.send(expected.clone()).unwrap();
         assert_eq!(pack_done(&mut pack).await, expected);
         assert!(pack.is_none());
+    }
+
+    const NOT_WAITED_FOR: &str = "nothing may touch a session its host still holds";
+    const NOT_LET_GO: &str = "the session is free once its host let go of it";
+    const CWD: &str = "/tmp";
+    /// Longer than any retry of a claim. The clock is paused.
+    const HOLDS_ON: Duration = Duration::from_secs(5);
+
+    /// What the event loop does with a session of the list.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Picked {
+        Open,
+        Delete,
+    }
+
+    /// The host of a session a tab left writes its end for longer than a claim
+    /// is tried for, and the user hears what holds it up.
+    #[test_case(Picked::Open ; "to_open")]
+    #[test_case(Picked::Delete ; "to_delete")]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_a_tab_left_is_waited_for(picked: Picked) {
+        let dir = TempDir::new().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
+        let mut session = AppSession::new(&test_model().spec(), CWD);
+        session.push_message(Message::user(USER_TEXT.into()));
+        let id = session.id;
+        let held = OpenSession::claimed(session, &storage);
+        held.claim.persist(&held.session).unwrap();
+
+        let (host, left) = CancelToken::new();
+        let (tell, mut told) = unbounded_channel();
+        let let_go = until_let_go(Some(left), tell);
+        let (weak, dir) = (Arc::downgrade(&writer), storage.clone());
+        let mut answer = tokio::spawn(async move {
+            if picked == Picked::Open {
+                return open_stored(id, dir, let_go).await.map(drop);
+            }
+            let (done, deleted) = oneshot::channel();
+            let done = |result| drop(done.send(result));
+            delete_stored(id, weak, let_go, done).await;
+            deleted.await.unwrap().map_err(|error| error.to_string())
+        });
+        let waited = timeout(HOLDS_ON, &mut answer).await;
+        assert!(waited.is_err(), "{NOT_WAITED_FOR}");
+        assert_eq!(told.recv().await.as_deref(), Some(LEAVING_MSG));
+
+        drop(held);
+        host.cancel();
+        assert_eq!(answer.await.unwrap(), Ok(()), "{NOT_LET_GO}");
+        let is_stored = AppSession::read_only(id, &storage).is_ok();
+        assert_eq!(is_stored, picked == Picked::Open);
     }
 
     const OPEN_ERROR: &str = "no such session";

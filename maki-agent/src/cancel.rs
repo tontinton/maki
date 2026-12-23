@@ -61,6 +61,8 @@ impl CancelToken {
             return Err("cancelled".into());
         }
         tokio::select! {
+            // Work that ended as the cancel came counts.
+            biased;
             output = future => Ok(output),
             () = self.cancelled() => Err("cancelled".into()),
         }
@@ -304,8 +306,12 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+    use tokio::sync::oneshot;
 
     use super::*;
+
+    /// Enough for a random winner to show.
+    const TIES: usize = 32;
 
     #[tokio::test]
     async fn trigger_wakes_token() {
@@ -333,6 +339,21 @@ mod tests {
         child_token.cancelled().await;
         assert!(child_token.is_cancelled());
         assert!(!parent_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn work_that_ended_as_the_cancel_came_counts() {
+        for _ in 0..TIES {
+            let (trigger, token) = CancelToken::new();
+            let (done, work) = oneshot::channel();
+            let race = token.race(work);
+            let tie = async {
+                trigger.cancel();
+                done.send(()).unwrap();
+            };
+            let (raced, ()) = tokio::join!(biased; race, tie);
+            assert_eq!(raced, Ok(Ok(())));
+        }
     }
 
     #[test]

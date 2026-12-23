@@ -839,6 +839,8 @@ pub struct InputSender {
     /// `None` once [`Self::end`] ended the input.
     tx: Option<UnboundedSender<(InputId, SessionInput)>>,
     issued: Arc<AtomicU64>,
+    /// The [`Canceller`]'s line.
+    cancel: Arc<watch::Sender<InputId>>,
 }
 
 impl InputSender {
@@ -853,15 +855,21 @@ impl InputSender {
     }
 
     /// [`Self::send`] under an id the host picked, for a host whose ids name
-    /// its own runs. They never go down, and several inputs may share one.
+    /// its own runs. Several inputs may share one, but they never go down, so an
+    /// older id gives way to the last one sent. A cancel covers only what was
+    /// sent before it, so one it covered gives way to the first live one. Returns
+    /// the id the input went out under.
     pub fn send_as(
         &self,
         id: InputId,
         input: impl Into<SessionInput>,
-    ) -> Result<(), SessionClosed> {
+    ) -> Result<InputId, SessionClosed> {
         let tx = self.tx.as_ref().ok_or(SessionClosed)?;
+        let id = id.max(self.last_sent()).max(*self.cancel.borrow());
         self.issued.fetch_max(id, Ordering::SeqCst);
-        tx.send((id, input.into())).map_err(|_| SessionClosed)
+        tx.send((id, input.into()))
+            .map(|()| id)
+            .map_err(|_| SessionClosed)
     }
 
     /// See [`SessionInput::Rewind`]. It answers no run, so it takes no id
@@ -926,15 +934,14 @@ pub fn input_channel() -> (InputSender, Canceller, InputReceiver) {
     let (tx, inputs) = unbounded_channel();
     let (cancel, cancels) = watch::channel(0);
     let issued = Arc::new(AtomicU64::new(0));
+    let cancel = Arc::new(cancel);
     (
         InputSender {
             tx: Some(tx),
             issued: Arc::clone(&issued),
+            cancel: Arc::clone(&cancel),
         },
-        Canceller {
-            issued,
-            cancel: Arc::new(cancel),
-        },
+        Canceller { issued, cancel },
         InputReceiver { inputs, cancels },
     )
 }

@@ -78,6 +78,9 @@ pub(crate) struct SessionRuntime {
     writer: Option<Arc<StorageWriter>>,
     kept: Kept,
     steering: Arc<Steering>,
+    /// The newest run id the frontend named, from [`AttachedParams::runs_from`]
+    /// on, 0 for a session no frontend attached.
+    named: InputId,
 }
 
 /// What prompts must agree on to share a run: the sender, whose attendance
@@ -128,6 +131,8 @@ struct Offer {
     taken: VecDeque<Taken>,
     /// The host takes nothing more off its queue.
     closed: bool,
+    /// The newest run the host handed over.
+    last_run: InputId,
 }
 
 struct Taken {
@@ -201,18 +206,19 @@ impl Steering {
     /// Hands work to the idle agent with `send` and offers what may join its
     /// run, in one step, so the run finds the offer from its first turn
     /// on. `None` once closed, when nothing is sent.
-    pub(crate) fn hand_over<T, E>(
+    pub(crate) fn hand_over<E>(
         &self,
         items: Vec<(QueueItemId, AgentInput)>,
         joins: Option<JoinKey>,
-        send: impl FnOnce() -> Result<T, E>,
-    ) -> Option<Result<T, E>> {
+        send: impl FnOnce() -> Result<InputId, E>,
+    ) -> Option<Result<InputId, E>> {
         let mut offer = self.offer_guard();
         if offer.closed {
             return None;
         }
         let sent = send();
-        if sent.is_ok() {
+        if let Ok(run) = sent {
+            offer.last_run = run;
             offer.replace(items, joins);
         }
         Some(sent)
@@ -224,18 +230,20 @@ impl Steering {
     }
 
     /// The frontend is stopping the session: the run takes nothing more and
-    /// the host hands nothing over, so what is queued stays queued.
-    pub(crate) fn close(&self) {
+    /// the host hands nothing over, so what is queued stays queued. Returns the
+    /// newest run it ever handed over.
+    pub(crate) fn close(&self) -> InputId {
         let mut offer = self.offer_guard();
         offer.closed = true;
         offer.withdraw();
+        offer.last_run
     }
 
     pub(crate) fn closed(&self) -> bool {
         self.offer_guard().closed
     }
 
-    /// An in-process frontend posts a command that queues `item`, or a rewind,
+    /// An in-process frontend posts a command that queues `item`, or cuts a run,
     /// with `send`, under the lock, so the posts the host has yet to hear of
     /// keep the order they reach it in. A `prompt` that joins the run in
     /// flight is offered at once. Returns what `send` did.
@@ -461,6 +469,7 @@ impl SessionRuntime {
                 writer: Some(writer),
                 kept,
                 steering,
+                named: 0,
             },
             events,
         )
@@ -472,6 +481,7 @@ impl SessionRuntime {
     /// returned guard, which is all the reader reads, see
     /// [`headless::spawn_attached`].
     pub(crate) fn attach(params: AttachedParams) -> (Self, RuntimeEvents, EventStreamGuard) {
+        let named = params.runs_from;
         let (stop, token) = SessionStop::sharing_mailbox(&params.stop);
         let steering = Arc::<Steering>::default();
         let (handle, events, feed) = headless::spawn_attached(
@@ -492,6 +502,7 @@ impl SessionRuntime {
                 writer: None,
                 kept: Kept::default(),
                 steering,
+                named,
             },
             events,
             feed,
@@ -542,9 +553,21 @@ impl SessionRuntime {
         &self.handle.answer_tx
     }
 
-    /// The id the run that answers the input names in its `RunOrigin`.
+    /// The id the run that answers the input names in its `RunOrigin`. It
+    /// goes on from the frontend's own, or the frontend would take the run for
+    /// one it left, or of a session before.
     pub(crate) fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
-        self.handle.input_tx.send(input)
+        let last = self.handle.input_tx.last_sent().max(self.named);
+        self.send_as(last + 1, input)
+    }
+
+    /// The frontend named a run `id`, whether or not it ever starts.
+    pub(crate) fn number_past(&mut self, id: InputId) {
+        self.named = self.named.max(id);
+    }
+
+    pub(crate) fn newest_named(&self) -> InputId {
+        self.named
     }
 
     /// [`Self::send`] under the frontend's own run {id}, see
@@ -554,7 +577,7 @@ impl SessionRuntime {
         id: InputId,
         input: impl Into<SessionInput>,
     ) -> Result<InputId, SessionClosed> {
-        self.handle.input_tx.send_as(id, input).map(|()| id)
+        self.handle.input_tx.send_as(id, input)
     }
 
     /// See [`headless::Canceller::cancel`]. Outlives the runtime, so a host
@@ -1714,7 +1737,7 @@ maki.api.register_tool({
         steering.close();
 
         let handed = steering.hand_over(offered(&[FIRST_ITEM]), Some(join_key(POSTER)), || {
-            Ok::<(), ()>(())
+            Ok::<InputId, ()>(1)
         });
         assert!(handed.is_none(), "{CLOSED_TAKEN}");
         assert_eq!(post(&steering, SECOND_ITEM, POSTER), Posted::Blocking);

@@ -1723,7 +1723,7 @@ mod tests {
 
     /// Reports `reported` as the prompt's usage (if any), streams `delta`
     /// (if any), fires `cancel_after_delta` (if any), then fails with
-    /// `fail_status` or hangs until cancelled.
+    /// `fail_status`, ends with `reply` or hangs until cancelled.
     #[derive(Default)]
     struct StubStreamProvider {
         reported: Option<TokenUsage>,
@@ -1731,6 +1731,7 @@ mod tests {
         delta: Option<&'static str>,
         cancel_after_delta: Mutex<Option<crate::cancel::CancelTrigger>>,
         fail_status: Option<u16>,
+        reply: Mutex<Option<StreamResponse>>,
     }
 
     impl Provider for StubStreamProvider {
@@ -1759,8 +1760,12 @@ mod tests {
                 if let Some(trigger) = self.cancel_after_delta.lock().unwrap().take() {
                     trigger.cancel();
                 }
-                match self.fail_status {
-                    Some(status) => Err(AgentError::api(status, "stub")),
+                if let Some(status) = self.fail_status {
+                    return Err(AgentError::api(status, "stub"));
+                }
+                let reply = self.reply.lock().unwrap().take();
+                match reply {
+                    Some(reply) => Ok(reply),
                     None => std::future::pending().await,
                 }
             })
@@ -5370,6 +5375,36 @@ mod tests {
             .map(|m| serde_json::from_value(m.clone()).unwrap())
             .collect();
         assert_eq!(call_ids(&sent), called, "{ONE_ID_PER_CALL_MSG}");
+    }
+
+    /// The reply ends as the cancel comes, so it counts, but its calls end
+    /// without running.
+    #[tokio::test]
+    async fn a_reply_that_ties_with_a_cancel_starts_none_of_its_calls() {
+        let ids = [REPEATED_ID, OTHER_ID];
+        let calls = ids.map(|id| ContentBlock::tool_use(id, MOVING_TOOL, json!({})));
+        let (trigger, cancel) = CancelToken::new();
+        let provider = StubStreamProvider {
+            cancel_after_delta: Mutex::new(Some(trigger)),
+            reply: Mutex::new(Some(assistant_response(calls.to_vec()))),
+            ..Default::default()
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        agent.registry = moving_registry();
+        let mut agent = agent.with_cancel(cancel);
+
+        let reason = agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        assert_eq!(reason, DoneReason::Cancelled);
+        assert_eq!(call_ids(history.as_slice()), ids);
+        assert_eq!(result_ids(history.as_slice()), ids);
+        let events = drain_events(&mut event_rx);
+        let ran = events.iter().filter(
+            |envelope| matches!(&envelope.event, AgentEvent::ToolDone(done) if !done.is_error),
+        );
+        assert_eq!(ran.count(), 0);
     }
 
     /// The compaction takes the call out of the history, not out of the

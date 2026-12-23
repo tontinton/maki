@@ -1027,10 +1027,14 @@ impl Driver {
         let through = keep
             .checked_sub(1)
             .map(|last| transcript[last].id.0.clone());
+        let newest_named = runtime.newest_named();
         runtime.rewind(through).map_err(|_| ended(&self.session))?;
         self.rewinds.push_back(by.clone());
         if self.root_running() || self.dispatched.is_some() {
             self.cut_run();
+            // A frontend takes the cut to cover every run it named so far, so
+            // what is still queued runs under a newer one.
+            self.canceller.cancel_through(newest_named);
         }
         Ok(CommandAck::Accepted)
     }
@@ -1675,6 +1679,9 @@ impl Driver {
             }
         }
         if let Some(local) = local {
+            if let Lifecycle::Running(runtime) = &mut self.lifecycle {
+                runtime.number_past(local.run);
+            }
             self.local.insert(id.clone(), *local);
         }
         let mut items = self.log.view.queue.clone();

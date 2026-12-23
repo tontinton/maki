@@ -837,6 +837,11 @@ impl Chat {
         self.enable_auto_scroll();
     }
 
+    /// Takes the newest bubble that says `text` off the screen.
+    pub fn take_bubble_back(&mut self, text: &str) {
+        self.messages_panel.remove_bubble(text);
+    }
+
     pub fn shell_tool_start(&mut self, event: ToolStartEvent) {
         self.messages_panel.tool_start(event);
     }
@@ -882,6 +887,11 @@ impl Chat {
     #[cfg(test)]
     pub fn streaming_text_is_empty(&self) -> bool {
         self.messages_panel.streaming_text_is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn streaming_text(&self) -> &str {
+        self.messages_panel.streaming_text()
     }
 
     #[cfg(test)]

@@ -4243,6 +4243,7 @@ dependencies = [
  "notify-rust",
  "nucleo",
  "nucleo-matcher",
+ "proptest",
  "ratatui",
  "ratatui-image",
  "rustix 1.1.6",

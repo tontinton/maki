@@ -17,7 +17,7 @@ use maki_protocol::{AskId, PermissionAsk, SessionId};
 #[cfg(test)]
 use maki_protocol::{
     Mode, PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent,
-    SessionTotals, SteerKind,
+    SessionTotals, SessionView, SteerKind,
 };
 #[cfg(test)]
 use maki_server::clock::{epoch_ms, now_ms};
@@ -229,9 +229,32 @@ fn read_from_queue(item: QueueItemId, input: PromptInput) -> [SessionEvent; 2] {
 
 #[cfg(test)]
 impl App {
+    pub(crate) fn told(&self) -> &SessionView {
+        &self.view
+    }
+
+    pub(crate) fn flash_text(&self) -> Option<&str> {
+        self.status_bar.flash_text()
+    }
+
+    /// What the tab still waits to hear, by the field that holds it.
+    pub(crate) fn tracked(&self) -> Vec<&'static str> {
+        [
+            ("results", !self.tapped.results.is_empty()),
+            ("unannounced", !self.tapped.unannounced.is_empty()),
+            ("pending_rewind", self.pending_rewind.is_some()),
+            ("retry_info", self.retry_info.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, held)| held.then_some(name))
+        .collect()
+    }
+
     /// The tab without a host: each agent event is recorded, projected as the
     /// host would, and followed. `heard` is that of [`App::follow`].
     pub(crate) fn hear(&mut self, envelope: Envelope, mut heard: impl FnMut(&SessionEvent)) {
+        // Nothing here reorders runs, so all before the tab's own are left.
+        self.first_live = self.first_live.max(self.run_id);
         self.record(envelope.duplicate());
         // The host tells a missed rewind to the client that asked alone.
         if envelope.run_id == RESTORE_RUN_ID
@@ -241,7 +264,10 @@ impl App {
             return;
         }
         let run_id = envelope.run_id;
-        self.root_cut = run_id < self.run_id;
+        self.root_cut = run_id < self.first_live;
+        if matches!(envelope.event, AgentEvent::RunStarted { .. }) {
+            self.queue.start_drawn();
+        }
         let read = match &envelope.event {
             AgentEvent::QueueItemConsumed { text, images } if envelope.subagent.is_none() => {
                 let item = self.queue.waiting(text);
@@ -301,7 +327,8 @@ impl App {
                 .add_model_usage(&turn.model, &turn.provider, billed);
         }
         let mut end = None;
-        if envelope.subagent.is_none() {
+        let is_root = envelope.subagent.is_none();
+        if is_root {
             self.least_run = self.least_run.max(envelope.run_id);
             end = self.tapped.end_of_run(&envelope.event);
         }
@@ -310,7 +337,9 @@ impl App {
             self.store(&envelope);
         }
         self.keep(&envelope);
-        if is_followed {
+        // Plugins hear every turn start and end, one Esc cut too.
+        let starts = is_root && matches!(envelope.event, AgentEvent::RunStarted { .. });
+        if is_followed || starts || end.is_some() {
             self.announce(envelope, end);
         }
     }
@@ -398,7 +427,7 @@ impl App {
     /// off the turn. The receipt of a move racing Esc lands after the run it
     /// moved out of, and its task lives on.
     fn records(&mut self, envelope: &Envelope) -> bool {
-        let is_followed = envelope.run_id >= self.run_id;
+        let is_followed = envelope.run_id >= self.first_live;
         let Some(task) = task_id_of(envelope) else {
             let AgentEvent::ToolDone(done) = &envelope.event else {
                 return is_followed;
@@ -443,7 +472,7 @@ impl App {
             self.keep_result(subagent.as_ref(), id, &done.output);
         }
         // Only a thread of its own outlives the run the tab stopped following.
-        if subagent.is_none() && *run_id < self.run_id {
+        if subagent.is_none() && *run_id < self.first_live {
             return;
         }
         let thread = subagent

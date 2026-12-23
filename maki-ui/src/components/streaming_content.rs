@@ -130,6 +130,11 @@ impl StreamingContent {
         self.typewriter.take_all()
     }
 
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        self.typewriter.buffer()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.typewriter.is_empty()
     }
