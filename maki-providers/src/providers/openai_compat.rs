@@ -317,10 +317,12 @@ impl OpenAiCompatProvider {
             .as_u64()
             .or_else(|| m["max_model_len"].as_u64())
             .or_else(|| m["max_context_length"].as_u64())
+            .or_else(|| m["max_input_tokens"].as_u64())
             .and_then(|v| u32::try_from(v).ok());
         let max_output_tokens = m["max_tokens"]
             .as_u64()
             .or_else(|| m["max_output_length"].as_u64())
+            .or_else(|| m["max_output_tokens"].as_u64())
             .and_then(|v| u32::try_from(v).ok());
         let supports_vision = m["input_modalities"]
             .as_array()
@@ -935,6 +937,14 @@ data: [DONE]\n\n";
         let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
         assert_eq!(info.context_window, Some(524_288));
         assert_eq!(info.max_output_tokens, Some(65_536));
+    }
+
+    #[test]
+    fn default_model_parser_reads_litellm_limits() {
+        let m = json!({"id": "m", "max_input_tokens": 1_048_576, "max_output_tokens": 32_768});
+        let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
+        assert_eq!(info.context_window, Some(1_048_576));
+        assert_eq!(info.max_output_tokens, Some(32_768));
     }
 
     #[test]
