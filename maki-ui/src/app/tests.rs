@@ -11080,17 +11080,21 @@ fn split_question_keeps_transcript_selectable_and_keyboard_focus(dir: Split) {
 #[test]
 fn below_split_reserves_bottom_and_suppresses_input() {
     let mut app = test_app();
-    let (msg_before, _b, _s, input_before, splits_before) = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
     assert!(
-        splits_before.rect(maki_lua::Split::Below).is_none(),
+        before.splits.rect(maki_lua::Split::Below).is_none(),
         "no split open yet"
     );
-    assert!(input_before.height > 0, "input box visible before split");
+    assert!(
+        before.input_area.height > 0,
+        "input box visible before split"
+    );
 
     open_split_window(&mut app, maki_lua::Split::Below);
-    let (msg_after, _bottom, _s, input_after, splits_after) = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
 
-    let band = splits_after
+    let band = after
+        .splits
         .rect(maki_lua::Split::Below)
         .expect("below split should reserve a bottom band");
     assert_eq!(
@@ -11098,11 +11102,11 @@ fn below_split_reserves_bottom_and_suppresses_input() {
         "below band reserves the requested rows",
     );
     assert!(
-        msg_after.height < msg_before.height,
+        after.msg_area.height < before.msg_area.height,
         "chat must shrink to make room for the below split",
     );
     assert_eq!(
-        input_after.height, 0,
+        after.input_area.height, 0,
         "input box is suppressed under a below split"
     );
 }
@@ -11115,18 +11119,21 @@ fn below_split_reserves_bottom_and_suppresses_input() {
 #[test_case(maki_lua::Split::Right ; "right")]
 fn non_below_split_reserves_band_and_keeps_status_full_width(dir: maki_lua::Split) {
     let mut app = test_app();
-    let (msg_before, _b, _s, _i, _sp) = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
 
     open_split_window(&mut app, dir);
-    let (msg_after, _bottom, status_after, _input, splits) = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
 
-    assert!(splits.rect(dir).is_some(), "split must reserve a band");
     assert!(
-        msg_after.area() < msg_before.area(),
+        after.splits.rect(dir).is_some(),
+        "split must reserve a band"
+    );
+    assert!(
+        after.msg_area.area() < before.msg_area.area(),
         "chat must shrink to make room for the split",
     );
     assert_eq!(
-        status_after.width, TEST_AREA.width,
+        after.status_area.width, TEST_AREA.width,
         "status bar stays full width regardless of the split",
     );
 }
@@ -11134,12 +11141,12 @@ fn non_below_split_reserves_band_and_keeps_status_full_width(dir: maki_lua::Spli
 #[test]
 fn closing_split_restores_layout() {
     let mut app = test_app();
-    let before = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
 
     open_split_window(&mut app, maki_lua::Split::Below);
     app.float_mgr.close_all();
 
-    let after = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
     assert_eq!(after, before, "closing the split restores the layout");
 }
 
@@ -11158,7 +11165,7 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
         None,
     );
 
-    let (_msg, _bottom, _status, _input, splits) = app.layout_geometry(TEST_AREA);
+    let splits = app.compute_layout(TEST_AREA).splits;
     assert!(
         splits.rect(maki_lua::Split::Below).is_none(),
         "below split must yield the bottom area to an open permission prompt",
