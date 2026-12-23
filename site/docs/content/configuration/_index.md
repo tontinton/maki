@@ -170,6 +170,32 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `max_retries` | u32 | `5` | - | Max retries on a rate limit the server sent no Retry-After for, 0 to never retry them |
 | `max_timeout_retries` | u32 | `10` | - | Max retries on stream timeouts |
 
+### `provider.models`
+
+A default for one model or for every model of one provider. A key is a provider slug or a qualified `provider/model-id` spec, and an exact spec wins over the slug for its provider:
+
+```lua
+maki.setup({
+    provider = {
+        models = {
+            anthropic = { thinking = "high" },
+            ["anthropic/claude-opus-4-5"] = { thinking = "xhigh", context_window = 400000 },
+        },
+    },
+})
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `thinking` | bool \| string | `none` | Level the session opens with: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Beats `always_thinking` and the level a previous `/thinking` left |
+| `context_window` | u32 | `none` | Window for that model in tokens. Beats a `context_window` in `providers.toml`. Under a provider key it only ever lowers, so name the model to raise one |
+
+`thinking` sets the level a session opens with. It beats `always_thinking` and the level a previous `/thinking` left, and a `/thinking` you run in that session beats it.
+
+`context_window` states the window for that model. A `providers.toml` model row beats the entry for the provider, so `/context model` keeps working beside a slug entry. Under a provider key the window only ever lowers, since a number written for one large model must not hand a smaller one a limit it cannot serve. Name the model to raise one. A session cap from `/context` lowers further still. See [window size](/docs/context/#window-size).
+
+A project `init.lua` adds its own models beside the global ones, and an entry for a key both files set fills in only the fields it names.
+
 ### `storage`
 
 | Field | Type | Default | Min | Description |

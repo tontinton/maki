@@ -727,16 +727,17 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                 let content = user.message.content;
                 let prompt = content_text(&content).unwrap_or_else(|| content.to_string());
                 let images = content_images(&content);
-                let mode = {
+                let (mode, spec) = {
                     let mut shared = shared.lock().unwrap();
                     shared.turn_start.get_or_insert_with(Instant::now);
-                    shared.permission_mode
+                    (shared.permission_mode, shared.model.spec())
                 };
                 let input = AgentInput::from_defaults(
                     prompt,
                     mode.agent_mode(&cwd),
                     images,
                     defaults,
+                    &spec,
                     InputSource::Headless,
                 );
                 if handle.input_tx.send(input).is_err() {

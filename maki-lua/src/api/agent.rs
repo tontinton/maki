@@ -150,14 +150,28 @@ fn required_opts(opts: Option<Table>) -> LuaResult<Table> {
 /// asks for can't go above the parent's. We clamp to the model once, right
 /// here, so the status badge, `AgentInput` and the request all agree on what
 /// this session really runs.
+///
+/// A level the plugin left out starts from what `provider.models` pins for this
+/// model instead of the parent's, so a child on a cheaper model is not stuck at
+/// the level the parent runs. The parent is still the ceiling.
+///
+/// A child on the parent's own model inherits instead, since the level there may
+/// be a `/thinking` the user ran rather than the entry for the model.
 fn session_opts(
     thinking: Option<ThinkingConfig>,
     fast: Option<bool>,
     parent: RequestOptions,
+    parent_spec: &str,
     model: &Model,
 ) -> RequestOptions {
+    let asked = thinking.or_else(|| {
+        if model.spec() == parent_spec {
+            return None;
+        }
+        maki_config::model_thinking_default(&model.spec()).map(ThinkingConfig::from)
+    });
     RequestOptions {
-        thinking: thinking.map_or(parent.thinking, |t| t.clamp_to(parent.thinking)),
+        thinking: asked.map_or(parent.thinking, |t| t.clamp_to(parent.thinking)),
         fast: fast.unwrap_or(parent.fast),
         ..parent
     }
@@ -1351,7 +1365,13 @@ async fn session(
             }
         }
     };
-    let opts = session_opts(requested_thinking, fast, agent_ctx.opts, &model);
+    let opts = session_opts(
+        requested_thinking,
+        fast,
+        agent_ctx.opts,
+        &agent_ctx.model.spec(),
+        &model,
+    );
 
     let (stream_guard, sub_events) = event_stream();
     let sub_event_tx = stream_guard.sender(0);
@@ -2217,10 +2237,12 @@ async fn prompt(
         let Some(seed) = AgentSeed::live(background.session) else {
             return Ok(err_pair(not_live(background.session)));
         };
+        let chat_spec = seed.model_slot.load().model.spec();
         s.opts = session_opts(
             background.thinking,
             background.fast,
             seed.chat_opts(),
+            &chat_spec,
             &s.params.model,
         );
     }
@@ -2564,6 +2586,11 @@ fn call_local_tool(
 
 #[cfg(test)]
 mod tests {
+    const CHILD_TAKES_ITS_ENTRY: &str =
+        "a child with no level takes the entry for its own model, under the parent ceiling";
+    const CHILD_PARENT_SPEC: &str = "llama-cpp/other";
+    const SAME_MODEL_INHERITS: &str =
+        "a child on the parent's own model inherits, so a picked level is not dropped";
     use futures::FutureExt;
     use futures::future::select;
     use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
@@ -2638,6 +2665,71 @@ mod tests {
     // fetches models.dev.
     const STALE_SPEC: &str = "removed-model";
 
+    /// Every model resolution reads the installed settings, so a test that
+    /// installs one has to put the empty table back.
+    struct RestoreModelSettings;
+
+    impl Drop for RestoreModelSettings {
+        fn drop(&mut self) {
+            maki_config::install_model_settings(None, std::collections::BTreeMap::new());
+        }
+    }
+
+    /// A level the plugin left out starts from what `provider.models` pins for
+    /// the child's model, so a cheap model is not stuck at the parent's level.
+    #[test]
+    fn a_child_with_no_level_takes_its_own_models_entry() {
+        let _restore = RestoreModelSettings;
+        maki_config::install_model_settings(
+            None,
+            std::collections::BTreeMap::from([(
+                "llama-cpp/default".to_string(),
+                maki_config::ModelDefaults {
+                    thinking: Some(maki_storage::sessions::StoredThinking::Effort {
+                        level: Effort::High,
+                    }),
+                    context_window: None,
+                },
+            )]),
+        );
+        let mut model = Model::from_spec("llama-cpp/default").unwrap();
+        model.thinking_override = Some(ThinkingSupport::Yes);
+        let parent = |level| RequestOptions {
+            thinking: ThinkingConfig::Effort(level),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            session_opts(None, None, parent(Effort::Max), CHILD_PARENT_SPEC, &model).thinking,
+            ThinkingConfig::Effort(Effort::High),
+            "{CHILD_TAKES_ITS_ENTRY}"
+        );
+        assert_eq!(
+            session_opts(
+                Some(ThinkingConfig::Effort(Effort::Medium)),
+                None,
+                parent(Effort::Max),
+                CHILD_PARENT_SPEC,
+                &model
+            )
+            .thinking,
+            ThinkingConfig::Effort(Effort::Medium),
+            "{CHILD_TAKES_ITS_ENTRY}"
+        );
+        assert_eq!(
+            session_opts(None, None, parent(Effort::Low), CHILD_PARENT_SPEC, &model).thinking,
+            ThinkingConfig::Effort(Effort::Low),
+            "{CHILD_TAKES_ITS_ENTRY}"
+        );
+        // A child on the parent's own model inherits rather than taking the
+        // entry, so a level the user raised the parent to reaches it.
+        assert_eq!(
+            session_opts(None, None, parent(Effort::Max), "llama-cpp/default", &model).thinking,
+            ThinkingConfig::Effort(Effort::Max),
+            "{SAME_MODEL_INHERITS}"
+        );
+    }
+
     #[test_case(ThinkingConfig::Effort(Effort::Low), json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Adaptive, ThinkingConfig::Effort(Effort::Low) ; "toggle_keeps_ancestor_effort_ceiling")]
     #[test_case(ThinkingConfig::Adaptive, json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Adaptive, ThinkingConfig::Effort(Effort::Max) ; "explicit_adaptive_stays_unbounded")]
     #[test_case(ThinkingConfig::Budget(THINKING_BUDGET), json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Budget(THINKING_BUDGET), ThinkingConfig::Budget(THINKING_BUDGET) ; "toggle_keeps_ancestor_numeric_ceiling")]
@@ -2660,13 +2752,14 @@ mod tests {
         };
 
         for requested in [None, Some(ThinkingConfig::Adaptive)] {
-            let child = session_opts(requested, None, root, &intermediate);
+            let child = session_opts(requested, None, root, "llama-cpp/default", &intermediate);
             assert_eq!(child.thinking, parent);
             assert_eq!(child.thinking.shown(&intermediate), shown);
             let grandchild = session_opts(
                 Some(ThinkingConfig::Effort(Effort::Max)),
                 None,
                 child,
+                "llama-cpp/default",
                 &model,
             );
             assert_eq!(grandchild.thinking, expected_grandchild);
