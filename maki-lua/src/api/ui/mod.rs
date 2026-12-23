@@ -1988,6 +1988,7 @@ mod tests {
         let lua = Lua::new();
         let table = get_theme_palette(&lua).unwrap();
         assert_eq!(table.get::<String>("cyan").unwrap(), "6");
+        maki_highlight::set_ui_palette(std::collections::HashMap::new());
     }
 
     const REFUSED_STYLE: &str = "nope is not a style a theme can paint";
