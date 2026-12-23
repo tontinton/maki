@@ -97,7 +97,7 @@ Type what you want done, press Enter, watch it work. Worth knowing on day one:
 - **Slow commands.** `Ctrl+B` moves a running build or subagent to the background and the agent carries on. See [Background Tasks](/docs/background-tasks/).
 - **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides command and output from the agent.
 - **Escape hatch.** `Esc Esc` cancels a streaming response. When idle, it rewinds instead.
-- **Help.** `Ctrl+H` lists every keybinding, or see [Keybindings](/docs/keybindings/).
+- **Help.** `/help` lists every keybinding, and so does `Ctrl+H` on terminals that can tell it from Backspace. Or see [Keybindings](/docs/keybindings/).
 
 ## Default model (optional)
 
