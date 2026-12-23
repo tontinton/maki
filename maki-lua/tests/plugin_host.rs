@@ -135,6 +135,22 @@ fn fresh_registry() -> Arc<ToolRegistry> {
     Arc::new(ToolRegistry::new())
 }
 
+/// The shell creates the redirect target before `printf` writes to it, so this
+/// waits for a parseable pid, not for the file.
+#[cfg(unix)]
+fn read_pid(path: &Path) -> Pid {
+    poll_until("the job did not publish its process id", || {
+        let pid = std::fs::read_to_string(path).ok()?.parse().ok()?;
+        Pid::from_raw(pid)
+    })
+}
+
+/// The job has to outlive `WAIT`, or it ends on its own and passes for killed.
+#[cfg(unix)]
+fn wait_group_gone(pid: Pid, what: &str) {
+    poll_until(what, || test_kill_process_group(pid).is_err().then_some(()));
+}
+
 fn builtins_host() -> (Arc<ToolRegistry>, PluginHost) {
     builtins_host_with(&PluginsConfig::from_plugins(HashMap::new()))
 }
@@ -3035,18 +3051,10 @@ maki.api.register_tool({{
     );
     std::fs::write(&gate, "").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    poll_until("plugin-owned callbacks did not run", || {
         let state = exec_tool(&reg, "plugin_job_state", json!({})).unwrap();
-        if state == "plugin-output/7" {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin-owned callbacks did not run: {state}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        (state == "plugin-output/7").then_some(())
+    });
 }
 
 #[cfg(unix)]
@@ -3056,42 +3064,19 @@ fn unloading_plugin_kills_its_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("job.pid");
     let src = format!(
-        r#"maki.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{
+        r#"maki.fn.jobstart("printf %s $$ > '{}'; exec sleep 600", {{
             scope = "plugin",
         }})"#,
         pid_path.display()
     );
     host.load_source("plugin_job", &src).unwrap();
 
-    // The shell creates the redirect target before printf writes to it,
-    // so poll until the file holds a parseable pid, not until it exists.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = read_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
 
     host.unload("plugin_job").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin process group survived unload"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(pid, "plugin process group survived unload");
 }
 
 /// The shell exits at once and leaves `sleep` holding the pipe, so the direct
@@ -3104,38 +3089,18 @@ fn unloading_plugin_kills_a_job_whose_shell_already_exited() {
     let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("group.pid");
     let src = format!(
-        r#"maki.fn.jobstart("sleep 30 & printf %s $$ > '{}'", {{
+        r#"maki.fn.jobstart("sleep 600 & printf %s $$ > '{}'", {{
             scope = "plugin",
         }})"#,
         pid_path.display()
     );
     host.load_source("plugin_job", &src).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break Pid::from_raw(pid).unwrap();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin job did not publish its process group"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let pid = read_pid(&pid_path);
 
     host.unload("plugin_job").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "backgrounded process survived unload"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(pid, "backgrounded process survived unload");
 }
 
 #[test]
@@ -3193,18 +3158,10 @@ maki.api.register_tool({{
     host.load_source("job_inspect", &src).unwrap();
     let _id = exec_tool(&reg, "start_listed_job", json!({})).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let state = loop {
+    let state = poll_until("jobinfo never saw the live job", || {
         let state = exec_tool(&reg, "inspect_listed_job", json!({})).unwrap();
-        if state.starts_with("running|") && state.contains("hello-tail") {
-            break state;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "jobinfo never saw the live job: {state}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        (state.starts_with("running|") && state.contains("hello-tail")).then_some(state)
+    });
     assert!(
         state.contains("|true|"),
         "joblist should include the live job, got {state}"
@@ -3231,7 +3188,7 @@ maki.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function()
-        local id = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 30", {{
+        local id = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 600", {{
             scope = {{ session = "{sid}" }},
         }})
         return tostring(id)
@@ -3243,21 +3200,7 @@ maki.api.register_tool({{
     );
     host.load_source("session_job", &src).unwrap();
     let id = exec_tool(&reg, "start_session_job", json!({})).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "session job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = read_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
 
     host.unload("session_job").unwrap();
@@ -3290,14 +3233,7 @@ maki.api.register_tool({{
     );
 
     end_session(&host, session, SessionEndReason::Shutdown);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "end_session must kill the session job"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(pid, "end_session must kill the session job");
 }
 
 #[cfg(unix)]
@@ -3320,7 +3256,7 @@ maki.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function()
-        shared = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 30", {{
+        shared = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 600", {{
             scope = {{ session = "{sid}" }},
             shared = true,
         }})
@@ -3372,21 +3308,7 @@ maki.api.register_tool({{
     );
     host.load_source("job_watcher", &watcher).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "shared job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = read_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
     exec_tool(&reg, "try_stop_shared_with_wrong_session", json!({})).unwrap();
     assert!(
@@ -3399,13 +3321,7 @@ maki.api.register_tool({{
         listed, shared,
         "only the shared job crosses the plugin boundary"
     );
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a shared job must stop for the plugin that listed it"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(pid, "a shared job must stop for the plugin that listed it");
 
     end_session(&host, session, SessionEndReason::Shutdown);
 }
@@ -3766,7 +3682,7 @@ maki.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function()
-        job_id = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 30", {{
+        job_id = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 600", {{
             scope = {{ session = "{sid}" }},
         }})
         return tostring(job_id)
@@ -3800,21 +3716,7 @@ local seen
     host.load_source("order_probe", &src).unwrap();
     exec_tool(&reg, "start_order_job", json!({})).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "session job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = read_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
 
     end_session(&host, session, SessionEndReason::Shutdown);
@@ -3827,14 +3729,10 @@ local seen
         "SessionEnd handler should see the live job, got {seen}"
     );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "end_session must reap the job after dispatching SessionEnd"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(
+        pid,
+        "end_session must reap the job after dispatching SessionEnd",
+    );
 }
 
 #[test]
@@ -3916,15 +3814,11 @@ maki.api.register_tool({{
         json!({ "dir": dir.display().to_string() }),
     );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let seen = loop {
-        match exec_tool(&reg, "rm_probe", json!({})) {
-            Ok(seen) if seen != "unset" => break seen,
-            _ if std::time::Instant::now() < deadline => {}
-            other => panic!("SessionEnd probe never settled: {other:?}"),
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let seen = poll_until("SessionEnd probe never settled", || {
+        exec_tool(&reg, "rm_probe", json!({}))
+            .ok()
+            .filter(|seen| seen != "unset")
+    });
     assert_eq!(seen, "ok", "fs.rm must not die on a yield boundary");
     assert!(!marker.exists(), "fs.rm should have removed the tree");
 
