@@ -25,9 +25,8 @@ function QuestionHelpers.format_answers(questions, answers)
   return table.concat(lines, "\n")
 end
 
--- A fixed wrap width, not the terminal's: the chat panel re-wraps long lines and
--- maps a click back to the line it came from, so the row -> option map survives
--- a resize. The cap gets a floor, because a card that hides the very picks it
+-- The card gets no wider than CARD_WIDTH, since long lines are hard to read. The
+-- cap on its lines gets a floor, because a card that hides the very picks it
 -- exists to show helps nobody.
 function QuestionHelpers.view_opts(ctx)
   local tol = ctx:tool_output_lines()
@@ -36,20 +35,6 @@ function QuestionHelpers.view_opts(ctx)
     max_lines = math.max((tol and tol.other) or 0, MIN_CARD_LINES),
     keep = "head",
   }
-end
-
-local function markdown_lines(text, width)
-  local ok, lines = pcall(maki.ui.markdown, text, width)
-  if not ok or type(lines) ~= "table" or #lines == 0 then
-    return { { { text, "" } } }
-  end
-  return lines
-end
-
-local function prefixed(prefix, style, spans)
-  local line = { { prefix, style } }
-  table.move(spans, 1, #spans, 2, line)
-  return line
 end
 
 local function option_desc(options, label)
@@ -62,28 +47,22 @@ end
 
 -- Only the picked answers get a row: every row here is permanent scrollback,
 -- and the options passed over are spent information. A nil {answers} means the
--- form was dismissed. Returns the lines, plus a row -> option key map covering
--- the rows that toggle a description.
-local function card_lines(questions, answers, width, expanded)
-  local lines, keys = {}, {}
-  local function emit(line)
-    lines[#lines + 1] = line
-    return #lines
-  end
+-- form was dismissed. Fills {view} and returns a buf line -> option key map
+-- covering the lines that toggle a description.
+local function draw_card(view, questions, answers, width, expanded)
+  local keys = {}
 
   if not answers then
-    emit({ { DISMISSED, "dim" } })
-    emit({})
+    view:append({ { DISMISSED, "dim" } })
+    view:append({})
   end
 
   for i, q in ipairs(questions) do
-    for j, md_line in ipairs(markdown_lines(q.question, width)) do
-      emit(prefixed(j == 1 and ("Q" .. i .. ". ") or INDENT, "bold", md_line))
-    end
+    view:append_markdown(q.question, { max_width = width, prefix = { "Q" .. i .. ". ", "bold" } })
 
     local ans = answers and answers[i] or {}
     if #ans == 0 then
-      emit({ { INDENT .. NO_ANSWER, "dim" } })
+      view:append({ { INDENT .. NO_ANSWER, "dim" } })
     end
     for _, text in ipairs(ans) do
       local desc = option_desc(q.options, text)
@@ -92,24 +71,23 @@ local function card_lines(questions, answers, width, expanded)
         local line = { { j == 1 and ANSWER_PREFIX or ANSWER_INDENT, "success" }, { piece, "success" } }
         if desc and j == 1 then
           line[#line + 1] = { expanded[key] and COLLAPSE_HINT or EXPAND_HINT, "dim" }
-          keys[emit(line)] = key
-        else
-          emit(line)
+        end
+        view:append(line)
+        if desc and j == 1 then
+          keys[view:visible_count()] = key
         end
       end
       if desc and expanded[key] then
-        for _, desc_line in ipairs(markdown_lines(desc, width - #DESC_INDENT)) do
-          emit(prefixed(DESC_INDENT, "", desc_line))
-        end
+        view:append_markdown(desc, { max_width = width - #DESC_INDENT, prefix = { DESC_INDENT, "" } })
       end
     end
 
     if i < #questions then
-      emit({})
+      view:append({})
     end
   end
 
-  return lines, keys
+  return keys
 end
 
 function QuestionHelpers.render_card(questions, answers, opts)
@@ -119,13 +97,8 @@ function QuestionHelpers.render_card(questions, answers, opts)
   local keys
 
   local function render()
-    local lines
-    lines, keys = card_lines(questions, answers, opts.width, expanded)
     view:clear()
-    for _, line in ipairs(lines) do
-      view:append(line)
-    end
-    view:finish()
+    keys = draw_card(view, questions, answers, opts.width, expanded)
   end
 
   render()

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
-use maki_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
+use maki_agent::{LineLayout, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use maki_highlight::SegmentColor;
 use maki_lua_macro::{lua_class, lua_fn};
 use maki_protocol::BufId;
@@ -12,6 +12,11 @@ use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 use super::{blit, segment_color_to_lua};
 use crate::api::util::convert::TableExt;
 use crate::runtime::{TaskHandle, lock_cell};
+
+const LAYOUT_KEY: &str = "layout";
+const LAYOUT_MARKDOWN: &str = "markdown";
+const LAYOUT_FOLD: &str = "fold";
+const LAYOUT_TYPE_ERR: &str = "layout.type must be \"markdown\" or \"fold\"";
 
 static NEXT_BUF: AtomicU32 = AtomicU32::new(1);
 static BUF_IDS: LazyLock<Mutex<HashMap<usize, NamedBuf>>> = LazyLock::new(Mutex::default);
@@ -247,6 +252,22 @@ fn lines(_lua: &Lua, this: &BufHandle, lines: Table) -> LuaResult<()> {
 /// background, its row in the chat keeps only those lines, because the rest
 /// streams in the task's tab. Without a head the row keeps just its title.
 ///
+/// A line can ask for a layout that depends on the width of the screen that
+/// shows it. The lines then hold for every client and after a resize. Set it as
+/// a `layout` field beside the spans. [`maki.tool_view`](#shared-helper-modules)
+/// does this for you with `append_markdown`:
+///
+/// - `{ type = "markdown", lines, max_width? }`: this line and the ones below
+///   it, `lines` in all, are Markdown source. The last span of each is source.
+///   The spans before it on the first line go ahead of the first row drawn, and
+///   the other rows are indented as far.
+/// - `{ type = "fold", lines, max_lines, open_lines?, tail?, dropped? }`: the
+///   `lines` above this one show `max_lines` rows at most, the first ones or
+///   with `tail` the last ones. This line becomes a note that counts the rest.
+///   `open_lines` is the cap once somebody opens the fold, and makes the note
+///   offer a click. Leave it out when the fold is open. `dropped` counts lines
+///   you no longer have, so the note can tell of them.
+///
 /// @param lines table Sequence of line values, each the same format accepted by `buf:line`.
 /// @param opts table|nil Options: `head` = number of leading lines (default 0).
 /// @return
@@ -268,7 +289,12 @@ fn set_lines(_lua: &Lua, this: &BufHandle, lines: Table, opts: Option<Table>) ->
     Ok(())
 }
 
-/// Returns how many lines the buffer currently holds.
+/// Returns how many lines the buffer holds.
+///
+/// It counts the lines you set, so it is the `ev.row` of a click on the last
+/// one, and the highest row `win:set_cursor()` takes. A line with a `layout`
+/// (see `buf:set_lines()`) can take several rows on screen, or none. Only the
+/// client that draws it knows how many.
 ///
 /// @return (integer) Line count.
 /// @example
@@ -285,25 +311,34 @@ fn len(_lua: &Lua, this: &BufHandle) -> LuaResult<usize> {
 /// accepts. Useful for reading back content, copying it to another
 /// buffer, or round-tripping through `set_lines()`.
 ///
+/// You get the lines as they were set, so `ev.row` of a click is an index into
+/// them. The output of a `task`, for example, comes back as its Markdown source.
+/// If you build new lines from the spans of these, copy the `layout` field of
+/// each too. Without it the source shows, unrendered and unfolded.
+///
 /// @return (table) Sequence of lines.
 /// @example
 /// local lines = buf:get_lines()
 /// buf:set_lines(lines) -- round-trip
 #[lua_fn]
 fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<Table> {
-    let ls = this.buf.read();
-    let out = lua.create_table_with_capacity(ls.len(), 0)?;
-    for (i, l) in ls.iter().enumerate() {
-        out.raw_set(i + 1, line_to_lua(lua, l)?)?;
-    }
-    Ok(out)
+    let lines = this.buf.read();
+    let tables: Vec<Table> = lines
+        .iter()
+        .map(|line| line_to_lua(lua, line))
+        .collect::<LuaResult<_>>()?;
+    lua.create_sequence_from(tables)
 }
 
 /// Registers an event handler on the buffer.
 ///
 /// Supported events:
 /// - "click": fires when the user clicks a line. The handler receives
-///   a click-event table and may yield or mutate the buffer.
+///   a click-event table and may yield or mutate the buffer. `ev.row` is
+///   the line of the buffer under the click, 1-based, so compare it with
+///   `buf:len()` or index `buf:get_lines()` with it. Every row of a
+///   Markdown document (see `buf:set_lines()`) names the first line of its
+///   source. 0 is a click outside the buffer, like on the title.
 /// - "change": fires synchronously after every mutation (`line`,
 ///   `lines`, `set_lines`). Must not yield.
 ///
@@ -445,6 +480,7 @@ pub(crate) fn parse_line(arg: &LuaValue) -> LuaResult<SnapshotLine> {
                     text,
                     style: SpanStyle::Default,
                 }],
+                layout: None,
             })
         }
         LuaValue::Table(t) => {
@@ -453,12 +489,62 @@ pub(crate) fn parse_line(arg: &LuaValue) -> LuaResult<SnapshotLine> {
                 let entry: LuaValue = t.raw_get(i)?;
                 spans.push(parse_span(&entry)?);
             }
-            Ok(SnapshotLine { spans })
+            Ok(SnapshotLine {
+                spans,
+                layout: parse_layout(t)?,
+            })
         }
         _ => Err(mlua::Error::runtime(
             "line argument must be a string or table of spans",
         )),
     }
+}
+
+fn parse_layout(line: &Table) -> LuaResult<Option<LineLayout>> {
+    let Some(layout) = line.opt::<Table>(LAYOUT_KEY)? else {
+        return Ok(None);
+    };
+    let lines = layout.get::<usize>("lines")?;
+    Ok(Some(match layout.get::<String>("type")?.as_str() {
+        LAYOUT_MARKDOWN => LineLayout::Markdown {
+            lines,
+            max_width: layout.opt("max_width")?,
+        },
+        LAYOUT_FOLD => LineLayout::Fold {
+            lines,
+            max_lines: layout.get::<usize>("max_lines")?,
+            open_lines: layout.opt("open_lines")?,
+            tail: layout.opt_bool("tail").unwrap_or(false),
+            dropped: layout.opt("dropped")?.unwrap_or(0),
+        },
+        _ => return Err(mlua::Error::runtime(LAYOUT_TYPE_ERR)),
+    }))
+}
+
+fn layout_to_lua(lua: &Lua, layout: &LineLayout) -> LuaResult<Table> {
+    let tbl = lua.create_table()?;
+    match *layout {
+        LineLayout::Markdown { lines, max_width } => {
+            tbl.raw_set("type", LAYOUT_MARKDOWN)?;
+            tbl.raw_set("lines", lines)?;
+            tbl.raw_set("max_width", max_width)?;
+        }
+        LineLayout::Fold {
+            lines,
+            max_lines,
+            open_lines,
+            tail,
+            dropped,
+        } => {
+            tbl.raw_set("type", LAYOUT_FOLD)?;
+            tbl.raw_set("lines", lines)?;
+            tbl.raw_set("max_lines", max_lines)?;
+            tbl.raw_set("open_lines", open_lines)?;
+            tbl.raw_set("tail", tail)?;
+            tbl.raw_set("dropped", dropped)?;
+        }
+    }
+    Ok(tbl)
 }
 
 fn parse_span(val: &LuaValue) -> LuaResult<SnapshotSpan> {
@@ -510,6 +596,9 @@ pub(crate) fn line_to_lua(lua: &Lua, line: &SnapshotLine) -> LuaResult<Table> {
     for (i, span) in line.spans.iter().enumerate() {
         tbl.raw_set(i + 1, span_to_lua(lua, span)?)?;
     }
+    if let Some(layout) = &line.layout {
+        tbl.raw_set(LAYOUT_KEY, layout_to_lua(lua, layout)?)?;
+    }
     Ok(tbl)
 }
 
@@ -551,11 +640,15 @@ fn inline_to_lua(lua: &Lua, inline: &InlineStyle) -> LuaResult<Table> {
 /// themes, so both directions go through [`SegmentColor`] and cannot drift.
 /// The orphan rule rules out `From`, both types are foreign here.
 fn parse_span_color(s: &str) -> Option<SpanColor> {
-    Some(match SegmentColor::parse(s)? {
+    SegmentColor::parse(s).map(span_color)
+}
+
+pub(super) fn span_color(c: SegmentColor) -> SpanColor {
+    match c {
         SegmentColor::Rgb(rgb) => SpanColor::Rgb(rgb),
         SegmentColor::Ansi(i) => SpanColor::Ansi(i),
         SegmentColor::Default => SpanColor::Default(DefaultColor::Default),
-    })
+    }
 }
 
 fn segment_color_from_span(c: SpanColor) -> SegmentColor {
@@ -585,6 +678,7 @@ mod tests {
                     text: "hello".into(),
                     style: SpanStyle::Default,
                 }],
+                layout: None,
             },
         );
         let snap = store.take(id);
@@ -615,7 +709,7 @@ mod tests {
     #[test]
     fn append_to_nonexistent_id_is_noop() {
         let mut store = BufferStore::new();
-        store.append_line(42, SnapshotLine { spans: vec![] });
+        store.append_line(42, SnapshotLine::default());
         assert_eq!(store.len(42), 0);
     }
 
@@ -624,8 +718,8 @@ mod tests {
         let mut store = BufferStore::new();
         let a = store.create().id;
         let b = store.create().id;
-        store.append_line(a, SnapshotLine { spans: vec![] });
-        store.append_line(b, SnapshotLine { spans: vec![] });
+        store.append_line(a, SnapshotLine::default());
+        store.append_line(b, SnapshotLine::default());
         store.clear();
         assert!(store.take(a).is_none());
         assert!(store.take(b).is_none());
@@ -852,7 +946,7 @@ mod tests {
         let mut store = BufferStore::new();
         let handle = store.create_live();
         let id = handle.id;
-        store.append_line(id, SnapshotLine { spans: vec![] });
+        store.append_line(id, SnapshotLine::default());
         assert!(store.take(id).is_some());
         assert!(store.take(id).is_none());
     }
@@ -863,7 +957,7 @@ mod tests {
         let handle1 = store.create_live();
         let handle2 = store.create_live();
         assert_ne!(handle1.id, handle2.id);
-        handle1.buf.append(SnapshotLine { spans: vec![] });
+        handle1.buf.append(SnapshotLine::default());
         let live = store.live_buf().unwrap();
         assert_eq!(live.len(), 1);
     }
@@ -886,6 +980,7 @@ mod tests {
                 text: "via arc".into(),
                 style: SpanStyle::Default,
             }],
+            layout: None,
         });
         assert_eq!(store.len(handle.id), 1);
         assert_eq!(store.live_buf().unwrap().len(), 1);
@@ -925,6 +1020,50 @@ mod tests {
         lua.load(r#"buf:set_lines({ "x", "y" })"#).exec().unwrap();
         let len: usize = lua.load("return buf:len()").eval().unwrap();
         assert_eq!(len, 2, "set_lines should replace, not append");
+    }
+
+    /// Rows can only be counted by whoever draws them. A plugin that sets a body,
+    /// adds a footer below it and compares its line to `ev.row` relies on this.
+    #[test]
+    fn a_buf_counts_the_lines_a_click_names() {
+        let lua = test_lua();
+        set_buf_global(&lua);
+
+        lua.load(
+            r##"
+            local lines = {
+                { { "**bold**" }, layout = { type = "markdown", lines = 4, max_width = 30 } },
+                { { "" } }, { { "one" } }, { { "two" } },
+                { layout = { type = "fold", lines = 4, max_lines = 2, open_lines = 9, tail = true, dropped = 5 } },
+            }
+            buf:set_lines(lines)
+            local footer = buf:len() + 1
+            buf:line("footer")
+            assert(footer == #lines + 1, "got " .. footer)
+
+            local read = buf:get_lines()
+            assert(#read == buf:len() and read[footer][1][1] == "footer")
+            assert(read[1][1][1] == "**bold**")
+            for _, row in ipairs({ 1, 5 }) do
+                for field, value in pairs(lines[row].layout) do
+                    assert(read[row].layout[field] == value, field)
+                end
+            end
+            "##,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn an_unknown_layout_is_refused() {
+        let lua = test_lua();
+        set_buf_global(&lua);
+        let err = lua
+            .load(r#"buf:line({ { "x" }, layout = { type = "table", lines = 1 } })"#)
+            .exec()
+            .unwrap_err();
+        assert!(err.to_string().contains(LAYOUT_TYPE_ERR), "{err}");
     }
 
     #[test]

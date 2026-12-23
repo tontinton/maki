@@ -8046,7 +8046,12 @@ end
 maki.ui.markdown({text}, {width})
 ```
 
-Renders Markdown into styled lines ready to display in a buffer.
+Renders Markdown into styled lines ready to display in a window you
+know the width of. The lines fit {width} and stay as they are when the
+terminal is resized. The output of a tool call should fit any screen, so
+reply with `format = "markdown"`, or draw it with `append_markdown` of
+[`maki.tool_view`](#shared-helper-modules).
+
 Each span's style is either a named string ("bold", "heading",
 "inline_code", etc.) or a `{fg, bold?, italic?, underline?}` table
 for syntax-highlighted code blocks.
@@ -8061,8 +8066,7 @@ for syntax-highlighted code blocks.
 **Example:**
 
 ```lua
-local size = maki.ui.terminal_size()
-local lines = maki.ui.markdown("# Hello\n\nSome **bold** text.", size.cols)
+local lines = maki.ui.markdown("# Hello\n\nSome **bold** text.", win.width)
 for _, spans in ipairs(lines) do
   buf:line(spans)
 end
@@ -8381,8 +8385,8 @@ session, closing the tab), or right away if the session is not in any tab.
   - `footer` (`table`) key-hint pairs shown in the bottom border. Each entry is {key, label}. A bordered float is widened to fit its title and footer, up to the screen width.
   - `zindex` (`integer`) stacking order. Default 50.
   - `cursor_line` (`boolean`) highlight the focused row. Default false.
-  - `reserved_top` (`integer`) rows reserved at the top of the content area. Default 0.
-  - `reserved_bottom` (`integer`) rows reserved at the bottom of the content area. Default 0.
+  - `reserved_top` (`integer`) how many of the first lines of the buffer stay in place while the rest scrolls. Default 0.
+  - `reserved_bottom` (`integer`) how many of the last lines of the buffer stay in place while the rest scrolls. Default 0.
   - `split` (`string`) dock the window to an edge instead of floating. One of "above", "below", "left", "right", "panel", or "" (floating, default).
   - `order` (`integer`) paint order among split windows at the same edge. Default 50.
   - `focus` (`boolean`) whether the window takes keyboard focus on open. Default true. A focused window parks the terminal cursor on its first span styled `cursor`, which is where an input method (IME) shows the text being composed. With no such span on screen, the cursor is not parked.
@@ -8956,7 +8960,7 @@ Updates the window layout on the fly. Only the fields you include in
   - `height` (`integer|string`) new height; integer or "N%".
   - `zindex` (`integer`) stacking order.
   - `cursor_line` (`boolean`) highlight the focused row.
-  - `reserved_top` (`integer`) rows reserved at the top of the content area.
+  - `reserved_top` (`integer`) how many of the first lines of the buffer stay in place while the rest scrolls.
   - `split` (`string`) edge docking, "above", "below", "left", "right", "panel", or "".
   - `order` (`integer`) paint order among split windows.
   - `needs_input` (`boolean`) whether the window means the session needs user input.
@@ -8978,9 +8982,12 @@ Win:set_cursor({row})
 Moves the highlighted cursor line to {row} (1-indexed). Only has a
 visible effect when the window was opened with `cursor_line = true`.
 
+{row} is a line of the buffer, like `ev.row` of a click and `buf:len()`. If
+it takes several rows on screen, all of them are highlighted.
+
 **Parameters:**
 
-- `{row}` (`integer`) Target row, 1-indexed.
+- `{row}` (`integer`) Target line of the buffer, 1-indexed.
 
 **Example:**
 
@@ -9163,6 +9170,22 @@ the command above a bash output. When the tool call moves to the
 background, its row in the chat keeps only those lines, because the rest
 streams in the task's tab. Without a head the row keeps just its title.
 
+A line can ask for a layout that depends on the width of the screen that
+shows it. The lines then hold for every client and after a resize. Set it as
+a `layout` field beside the spans. [`maki.tool_view`](#shared-helper-modules)
+does this for you with `append_markdown`:
+
+- `{ type = "markdown", lines, max_width? }`: this line and the ones below
+  it, `lines` in all, are Markdown source. The last span of each is source.
+  The spans before it on the first line go ahead of the first row drawn, and
+  the other rows are indented as far.
+- `{ type = "fold", lines, max_lines, open_lines?, tail?, dropped? }`: the
+  `lines` above this one show `max_lines` rows at most, the first ones or
+  with `tail` the last ones. This line becomes a note that counts the rest.
+  `open_lines` is the cap once somebody opens the fold, and makes the note
+  offer a click. Leave it out when the fold is open. `dropped` counts lines
+  you no longer have, so the note can tell of them.
+
 **Parameters:**
 
 - `{lines}` (`table`) Sequence of line values, each the same format accepted by `buf:line`.
@@ -9183,7 +9206,12 @@ buf:set_lines({ "cargo test", "──────", "running 3 tests" }, { head 
 Buf:len()
 ```
 
-Returns how many lines the buffer currently holds.
+Returns how many lines the buffer holds.
+
+It counts the lines you set, so it is the `ev.row` of a click on the last
+one, and the highest row `win:set_cursor()` takes. A line with a `layout`
+(see `buf:set_lines()`) can take several rows on screen, or none. Only the
+client that draws it knows how many.
 
 **Returns:** (`integer`) Line count.
 
@@ -9208,6 +9236,11 @@ sequence of `{text, style?}` spans, the same format `buf:line()`
 accepts. Useful for reading back content, copying it to another
 buffer, or round-tripping through `set_lines()`.
 
+You get the lines as they were set, so `ev.row` of a click is an index into
+them. The output of a `task`, for example, comes back as its Markdown source.
+If you build new lines from the spans of these, copy the `layout` field of
+each too. Without it the source shows, unrendered and unfolded.
+
 **Returns:** (`table`) Sequence of lines.
 
 **Example:**
@@ -9229,7 +9262,11 @@ Registers an event handler on the buffer.
 
 Supported events:
 - "click": fires when the user clicks a line. The handler receives
-  a click-event table and may yield or mutate the buffer.
+  a click-event table and may yield or mutate the buffer. `ev.row` is
+  the line of the buffer under the click, 1-based, so compare it with
+  `buf:len()` or index `buf:get_lines()` with it. Every row of a
+  Markdown document (see `buf:set_lines()`) names the first line of its
+  source. 0 is a click outside the buffer, like on the title.
 - "change": fires synchronously after every mutation (`line`,
   `lines`, `set_lines`). Must not yield.
 
@@ -10106,6 +10143,16 @@ function ToolView.clear(self: ToolView)
 function ToolView.append(self: ToolView, line: Line)
 function ToolView.append_text(self: ToolView, text: string)
 
+-- Append {text} as Markdown. Each client lays it out for its own width, again
+-- after a resize. How many lines that makes only the client knows, so from here
+-- on it also folds the view to max_lines and counts the rest.
+-- opts: max_width (optional) caps the columns, prefix (optional) is a span drawn
+-- ahead of the first row, which the other rows are indented by. The rows are
+-- wrapped, so max_line_bytes caps their columns too, and no text is cut away.
+-- The view keeps every line from here on, past max_expand_lines too, since the
+-- count needs them. So use it for a result, and for no output that grows for long.
+function ToolView.append_markdown(self: ToolView, text: string, opts: MarkdownOpts?)
+
 -- Append {content} with line numbers, then syntax-highlight it for {ext}
 -- asynchronously. Returns false when {content} is empty.
 function ToolView.set_highlight(self: ToolView, content: string, ext: string?): boolean
@@ -10113,7 +10160,8 @@ function ToolView.set_highlight(self: ToolView, content: string, ext: string?): 
 -- Content rows on screen, for callers with their own per-row click targets. A
 -- single hidden line is drawn as itself instead of a notice, so it counts as
 -- content too. Rows line up with `all_lines` under keep = "head"; keep = "tail"
--- prints its notice first and shifts them.
+-- prints its notice first and shifts them. With Markdown in the view it counts
+-- the lines of the buf, as a click names those and not the rows drawn.
 function ToolView.visible_count(self: ToolView): number
 function ToolView.toggle(self: ToolView)
 function ToolView.flush(self: ToolView)
@@ -10128,8 +10176,8 @@ function ToolView.restore_lines(lines: { Line }, opts: Opts?): Buf
 function ToolView.restore(output: string, opts: Opts?): Buf
 
 -- Same, for tools whose live output goes through markdown (`format =
--- "markdown"`). {opts.width} is the wrap width and defaults to the body
--- column of the current terminal. Errors stay plain, as they do live.
+-- "markdown"`), see `append_markdown`. {opts.width} is optional and caps the
+-- columns. Errors stay plain, as they do live.
 function ToolView.restore_markdown(output: string, is_error: boolean?, opts: Opts): Buf
 ```
 

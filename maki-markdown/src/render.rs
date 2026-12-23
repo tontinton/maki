@@ -7,8 +7,9 @@
 use std::borrow::Cow;
 use std::iter;
 use std::mem;
+use std::ops::Range;
 
-use maki_highlight::{CodeHighlighter, SegmentColor, StyledSegment};
+use maki_highlight::{BlockSegments, CodeHighlighter, SegmentColor, StyledSegment};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -167,6 +168,15 @@ impl Renderer {
     }
 
     pub fn render(&mut self, text: &str, width: u16) -> Vec<Line> {
+        self.render_blocks(text, width, None)
+    }
+
+    fn render_blocks(
+        &mut self,
+        text: &str,
+        width: u16,
+        draft: Option<&mut Vec<DraftCode>>,
+    ) -> Vec<Line> {
         let theme_gen = maki_highlight::theme_generation();
         if theme_gen != self.theme_gen {
             self.highlighters.clear();
@@ -181,6 +191,7 @@ impl Renderer {
             highlighters: &mut self.highlighters,
             table_col_widths: &mut self.table_col_widths,
             incremental: self.incremental,
+            draft,
         };
         let ctx = RenderCtx {
             width,
@@ -198,6 +209,122 @@ impl Renderer {
     }
 }
 
+/// A document laid out for one width with its code still plain. Highlighting is
+/// nearly all a render costs and no row breaks differently for it, so whoever
+/// shows only a part of the document pays only for the code in that part.
+pub struct Draft {
+    lines: Vec<Line>,
+    width: u16,
+    code: Vec<DraftCode>,
+}
+
+struct DraftCode {
+    lang: String,
+    code: String,
+    rows: Range<usize>,
+    /// How many of its lines [`Draft::take_plain`] handed out, for the theme of
+    /// that time.
+    taken: usize,
+    theme_gen: u64,
+}
+
+/// The first lines of a code block of a [`Draft`], up to the last one shown,
+/// since the colors of a line depend on the lines above it.
+pub struct PlainCode {
+    pub block: usize,
+    pub lang: String,
+    pub code: String,
+}
+
+impl Draft {
+    pub fn new(text: &str, width: u16) -> Self {
+        let mut code = Vec::new();
+        let lines = Renderer::new().render_blocks(text, width, Some(&mut code));
+        // Blank lines are merged at the end, so only now do the rows stand. One
+        // stays on each side of a block, so two blocks never run together.
+        let is_code = |line: &Line| line.kind == LineKind::Code;
+        let mut end = 0;
+        for block in &mut code {
+            let rest = &lines[end..];
+            let start = end + rest.iter().take_while(|line| !is_code(line)).count();
+            end = start
+                + lines[start..]
+                    .iter()
+                    .take_while(|line| is_code(line))
+                    .count();
+            block.rows = start..end;
+        }
+        Self { lines, width, code }
+    }
+
+    pub fn lines(&self) -> &[Line] {
+        &self.lines
+    }
+
+    /// The code in {rows} that [`Self::color`] still has to color. Each piece
+    /// comes once per theme, and one that was highlighted before gets its colors
+    /// right here.
+    pub fn take_plain(&mut self, rows: Range<usize>) -> Vec<PlainCode> {
+        let theme_gen = maki_highlight::theme_generation();
+        let mut plain = Vec::new();
+        for block in 0..self.code.len() {
+            let drawn = &mut self.code[block];
+            let shown = drawn.rows.start..drawn.rows.end.min(rows.end);
+            if shown.end <= rows.start.max(shown.start) {
+                continue;
+            }
+            if drawn.theme_gen != theme_gen {
+                drawn.theme_gen = theme_gen;
+                drawn.taken = 0;
+            }
+            let lines = self.lines[shown]
+                .iter()
+                .filter(|line| opens_code_line(line))
+                .count();
+            if lines <= drawn.taken {
+                continue;
+            }
+            drawn.taken = lines;
+            let code: String = drawn.code.split_inclusive('\n').take(lines).collect();
+            let lang = drawn.lang.clone();
+            match maki_highlight::highlighted_block(&lang, &code) {
+                Some(segments) => self.color(block, &segments),
+                None => plain.push(PlainCode { block, lang, code }),
+            }
+        }
+        plain
+    }
+
+    /// Puts the colors of the first lines of a block on the rows they drew.
+    pub fn color(&mut self, block: usize, segments: &BlockSegments) {
+        let Some(DraftCode { rows, .. }) = self.code.get(block) else {
+            return;
+        };
+        let (mut at, end) = (rows.start, rows.end);
+        for segments in segments.iter() {
+            if at == end {
+                return;
+            }
+            let wrapped = self.lines[at + 1..end]
+                .iter()
+                .take_while(|line| !opens_code_line(line))
+                .count();
+            let drawn = at..at + 1 + wrapped;
+            let colored = code_rows(segments.clone(), self.width);
+            // A cluster split over two colors can wrap elsewhere. The rows are
+            // on screen and counted by then, so that line stays plain.
+            if colored.len() == drawn.len() {
+                self.lines[drawn.clone()].clone_from_slice(&colored);
+            }
+            at = drawn.end;
+        }
+    }
+}
+
+fn opens_code_line(line: &Line) -> bool {
+    line.spans.first().is_some_and(|bar| bar.text == CODE_BAR)
+}
+
 struct RenderCtx {
     width: u16,
     wrap_paragraphs: bool,
@@ -209,6 +336,8 @@ struct RenderState<'a> {
     highlighters: &'a mut Vec<CodeHighlighter>,
     table_col_widths: &'a mut Vec<Vec<usize>>,
     incremental: bool,
+    /// Takes the code blocks of a [`Draft`], which stay plain.
+    draft: Option<&'a mut Vec<DraftCode>>,
 }
 
 impl RenderState<'_> {
@@ -217,6 +346,22 @@ impl RenderState<'_> {
     /// that is already finished, where the shared content cache turns a
     /// re-render at a new width into a lookup.
     fn code_segments(&mut self, lang: &str, code: &str) -> Vec<Vec<StyledSegment>> {
+        if let Some(draft) = &mut self.draft {
+            let lines: Vec<_> = code
+                .split_inclusive('\n')
+                .map(|line| vec![StyledSegment::plain(line)])
+                .collect();
+            if !lines.is_empty() {
+                draft.push(DraftCode {
+                    lang: lang.to_owned(),
+                    code: code.to_owned(),
+                    rows: 0..0,
+                    taken: 0,
+                    theme_gen: 0,
+                });
+            }
+            return lines;
+        }
         if !self.incremental {
             return maki_highlight::highlight_block(lang, code).as_ref().clone();
         }
@@ -265,27 +410,9 @@ fn render_block(
         Block::Code { lang, code } => {
             ensure_blank_line(lines);
             let segments = state.code_segments(lang, code);
-            let start = lines.len();
             for segs in segments {
-                let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
-                for seg in segs {
-                    spans.push(Span::new(
-                        seg.text,
-                        StyleToken::Highlight {
-                            fg: seg.fg,
-                            bold: seg.bold,
-                            italic: seg.italic,
-                            underline: seg.underline,
-                        },
-                    ));
-                }
-                coalesce_adjacent_spans(&mut spans);
-                lines.push(Line {
-                    kind: LineKind::Code,
-                    spans,
-                });
+                lines.extend(code_rows(segs, ctx.width));
             }
-            wrap_code_lines(lines, start, ctx.width);
             ensure_blank_line(lines);
             state.code_idx += 1;
         }
@@ -451,18 +578,30 @@ fn first_grapheme_len(text: &str) -> usize {
     text.graphemes(true).next().map_or(1, str::len)
 }
 
-fn wrap_code_lines(lines: &mut Vec<Line>, start: usize, width: u16) {
+/// The rows one line of code takes. Only the first one opens with [`CODE_BAR`].
+fn code_rows(segments: Vec<StyledSegment>, width: u16) -> Vec<Line> {
+    let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
+    spans.extend(segments.into_iter().map(|seg| {
+        Span::new(
+            seg.text,
+            StyleToken::Highlight {
+                fg: seg.fg,
+                bold: seg.bold,
+                italic: seg.italic,
+                underline: seg.underline,
+            },
+        )
+    }));
+    coalesce_adjacent_spans(&mut spans);
+    let line = Line {
+        kind: LineKind::Code,
+        spans,
+    };
     let width = width as usize;
-    if width == 0 {
-        return;
-    }
-    let tail = lines.split_off(start);
-    for line in tail {
-        if line.width() <= width {
-            lines.push(line);
-        } else {
-            lines.extend(split_line_with_bar(line, width));
-        }
+    if width == 0 || line.width() <= width {
+        vec![line]
+    } else {
+        split_line_with_bar(line, width)
     }
 }
 
@@ -1232,6 +1371,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn highlight_all(draft: &mut Draft, plain: Vec<PlainCode>) {
+        for PlainCode { block, lang, code } in plain {
+            draft.color(block, &maki_highlight::highlight_block(&lang, &code));
+        }
+    }
+
+    /// A draft is on screen before its colors, so they may change nothing but
+    /// colors, and in the end no one can tell it from a plain render.
+    #[test]
+    fn a_colored_draft_is_the_document_rendered_at_once() {
+        const WIDTHS: &[u16] = &[20, 40, TEST_WIDTH];
+        let _theme = exclusive_theme();
+        let wrapping_block = format!("```rust\nlet x = [{}];\n```", "\"aa\", ".repeat(40));
+        let corpus = AGREEMENT_CORPUS
+            .iter()
+            .copied()
+            .chain(iter::once(wrapping_block.as_str()));
+
+        for text in corpus {
+            for &width in WIDTHS {
+                use_colored_theme();
+                let mut draft = Draft::new(text, width);
+                let all = 0..draft.lines().len();
+                let plain = lines_text(draft.lines());
+                let code = draft.take_plain(all.clone());
+                highlight_all(&mut draft, code);
+
+                let rendered = Renderer::new().render(text, width);
+                assert_eq!(plain, lines_text(&rendered), "text={text:?} width={width}");
+                assert_eq!(draft.lines(), rendered, "text={text:?} width={width}");
+
+                maki_highlight::set_theme(Theme::default());
+                let code = draft.take_plain(all);
+                highlight_all(&mut draft, code);
+                assert_eq!(draft.lines(), Renderer::new().render(text, width));
+            }
+        }
+    }
+
+    #[test]
+    fn a_draft_hands_out_the_code_above_a_shown_row_once() {
+        let _theme = exclusive_theme();
+        use_colored_theme();
+        let mut draft = Draft::new(
+            &format!("{LONG_RUST_BLOCK}\n\n{SHORT_RUST_BLOCK}"),
+            NARROW_WIDTH,
+        );
+        let mut taken = |rows| {
+            let plain = draft.take_plain(rows);
+            let code = plain.into_iter().map(|plain| (plain.block, plain.code));
+            code.collect::<Vec<_>>()
+        };
+        assert_eq!(taken(0..1), [], "the blank row above the block");
+        let first_line = (0, "fn a() { let a = 1; let b = 2; }\n".to_owned());
+        assert_eq!(taken(0..2), [first_line]);
+        assert_eq!(taken(0..3), [], "the rest of the line that wrapped");
+        let [(0, long), (1, short)] = &taken(0..usize::MAX)[..] else {
+            panic!("both blocks are left");
+        };
+        assert_eq!((long.lines().count(), short.lines().count()), (3, 1));
     }
 
     /// A theme change lands while a message is still arriving. Adopting the new

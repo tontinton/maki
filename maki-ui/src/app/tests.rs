@@ -4064,6 +4064,7 @@ fn open_cursor_float(app: &mut App) {
             style,
         })
         .into(),
+        layout: None,
     };
     let config = FloatConfig {
         width: Dimension::Abs(IME_FLOAT_WIDTH),

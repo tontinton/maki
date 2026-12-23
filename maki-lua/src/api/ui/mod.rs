@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crossterm::terminal;
 use maki_agent::tools::compact_duration;
 use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor};
 use maki_lua_macro::{lua_fn, lua_table};
+use maki_markdown::render::{self as markdown_render, Line as MarkdownLine};
 use maki_protocol::WinId;
 use maki_storage::id::{MakiId, MakiIdParseError};
 use mlua::{Lua, Result as LuaResult, Table};
@@ -28,6 +30,7 @@ pub(crate) mod blit;
 pub(crate) mod buf;
 pub(crate) mod calls;
 pub(crate) mod float;
+pub(crate) mod layout;
 pub(crate) mod marks;
 pub(crate) mod syntax;
 pub(crate) mod win;
@@ -55,6 +58,7 @@ const UI_STYLE_FIELDS: usize = 8;
 const INPUT_EDIT: &str = "input_edit";
 const INPUT_DECORATE: &str = "input_decorate";
 const INPUT_SUBMIT: &str = "input_submit";
+const FALLBACK_TERMINAL: (u16, u16) = (80, 24);
 const OPEN_WIN: &str = "open_win";
 const NO_WIN_STORE_ERR: &str = "open_win: no window store on this VM";
 const SET_STATUS_HINT: &str = "set_status_hint";
@@ -443,7 +447,12 @@ async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) ->
     segments_to_lua_lines(&lua, &segments)
 }
 
-/// Renders Markdown into styled lines ready to display in a buffer.
+/// Renders Markdown into styled lines ready to display in a window you
+/// know the width of. The lines fit {width} and stay as they are when the
+/// terminal is resized. The output of a tool call should fit any screen, so
+/// reply with `format = "markdown"`, or draw it with `append_markdown` of
+/// [`maki.tool_view`](#shared-helper-modules).
+///
 /// Each span's style is either a named string ("bold", "heading",
 /// "inline_code", etc.) or a `{fg, bold?, italic?, underline?}` table
 /// for syntax-highlighted code blocks.
@@ -452,15 +461,14 @@ async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) ->
 /// @param width integer Wrap width in columns.
 /// @return (table) Lines: `{ { {text, style}, ... }, ... }`.
 /// @example
-/// local size = maki.ui.terminal_size()
-/// local lines = maki.ui.markdown("# Hello\n\nSome **bold** text.", size.cols)
+/// local lines = maki.ui.markdown("# Hello\n\nSome **bold** text.", win.width)
 /// for _, spans in ipairs(lines) do
 ///   buf:line(spans)
 /// end
 #[lua_fn]
 async fn markdown(lua: Lua, text: String, width: u16) -> LuaResult<Table> {
-    let lines = highlight_job(&lua, move || maki_markdown::render::render(&text, width)).await;
-    markdown_lines_to_lua(&lua, &lines)
+    let lines = highlight_job(&lua, move || markdown_render::render(&text, width)).await;
+    markdown_lines_to_lua(&lua, lines)
 }
 
 /// Formats a number of seconds into a short, human-friendly string.
@@ -476,6 +484,11 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
     Ok(compact_duration(secs))
 }
 
+/// The terminal of the process the plugins run in.
+fn terminal_cells() -> (u16, u16) {
+    terminal::size().unwrap_or(FALLBACK_TERMINAL)
+}
+
 /// Returns the current terminal size. Handy for sizing floating windows
 /// or wrapping text to fit the screen.
 ///
@@ -485,7 +498,7 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
 /// local half_width = math.floor(size.cols / 2)
 #[lua_fn]
 fn terminal_size(lua: &Lua) -> LuaResult<Table> {
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (cols, rows) = terminal_cells();
     let tbl = lua.create_table()?;
     tbl.set("cols", cols)?;
     tbl.set("rows", rows)?;
@@ -1360,8 +1373,8 @@ fn parse_claimed_keys(opts: &Table, focus: bool) -> LuaResult<Vec<Key>> {
 ///   - footer (table): key-hint pairs shown in the bottom border. Each entry is {key, label}. A bordered float is widened to fit its title and footer, up to the screen width.
 ///   - zindex (integer): stacking order. Default 50.
 ///   - cursor_line (boolean): highlight the focused row. Default false.
-///   - reserved_top (integer): rows reserved at the top of the content area. Default 0.
-///   - reserved_bottom (integer): rows reserved at the bottom of the content area. Default 0.
+///   - reserved_top (integer): how many of the first lines of the buffer stay in place while the rest scrolls. Default 0.
+///   - reserved_bottom (integer): how many of the last lines of the buffer stay in place while the rest scrolls. Default 0.
 ///   - split (string): dock the window to an edge instead of floating. One of "above", "below", "left", "right", "panel", or "" (floating, default).
 ///   - order (integer): paint order among split windows at the same edge. Default 50.
 ///   - focus (boolean): whether the window takes keyboard focus on open. Default true. A focused window parks the terminal cursor on its first span styled `cursor`, which is where an input method (IME) shows the text being composed. With no such span on screen, the cursor is not parked.
@@ -1434,7 +1447,7 @@ fn open_win(
         keys,
     };
 
-    let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (term_cols, term_rows) = terminal_cells();
     let border_chrome = match config.border {
         Border::None => 0,
         _ => 2,
@@ -1827,78 +1840,16 @@ fn segments_to_lua_lines(
     Ok(result)
 }
 
-/// Most spans become a named style string. `Highlight` tokens carry their
-/// own rgb, so they become an inline `{fg, bold, italic, underline}` table.
-///
-/// No wildcard arm on `StyleToken`: adding a variant is a compile error
-/// here, so we can't forget to map it.
-fn span_style_to_lua(lua: &Lua, span: &maki_markdown::render::Span) -> LuaResult<mlua::Value> {
-    use maki_markdown::render::StyleToken;
-
-    let v = match &span.style {
-        StyleToken::Text => {
-            let name = emphasis_style_name(span.emphasis);
-            mlua::Value::String(lua.create_string(name)?)
-        }
-        StyleToken::InlineCode => mlua::Value::String(lua.create_string("inline_code")?),
-        StyleToken::Highlight {
-            fg,
-            bold,
-            italic,
-            underline,
-        } => {
-            let tbl = lua.create_table()?;
-            tbl.set("fg", segment_color_to_lua(*fg))?;
-            if *bold {
-                tbl.set("bold", true)?;
-            }
-            if *italic {
-                tbl.set("italic", true)?;
-            }
-            if *underline {
-                tbl.set("underline", true)?;
-            }
-            mlua::Value::Table(tbl)
-        }
-        StyleToken::CodeBar => mlua::Value::String(lua.create_string("code_gutter")?),
-        StyleToken::Heading => mlua::Value::String(lua.create_string("heading")?),
-        StyleToken::ListMarker => mlua::Value::String(lua.create_string("list_marker")?),
-        StyleToken::TableBorder => mlua::Value::String(lua.create_string("table_border")?),
-        StyleToken::HorizontalRule => mlua::Value::String(lua.create_string("horizontal_rule")?),
-    };
-    Ok(v)
-}
-
-/// Flatten `Emphasis` to a single named style. Strike wins over bold/italic
-/// (the Lua theme has no combined slot). Underline only appears in
-/// `Highlight` tokens, not here.
-fn emphasis_style_name(e: maki_markdown::Emphasis) -> &'static str {
-    if e.strike {
-        "strikethrough"
-    } else if e.bold && e.italic {
-        "bold_italic"
-    } else if e.bold {
-        "bold"
-    } else if e.italic {
-        "italic"
-    } else {
-        ""
-    }
-}
-
-fn markdown_lines_to_lua(lua: &Lua, lines: &[maki_markdown::render::Line]) -> LuaResult<Table> {
-    let result = lua.create_table_with_capacity(lines.len(), 0)?;
-    for (i, rendered) in lines.iter().enumerate() {
-        let line_tbl = lua.create_table_with_capacity(rendered.spans.len(), 0)?;
-        for (j, sp) in rendered.spans.iter().enumerate() {
-            let span_tbl = lua.create_table_with_capacity(2, 0)?;
-            span_tbl.raw_set(1, sp.text.as_str())?;
-            span_tbl.raw_set(2, span_style_to_lua(lua, sp)?)?;
-            line_tbl.raw_set(i32::try_from(j + 1).unwrap(), span_tbl)?;
-        }
-        result.raw_set(i32::try_from(i + 1).unwrap(), line_tbl)?;
-    }
-    Ok(result)
+fn markdown_lines_to_lua(lua: &Lua, lines: Vec<MarkdownLine>) -> LuaResult<Table> {
+    lua.create_sequence_from(
+        lines
+            .into_iter()
+            .map(|line| {
+                let spans: Vec<_> = line.spans.into_iter().map(layout::snapshot_span).collect();
+                buf::line_to_lua(lua, &spans.into())
+            })
+            .collect::<LuaResult<Vec<_>>>()?,
+    )
 }
 
 #[cfg(test)]
@@ -2227,7 +2178,7 @@ mod tests {
 
     fn render_markdown(lua: &Lua, input: &str) -> Table {
         let lines = maki_markdown::render::render(input, MD_WIDTH);
-        markdown_lines_to_lua(lua, &lines).unwrap()
+        markdown_lines_to_lua(lua, lines).unwrap()
     }
 
     fn span_style(line: &Table, idx: usize) -> String {
@@ -2532,7 +2483,7 @@ mod tests {
             strike,
             underline,
         };
-        assert_eq!(emphasis_style_name(e), expected);
+        assert_eq!(layout::emphasis_style_name(e), expected);
     }
 
     #[test]
@@ -2549,7 +2500,8 @@ mod tests {
                 },
                 emphasis: maki_markdown::Emphasis::default(),
             };
-            let val = span_style_to_lua(&lua, &span).unwrap();
+            let line = buf::line_to_lua(&lua, &vec![layout::snapshot_span(span)].into()).unwrap();
+            let val = line.get::<Table>(1).unwrap().get(2).unwrap();
             let tbl = match val {
                 mlua::Value::Table(t) => t,
                 other => panic!("expected table, got {other:?}"),

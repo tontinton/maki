@@ -5,6 +5,7 @@
 //! commands) are session state, so they travel as logged `SessionEvent`s a
 //! reconnect gets back. See DECISIONS.md, decision 23.
 
+use std::ops::Not;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -65,7 +66,8 @@ pub enum UiRequest {
         win: WinId,
         patch: FloatPatch,
     },
-    /// 0-based.
+    /// `row` is a line of the buffer, 0-based. A line that asks for a layout can
+    /// draw several rows, which only the client can count.
     FloatCursor {
         win: WinId,
         row: u32,
@@ -217,7 +219,10 @@ pub struct FloatOptions {
     pub footer: Vec<KeyHint>,
     pub zindex: u16,
     pub cursor_line: bool,
+    /// The first lines of the buffer, which stay in place while the rest
+    /// scrolls. Lines of the buffer and not rows, like `FloatCursor::row`.
     pub reserved_top: u32,
+    /// The last ones, counted the same way.
     pub reserved_bottom: u32,
     pub split: FloatSplit,
     pub order: u16,
@@ -338,9 +343,54 @@ pub struct KeyHint {
     pub label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
+    /// What the client lays out from here for its own screen. Without it, or
+    /// for one the client cannot name, the line is drawn as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LineLayout>,
+}
+
+/// The part of a body that needs a width, which only the client that draws it
+/// has. It counts lines, so it holds wherever a plugin moves them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum LineLayout {
+    /// This line and those below it, `lines` in all, are the source of one
+    /// markdown document. The last span of each is source. What stands before
+    /// it on the first line goes ahead of the first row drawn, and every other
+    /// row is indented as far.
+    Markdown {
+        lines: u32,
+        /// Columns the document takes at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u32>,
+    },
+    /// Of what the `lines` above this one draw, at most `max_lines` show. This
+    /// line stands for the rest: its spans go ahead of a note that counts it.
+    Fold {
+        lines: u32,
+        max_lines: u32,
+        /// What `max_lines` becomes once somebody opens the fold, which then
+        /// shows the first lines. `None` for one that opens no further, so its
+        /// note offers no click.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open_lines: Option<u32>,
+        /// The last lines show, below the note, instead of the first ones.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        tail: bool,
+        /// Lines the plugin had no room to keep. The note counts them too.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        dropped: u32,
+    },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -442,6 +492,7 @@ open_enum!(
     FloatBorder,
     FloatSplit,
     TitlePos,
+    LineLayout,
     SpanStyle,
     SpanColor
 );

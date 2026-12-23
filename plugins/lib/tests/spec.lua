@@ -478,7 +478,6 @@ end)
 
 local RESTORE_OPTS = { max_lines = 10, keep = "head", width = 80 }
 local RESTORE_OUTPUT = "**bold** line\nsecond line"
-local RENDERED = "rendered by markdown"
 
 local function all_text(lines)
   local out = {}
@@ -494,10 +493,13 @@ local function all_text(lines)
   return table.concat(out, "\n")
 end
 
--- Restores {output} with {markdown} standing in for the real renderer; returns
--- the text that reached the buf and how many times the renderer ran.
-local function restore_markdown(output, is_error, markdown)
+-- Restores {output}. Returns the buf and how many times the plugin rendered
+-- Markdown itself, which it must not, since it cannot know the width.
+local function restore_markdown(output, is_error, opts)
   local buf = mock_buf()
+  function buf:on(_, handler)
+    self.click = handler
+  end
   local original = { buf = maki.ui.buf, markdown = maki.ui.markdown }
   local calls = 0
   maki.ui.buf = function()
@@ -505,35 +507,123 @@ local function restore_markdown(output, is_error, markdown)
   end
   maki.ui.markdown = function(...)
     calls = calls + 1
-    return markdown(...)
+    return original.markdown(...)
   end
-  local ok, err = pcall(ToolView.restore_markdown, output, is_error, RESTORE_OPTS)
+  local ok, err = pcall(ToolView.restore_markdown, output, is_error, opts or RESTORE_OPTS)
   maki.ui.buf, maki.ui.markdown = original.buf, original.markdown
   assert(ok, tostring(err))
-  return all_text(buf.lines), calls
+  return buf, calls
 end
 
-local function markdown_marker()
-  return { { { RENDERED, "md" } } }
-end
+case("tool_view_restore_markdown_hands_over_the_source", function()
+  local buf, calls = restore_markdown(RESTORE_OUTPUT, false)
+  eq(calls, 0, "the client lays the output out, not the plugin")
+  eq(all_text(buf.lines), RESTORE_OUTPUT, "a client that knows no layout shows the source")
+  local document = buf.lines[1].layout
+  eq(document.type, "markdown")
+  eq(document.lines, 2)
+  eq(document.max_width, RESTORE_OPTS.width)
+  local fold = buf.lines[3].layout
+  eq(fold.type, "fold")
+  eq(fold.lines, 2)
+  eq(fold.max_lines, RESTORE_OPTS.max_lines)
+  assert(not fold.tail, "a restored view shows its head")
+  eq(fold.open_lines, 2000, "the client learns what a click would show")
 
-case("tool_view_restore_markdown_renders_markdown", function()
-  local text, calls = restore_markdown(RESTORE_OUTPUT, false, markdown_marker)
-  eq(calls, 1, "output must go through markdown rendering")
-  eq(text, RENDERED, "the rendered lines are what reaches the buf")
+  buf.click()
+  fold = buf.lines[3].layout
+  eq(fold.max_lines, 2000, "expanded, only the cap for huge outputs is left")
+  eq(fold.open_lines, nil, "the note must not offer another click")
+end)
+
+case("tool_view_restore_markdown_folds_as_asked", function()
+  local tail = restore_markdown(RESTORE_OUTPUT, false, { max_lines = 1 })
+  assert(tail.lines[3].layout.tail, "the tail is the default, as in every view")
+  local uncapped = restore_markdown(RESTORE_OUTPUT, false, { max_lines = math.huge })
+  eq(#uncapped.lines, 2, "nothing to fold")
+  local hidden = restore_markdown(RESTORE_OUTPUT, false, { max_lines = 0 })
+  eq(#hidden.lines, 0, "nothing shows before the click")
+  hidden.click()
+  eq(all_text(hidden.lines), RESTORE_OUTPUT)
 end)
 
 case("tool_view_restore_markdown_keeps_errors_plain", function()
-  local text, calls = restore_markdown(RESTORE_OUTPUT, true, markdown_marker)
+  local buf, calls = restore_markdown(RESTORE_OUTPUT, true)
   eq(calls, 0, "error output must never reach the markdown renderer")
-  eq(text, RESTORE_OUTPUT, "error output must render verbatim")
+  eq(all_text(buf.lines), RESTORE_OUTPUT, "error output must render verbatim")
+  for _, line in ipairs(buf.lines) do
+    assert(type(line) == "string" or not line.layout, "nor may the client render it")
+  end
 end)
 
-case("tool_view_restore_markdown_falls_back_when_rendering_fails", function()
-  local text = restore_markdown(RESTORE_OUTPUT, false, function()
-    error("renderer blew up")
-  end)
-  eq(text, RESTORE_OUTPUT, "a failing renderer must not swallow the output")
+case("tool_view_restore_markdown_takes_any_width", function()
+  for _, v in ipairs({ { 40.5, 40 }, { -1, 0 }, { math.huge, 0xFFFF } }) do
+    local buf = restore_markdown(RESTORE_OUTPUT, false, { max_lines = 1.5, width = v[1] })
+    eq(buf.lines[1].layout.max_width, v[2], "a buf refuses what is no column count")
+    eq(buf.lines[3].layout.max_lines, 2)
+  end
+end)
+
+case("tool_view_max_line_bytes_caps_the_columns_of_markdown", function()
+  for _, v in ipairs({ { nil, 500, 500 }, { 80, 500, 80 }, { 80, 40, 40 }, { 80, 0, 80 } }) do
+    local buf = restore_markdown(RESTORE_OUTPUT, false, { width = v[1], max_line_bytes = v[2] })
+    eq(buf.lines[1].layout.max_width, v[3])
+  end
+  local paragraph = string.rep("word ", 200)
+  local buf = restore_markdown(paragraph, false, { max_line_bytes = 40 })
+  eq(all_text(buf.lines), paragraph, "wrapping cuts nothing away")
+end)
+
+case("tool_view_max_line_bytes_keeps_the_layout_of_a_cut_line", function()
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_line_bytes = 5 })
+  local layout = { type = "markdown", lines = 1 }
+  view:append({ { "a long line" }, layout = layout })
+  eq(buf.lines[1][1][1], "a lon…")
+  eq(buf.lines[1].layout, layout)
+end)
+
+-- Ten lines, of which only the first four are kept, before a document.
+case("tool_view_append_markdown_counts_the_lines_it_has_no_more", function()
+  for keep, v in pairs({
+    head = { dropped = 6, kept = "1\n2\n3\n4\nlast" },
+    tail = { dropped = 3, kept = "1\n2\n3\n4\n8\n9\n10\nlast" },
+  }) do
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { max_lines = 3, keep = keep, max_expand_lines = 4 })
+    for i = 1, 10 do
+      view:append({ { tostring(i) } })
+    end
+    view:append_markdown("last")
+    local fold = table.remove(buf.lines).layout
+    eq(all_text(buf.lines), v.kept, keep)
+    eq(fold.dropped, v.dropped, keep)
+    eq(fold.lines + fold.dropped, 11, "the note counts every line")
+  end
+end)
+
+case("tool_view_restore_markdown_leaves_the_buf_alone_without_output", function()
+  eq(restore_markdown("\n", false).lines, nil)
+end)
+
+case("tool_view_append_markdown_mixes_with_plain_lines", function()
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 1, keep = "head" })
+  view:set_header({ "cmd" })
+  view:append("above")
+  view:append_markdown("a\nb", { prefix = { "> ", "bold" } })
+  view:append("below")
+  eq(all_text(buf.lines), "cmd\n──────\nabove\n> \na\nb\nbelow")
+  eq(buf.lines[4].layout.lines, 2)
+  eq(buf.lines[7].layout.lines, 4, "the fold leaves the header out")
+  eq(view:visible_count(), 4)
+
+  view:clear()
+  view:append("one")
+  view:append("two")
+  view:append("three")
+  view:finish()
+  eq(buf.lines[4][1][1], "... (2 lines) (click to expand)", "a cleared view counts its own lines again")
 end)
 
 local TextInput = require("maki.text_input")

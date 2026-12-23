@@ -16,7 +16,28 @@ local function eq(actual, expected, msg)
   end
 end
 
--- Runs {fn} against a buf that records the rendered lines and replays clicks.
+-- What a client draws of {lines}, and the buf line behind each row. Every text
+-- here is a single plain line, so a Markdown document draws as its source.
+local function draw(lines)
+  local rows, sources = {}, {}
+  for i, line in ipairs(lines) do
+    local fold = line.layout and line.layout.type == "fold" and line.layout
+    if not fold then
+      rows[#rows + 1], sources[#sources + 1] = line, i
+    elseif #rows - fold.max_lines > 1 then
+      local hidden = #rows - fold.max_lines
+      for _ = 1, hidden do
+        table.remove(rows)
+        table.remove(sources)
+      end
+      rows[#rows + 1], sources[#sources + 1] = { { "... (" .. hidden .. " lines) (click to expand)", "dim" } }, i
+    end
+  end
+  return rows, sources
+end
+
+-- Runs {fn} against a buf that shows the rows a client draws and replays clicks
+-- on them.
 local function with_mock_ui(fn)
   local original = { buf = maki.ui.buf, markdown = maki.ui.markdown }
   local lines, handlers = {}, {}
@@ -25,13 +46,14 @@ local function with_mock_ui(fn)
       lines = new_lines
     end,
     get_lines = function()
-      return lines
+      return (draw(lines))
     end,
     on = function(_, event, handler)
       handlers[event] = handler
     end,
     emit = function(_, event, ev)
-      handlers[event](ev)
+      local _, sources = draw(lines)
+      handlers[event]({ row = sources[ev.row] })
     end,
   }
   maki.ui.buf = function()

@@ -724,6 +724,7 @@ mod tests {
                 text: text.into(),
                 style: SpanStyle::Default,
             }],
+            layout: None,
         }
     }
 

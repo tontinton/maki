@@ -5241,6 +5241,7 @@ fn timeout_reply(handle: &TaskHandle, plugin: &str, tool: &str) -> ToolCallReply
                 text: format!("Timed out after {secs}s"),
                 style: SpanStyle::Named("dim".into()),
             }],
+            layout: None,
         });
     }
 
@@ -6617,6 +6618,7 @@ mod tests {
                 text: text.into(),
                 style: SpanStyle::Default,
             }],
+            layout: None,
         });
         BufHandle::foreign(buf)
     }
@@ -7015,12 +7017,12 @@ mod tests {
             handle
         };
         let shared = Arc::clone(&handle.buf);
-        shared.append(SnapshotLine { spans: vec![] });
+        shared.append(SnapshotLine::default());
         assert!(lua.globals().get::<bool>("hit").unwrap());
         assert!(handle.click_fn().is_some());
         drop(scope);
         lua.globals().set("hit", false).unwrap();
-        shared.append(SnapshotLine { spans: vec![] });
+        shared.append(SnapshotLine::default());
         assert!(!lua.globals().get::<bool>("hit").unwrap());
         assert!(handle.click_fn().is_none());
     }

@@ -203,7 +203,7 @@ impl Call {
         spans.push(span(TOOL_MARK, STYLE_PREFIX));
         spans.extend(self.header.iter().cloned());
         spans.push(span(mark, style));
-        SnapshotLine { spans }
+        SnapshotLine::from(spans)
     }
 }
 
@@ -417,6 +417,7 @@ impl Card {
         if let Some(text) = text {
             lines.push(SnapshotLine {
                 spans: vec![span(format!("{TEXT_INDENT}{}", clip(text)), STYLE_THINKING)],
+                layout: None,
             });
         }
         Frame {
@@ -442,7 +443,7 @@ impl Card {
             spans.push(span(SEP, STYLE_DIM));
             spans.push(span(count, STYLE_DIM));
         }
-        SnapshotLine { spans }
+        SnapshotLine::from(spans)
     }
 }
 
@@ -824,7 +825,7 @@ mod tests {
             tool: "mcp__figma__save".into(),
             summary: summary.into(),
             render_header: drawn.map(|span| {
-                BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine { spans: vec![span] }]))
+                BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine::from(vec![span])]))
             }),
             annotation: None,
             input: None,

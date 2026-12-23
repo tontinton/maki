@@ -1493,3 +1493,54 @@ under the stamp of the subagent above it, so its prompts would read as the user'
   subagent's messages from its transcript.
 - Images sent with the message are only in the committed message.
 - ACP v1 and v2 show it to no plain client, and neither `-p` nor the SDK prints it.
+
+## 34. The client lays out what needs a width
+
+**Decision.** `StyledLine::layout: Option<LineLayout>` marks the part of a tool body that
+cannot be drawn without a width. The client lays it out for its own screen, again after each
+resize:
+- `Markdown { lines, max_width }`: this line and the ones below it, `lines` in all, are the
+  source of one markdown document.
+- `Fold { lines, max_lines, open_lines, tail, dropped }`: the `lines` above this one show at
+  most `max_lines` of what they draw. This line stands for the note that counts the rest, and
+  the `dropped` lines the plugin had no room to keep.
+
+This extends decision 18. The field is additive (decision 2) and left out when empty.
+
+**Why.** A table, a rule and the bar of a wrapped code line need a width when they are
+drawn. A plugin drew them for the terminal of the host's process, which is wrong for a
+client with another width, for two clients at once, after a resize, and on a host with no
+terminal. A body can hold several documents between plain lines, as a `batch` does, so
+`ToolContent::Markdown`, which speaks for a whole output, is not enough.
+
+**Consequences.**
+- **Folding moves along.** Only the client knows how many lines a document takes, so it also
+  folds and counts them. The click stays the plugin's for now: it sends the body again with
+  the larger cap. A view without markdown is folded by its plugin as before.
+- **Whether a fold is open** belongs to a view, so the fold carries what a client needs to open
+  it alone. `open_lines` is the cap once it is open, showing the first lines. A fold without it
+  opens no further, and its note says how many lines are omitted. The body is still shared, so
+  one client's click opens the row for all of them until WP17 lets a client open it itself.
+- **Highlighting** costs nearly all of a render and moves no row. The client lays code out
+  plain, and colors only the rows a fold keeps, off the thread that draws.
+- **An older client** ignores the field and shows the source of the document, whole and
+  unfolded, with an empty line where the note would be. That is why the source sits in the
+  lines themselves and not in the layout. A plain ACP client reads the same.
+- **An unknown layout** draws its line as it is. So a new one keeps its content in the lines
+  too.
+- **Counts, not positions.** A layout counts lines relative to its own, so a plugin can move
+  and indent the lines of another body, as `batch` does, and only has to keep the field. The
+  spans before the source are that indent, and the client repeats it on every row.
+- **Clicks** name a line of the body. Every row of a document names the first line of its
+  source, and the note its own line. Plugins count the same lines: `Buf:len()` and
+  `Buf:get_lines()` give them as they were set, never the rows somebody drew.
+- **Errors and headers** have no layout. A header is one line.
+- **Floats** carry `StyledLine`s too. The client lays them out for the width of the window.
+  `FloatCursor::row`, `reserved_top` and `reserved_bottom` are lines of the buffer, and the
+  client finds the rows they drew.
+- **Size.** A folded body carries its whole source, since the count needs all of it. Every
+  line is a list of styled spans, which makes a source 2 to 3.5 times its size in JSON. A
+  `batch` sends its whole body again on each change, at most once per spinner frame for what
+  its children print. So each redraw costs the output of all its finished markdown children, 2
+  to 3.5 times over, for as long as one child runs. The next commit adds a patch that replaces
+  a range of lines, so that a change costs what changed.

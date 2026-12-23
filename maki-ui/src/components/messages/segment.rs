@@ -3,6 +3,7 @@ use crate::repaint::Dirty;
 use crate::terminal_image::InlineImage;
 use crate::theme;
 use crate::wrap;
+use maki_lua::Documents;
 use maki_providers::ImageSource;
 use std::sync::Arc;
 
@@ -89,6 +90,10 @@ pub(super) struct Segment {
     pub spinner_lines: Vec<(usize, usize)>,
     elapsed: Option<ElapsedSpan>,
     snapshot_base: Option<usize>,
+    snapshot_sources: Vec<usize>,
+    /// What the markdown in the body drew, so the next build only lays out what
+    /// changed.
+    pub documents: Documents,
     /// The lines were built for another width or theme, so code blocks and
     /// tables are still wrapped to the old width and spans carry the old
     /// palette. Only the content ages, never the height, so a segment the
@@ -218,10 +223,18 @@ impl Segment {
     /// computed here and nowhere else, from the base recorded when the
     /// buffer snapshot was laid out.
     pub fn buf_row(&self, source_line: usize) -> usize {
-        match self.snapshot_base {
-            Some(base) if source_line >= base => source_line - base + 1,
-            _ => 0,
+        let Some(line) = self
+            .snapshot_base
+            .and_then(|base| source_line.checked_sub(base))
+        else {
+            return 0;
+        };
+        if self.snapshot_sources.is_empty() {
+            return line + 1;
         }
+        self.snapshot_sources
+            .get(line)
+            .map_or(0, |source| source + 1)
     }
 
     fn invalidate_height(&self) {
@@ -296,6 +309,7 @@ impl Segment {
         self.gutter_spins = tl.gutter_spins;
         self.elapsed = tl.elapsed;
         self.snapshot_base = tl.snapshot_base;
+        self.snapshot_sources = tl.snapshot_sources;
         self.truncation = tl.truncation;
         self.set_lines(tl.lines);
     }
@@ -319,6 +333,7 @@ impl Segment {
             self.spinner_lines = tl.spinner_lines;
             self.elapsed = tl.elapsed;
             self.snapshot_base = tl.snapshot_base;
+            self.snapshot_sources = tl.snapshot_sources;
         } else {
             self.apply_highlight(tl, worker);
         }
@@ -536,6 +551,21 @@ mod tests {
         assert_eq!(seg.buf_row(source_line), expected);
     }
 
+    /// A laid out body draws several rows for one buffer line, and a click on
+    /// any of them has to name that line.
+    #[test_case(0, 0 ; "header")]
+    #[test_case(1, 1 ; "document")]
+    #[test_case(2, 1 ; "another_row_of_the_document")]
+    #[test_case(3, 6 ; "note")]
+    #[test_case(4, 0 ; "below_the_body")]
+    fn buf_row_names_the_line_a_row_was_laid_out_from(source_line: usize, expected: usize) {
+        let seg = Segment {
+            snapshot_sources: vec![0, 0, 5],
+            ..seg_with_base(5, Some(1))
+        };
+        assert_eq!(seg.buf_row(source_line), expected);
+    }
+
     #[test]
     fn buf_row_is_zero_without_snapshot() {
         let seg = seg_with_base(3, None);
@@ -698,6 +728,7 @@ mod tests {
             gutter,
             gutter_spins,
             snapshot_base: None,
+            snapshot_sources: vec![],
             truncation: SectionFlags::default(),
             elapsed: None,
         }

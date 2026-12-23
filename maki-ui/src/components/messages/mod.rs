@@ -49,7 +49,8 @@ use maki_agent::{
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use maki_lua::{
-    ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView, snapshot_line,
+    ChatItem, ChatItemStatus, Documents, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView,
+    snapshot_line,
 };
 use maki_protocol::ToolBodyPatch;
 use maki_storage::id::{MakiId, SessionRef};
@@ -1675,8 +1676,9 @@ impl MessagesPanel {
         status: ToolStatus,
         rctx: &RenderCtx,
         exp: SectionFlags,
+        documents: &mut Documents,
     ) -> ToolLines {
-        let mut tl = build_tool_lines(msg, status, rctx, exp);
+        let mut tl = build_tool_lines(msg, status, rctx, exp, documents);
         if let Some(header) = tl.lines.first_mut() {
             let running = status == ToolStatus::InProgress;
             let hint = (msg.movable && running).then_some(MOVABLE_HINT);
@@ -1779,6 +1781,16 @@ impl MessagesPanel {
                 dirty = Dirty::YES;
             }
         }
+        let colored: Vec<String> = self
+            .cache
+            .segments_mut()
+            .iter_mut()
+            .filter_map(|seg| seg.documents.poll().then(|| seg.tool_id.clone())?)
+            .collect();
+        for tool_id in colored {
+            self.rebuild_tool_segment(&tool_id);
+            dirty = Dirty::YES;
+        }
         dirty
     }
 
@@ -1812,8 +1824,9 @@ impl MessagesPanel {
             .get(tool_id)
             .copied()
             .unwrap_or_default();
+        let mut documents = mem::take(&mut self.cache.segments_mut()[seg_idx].documents);
         let rctx = self.rctx();
-        let tl = Self::build_tool_segment_lines(msg, status, &rctx, exp);
+        let tl = Self::build_tool_segment_lines(msg, status, &rctx, exp, &mut documents);
 
         let instructions = msg
             .tool_output
@@ -1821,6 +1834,7 @@ impl MessagesPanel {
             .and_then(|o| o.owned_instructions());
 
         let seg = self.cache.get_mut(seg_idx).unwrap();
+        seg.documents = documents;
         seg.update_with_reuse(tl, &self.hl_worker);
         seg.set_images(message_images(msg));
         #[cfg(test)]
@@ -1843,10 +1857,16 @@ impl MessagesPanel {
             if let DisplayRole::Tool(t) = &msg.role {
                 let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
                 let status = t.status;
-                let tl = Self::build_tool_segment_lines(msg, status, &self.rctx(), exp);
                 let id = t.id.clone();
-                self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_tool(id.clone());
+                let tl = Self::build_tool_segment_lines(
+                    msg,
+                    status,
+                    &self.rctx(),
+                    exp,
+                    &mut seg.documents,
+                );
+                self.cache.push_spacer_if_needed();
                 seg.apply_highlight(tl, &self.hl_worker);
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);

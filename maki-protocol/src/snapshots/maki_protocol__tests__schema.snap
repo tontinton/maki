@@ -814,6 +814,21 @@ expression: catalog()
       "plugin": "notify"
     }
   ],
+  "LineLayout": [
+    {
+      "lines": 3,
+      "max_width": 80,
+      "type": "markdown"
+    },
+    {
+      "dropped": 4,
+      "lines": 3,
+      "max_lines": 2,
+      "open_lines": 9,
+      "tail": true,
+      "type": "fold"
+    }
+  ],
   "ListFilter": [
     {
       "cwd": "/work",
@@ -2009,6 +2024,22 @@ expression: catalog()
   ],
   "StyledLine": [
     {
+      "spans": [
+        {
+          "style": {
+            "name": "keyword",
+            "type": "named"
+          },
+          "text": "hello"
+        }
+      ]
+    },
+    {
+      "layout": {
+        "lines": 1,
+        "max_width": 80,
+        "type": "markdown"
+      },
       "spans": [
         {
           "style": {

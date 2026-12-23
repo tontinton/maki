@@ -12,9 +12,21 @@
 local ToolView = {}
 ToolView.__index = ToolView
 
--- A span is plain text or `{ text, style }`, a line is plain text or a list of spans.
+-- A span is plain text or `{ text, style }`, a line is plain text or a list of
+-- spans. `layout` is the one `Buf:set_lines` describes.
 export type Span = string | { string }
-export type Line = string | { Span }
+export type Layout = {
+  type: "markdown" | "fold",
+  lines: number,
+  max_width: number?,
+  max_lines: number?,
+  open_lines: number?,
+  tail: boolean?,
+  dropped: number?,
+}
+type Spans = { [number]: Span, layout: Layout? }
+export type Line = string | Spans
+export type MarkdownOpts = { max_width: number?, prefix: Span? }
 export type Opts = {
   max_lines: number?,
   keep: ("head" | "tail")?,
@@ -41,13 +53,18 @@ type Fields = {
   all_skipped: number,
   expanded: boolean,
   ring_map: { [number]: number },
+  ui_folds: boolean,
 }
 export type ToolView = setmetatable<Fields, typeof(ToolView)>
 
--- Worst case is a batch child: tool body + batch body indents (2 + 2),
--- plus the transcript's scrollbar column.
-local BODY_CHROME_COLS = 5
-local MIN_MD_WIDTH = 20
+-- The most a layout can say.
+local MAX_COLS = 0xFFFF
+local MAX_LINES = 0xFFFFFFFF
+
+local function layout_lines(max: number): number
+  return math.min(math.ceil(max), MAX_LINES)
+end
+
 local SEPARATOR: Line = { { "──────", "dim" } }
 
 local function format_line_nr(fmt: string, idx: number): Span
@@ -108,7 +125,7 @@ local function truncate_line(line: Line, max_bytes: number?): Line
   if line_text_bytes(line) <= max_bytes then
     return line
   end
-  local out: { Span } = {}
+  local out: Spans = { layout = line.layout }
   local used = 0
   for _, span in ipairs(line) do
     if used >= max_bytes then
@@ -125,11 +142,8 @@ local function truncate_line(line: Line, max_bytes: number?): Line
     if #text > remaining then
       text = utf8_truncate_bytes(text, remaining)
     end
-    if style then
-      out[#out + 1] = { text, style }
-    else
-      out[#out + 1] = text
-    end
+    -- A buf takes no bare string among spans, so an unstyled one stays a table.
+    out[#out + 1] = if type(span) == "string" then text else { text, style } :: Span
     used = used + #text
   end
   return out
@@ -158,7 +172,31 @@ function ToolView.new(buf: Buf, opts: Opts?): ToolView
     all_skipped = 0,
     expanded = false,
     ring_map = {},
+    ui_folds = false,
   }, ToolView)
+end
+
+-- Where the ring holds its line {i}, 0 being the oldest.
+local function ring_index(view: ToolView, i: number): number
+  -- Modulo only after the ring wrapped: `x % math.huge` is NaN in Luau,
+  -- and uncapped views (max_lines = math.huge) never wrap.
+  return view.ring_start == 1 and (i + 1) or (((view.ring_start - 1 + i) % view.max) + 1)
+end
+
+-- The client folds `all_lines` alone, so it gets the lines that only the ring
+-- still has. What neither has stays in `all_skipped`, for the note to count.
+local function let_ui_fold(view: ToolView)
+  if view.ui_folds then
+    return
+  end
+  view.ui_folds = true
+  local missing = if view.keep == "tail"
+    then math.min(view.ring_count, view.all_skipped)
+    else math.max(view.ring_count - #view.all_lines, 0)
+  for i = view.ring_count - missing, view.ring_count - 1 do
+    view.all_lines[#view.all_lines + 1] = view.ring[ring_index(view, i)]
+  end
+  view.all_skipped = view.all_skipped - missing
 end
 
 function ToolView.set_header(self: ToolView, lines: { Line })
@@ -174,11 +212,17 @@ function ToolView.clear(self: ToolView)
   self.all_lines = {}
   self.all_skipped = 0
   self.ring_map = {}
+  self.ui_folds = false
   self:flush()
 end
 
 function ToolView.append(self: ToolView, line: Line)
   line = truncate_line(line, self.max_line_bytes)
+  if self.ui_folds then
+    self.all_lines[#self.all_lines + 1] = line
+    self:flush()
+    return
+  end
   local all_idx
   if #self.all_lines < self.max_expand_lines then
     self.all_lines[#self.all_lines + 1] = line
@@ -215,6 +259,37 @@ function ToolView.append_text(self: ToolView, text: string)
   end
 end
 
+-- Append {text} as Markdown. Each client lays it out for its own width, again
+-- after a resize. How many lines that makes only the client knows, so from here
+-- on it also folds the view to max_lines and counts the rest.
+-- opts: max_width (optional) caps the columns, prefix (optional) is a span drawn
+-- ahead of the first row, which the other rows are indented by. The rows are
+-- wrapped, so max_line_bytes caps their columns too, and no text is cut away.
+-- The view keeps every line from here on, past max_expand_lines too, since the
+-- count needs them. So use it for a result, and for no output that grows for long.
+function ToolView.append_markdown(self: ToolView, text: string, opts: MarkdownOpts?)
+  local prefix = opts and opts.prefix
+  if not prefix and not text:find("%S") then
+    return
+  end
+  local source = maki.split(text, "\n")
+  local max_width = opts and opts.max_width
+  if self.max_line_bytes and self.max_line_bytes > 0 then
+    max_width = math.min(max_width or MAX_COLS, self.max_line_bytes)
+  end
+  max_width = max_width and math.clamp(math.floor(max_width), 0, MAX_COLS)
+  local first: Line = { { source[1] }, layout = { type = "markdown", lines = #source, max_width = max_width } }
+  if prefix then
+    table.insert(first :: { Span }, 1, prefix)
+  end
+  let_ui_fold(self)
+  self.all_lines[#self.all_lines + 1] = first
+  for i = 2, #source do
+    self.all_lines[#self.all_lines + 1] = { { source[i] } }
+  end
+  self:flush()
+end
+
 -- Append {content} with line numbers, then syntax-highlight it for {ext}
 -- asynchronously. Returns false when {content} is empty.
 function ToolView.set_highlight(self: ToolView, content: string, ext: string?): boolean
@@ -241,7 +316,7 @@ function ToolView.set_highlight(self: ToolView, content: string, ext: string?): 
       if not self.all_lines[idx] then
         break
       end
-      local spans: { Span } = { format_line_nr(fmt, idx) }
+      local spans: Spans = { format_line_nr(fmt, idx) }
       for _, seg in ipairs(hl_line) do
         spans[#spans + 1] = seg
       end
@@ -256,9 +331,10 @@ end
 -- Content rows on screen, for callers with their own per-row click targets. A
 -- single hidden line is drawn as itself instead of a notice, so it counts as
 -- content too. Rows line up with `all_lines` under keep = "head"; keep = "tail"
--- prints its notice first and shifts them.
+-- prints its notice first and shifts them. With Markdown in the view it counts
+-- the lines of the buf, as a click names those and not the rows drawn.
 function ToolView.visible_count(self: ToolView): number
-  if self.expanded then
+  if self.expanded or self.ui_folds then
     return #self.all_lines
   end
   return self.ring_count + (self.max > 0 and self.skipped == 1 and 1 or 0)
@@ -279,7 +355,24 @@ function ToolView.flush(self: ToolView)
     lines[#lines + 1] = SEPARATOR
   end
 
-  if self.expanded then
+  if self.ui_folds then
+    local max = self.expanded and self.max_expand_lines or self.max
+    if max > 0 then
+      table.move(self.all_lines, 1, #self.all_lines, #lines + 1, lines)
+    end
+    if max > 0 and max < math.huge then
+      lines[#lines + 1] = {
+        layout = {
+          type = "fold",
+          lines = #self.all_lines,
+          max_lines = layout_lines(max),
+          open_lines = if self.expanded then nil else layout_lines(self.max_expand_lines),
+          tail = self.keep == "tail" and not self.expanded,
+          dropped = self.all_skipped,
+        },
+      }
+    end
+  elseif self.expanded then
     for _, line in ipairs(self.all_lines) do
       lines[#lines + 1] = truncate_line(line, self.max_line_bytes)
     end
@@ -298,10 +391,7 @@ function ToolView.flush(self: ToolView)
     end
 
     for i = 0, self.ring_count - 1 do
-      -- Modulo only after the ring wrapped: `x % math.huge` is NaN in Luau,
-      -- and uncapped views (max_lines = math.huge) never wrap.
-      local idx = self.ring_start == 1 and (i + 1) or (((self.ring_start - 1 + i) % self.max) + 1)
-      lines[#lines + 1] = truncate_line(self.ring[idx], self.max_line_bytes)
+      lines[#lines + 1] = truncate_line(self.ring[ring_index(self, i)], self.max_line_bytes)
     end
 
     if self.keep == "head" and notice then
@@ -352,17 +442,19 @@ function ToolView.restore(output: string, opts: Opts?): Buf
 end
 
 -- Same, for tools whose live output goes through markdown (`format =
--- "markdown"`). {opts.width} is the wrap width and defaults to the body
--- column of the current terminal. Errors stay plain, as they do live.
+-- "markdown"`), see `append_markdown`. {opts.width} is optional and caps the
+-- columns. Errors stay plain, as they do live.
 function ToolView.restore_markdown(output: string, is_error: boolean?, opts: Opts): Buf
-  if not is_error then
-    local width = opts.width or math.max(maki.ui.terminal_size().cols - BODY_CHROME_COLS, MIN_MD_WIDTH)
-    local ok, md_lines = pcall(maki.ui.markdown, output, width)
-    if ok then
-      return ToolView.restore_lines(md_lines, opts)
-    end
+  if is_error then
+    return ToolView.restore(output, opts)
   end
-  return ToolView.restore(output, opts)
+  local buf = maki.ui.buf()
+  local view = ToolView.new(buf, opts)
+  view:append_markdown(output, { max_width = opts.width })
+  buf:on("click", function()
+    view:toggle()
+  end)
+  return buf
 end
 
 return ToolView

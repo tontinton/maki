@@ -121,7 +121,7 @@ pub(crate) fn render(
             }
         }
         spans.extend(run.map(|r| run_span(r, cell)));
-        lines.push(SnapshotLine { spans });
+        lines.push(SnapshotLine::from(spans));
     }
     Ok(lines)
 }

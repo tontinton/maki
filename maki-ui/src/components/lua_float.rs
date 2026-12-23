@@ -1,11 +1,13 @@
+use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crossterm::event::KeyEvent;
 use maki_agent::channel::try_recv;
 use maki_agent::{BufWatch, SharedBuf, SnapshotLine, SpanStyle};
 use maki_lua::{
-    Anchor, Axis, Border, BufId, FloatConfig, Key, Split, TitlePos, WinCommand, WinEvent,
-    WinEventTx,
+    Anchor, Axis, Border, BufId, Documents, FloatConfig, Key, Split, TitlePos, WinCommand,
+    WinEvent, WinEventTx,
 };
 use ratatui::Frame;
 use ratatui::layout::{HorizontalAlignment, Position, Rect};
@@ -58,11 +60,45 @@ impl Layout {
     }
 }
 
+/// How the rows of a window came out of its buffer, for one whose lines ask for
+/// a layout. The plugin names lines of the buffer, as it cannot know the rows.
+struct RowMap {
+    lines: Arc<Vec<SnapshotLine>>,
+    /// The line each row came from.
+    sources: Vec<usize>,
+}
+
+impl RowMap {
+    /// The rows {line} drew. One inside a document has none of its own, so it
+    /// stands for the document.
+    fn rows(&self, line: usize) -> Range<usize> {
+        let drawn = self.sources.iter().filter(|&&source| source <= line).max();
+        let Some(start) = drawn.and_then(|line| self.sources.iter().position(|s| s == line)) else {
+            return 0..0;
+        };
+        let line = self.sources[start];
+        let rows = self.sources[start..].iter().take_while(|&&s| s == line);
+        start..start + rows.count()
+    }
+
+    /// The rows of the first {top} lines and of the last {bottom} ones.
+    fn reserved(&self, top: usize, bottom: usize) -> (usize, usize) {
+        let rows = self.sources.len();
+        let bottom = self.lines.len().saturating_sub(bottom);
+        let below_top = self.sources.iter().position(|&line| line >= top);
+        let above_bottom = self.sources.iter().rposition(|&line| line < bottom);
+        (
+            below_top.unwrap_or(rows),
+            rows - above_bottom.map_or(0, |row| row + 1),
+        )
+    }
+}
+
 /// A floating window managed by lua.
 ///
 /// Every public method leaves these promises intact:
 ///
-/// 1. `cursor` stays in bounds while `cached_lines` is non-empty.
+/// 1. `cursor` is a line of the buffer, and in bounds while there are any.
 /// 2. `scroll_offset` stays at or below `layout().max_offset(viewport_h)`.
 /// 3. [`set_cursor`] and [`bring_cursor_into_view`] place the cursor inside
 ///    the visible band whenever there is anything to scroll.
@@ -74,7 +110,12 @@ struct FloatWindow {
     buf: BufWatch,
     config: FloatConfig,
     scroll_offset: usize,
+    /// The rows it shows, which are the lines of the buffer without a `row_map`.
     cached_lines: Arc<Vec<SnapshotLine>>,
+    row_map: Option<RowMap>,
+    documents: Documents,
+    /// The one `documents` was last laid out for, since code carries its colors.
+    theme_generation: u64,
     /// Locked at the last render. Only [`refresh_layout`] writes here, so
     /// scroll math stays consistent between frames.
     viewport_h: u16,
@@ -104,12 +145,39 @@ impl FloatWindow {
         self.visible && self.config.needs_input
     }
 
+    /// In rows.
     fn layout(&self) -> Layout {
-        Layout::new(
-            self.config.reserved_top,
-            self.config.reserved_bottom,
-            self.cached_lines.len(),
-        )
+        let (top, bottom) = (self.config.reserved_top, self.config.reserved_bottom);
+        let (top, bottom) = self
+            .row_map
+            .as_ref()
+            .map_or((top, bottom), |map| map.reserved(top, bottom));
+        Layout::new(top, bottom, self.cached_lines.len())
+    }
+
+    fn cursor_rows(&self) -> Range<usize> {
+        self.row_map
+            .as_ref()
+            .map_or(self.cursor..self.cursor + 1, |map| map.rows(self.cursor))
+    }
+
+    fn show(&mut self, lines: Arc<Vec<SnapshotLine>>) {
+        self.row_map = None;
+        self.cached_lines = lines;
+        self.lay_out();
+    }
+
+    /// Lines that need a width get the window's, again after each resize.
+    fn lay_out(&mut self) {
+        let lines = self
+            .row_map
+            .take()
+            .map_or_else(|| Arc::clone(&self.cached_lines), |map| map.lines);
+        if let Some(drawn) = self.documents.lay_out(&lines, self.last_content.width) {
+            let sources = drawn.sources;
+            self.cached_lines = Arc::new(drawn.lines.into_iter().map(Cow::into_owned).collect());
+            self.row_map = Some(RowMap { lines, sources });
+        }
     }
 
     /// Positive `delta` scrolls up (closer to the top of the buffer, smaller
@@ -125,8 +193,8 @@ impl FloatWindow {
         }
     }
 
-    fn set_cursor(&mut self, row: usize) {
-        self.cursor = row;
+    fn set_cursor(&mut self, line: usize) {
+        self.cursor = line;
         self.bring_cursor_into_view();
     }
 
@@ -147,16 +215,27 @@ impl FloatWindow {
     /// to follow it. Use this after the cursor moves or the buffer changes,
     /// never on a plain redraw.
     fn bring_cursor_into_view(&mut self) {
-        let layout = self.layout();
-        let effective_cursor = self.cursor.saturating_sub(layout.reserved_top);
-        let clamped = effective_cursor.min(layout.scrollable.saturating_sub(1));
-        self.cursor = clamped + layout.reserved_top;
-        self.scroll_offset = adjust_scroll(
-            clamped,
-            self.scroll_offset,
-            layout.scrollable,
-            self.viewport_h,
+        let lines = Layout::new(
+            self.config.reserved_top,
+            self.config.reserved_bottom,
+            self.row_map
+                .as_ref()
+                .map_or(self.cached_lines.len(), |map| map.lines.len()),
         );
+        let effective_cursor = self.cursor.saturating_sub(lines.reserved_top);
+        self.cursor = effective_cursor.min(lines.scrollable.saturating_sub(1)) + lines.reserved_top;
+        let layout = self.layout();
+        let rows = self.cursor_rows();
+        // The first row goes last, so it wins where the line is taller than the
+        // window.
+        for row in [rows.end.saturating_sub(1), rows.start] {
+            self.scroll_offset = adjust_scroll(
+                row.saturating_sub(layout.reserved_top),
+                self.scroll_offset,
+                layout.scrollable,
+                self.viewport_h,
+            );
+        }
     }
 }
 
@@ -284,6 +363,9 @@ impl FloatManager {
             config,
             scroll_offset: 0,
             cached_lines,
+            row_map: None,
+            documents: Documents::default(),
+            theme_generation: theme::generation(),
             viewport_h: 1,
             last_content: Rect::default(),
             cursor: 0,
@@ -337,8 +419,12 @@ impl FloatManager {
 
         for win in &mut self.windows {
             if let Some(snapshot) = win.buf.changed() {
-                win.cached_lines = snapshot.lines;
+                win.show(snapshot.lines);
                 win.bring_cursor_into_view();
+                dirty = Dirty::YES;
+            }
+            if win.documents.poll() {
+                win.lay_out();
                 dirty = Dirty::YES;
             }
             let needed_input = win.needs_input();
@@ -348,8 +434,8 @@ impl FloatManager {
                         restack |= patch.zindex.is_some();
                         win.config.apply_patch(patch);
                     }
-                    Ok(WinCommand::SetCursor(row)) => {
-                        win.set_cursor(row);
+                    Ok(WinCommand::SetCursor(line)) => {
+                        win.set_cursor(line);
                     }
                     Ok(WinCommand::SetVisible(v)) => {
                         if v && !win.visible {
@@ -632,12 +718,18 @@ impl FloatManager {
 
         let content_area = inner;
 
-        if win.last_content != content_area {
+        let resized = win.last_content != content_area;
+        if resized {
             win.event_tx.send(WinEvent::Resize {
                 width: content_area.width,
                 height: content_area.height,
             });
             win.last_content = content_area;
+        }
+        let theme_generation = theme::generation();
+        if resized || win.theme_generation != theme_generation {
+            win.theme_generation = theme_generation;
+            win.lay_out();
         }
 
         let layout = win.layout();
@@ -671,6 +763,10 @@ impl FloatManager {
             };
 
         win.refresh_layout(scroll_area.height);
+        // The rows above the cursor were counted anew, so it moved on its own.
+        if resized && win.config.cursor_line && win.row_map.is_some() {
+            win.bring_cursor_into_view();
+        }
         let top = layout.reserved_top;
         let scrollable = layout.scrollable;
 
@@ -678,12 +774,13 @@ impl FloatManager {
         let end = (top + win.scroll_offset + vh).min(top + scrollable);
         let visible = &win.cached_lines[top + win.scroll_offset..end];
 
+        let cursor_rows = win.cursor_rows();
         let lines: Vec<Line<'_>> = visible
             .iter()
             .enumerate()
             .map(|(i, sline)| {
                 let mut line = snapshot_to_line(sline);
-                if win.config.cursor_line && top + win.scroll_offset + i == win.cursor {
+                if win.config.cursor_line && cursor_rows.contains(&(top + win.scroll_offset + i)) {
                     line = line.style(t.item_selected);
                 }
                 line
@@ -1032,9 +1129,11 @@ mod tests {
     use super::*;
     use crate::repaint::expect::{OWED, QUIET};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use maki_agent::SnapshotSpan;
+    use maki_agent::{LineLayout, SnapshotSpan, SpanColor};
     use maki_lua::{Dimension, FloatConfigPatch};
     use std::iter;
+    use std::thread::yield_now;
+    use std::time::{Duration, Instant};
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::mpsc::UnboundedSender;
@@ -1078,6 +1177,7 @@ mod tests {
                 text: text.to_string(),
                 style: SpanStyle::Default,
             }],
+            layout: None,
         }
     }
 
@@ -1116,6 +1216,7 @@ mod tests {
                 text: placeholder.to_string(),
                 style: SpanStyle::Named(span_style.into()),
             }],
+            layout: None,
         };
         let baked = snapshot_to_line(&line);
         assert_ne!(baked.spans[0].content, placeholder);
@@ -2687,6 +2788,9 @@ mod tests {
             config: make_config(),
             scroll_offset: 0,
             cached_lines,
+            row_map: None,
+            documents: Documents::default(),
+            theme_generation: theme::generation(),
             viewport_h: 1,
             last_content: Rect::default(),
             cursor: 0,
@@ -2701,10 +2805,10 @@ mod tests {
 
     fn assert_invariants(win: &FloatWindow) {
         if !win.cached_lines.is_empty() {
+            let row = win.cursor_rows().start;
             assert!(
-                win.cursor < win.cached_lines.len(),
-                "cursor {} out of bounds for {} lines",
-                win.cursor,
+                row < win.cached_lines.len(),
+                "cursor row {row} out of bounds for {} rows",
                 win.cached_lines.len(),
             );
         }
@@ -2719,10 +2823,10 @@ mod tests {
     fn assert_cursor_visible(win: &FloatWindow) {
         let lo = win.layout().reserved_top + win.scroll_offset;
         let hi = lo + win.viewport_h as usize;
+        let row = win.cursor_rows().start;
         assert!(
-            win.cursor >= lo && win.cursor < hi,
-            "{CURSOR_VISIBLE}: cursor {} not in [{lo}, {hi})",
-            win.cursor,
+            row >= lo && row < hi,
+            "{CURSOR_VISIBLE}: cursor row {row} not in [{lo}, {hi})",
         );
     }
 
@@ -3075,6 +3179,147 @@ mod tests {
     }
 
     const EXPECT_NO_ROOM: &str = "a hidden window must ask for no room";
+    const PROSE: &str = "one two three four five six seven eight nine ten";
+
+    /// A body made for the chat can show in a window too, which has a width of
+    /// its own. A narrower one draws more lines, a wider one fewer.
+    #[test]
+    fn a_markdown_buffer_follows_the_width_of_its_window() {
+        let mut mgr = FloatManager::new();
+        let line = SnapshotLine {
+            layout: Some(LineLayout::Markdown {
+                lines: 1,
+                max_width: None,
+            }),
+            ..make_line(PROSE)
+        };
+        open_lines_in_caret_window(
+            &mut mgr,
+            vec![line],
+            split_config(Split::Below, Dimension::Abs(5)),
+            true,
+        );
+
+        for (width, lines) in [(80, 1), (30, 2), (24, 3)] {
+            draw_one_frame(&mut mgr, Rect::new(0, 0, width, 40));
+            let win = &mut mgr.windows[0];
+            assert_eq!(win.cached_lines.len(), lines, "{width}");
+            assert_invariants(win);
+            win.set_cursor(lines - 1);
+        }
+        draw_one_frame(&mut mgr, Rect::new(0, 0, 80, 40));
+        assert_invariants(&mgr.windows[0]);
+    }
+
+    /// A question over its choices: a plugin counts the lines it set, whatever
+    /// the question takes on screen.
+    #[test_case(80, 2 ; "wide")]
+    #[test_case(24, 6 ; "narrow")]
+    fn a_cursor_and_the_reserved_lines_count_lines_of_the_buffer(width: u16, document: usize) {
+        const DOCUMENT_LINES: usize = 3;
+        let mut mgr = FloatManager::new();
+        let mut lines: Vec<_> = [PROSE, "", PROSE].map(make_line).to_vec();
+        lines[0].layout = Some(LineLayout::Markdown {
+            lines: DOCUMENT_LINES,
+            max_width: None,
+        });
+        // The blank line between the paragraphs is a row too.
+        let document = document + 1;
+        lines.extend(["red", "green", "blue", "help"].map(make_line));
+        let mut config = split_config(Split::Below, Dimension::Abs(20));
+        config.cursor_line = true;
+        config.reserved_top = DOCUMENT_LINES;
+        config.reserved_bottom = 1;
+        open_lines_in_caret_window(&mut mgr, lines, config, true);
+        draw_one_frame(&mut mgr, Rect::new(0, 0, width, 40));
+
+        let win = &mut mgr.windows[0];
+        assert_eq!(
+            (win.layout().reserved_top, win.layout().reserved_bot),
+            (document, 1)
+        );
+        for (line, row) in [
+            (0, document),
+            (DOCUMENT_LINES + 1, document + 1),
+            (99, document + 2),
+        ] {
+            win.set_cursor(line);
+            assert_eq!(win.cursor_rows(), row..row + 1);
+            assert_cursor_visible(win);
+        }
+
+        win.config.reserved_top = 0;
+        win.set_cursor(1);
+        assert_eq!(
+            win.cursor_rows(),
+            0..document,
+            "a line of the source stands for it all"
+        );
+    }
+
+    /// The host cannot say how far a line is from the top, so a cursor set before
+    /// the first frame has to be found once the rows are known.
+    #[test]
+    fn a_cursor_below_a_document_is_in_view_from_the_first_frame() {
+        let mut mgr = FloatManager::new();
+        let document = SnapshotLine {
+            layout: Some(LineLayout::Markdown {
+                lines: 1,
+                max_width: None,
+            }),
+            ..make_line(&[PROSE; 20].join(" "))
+        };
+        let mut config = split_config(Split::Below, Dimension::Abs(5));
+        config.cursor_line = true;
+        open_lines_in_caret_window(&mut mgr, vec![document, make_line("choice")], config, true);
+        mgr.windows[0].set_cursor(1);
+        draw_one_frame(&mut mgr, Rect::new(0, 0, 40, 40));
+        assert_cursor_visible(&mgr.windows[0]);
+    }
+
+    /// The rows were colored for the theme before, and nothing else about the
+    /// window changed.
+    #[test]
+    fn code_in_a_window_takes_the_colors_of_a_new_theme() {
+        const THEMES: [&str; 2] = ["dracula", "tokyonight"];
+        const COLORS_TIMEOUT: Duration = Duration::from_secs(10);
+        const NO_COLORS: &str = "the colors never came";
+        let is_colored = |span: &SnapshotSpan| {
+            let SpanStyle::Inline(style) = &span.style else {
+                return false;
+            };
+            matches!(style.fg, Some(SpanColor::Rgb(_)))
+        };
+        let mut lines = ["```rust", "fn main() {}", "```"].map(make_line).to_vec();
+        lines[0].layout = Some(LineLayout::Markdown {
+            lines: lines.len(),
+            max_width: None,
+        });
+        let buf = Arc::new(SharedBuf::new());
+        buf.set_lines(lines);
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
+        let config = split_config(Split::Below, Dimension::Abs(5));
+        mgr.open(buf, config, true, event_tx, cmd_rx);
+
+        for name in THEMES {
+            let before = Arc::clone(&mgr.windows[0].cached_lines);
+            theme::set(theme::load_by_name(name).unwrap());
+            let deadline = Instant::now() + COLORS_TIMEOUT;
+            loop {
+                draw_one_frame(&mut mgr, Rect::new(0, 0, 80, 40));
+                let drawn = &mgr.windows[0].cached_lines;
+                let mut spans = drawn.iter().flat_map(|line| &line.spans);
+                if *drawn != before && spans.any(is_colored) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{NO_COLORS}: {name}");
+                yield_now();
+                let _ = mgr.tick();
+            }
+        }
+    }
+
     const EXPECT_NO_PAINT: &str = "a hidden window must paint nothing";
     const EXPECT_NO_CLAIM: &str = "a hidden window must claim no keys";
     const HIDDEN_EXTENT: u16 = 6;
@@ -3266,6 +3511,7 @@ mod tests {
                     },
                 })
                 .collect(),
+            layout: None,
         }
     }
 
@@ -3404,6 +3650,7 @@ mod tests {
         });
         let line = SnapshotLine {
             spans: spans.to_vec(),
+            layout: None,
         };
         open_lines_in_caret_window(&mut mgr, vec![line], caret_window_config(0, 0), true);
 

@@ -10,14 +10,14 @@ use crate::theme::Theme;
 use crate::wrap;
 use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
-    AgentEvent, GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, TextOutput,
-    ToolInput, ToolOutput,
+    AgentEvent, GrepFileEntry, GrepMatchGroup, LineLayout, SnapshotLine, SnapshotSpan, SpanStyle,
+    TextOutput, ToolInput, ToolOutput,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
 use maki_protocol::{
-    SessionEvent, SessionTotals, SpanStyle as WireStyle, StyledLine, StyledSpan, ToolCall,
-    ToolCallId, ToolOutput as WireOutput, ToolStatus as WireStatus,
+    LineLayout as WireLayout, SessionEvent, SessionTotals, SpanStyle as WireStyle, StyledLine,
+    StyledSpan, ToolCall, ToolCallId, ToolOutput as WireOutput, ToolStatus as WireStatus,
 };
 use maki_providers::ImageMediaType;
 use maki_server::clock::now_ms;
@@ -118,6 +118,7 @@ fn snap_line(text: &str) -> SnapshotLine {
             text: text.into(),
             style: SpanStyle::Default,
         }],
+        layout: None,
     }
 }
 
@@ -203,6 +204,7 @@ fn stream_body(panel: &mut MessagesPanel, id: &str, head: u32, lines: &[&str]) {
                 text: (*text).into(),
                 style: WireStyle::Default,
             }],
+            layout: None,
         })
         .collect();
     panel.tool_body(id, &ToolBodyPatch::Replace { head, lines });
@@ -1785,6 +1787,56 @@ fn handle_click_on_watched_tool_sends_click_with_fallback(is_error: bool) {
     assert_eq!(probe.try_recv(), None);
 }
 
+/// The body carries no width, so each resize lays it out again, and a click on
+/// what it drew still names the line of the buf.
+#[test]
+fn a_markdown_body_follows_the_width_of_the_panel() {
+    const RULE_CHAR: char = '─';
+    const NOTE: &str = "(click to expand)";
+    const SOURCE: [&str; 5] = ["---", "", "one", "two", "three"];
+    let (eh, probe) = maki_lua::test_support::probed_event_handle();
+    let (tx, _rx) = unbounded_channel();
+    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
+    let mut lines = SOURCE.map(snap_line).to_vec();
+    lines[0].layout = Some(LineLayout::Markdown {
+        lines: SOURCE.len(),
+        max_width: None,
+    });
+    lines.push(SnapshotLine {
+        layout: Some(LineLayout::Fold {
+            lines: SOURCE.len(),
+            max_lines: 2,
+            open_lines: Some(2000),
+            tail: false,
+            dropped: 0,
+        }),
+        ..SnapshotLine::default()
+    });
+    show(&mut panel, &running_command("t1"));
+    panel.tool_snapshot("t1", BufferSnapshot::from_arc(Arc::new(lines)), None);
+    show(&mut panel, &finished("t1"));
+
+    for width in [80, 50, 100] {
+        let drawn = buffer_text(&render(&mut panel, width, VIEW_HEIGHT));
+        // A column for the scrollbar, two for the dot, two an indent may take.
+        let expected = usize::from(width) - 5;
+        assert_eq!(drawn.matches(RULE_CHAR).count(), expected, "{drawn}");
+        let note = drawn.lines().position(|line| line.contains(NOTE)).unwrap();
+        let area = Rect::new(0, 0, width, VIEW_HEIGHT);
+        panel.lua_clicks.clear();
+        assert_eq!(
+            panel.handle_click(u16::try_from(note).unwrap(), 5, area),
+            ClickOutcome::Handled
+        );
+        assert_eq!(
+            probe.try_recv(),
+            Some(("restore", vec![SOURCE.len() + 1])),
+            "the note is the last line of the buf"
+        );
+    }
+}
+
 #[test]
 fn a_finished_calls_buf_is_polled_but_not_animating() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
@@ -2012,6 +2064,7 @@ fn output_line(n: usize) -> StyledLine {
             text: format!("output line {n}"),
             style: WireStyle::Default,
         }],
+        layout: None,
     }
 }
 
@@ -2048,6 +2101,81 @@ fn a_thousand_patches_extend_one_body_and_rebuild_its_row_once() {
 
     rebuild(&mut panel);
     assert_eq!(panel.rebuilds, rebuilds + 1, "{QUIET}");
+}
+
+fn markdown_body(source: &str) -> Vec<StyledLine> {
+    let mut lines: Vec<_> = source
+        .lines()
+        .map(|text| StyledLine {
+            spans: vec![StyledSpan {
+                text: text.into(),
+                style: WireStyle::Default,
+            }],
+            layout: None,
+        })
+        .collect();
+    lines[0].layout = Some(WireLayout::Markdown {
+        lines: u32::try_from(lines.len()).unwrap(),
+        max_width: None,
+    });
+    lines
+}
+
+/// Every line a child of a `batch` prints sends the whole body again, with the
+/// output of all the children that finished.
+#[test]
+fn a_body_redrawn_for_one_line_lays_out_no_document_again() {
+    const DOCUMENTS: usize = 24;
+    const REDRAWS: usize = 20;
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    for n in 0..REDRAWS {
+        let mut lines: Vec<_> = (0..DOCUMENTS)
+            .flat_map(|child| markdown_body(&format!("# Child {child}\n\n- done")))
+            .collect();
+        lines.push(output_line(n));
+        panel.tool_body("t1", &ToolBodyPatch::Replace { head: 0, lines });
+        rebuild(&mut panel);
+        let last = output_line(n).spans.remove(0).text;
+        assert!(seg_text(&panel, "t1").contains(&last));
+    }
+    let segment = panel.cache.find_by_tool_id("t1").unwrap();
+    let documents = &panel.cache.segments()[segment].documents;
+    assert_eq!(documents.drafted(), DOCUMENTS);
+}
+
+/// The row is there before its colors, which come from the highlight thread.
+#[test]
+fn the_code_of_a_body_is_colored_later_in_place() {
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    let lines = markdown_body(&format!("```rust\n{HIGHLIGHTED_CODE}\n```"));
+    panel.tool_body("t1", &ToolBodyPatch::Replace { head: 0, lines });
+    rebuild(&mut panel);
+    let drawn = |panel: &MessagesPanel| {
+        let segment = panel.cache.find_by_tool_id("t1").unwrap();
+        panel.cache.segments()[segment].lines().to_vec()
+    };
+    let (plain, text) = (drawn(&panel), seg_text(&panel, "t1"));
+    assert!(text.contains(HIGHLIGHTED_CODE));
+
+    let deadline = Instant::now() + HIGHLIGHT_DEADLINE;
+    while panel.tick() == Dirty::NO {
+        assert!(Instant::now() < deadline, "the colors never came");
+        std::thread::yield_now();
+    }
+    assert_eq!(seg_text(&panel, "t1"), text);
+    assert_ne!(drawn(&panel), plain);
+}
+
+/// Search reads what the row shows, so the marks of the source are no part of a
+/// phrase.
+#[test]
+fn a_search_reads_a_markdown_body_as_it_is_drawn() {
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    let lines = markdown_body("some **bold** words");
+    panel.tool_body("t1", &ToolBodyPatch::Replace { head: 0, lines });
+    rebuild(&mut panel);
+    let texts = panel.segment_search_texts();
+    assert!(texts.iter().any(|text| text.contains("some bold words")));
 }
 
 /// A task tab starts as a copy of the row its call left.

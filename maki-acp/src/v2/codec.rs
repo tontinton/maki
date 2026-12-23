@@ -1812,6 +1812,7 @@ mod tests {
                 text: text.into(),
                 style: SpanStyle::Named { name: STYLE.into() },
             }],
+            layout: None,
         }
     }
 

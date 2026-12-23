@@ -46,8 +46,8 @@ pub use session::{
 };
 pub use ui::{
     FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint, KeyHint,
-    Keymap, Segment, SpanColor, SpanStyle, StyledLine, StyledSpan, TitlePos, UiCallId, UiEvent,
-    UiRequest, UiSupport, Viewport,
+    Keymap, LineLayout, Segment, SpanColor, SpanStyle, StyledLine, StyledSpan, TitlePos, UiCallId,
+    UiEvent, UiRequest, UiSupport, Viewport,
 };
 pub use view::{
     CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, RunEnd, RunRecord, SessionView,
@@ -296,6 +296,17 @@ mod tests {
     fn styled_line() -> StyledLine {
         StyledLine {
             spans: vec![styled_span()],
+            layout: None,
+        }
+    }
+
+    fn markdown_line() -> StyledLine {
+        StyledLine {
+            layout: Some(LineLayout::Markdown {
+                lines: 1,
+                max_width: Some(80),
+            }),
+            ..styled_line()
         }
     }
 
@@ -869,6 +880,10 @@ mod tests {
                 FloatSplit::Panel,
             ],
             TitlePos as "title_pos" => [TitlePos::Left, TitlePos::Center, TitlePos::Right],
+            LineLayout as "line_layout" => [
+                LineLayout::Markdown { lines: 3, max_width: Some(80) },
+                LineLayout::Fold { lines: 3, max_lines: 2, open_lines: Some(9), tail: true, dropped: 4 },
+            ],
             SpanStyle as "span_style" => [
                 SpanStyle::Default,
                 SpanStyle::Named { name: STYLE.into() },
@@ -1225,7 +1240,7 @@ mod tests {
             FloatOptions => [float_options(), FloatOptions { row: None, col: None, ..float_options() }],
             FloatPatch => [float_patch(), FloatPatch::default()],
             KeyHint => [key_hint()],
-            StyledLine => [styled_line()],
+            StyledLine => [styled_line(), markdown_line()],
             StyledSpan => [styled_span()],
             Hint => [hint(), Hint { session: None, ..hint() }],
             Segment => [segment(), Segment { session: None, ..segment() }],
@@ -1274,6 +1289,7 @@ mod tests {
     #[test_case(|| reads_without(&tool_output(), &["instructions", "images"]) ; "tool_output")]
     #[test_case(|| reads_without(&subagent(), &["plugin"]) ; "subagent")]
     #[test_case(|| reads_without(&subagent_end(), &["ended_at"]) ; "subagent_end")]
+    #[test_case(|| reads_without(&markdown_line(), &["layout"]) ; "styled_line")]
     fn an_older_host_leaves_added_fields_out(check: fn()) {
         check();
     }
@@ -1291,6 +1307,7 @@ mod tests {
 
     #[test_case(|| reads_past_a_newer_field(&tool_output(), "") ; "tool_output")]
     #[test_case(|| reads_past_a_newer_field(&subagent_end(), "") ; "subagent_end")]
+    #[test_case(|| reads_past_a_newer_field(&styled_line(), "") ; "styled_line")]
     #[test_case(|| reads_past_a_newer_field(&committed_image(), IMAGE_BLOCK) ; "image_block")]
     fn an_older_client_ignores_added_fields(check: fn()) {
         check();

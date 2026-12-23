@@ -1228,8 +1228,8 @@ impl BufferSnapshot {
             .unwrap_or_default()
     }
 
-    /// Search matches against this, so it must mirror exactly what the UI
-    /// renders.
+    /// The lines as they were set. What the UI lays out itself reads as its
+    /// source, a folded part included.
     pub fn text(&self) -> String {
         let mut out = String::new();
         for (i, line) in self.lines.iter().enumerate() {
@@ -1244,20 +1244,46 @@ impl BufferSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SnapshotLine {
     pub spans: Vec<SnapshotSpan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LineLayout>,
 }
 
 impl SnapshotLine {
     pub fn plain(text: String) -> Self {
+        Self::from(vec![SnapshotSpan {
+            text,
+            style: SpanStyle::Default,
+        }])
+    }
+}
+
+impl From<Vec<SnapshotSpan>> for SnapshotLine {
+    fn from(spans: Vec<SnapshotSpan>) -> Self {
         Self {
-            spans: vec![SnapshotSpan {
-                text,
-                style: SpanStyle::Default,
-            }],
+            spans,
+            layout: None,
         }
     }
+}
+
+/// What whoever draws the lines lays out for its own width, as
+/// `maki_protocol::LineLayout` says it to a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum LineLayout {
+    Markdown {
+        lines: usize,
+        max_width: Option<u16>,
+    },
+    Fold {
+        lines: usize,
+        max_lines: usize,
+        open_lines: Option<usize>,
+        tail: bool,
+        dropped: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1310,6 +1336,9 @@ pub struct InlineStyle {
 
 #[derive(Debug, Serialize)]
 pub struct TurnCompleteEvent {
+    /// The reply as plugins hear it, ahead of its tool calls.
+    /// `HistoryAppended` cannot stand in: history never gets the reply of a
+    /// compaction or one without text, and keeps a cut one with a note.
     pub message: Message,
     pub usage: TokenUsage,
     pub model: String,
@@ -1819,10 +1848,10 @@ mod tests {
         buf.set_on_change(move || {
             f.fetch_add(1, Ordering::SeqCst);
         });
-        buf.append(SnapshotLine { spans: vec![] });
+        buf.append(SnapshotLine::default());
         assert_eq!(fired.load(Ordering::SeqCst), 1);
         buf.clear_on_change();
-        buf.append(SnapshotLine { spans: vec![] });
+        buf.append(SnapshotLine::default());
         assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 
@@ -1850,8 +1879,9 @@ mod tests {
                         style: SpanStyle::Default,
                     },
                 ],
+                layout: None,
             },
-            SnapshotLine { spans: vec![] },
+            SnapshotLine::default(),
             SnapshotLine::plain("out".into()),
         ]));
         assert_eq!(snap.text(), "1 print('hi')\n\nout");
@@ -2119,6 +2149,7 @@ mod tests {
                 text: text.into(),
                 style: SpanStyle::Default,
             }],
+            layout: None,
         }
     }
 
@@ -2185,6 +2216,7 @@ mod tests {
                     style: SpanStyle::Named("bold".into()),
                 },
             ],
+            layout: None,
         }]));
         assert_eq!(multi.first_line_text(), "hello world");
     }

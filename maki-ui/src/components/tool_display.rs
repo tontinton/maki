@@ -21,8 +21,10 @@ use crate::markdown::{should_truncate, text_to_lines, truncate_output, truncatio
 use maki_agent::tools::is_timeout_annotation;
 use maki_agent::types::ANNOTATION_SEP;
 use maki_agent::{
-    BufferSnapshot, InstructionBlock, SnapshotSpan, SpanColor, SpanStyle, ToolInput, ToolOutput,
+    BufferSnapshot, InstructionBlock, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, ToolInput,
+    ToolOutput,
 };
+use maki_lua::{Documents, search_text};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -141,6 +143,9 @@ pub struct ToolLines {
     /// Index of the first live-buffer snapshot line, recorded in the same
     /// pass that lays out `lines`, so click rows can never drift from them.
     pub snapshot_base: Option<usize>,
+    /// The buffer line behind each line from `snapshot_base` on, empty when
+    /// they are the buffer's own.
+    pub snapshot_sources: Vec<usize>,
     pub truncation: SectionFlags,
     pub elapsed: Option<ElapsedSpan>,
 }
@@ -460,6 +465,7 @@ struct ToolLineBuilder {
     lines: Vec<Line<'static>>,
     spinner_lines: Vec<(usize, usize)>,
     snapshot_base: Option<usize>,
+    snapshot_sources: Vec<usize>,
     content_range: (usize, usize),
     width: u16,
     truncation: SectionFlags,
@@ -481,6 +487,7 @@ impl ToolLineBuilder {
             lines: Vec::new(),
             spinner_lines: Vec::new(),
             snapshot_base: None,
+            snapshot_sources: Vec::new(),
             content_range: (0, 0),
             width,
             truncation: SectionFlags::default(),
@@ -607,12 +614,22 @@ impl ToolLineBuilder {
         }
     }
 
-    fn push_snapshot(&mut self, snapshot: &BufferSnapshot, started_at: Instant) {
+    fn push_snapshot(
+        &mut self,
+        snapshot: &BufferSnapshot,
+        started_at: Instant,
+        documents: &mut Documents,
+    ) {
         let base = self.lines.len();
         self.snapshot_base = Some(base);
-        let total = snapshot.lines.len();
         let frame = spinner_str(started_at.elapsed().as_millis());
-        let (lines, spinners) = snapshot_to_lines_range(snapshot, 0..total, frame, self.indicator);
+        let (lines, spinners) = match documents.lay_out(&snapshot.lines, self.width) {
+            Some(drawn) => {
+                self.snapshot_sources = drawn.sources;
+                bake_lines(drawn.lines.iter().map(Cow::as_ref), frame, self.indicator)
+            }
+            None => bake_lines(snapshot.lines.iter(), frame, self.indicator),
+        };
         self.lines.extend(lines);
         self.spinner_lines
             .extend(spinners.into_iter().map(|(line, span)| (base + line, span)));
@@ -639,6 +656,7 @@ impl ToolLineBuilder {
             gutter,
             gutter_spins: matches!(self.indicator, Indicator::InProgress),
             snapshot_base: self.snapshot_base,
+            snapshot_sources: self.snapshot_sources,
             truncation: self.truncation,
             elapsed: self.elapsed,
         }
@@ -707,15 +725,13 @@ fn finished_style(indicator: Indicator) -> Style {
     }
 }
 
-fn snapshot_to_lines_range(
-    snapshot: &BufferSnapshot,
-    range: std::ops::Range<usize>,
+fn bake_lines<'a>(
+    lines: impl Iterator<Item = &'a SnapshotLine>,
     spinner_frame: &'static str,
     indicator: Indicator,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let mut spinners = Vec::new();
-    let lines = snapshot.lines[range]
-        .iter()
+    let lines = lines
         .enumerate()
         .map(|(i, sline)| {
             let mut spans = Vec::new();
@@ -778,6 +794,7 @@ pub fn build_tool_lines(
     status: ToolStatus,
     rctx: &RenderCtx,
     expanded: SectionFlags,
+    documents: &mut Documents,
 ) -> ToolLines {
     let tool_name = msg.role.tool_name().unwrap_or(UNNAMED_TOOL);
     let (header, body) = match msg.text.split_once('\n') {
@@ -805,7 +822,7 @@ pub fn build_tool_lines(
             .as_ref()
             .and_then(BufferSnapshot::head_only)
         {
-            b.push_snapshot(&head, rctx.started_at);
+            b.push_snapshot(&head, rctx.started_at, documents);
         }
         return b.finish(rctx.started_at, None, None);
     }
@@ -826,7 +843,7 @@ pub fn build_tool_lines(
         },
     );
     let show_output = if let Some(ref snapshot) = msg.render_snapshot {
-        b.push_snapshot(snapshot, rctx.started_at);
+        b.push_snapshot(snapshot, rctx.started_at, documents);
         // A denial can land while the snapshot still shows only the
         // pre-permission script preview, so the error goes below it.
         // But a collapsed snapshot keeps just a window of the output,
@@ -882,7 +899,7 @@ pub fn search_text_for(msg: &DisplayMessage) -> String {
             .as_ref()
             .and_then(BufferSnapshot::head_only)
         {
-            push_section(&mut out, &head.text());
+            push_section(&mut out, &search_text(&head.lines));
         }
         return out;
     }
@@ -898,7 +915,7 @@ pub fn search_text_for(msg: &DisplayMessage) -> String {
         push_section(&mut out, &text);
     }
     if let Some(snapshot) = &msg.render_snapshot {
-        push_section(&mut out, &snapshot.text());
+        push_section(&mut out, &search_text(&snapshot.lines));
     }
     if let Some(text) = output
         .and_then(plain_output_text)
@@ -1023,8 +1040,17 @@ mod tests {
     use crate::markdown::TRUNCATION_PREFIX;
     use maki_agent::tools::{BASH_TOOL_NAME, READ_TOOL_NAME, TASK_TOOL_NAME};
     use maki_agent::types::{DefaultColor, InlineStyle};
-    use maki_agent::{SnapshotLine, SnapshotSpan, TextOutput, ToolInput, ToolOutput};
+    use maki_agent::{TextOutput, ToolInput, ToolOutput};
     use test_case::test_case;
+
+    fn build_tool_lines(
+        msg: &DisplayMessage,
+        status: ToolStatus,
+        rctx: &RenderCtx,
+        expanded: SectionFlags,
+    ) -> ToolLines {
+        super::build_tool_lines(msg, status, rctx, expanded, &mut Documents::default())
+    }
 
     fn test_rctx(width: u16) -> RenderCtx<'static> {
         RenderCtx {
@@ -1461,10 +1487,7 @@ mod tests {
 
     fn make_snapshot(lines: Vec<Vec<SnapshotSpan>>) -> BufferSnapshot {
         BufferSnapshot::from_arc(Arc::new(
-            lines
-                .into_iter()
-                .map(|spans| SnapshotLine { spans })
-                .collect(),
+            lines.into_iter().map(SnapshotLine::from).collect(),
         ))
     }
 
@@ -2152,7 +2175,7 @@ mod tests {
                 style: SpanStyle::Default,
             },
         ]]);
-        let (lines, _) = snapshot_to_lines_range(&snapshot, 0..1, "⠋ ", Indicator::InProgress);
+        let (lines, _) = bake_lines(snapshot.lines.iter(), "⠋ ", Indicator::InProgress);
         let texts: Vec<&str> = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(texts, vec!["aaa", "bbb", "ccc"]);
     }
@@ -2175,8 +2198,7 @@ mod tests {
                 },
             ],
         ]);
-        let (lines, spinners) =
-            snapshot_to_lines_range(&snapshot, 0..2, "⠹ ", Indicator::InProgress);
+        let (lines, spinners) = bake_lines(snapshot.lines.iter(), "⠹ ", Indicator::InProgress);
         assert_eq!(spinners, vec![(1, 1)]);
         assert_eq!(lines[1].spans[1].content.as_ref(), "⠹ ");
     }

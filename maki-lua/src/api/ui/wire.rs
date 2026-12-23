@@ -3,13 +3,13 @@
 
 use maki_agent::command::COMMAND_PREFIX;
 use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
-use maki_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
+use maki_agent::{LineLayout, SnapshotLine, SnapshotSpan, SpanStyle};
 use maki_protocol::{
     BufId, CommandInfo, FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit,
     Hint, KeyHint, Keymap, Segment, SessionId, StyledLine, StyledSpan, SubscriptionId,
     TitlePos as WireTitlePos, UiRequest,
 };
-use maki_protocol::{SpanColor as WireColor, SpanStyle as WireStyle};
+use maki_protocol::{LineLayout as WireLayout, SpanColor as WireColor, SpanStyle as WireStyle};
 use maki_storage::id::MakiId;
 
 use crate::api::keymap::KeymapSnapshot;
@@ -162,7 +162,7 @@ pub(crate) fn wire_count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-pub(crate) fn styled_line(line: &SnapshotLine) -> StyledLine {
+pub fn styled_line(line: &SnapshotLine) -> StyledLine {
     StyledLine {
         spans: line
             .spans
@@ -172,6 +172,29 @@ pub(crate) fn styled_line(line: &SnapshotLine) -> StyledLine {
                 style: wire_style(&span.style),
             })
             .collect(),
+        layout: line.layout.as_ref().map(wire_layout),
+    }
+}
+
+fn wire_layout(layout: &LineLayout) -> WireLayout {
+    match *layout {
+        LineLayout::Markdown { lines, max_width } => WireLayout::Markdown {
+            lines: wire_count(lines),
+            max_width: max_width.map(u32::from),
+        },
+        LineLayout::Fold {
+            lines,
+            max_lines,
+            open_lines,
+            tail,
+            dropped,
+        } => WireLayout::Fold {
+            lines: wire_count(lines),
+            max_lines: wire_count(max_lines),
+            open_lines: open_lines.map(wire_count),
+            tail,
+            dropped: wire_count(dropped),
+        },
     }
 }
 
@@ -200,8 +223,8 @@ fn wire_color(color: SpanColor) -> WireColor {
     }
 }
 
-/// A style this build cannot name draws as plain text, so the words still
-/// show.
+/// A style or layout this build cannot name draws as plain text, so the words
+/// still show.
 pub fn snapshot_line(line: StyledLine) -> SnapshotLine {
     SnapshotLine {
         spans: line
@@ -212,7 +235,31 @@ pub fn snapshot_line(line: StyledLine) -> SnapshotLine {
                 style: local_style(span.style),
             })
             .collect(),
+        layout: line.layout.and_then(local_layout),
     }
+}
+
+fn local_layout(layout: WireLayout) -> Option<LineLayout> {
+    Some(match layout {
+        WireLayout::Markdown { lines, max_width } => LineLayout::Markdown {
+            lines: lines as usize,
+            max_width: max_width.map(|cols| u16::try_from(cols).unwrap_or(u16::MAX)),
+        },
+        WireLayout::Fold {
+            lines,
+            max_lines,
+            open_lines,
+            tail,
+            dropped,
+        } => LineLayout::Fold {
+            lines: lines as usize,
+            max_lines: max_lines as usize,
+            open_lines: open_lines.map(|lines| lines as usize),
+            tail,
+            dropped: dropped as usize,
+        },
+        WireLayout::Unknown(_) => return None,
+    })
 }
 
 fn local_style(style: WireStyle) -> SpanStyle {
@@ -539,8 +586,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn styled_lines_survive_the_wire() {
+    #[test_case(None ; "as_it_is")]
+    #[test_case(Some(LineLayout::Markdown { lines: 3, max_width: Some(80) }) ; "markdown")]
+    #[test_case(Some(LineLayout::Fold { lines: 3, max_lines: 2, open_lines: Some(9), tail: true, dropped: 4 }) ; "fold")]
+    fn styled_lines_survive_the_wire(layout: Option<LineLayout>) {
         let line = SnapshotLine {
             spans: vec![
                 SnapshotSpan {
@@ -557,6 +606,7 @@ mod tests {
                     }),
                 },
             ],
+            layout,
         };
         assert_eq!(snapshot_line(styled_line(&line)), line);
     }
@@ -568,6 +618,7 @@ mod tests {
                 text: "x".into(),
                 style: WireStyle::Unknown(json!({ "type": "_sh.maki/sparkle" })),
             }],
+            layout: Some(WireLayout::Unknown(json!({ "type": "_sh.maki/ruby" }))),
         };
         assert_eq!(snapshot_line(line), SnapshotLine::plain("x".into()));
     }

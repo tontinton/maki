@@ -198,7 +198,7 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
 ///   - height (integer|string): new height; integer or "N%".
 ///   - zindex (integer): stacking order.
 ///   - cursor_line (boolean): highlight the focused row.
-///   - reserved_top (integer): rows reserved at the top of the content area.
+///   - reserved_top (integer): how many of the first lines of the buffer stay in place while the rest scrolls.
 ///   - split (string): edge docking, "above", "below", "left", "right", "panel", or "".
 ///   - order (integer): paint order among split windows.
 ///   - needs_input (boolean): whether the window means the session needs user input.
@@ -255,7 +255,10 @@ fn set_config(_lua: &Lua, this: &WinHandle, opts: Table) -> LuaResult<()> {
 /// Moves the highlighted cursor line to {row} (1-indexed). Only has a
 /// visible effect when the window was opened with `cursor_line = true`.
 ///
-/// @param row integer Target row, 1-indexed.
+/// {row} is a line of the buffer, like `ev.row` of a click and `buf:len()`. If
+/// it takes several rows on screen, all of them are highlighted.
+///
+/// @param row integer Target line of the buffer, 1-indexed.
 /// @return
 /// @example
 /// win:set_cursor(3) -- highlight the third line

@@ -356,7 +356,7 @@ impl Highlighter {
                 .into_iter()
                 .map(|(style, text)| StyledSegment::from_syntect(style, normalize_text(text)))
                 .collect(),
-            Err(_) => vec![StyledSegment::fallback(normalize_text(text))],
+            Err(_) => vec![StyledSegment::plain(text)],
         }
     }
 
@@ -389,9 +389,10 @@ impl StyledSegment {
         }
     }
 
-    fn fallback(text: String) -> Self {
+    /// {text} as highlighting would leave it, without the colors.
+    pub fn plain(text: &str) -> Self {
         Self {
-            text,
+            text: normalize_text(text),
             fg: SegmentColor::Default,
             bold: false,
             italic: false,
@@ -441,11 +442,7 @@ pub fn highlight_code(lang: &str, code: &str, prefix: &str) -> Vec<Vec<StyledSeg
 /// it is incremental, and would miss this cache on every token.
 pub fn highlight_block(lang: &str, code: &str) -> BlockSegments {
     let key = BlockKey::new(lang, code);
-    if let Some(hit) = BLOCK_CACHE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-    {
+    if let Some(hit) = cached_block(key) {
         return hit;
     }
     let segments: BlockSegments = Arc::new(highlight_code(lang, code, ""));
@@ -454,6 +451,19 @@ pub fn highlight_block(lang: &str, code: &str) -> BlockSegments {
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, Arc::clone(&segments), BLOCK_CACHE_MAX_BYTES);
     segments
+}
+
+/// What [`highlight_block`] would return without any work, for a thread that
+/// must not wait for it.
+pub fn highlighted_block(lang: &str, code: &str) -> Option<BlockSegments> {
+    cached_block(BlockKey::new(lang, code))
+}
+
+fn cached_block(key: BlockKey) -> Option<BlockSegments> {
+    BLOCK_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
 }
 
 pub fn highlight_lines_independent(lang: &str, code: &str) -> Vec<Vec<StyledSegment>> {
@@ -965,7 +975,7 @@ mod tests {
     }
 
     fn block_of(lines: usize) -> BlockSegments {
-        Arc::new(vec![vec![StyledSegment::fallback("x".into())]; lines])
+        Arc::new(vec![vec![StyledSegment::plain("x")]; lines])
     }
 
     fn one_line() -> BlockSegments {

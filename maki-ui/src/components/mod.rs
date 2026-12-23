@@ -690,6 +690,7 @@ mod tests {
                 text: "baked".into(),
                 style: SpanStyle::Default,
             }],
+            layout: None,
         }]))
     }
 

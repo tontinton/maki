@@ -16,18 +16,17 @@ use maki_agent::types::{TodoItem, TodoPriority, TodoStatus, append_annotation};
 use maki_agent::{
     AgentEvent, BufWatch, BufferSnapshot, DoneReason as AgentDoneReason, EndReason as ControlEnd,
     GrepFileEntry, GrepLine as AgentGrepLine, InstructionBlock, PartStatus, RunOrigin, RunTotals,
-    SessionControl, SharedBuf, SnapshotLine, SpanColor as AgentSpanColor,
-    SpanStyle as AgentSpanStyle, SteerKind as AgentSteerKind, SubagentInfo, TaskEnd, ToolDoneEvent,
-    ToolOutput as AgentToolOutput, ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent,
-    UiWaker,
+    SessionControl, SharedBuf, SnapshotLine, SteerKind as AgentSteerKind, SubagentInfo, TaskEnd,
+    ToolDoneEvent, ToolOutput as AgentToolOutput, ToolPart as AgentToolPart, ToolStartEvent,
+    TurnCompleteEvent, UiWaker,
 };
+use maki_lua::styled_line;
 use maki_protocol::{
     ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, FailureKind,
     GrepFile, GrepLine, Image, InstructionFile, MessageId, Origin, PlanEntry, PlanPriority,
     PlanStatus, QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId, SessionTotals,
-    SpanColor, SpanStyle, SteerKind, StyledLine, StyledSpan, Subagent, SubagentEnd,
-    SubagentOptions, SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId, ToolContent, ToolOutput,
-    ToolPart, ToolStatus,
+    SteerKind, StyledLine, Subagent, SubagentEnd, SubagentOptions, SubagentStatus, ToolBodyPatch,
+    ToolCall, ToolCallId, ToolContent, ToolOutput, ToolPart, ToolStatus,
 };
 use maki_providers::{Message, RequestOptions, Role};
 
@@ -1368,44 +1367,6 @@ fn header_line(header: &BufferSnapshot) -> Option<StyledLine> {
     header.lines.first().map(styled_line)
 }
 
-fn styled_line(line: &SnapshotLine) -> StyledLine {
-    StyledLine {
-        spans: line
-            .spans
-            .iter()
-            .map(|span| StyledSpan {
-                text: span.text.clone(),
-                style: span_style(&span.style),
-            })
-            .collect(),
-    }
-}
-
-fn span_style(style: &AgentSpanStyle) -> SpanStyle {
-    match style {
-        AgentSpanStyle::Default => SpanStyle::Default,
-        AgentSpanStyle::Named(name) => SpanStyle::Named { name: name.clone() },
-        AgentSpanStyle::Inline(inline) => SpanStyle::Inline {
-            fg: inline.fg.map(span_color),
-            bg: inline.bg.map(span_color),
-            bold: inline.bold,
-            italic: inline.italic,
-            underline: inline.underline,
-            dim: inline.dim,
-            strikethrough: inline.strikethrough,
-            reversed: inline.reversed,
-        },
-    }
-}
-
-fn span_color(color: AgentSpanColor) -> SpanColor {
-    match color {
-        AgentSpanColor::Rgb((r, g, b)) => SpanColor::Rgb { r, g, b },
-        AgentSpanColor::Ansi(index) => SpanColor::Ansi { index },
-        AgentSpanColor::Default(_) => SpanColor::Terminal,
-    }
-}
-
 fn is_open(call: &ToolCall) -> bool {
     matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
 }
@@ -1654,7 +1615,7 @@ mod tests {
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
-    use maki_protocol::{Seq, Sequenced, SessionView, StopReason};
+    use maki_protocol::{Seq, Sequenced, SessionView, SpanStyle, StopReason, StyledSpan};
     use maki_providers::{ContentBlock, StopReason as ProviderStopReason, TokenUsage};
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -2299,6 +2260,7 @@ mod tests {
                     text: (*text).into(),
                     style: SpanStyle::Default,
                 }],
+                layout: None,
             })
             .collect()
     }

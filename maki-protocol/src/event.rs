@@ -563,7 +563,8 @@ pub enum ToolStatus {
 
 /// A change to a call's rendered body, the ops of the agent's live tool
 /// buffer. Lines name theme styles, never resolved colors, and carry no
-/// width: each client wraps them for its own screen.
+/// width: each client wraps them for its own screen, and lays out what
+/// [`StyledLine::layout`] asks for (decision 34).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]

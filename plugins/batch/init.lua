@@ -18,6 +18,8 @@ local SEPARATOR = "──────────────────"
 local BODY_INDENT = "  "
 local ANNOTATION_SEP = " · "
 local MARKDOWN_FORMAT = "markdown"
+-- A frame of the spinner beside a running child.
+local REDRAW_MS = 80
 -- Same floor as the host's plain text path. Errors and tools without a view
 -- end up in this fallback with no line count in their header, so a limit of
 -- 0 still shows their first line.
@@ -241,7 +243,7 @@ end
 --- Rendering (pure) ---------------------------------------------------------
 
 local function indented(line)
-  local out = { { BODY_INDENT } }
+  local out = { { BODY_INDENT }, layout = line.layout }
   for _, s in ipairs(line) do
     out[#out + 1] = s
   end
@@ -436,21 +438,39 @@ function Batch.new(children, cctx)
 end
 
 function Batch:rerender()
+  if self.redraw then
+    self.redraw:stop()
+    self.redraw = nil
+  end
   local lines, ranges = render_children(self.children)
   self.ranges = ranges
   -- All head: a moved batch keeps drawing its children in its row.
   self.buf:set_lines(lines, { head = #lines })
 end
 
+-- A redraw hands over the bodies of all children, and a child can print
+-- thousands of lines a second. So while any of them runs, the changes of a
+-- frame share one redraw. Once none does, whoever takes the body takes it as it
+-- is, and a late redraw would miss it.
+function Batch:redraw_for_child()
+  if not self:any_running() then
+    self:rerender()
+  elseif not self.redraw then
+    self.redraw = maki.defer_fn(function()
+      self:rerender()
+    end, REDRAW_MS)
+  end
+end
+
 -- A child's buf keeps changing after we get it (async highlights land
--- later), so watch it and recompose the batch on every change.
+-- later), so watch it and recompose the batch for its changes.
 function Batch:watch(c, buf)
   c.buf = buf
   c.body_lines = nil
   buf:on("change", function()
     c.body_lines = nil
     if not self.muted then
-      self:rerender()
+      self:redraw_for_child()
     end
   end)
 end

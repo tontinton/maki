@@ -32,11 +32,12 @@ pub use api::session::SessionSnapshotFn;
 pub use api::tool::{INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, PERMISSION_SHAPE_ERR};
 pub use api::ui::calls::CallReply;
 pub use api::ui::float::{OpenedFloat, WinEventTx};
+pub use api::ui::layout::{Documents, search_text};
 pub use api::ui::marks::{
     Decoration, InputRule, InputRulesReader, Mark, PatternRule, Reveal, VirtTextPos,
 };
 pub use api::ui::syntax::{SyntaxDoc, SyntaxEdit, SyntaxIndex, SyntaxInput, SyntaxRule};
-pub use api::ui::wire::{Routed, UiTarget, snapshot_line};
+pub use api::ui::wire::{Routed, UiTarget, snapshot_line, styled_line};
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, Edge, FloatConfig,
     FloatConfigPatch, HintEntry, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,

@@ -18,11 +18,12 @@ use maki_agent::tools::test_support::{stub_ctx, stub_ctx_with};
 use maki_agent::tools::{ToolContext, ToolExecResult, ToolRegistry};
 use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, BufferSnapshot, Envelope, EventSender, PartStatus,
-    SessionMailbox, SharedBuf, SpanStyle, TaskLabel, ToolDoneEvent, ToolOutput, result_notice,
+    SessionMailbox, SharedBuf, SnapshotLine, SpanStyle, TaskLabel, ToolDoneEvent, ToolOutput,
+    result_notice,
 };
 use maki_config::ToolOutputLines;
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
-use maki_lua::{KILL_GRACE, MoveOutcome, PluginHost, PluginPermissions, UiAction};
+use maki_lua::{Documents, KILL_GRACE, MoveOutcome, PluginHost, PluginPermissions, UiAction};
 use maki_providers::{TaskAnswer, TaskSettled};
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -40,6 +41,7 @@ const CANCELLED_ERROR: &str = "cancelled";
 const SUMMARY_ALL_OK_FMT: &str = "All {} tools executed successfully.";
 const SUMMARY_MIXED_FMT: &str = "Executed {}/{} successfully. {} failed.";
 
+const SCREEN_COLS: u16 = 80;
 const BATCH_TOOL: &str = "batch";
 const PROBE_TOOL: &str = "probe";
 const OK_TOOL: &str = "ok";
@@ -672,6 +674,16 @@ fn restore_snapshot_lines_opts(
     state: Option<Value>,
     clicks: Vec<usize>,
 ) -> Vec<Vec<(String, SpanStyle)>> {
+    snapshot_lines(&restore_snapshot(host, input, output, state, clicks))
+}
+
+fn restore_snapshot(
+    host: &PluginHost,
+    input: Value,
+    output: &str,
+    state: Option<Value>,
+    clicks: Vec<usize>,
+) -> BufferSnapshot {
     let handle = host.event_handle();
     let (tx, mut rx) = unbounded_channel();
     handle.request_restore(
@@ -693,11 +705,9 @@ fn restore_snapshot_lines_opts(
     );
     handle.wait_restore_complete_for_test();
     barrier(host);
-    snapshot_lines(
-        drain_snapshots(&mut rx, BATCH_ID)
-            .last()
-            .expect("no snapshot emitted"),
-    )
+    drain_snapshots(&mut rx, BATCH_ID)
+        .pop()
+        .expect("no snapshot emitted")
 }
 
 /// The empty LoadSource drains the async gate, so spawned follow-ups
@@ -718,17 +728,18 @@ fn drain_snapshots(rx: &mut UnboundedReceiver<Envelope>, tool_use_id: &str) -> V
         .collect()
 }
 
+/// The rows a client [`SCREEN_COLS`] wide draws.
 fn snapshot_lines(snapshot: &BufferSnapshot) -> Vec<Vec<(String, SpanStyle)>> {
-    snapshot
-        .lines
-        .iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| (s.text.clone(), s.style.clone()))
-                .collect()
-        })
-        .collect()
+    let spans = |line: &SnapshotLine| {
+        line.spans
+            .iter()
+            .map(|s| (s.text.clone(), s.style.clone()))
+            .collect()
+    };
+    match Documents::default().lay_out(&snapshot.lines, SCREEN_COLS) {
+        Some(drawn) => drawn.lines.iter().map(|line| spans(line)).collect(),
+        None => snapshot.lines.iter().map(spans).collect(),
+    }
 }
 
 fn lines_text(lines: &[Vec<(String, SpanStyle)>]) -> String {
@@ -809,6 +820,50 @@ fn rust_routed_child_renders_like_standalone(tool: &str, params: Value, header: 
     let rendered: String = lines[1][1..].iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(rendered, body);
     assert_eq!(lines.len(), 2);
+}
+
+/// The client folds each Markdown child on its own, and a click on the note of
+/// one opens that one alone.
+#[test]
+fn a_click_on_the_note_of_a_markdown_child_opens_that_child() {
+    const NOTE: &str = "(click to expand)";
+    let (_reg, host) = load_batch_host();
+    let output = |name: &str| {
+        (0..20)
+            .map(|n| format!("- {name}{n}\n"))
+            .collect::<String>()
+    };
+    let call = json!({ "tool": "tool_search", "parameters": { "query": "find prs" } });
+    let restore = |clicks| {
+        restore_snapshot(
+            &host,
+            json!({ "tool_calls": [call, call] }),
+            "irrelevant",
+            Some(json!({ "children": [
+                { "tool": "tool_search", "status": "success", "output": output("a") },
+                { "tool": "tool_search", "status": "success", "output": output("b") },
+            ] })),
+            clicks,
+        )
+    };
+    let notes = |snapshot: &BufferSnapshot| -> Vec<usize> {
+        let drawn = snapshot_lines(snapshot);
+        (0..drawn.len())
+            .filter(|&row| lines_text(&drawn[row..=row]).ends_with(NOTE))
+            .collect()
+    };
+
+    let folded = restore(Vec::new());
+    let [_, second] = notes(&folded)[..] else {
+        panic!("each child folds: {}", lines_text(&snapshot_lines(&folded)));
+    };
+    let drawn = Documents::default().lay_out(&folded.lines, SCREEN_COLS);
+    let source = drawn.unwrap().sources[second];
+
+    let opened = restore(vec![source + 1]);
+    let text = lines_text(&snapshot_lines(&opened));
+    assert_eq!(notes(&opened).len(), 1, "{text}");
+    assert!(text.contains("b19") && !text.contains("a19"), "{text}");
 }
 
 /// Errors render like standalone: red `●` indicator and the plain body,
@@ -1194,6 +1249,62 @@ fn async_highlight_tasks_never_shrink_and_reach_final_snapshot() {
     );
 }
 
+const PRINTER_TOOL: &str = "printer";
+
+/// Prints a thousand lines at once and returns how often the batch was drawn for
+/// them. The batch makes the first buf of the chunk.
+const PRINTER_SRC: &str = r#"
+local make_buf, batch_buf = maki.ui.buf, nil
+local redraws, on_redraw = 0, nil
+maki.ui.buf = function(...)
+  local buf = make_buf(...)
+  if not batch_buf then
+    batch_buf = buf
+    buf:on("change", function()
+      redraws = redraws + 1
+      local resume = on_redraw
+      on_redraw = nil
+      if resume then
+        resume()
+      end
+    end)
+  end
+  return buf
+end
+maki.api.register_tool({
+  name = "printer",
+  description = "prints a lot at once",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  handler = function(_, ctx)
+    local buf = maki.ui.buf()
+    -- The batch draws itself for the new buf, and watches it from then on.
+    maki.async.await(1, function(cb)
+      on_redraw = cb
+      ctx:live_buf(buf)
+    end)
+    local before = redraws
+    maki.async.await(1, function(cb)
+      on_redraw = cb
+      for i = 1, 1000 do
+        buf:line("line " .. i)
+      end
+    end)
+    return tostring(redraws - before)
+  end,
+})
+"#;
+
+/// A redraw hands over the bodies of every child, so the lines one of them
+/// prints must share it.
+#[test]
+fn a_batch_is_drawn_once_for_all_a_child_prints_in_a_frame() {
+    let (reg, host) = load_with_batch(PRINTER_SRC);
+    let call = json!({ "tool": PRINTER_TOOL, "parameters": {} });
+    let (state, _) = exec_batch_live(&host, &reg, json!([call]));
+    assert_eq!(state["children"][0]["output"], "1", "{state}");
+}
+
 /// Restores that await async APIs (like bash highlighting its header)
 /// must not throw out of the `get_tool` wrapper.
 #[test]
@@ -1388,7 +1499,7 @@ fn hl_child_src(tool: &str) -> String {
     SYNC_HL_CHILD_SRC.replace("@TOOL@", tool)
 }
 
-fn run_live_batch(child_src: &str, tool: &str) -> Vec<BufferSnapshot> {
+fn load_with_batch(child_src: &str) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     load_source_as_bundled(
@@ -1398,6 +1509,11 @@ fn run_live_batch(child_src: &str, tool: &str) -> Vec<BufferSnapshot> {
         BundledLoad::default(),
     )
     .unwrap();
+    (reg, host)
+}
+
+fn run_live_batch(child_src: &str, tool: &str) -> Vec<BufferSnapshot> {
+    let (reg, host) = load_with_batch(child_src);
     let (_state, snapshots) = exec_batch_live(
         &host,
         &reg,
