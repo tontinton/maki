@@ -25,6 +25,7 @@ use crate::api::util::command::{
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::docs::{FnDoc, ParamDoc};
 use crate::key::Key;
 use crate::plugin_permissions::{PluginReach, SENDS_PROMPT, require};
 pub(crate) mod blit;
