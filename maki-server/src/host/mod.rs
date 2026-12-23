@@ -30,11 +30,12 @@ use maki_agent::{
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor,
-    CursorSide, EndReason, HostInfo, ListFilter, LiveState, LoginFlow, LoginProvider, LoginRequest,
-    LoginSite, McpServerConfig, Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode,
-    ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiRequest, feature,
+    ApiError, Ask, AskAnswer, BackgroundMode, CancelTarget, Command, CommandAck, CommandKey,
+    ConfigChange, Cursor, CursorSide, EndReason, HostInfo, ListFilter, LiveState, LoginFlow,
+    LoginProvider, LoginRequest, LoginSite, McpServerConfig, Mode, OpenSession, Policy,
+    QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{
@@ -73,6 +74,7 @@ const FEATURES: &[&str] = &[
     feature::REWIND,
     feature::COMPACT,
     feature::SET_DRAFT,
+    feature::SET_DRAFT_WRITERS,
     feature::CONFIG_MODEL,
     feature::CONFIG_MODE,
     feature::CONFIG_YOLO,
@@ -881,6 +883,7 @@ impl LocalHost {
         } = launch;
         // Every refusal comes before the factory starts MCP servers, and
         // before a plan file exists.
+        runnable_policy(&policy)?;
         mcp::check(&mcp_servers)?;
         let thinking = config.thinking.as_deref().map(parse_thinking).transpose()?;
         let model_policy = self.params.factory.model_policy();
@@ -1061,6 +1064,7 @@ impl SessionApi for LocalHost {
                 mcp_servers,
             } => {
                 // Before the fork is written, so a refused one leaves none.
+                runnable_policy(&policy)?;
                 mcp::check(&mcp_servers)?;
                 let (cwd, resumed, claim) = self.fork(&source, id, cwd, at).await?;
                 Launch {
@@ -1485,6 +1489,15 @@ fn with_plan_file(mode: Mode, storage: &StateDir) -> Result<Mode, ApiError> {
     }
 }
 
+/// A client that opens with `Wake` waits for runs this host never starts, so
+/// it hears so instead of getting another mode.
+fn runnable_policy(policy: &Policy) -> Result<(), ApiError> {
+    match policy.background {
+        BackgroundMode::Wake => Err(unsupported(feature::BACKGROUND_WAKE)),
+        _ => Ok(()),
+    }
+}
+
 /// Refuses a mode this host cannot run, before anything is set up for it.
 fn runnable_mode(mode: Option<Mode>) -> Result<Mode, ApiError> {
     match mode.unwrap_or(Mode::Build) {
@@ -1582,9 +1595,9 @@ mod tests {
     use maki_agent::{InputSource, InterruptSource, ToolOutput};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
-        ExcludedTools, MessageId, PermissionAnswer, PromptInput, Sequenced, SessionEvent,
-        TokenUsage, ToolCall, ToolCallId, ToolStatus, UiEvent, UiSupport, WinId,
+        AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, ExcludedTools, MessageId,
+        PermissionAnswer, PromptInput, Sequenced, SessionEvent, TokenUsage, ToolCall, ToolCallId,
+        ToolStatus, UiEvent, UiSupport, WinId,
     };
     use maki_providers::{ContentBlock, Role};
     use serde_json::json;
@@ -1833,6 +1846,13 @@ maki.api.register_tool({
                 text: REPLY.into(),
                 images: Vec::new(),
             },
+        }
+    }
+
+    fn draft() -> Command {
+        Command::SetDraft {
+            text: REPLY.into(),
+            writers: None,
         }
     }
 
@@ -2268,8 +2288,7 @@ maki.api.register_tool({
         let hosted = host.live(&session).unwrap();
         let resolving = hosted.sends.lock().await;
 
-        let draft = Command::SetDraft { text: REPLY.into() };
-        let mut later = Box::pin(host.send(&subscription.id, CommandKey(FIRST.into()), draft));
+        let mut later = Box::pin(host.send(&subscription.id, CommandKey(FIRST.into()), draft()));
         assert!(futures::poll!(&mut later).is_pending());
         request(&hosted.requests, &session, |reply| Request::Summary {
             reply,
@@ -2305,9 +2324,8 @@ maki.api.register_tool({
             .expect(KEYSTROKE_WAITED);
         drop(resolving);
 
-        let draft = Command::SetDraft { text: REPLY.into() };
         let reused = host
-            .send(&subscription.id, CommandKey(FIRST.into()), draft)
+            .send(&subscription.id, CommandKey(FIRST.into()), draft())
             .await;
         assert_eq!(reused, Ok(CommandAck::Accepted), "{ACK_TAKEN}");
         host.close(session).await.unwrap();
@@ -2380,12 +2398,20 @@ maki.api.register_tool({
         }
     }
 
-    /// A start config the host refuses fails the open before the factory
-    /// runs, so no MCP server starts and no plan file is made for it.
-    #[test_case(refused_model() ; "refused_model")]
-    #[test_case(unknown_mode() ; "unknown_mode")]
+    fn waking() -> Policy {
+        Policy {
+            background: BackgroundMode::Wake,
+            ..policy()
+        }
+    }
+
+    /// An open the host refuses fails before the factory runs, so no MCP
+    /// server starts and no plan file is made for it.
+    #[test_case(policy(), refused_model() ; "refused_model")]
+    #[test_case(policy(), unknown_mode() ; "unknown_mode")]
+    #[test_case(waking(), StartConfig::default() ; "background_mode_it_lacks")]
     #[tokio::test]
-    async fn a_refused_start_config_sets_nothing_up(config: StartConfig) {
+    async fn a_refused_open_sets_nothing_up(policy: Policy, config: StartConfig) {
         let state = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
         let factory = Arc::new(CountingFactory {
@@ -2401,7 +2427,7 @@ maki.api.register_tool({
             .open(OpenSession::New {
                 id: None,
                 cwd: cwd.path().to_path_buf(),
-                policy: policy(),
+                policy,
                 config,
                 mcp_servers: Vec::new(),
             })

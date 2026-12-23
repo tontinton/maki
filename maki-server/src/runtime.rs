@@ -844,7 +844,8 @@ pub fn background_after_input(wait: Option<Duration>) -> BackgroundMode {
 fn agent_background(mode: &BackgroundMode) -> AgentBackground {
     match mode {
         BackgroundMode::Blocking => AgentBackground::Blocking,
-        BackgroundMode::Detached => AgentBackground::Detached,
+        // The host refuses an open with `Wake` until it can start those runs.
+        BackgroundMode::Detached | BackgroundMode::Wake => AgentBackground::Detached,
         BackgroundMode::KeepAlive { wait_ms } => {
             AgentBackground::KeepAlive(Duration::from_millis(*wait_ms))
         }

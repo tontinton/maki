@@ -222,7 +222,10 @@ fn drafted(seq: u64) -> Sequenced {
         seq: Seq(seq),
         origin: None,
         by: None,
-        event: SessionEvent::Draft { text: DRAFT.into() },
+        event: SessionEvent::Draft {
+            text: DRAFT.into(),
+            writers: None,
+        },
     }
 }
 
@@ -611,7 +614,10 @@ async fn a_client_that_never_reads_is_dropped_by_the_host() {
 
     let text = DRAFT.repeat(DRAFT_BYTES / DRAFT.len());
     for nth in 0..FLOOD {
-        let draft = Command::SetDraft { text: text.clone() };
+        let draft = Command::SetDraft {
+            text: text.clone(),
+            writers: None,
+        };
         host.send(&drafter.id, key(&format!("{FIRST}-{nth}")), draft)
             .await
             .expect(SEND_FAILED);

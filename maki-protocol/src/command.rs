@@ -1,3 +1,4 @@
+use std::ops::Not;
 use std::path::PathBuf;
 
 use maki_providers::{ImageMediaType as ProviderImageMediaType, ImageSource};
@@ -71,8 +72,48 @@ pub enum Command {
     Config {
         change: ConfigChange,
     },
+    /// Replaces the unsent text the session keeps, whoever set the last one.
     SetDraft {
         text: String,
+        /// Who else wrote `text`, `None` when only the user did. A host
+        /// without [`feature::SET_DRAFT_WRITERS`] would hand a plugin's text
+        /// back as the user's, so a client sends it no such draft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writers: Option<DraftWriters>,
+    },
+    /// The host keeps `title` on one line, without control characters. One
+    /// with nothing left to show is `RejectCode::InvalidValue`.
+    SetTitle {
+        title: String,
+    },
+    /// Makes another folder of the host the session's. One that is not
+    /// absolute, or names no folder, is `RejectCode::InvalidValue`. The project
+    /// config, plugins and trust stay those the session opened with, so a host
+    /// that runs one process per folder lacks [`feature::SET_CWD`]. So does the
+    /// root of its permissions, and a write to the new folder still asks.
+    ///
+    /// Tools run in the cwd of the host's process, which the host leaves alone.
+    /// The TUI shares that process, so it changes the cwd itself, for all its
+    /// tabs, and only once the host accepted the command.
+    SetCwd {
+        cwd: PathBuf,
+    },
+    /// The plan file the session keeps, `None` once there is none, like after
+    /// it was implemented. `SessionEvent::PlanFile` tells every client. It
+    /// switches no mode. In plan mode the path of `Mode::Plan` leads, so
+    /// another one, or none, is `RejectCode::InvalidValue` until the mode
+    /// changed.
+    SetPlanFile {
+        /// On the host. The agent may write this file without asking in plan
+        /// mode, so the host takes only a path it named itself, or one inside
+        /// the folder it keeps plans in once links and `..` are followed. Any
+        /// other is `RejectCode::InvalidValue`. It need not exist, since the
+        /// agent writes it later.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+        /// The user was shown the finished plan. Means nothing without `path`.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        shown: bool,
     },
     /// The host answers with a `HistoryReset` that carries no messages, once
     /// a run still open was cut, or with a `Notice` to the sender when the
@@ -90,6 +131,26 @@ pub enum Command {
     },
     TaskStop {
         call: ToolCallId,
+    },
+    /// Drops a finished task from the task list and from storage, by the call
+    /// that opened it. `TaskForgotten` tells every client. One that still
+    /// runs, or that a plugin keeps open, is `RejectCode::StillRunning`. One
+    /// the session does not have is accepted, as it is gone already.
+    TaskForget {
+        call: ToolCallId,
+        /// The `ToolPart::id` of one piece of a moved call. Then only that
+        /// piece goes, and only it has to be finished.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<String>,
+    },
+    /// With `on`, no background result starts a run and no compaction a
+    /// plugin asked for runs, like while the sender's user has a form open.
+    /// Results still ride a prompt. They start runs again once no subscription
+    /// holds them. A hold is the sender's own and is not counted. It goes with
+    /// its subscription, after the rebind grace if only the stream dropped.
+    /// It keeps no session up.
+    HoldWakes {
+        on: bool,
     },
     SubagentSend {
         child: SessionId,
@@ -124,6 +185,24 @@ pub enum Command {
         attendance: Attendance,
         asks: AskKinds,
     },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+/// What the plugins that wrote part of a draft were allowed to do. Their names
+/// and exact grants do not outlive the client that saw them write, so this says
+/// only what still holds. Enter weighs it before it runs or sends the draft.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum DraftWriters {
+    /// Each of them could send a prompt. Enter may send the text or run a
+    /// command that starts turns, and never a shell line.
+    Agent,
+    /// At least one could not, or nobody knows. Enter does nothing with the
+    /// text until the user typed it anew.
+    Unvouched,
+    /// Read as `Unvouched`.
     #[serde(skip)]
     Unknown(Value),
 }
@@ -304,7 +383,8 @@ pub enum Mode {
     Build,
     /// `path` is the plan file, on the host. A client asks for plan mode
     /// with `None` and the host starts a fresh plan file, since a remote
-    /// client cannot name one. What the host reports always names it.
+    /// client cannot name one. What the host reports always names it, and
+    /// that makes it the session's plan file (`SessionEvent::PlanFile`).
     Plan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
@@ -315,6 +395,7 @@ pub enum Mode {
 
 open_enum!(
     Command,
+    DraftWriters,
     ImageMediaType,
     CursorSide,
     CancelTarget,

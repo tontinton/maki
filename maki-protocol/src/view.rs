@@ -1,11 +1,13 @@
 //! The one fold of a session's events (decision 11). The host and every
 //! frontend keep a `SessionView` and apply each `Sequenced` in `seq` order.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
 
 use maki_providers::ContentBlock;
 
 use crate::ask::Ask;
+use crate::command::{DraftWriters, Mode};
 use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
     McpServer, ModelInfo, Origin, PlanEntry, QueueItem, RunCause, RunOutcome, Sequenced,
@@ -41,14 +43,25 @@ pub struct SessionView {
     pub context: Option<ContextFill>,
     pub queue: Vec<QueueItem>,
     pub background: Vec<BackgroundTask>,
+    /// What `TaskForgotten` named: a call, or one part of it. Kept apart from
+    /// `calls`, since a reset can drop the call while its subagent or a late
+    /// report would still list the task. Read with [`Self::is_forgotten`].
+    pub forgotten: BTreeSet<(ToolCallId, Option<String>)>,
+    /// The todo list.
     pub plan: Vec<PlanEntry>,
+    /// In plan mode always the file `config` names.
+    pub plan_file: Option<PlanFile>,
     pub config: Option<SessionConfig>,
     pub commands: Vec<CommandInfo>,
     pub keymaps: Vec<Keymap>,
     pub hints: Vec<Hint>,
     pub segments: Vec<Segment>,
     pub title: Option<String>,
+    /// `None` until the session moved: it runs where `SessionInfo::cwd` said.
+    pub cwd: Option<PathBuf>,
     pub draft: String,
+    /// `None` when the user alone wrote `draft`, or it is empty.
+    pub draft_writers: Option<DraftWriters>,
     pub mcp: Vec<McpServer>,
     pub clients: Vec<AttachedClient>,
     pub models: Vec<ModelInfo>,
@@ -174,6 +187,13 @@ pub struct ContextFill {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct PlanFile {
+    pub path: PathBuf,
+    /// The user was shown the finished plan.
+    pub shown: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Subagent {
     pub origin: Origin,
     pub name: String,
@@ -218,7 +238,7 @@ impl SessionView {
                 context_tokens,
                 ended,
                 plugin,
-            } => {
+            } if !self.is_forgotten(&origin.parent_tool_call, None) => {
                 self.subagents.insert(
                     origin.child.clone(),
                     Subagent {
@@ -246,6 +266,7 @@ impl SessionView {
                     subagents.values().any(|subagent| subagent.runs_under(call))
                 });
             }
+            Some(origin) if self.is_forgotten(&origin.parent_tool_call, None) => {}
             // Every subagent runs under a call of the root.
             Some(origin) => self
                 .children
@@ -253,6 +274,14 @@ impl SessionView {
                 .or_default()
                 .apply(event, by, |_| false),
         }
+    }
+
+    /// Whether the task of `call`, or of one `part` of it, is off the task
+    /// list for good. A forgotten call takes all its parts along.
+    pub fn is_forgotten(&self, call: &ToolCallId, part: Option<&str>) -> bool {
+        self.forgotten
+            .iter()
+            .any(|(of, piece)| of == call && (piece.is_none() || piece.as_deref() == part))
     }
 
     /// The thread an event with this `origin` changed.
@@ -337,7 +366,17 @@ impl SessionView {
             }
             SessionEvent::Background { tasks } => self.background.clone_from(tasks),
             SessionEvent::Plan { entries } => self.plan.clone_from(entries),
-            SessionEvent::Config { config } => self.config = Some(config.clone()),
+            SessionEvent::PlanFile { path, shown } => {
+                self.plan_file = path.clone().map(|path| PlanFile {
+                    path,
+                    shown: *shown,
+                });
+                self.follow_plan_mode();
+            }
+            SessionEvent::Config { config } => {
+                self.config = Some(config.clone());
+                self.follow_plan_mode();
+            }
             SessionEvent::Commands { commands } => self.commands.clone_from(commands),
             SessionEvent::Keymaps { keymaps } => self.keymaps.clone_from(keymaps),
             SessionEvent::Hints { hints, segments } => {
@@ -345,13 +384,50 @@ impl SessionView {
                 self.segments.clone_from(segments);
             }
             SessionEvent::Title { title } => self.title = Some(title.clone()),
-            SessionEvent::Draft { text } => self.draft.clone_from(text),
+            SessionEvent::Cwd { cwd } => self.cwd = Some(cwd.clone()),
+            SessionEvent::Draft { text, writers } => {
+                self.draft.clone_from(text);
+                self.draft_writers = writers.clone().filter(|_| !text.is_empty());
+            }
+            SessionEvent::TaskForgotten { call, part } => self.forget_task(call, part.as_deref()),
             SessionEvent::Mcp { servers } => self.mcp.clone_from(servers),
             SessionEvent::Clients { clients } => self.clients.clone_from(clients),
             SessionEvent::Models { models } => self.models.clone_from(models),
             SessionEvent::Tools { tools } => self.tools.clone_from(tools),
             _ => {}
         }
+    }
+
+    /// In plan mode the path of the mode leads, so the two never disagree.
+    fn follow_plan_mode(&mut self) {
+        if let Some(SessionConfig {
+            mode: Mode::Plan { path: Some(path) },
+            ..
+        }) = &self.config
+            && self.plan_file.as_ref().map(|plan| &plan.path) != Some(path)
+        {
+            self.plan_file = Some(PlanFile {
+                path: path.clone(),
+                shown: false,
+            });
+        }
+    }
+
+    /// Subagents of its pieces are tasks of their own and stay.
+    fn forget_task(&mut self, call: &ToolCallId, part: Option<&str>) {
+        self.forgotten
+            .insert((call.clone(), part.map(str::to_owned)));
+        if part.is_some() {
+            return;
+        }
+        let children = &mut self.children;
+        self.subagents.retain(|child, subagent| {
+            let kept = subagent.origin.parent_tool_call != *call;
+            if !kept {
+                children.remove(child);
+            }
+            kept
+        });
     }
 }
 
@@ -538,7 +614,6 @@ impl ThreadView {
 mod tests {
     use std::collections::HashSet;
     use std::iter::once;
-    use std::path::PathBuf;
 
     use futures::executor::block_on;
     use futures::{FutureExt, StreamExt};
@@ -564,6 +639,8 @@ mod tests {
     const TOOL: &str = "bash";
     const PART: &str = "1";
     const OTHER_PART: &str = "2";
+    const PLAN: &str = "/state/plans/calm-red-fox.md";
+    const OTHER_PLAN: &str = "/state/plans/bold-blue-owl.md";
     const RUN: &str = "r-1";
     const MESSAGE: &str = "m-1";
     const MODEL: &str = "anthropic/claude-sonnet-4-5";
@@ -1005,11 +1082,125 @@ mod tests {
         assert!(!fold(&log).is_plugin_session(&child().child));
     }
 
+    fn forgotten(part: Option<&str>) -> SessionEvent {
+        SessionEvent::TaskForgotten {
+            call: ToolCallId(CALL.into()),
+            part: part.map(str::to_owned),
+        }
+    }
+
+    fn configured(mode: Mode) -> SessionEvent {
+        SessionEvent::Config {
+            config: SessionConfig {
+                model: MODEL.into(),
+                mode,
+                thinking: None,
+                fast: false,
+                yolo: false,
+                workflow: false,
+                context_window: None,
+            },
+        }
+    }
+
+    fn planning(path: &str) -> SessionEvent {
+        configured(Mode::Plan {
+            path: Some(path.into()),
+        })
+    }
+
+    fn plan_file(path: Option<&str>, shown: bool) -> SessionEvent {
+        SessionEvent::PlanFile {
+            path: path.map(PathBuf::from),
+            shown,
+        }
+    }
+
+    fn drafted(text: &str, writers: Option<DraftWriters>) -> SessionEvent {
+        SessionEvent::Draft {
+            text: text.into(),
+            writers,
+        }
+    }
+
+    /// The subagent of a piece, like of a `batch`, is a task of its own.
+    #[test_case(opened(None, None, true), None, 0 ; "its_own")]
+    #[test_case(piece(true), None, 1 ; "of_a_piece")]
+    #[test_case(opened(None, None, true), Some(PART), 1 ; "only_a_part_forgotten")]
+    fn a_forgotten_task_takes_its_subagent_along(
+        subagent: SessionEvent,
+        part: Option<&str>,
+        left: usize,
+    ) {
+        let view = fold(&[
+            at(None, call(ToolStatus::Done)),
+            at(None, subagent),
+            at(Some(&child()), usage(spent(CHILD_INPUT))),
+            at(None, forgotten(part)),
+        ]);
+        assert_eq!(view.subagents.len(), left);
+        assert_eq!(view.children.len(), left);
+    }
+
+    /// A reset drops the call, and its late report brings the row back but not
+    /// the task. Two clients may forget one task, and only the first changes
+    /// anything.
+    #[test_case(None, None => true ; "the_call")]
+    #[test_case(None, Some(PART) => true ; "a_part_of_a_forgotten_call")]
+    #[test_case(Some(PART), Some(PART) => true ; "the_part")]
+    #[test_case(Some(PART), Some(OTHER_PART) => false ; "another_part")]
+    #[test_case(Some(PART), None => false ; "the_call_of_a_forgotten_part")]
+    fn a_forgotten_task_stays_forgotten(part: Option<&str>, asked: Option<&str>) -> bool {
+        let mut view = fold(&[
+            at(None, call(ToolStatus::Done)),
+            at(None, forgotten(part)),
+            at(None, rewound(None)),
+            at(None, listing(&[PART, OTHER_PART])),
+        ]);
+        let before = view.clone();
+        view.apply(&at(None, forgotten(part)));
+        assert_eq!(view, before);
+        view.is_forgotten(&ToolCallId(CALL.into()), asked)
+    }
+
+    #[test_case(vec![planning(PLAN)], Some((PLAN, false)) ; "named_by_the_mode")]
+    #[test_case(vec![planning(PLAN), configured(Mode::Build)], Some((PLAN, false)) ; "outlives_plan_mode")]
+    #[test_case(vec![plan_file(Some(PLAN), true), planning(PLAN)], Some((PLAN, true)) ; "planning_on_in_the_same_file")]
+    #[test_case(vec![plan_file(Some(PLAN), true), planning(OTHER_PLAN)], Some((OTHER_PLAN, false)) ; "planning_in_another_file")]
+    #[test_case(vec![planning(PLAN), plan_file(Some(PLAN), true)], Some((PLAN, true)) ; "shown_while_planning")]
+    #[test_case(vec![planning(PLAN), plan_file(Some(OTHER_PLAN), true)], Some((PLAN, false)) ; "the_mode_leads")]
+    #[test_case(vec![plan_file(Some(PLAN), true), plan_file(None, false)], None ; "implemented")]
+    fn the_plan_file_is_the_one_plan_mode_names(
+        events: Vec<SessionEvent>,
+        expected: Option<(&str, bool)>,
+    ) {
+        let events: Vec<_> = events.into_iter().map(|event| at(None, event)).collect();
+        let expected = expected.map(|(path, shown)| PlanFile {
+            path: path.into(),
+            shown,
+        });
+        assert_eq!(fold(&events).plan_file, expected);
+    }
+
+    #[test_case(STEERED_TEXT, Some(DraftWriters::Agent) => Some(DraftWriters::Agent) ; "a_plugins")]
+    #[test_case(STEERED_TEXT, None => None ; "the_users")]
+    #[test_case("", Some(DraftWriters::Agent) => None ; "empty")]
+    fn a_draft_replaces_the_writers_of_the_last(
+        text: &str,
+        writers: Option<DraftWriters>,
+    ) -> Option<DraftWriters> {
+        let last = drafted(OUTPUT_LINE, Some(DraftWriters::Unvouched));
+        fold(&[at(None, last), at(None, drafted(text, writers))]).draft_writers
+    }
+
     /// An older client reads the event as `Unknown`, folds nothing from it
     /// and hands it on as it came.
-    #[test]
-    fn a_part_body_changes_nothing_for_an_older_client() {
-        let raw = serde_json::to_value(started_part(PART)).unwrap();
+    #[test_case(started_part(PART) ; "part_body")]
+    #[test_case(SessionEvent::Cwd { cwd: CWD.into() } ; "cwd")]
+    #[test_case(forgotten(Some(PART)) ; "task_forgotten")]
+    #[test_case(plan_file(Some(PLAN), true) ; "plan_file")]
+    fn an_added_event_changes_nothing_for_an_older_client(event: SessionEvent) {
+        let raw = serde_json::to_value(event).unwrap();
         let mut view = fold(&[at(None, listing(&[PART]))]);
         let before = view.clone();
         let read = SessionEvent::Unknown(raw.clone());

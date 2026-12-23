@@ -239,7 +239,8 @@ pub(crate) fn api_error(error: &ApiError, host: &HostInfo) -> RpcError {
         // Gone for this client as much as one never made.
         ApiError::NotFound { session } | ApiError::Ended { session } => not_found(&session.0),
         // A value the host refuses, like a model its policy does not allow,
-        // a cursor it never announced or a call that is not running.
+        // a cursor it never announced, a call that is not running or a task
+        // that still is.
         ApiError::Rejected {
             code:
                 RejectCode::UnknownModel
@@ -248,7 +249,8 @@ pub(crate) fn api_error(error: &ApiError, host: &HostInfo) -> RpcError {
                 | RejectCode::InvalidCursor
                 | RejectCode::KeyReused
                 | RejectCode::CommandUsage
-                | RejectCode::NotRunning,
+                | RejectCode::NotRunning
+                | RejectCode::StillRunning,
             message,
         } => invalid_params(message),
         _ => rpc_error(AcpError::internal_error().data(Value::String(error.describe(host)))),
@@ -281,6 +283,7 @@ mod tests {
     const NATIVE_FRONTEND: &str = "native";
     const ACP_FRONTEND: &str = "acp";
     const OTHER: &str = "maki/info";
+    const REFUSED: &str = "toolu_01";
 
     /// Answers every request with its own name.
     struct Named(&'static str);
@@ -290,6 +293,18 @@ mod tests {
             request.respond(Ok(json!(self.0)));
             None
         }
+    }
+
+    #[test_case(RejectCode::NotRunning ; "not_running")]
+    #[test_case(RejectCode::StillRunning ; "still_running")]
+    fn a_call_in_the_wrong_state_is_an_invalid_param(code: RejectCode) {
+        let refused = ApiError::Rejected {
+            code,
+            message: REFUSED.into(),
+        };
+        let error = api_error(&refused, &HostInfo::default());
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert_eq!(error.data, Some(json!(REFUSED)));
     }
 
     #[test_case(&[(INITIALIZE, true)], &[NATIVE_FRONTEND] ; "maki_peer")]

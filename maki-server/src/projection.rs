@@ -7,6 +7,7 @@
 //! is exactly what the agent keeps.
 
 use std::collections::{HashMap, VecDeque};
+use std::iter::once;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -598,6 +599,16 @@ impl<M: FnMut() -> String> Projection<M> {
     pub fn settle(&mut self, priced: &SessionTotals) -> &SessionTotals {
         add(&mut self.root.totals, priced);
         &self.root.totals
+    }
+
+    /// Lets go of the ended `call`, whose whole task was forgotten, so its last
+    /// part report says nothing. After only one part was, the others still
+    /// report.
+    pub fn forget(&mut self, call: &str) {
+        let children = self.subagents.values_mut();
+        for stream in once(&mut self.root).chain(children.map(|child| &mut child.stream)) {
+            stream.ended.retain(|ended| ended.told.id.0 != call);
+        }
     }
 
     /// The live buffers of a call are sampled ahead of an event about it, so
@@ -1638,7 +1649,6 @@ fn add_cost(total: Option<f64>, more: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::once;
     use std::time::Duration;
     use std::{env, fs};
 
@@ -3248,6 +3258,24 @@ mod tests {
         }
         let late = projection.project(reported(CALL, vec![part()]).input(&explorer));
         assert!(late.is_empty(), "{late:?}");
+    }
+
+    #[test]
+    fn a_forgotten_task_reports_no_more_parts() {
+        let explorer = explorer();
+        let mut projection = projection();
+        let ended = [CALL, READ_CALL].map(|id| ended_moved_call(id, vec![part()]));
+        for step in ended.into_iter().flatten() {
+            projection.project(step.input(&explorer));
+        }
+
+        projection.forget(CALL);
+
+        let told = [CALL, READ_CALL].map(|id| {
+            let late = projection.project(reported(id, vec![part()]).input(&explorer));
+            !late.is_empty()
+        });
+        assert_eq!(told, [false, true]);
     }
 
     #[test]

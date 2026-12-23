@@ -18,7 +18,7 @@ use std::vec;
 
 use futures::Stream;
 use maki_protocol::{
-    AttachedClient, CallBody, ContextFill, EndReason, LogEpoch, Origin, ResumePoint, Seq,
+    AttachedClient, CallBody, ContextFill, EndReason, LogEpoch, Origin, PlanFile, ResumePoint, Seq,
     Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subscriber, Subscription,
     SubscriptionId, ThreadView, ToolBodyPatch, UiRequest,
 };
@@ -593,7 +593,8 @@ impl Drop for GoneGuard {
 /// (decision 11): the full-replace state, then each thread's history, runs,
 /// calls, spend and what is still streaming, then the asks. The background
 /// list follows the root's calls, as it does live, so it names only calls the
-/// client heard of.
+/// client heard of. Forgotten tasks come ahead of the calls, so no client
+/// lists one for a moment.
 fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     let mut prefix = Prefix {
         seq,
@@ -615,11 +616,33 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
             },
         );
     }
+    if let Some(cwd) = &view.cwd {
+        prefix.push(None, SessionEvent::Cwd { cwd: cwd.clone() });
+    }
+    if let Some(PlanFile { path, shown }) = &view.plan_file {
+        prefix.push(
+            None,
+            SessionEvent::PlanFile {
+                path: Some(path.clone()),
+                shown: *shown,
+            },
+        );
+    }
+    for (call, part) in &view.forgotten {
+        prefix.push(
+            None,
+            SessionEvent::TaskForgotten {
+                call: call.clone(),
+                part: part.clone(),
+            },
+        );
+    }
     if !view.draft.is_empty() {
         prefix.push(
             None,
             SessionEvent::Draft {
                 text: view.draft.clone(),
+                writers: view.draft_writers.clone(),
             },
         );
     }
@@ -830,8 +853,8 @@ mod tests {
     use futures::StreamExt;
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
-        AskKinds, Attendance, ClientInfo, ClientKind, SessionId, SpanStyle, StyledLine, StyledSpan,
-        ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus, UiSupport,
+        AskKinds, Attendance, ClientInfo, ClientKind, DraftWriters, SessionId, SpanStyle,
+        StyledLine, StyledSpan, ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus, UiSupport,
     };
     use proptest::collection::vec;
     use proptest::prelude::any;
@@ -1177,6 +1200,76 @@ mod tests {
         }
     }
 
+    fn at(origin: Option<&Origin>, event: SessionEvent) -> Sequenced {
+        Sequenced {
+            seq: Seq(0),
+            origin: origin.cloned(),
+            by: None,
+            event,
+        }
+    }
+
+    fn at_root(event: SessionEvent) -> Sequenced {
+        at(None, event)
+    }
+
+    fn at_child(event: SessionEvent) -> Sequenced {
+        at(Some(&child()), event)
+    }
+
+    fn task_forgotten(part: Option<&str>) -> SessionEvent {
+        SessionEvent::TaskForgotten {
+            call: ToolCallId(CALL.into()),
+            part: part.map(str::to_owned),
+        }
+    }
+
+    /// No recorded trajectory has any of these.
+    #[test_case(SessionEvent::Cwd { cwd: TITLE.into() } ; "folder")]
+    #[test_case(SessionEvent::Draft { text: TITLE.into(), writers: Some(DraftWriters::Agent) } ; "draft")]
+    #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true } ; "plan_file")]
+    #[test_case(task_forgotten(None) ; "forgotten_task")]
+    #[test_case(task_forgotten(Some(PART)) ; "forgotten_part")]
+    fn the_prefix_keeps_what_a_client_set(set: SessionEvent) {
+        let view = fold([at_root(set)]);
+        assert_ne!(view, SessionView::default());
+        assert_eq!(fold(prefix(&view, Seq(0))), view);
+    }
+
+    fn child_said() -> Sequenced {
+        at_child(SessionEvent::ToolCall {
+            call: settled_call(),
+        })
+    }
+
+    fn reported() -> Sequenced {
+        at_root(SessionEvent::ToolCall { call: ended_call() })
+    }
+
+    /// Whatever comes late, no client lists the task again: neither one that
+    /// was there all along nor one that attached at any point.
+    #[test_case(vec![reported(), at_root(announced()), child_said(), at_root(task_forgotten(None))] ; "in_order")]
+    #[test_case(vec![at_root(announced()), at_root(task_forgotten(None)), child_said(), reported()] ; "ahead_of_the_child_and_the_report")]
+    #[test_case(vec![reported(), at_root(task_forgotten(None)), at_root(announced()), child_said()] ; "ahead_of_the_subagent")]
+    #[test_case(vec![at_root(task_forgotten(None)), at_root(announced()), child_said(), reported()] ; "ahead_of_everything")]
+    #[test_case(
+        vec![reported(), at_root(task_forgotten(None)), at_root(reset()), at_root(announced()), child_said(), reported()]
+        ; "with_the_call_cut_by_a_reset"
+    )]
+    fn a_forgotten_task_is_never_listed_again(events: Vec<Sequenced>) {
+        let live = fold(events.clone());
+        assert!(live.is_forgotten(&ToolCallId(CALL.into()), None));
+        assert!(live.subagents.is_empty(), "{:?}", live.subagents);
+        assert!(live.children.is_empty(), "{:?}", live.children);
+
+        for joined in 0..=events.len() {
+            let (before, after) = events.split_at(joined);
+            let caught_up = prefix(&fold(before.to_vec()), Seq(0));
+            let attached = fold(caught_up.into_iter().chain(after.to_vec()));
+            assert_eq!(attached, live, "joined after {joined} events");
+        }
+    }
+
     fn output_of(event: &SessionEvent) -> Option<Arc<ToolOutput>> {
         match event {
             SessionEvent::ToolCall { call } => call.output.clone(),
@@ -1211,6 +1304,44 @@ mod tests {
         }
     }
 
+    fn settled_call() -> ToolCall {
+        ToolCall {
+            id: ToolCallId(SETTLED_CALL.into()),
+            backgrounded: false,
+            ..moved_call()
+        }
+    }
+
+    fn ended_call() -> ToolCall {
+        ToolCall {
+            backgrounded: false,
+            ended_at: Some(MOVED_AT),
+            ..moved_call()
+        }
+    }
+
+    fn reset() -> SessionEvent {
+        SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: Vec::new(),
+        }
+    }
+
+    fn announced() -> SessionEvent {
+        SessionEvent::Subagent {
+            origin: child(),
+            name: TITLE.into(),
+            prompt: None,
+            model: None,
+            parent_call: None,
+            options: None,
+            started_at: 0,
+            context_tokens: None,
+            ended: None,
+            plugin: Some(TOOL.into()),
+        }
+    }
+
     fn part_body(part: &str, body: ToolBodyPatch) -> SessionEvent {
         SessionEvent::PartBody {
             call: ToolCallId(CALL.into()),
@@ -1223,18 +1354,6 @@ mod tests {
     #[test_case(None ; "of_the_root")]
     #[test_case(Some(child()) ; "of_a_subagent")]
     fn the_prefix_keeps_part_bodies_and_owners(origin: Option<Origin>) {
-        let announced = SessionEvent::Subagent {
-            origin: child(),
-            name: TITLE.into(),
-            prompt: None,
-            model: None,
-            parent_call: None,
-            options: None,
-            started_at: 0,
-            context_tokens: None,
-            ended: None,
-            plugin: Some(TOOL.into()),
-        };
         let started = |part| {
             part_body(
                 part,
@@ -1253,14 +1372,9 @@ mod tests {
             started(OTHER_PART),
             part_body(PART, grown),
         ];
-        let events = once((None, announced))
-            .chain(of_call.map(|event| (origin.clone(), event)))
-            .map(|(origin, event)| Sequenced {
-                seq: Seq(0),
-                origin,
-                by: None,
-                event,
-            });
+        let events = once((None, announced()))
+            .chain(of_call.map(|event| (origin.as_ref(), event)))
+            .map(|(origin, event)| at(origin, event));
 
         let view = fold(events);
 
@@ -1276,12 +1390,6 @@ mod tests {
     fn patches_fold_to_the_body_the_host_has() {
         let steps = (vec(body_edit(), 1..MAX_EDITS), any::<Index>());
         let outcome = body_runner(CASES).run(&steps, |(edits, joins)| {
-            let at_root = |event| Sequenced {
-                seq: Seq(0),
-                origin: None,
-                by: None,
-                event,
-            };
             let body = |view: &SessionView| {
                 let calls = &view.root.calls;
                 calls[&ToolCallId(CALL.into())].body.clone()
@@ -1317,28 +1425,10 @@ mod tests {
     /// hold the same calls, then and after the next one.
     #[test]
     fn a_view_from_the_prefix_prunes_calls_as_the_live_one() {
-        let settled = ToolCall {
-            id: ToolCallId(SETTLED_CALL.into()),
-            backgrounded: false,
-            ..moved_call()
-        };
-        let ended = ToolCall {
-            backgrounded: false,
-            ended_at: Some(MOVED_AT),
-            ..moved_call()
-        };
-        let reset = || SessionEvent::HistoryReset {
-            keep_through: None,
-            messages: Vec::new(),
-        };
-        let at_root = |event| Sequenced {
-            seq: Seq(0),
-            origin: None,
-            by: None,
-            event,
-        };
         let moved = SessionEvent::ToolCall { call: moved_call() };
-        let settled = SessionEvent::ToolCall { call: settled };
+        let settled = SessionEvent::ToolCall {
+            call: settled_call(),
+        };
 
         let mut live = fold([moved, settled, reset()].map(at_root));
         let mut attached = fold(prefix(&live, Seq(0)));
@@ -1346,7 +1436,7 @@ mod tests {
         let left: Vec<&str> = live.root.calls.keys().map(|id| id.0.as_str()).collect();
         assert_eq!(left, [CALL]);
 
-        for event in [SessionEvent::ToolCall { call: ended }, reset()].map(at_root) {
+        for event in [reported(), at_root(reset())] {
             live.apply(&event);
             attached.apply(&event);
         }

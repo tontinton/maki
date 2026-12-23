@@ -78,6 +78,7 @@ async fn a_commands_events_reach_the_stream_before_its_ack(latency: Duration) {
         for nth in 0..DRAFTS {
             let draft = Command::SetDraft {
                 text: format!("{DRAFT} {nth}"),
+                writers: None,
             };
             remote
                 .send(&watch.id, key(&format!("{FIRST}-{nth}")), draft)

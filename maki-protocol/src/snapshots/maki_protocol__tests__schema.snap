@@ -199,6 +199,9 @@ expression: catalog()
     {
       "type": "keep_alive",
       "wait_ms": 60000
+    },
+    {
+      "type": "wake"
     }
   ],
   "BackgroundTask": [
@@ -336,7 +339,28 @@ expression: catalog()
     },
     {
       "text": "hello",
+      "type": "set_draft",
+      "writers": "agent"
+    },
+    {
+      "text": "hello",
       "type": "set_draft"
+    },
+    {
+      "title": "hello",
+      "type": "set_title"
+    },
+    {
+      "cwd": "/work",
+      "type": "set_cwd"
+    },
+    {
+      "path": "/work/src/main.rs",
+      "shown": true,
+      "type": "set_plan_file"
+    },
+    {
+      "type": "set_plan_file"
     },
     {
       "to": {
@@ -356,6 +380,19 @@ expression: catalog()
     {
       "call": "toolu_01",
       "type": "task_stop"
+    },
+    {
+      "call": "toolu_01",
+      "part": "q-1",
+      "type": "task_forget"
+    },
+    {
+      "call": "toolu_01",
+      "type": "task_forget"
+    },
+    {
+      "on": true,
+      "type": "hold_wakes"
     },
     {
       "child": "3n1JkqdKt4wRBXkNUyC5Ew",
@@ -521,6 +558,10 @@ expression: catalog()
     "cancelled",
     "compact",
     "dropped"
+  ],
+  "DraftWriters": [
+    "agent",
+    "unvouched"
   ],
   "DropReason": [
     {
@@ -1267,6 +1308,7 @@ expression: catalog()
     "invalid_value",
     "command_usage",
     "not_running",
+    "still_running",
     "login_failed",
     "login_in_progress"
   ],
@@ -1584,6 +1626,15 @@ expression: catalog()
       "type": "background"
     },
     {
+      "call": "toolu_01",
+      "part": "q-1",
+      "type": "task_forgotten"
+    },
+    {
+      "call": "toolu_01",
+      "type": "task_forgotten"
+    },
+    {
       "items": [
         {
           "by": "s-1",
@@ -1659,6 +1710,14 @@ expression: catalog()
       "type": "plan"
     },
     {
+      "path": "/work/src/main.rs",
+      "shown": true,
+      "type": "plan_file"
+    },
+    {
+      "type": "plan_file"
+    },
+    {
       "config": {
         "context_window": 100000,
         "fast": false,
@@ -1730,6 +1789,15 @@ expression: catalog()
     {
       "title": "hello",
       "type": "title"
+    },
+    {
+      "cwd": "/work",
+      "type": "cwd"
+    },
+    {
+      "text": "hello",
+      "type": "draft",
+      "writers": "unvouched"
     },
     {
       "text": "hello",

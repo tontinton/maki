@@ -9,7 +9,7 @@ use serde_json::Value;
 use strum::VariantNames;
 
 use crate::ask::{Ask, AskResolver};
-use crate::command::{Image, Mode, PromptInput};
+use crate::command::{DraftWriters, Image, Mode, PromptInput};
 use crate::ids::{
     AskId, BtwId, MessageId, QueueItemId, RunId, Seq, SessionId, SubscriptionId, ToolCallId,
 };
@@ -147,6 +147,16 @@ pub enum SessionEvent {
     Background {
         tasks: Vec<BackgroundTask>,
     },
+    /// The task that `call` opened was dropped from the task list and from
+    /// storage (`Command::TaskForget`). Its subagent goes, the call keeps its
+    /// row. It holds for good, so whatever still comes of the task or its
+    /// subagent lists neither again.
+    TaskForgotten {
+        call: ToolCallId,
+        /// Set when only this piece of the call went, by its `ToolPart::id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<String>,
+    },
     /// The whole queue, replacing the last one.
     Queue {
         items: Vec<QueueItem>,
@@ -187,6 +197,18 @@ pub enum SessionEvent {
     Plan {
         entries: Vec<PlanEntry>,
     },
+    /// The plan file the session keeps, replacing the last one. It outlives a
+    /// switch to build mode. A `Config` in plan mode names the file too and
+    /// leads, so none of these follows it. If that is another file than the
+    /// session had, it counts as not shown.
+    PlanFile {
+        /// `None` once there is no plan, like after it was implemented.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+        /// The user was shown the finished plan. Means nothing without `path`.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        shown: bool,
+    },
     Config {
         config: SessionConfig,
     },
@@ -209,8 +231,17 @@ pub enum SessionEvent {
     Title {
         title: String,
     },
+    /// The session's folder from here on, absolute. Until the first one that is
+    /// `SessionInfo::cwd`. What moves with it is said at `Command::SetCwd`.
+    Cwd {
+        cwd: PathBuf,
+    },
+    /// The unsent text the session keeps, replacing the last one.
     Draft {
         text: String,
+        /// As `Command::SetDraft` said it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writers: Option<DraftWriters>,
     },
     Mcp {
         servers: Vec<McpServer>,

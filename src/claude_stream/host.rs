@@ -494,6 +494,7 @@ mod tests {
     async fn the_catch_up_is_folded_and_only_live_events_come_next() {
         let live = root(SessionEvent::Draft {
             text: LIVE_DRAFT.into(),
+            writers: None,
         });
         let events = stream::iter([
             root(SessionEvent::Title {

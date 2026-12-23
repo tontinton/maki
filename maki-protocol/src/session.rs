@@ -357,10 +357,19 @@ pub mod feature {
     pub const FORK: &str = "fork";
     pub const COMPACT: &str = "compact";
     pub const SET_DRAFT: &str = "set_draft";
+    /// The host keeps `Command::SetDraft::writers`.
+    pub const SET_DRAFT_WRITERS: &str = "set_draft_writers";
+    pub const SET_TITLE: &str = "set_title";
+    pub const SET_CWD: &str = "set_cwd";
+    pub const SET_PLAN_FILE: &str = "set_plan_file";
     pub const STEER: &str = "steer";
     pub const REWIND: &str = "rewind";
     pub const BACKGROUND: &str = "background";
+    /// `BackgroundMode::Wake`, by the field of `Policy` it goes in.
+    pub const BACKGROUND_WAKE: &str = "background_wake";
     pub const TASK_STOP: &str = "task_stop";
+    pub const TASK_FORGET: &str = "task_forget";
+    pub const HOLD_WAKES: &str = "hold_wakes";
     pub const SUBAGENT_SEND: &str = "subagent_send";
     pub const BTW: &str = "btw";
     pub const SHELL: &str = "shell";
@@ -553,8 +562,9 @@ pub enum RejectCode {
     SessionExists,
     /// A value the host cannot read, like a malformed session id or a
     /// `thinking` it cannot parse, or one it will not take, like an MCP
-    /// server of a transport it cannot speak or a name another server has.
-    /// `message` names the value.
+    /// server of a transport it cannot speak or a name another server has, a
+    /// folder that does not exist, a blank title or a plan file outside the
+    /// folder for plans. `message` names the value.
     InvalidValue,
     /// A prompt led by a slash command that cannot run as typed, like an MCP
     /// prompt missing a required argument. `message` is its usage line.
@@ -562,6 +572,9 @@ pub enum RejectCode {
     /// A cancel named a tool call or subagent that is not running: unknown,
     /// or already finished.
     NotRunning,
+    /// `Command::TaskForget` named a task, or a part of one, that is not
+    /// finished.
+    StillRunning,
     /// The provider refused a login, or it ran out of time.
     LoginFailed,
     /// A login to the provider is already running on the host.
@@ -636,6 +649,14 @@ pub enum BackgroundMode {
     /// Like `Detached`, and once input ends the session stays up this long,
     /// running a turn for each result that wakes it.
     KeepAlive { wait_ms: u64 },
+    /// Like `Detached`, and a result starts a run on its own as soon as the
+    /// session is idle (`RunCause::Wake`), while input may still come.
+    /// `Command::HoldWakes` puts that off. A client looks for
+    /// [`feature::BACKGROUND_WAKE`] in `SessionApi::info` before it opens with
+    /// this. A host that knows the mode but lacks the key refuses the open,
+    /// while an older one reads it as `Unknown` and runs the session as
+    /// `Blocking`.
+    Wake,
     #[serde(skip)]
     Unknown(Value),
 }

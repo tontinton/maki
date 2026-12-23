@@ -17,13 +17,13 @@ use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode, BtwId,
     BtwUpdate, CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
-    Cursor, CursorSide, DoneReason, DropReason, EndReason, EventStream, ExcludedTools, ListFilter,
-    LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin, PermissionAnswer,
-    PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode, ResumePoint,
-    RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
-    SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind, SubagentStatus,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall, ToolCallId,
-    ToolStatus, UiEvent, UiRequest, UiSupport, WinId, feature,
+    Cursor, CursorSide, DoneReason, DraftWriters, DropReason, EndReason, EventStream,
+    ExcludedTools, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin,
+    PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode,
+    ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
+    SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind,
+    SubagentStatus, SubscribeRequest, Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall,
+    ToolCallId, ToolStatus, UiEvent, UiRequest, UiSupport, WinId, feature,
 };
 use maki_providers::Role;
 use maki_storage::id::MakiId;
@@ -170,6 +170,7 @@ pub enum Case {
     EndInputDrainsTheQueue,
     DetachIsFinal,
     UnknownCommandIsUnsupported,
+    DraftKeepsItsWriters,
     SeveralSubscribersShareOneLog,
     AnswerRaceFirstWins,
     AutoAllowAnswersOnlyItsOwnRuns,
@@ -244,6 +245,7 @@ macro_rules! every_case {
         #[test_case::test_case(Case::EndInputDrainsTheQueue ; "end_input_drains_the_queue")]
         #[test_case::test_case(Case::DetachIsFinal ; "detach_is_final")]
         #[test_case::test_case(Case::UnknownCommandIsUnsupported ; "unknown_command_is_unsupported")]
+        #[test_case::test_case(Case::DraftKeepsItsWriters ; "draft_keeps_its_writers")]
         #[test_case::test_case(Case::SeveralSubscribersShareOneLog ; "several_subscribers_share_one_log")]
         #[test_case::test_case(Case::AnswerRaceFirstWins ; "answer_race_first_wins")]
         #[test_case::test_case(Case::AutoAllowAnswersOnlyItsOwnRuns ; "auto_allow_answers_only_its_own_runs")]
@@ -322,6 +324,7 @@ impl Case {
             Self::EndInputDrainsTheQueue => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::DetachIsFinal
             | Self::UnknownCommandIsUnsupported
+            | Self::DraftKeepsItsWriters
             | Self::SlowSubscriberResumes
             | Self::ProposedIdIsKept
             | Self::StartConfigApplies
@@ -436,6 +439,7 @@ impl Case {
             Self::EndInputDrainsTheQueue => end_input_drains_the_queue(api, cwd).await,
             Self::DetachIsFinal => detach_is_final(api, cwd).await,
             Self::UnknownCommandIsUnsupported => unknown_command_is_unsupported(api, cwd).await,
+            Self::DraftKeepsItsWriters => draft_keeps_its_writers(api, cwd).await,
             Self::SeveralSubscribersShareOneLog => {
                 several_subscribers_share_one_log(api, cwd).await;
             }
@@ -716,6 +720,11 @@ impl Watch {
         }
     }
 
+    async fn drafted(&mut self) {
+        self.find(|event| matches!(event.event, SessionEvent::Draft { .. }).then_some(()))
+            .await;
+    }
+
     /// What the stream already holds, read without waiting.
     pub fn ready(&mut self) -> &[Sequenced] {
         let from = self.seen.len();
@@ -942,6 +951,10 @@ fn prompt_text(text: &str) -> Command {
     }
 }
 
+fn set_draft(text: String, writers: Option<DraftWriters>) -> Command {
+    Command::SetDraft { text, writers }
+}
+
 fn queued(key: &str) -> CommandAck {
     CommandAck::Queued {
         item: QueueItemId(key.into()),
@@ -1034,7 +1047,7 @@ async fn key_acts_once(api: &dyn SessionApi, cwd: &Path) {
 
     let first = api.send(&watch.id, key(FIRST), prompt()).await;
     let again = api.send(&watch.id, key(FIRST), prompt()).await;
-    let draft = Command::SetDraft { text: DRAFT.into() };
+    let draft = set_draft(DRAFT.into(), None);
     let reused = api.send(&watch.id, key(FIRST), draft).await;
     assert_eq!(first, Ok(queued(FIRST)));
     assert_eq!(again, first);
@@ -1327,7 +1340,8 @@ async fn detach_is_final(api: &dyn SessionApi, cwd: &Path) {
 }
 
 /// A command this build cannot name is refused under its wire name, and one
-/// whose feature the host does not advertise under that feature's key.
+/// whose feature the host does not advertise under that feature's key. An open
+/// in a background mode the host lacks is refused the same way.
 async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
     let watch = Watch::attach(api, &info.id, interactive()).await;
@@ -1335,13 +1349,79 @@ async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
     let future = Command::Unknown(json!({ TYPE_FIELD: FUTURE_COMMAND }));
     let refused = api.send(&watch.id, key(FIRST), future).await;
     assert_eq!(refused, Err(unsupported(FUTURE_COMMAND)));
-    if !info.host.features.contains_key(feature::SHELL) {
-        let shell = Command::Shell {
-            command: SHELL_COMMAND.into(),
-        };
-        let refused = api.send(&watch.id, key(SECOND), shell).await;
-        assert_eq!(refused, Err(unsupported(feature::SHELL)));
+    let shell = Command::Shell {
+        command: SHELL_COMMAND.into(),
+    };
+    let set_title = Command::SetTitle {
+        title: PROMPT.into(),
+    };
+    let set_cwd = Command::SetCwd {
+        cwd: cwd.to_path_buf(),
+    };
+    let set_plan_file = Command::SetPlanFile {
+        path: None,
+        shown: false,
+    };
+    let forget = Command::TaskForget {
+        call: ToolCallId(UNKNOWN_CALL.into()),
+        part: None,
+    };
+    let commands = [
+        (feature::SHELL, shell),
+        (feature::SET_TITLE, set_title),
+        (feature::SET_CWD, set_cwd),
+        (feature::SET_PLAN_FILE, set_plan_file),
+        (feature::TASK_FORGET, forget),
+        (feature::HOLD_WAKES, Command::HoldWakes { on: true }),
+    ];
+    let features = &info.host.features;
+    for (feature, command) in commands {
+        if !features.contains_key(feature) {
+            let refused = api.send(&watch.id, key(feature), command).await;
+            assert_eq!(refused, Err(unsupported(feature)));
+        }
     }
+    if !features.contains_key(feature::BACKGROUND_WAKE) {
+        let waking = OpenSession::New {
+            id: None,
+            cwd: cwd.to_path_buf(),
+            policy: Policy {
+                background: BackgroundMode::Wake,
+                ..policy()
+            },
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let refused = api.open(waking).await;
+        assert_eq!(refused, Err(unsupported(feature::BACKGROUND_WAKE)));
+    }
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// Else a plugin's draft would come back as the user's, to a client that was
+/// there and to one that attaches later.
+async fn draft_keeps_its_writers(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    let advertised = info.host.features.contains_key(feature::SET_DRAFT_WRITERS);
+    assert!(advertised, "{NOT_ADVERTISED}");
+    let mut watch = Watch::attach(api, &info.id, interactive()).await;
+
+    let drafts = [
+        (FIRST, Some(DraftWriters::Agent)),
+        (SECOND, None),
+        (THIRD, Some(DraftWriters::Unvouched)),
+    ];
+    for (nth, writers) in drafts {
+        let draft = set_draft(DRAFT.into(), writers.clone());
+        api.send(&watch.id, key(nth), draft)
+            .await
+            .expect(SEND_FAILED);
+        watch.drafted().await;
+        assert_eq!(watch.view.draft_writers, writers);
+    }
+    let late = Watch::attach(api, &info.id, interactive()).await;
+    assert_eq!(late.view.draft_writers, watch.view.draft_writers);
 
     api.close(info.id).await.expect(CLOSE_FAILED);
 }
@@ -1632,15 +1712,11 @@ async fn slow_subscriber_resumes(api: &dyn SessionApi, cwd: &Path) {
     let mut reader = Watch::attach(api, &session, interactive()).await;
     let mut slow = Watch::attach(api, &session, interactive()).await;
     for nth in 0..=SLOW_FEED_CAPACITY {
-        let draft = Command::SetDraft {
-            text: format!("{DRAFT} {nth}"),
-        };
+        let draft = set_draft(format!("{DRAFT} {nth}"), None);
         api.send(&reader.id, key(&format!("{DRAFT_KEY}-{nth}")), draft)
             .await
             .expect(SEND_FAILED);
-        reader
-            .find(|event| matches!(event.event, SessionEvent::Draft { .. }).then_some(()))
-            .await;
+        reader.drafted().await;
     }
 
     let read = slow.rest().await;

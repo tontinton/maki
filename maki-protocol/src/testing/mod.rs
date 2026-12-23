@@ -331,6 +331,7 @@ mod tests {
             },
             SessionEvent::Draft {
                 text: PROMPT.into(),
+                writers: None,
             },
         ]
         .into_iter()

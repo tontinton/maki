@@ -1561,14 +1561,19 @@ impl Driver {
                 Ok(CommandAck::Accepted)
             }
             Command::Config { change } => self.configure(change, model, by),
-            Command::SetDraft { text } => {
-                self.log
-                    .publish(None, Some(by.clone()), SessionEvent::Draft { text });
+            Command::SetDraft { text, writers } => {
+                let draft = SessionEvent::Draft { text, writers };
+                self.log.publish(None, Some(by.clone()), draft);
                 Ok(CommandAck::Accepted)
             }
+            Command::SetTitle { .. } => Err(unsupported(feature::SET_TITLE)),
+            Command::SetCwd { .. } => Err(unsupported(feature::SET_CWD)),
+            Command::SetPlanFile { .. } => Err(unsupported(feature::SET_PLAN_FILE)),
             Command::Rewind { to } => self.rewind(&to, by),
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
             Command::TaskStop { .. } => Err(unsupported(feature::TASK_STOP)),
+            Command::TaskForget { .. } => Err(unsupported(feature::TASK_FORGET)),
+            Command::HoldWakes { .. } => Err(unsupported(feature::HOLD_WAKES)),
             Command::SubagentSend { child, input } => self.send_to_subagent(&child, input, by),
             Command::Btw { id, question } => self.ask_btw(id, question, by),
             Command::Shell { .. } => Err(unsupported(feature::SHELL)),

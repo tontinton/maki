@@ -1568,3 +1568,120 @@ terminal. A body can hold several documents between plain lines, as a `batch` do
   fence of its own. So a splice sends the whole text, or the whole output of a terminal, as a
   `Replace` did. One that moves the head alone sends no text, except to a terminal, which shows
   what is below the head. A maki client reads the splice in the `_meta`.
+
+## 35. What a client sets on a session the host saves
+
+**Decision.** The host is about to write the session files of every client, the TUI's
+included. What only the TUI knew until now gets a command:
+- `Command::SetTitle { title }`, told as the `Title` that exists.
+- `Command::SetCwd { cwd }`, told as `SessionEvent::Cwd { cwd }`.
+- `Command::SetPlanFile { path, shown }`, told as `SessionEvent::PlanFile { path, shown }`.
+- `Command::TaskForget { call, part }`, told as `SessionEvent::TaskForgotten { call, part }`.
+- `Command::HoldWakes { on }`, told by no event.
+- `writers: Option<DraftWriters>` on `Command::SetDraft` and `SessionEvent::Draft`.
+- `BackgroundMode::Wake`: a result wakes the idle session while input may still come.
+- `RejectCode::StillRunning`: `TaskForget` named a task, or a part, that is not finished.
+
+This extends decisions 11, 16, 22, 25 and 29. All of it is additive (decision 2).
+
+**Why.** Two writers of one session file lose data, so the TUI has to say what it used to
+write. A host that cannot start a run by itself would also leave a TUI's background results
+waiting for the next prompt.
+
+**Consequences.**
+- **Not served yet.** Until the host does one of the commands it refuses it as `Unsupported`,
+  lists no key for it and publishes none of the new events. A prefix may still hold a
+  `PlanFile`, for a file that a `Config` named. The host refuses an open with `Wake` as
+  `background_wake`, since a host that can name `Wake` must not leave a client waiting for runs
+  that never start. An older host cannot name it: it reads `Unknown`, falls back to `Blocking`
+  and says nothing. So a client looks for the key in `SessionApi::info` before it opens with
+  `Wake`. `writers` works from the start, and every fold reads the new events.
+- **Keys.** Each command has its wire `type` as its key. `Wake` has `background_wake`, after
+  the field of `Policy` it goes in. `writers` changes what a draft may do, so it has
+  `set_draft_writers` (decision 22). A client keeps a draft a plugin wrote to itself when the
+  host lacks that key.
+- **Who may send them.** Any subscriber, as with every command, since none is read-only. What
+  a client sets is the session's, and the last one wins. `by` names who changed the title, the
+  folder, the plan file, the draft or the task list. A hold is the exception and belongs to its
+  sender.
+- **A resend** after the ack was lost for good, as over a host restart, sets the same value
+  again. A second `TaskForget` finds nothing and is accepted without an event. So is one for a
+  call the session never had, since what the sender wants holds already.
+- **Title.** The host makes it one line without control characters, because a title reaches
+  terminals as it is. A blank one is `invalid_value`. The event says what the host kept.
+- **Folder.** It is absolute and exists on the host, or it is `invalid_value`. The event names
+  it as the host resolved it. `SessionView::cwd` is `None` until the first `Cwd`, and until
+  then `SessionInfo::cwd` holds. Plugins, project config and trust belong to the folder the
+  process started in (decisions 10 and 27), so a worker of `maki serve` never lists `set_cwd`.
+  A TUI's own host will, as `/cd` always kept them too.
+- **The folder is no grant.** The root of the session's permissions stays the folder it opened
+  in, as with `/cd` in the TUI today: writes there go on unasked, and a write to the new folder
+  asks. The host must not rebuild the `PermissionManager` of a live session with the new folder.
+  Its built-in rule allows writes under its root, so any client could then give the agent a
+  folder by moving there. An open is another matter: it takes its root from the folder it opens
+  in, which is the recorded one for a `Resume` that names none.
+- **Who changes the directory.** Tools run in the cwd of the host's process, which every session
+  of that process shares. The host only records the folder and tells it. The TUI, whose host runs
+  in its own process, then changes the directory itself, for all its tabs, and only once the host
+  accepted. So a refused `SetCwd` moves nothing. A host whose process no client shares would have
+  to change the directory itself before it could list `set_cwd`.
+- **Plan file.** It is what the TUI stores as `plan_path` and `plan_written`: the file, and
+  whether the user was shown the finished plan. The event tells other clients, also after a
+  reconnect, that there is a plan to offer, and that there is none once one of them implemented
+  it. It is named after the file, since `SessionEvent::Plan` is the todo list.
+- **The mode leads.** `Mode::Plan` names the file too, but the plan outlives a switch to build
+  mode. So in plan mode the path in `Config` leads and no `PlanFile` repeats it. The fold sets
+  `SessionView::plan_file` from it, as not shown if it is another file than before, and a
+  `PlanFile` that names another one changes nothing about the path. The host refuses such a
+  `SetPlanFile` as `invalid_value`, one without a path included, so a client that implements the
+  plan leaves plan mode first. In build mode `PlanFile` alone says it.
+- **Which plan paths.** In plan mode the agent may write the plan file without asking, also after
+  a later open. So a path a client could pick freely would be a grant to write anywhere. The host
+  takes only one it named itself, or one inside the folder it keeps plans in, compared as the
+  write would land, with links and `..` followed. Any other is `invalid_value`. The file need not
+  exist, since the agent may not have written it yet. `Mode::Plan` in a `Config` or an open is the
+  same grant, and today the host takes any path there. The check comes with the command and has to
+  cover all three.
+- **Forgetting a task** names the call that opened it, as `TaskStop` and the TUI do. `part` names
+  one piece of a moved call by its `ToolPart::id`, since `/tasks` lists and deletes each on its
+  own. One that still runs, or that a plugin keeps open, is `still_running`: its agent would go on
+  writing to a task that is gone. With `part` only that piece has to be finished, and the others
+  may run on. `not_running` says the opposite, hence a code of its own.
+- **What the fold keeps of it.** The subagent and its thread go. The call stays, since the
+  transcript still draws its row. `SessionView::forgotten` holds the mark, for the call or for a
+  part, and a forgotten call takes its parts along. A subagent of one piece of the call is a task
+  of its own and stays. The totals of the root still count what the task spent.
+- **Forgotten for good.** An id names one call (decision 32), so a mark never has to go, and the
+  order of events does not matter. A later `Subagent` of the call, and what its child says, fold
+  to nothing. The marks are not in `CallState`, since a reset can drop the call (decision 31)
+  while its subagent, or a late report of its parts (decision 29), would still list the task. An
+  ask of the child still stands, as somebody may wait on it. The host's projection lets go of the
+  call too (`Projection::forget`), so its last part report says nothing.
+- **In the prefix**, `Cwd`, `PlanFile`, `Draft` and a `TaskForgotten` for each mark go with the
+  other state, ahead of the calls and the subagents.
+- **Draft writers.** It is what the TUI stores: not which part of the text a plugin wrote, but
+  what its writers were allowed. Any plugin text can turn a line into a command, so Enter weighs
+  the whole draft. `agent` means that each writer could send a prompt. `unvouched` means that
+  one could not or that nobody knows, and is what the session file calls `unknown`, a name every
+  open enum reserves. A value this build cannot name reads as `unvouched`. Names and exact
+  grants stay in the client that saw the plugin write, since they may change before the draft
+  comes back.
+- **The host cannot check** who wrote a draft, and takes the client's word as for any input.
+  An older client ignores `writers` and shows the text as the user's. No released build speaks
+  this protocol without it.
+- **An empty draft has no writers**, whatever the event says, so a view built from the prefix is
+  the same as a live one.
+- **Holding wakes.** A TUI starts no woken run while a form or question of its own is open, or
+  while the user has text to recover after an error. A compaction a plugin asked for waits for
+  the same moments, so a hold covers it too. Only the client knows of those. The host
+  keeps the hold beside the fold, as nothing a client draws changes with it. A hold is not
+  counted, and wakes wait while any subscription has one. It ends with its subscription, after
+  the rebind grace if only the stream dropped, so a client that is gone never holds a session for
+  good. After a host restart the client says it again. The host knows its own asks, the queue and
+  the open run, so nobody holds for those. A prompt runs all the same and takes the results along.
+  A `KeepAlive` wait runs on under a hold.
+- **On ACP** `still_running` is invalid params, as `not_running` is.
+- **On ACP v2** a maki client gets the events as `_sh.maki/cwd`, `_sh.maki/plan_file` and
+  `_sh.maki/task_forgotten`, and `writers` in `_sh.maki/draft`. A plain client gets none of them.
+  The commands have no extension method, since no host does them. `set_draft_writers` is one more
+  key in the agent's capability `_meta`, like any host feature.

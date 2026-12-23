@@ -1141,7 +1141,10 @@ mod tests {
             seq: Seq(seq),
             origin: None,
             by: None,
-            event: SessionEvent::Draft { text: DRAFT.into() },
+            event: SessionEvent::Draft {
+                text: DRAFT.into(),
+                writers: None,
+            },
         };
 
         for seq in 1..=CATCH_UP_LIMIT as u64 {

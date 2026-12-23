@@ -22,8 +22,8 @@ pub use ask::{
     ProjectAnswers, Question, QuestionOption, TrustAnswer,
 };
 pub use command::{
-    CancelTarget, Command, ConfigChange, Cursor, CursorSide, Image, ImageMediaType, Mode,
-    PromptInput,
+    CancelTarget, Command, ConfigChange, Cursor, CursorSide, DraftWriters, Image, ImageMediaType,
+    Mode, PromptInput,
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
@@ -50,8 +50,8 @@ pub use ui::{
     UiEvent, UiRequest, UiSupport, Viewport,
 };
 pub use view::{
-    CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, RunEnd, RunRecord, SessionView,
-    StreamingMessage, Subagent, ThreadView,
+    CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, PlanFile, RunEnd, RunRecord,
+    SessionView, StreamingMessage, Subagent, ThreadView,
 };
 
 #[cfg(test)]
@@ -126,7 +126,8 @@ mod tests {
     const OPTIONAL_FIELD_MARKERS: [&str; 2] = ["Option<", "serde(default"];
 
     trait Examples: Serialize + DeserializeOwned + PartialEq + Debug + VariantNames {
-        /// One per variant, in declaration order, `Unknown` left out.
+        /// Each variant in declaration order, `Unknown` left out. One with
+        /// serde defaults may follow its full example with a minimal one.
         fn examples() -> Vec<Self>;
         fn unknown(raw: Value) -> Self;
     }
@@ -218,6 +219,27 @@ mod tests {
                 ],
                 ..Message::default()
             },
+        }
+    }
+
+    fn set_draft(writers: Option<DraftWriters>) -> Command {
+        Command::SetDraft {
+            text: TEXT.into(),
+            writers,
+        }
+    }
+
+    fn draft(writers: Option<DraftWriters>) -> SessionEvent {
+        SessionEvent::Draft {
+            text: TEXT.into(),
+            writers,
+        }
+    }
+
+    fn set_plan_file() -> Command {
+        Command::SetPlanFile {
+            path: Some(PATH.into()),
+            shown: true,
         }
     }
 
@@ -775,6 +797,7 @@ mod tests {
                 RejectCode::InvalidValue,
                 RejectCode::CommandUsage,
                 RejectCode::NotRunning,
+                RejectCode::StillRunning,
                 RejectCode::LoginFailed,
                 RejectCode::LoginInProgress,
             ],
@@ -789,6 +812,7 @@ mod tests {
                 BackgroundMode::Blocking,
                 BackgroundMode::Detached,
                 BackgroundMode::KeepAlive { wait_ms: 60_000 },
+                BackgroundMode::Wake,
             ],
             QuestionMode as "question_mode" => [QuestionMode::Excluded, QuestionMode::Ask],
             Ask as "ask" => [
@@ -912,11 +936,19 @@ mod tests {
                 Command::Cancel { target: CancelTarget::All },
                 Command::Answer { ask: ask_id(), answer: AskAnswer::Dismissed },
                 Command::Config { change: ConfigChange::Fast { on: true } },
-                Command::SetDraft { text: TEXT.into() },
+                set_draft(Some(DraftWriters::Agent)),
+                set_draft(None),
+                Command::SetTitle { title: TEXT.into() },
+                Command::SetCwd { cwd: CWD.into() },
+                set_plan_file(),
+                Command::SetPlanFile { path: None, shown: false },
                 Command::Rewind { to: cursor() },
                 Command::Compact { instructions: Some(TEXT.into()) },
                 Command::Background { call: call() },
                 Command::TaskStop { call: call() },
+                Command::TaskForget { call: call(), part: Some(ITEM.into()) },
+                Command::TaskForget { call: call(), part: None },
+                Command::HoldWakes { on: true },
                 Command::SubagentSend { child: SessionId(CHILD.into()), input: input() },
                 Command::Btw { id: btw_id(), question: TEXT.into() },
                 Command::Shell { command: TEXT.into() },
@@ -925,6 +957,7 @@ mod tests {
                 Command::Ui { event: UiEvent::Closed { win: WinId(3) } },
                 Command::Attend { attendance: Attendance::Unattended, asks: ask_kinds() },
             ],
+            DraftWriters as "draft_writers" => [DraftWriters::Agent, DraftWriters::Unvouched],
             ImageMediaType as "image_media_type" => [
                 ImageMediaType::Png,
                 ImageMediaType::Jpeg,
@@ -982,6 +1015,8 @@ mod tests {
                 },
                 SessionEvent::PromptProgress { processed: 10, total: 20, cache: 5 },
                 SessionEvent::Background { tasks: vec![background_task()] },
+                SessionEvent::TaskForgotten { call: call(), part: Some(ITEM.into()) },
+                SessionEvent::TaskForgotten { call: call(), part: None },
                 SessionEvent::Queue { items: vec![queue_item()] },
                 SessionEvent::ItemDropped { item: item(), reason: DropReason::Cancelled },
                 SessionEvent::Usage {
@@ -995,6 +1030,8 @@ mod tests {
                 },
                 SessionEvent::Notice { text: TEXT.into() },
                 SessionEvent::Plan { entries: vec![plan_entry()] },
+                SessionEvent::PlanFile { path: Some(PATH.into()), shown: true },
+                SessionEvent::PlanFile { path: None, shown: false },
                 SessionEvent::Config { config: session_config() },
                 SessionEvent::Commands {
                     commands: vec![
@@ -1011,7 +1048,9 @@ mod tests {
                 SessionEvent::Keymaps { keymaps: vec![keymap()] },
                 SessionEvent::Hints { hints: vec![hint()], segments: vec![segment()] },
                 SessionEvent::Title { title: TEXT.into() },
-                SessionEvent::Draft { text: TEXT.into() },
+                SessionEvent::Cwd { cwd: CWD.into() },
+                draft(Some(DraftWriters::Unvouched)),
+                draft(None),
                 SessionEvent::Mcp { servers: vec![mcp_server()] },
                 SessionEvent::Btw { id: btw_id(), update: BtwUpdate::Done },
                 SessionEvent::Clients { clients: vec![attached_client()] },
@@ -1291,6 +1330,9 @@ mod tests {
     #[test_case(|| reads_without(&subagent(), &["plugin"]) ; "subagent")]
     #[test_case(|| reads_without(&subagent_end(), &["ended_at"]) ; "subagent_end")]
     #[test_case(|| reads_without(&markdown_line(), &["layout"]) ; "styled_line")]
+    #[test_case(|| reads_without(&draft(Some(DraftWriters::Agent)), &["writers"]) ; "draft")]
+    #[test_case(|| reads_without(&set_draft(Some(DraftWriters::Agent)), &["writers"]) ; "set_draft")]
+    #[test_case(|| reads_without(&set_plan_file(), &["path", "shown"]) ; "set_plan_file")]
     fn an_older_host_leaves_added_fields_out(check: fn()) {
         check();
     }
@@ -1310,6 +1352,8 @@ mod tests {
     #[test_case(|| reads_past_a_newer_field(&subagent_end(), "") ; "subagent_end")]
     #[test_case(|| reads_past_a_newer_field(&styled_line(), "") ; "styled_line")]
     #[test_case(|| reads_past_a_newer_field(&committed_image(), IMAGE_BLOCK) ; "image_block")]
+    #[test_case(|| reads_past_a_newer_field(&draft(None), "") ; "draft")]
+    #[test_case(|| reads_past_a_newer_field(&set_draft(None), "") ; "set_draft")]
     fn an_older_client_ignores_added_fields(check: fn()) {
         check();
     }
@@ -1320,7 +1364,8 @@ mod tests {
 
     fn wire_round_trip<T: Examples>() {
         let encoded = encoded::<T>();
-        let tags: Vec<Option<&str>> = encoded.iter().map(tag).collect();
+        let mut tags: Vec<Option<&str>> = encoded.iter().map(tag).collect();
+        tags.dedup();
         let known: Vec<Option<&str>> = T::VARIANTS
             .iter()
             .copied()
@@ -1343,7 +1388,7 @@ mod tests {
     }
 
     /// The serde types the crate's source declares, each with the examples it
-    /// needs: `None` for an enum, which `wire_round_trip` holds to one per
+    /// needs: `None` for an enum, which `wire_round_trip` holds to every
     /// variant, and for a struct one, plus a minimal one if a field is
     /// optional. Read from the source, so no list of them can go stale.
     fn declared_wire_types() -> BTreeMap<String, Option<usize>> {

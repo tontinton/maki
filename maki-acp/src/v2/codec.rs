@@ -1631,10 +1631,10 @@ mod tests {
 
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
-        AskResolver, BackgroundTask, BtwId, BtwUpdate, BufId, DropReason, EndReason, Failure, Hint,
-        Image, InstructionFile, KeyHint, Keymap, McpServer, McpStatus, Mode, QueueItem,
-        QueueItemId, QueuedWork, RunCause, RunId, Segment, SpanStyle, SteerKind, StopReason,
-        StyledSpan, SubagentOptions, TaskEnd, ToolContent, ToolInfo, UiRequest,
+        AskResolver, BackgroundTask, BtwId, BtwUpdate, BufId, DraftWriters, DropReason, EndReason,
+        Failure, Hint, Image, InstructionFile, KeyHint, Keymap, McpServer, McpStatus, Mode,
+        QueueItem, QueueItemId, QueuedWork, RunCause, RunId, Segment, SpanStyle, SteerKind,
+        StopReason, StyledSpan, SubagentOptions, TaskEnd, ToolContent, ToolInfo, UiRequest,
     };
     use maki_providers::{ImageMediaType, ImageSource};
     use serde_json::json;
@@ -1704,6 +1704,10 @@ mod tests {
     const OTHER_CALL: &str = "toolu_gone";
     const TOOL_BODY_UPDATE: &str = "_sh.maki/tool_body";
     const PART_BODY_UPDATE: &str = "_sh.maki/part_body";
+    const DRAFT_UPDATE: &str = "_sh.maki/draft";
+    const CWD_UPDATE: &str = "_sh.maki/cwd";
+    const TASK_FORGOTTEN_UPDATE: &str = "_sh.maki/task_forgotten";
+    const PLAN_FILE_UPDATE: &str = "_sh.maki/plan_file";
     const STATE_UPDATE: &str = "state_update";
     const REQUIRES_ACTION: &str = "requires_action";
     const RUNNING: &str = "running";
@@ -2048,6 +2052,31 @@ mod tests {
         }
     }
 
+    fn plugin_draft() -> SessionEvent {
+        SessionEvent::Draft {
+            text: TEXT.into(),
+            writers: Some(DraftWriters::Agent),
+        }
+    }
+
+    fn moved_folder() -> SessionEvent {
+        SessionEvent::Cwd { cwd: CWD.into() }
+    }
+
+    fn task_forgotten() -> SessionEvent {
+        SessionEvent::TaskForgotten {
+            call: call(),
+            part: None,
+        }
+    }
+
+    fn plan_file() -> SessionEvent {
+        SessionEvent::PlanFile {
+            path: Some(CWD.into()),
+            shown: true,
+        }
+    }
+
     fn compaction_started() -> SessionEvent {
         SessionEvent::Compaction {
             stage: CompactionStage::Started { auto: true },
@@ -2302,7 +2331,14 @@ mod tests {
                 }],
             },
             SessionEvent::Title { title: TEXT.into() },
-            SessionEvent::Draft { text: TEXT.into() },
+            SessionEvent::Draft {
+                text: TEXT.into(),
+                writers: None,
+            },
+            plugin_draft(),
+            moved_folder(),
+            task_forgotten(),
+            plan_file(),
             SessionEvent::Mcp {
                 servers: vec![McpServer {
                     name: TOOL.into(),
@@ -2748,6 +2784,15 @@ mod tests {
             request: UiRequest::Flash { text: TEXT.into() },
         };
         assert_eq!(kinds(&wired.event(ui)), expected);
+    }
+
+    #[test_case(plugin_draft(), DRAFT_UPDATE ; "draft")]
+    #[test_case(moved_folder(), CWD_UPDATE ; "cwd")]
+    #[test_case(task_forgotten(), TASK_FORGOTTEN_UPDATE ; "task_forgotten")]
+    #[test_case(plan_file(), PLAN_FILE_UPDATE ; "plan_file")]
+    fn session_state_v2_cannot_say_reaches_a_maki_peer_alone(event: SessionEvent, told: &str) {
+        assert_eq!(kinds(&Wired::new(Peer::Maki).event(event.clone())), [told]);
+        assert!(Wired::new(Peer::Plain).event(event).is_empty());
     }
 
     #[test]
