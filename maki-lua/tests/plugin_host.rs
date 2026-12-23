@@ -5891,14 +5891,15 @@ fn a_handler_parked_past_its_deadline_times_out() {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = format!(
-        r#"maki.api.register_tool({{
+        r#"local parked
+        maki.api.register_tool({{
             name = "{PARKED_PAST_DEADLINE_TOOL}",
             description = "parks past its deadline",
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
                 ctx:set_deadline(0)
-                maki.async.await(1, function(_) end)
+                maki.async.await(1, function(resume) parked = resume end)
                 return "should-not-reach"
             end
         }})"#,
@@ -7325,6 +7326,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
     host.load_source(
         "p",
         r#"
+        local parked
         maki.api.register_command({
             name = "/park",
             description = "parks forever",
@@ -7332,7 +7334,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
                 maki.async.run(function()
                     maki.ui.flash("task-ran")
                 end)
-                maki.async.await(1, function(_cb) end)
+                maki.async.await(1, function(resume) parked = resume end)
             end,
         })
         "#,
@@ -7355,6 +7357,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
     host.load_source(
         "p",
         r#"
+        local parked
         maki.api.register_command({
             name = "/stream",
             description = "streams job output while parked",
@@ -7362,7 +7365,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
                 maki.fn.jobstart("echo hi", {
                     on_stdout = function(_, line) maki.ui.flash("job:" .. line) end,
                 })
-                maki.async.await(1, function(_cb) end)
+                maki.async.await(1, function(resume) parked = resume end)
             end,
         })
         "#,
