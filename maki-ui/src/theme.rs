@@ -344,6 +344,11 @@ pub fn drop_session_layer(id: MakiId) {
     let removed = layers_lock().remove(&id);
     if removed.is_some() && showing_session() == Some(id) {
         apply(id, Layer::new());
+        if focused_lock().is_none() {
+            // Nothing is focused, so no layer shows any more. Leaving LAST on
+            // the retired id would keep reporting it as the showing session.
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }
 
@@ -668,9 +673,9 @@ pub struct Theme {
     pub input_border: Style,
     /// The rule under the transcript and around the input box. Unset keeps
     /// the mode colour at rest and `input_border` while the agent works. Set,
-    /// it wins in both states, so the busy dim no longer shows. A style with
-    /// no field set reads as unset, because that is what `style()` returns for
-    /// a key the theme leaves out.
+    /// it wins in both states, so the busy dim no longer shows. Only an absent
+    /// key reads as unset; an entry with no field set still wins over the
+    /// mode colour and the busy dim.
     pub separator: Option<Style>,
     pub accent: Style,
     pub active: Style,
