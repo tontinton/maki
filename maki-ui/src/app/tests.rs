@@ -4867,6 +4867,21 @@ fn help_modal_consumes_keys_and_esc_closes() {
 }
 
 #[test]
+fn ctrl_h_deletes_a_char_while_typing_and_opens_help_on_empty_input() {
+    let mut app = test_app();
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+    app.update(Msg::Key(key(KeyCode::Char('i'))));
+    // Legacy terminals send Backspace as 0x08, the same byte as Ctrl+H.
+    app.update(Msg::Key(kb::HELP.to_key_event()));
+    assert_eq!(app.input_box.buffer.value(), "h");
+    assert!(!app.help_modal.is_open());
+    app.update(Msg::Key(kb::HELP.to_key_event()));
+    assert_eq!(app.input_box.buffer.value(), "");
+    app.update(Msg::Key(kb::HELP.to_key_event()));
+    assert!(app.help_modal.is_open());
+}
+
+#[test]
 fn submit_exit_quits() {
     let mut app = test_app();
     let actions = app.handle_submit(Submission {

@@ -1444,7 +1444,7 @@ impl App {
         Some(zone)
     }
 
-    fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+    fn handle_ctrl(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) -> Option<Vec<Action>> {
         if !is_ctrl(&key) {
             return None;
         }
@@ -1473,6 +1473,14 @@ impl App {
             });
         }
         if key::HELP.matches(key) {
+            // shortcut: legacy terminals send Backspace as 0x08, Ctrl+H's byte, so with text in the input it reads as Backspace; on an empty input there is nothing to delete and it opens help.
+            if self.chat_accepts_input() && !self.input_box.buffer.is_empty() {
+                return Some(self.handle_chat_key(
+                    KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                    sight,
+                    mode,
+                ));
+            }
             return Some(self.run_builtin(BuiltinAction::Help));
         }
         if key::BACKGROUND.matches(key) {
@@ -1976,7 +1984,7 @@ impl App {
 
     /// Step 6, also what `ev.fallback()` runs for a key.
     fn handle_builtin_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) -> Vec<Action> {
-        if let Some(actions) = self.handle_ctrl(key) {
+        if let Some(actions) = self.handle_ctrl(key, sight, mode) {
             return actions;
         }
 
