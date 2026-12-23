@@ -375,6 +375,7 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
+| `allow_model_tier` | boolean | `true` | - | Let the model pick the subagent's model tier. Off, the subagent runs on the session model, or the tier `default_tier` names. |
 | `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model. |
 | `keep_days` | integer | `7` | -1 | Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. -1 keeps it forever. |
 | `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
