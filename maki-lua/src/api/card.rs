@@ -829,7 +829,6 @@ mod tests {
             annotation: None,
             input: None,
             raw_input: None,
-            output: None,
         }
     }
 

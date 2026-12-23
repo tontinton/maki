@@ -10,7 +10,9 @@ use std::mem;
 use std::sync::Arc;
 
 use maki_agent::tools::MAIN_TASK_ID;
-use maki_agent::{AgentEvent, Envelope, RunOrigin, SharedBuf, SubagentInfo, ToolOutput};
+use maki_agent::{
+    AgentEvent, Envelope, RunOrigin, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
+};
 use maki_config::ToolKey;
 use maki_lua::agent_autocmd::{self, host_event_for};
 use maki_protocol::{AskId, PermissionAsk, SessionId};
@@ -492,9 +494,7 @@ impl App {
             }
         }
         match event {
-            AgentEvent::ToolDone(done) if done.output.state().is_some() => {
-                self.bring_state(thread, &done.id);
-            }
+            AgentEvent::ToolDone(done) => self.bring_stored(thread, done),
             AgentEvent::LiveToolBuf { id, body } => match self.chat_of_thread(thread) {
                 Some(idx) => self.chats[idx].watch_buf(id.clone(), Arc::clone(body)),
                 None => self.tap(thread).bufs.push((id.clone(), Arc::clone(body))),
@@ -590,13 +590,16 @@ impl App {
         self.tapped.threads.remove(id);
     }
 
-    /// The receipt or result of `call` with its plugin state, for a row the
-    /// stream drew without it.
-    fn bring_state(&mut self, thread: &str, call: &str) {
+    /// Draws `call` again if the stream drew it before its output was stored,
+    /// so its row shares that output and has the plugin state in it. The row of
+    /// a moved call converts its output anyway, so only state is news to it.
+    fn bring_stored(&mut self, thread: &str, done: &ToolDoneEvent) {
         let child = self.child_of(thread);
+        let has_state = done.output.state().is_some();
         let drawn = self
-            .call_in(child.as_ref(), call)
+            .call_in(child.as_ref(), &done.id)
             .filter(|state| state.call.output.is_some())
+            .filter(|state| state.call.moved_at.is_none() || has_state)
             .map(|state| state.call.clone());
         if let Some(call) = drawn
             && let Some(idx) = self.chat_of_thread(thread)

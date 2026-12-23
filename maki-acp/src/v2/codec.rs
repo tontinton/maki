@@ -39,6 +39,7 @@ use std::iter::once;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::slice;
+use std::sync::Arc;
 
 use agent_client_protocol_schema::MaybeUndefined;
 use agent_client_protocol_schema::v2::{
@@ -542,7 +543,7 @@ impl Encoder {
         }
         let terminal = (bash && (call.output.is_none() || call.backgrounded))
             .then(|| ToolCallContent::from(Terminal::new(id.clone())));
-        let output = call.output.as_ref();
+        let output = call.output.as_deref();
         let images: Vec<Picture<'_>> = match self.peer {
             Peer::Plain if linked.is_empty() => carried_images(call).collect(),
             _ => linked,
@@ -1168,12 +1169,12 @@ fn stored_call(thread: &ThreadView, result: &CallResult<'_>) -> ToolCall {
         written_path: None,
         backgrounded: false,
         parts: Vec::new(),
-        output: Some(ToolOutput {
+        output: Some(Arc::new(ToolOutput {
             text: result.text.to_owned(),
             content: None,
             instructions: Vec::new(),
             images: Vec::new(),
-        }),
+        })),
         header: None,
         duration_ms: None,
         moved_at: None,
@@ -1615,7 +1616,6 @@ fn subagent_stop(end: &SubagentEnd) -> Option<AcpStopReason> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::Arc;
 
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
@@ -1974,7 +1974,7 @@ mod tests {
                 written_path: None,
                 backgrounded: false,
                 parts: Vec::new(),
-                output,
+                output: output.map(Arc::new),
                 header: Some(line(TEXT)),
                 duration_ms: Some(DURATION_MS),
                 moved_at: Some(MOVED_AT),

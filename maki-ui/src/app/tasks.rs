@@ -521,7 +521,7 @@ impl App {
         if let Some(EndOutput::Result(stored)) = &left {
             let facts = CallFacts {
                 subagent: None,
-                stored: stored.as_deref(),
+                stored: stored.as_ref(),
             };
             chat.moved_call_ended(call, facts);
         }

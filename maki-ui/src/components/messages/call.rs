@@ -28,9 +28,9 @@ use crate::components::{BackgroundBadge, BackgroundOutcome, ToolStatus};
 pub struct CallFacts<'a> {
     /// The subagent the call opened, which names the row.
     pub subagent: Option<&'a Subagent>,
-    /// The output the session keeps for the call, for the plugin state in it,
-    /// which never crosses the wire.
-    pub stored: Option<&'a ToolOutput>,
+    /// What the tab keeps of the call's output: its result, or the receipt of
+    /// one that moved. It has the plugin state, which never crosses the wire.
+    pub stored: Option<&'a Arc<ToolOutput>>,
 }
 
 pub struct CallRow {
@@ -43,14 +43,13 @@ pub struct CallRow {
     pub(super) header: Option<BufferSnapshot>,
     pub(super) annotation: Option<String>,
     pub(super) raw_input: Option<Arc<Value>>,
-    pub(super) output: Option<ToolOutput>,
+    pub(super) output: Option<Arc<ToolOutput>>,
     pub(super) badge: Option<BackgroundBadge>,
 }
 
 impl CallRow {
     pub fn new(call: &ToolCall, facts: CallFacts<'_>) -> Self {
         let name = facts.subagent.map(|subagent| &subagent.name);
-        let state = facts.stored.and_then(ToolOutput::state);
         Self {
             id: call.id.0.clone(),
             tool: Arc::from(call.tool.as_str()),
@@ -65,8 +64,8 @@ impl CallRow {
             raw_input: call.raw_input.clone().map(Arc::new),
             output: call
                 .output
-                .as_ref()
-                .map(|output| agent_output(output, state.cloned())),
+                .as_deref()
+                .map(|output| row_output(call, output, facts.stored)),
             badge: badge(call),
         }
     }
@@ -127,6 +126,22 @@ fn badge(call: &ToolCall) -> Option<BackgroundBadge> {
             .ended_at
             .map(|_| BackgroundOutcome::of_ended_call(&call.status)),
     })
+}
+
+/// Shares what is stored for a call that never moved. For one that did, that
+/// can be the receipt while `output` is the result.
+fn row_output(
+    call: &ToolCall,
+    output: &WireOutput,
+    stored: Option<&Arc<ToolOutput>>,
+) -> Arc<ToolOutput> {
+    match stored {
+        Some(stored) if call.moved_at.is_none() => Arc::clone(stored),
+        _ => {
+            let state = stored.and_then(|stored| stored.state()).cloned();
+            Arc::new(agent_output(output, state))
+        }
+    }
 }
 
 /// The output as the agent's own type, which the rows still render. It goes

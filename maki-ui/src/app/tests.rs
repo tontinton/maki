@@ -480,7 +480,6 @@ pub(crate) fn tool_start(id: &str, tool: &str) -> AgentEvent {
         annotation: None,
         input: None,
         raw_input: None,
-        output: None,
         render_header: None,
     }))
 }
@@ -2862,7 +2861,6 @@ fn cancel_resets_all_chats_and_indices() {
             annotation: None,
             input: None,
             raw_input: None,
-            output: None,
             render_header: None,
         })),
         TASK_ID,
@@ -3280,7 +3278,6 @@ fn double_esc_cancels_flushes_and_fails_tools() {
         annotation: None,
         input: None,
         raw_input: None,
-        output: None,
         render_header: None,
     }))));
 
@@ -4920,7 +4917,6 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         annotation: None,
         input: None,
         raw_input: None,
-        output: None,
         render_header: None,
     }))));
 
@@ -6458,7 +6454,6 @@ fn parent_done_reconciles_unresolved_children_and_tools() {
         annotation: None,
         input: None,
         raw_input: None,
-        output: None,
         render_header: None,
     }))));
     app.update(subagent_msg(
@@ -6469,7 +6464,6 @@ fn parent_done_reconciles_unresolved_children_and_tools() {
             annotation: None,
             input: None,
             raw_input: None,
-            output: None,
             render_header: None,
         })),
         "task1",
@@ -6629,7 +6623,6 @@ fn start_running_item_and_agent_tool(app: &mut App) {
         annotation: None,
         input: None,
         raw_input: None,
-        output: None,
         render_header: None,
     }))));
 }
@@ -6701,7 +6694,6 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
         annotation: None,
         input: None,
         raw_input: None,
-        output: None,
         render_header: None,
     }))));
     start_subagent(&mut app, "task1", "research");
@@ -6713,7 +6705,6 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
             annotation: None,
             input: None,
             raw_input: None,
-            output: None,
             render_header: None,
         })),
         "task1",
@@ -6758,7 +6749,6 @@ fn main_shell_exclusion_does_not_protect_same_id_in_child_chat() {
             annotation: None,
             input: None,
             raw_input: None,
-            output: None,
             render_header: None,
         })),
         "task1",
@@ -11243,7 +11233,6 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
         annotation: None,
         input: None,
         raw_input: None,
-        output: None,
         render_header: None,
     }))));
     assert_eq!(app.main_chat().in_progress_count(), 1);

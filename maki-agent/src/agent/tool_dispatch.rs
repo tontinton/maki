@@ -934,7 +934,6 @@ async fn run_native_tool(
         annotation: invocation.start_annotation(),
         input: None,
         raw_input: Some(input.clone()),
-        output: invocation.start_output(ctx),
     };
     if origin.is_model() {
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
@@ -1072,7 +1071,6 @@ fn emit_raw_start(
         annotation: None,
         input: None,
         raw_input: Some(input.clone()),
-        output: None,
     };
     let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }

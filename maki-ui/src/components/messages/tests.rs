@@ -10,8 +10,8 @@ use crate::theme::Theme;
 use crate::wrap;
 use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
-    AgentEvent, GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput,
-    ToolOutput,
+    AgentEvent, GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, TextOutput,
+    ToolInput, ToolOutput,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
@@ -129,7 +129,6 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
         annotation: None,
         input: None,
         raw_input: None,
-        output: None,
         render_header: None,
     }
 }
@@ -586,7 +585,6 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
             code: code.into(),
         }),
         raw_input: None,
-        output: None,
         render_header: None,
     });
 }
@@ -3272,17 +3270,55 @@ fn header_text(panel: &MessagesPanel, id: &str) -> String {
 
 fn receive_receipt(panel: &mut MessagesPanel, receipt: &str) {
     let moved = ToolCall {
-        output: Some(WireOutput {
+        output: Some(Arc::new(WireOutput {
             text: receipt.into(),
             content: None,
             instructions: Vec::new(),
             images: Vec::new(),
-        }),
+        })),
         backgrounded: true,
         moved_at: Some(now_ms()),
         ..call(MOVABLE_ID, BASH_TOOL_NAME, WireStatus::Done)
     };
     show(panel, &moved);
+}
+
+/// The session keeps the output the row shows, so the images of the committed
+/// result make a copy only when that output has none.
+#[test_case(true ; "that_has_its_images")]
+#[test_case(false ; "that_has_none")]
+fn a_stored_output_is_copied_only_to_add_images(has_images: bool) {
+    let source = ImageSource::new(ImageMediaType::Png, Arc::from(UNDECODABLE_IMAGE));
+    let images = [source];
+    let stored = Arc::new(ToolOutput::Plain(TextOutput {
+        images: if has_images {
+            images.to_vec()
+        } else {
+            Vec::new()
+        },
+        ..RECEIPT.into()
+    }));
+    let mut panel = panel_with_tools(&[(MOVABLE_ID, BASH_TOOL_NAME)]);
+    let facts = CallFacts {
+        subagent: None,
+        stored: Some(&stored),
+    };
+    panel.tool_call(CallRow::new(&finished(MOVABLE_ID), facts));
+
+    for returned in [&[][..], &images] {
+        assert!(shares_output(&panel, &stored));
+        panel.attach_images(MOVABLE_ID, returned);
+    }
+
+    assert_eq!(shares_output(&panel, &stored), has_images);
+    let shown = panel.messages[0].tool_output.as_ref().unwrap();
+    assert_eq!(shown.images().len(), images.len());
+    assert_eq!(stored.images().len(), usize::from(has_images));
+}
+
+fn shares_output(panel: &MessagesPanel, stored: &Arc<ToolOutput>) -> bool {
+    let shown = panel.messages[0].tool_output.as_ref();
+    shown.is_some_and(|shown| Arc::ptr_eq(shown, stored))
 }
 
 fn moved_panel() -> MessagesPanel {

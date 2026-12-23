@@ -453,12 +453,7 @@ impl App {
         let id = &call.id;
         let facts = CallFacts {
             subagent: subagent_of(&self.view, child, id),
-            stored: self
-                .state
-                .session
-                .tool_outputs()
-                .get(&id.0)
-                .map(Arc::as_ref),
+            stored: self.state.session.tool_outputs().get(&id.0),
         };
         self.chats[idx].tool_call(call, facts);
     }
@@ -1490,6 +1485,67 @@ mod tests {
         let tab = app.tab_of_call(None, MOVED_ID).unwrap();
         assert_eq!(state_in(tab), Some(json!(FINAL_STATE)));
         assert_eq!(state_in(MAIN_CHAT), Some(json!(RECEIPT_STATE)));
+    }
+
+    fn shown_in(app: &App, idx: usize, call: &str) -> Option<String> {
+        let row = app.chats[idx].tool_message(call)?;
+        row.tool_output.map(|output| output.as_text())
+    }
+
+    /// The session keeps only the receipt of a moved call.
+    #[test_case(Ahead::Tap ; "the_tap_ahead")]
+    #[test_case(Ahead::Host ; "the_host_ahead")]
+    fn the_tab_of_a_moved_call_shows_its_result_not_the_receipt(ahead: Ahead) {
+        let mut app = streaming_app();
+        let ended = moved_call_ended(MOVED_ID, TaskEnd::Finished, Some(FINAL_OUTPUT));
+        let envelopes = [tool_start(MOVED_ID, SLOW_TOOL), moved_done(MOVED_ID), ended];
+
+        feed(&mut app, &envelopes.map(of_run), ahead);
+
+        let stored = &app.state.session.tool_outputs()[MOVED_ID];
+        assert_eq!(stored.as_text(), MOVE_RECEIPT);
+        let tab = app.tab_of_call(None, MOVED_ID).unwrap();
+        assert_eq!(shown_in(&app, tab, MOVED_ID).unwrap(), FINAL_OUTPUT);
+        assert_eq!(shown_in(&app, MAIN_CHAT, MOVED_ID).unwrap(), MOVE_RECEIPT);
+    }
+
+    /// Drawn again from the fold, which has the result, while the session still
+    /// has the receipt.
+    #[test]
+    fn a_resync_shows_the_result_of_a_moved_call_not_its_receipt() {
+        let mut app = streaming_app();
+        let call = ContentBlock::tool_use(MOVED_ID, SLOW_TOOL, json!({}));
+        let receipt = ContentBlock::tool_result(MOVED_ID, MOVE_RECEIPT, false);
+        let envelopes = [
+            tool_start(MOVED_ID, SLOW_TOOL),
+            committed(Role::Assistant, vec![call]),
+            moved_done(MOVED_ID),
+            committed(Role::User, vec![receipt]),
+            moved_call_ended(MOVED_ID, TaskEnd::Finished, Some(FINAL_OUTPUT)),
+        ];
+        let mut projection = projection();
+        let mut view = Box::<SessionView>::default();
+        for envelope in envelopes.map(of_run) {
+            app.record(envelope.duplicate());
+            for told in project(&mut projection, envelope) {
+                view.apply(&told.event);
+            }
+        }
+
+        app.resync(Resync {
+            view,
+            run: Some(1),
+            attached: false,
+            missed_end: false,
+            rewind_taken: None,
+        });
+
+        let stored = &app.state.session.tool_outputs()[MOVED_ID];
+        assert_eq!(stored.as_text(), MOVE_RECEIPT);
+        let tab = app.tab_of_call(None, MOVED_ID).unwrap();
+        for chat in [MAIN_CHAT, tab] {
+            assert_eq!(shown_in(&app, chat, MOVED_ID).unwrap(), FINAL_OUTPUT);
+        }
     }
 
     /// It left no result, so its tab must not pass the receipt off as one.

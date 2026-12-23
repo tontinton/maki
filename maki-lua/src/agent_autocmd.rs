@@ -513,7 +513,6 @@ mod tests {
                 annotation: None,
                 input: None,
                 raw_input: None,
-                output: None,
             })),
             tool_done(),
             turn_complete(no_reply(), Some(150_000)),

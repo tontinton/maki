@@ -823,13 +823,15 @@ impl Prefix {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
     use std::iter::once;
+    use std::pin::pin;
 
     use futures::StreamExt;
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskKinds, Attendance, ClientInfo, ClientKind, SessionId, SpanStyle, StyledLine, StyledSpan,
-        ToolCall, ToolCallId, ToolPart, ToolStatus, UiSupport,
+        ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus, UiSupport,
     };
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -856,6 +858,8 @@ mod tests {
     const OTHER_EPOCH: &str = "an epoch of another host";
     /// Titles after the cut, fewer than `RETAINED` with the end.
     const MISSED: u64 = 2;
+    /// The fold, the log and the three that read it.
+    const HOLDERS: usize = 5;
     const NOT_REBOUND: &str = "the ended log refused a rebind within its grace";
     const REBOUND: &str = "the ended log took back what it should not";
 
@@ -922,6 +926,45 @@ mod tests {
 
         let expected: Vec<Seq> = (after + 1..=TITLES).map(Seq).collect();
         assert_eq!(catch_up(&mut subscription).await, expected);
+    }
+
+    /// An output can be megabytes, so nobody gets a copy of their own: not the
+    /// log, its fold, a live reader, one that resumes or one that attaches.
+    #[tokio::test]
+    async fn an_output_is_shared_by_the_log_its_fold_and_every_subscriber() {
+        let mut log = log();
+        let mut live = log.attach(subscriber(), None, None);
+        let resume = ResumePoint {
+            epoch: log.epoch.clone(),
+            seq: log.head,
+        };
+        let output = Arc::new(ToolOutput {
+            text: TITLE.into(),
+            content: None,
+            instructions: Vec::new(),
+            images: Vec::new(),
+        });
+        let call = ToolCall {
+            output: Some(Arc::clone(&output)),
+            ..moved_call()
+        };
+        log.publish(None, None, SessionEvent::ToolCall { call });
+        let mut resumed = log.attach(subscriber(), Some(resume), None);
+        let mut attached = log.attach(subscriber(), None, None);
+
+        let folded = &log.view.root.calls[&ToolCallId(CALL.into())].call;
+        let mut held: Vec<_> = folded.output.clone().into_iter().collect();
+        held.extend(log.tail.iter().filter_map(|it| output_of(&it.event.event)));
+        for reader in [&mut live, &mut resumed, &mut attached] {
+            let events = reader.events.by_ref();
+            let outputs = events.filter_map(|told| ready(output_of(&told.event)));
+            held.push(pin!(outputs).next().await.unwrap());
+        }
+
+        assert_eq!(held.len(), HOLDERS);
+        for held in held {
+            assert!(Arc::ptr_eq(&held, &output));
+        }
     }
 
     #[test_case(Some(false), 1 ; "another_epoch")]
@@ -1121,6 +1164,13 @@ mod tests {
                 text: text.into(),
                 style: SpanStyle::Default,
             }],
+        }
+    }
+
+    fn output_of(event: &SessionEvent) -> Option<Arc<ToolOutput>> {
+        match event {
+            SessionEvent::ToolCall { call } => call.output.clone(),
+            _ => None,
         }
     }
 

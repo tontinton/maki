@@ -1,6 +1,7 @@
-//! The copy a host folds of what an in-process UI renders itself, until the
-//! UI reads `SessionEvent`s (WP15). `AgentEvent` is no `Clone` on purpose, so
-//! the copy is spelled out here, where a new variant has to be classified.
+//! The copy a host folds while the TUI records the same events for what no
+//! `SessionEvent` carries, like plugin state and transcripts (WP15).
+//! `AgentEvent` is no `Clone` on purpose, so the copy is spelled out here,
+//! where a new variant has to be classified.
 
 use crate::types::{AgentEvent, Envelope, TurnCompleteEvent};
 

@@ -537,7 +537,6 @@ pub struct ToolStartEvent {
     pub annotation: Option<String>,
     pub input: Option<ToolInput>,
     pub raw_input: Option<serde_json::Value>,
-    pub output: Option<ToolOutput>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -589,14 +588,6 @@ impl ToolDoneEvent {
             ToolOutput::Plain(message.into()),
             true,
         )
-    }
-
-    /// How long the call ran before this result, a receipt's until the move.
-    /// Zero when dispatch did not time it.
-    pub fn ran_for(&self) -> Duration {
-        self.call
-            .as_ref()
-            .map_or(Duration::ZERO, |call| call.duration)
     }
 
     pub fn written_path(&self) -> Option<&str> {

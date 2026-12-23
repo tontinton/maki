@@ -1288,7 +1288,6 @@ mod tests {
             annotation: None,
             input: None,
             raw_input: None,
-            output: None,
             render_header: None,
         }))
     }
@@ -2233,7 +2232,6 @@ mod tests {
             annotation: Some(DEADLINE.into()),
             input: None,
             raw_input: Some(json!({ "command": COMMAND })),
-            output: None,
             render_header: Some(BufferSnapshot::plain_text(COMMAND.into())),
         }))
     }
@@ -2584,12 +2582,12 @@ mod tests {
 
     fn with_output(call: ToolCall, text: &str) -> ToolCall {
         ToolCall {
-            output: Some(WireOutput {
+            output: Some(Arc::new(WireOutput {
                 text: text.into(),
                 content: None,
                 instructions: Vec::new(),
                 images: Vec::new(),
-            }),
+            })),
             ..call
         }
     }

@@ -1,8 +1,10 @@
 //! The contract between a session host and its frontends. It is plain data
-//! that can cross a wire, so no `Arc`, channel, closure or pointer, and every
-//! enum has an `Unknown` an older peer can carry (decision 2). `Message` is
-//! the one exception: it is provider data already on disk, and it follows
-//! its own `LOG_FORMAT_VERSION` rule.
+//! that can cross a wire, so no channel, closure or pointer, and every enum
+//! has an `Unknown` an older peer can carry (decision 2). An immutable `Arc`
+//! around our own data is allowed: it saves copies in the process and does
+//! not show on the wire (decision 18). `Message` is the one exception: it is
+//! provider data already on disk, and it follows its own
+//! `LOG_FORMAT_VERSION` rule.
 
 mod ask;
 mod command;
@@ -58,6 +60,7 @@ mod tests {
     use std::fmt::Debug;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use maki_providers::{ContentBlock, ImageSource, Message};
     use serde::Serialize;
@@ -461,7 +464,7 @@ mod tests {
             written_path: Some(PATH.into()),
             backgrounded: true,
             parts: vec![tool_part()],
-            output: Some(tool_output()),
+            output: Some(Arc::new(tool_output())),
             header: Some(styled_line()),
             duration_ms: Some(1500),
             moved_at: Some(1_700_000_000_000),

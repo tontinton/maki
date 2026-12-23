@@ -155,7 +155,10 @@ impl Segment {
             .map(|(source, fallback)| {
                 previous
                     .next()
-                    .filter(|image| Arc::ptr_eq(&image.source().data, &source.data))
+                    .filter(|image| {
+                        let shown = &image.source().data;
+                        Arc::ptr_eq(shown, &source.data) || *shown == source.data
+                    })
                     .unwrap_or_else(|| InlineImage::new(source, fallback))
             })
             .collect();

@@ -1,6 +1,7 @@
 use std::ops::Not;
 use std::path::PathBuf;
 use std::slice;
+use std::sync::Arc;
 
 use maki_providers::{Message, StopReason as ProviderStopReason, TaskEnd as ProviderTaskEnd};
 use serde::{Deserialize, Serialize};
@@ -428,8 +429,9 @@ pub struct ToolCall {
     pub backgrounded: bool,
     /// The pieces of a moved call, like the `bash` children of a `batch`.
     pub parts: Vec<ToolPart>,
-    /// Set once the call ended.
-    pub output: Option<ToolOutput>,
+    /// Set once the call ended. One output can be megabytes, so the log, the
+    /// folds and the subscribers of a process share it.
+    pub output: Option<Arc<ToolOutput>>,
     /// `summary` as the tool styled it, for a tool that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<StyledLine>,

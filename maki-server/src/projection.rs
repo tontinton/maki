@@ -306,7 +306,8 @@ impl Call {
 
     /// What a result says of the call, a receipt and a final one alike. A
     /// final one carries no record, so the time the receipt measured stands.
-    fn take_result(&mut self, done: ToolDoneEvent) {
+    /// `images` are those no committed message will have.
+    fn take_result(&mut self, done: ToolDoneEvent, images: Vec<Image>) {
         let written_path = done.written_path().map(PathBuf::from);
         let ToolDoneEvent {
             id: _,
@@ -334,20 +335,20 @@ impl Call {
             told.raw_input = Some(record.input);
         }
         told.written_path = written_path;
-        told.output = Some(tool_output(&output));
+        told.output = Some(Arc::new(ToolOutput {
+            images,
+            ..tool_output(&output)
+        }));
     }
 
     /// The end of a moved call. One that left no result keeps its receipt as
     /// its output, the only thing the model ever got for it.
     fn end_moved(&mut self, MovedEnd { end, done, at }: MovedEnd) {
         if let Some(done) = done {
-            let images = images_beside_text(&done.output);
-            self.take_result(*done);
             // The notice to the model is text alone, so no committed message
             // has them.
-            if let Some(output) = &mut self.told.output {
-                output.images = images;
-            }
+            let images = images_beside_text(&done.output);
+            self.take_result(*done, images);
         }
         let told = &mut self.told;
         told.status = match end {
@@ -694,8 +695,7 @@ impl<M: FnMut() -> String> Projection<M> {
                 self.stream(session).0.calls.insert(id, call);
             }
             AgentEvent::ToolStart(start) => {
-                // `input` is `raw_input` typed, and no tool starts with an
-                // `output`.
+                // `input` is `raw_input` typed.
                 let ToolStartEvent {
                     id,
                     tool,
@@ -704,7 +704,6 @@ impl<M: FnMut() -> String> Projection<M> {
                     raw_input,
                     render_header,
                     input: _,
-                    output: _,
                 } = *start;
                 let (stream, _) = self.stream(session);
                 let call = stream
@@ -1165,7 +1164,7 @@ impl<M: FnMut() -> String> Projection<M> {
                 call.start_note = None;
             }
         }
-        call.take_result(done);
+        call.take_result(done, Vec::new());
         call.told.backgrounded = backgrounded;
         out.push(call.event());
         if !backgrounded {
@@ -1980,7 +1979,6 @@ mod tests {
             annotation: None,
             input: None,
             raw_input: Some(json!({ "command": SUMMARY })),
-            output: None,
         }))
     }
 
@@ -2482,7 +2480,6 @@ mod tests {
             annotation: note.map(str::to_owned),
             input: None,
             raw_input: None,
-            output: None,
         })))
     }
 

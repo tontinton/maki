@@ -510,7 +510,7 @@ mod tests {
     use maki_protocol::{
         CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
         PromptInput, QueuedWork, RunCause, SessionApi, SessionEvent, SessionId, SessionView,
-        SubscribeRequest, SubscriptionId,
+        SubscribeRequest, SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
@@ -629,6 +629,7 @@ maki.api.register_tool({
     const STORED_INPUT: u64 = 70_000;
     const SPEND_LOST: &str = "a resume counts on from what the file says was spent";
     const READS_IDLE: &str = "the tab reads as idle while the session works";
+    const NO_OUTPUT: &str = "the call ended with an output";
     const NOTHING_TO_STOP: &str = "no host update here ends a task";
     const TURN_EVENTS: &str = "Turn";
     const TOOL_EVENTS: &str = "Tool";
@@ -1523,6 +1524,30 @@ maki.api.register_tool({
         );
     }
 
+    /// An output can be megabytes, so the folds of the host and the tab share
+    /// one, and the row shows the one the session keeps.
+    #[test_case(Order::TapFirst ; "the_tap_ahead")]
+    #[test_case(Order::HostFirst ; "the_host_ahead")]
+    #[test_case(Order::InTurn ; "in_turn")]
+    fn an_output_is_shared_by_all_that_hold_it(order: Order) {
+        let mut world = world([echo(), Step::new(answer(FIRST_ANSWER))]);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        take(&mut app, &world.handles, said, order);
+
+        let phone = Phone::attach(&world.handles);
+        let id = ToolCallId(ECHO_CALL.into());
+        let [of_host, of_tab] = [&phone.view, app.told()]
+            .map(|view| view.root.calls[&id].call.output.as_ref().expect(NO_OUTPUT));
+        assert!(Arc::ptr_eq(of_host, of_tab));
+
+        let row = app.main_chat().tool_message(ECHO_CALL);
+        let shown = row.and_then(|row| row.tool_output).expect(NO_OUTPUT);
+        let stored = &app.state.session.tool_outputs()[ECHO_CALL];
+        assert!(Arc::ptr_eq(&shown, stored));
+    }
+
     /// The host may have told the start of the run by the Esc, or the tab has
     /// yet to read of it. Neither run nor bubble of the cut one comes back.
     #[test_case(false ; "before_the_tab_heard_it_start")]
@@ -1591,7 +1616,8 @@ maki.api.register_tool({
     struct Phone<'a> {
         host: &'a LocalHost,
         subscription: SubscriptionId,
-        transcript: Vec<MessageId>,
+        /// The host's fold, as it told it on the attach.
+        view: SessionView,
     }
 
     impl<'a> Phone<'a> {
@@ -1622,7 +1648,7 @@ maki.api.register_tool({
                 Self {
                     host,
                     subscription: subscription.id,
-                    transcript: view.root.transcript.into_iter().map(|it| it.id).collect(),
+                    view,
                 }
             })
         }
@@ -2261,7 +2287,8 @@ maki.api.register_tool({
             take(&mut app, &world.handles, said, Order::InTurn);
         }
         let phone = Phone::attach(&world.handles);
-        let second = phone.transcript[phone.transcript.len() - 2].clone();
+        let transcript = &phone.view.root.transcript;
+        let second = transcript[transcript.len() - 2].id.clone();
         phone.send(Command::Rewind {
             to: Cursor {
                 message: second,

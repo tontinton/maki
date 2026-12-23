@@ -332,20 +332,13 @@ impl MessagesPanel {
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
-        let index = self
-            .tool_index(&event.id)
-            .unwrap_or_else(|| self.open_row(event.id.clone(), Arc::clone(&event.tool)));
+        let index = self.open_row(event.id, event.tool);
         let msg = &mut self.messages[index];
-        if let DisplayRole::Tool(tool) = &mut msg.role {
-            tool.name = event.tool;
-        }
         msg.text = event.summary;
         msg.tool_input = event.input.map(Arc::new);
         msg.tool_raw_input = event.raw_input.map(Arc::new);
-        msg.tool_output = event.output.map(Arc::new);
         msg.annotation = event.annotation;
         msg.render_header = event.render_header;
-        self.rebuild_tool_segment(&event.id);
     }
 
     /// The call's whole state, replacing what its row showed of the last one.
@@ -410,7 +403,7 @@ impl MessagesPanel {
             if let Some(shown) = &msg.tool_output {
                 add_images(&mut output, shown.images());
             }
-            let fell_back = show_output(msg, Arc::new(output), max_output_lines);
+            let fell_back = show_output(msg, output, max_output_lines);
             if fell_back && !moved && self.watching(&id) {
                 // The plugin streamed a body but none ever landed: this is
                 // the raw llm_output glitch users report.
@@ -474,7 +467,7 @@ impl MessagesPanel {
     pub fn attach_images(&mut self, tool_id: &str, images: &[ImageSource]) {
         self.update_tool(tool_id, |msg| {
             if let Some(output) = &mut msg.tool_output {
-                add_images(Arc::make_mut(output), images);
+                add_images(output, images);
             }
         });
     }
@@ -2018,12 +2011,14 @@ fn show_output(msg: &mut DisplayMessage, output: Arc<ToolOutput>, max_lines: usi
 }
 
 /// The images a call returned beside its text. An output that has its own
-/// keeps those, so each is drawn once.
-fn add_images(output: &mut ToolOutput, images: &[ImageSource]) {
-    if !output.images().is_empty() {
+/// keeps those, so each is drawn once. The session shares the output, so it is
+/// copied only when there is something to add.
+fn add_images(output: &mut Arc<ToolOutput>, images: &[ImageSource]) {
+    if images.is_empty() || !output.images().is_empty() {
         return;
     }
-    if let ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text) = output
+    if let ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text) =
+        Arc::make_mut(output)
     {
         text.images = images.to_vec();
     }

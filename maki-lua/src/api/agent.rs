@@ -3625,7 +3625,6 @@ mod tests {
                 annotation: None,
                 input: None,
                 raw_input: None,
-                output: None,
             }))),
             own(AgentEvent::ToolPending {
                 id: CALL_ID.into(),

@@ -459,7 +459,7 @@ pub(crate) fn call_results(message: &Message) -> (Vec<CallResult<'_>>, Vec<Pictu
 /// The images on the call itself: an image output's own, or those a moved
 /// call ended with.
 pub(crate) fn carried_images(call: &HostToolCall) -> impl Iterator<Item = Picture<'_>> {
-    let output = call.output.as_ref();
+    let output = call.output.as_deref();
     let content = output.and_then(|output| match &output.content {
         Some(ToolContent::Image { image }) => Some(image),
         _ => None,
@@ -546,7 +546,7 @@ fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpd
     } else {
         ToolCallStatus::Completed
     };
-    let output = call.output.as_ref();
+    let output = call.output.as_deref();
     let text = output.map(output_text).unwrap_or_default();
     let change = file_change(output.and_then(|output| output.content.as_ref()));
     let content = done_content(change, &text, carried_images(call));
@@ -1173,12 +1173,12 @@ mod tests {
         with_its_result: usize,
     ) {
         let mut done = done_call(IMAGE_TOOL, REPLY, false, None);
-        done.output = Some(ToolOutput {
+        done.output = Some(Arc::new(ToolOutput {
             text: REPLY.into(),
             content,
             instructions: Vec::new(),
             images,
-        });
+        }));
         let ended = update_json(&done, Some(&ToolStatus::Running)).unwrap();
         assert_eq!(images_shown(&ended), at_its_end);
 
@@ -1204,7 +1204,8 @@ mod tests {
     fn a_load_tells_how_a_moved_call_ended(named: &str, images: &[usize]) {
         let mut ended = done_call(IMAGE_TOOL, REPLY, false, None);
         ended.ended_at = Some(MOVED_AT);
-        ended.output.as_mut().unwrap().images = vec![Image::from(&pixels())];
+        let output = Arc::make_mut(ended.output.as_mut().unwrap());
+        output.images = vec![Image::from(&pixels())];
         let calling = assistant(vec![MsgBlock::tool_use(named, IMAGE_TOOL, json!({}))]);
         let thread = thread(vec![
             committed(calling),
@@ -1342,12 +1343,12 @@ mod tests {
         };
         HostToolCall {
             written_path: written.map(PathBuf::from),
-            output: Some(ToolOutput {
+            output: Some(Arc::new(ToolOutput {
                 text: text.into(),
                 content: None,
                 instructions: Vec::new(),
                 images: Vec::new(),
-            }),
+            })),
             ..call(tool, status, None)
         }
     }
@@ -1377,7 +1378,7 @@ mod tests {
     fn done_output_ends_with_the_instructions_it_loaded() {
         let mut apart = done_call(READ_TOOL, REPLY, false, None);
         if let Some(output) = &mut apart.output {
-            output.instructions = vec![InstructionFile {
+            Arc::make_mut(output).instructions = vec![InstructionFile {
                 path: INSTRUCTIONS_PATH.into(),
                 content: INSTRUCTIONS_TEXT.into(),
             }];

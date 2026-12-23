@@ -608,10 +608,12 @@ anchored next to a message, so the codec maps `cursorId` and `anchor` one to one
 
 ## 18. Protocol types own their data
 
-**Decision.** No foreign closed enum and no pointer sits inside a protocol type.
-`TaskEnd`, `ImageMediaType` and `TokenUsage` have protocol copies with `From` the
-`maki-providers` types. Prompt and queue images are plain `Image { media_type, data }`.
-`Message` stays the one exception (its own `LOG_FORMAT_VERSION` rule).
+**Decision.** No foreign closed enum and no pointer sits inside a protocol type, except an
+immutable `Arc` around our own data, as in `ToolCall::output`. It saves copies in the process
+and does not show on the wire. `TaskEnd`, `ImageMediaType` and `TokenUsage` have protocol
+copies with `From` the `maki-providers` types. Prompt and queue images are plain
+`Image { media_type, data }`. `Message` is the one foreign type (its own
+`LOG_FORMAT_VERSION` rule).
 
 **Why.** A foreign enum has no `Unknown`, so a new variant upstream would make an old
 client drop the whole event (decision 2). `ImageSource` carries `Arc`/`Mutex` caches that
