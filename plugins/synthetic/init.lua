@@ -1,3 +1,52 @@
+-- Synthetic, as a declaration plus the one hook the openai codec cannot spell.
+
+local parse = require("maki.provider_parse")
+
+local MODELS_PATH = "/models"
+local REASONING_FEATURE = "reasoning"
+local IMAGE_MODALITY = "image"
+local OFF_EFFORT = "none"
+local DEFAULT_TIER = "medium"
+local DEFAULTS = {
+  ["syn:large:vision"] = true,
+  ["syn:large:text"] = true,
+  ["syn:small:text"] = true,
+}
+
+-- Prices arrive per token as strings like `$0.0000006`, or a bare `0`.
+local function per_token(value)
+  return tonumber((tostring(value):gsub("^%$", "")))
+end
+
+local function has(list, wanted)
+  return table.find(list or {}, wanted) ~= nil
+end
+
+local function model_row(m)
+  if type(m) ~= "table" or type(m.id) ~= "string" then
+    return nil
+  end
+  local prices = m.pricing or {}
+  local efforts = (m.reasoning_parameters or {}).efforts
+  return {
+    id = m.id,
+    context_window = parse.as_u32(m.context_length),
+    max_output_tokens = parse.as_u32(m.max_output_length),
+    pricing = parse.pricing(
+      per_token(prices.prompt),
+      per_token(prices.completion),
+      per_token(prices.input_cache_writes),
+      per_token(prices.input_cache_reads)
+    ),
+    supports_thinking = has(m.supported_features, REASONING_FEATURE),
+    supports_vision = has(m.input_modalities, IMAGE_MODALITY),
+    -- The defaults keep the tier of their row below. Any other model without a
+    -- tier would get one from its place in the list.
+    tier = if DEFAULTS[m.id] then nil else DEFAULT_TIER,
+    effort = efforts and { supported = efforts, send_off = has(efforts, OFF_EFFORT) },
+  }
+end
+
 maki.provider.register({
   slug = "synthetic",
   display_name = "Synthetic",
@@ -5,41 +54,21 @@ maki.provider.register({
   base_url = "https://api.synthetic.new/openai/v1",
   api_key_env = "SYNTHETIC_API_KEY",
   login_url = "https://synthetic.new",
-  default_model = "hf:moonshotai/Kimi-K2.5",
+  default_model = "syn:large:text",
   family = "synthetic",
-  accepts_arbitrary_models = false,
+  accepts_arbitrary_models = true,
   max_output_tokens = 32000,
   context_window = 128000,
   aperture = { path_prefix = "/v1" },
-  docs = { features = "Reasoning effort (minimal, low, medium, high, xhigh, max), open-weight models" },
+  docs = {
+    features = "Reasoning effort (minimal, low, medium, high, xhigh, max), open-weight models, live prices and limits",
+  },
+  -- Aliases Synthetic repoints when its lineup changes. `list_models` fills in
+  -- their prices and limits.
   models = {
-    {
-      prefixes = { "hf:moonshotai/Kimi-K2.5" },
-      tier = "strong",
-      default = true,
-      supports_vision = false,
-      max_output_tokens = 131072,
-      context_window = 200000,
-      pricing = { input = 0.45, output = 3.4, cache_write = 0.0, cache_read = 0.0 },
-    },
-    {
-      prefixes = { "hf:deepseek-ai/DeepSeek-V3.2" },
-      tier = "medium",
-      default = true,
-      supports_vision = false,
-      max_output_tokens = 131072,
-      context_window = 200000,
-      pricing = { input = 0.56, output = 1.68, cache_write = 0.0, cache_read = 0.0 },
-    },
-    {
-      prefixes = { "hf:zai-org/GLM-4.7-Flash" },
-      tier = "weak",
-      default = true,
-      supports_vision = false,
-      max_output_tokens = 131072,
-      context_window = 200000,
-      pricing = { input = 0.1, output = 0.5, cache_write = 0.0, cache_read = 0.0 },
-    },
+    { prefixes = { "syn:large:vision" }, tier = "strong", default = true },
+    { prefixes = { "syn:large:text" }, tier = "medium", default = true },
+    { prefixes = { "syn:small:text" }, tier = "weak", default = true },
   },
   openai = {
     max_tokens_field = "max_completion_tokens",
@@ -49,4 +78,12 @@ maki.provider.register({
       effort = { supported = { "minimal", "low", "medium", "high", "xhigh", "max" } },
     },
   },
+
+  list_models = function(ctx)
+    local body, err = ctx.get_json(MODELS_PATH)
+    if err then
+      return nil, err
+    end
+    return parse.models(body, model_row)
+  end,
 })

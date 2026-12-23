@@ -4,7 +4,7 @@
   },
   "script": [
     {
-      "body": "{\"object\":\"list\",\"data\":[{\"id\":\"hf:moonshotai/Kimi-K2.5\",\"object\":\"model\",\"context_length\":262144},{\"id\":\"hf:Qwen/Qwen3-Coder-480B-A35B-Instruct\",\"object\":\"model\",\"context_length\":262144}]}",
+      "body": "{\"object\":\"list\",\"data\":[{\"id\":\"hf:moonshotai/Kimi-K2.5\",\"object\":\"model\",\"context_length\":262144},{\"id\":\"hf:Qwen/Qwen3-Coder-480B-A35B-Instruct\",\"object\":\"model\",\"context_length\":262144},{\"id\":\"syn:large:text\",\"object\":\"model\",\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"],\"context_length\":524288,\"max_output_length\":65536,\"pricing\":{\"prompt\":\"$0.0000006\",\"completion\":\"$0.0000012\",\"input_cache_reads\":\"$0.00000003\",\"input_cache_writes\":\"0\"},\"reasoning_parameters\":{\"efforts\":[\"none\",\"low\",\"high\",\"xhigh\",\"max\"]},\"supported_features\":[\"tools\",\"json_mode\",\"structured_outputs\",\"reasoning\"]}]}",
       "headers": {
         "content-type": "application/json"
       },
@@ -19,17 +19,32 @@
           "id": "hf:Qwen/Qwen3-Coder-480B-A35B-Instruct",
           "max_output_tokens": null,
           "pricing": null,
-          "supports_thinking": null,
-          "supports_vision": null,
-          "tier": null
+          "supports_thinking": false,
+          "supports_vision": false,
+          "tier": "medium"
         },
         {
           "context_window": 262144,
           "id": "hf:moonshotai/Kimi-K2.5",
           "max_output_tokens": null,
           "pricing": null,
-          "supports_thinking": null,
-          "supports_vision": null,
+          "supports_thinking": false,
+          "supports_vision": false,
+          "tier": "medium"
+        },
+        {
+          "context_window": 524288,
+          "id": "syn:large:text",
+          "max_output_tokens": 65536,
+          "pricing": {
+            "cache_read": 0.03,
+            "cache_write": 0.0,
+            "fast": null,
+            "input": 0.6,
+            "output": 1.2
+          },
+          "supports_thinking": true,
+          "supports_vision": true,
           "tier": null
         }
       ]
