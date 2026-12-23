@@ -1191,7 +1191,7 @@ async fn dispatch_child(
 ///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`
 ///     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
 ///     permissions still come from the new session.
-///   `model_spec` (string?) - model spec string to use instead of the parent model.
+///   `model_spec` (string?) - model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
 ///   `local_tools` (table?) - map of `name -> spec` for Lua-backed tools. Each spec
@@ -1275,16 +1275,24 @@ async fn session(
     let fast: Option<bool> = opts.opt("fast")?;
     let mcp_enabled: bool = opts.opt::<bool>("mcp")?.unwrap_or(false);
 
-    let (model, provider): (Model, Arc<dyn provider::Provider>) = if let Some(ref spec) = model_spec
-    {
-        let mut m = try_pair!(Model::from_spec_with_policy(spec, &agent_ctx.model_policy).await);
-        let p = try_pair!(provider::from_model_async(&mut m, agent_ctx.timeouts).await);
-        (m, Arc::from(p))
-    } else {
-        (
+    let (model, provider): (Model, Arc<dyn provider::Provider>) = match model_spec.as_deref() {
+        // Re-resolving the parent's own spec would drop what the spec cannot
+        // carry, like a session context cap, so the child keeps the parent's
+        // resolved model.
+        Some(spec) if spec == agent_ctx.model.spec() => (
             Model::clone(&agent_ctx.model),
             Arc::clone(&agent_ctx.provider),
-        )
+        ),
+        Some(spec) => {
+            let mut m =
+                try_pair!(Model::from_spec_with_policy(spec, &agent_ctx.model_policy).await);
+            let p = try_pair!(provider::from_model_async(&mut m, agent_ctx.timeouts).await);
+            (m, Arc::from(p))
+        }
+        None => (
+            Model::clone(&agent_ctx.model),
+            Arc::clone(&agent_ctx.provider),
+        ),
     };
     // Only a model other than the parent's is news. A standalone task shows
     // it via SubagentInfo on the header; a dispatching caller (batch) gets
@@ -2604,7 +2612,7 @@ mod tests {
     use maki_providers::model::ThinkingSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
-        AgentError, ContentBlock, Message, ModelInfo, ProviderEvent, Role, StopReason,
+        AgentError, ContentBlock, FactSource, Message, ModelInfo, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
     };
     use maki_storage::id::SessionRef;
@@ -2661,6 +2669,8 @@ mod tests {
     const TOOL_HINT: &str = "Call hinted_tool first.";
     const SESSION_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
     const ASSIGNED_SPEC: &str = "zai/glm-5";
+    const CAPPED_WINDOW: u32 = 128_000;
+    const CAP_KEPT: &str = "a child on the parent's model keeps its session cap";
     // Malformed on purpose: an unknown slug would warm the catalog, which
     // fetches models.dev.
     const STALE_SPEC: &str = "removed-model";
@@ -2809,6 +2819,49 @@ mod tests {
         .unwrap();
         assert!(error.is_none(), "{error:?}");
         session.unwrap()
+    }
+
+    /// The task plugin names the parent's spec even when the child runs the
+    /// parent's own model, so re-resolving that spec would drop the session cap.
+    #[tokio::test]
+    async fn a_child_named_with_the_parent_model_keeps_the_session_cap() {
+        let lua = Lua::new();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut capped = (*ctx.model).clone();
+        capped.context_window = CAPPED_WINDOW;
+        capped.sources.context_window = FactSource::Session;
+        ctx.model = Arc::new(capped.clone());
+
+        let opts = lua.create_table().unwrap();
+        opts.set("model_spec", capped.spec()).unwrap();
+        lua.set_app_data(Arc::clone(ToolRegistry::global_arc()));
+        let ctx = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+        let (session, error) = session(
+            lua.clone(),
+            Arc::from(PLUGIN),
+            PluginPermissions::trusted(),
+            LuaEither::Left(ctx.borrow().unwrap()),
+            Some(opts),
+        )
+        .await
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+
+        let sess = session.unwrap();
+        let model = {
+            let state = sess.borrow::<LuaSession>().unwrap();
+            state.inner.lock().await.run.params.model.clone()
+        };
+        assert_eq!(model.context_window, CAPPED_WINDOW, "{CAP_KEPT}");
+        assert_eq!(
+            model.sources.context_window,
+            FactSource::Session,
+            "{CAP_KEPT}"
+        );
+
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
     }
 
     #[test_case(false ; "close")]
