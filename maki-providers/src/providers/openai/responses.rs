@@ -325,6 +325,7 @@ async fn post_responses(
         parse_sse(body, event_tx)
     })
     .await
+    .map_err(AgentError::without_output_cap)
 }
 
 struct ToolAccumulator {
@@ -581,8 +582,9 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
+    use crate::Overflow;
     use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
-    use crate::test_support::{sse_body, sse_event};
+    use crate::test_support::{Canned, serve, sse_body, sse_event};
 
     const OVERLOAD_MESSAGE: &str = "Our servers are currently overloaded. Please try again later.";
     const BAD_REQUEST_MESSAGE: &str = "Invalid value for 'model'";
@@ -590,6 +592,10 @@ mod tests {
     const TOOL_NAME: &str = "word_count";
     const TOOL_DESCRIPTION: &str = "Count words.";
     const TOOL_MUST_SURVIVE: &str = "a tool without a schema still belongs in the request";
+    const REFUSED_FOR_SIZE: &[Canned] = &[Canned::json(
+        400,
+        r#"{"error":{"message":"the request is too long for this model's context"}}"#,
+    )];
 
     #[test]
     fn strip_summary_keeps_effort() {
@@ -673,6 +679,28 @@ mod tests {
         insta::with_settings!({sort_maps => true}, {
             insta::assert_json_snapshot!(snapshot, body);
         });
+    }
+
+    /// `build_body` sends no output cap, so a refusal that blames neither half
+    /// must not send the agent off to ask for less.
+    #[tokio::test]
+    async fn a_refusal_for_size_blames_the_prompt() {
+        let (base_url, _requests) = serve(REFUSED_FOR_SIZE);
+        let (tx, _rx) = unbounded_channel();
+
+        let error = do_stream(
+            &Client::new(),
+            &Model::from_spec(GPT_SPEC).unwrap(),
+            &HeaderMap::new(),
+            &json!({}),
+            &tx,
+            &ResolvedAuth::for_test(Some(base_url), Vec::new()),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.overflow(), Some(Overflow::Prompt));
     }
 
     async fn run_sse(sse: &str) -> (Result<StreamResponse, AgentError>, Vec<ProviderEvent>) {

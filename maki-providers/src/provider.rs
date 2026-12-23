@@ -740,6 +740,7 @@ mod tests {
                 message: LISTING_FAILED.into(),
                 retry_after: None,
                 retry_refused: false,
+                uncapped: false,
             }),
         };
         let models = listing_batch(spec, &listed).models;
