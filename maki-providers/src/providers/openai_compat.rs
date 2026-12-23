@@ -171,7 +171,9 @@ impl OpenAiCompatProvider {
         {
             body["top_p"] = json!(top_p);
         }
-        if let Some(max_output) = model.output_tokens() {
+        if let Some(max_output) = model.output_tokens()
+            && !model.omit_output_cap
+        {
             body[&*self.config.max_tokens_field] = json!(max_output);
         }
         if self.config.include_stream_usage {
@@ -890,6 +892,8 @@ mod tests {
     const TOOL_NAME: &str = "word_count";
     const TOOL_DESCRIPTION: &str = "Count words.";
     const TOOL_MUST_SURVIVE: &str = "a tool without a schema still belongs in the request";
+    /// The cap [`test_model`] declares.
+    const DECLARED_CAP: u32 = 8192;
     const RESPONSES: usize = 2;
     const TOOLS_PER_RESPONSE: usize = 2;
     const TWO_UNNAMED_TOOL_CALLS_SSE: &str = "\
@@ -1603,7 +1607,8 @@ data: [DONE]\n\n";
             pricing: ModelPricing::default(),
             subsidised_by: None,
             discovered_free: false,
-            max_output_tokens: Some(8192),
+            max_output_tokens: Some(DECLARED_CAP),
+            omit_output_cap: false,
             turn_output_tokens: None,
             sources: FactSources::default(),
             context_window: 131_072,
@@ -1749,6 +1754,27 @@ data: [DONE]\n\n";
         insta::with_settings!({sort_maps => true}, {
             insta::assert_json_snapshot!(body);
         });
+    }
+
+    #[test_case(false, Some(DECLARED_CAP) ; "a_stated_cap_goes_out")]
+    #[test_case(true, None ; "off_leaves_the_cap_field_out")]
+    fn build_body_sends_the_output_cap_as_stated(omit: bool, expected: Option<u32>) {
+        let model = Model {
+            omit_output_cap: omit,
+            ..test_model(ModelFamily::Generic)
+        };
+        let body = test_provider().build_body(
+            &model,
+            &[Message::user("hi".into())],
+            "",
+            &json!([]),
+            ThinkingConfig::Off,
+            None,
+        );
+        assert_eq!(
+            body.get(&*TEST_CONFIG.max_tokens_field),
+            expected.map(|cap| json!(cap)).as_ref(),
+        );
     }
 
     #[test]

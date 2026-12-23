@@ -26,8 +26,8 @@ use crate::types::{
 };
 pub use maki_config::providers::ModelTier;
 use maki_config::providers::{
-    ProviderDef, ProvidersConfig, ThinkingFields, base_url_override, builtin_provider,
-    is_local_endpoint,
+    MaxOutputTokens, ProviderDef, ProvidersConfig, ThinkingFields, base_url_override,
+    builtin_provider, is_local_endpoint,
 };
 use url::Url;
 
@@ -290,6 +290,11 @@ pub struct ModelEntry {
     /// it out takes its provider's, see [`crate::plugin::ProviderDecl`].
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// Set when the row or the provider it comes from says `"off"`, so the
+    /// request leaves the cap field out. The cap above still stands, which is
+    /// what keeps thinking budgets clamped off the declared number.
+    #[serde(default)]
+    pub omit_output_cap: bool,
     /// `None` for a `providers.toml` model that leaves it to discovery. A
     /// plugin row that leaves it out takes its provider's.
     #[serde(default)]
@@ -357,6 +362,19 @@ impl ModelEntry {
         true
     }
 
+    /// The provider-wide cap a row that states no cap of its own takes. A row
+    /// that states a number, or `"off"`, keeps what it stated.
+    pub(crate) fn inherit_output_cap(&mut self, provider: Option<MaxOutputTokens>) {
+        if self.max_output_tokens.is_some() || self.omit_output_cap {
+            return;
+        }
+        match provider {
+            Some(MaxOutputTokens::Tokens(tokens)) => self.max_output_tokens = Some(tokens),
+            Some(MaxOutputTokens::Off) => self.omit_output_cap = true,
+            None => {}
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn canonical_id(&self) -> Option<&str> {
         self.prefixes.first().map(String::as_str)
@@ -382,6 +400,7 @@ impl ModelEntry {
             subsidised_by: None,
             discovered_free: false,
             max_output_tokens: self.max_output_tokens.or(base.fallback_max_output),
+            omit_output_cap: self.omit_output_cap,
             turn_output_tokens: None,
             context_window: self.context_window.unwrap_or(base.fallback_context_window),
             thinking_fields: self.thinking_fields.clone().map(Box::new),
@@ -725,6 +744,10 @@ pub struct Model {
     /// [`ProviderSpec::fallback_max_output`]). Stays the same across requests,
     /// because [`Self::max_thinking_budget`] scales effort levels off it.
     pub max_output_tokens: Option<u32>,
+    /// Set when `providers.toml` says `"off"` for this model, so the request
+    /// leaves the cap field out. [`Self::max_output_tokens`] still stands, so
+    /// [`Self::max_thinking_budget`] keeps clamping off the declared number.
+    pub omit_output_cap: bool,
     /// What this one request may generate, when a caller trimmed the cap to a
     /// turn budget. `None` leaves the declared cap standing.
     pub turn_output_tokens: Option<u32>,
@@ -814,6 +837,7 @@ impl Model {
             subsidised_by: None,
             discovered_free: discovered_pricing.is_some_and(ModelPricing::is_zero),
             max_output_tokens,
+            omit_output_cap: false,
             turn_output_tokens: None,
             context_window,
             thinking_fields,
@@ -854,6 +878,7 @@ impl Model {
             subsidised_by: None,
             discovered_free: false,
             max_output_tokens: Some(max_output_tokens),
+            omit_output_cap: false,
             turn_output_tokens: None,
             context_window,
             thinking_fields: None,
@@ -2470,6 +2495,7 @@ mod tests {
             subsidised_by: None,
             discovered_free: false,
             max_output_tokens,
+            omit_output_cap: false,
             turn_output_tokens: None,
             sources: FactSources::default(),
             context_window: 200_000,

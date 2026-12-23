@@ -3280,6 +3280,7 @@ mod tests {
             subsidised_by: None,
             discovered_free: false,
             max_output_tokens: Some(8192),
+            omit_output_cap: false,
             turn_output_tokens: None,
             sources: FactSources::default(),
             context_window: 200_000,

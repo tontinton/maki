@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use arc_swap::ArcSwap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::str::FromStr;
 use toml_edit::{DocumentMut, Item, Table};
 use tracing::debug;
@@ -44,6 +44,9 @@ static PARSED: Mutex<Option<(FileStamp, Result<ProvidersConfig, String>)>> = Mut
 /// Valid `top_p` is in the open interval exclusive of 0, up to 1 inclusive.
 const TOP_P_MIN: f64 = 0.0;
 const TOP_P_MAX: f64 = 1.0;
+
+/// The only string [`MaxOutputTokens`] reads as "send no cap".
+const OUTPUT_CAP_OFF: &str = "off";
 
 /// The role a model plays, which is what tiered requests dispatch on. Lives
 /// here rather than in maki-providers so `providers.toml` can name it.
@@ -130,6 +133,59 @@ impl FromStr for ModelTier {
     }
 }
 
+/// The output cap `providers.toml` states, as a number of tokens or `"off"`.
+///
+/// `"off"` leaves the cap field out of the request entirely, which is what an
+/// endpoint that sizes the answer itself wants. It says nothing about what the
+/// model can generate: the declared number still bounds thinking budgets, so
+/// only the field on the wire goes away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaxOutputTokens {
+    Tokens(u32),
+    Off,
+}
+
+impl MaxOutputTokens {
+    /// The cap as a token count, `None` for `"off"`.
+    pub fn tokens(self) -> Option<u32> {
+        match self {
+            Self::Tokens(tokens) => Some(tokens),
+            Self::Off => None,
+        }
+    }
+}
+
+impl Serialize for MaxOutputTokens {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Tokens(tokens) => serializer.serialize_u32(*tokens),
+            Self::Off => serializer.serialize_str(OUTPUT_CAP_OFF),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MaxOutputTokens {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A number and a string cannot both come out of one derived enum, so
+        // read whatever was written and match on it.
+        let value = JsonValue::deserialize(deserializer)?;
+        let invalid = || {
+            de::Error::custom(format!(
+                "max_output_tokens takes a token count or \"{OUTPUT_CAP_OFF}\", got {value}"
+            ))
+        };
+        match &value {
+            JsonValue::Number(number) => number
+                .as_u64()
+                .and_then(|tokens| u32::try_from(tokens).ok())
+                .map(Self::Tokens)
+                .ok_or_else(invalid),
+            JsonValue::String(text) if text.as_str() == OUTPUT_CAP_OFF => Ok(Self::Off),
+            _ => Err(invalid()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDef {
@@ -138,8 +194,10 @@ pub struct ModelDef {
     pub tier: ModelTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    /// The cap this row sends, in place of the provider's own. See
+    /// [`MaxOutputTokens`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
+    pub max_output_tokens: Option<MaxOutputTokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tool_examples: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,6 +444,11 @@ pub struct ProviderDef {
     /// `maki.setup`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    /// Cap for every model of this provider that states no `max_output_tokens`
+    /// of its own, which replaces it. Unset leaves the answer to discovery and
+    /// the protocol's own fallback. See [`MaxOutputTokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<MaxOutputTokens>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelDef>,
 }
@@ -975,6 +1038,43 @@ tier = "{input}"
         assert_eq!(m.tier, expected);
     }
 
+    /// The key every bad cap error names, so a typo points at the line.
+    const CAP_KEY: &str = "max_output_tokens";
+
+    #[test_case("8192", MaxOutputTokens::Tokens(8192) ; "a_token_count")]
+    #[test_case(r#""off""#, MaxOutputTokens::Off ; "off")]
+    fn a_model_row_reads_a_cap_as_a_number_or_off(value: &str, expected: MaxOutputTokens) {
+        let row: ModelDef = toml::from_str(&format!("id = \"x\"\n{CAP_KEY} = {value}\n")).unwrap();
+        assert_eq!(row.max_output_tokens, Some(expected));
+    }
+
+    #[test_case(MaxOutputTokens::Tokens(8192), "max_output_tokens = 8192" ; "a_token_count")]
+    #[test_case(MaxOutputTokens::Off, r#"max_output_tokens = "off""# ; "off")]
+    fn a_provider_cap_survives_the_file(cap: MaxOutputTokens, written: &str) {
+        let mut config = ProvidersConfig::default();
+        config.upsert(
+            "gw".into(),
+            ProviderDef {
+                max_output_tokens: Some(cap),
+                ..ProviderDef::default()
+            },
+        );
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains(written), "{text}");
+        let parsed: ProvidersConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.get("gw").unwrap().max_output_tokens, Some(cap));
+    }
+
+    #[test_case(r#""nope""# ; "a_string_that_is_not_off")]
+    #[test_case("-1" ; "a_negative_count")]
+    #[test_case("true" ; "a_boolean")]
+    fn a_cap_that_is_neither_a_number_nor_off_fails_the_parse(value: &str) {
+        let err = toml::from_str::<ModelDef>(&format!("id = \"x\"\n{CAP_KEY} = {value}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(CAP_KEY), "{err}");
+    }
+
     const TIERS: [ModelTier; 4] = [
         ModelTier::Weak,
         ModelTier::Medium,
@@ -1178,7 +1278,7 @@ tier = "{input}"
             id: "qwen".to_string(),
             tier: ModelTier::Strong,
             context_window: Some(131_072),
-            max_output_tokens: Some(8192),
+            max_output_tokens: Some(MaxOutputTokens::Tokens(8192)),
             supports_tool_examples: Some(true),
             supports_thinking: Some(true),
             requires_thinking: Some(true),

@@ -1,8 +1,8 @@
 use std::sync::{Arc, LazyLock, Mutex};
 
 use maki_config::providers::{
-    ModelDef, Protocol, ProviderDef, ProvidersConfig, ThinkingFields, resolve_api_key_env,
-    resolve_base_url, resolve_protocol,
+    MaxOutputTokens, ModelDef, Protocol, ProviderDef, ProvidersConfig, ThinkingFields,
+    resolve_api_key_env, resolve_base_url, resolve_protocol,
 };
 use maki_storage::blocking;
 use serde_json::{Value, json};
@@ -140,7 +140,8 @@ impl From<&ModelDef> for ModelEntry {
             requires_thinking: def.requires_thinking.unwrap_or(false),
             supports_vision: def.supports_vision,
             supports_deferred_tools: None,
-            max_output_tokens: def.max_output_tokens,
+            max_output_tokens: def.max_output_tokens.and_then(MaxOutputTokens::tokens),
+            omit_output_cap: matches!(def.max_output_tokens, Some(MaxOutputTokens::Off)),
             context_window: def.context_window,
             pricing: def.has_pricing().then(|| ModelPricing {
                 input: def.pricing_input.unwrap_or(0.0),
@@ -194,6 +195,7 @@ fn model_from_def(
             "like names no model Maki knows, ignoring"
         );
     }
+    row.inherit_output_cap(def.max_output_tokens);
     let max_output_source = fill(
         &mut row.max_output_tokens,
         discovered.and_then(|d| d.max_output_tokens),
@@ -672,6 +674,50 @@ mod tests {
         let model = model_from_def(&def, openai_spec(), LIKE_SLUG, LIKE_MODEL);
         assert_eq!(model.family, openai_spec().family);
         assert_eq!(model.context_window, openai_spec().fallback_context_window);
+    }
+
+    const CAP_SLUG: &str = "cap-gw";
+    const CAP_MODEL: &str = "cap-model";
+    const PROVIDER_CAP: u32 = 4096;
+    const ROW_CAP: u32 = 8192;
+    /// What the openai protocol answers when neither the row nor the provider
+    /// states a cap.
+    const PROTOCOL_CAP: u32 = 100_000;
+    /// A row value that says the cap must not go out, quotes and all.
+    const OFF: &str = r#""off""#;
+
+    /// A custom openai slug whose provider and model row each state a cap, or
+    /// leave it out. A row states either a token count or [`OFF`].
+    fn cap_def(provider: Option<u32>, row: Option<String>) -> ProviderDef {
+        let stated = |value: &str| format!("max_output_tokens = {value}\n");
+        toml::from_str::<ProvidersConfig>(&format!(
+            "[{CAP_SLUG}]\nprotocol = \"openai\"\n{}[[{CAP_SLUG}.models]]\nid = \"{CAP_MODEL}\"\n{}",
+            provider.map(|cap| stated(&cap.to_string())).unwrap_or_default(),
+            row.map(|value| stated(&value)).unwrap_or_default(),
+        ))
+        .unwrap()
+        .get(CAP_SLUG)
+        .unwrap()
+        .clone()
+    }
+
+    #[test_case(None, None, PROTOCOL_CAP, false ; "neither_states_a_cap_so_the_protocol_fallback_answers")]
+    #[test_case(Some(PROVIDER_CAP), None, PROVIDER_CAP, false ; "a_row_that_states_nothing_takes_the_provider_cap")]
+    #[test_case(Some(PROVIDER_CAP), Some(ROW_CAP.to_string()), ROW_CAP, false ; "a_row_cap_replaces_the_provider_cap")]
+    #[test_case(None, Some(OFF.to_string()), PROTOCOL_CAP, true ; "off_with_no_provider_cap")]
+    #[test_case(Some(PROVIDER_CAP), Some(OFF.to_string()), PROTOCOL_CAP, true ; "off_on_a_row_beats_the_provider_cap")]
+    fn the_output_cap_resolves_to_the_most_specific_statement(
+        provider: Option<u32>,
+        row: Option<String>,
+        cap: u32,
+        omit: bool,
+    ) {
+        let model = model_from_def(&cap_def(provider, row), openai_spec(), CAP_SLUG, CAP_MODEL);
+        assert_eq!(model.max_output_tokens, Some(cap));
+        assert_eq!(model.omit_output_cap, omit);
+        // A cap that does not go out still bounds thinking budgets, since it
+        // is what the model is known to answer.
+        assert_eq!(model.max_thinking_budget(), Some(cap / 2));
     }
 
     // The exact regression this fixes: discovery parsed context_window but
