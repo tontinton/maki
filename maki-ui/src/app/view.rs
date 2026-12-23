@@ -1,5 +1,6 @@
 use crate::components::Overlay;
 use crate::components::input::BORDER_ROWS;
+use crate::components::keybindings::key;
 use crate::components::queue_panel;
 use crate::components::scrollbar::Thumbs;
 use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
@@ -12,7 +13,8 @@ use maki_providers::RequestOptions;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Widget};
+use unicode_width::UnicodeWidthStr;
 
 use super::{App, KeyboardOwner};
 
@@ -21,6 +23,13 @@ const PICKING_ARROW: &str = " → ";
 /// A tab without an input box, a finished task's or a moved call's, has
 /// only this hint to say how to get out and where to stop it.
 pub(super) const NO_INPUT_TAB_HINT: &str = " esc back · ctrl+x tasks ";
+
+fn jump_hint_text() -> String {
+    format!(
+        " Jump to bottom ({}) ↓ ",
+        key::SCROLL_BOTTOM.label.to_lowercase()
+    )
+}
 
 struct ViewLayout {
     msg_area: Rect,
@@ -234,6 +243,27 @@ impl App {
             images_visible,
             self.command_palette.lua_commands(),
         );
+        if let Some(hint_area) = self.jump_hint_area(layout.msg_area) {
+            frame.render_widget(Clear, hint_area);
+            let theme = theme::current();
+            let style = theme.tool_dim.patch(theme.user_bg);
+            frame.render_widget(Line::styled(jump_hint_text(), style), hint_area);
+        }
+    }
+
+    /// Where the jump hint covers the last row of {msg_area}. None at the
+    /// bottom of the transcript, while an overlay would take the hinted key,
+    /// or when the hint does not fit.
+    pub(super) fn jump_hint_area(&self, msg_area: Rect) -> Option<Rect> {
+        if self.chats[self.active_chat].auto_scroll()
+            || self.keyboard_owner() != KeyboardOwner::Chat
+        {
+            return None;
+        }
+        let width = jump_hint_text().width() as u16;
+        let margin = msg_area.width.checked_sub(width)? / 2;
+        let y = msg_area.bottom().checked_sub(1)?;
+        (msg_area.height > 1).then(|| Rect::new(msg_area.x + margin, y, width, 1))
     }
 
     /// Returns the cell the input box drew its caret in and the cell the
