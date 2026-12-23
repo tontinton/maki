@@ -64,11 +64,12 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use maki_agent::tools::ToolRegistry;
 use maki_protocol::{
-    Ask, AskId, ChunkKind, CommandInfo, CommittedMessage, CompactionStage, Cursor, CursorSide,
-    DoneReason, FailureKind, HostInfo, MessageId, ModelInfo, Origin, PendingAsk, PermissionAsk,
-    PlanEntry, PlanPriority, PlanStatus, RunOutcome, Seq, Sequenced, SessionConfig, SessionEvent,
-    SessionId, SessionTotals, SessionView, StyledLine, SubagentEnd, SubagentStatus, SubscriptionId,
-    ThreadView, TokenUsage, ToolBodyPatch, ToolCall, ToolCallId, ToolOutput, ToolStatus, feature,
+    Ask, AskId, CallBody, ChunkKind, CommandInfo, CommittedMessage, CompactionStage, Cursor,
+    CursorSide, DoneReason, FailureKind, HostInfo, MessageId, ModelInfo, Origin, PendingAsk,
+    PermissionAsk, PlanEntry, PlanPriority, PlanStatus, RunOutcome, Seq, Sequenced, SessionConfig,
+    SessionEvent, SessionId, SessionTotals, SessionView, StyledLine, SubagentEnd, SubagentStatus,
+    SubscriptionId, ThreadView, TokenUsage, ToolBodyPatch, ToolCall, ToolCallId, ToolOutput,
+    ToolStatus, feature,
 };
 use maki_providers::{ContentBlock as MsgBlock, Message, Role};
 use serde_json::{Map, Value};
@@ -1233,7 +1234,9 @@ fn blanked(sent: &SentMessage) -> Vec<SessionUpdate> {
 
 /// A `bash` body streams to its terminal. Any other body is the call's
 /// content, fenced whole as v1 fences output, until the call ends and its
-/// output takes over.
+/// output takes over. v2 can add content but not change a part of it, and an
+/// added item would be a fence of its own, so each change sends the whole. Only
+/// one that moves the head alone leaves the text as it was.
 fn tool_body(
     view: &SessionView,
     origin: Option<&Origin>,
@@ -1243,12 +1246,15 @@ fn tool_body(
     let state = view
         .thread(origin)
         .and_then(|thread| thread.calls.get(call));
+    let folded = state.and_then(|state| state.body.as_ref());
     if state.is_some_and(|state| state.call.tool == BASH_TOOL) {
-        return terminal_output(call, body).into_iter().collect();
+        return terminal_output(call, body, folded).into_iter().collect();
     }
-    let Some(folded) = state
-        .filter(|state| state.call.output.is_none())
-        .and_then(|state| state.body.as_ref())
+    if matches!(body, ToolBodyPatch::Splice { start, end, lines, .. } if start == end && lines.is_empty())
+    {
+        return Vec::new();
+    }
+    let Some(folded) = folded.filter(|_| state.is_some_and(|state| state.call.output.is_none()))
     else {
         return Vec::new();
     };
@@ -1258,20 +1264,26 @@ fn tool_body(
     )]
 }
 
-/// The terminal shows the output, so a body's head (the command) stays out.
-fn terminal_output(call: &ToolCallId, body: &ToolBodyPatch) -> Option<SessionUpdate> {
+/// The terminal shows the output, so a body's head (the command) stays out. It
+/// can only be added to or set whole, so a splice sets what the body folds to.
+fn terminal_output(
+    call: &ToolCallId,
+    body: &ToolBodyPatch,
+    folded: Option<&CallBody>,
+) -> Option<SessionUpdate> {
+    let whole = |head: u32, lines: &[StyledLine]| {
+        let head = usize::try_from(head).unwrap_or(usize::MAX);
+        let output = lines.get(head..).unwrap_or_default();
+        SessionUpdate::TerminalUpdate(
+            TerminalUpdate::new(call.0.clone()).output(TerminalOutput::new(terminal_bytes(output))),
+        )
+    };
     match body {
         ToolBodyPatch::Append { lines } => Some(SessionUpdate::TerminalOutputChunk(
             TerminalOutputChunk::new(call.0.clone(), terminal_bytes(lines)),
         )),
-        ToolBodyPatch::Replace { head, lines } => {
-            let head = usize::try_from(*head).unwrap_or(usize::MAX);
-            let output = lines.get(head..).unwrap_or_default();
-            Some(SessionUpdate::TerminalUpdate(
-                TerminalUpdate::new(call.0.clone())
-                    .output(TerminalOutput::new(terminal_bytes(output))),
-            ))
-        }
+        ToolBodyPatch::Replace { head, lines } => Some(whole(*head, lines)),
+        ToolBodyPatch::Splice { .. } => folded.map(|body| whole(body.head, &body.lines)),
         ToolBodyPatch::Unknown(_) => None,
     }
 }
@@ -1690,6 +1702,7 @@ mod tests {
     const UI_UPDATE: &str = "_sh.maki/ui";
     const MESSAGE_COMMITTED_UPDATE: &str = "_sh.maki/message_committed";
     const OTHER_CALL: &str = "toolu_gone";
+    const TOOL_BODY_UPDATE: &str = "_sh.maki/tool_body";
     const PART_BODY_UPDATE: &str = "_sh.maki/part_body";
     const STATE_UPDATE: &str = "state_update";
     const REQUIRES_ACTION: &str = "requires_action";
@@ -1724,6 +1737,7 @@ mod tests {
     const LOCATION_PATH_POINTER: &str = "/update/locations/0/path";
     const LOCATION_LINE_POINTER: &str = "/update/locations/0/line";
     const TERMINAL_DATA_POINTER: &str = "/update/data";
+    const TERMINAL_OUTPUT_POINTER: &str = "/update/output/data";
     const DESCRIPTION_POINTER: &str = "/update/description";
     const COMPACTION_ID_POINTER: &str = "/update/compactionId";
     const PLAN_STATUS_POINTER: &str = "/update/plan/entries/0/status";
@@ -2015,6 +2029,15 @@ mod tests {
         }
     }
 
+    fn spliced(start: u32, end: u32, texts: &[&str]) -> ToolBodyPatch {
+        ToolBodyPatch::Splice {
+            head: 0,
+            start,
+            end,
+            lines: texts.iter().map(|text| line(text)).collect(),
+        }
+    }
+
     fn background_task() -> BackgroundTask {
         BackgroundTask {
             call: call(),
@@ -2141,6 +2164,8 @@ mod tests {
             body(ToolBodyPatch::Append {
                 lines: vec![line(TEXT)],
             }),
+            body(spliced(1, 2, &[NEXT_TEXT])),
+            body(spliced(1, 1, &[])),
             body(ToolBodyPatch::Unknown(json!({ TYPE: FUTURE_TAG }))),
             tool_call(
                 GREP_TOOL,
@@ -2155,10 +2180,13 @@ mod tests {
                 head: 1,
                 lines: vec![line(TEXT), line(TEXT)],
             }),
+            body(spliced(1, 2, &[NEXT_TEXT])),
+            body(spliced(1, 1, &[])),
             part_body(ToolBodyPatch::Replace {
                 head: 1,
                 lines: vec![line(TEXT), line(TEXT)],
             }),
+            part_body(spliced(1, 2, &[NEXT_TEXT])),
             part_body(ToolBodyPatch::Append {
                 lines: vec![line(TEXT)],
             }),
@@ -2821,17 +2849,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_appended_body_is_the_whole_body_fenced() {
+    /// A terminal is set whole, without the head the splice left.
+    #[test_case(Peer::Plain ; "plain")]
+    #[test_case(Peer::Maki ; "maki")]
+    fn a_splice_sets_the_terminal_to_the_whole_output(peer: Peer) {
+        let mut wired = Wired::new(peer);
+        wired.event(tool_call(TOOL, Some(json!({ COMMAND_FIELD: TEXT })), None));
+        wired.event(body(ToolBodyPatch::Replace {
+            head: 0,
+            lines: vec![line(TEXT), line(TEXT)],
+        }));
+        let spliced = wired.event(body(ToolBodyPatch::Splice {
+            head: 1,
+            start: 1,
+            end: 2,
+            lines: vec![line(NEXT_TEXT)],
+        }));
+        assert_eq!(kinds(&spliced), [TERMINAL_UPDATE]);
+        assert_eq!(
+            spliced[0].pointer(TERMINAL_OUTPUT_POINTER),
+            Some(&json!(STANDARD.encode(TERMINAL_TEXT)))
+        );
+    }
+
+    #[test_case(Peer::Plain, &[] ; "plain")]
+    #[test_case(Peer::Maki, &[TOOL_BODY_UPDATE] ; "maki")]
+    fn a_new_head_alone_sends_no_text(peer: Peer, expected: &[&str]) {
+        let mut wired = Wired::new(peer);
+        wired.event(tool_call(GREP_TOOL, None, None));
+        wired.event(body(ToolBodyPatch::Replace {
+            head: 1,
+            lines: vec![line(TEXT)],
+        }));
+        assert_eq!(kinds(&wired.event(body(spliced(1, 1, &[])))), expected);
+    }
+
+    #[test_case(ToolBodyPatch::Append { lines: vec![line(NEXT_TEXT)] } ; "appended")]
+    #[test_case(spliced(1, 1, &[NEXT_TEXT]) ; "spliced")]
+    fn a_changed_body_is_the_whole_body_fenced(patch: ToolBodyPatch) {
         let mut wired = Wired::new(Peer::Plain);
         wired.event(tool_call(GREP_TOOL, None, None));
         wired.event(body(ToolBodyPatch::Replace {
             head: 0,
             lines: vec![line(TEXT)],
         }));
-        let appended = wired.event(body(ToolBodyPatch::Append {
-            lines: vec![line(NEXT_TEXT)],
-        }));
+        let appended = wired.event(body(patch));
         assert_eq!(kinds(&appended), [TOOL_CALL_UPDATE]);
         assert_eq!(
             appended[0]

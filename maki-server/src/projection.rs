@@ -18,9 +18,9 @@ use maki_agent::{
     GrepFileEntry, GrepLine as AgentGrepLine, InstructionBlock, PartStatus, RunOrigin, RunTotals,
     SessionControl, SharedBuf, SnapshotLine, SteerKind as AgentSteerKind, SubagentInfo, TaskEnd,
     ToolDoneEvent, ToolOutput as AgentToolOutput, ToolPart as AgentToolPart, ToolStartEvent,
-    TurnCompleteEvent, UiWaker,
+    TurnCompleteEvent, UiWaker, WriteId,
 };
-use maki_lua::styled_line;
+use maki_lua::{changed_lines, styled_line};
 use maki_protocol::{
     ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, FailureKind,
     GrepFile, GrepLine, Image, InstructionFile, MessageId, Origin, PlanEntry, PlanPriority,
@@ -410,6 +410,9 @@ struct Body {
 struct SentBody {
     head: usize,
     lines: Vec<SnapshotLine>,
+    /// The write of the live buffer they came from, `None` for lines that
+    /// came as they are.
+    write: Option<WriteId>,
 }
 
 impl Body {
@@ -426,32 +429,62 @@ impl Body {
     }
 
     fn sample(&mut self) -> Option<ToolBodyPatch> {
-        let snapshot = self.live.as_mut()?.changed()?;
-        self.update(snapshot.head, &snapshot.lines)
+        let (snapshot, write) = self.live.as_mut()?.written()?;
+        self.update(snapshot.head, &snapshot.lines, Some(write))
     }
 
-    /// `Append` when `lines` only add to what was sent, `None` when they
-    /// add nothing.
-    fn update(&mut self, head: usize, lines: &[SnapshotLine]) -> Option<ToolBodyPatch> {
-        match &mut self.sent {
-            Some(sent) if sent.head == head && lines.starts_with(&sent.lines) => {
-                let added = &lines[sent.lines.len()..];
-                if added.is_empty() {
-                    return None;
-                }
-                sent.lines.extend_from_slice(added);
-                Some(ToolBodyPatch::Append {
-                    lines: added.iter().map(styled_line).collect(),
-                })
-            }
-            _ => Some(self.replace(head, lines)),
+    /// The smallest patch that turns what was sent into `lines`, `None` when
+    /// nothing changed. A buffer that was only appended to costs the lines it
+    /// gained. Any other is compared line by line, which is less than its
+    /// writer spent on setting them all.
+    fn update(
+        &mut self,
+        head: usize,
+        lines: &[SnapshotLine],
+        write: Option<WriteId>,
+    ) -> Option<ToolBodyPatch> {
+        let Some(sent) = &mut self.sent else {
+            return Some(self.replace(head, lines, write));
+        };
+        let len = sent.lines.len();
+        let only_grew = write.is_some() && sent.write == write;
+        let (gone, added) = changed_lines(&sent.lines, lines, if only_grew { len } else { 0 });
+        let added = &lines[added];
+        let same_head = sent.head == head;
+        if same_head && gone.is_empty() && added.is_empty() {
+            sent.write = write;
+            return None;
         }
+        let appends = same_head && gone.start == len;
+        if gone == (0..len) && !appends {
+            return Some(self.replace(head, lines, write));
+        }
+        sent.head = head;
+        sent.write = write;
+        sent.lines.splice(gone.clone(), added.iter().cloned());
+        let lines = added.iter().map(styled_line).collect();
+        Some(if appends {
+            ToolBodyPatch::Append { lines }
+        } else {
+            ToolBodyPatch::Splice {
+                head: saturate(head),
+                start: saturate(gone.start),
+                end: saturate(gone.end),
+                lines,
+            }
+        })
     }
 
-    fn replace(&mut self, head: usize, lines: &[SnapshotLine]) -> ToolBodyPatch {
+    fn replace(
+        &mut self,
+        head: usize,
+        lines: &[SnapshotLine],
+        write: Option<WriteId>,
+    ) -> ToolBodyPatch {
         self.sent = Some(SentBody {
             head,
             lines: lines.to_vec(),
+            write,
         });
         ToolBodyPatch::Replace {
             head: saturate(head),
@@ -726,7 +759,7 @@ impl<M: FnMut() -> String> Projection<M> {
                     .map(|line| SnapshotLine::plain(line.to_owned()))
                     .collect();
                 let body = self.stream(session).0.body(&id);
-                if let Some(patch) = body.update(0, &lines) {
+                if let Some(patch) = body.update(0, &lines, None) {
                     out.push(tool_body(&id, patch));
                 }
             }
@@ -896,11 +929,13 @@ impl<M: FnMut() -> String> Projection<M> {
                 snapshot,
                 theme_gen: _,
             } => {
-                let patch = self
-                    .stream(session)
-                    .0
-                    .body(&id)
-                    .replace(snapshot.head, &snapshot.lines);
+                // Whole even if little changed. A client that watches the buffer
+                // itself lets go of what it holds only for a `Replace`.
+                let patch =
+                    self.stream(session)
+                        .0
+                        .body(&id)
+                        .replace(snapshot.head, &snapshot.lines, None);
                 out.push(tool_body(&id, patch));
             }
             AgentEvent::ToolHeaderSnapshot {
@@ -1610,8 +1645,8 @@ mod tests {
     use futures::FutureExt;
     use maki_agent::types::{ANNOTATION_SEP, tool_results};
     use maki_agent::{
-        CallRecord, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, TextOutput,
-        USER_CANCEL_MARKER,
+        CallRecord, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, LineLayout,
+        TextOutput, USER_CANCEL_MARKER,
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
@@ -1688,6 +1723,14 @@ mod tests {
     const OUTPUT_FIRST: &str = "Compiling maki";
     const OUTPUT_NEXT: &str = "Finished dev";
     const OUTPUT_LAST: &str = "Running tests";
+    const FINISHED_CHILDREN: usize = 24;
+    const RUNNING_CHILD: usize = 7;
+    const DOCUMENT_LINE: &str =
+        "- an item of a list that a child wrote, with **bold** and `code` in it";
+    const DOCUMENT_BYTES: usize = 10_000;
+    const DOCUMENT_LINES: usize = DOCUMENT_BYTES / DOCUMENT_LINE.len();
+    const REDRAWS: usize = 50;
+    const PATCH_BYTES: usize = 256;
     const NOT_WOKEN: &str = "a change to a live buffer wakes the host";
     const WOKEN_PER_LINE: &str = "changes before a look wake the host once";
     const CHATTY_EVENTS: usize = 100;
@@ -2278,13 +2321,127 @@ mod tests {
         }
     }
 
+    fn spliced(head: u32, start: u32, end: u32, lines: &[&str]) -> ToolBodyPatch {
+        ToolBodyPatch::Splice {
+            head,
+            start,
+            end,
+            lines: plain_lines(lines),
+        }
+    }
+
+    #[test_case(&["a", "b"], 0, &["a", "b"], None ; "nothing_changed")]
+    #[test_case(&["a"], 0, &["a", "a"], Some(appended_lines(&["a"])) ; "a_line_like_the_last_one")]
+    #[test_case(&[], 0, &["a"], Some(appended_lines(&["a"])) ; "the_first_line")]
+    #[test_case(&["a", "b", "c"], 0, &["a", "x", "y", "c"], Some(spliced(0, 1, 2, &["x", "y"])) ; "a_line_in_the_middle")]
+    #[test_case(&["a", "b"], 0, &["x", "a", "b"], Some(spliced(0, 0, 0, &["x"])) ; "a_line_on_top")]
+    #[test_case(&["a", "b"], 0, &["a"], Some(spliced(0, 1, 2, &[])) ; "a_line_less")]
+    #[test_case(&["a", "b"], 2, &["a", "b"], Some(spliced(2, 2, 2, &[])) ; "the_head_alone")]
+    #[test_case(&["a", "b"], 2, &["a", "b", "c"], Some(spliced(2, 2, 2, &["c"])) ; "a_head_with_a_line_more")]
+    #[test_case(&["a", "b"], 0, &["x", "y"], Some(replaced(&["x", "y"])) ; "nothing_kept")]
+    #[test_case(&["a", "b"], 0, &[], Some(replaced(&[])) ; "emptied")]
+    fn a_body_sends_the_smallest_patch(
+        sent: &[&str],
+        head: usize,
+        lines: &[&str],
+        expected: Option<ToolBodyPatch>,
+    ) {
+        let snapshot = |lines: &[&str]| -> Vec<SnapshotLine> {
+            let line = |line: &&str| SnapshotLine::plain((*line).into());
+            lines.iter().map(line).collect()
+        };
+        let mut body = Body::default();
+        body.update(0, &snapshot(sent), None);
+        assert_eq!(body.update(head, &snapshot(lines), None), expected);
+    }
+
+    /// The document changed in one line, so its marker stays as it was.
+    #[test_case(&["a", "b"], &["a", "c"], 2, 1 ; "of_the_same_length")]
+    #[test_case(&["a", "b"], &["a", "b", "c"], 1, 3 ; "a_line_longer")]
+    fn a_document_and_its_marker_change_together(
+        old: &[&str],
+        new: &[&str],
+        start: u32,
+        sent: usize,
+    ) {
+        let written = |document: &[&str]| {
+            let mut lines = vec![SnapshotLine::plain(OUTPUT_FIRST.into())];
+            lines.extend(markdown(document));
+            lines.push(SnapshotLine::plain(OUTPUT_LAST.into()));
+            lines
+        };
+        let mut body = Body::default();
+        body.update(0, &written(old), None);
+        let patch = body.update(0, &written(new), None);
+        let Some(ToolBodyPatch::Splice {
+            start: from, lines, ..
+        }) = patch
+        else {
+            panic!("{patch:?}");
+        };
+        assert_eq!((from, lines.len()), (start, sent));
+    }
+
+    fn markdown(texts: &[&str]) -> Vec<SnapshotLine> {
+        let mut lines: Vec<_> = texts
+            .iter()
+            .map(|text| SnapshotLine::plain((*text).into()))
+            .collect();
+        lines[0].layout = Some(LineLayout::Markdown {
+            lines: lines.len(),
+            max_width: None,
+        });
+        lines
+    }
+
+    fn wire_size(events: &[Projected]) -> usize {
+        let size = |told: &Projected| serde_json::to_string(&told.event).unwrap().len();
+        events.iter().map(size).sum()
+    }
+
+    /// Like a `batch` whose other children are done: it sets its whole body for
+    /// each change of the one that still runs.
+    #[test]
+    fn a_batch_sends_only_the_child_that_changed() {
+        let source = [DOCUMENT_LINE; DOCUMENT_LINES];
+        let written = |redraw: usize| -> Vec<SnapshotLine> {
+            let finished = |child: usize| {
+                let title = SnapshotLine::plain(format!("{TOOL} {child}"));
+                once(title).chain(markdown(&source))
+            };
+            let running = SnapshotLine::plain(format!("{OUTPUT_FIRST} {redraw}"));
+            let (above, below) = (0..RUNNING_CHILD, RUNNING_CHILD..FINISHED_CHILDREN);
+            above
+                .flat_map(finished)
+                .chain(once(running))
+                .chain(below.flat_map(finished))
+                .collect()
+        };
+        let (mut projection, buf) = streaming_call();
+        buf.set_lines(written(0));
+        assert!(wire_size(&projection.sample()) > FINISHED_CHILDREN * DOCUMENT_BYTES);
+
+        let mut changes = Vec::new();
+        for redraw in 1..=REDRAWS {
+            buf.set_lines(written(redraw));
+            changes.extend(projection.sample());
+        }
+
+        assert_eq!(changes.len(), REDRAWS);
+        for change in bodies(&changes) {
+            assert!(matches!(change, ToolBodyPatch::Splice { lines, .. } if lines.len() == 1));
+        }
+        let sent = wire_size(&changes);
+        assert!(sent < REDRAWS * PATCH_BYTES, "{sent}");
+    }
+
     fn grown() -> String {
         [OUTPUT_FIRST, OUTPUT_NEXT].join(LINE_END)
     }
 
     #[test_case(
         vec![output(OUTPUT_FIRST), output(&grown()), output(&grown()), output(OUTPUT_NEXT)],
-        vec![replaced(&[OUTPUT_FIRST]), appended_lines(&[OUTPUT_NEXT]), replaced(&[OUTPUT_NEXT])]
+        vec![replaced(&[OUTPUT_FIRST]), appended_lines(&[OUTPUT_NEXT]), spliced(0, 0, 1, &[])]
         ; "appends_while_it_only_grows"
     )]
     #[test_case(

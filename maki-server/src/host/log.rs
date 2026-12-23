@@ -833,11 +833,16 @@ mod tests {
         AskKinds, Attendance, ClientInfo, ClientKind, SessionId, SpanStyle, StyledLine, StyledSpan,
         ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus, UiSupport,
     };
+    use proptest::collection::vec;
+    use proptest::prelude::any;
+    use proptest::sample::Index;
+    use proptest::{prop_assert, prop_assert_eq};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::time;
 
     use super::*;
+    use crate::testing::{LiveBody, body_edit, body_runner};
 
     const CLIENT: &str = "log-tests";
     const TITLE: &str = "a title";
@@ -860,6 +865,10 @@ mod tests {
     const MISSED: u64 = 2;
     /// The fold, the log and the three that read it.
     const HOLDERS: usize = 5;
+    const CASES: u32 = 256;
+    const MAX_EDITS: usize = 40;
+    /// What naming a range takes, at most.
+    const RANGE_BYTES: usize = 24;
     const NOT_REBOUND: &str = "the ended log refused a rebind within its grace";
     const REBOUND: &str = "the ended log took back what it should not";
 
@@ -1258,6 +1267,50 @@ mod tests {
         let calls = &view.thread(origin.as_ref()).unwrap().calls;
         assert_eq!(calls[&ToolCallId(CALL.into())].part_bodies.len(), 2);
         assert_eq!(fold(prefix(&view, Seq(0))), view);
+    }
+
+    /// Whatever a tool does to a body, its clients have what the host last told:
+    /// one that was there from the start, and one that joins in the middle. No
+    /// patch is much longer than the body.
+    #[test]
+    fn patches_fold_to_the_body_the_host_has() {
+        let steps = (vec(body_edit(), 1..MAX_EDITS), any::<Index>());
+        let outcome = body_runner(CASES).run(&steps, |(edits, joins)| {
+            let at_root = |event| Sequenced {
+                seq: Seq(0),
+                origin: None,
+                by: None,
+                event,
+            };
+            let body = |view: &SessionView| {
+                let calls = &view.root.calls;
+                calls[&ToolCallId(CALL.into())].body.clone()
+            };
+            let (mut live, started) = LiveBody::start(CALL);
+            let mut views = vec![fold(started.into_iter().map(at_root))];
+            let joins = joins.index(edits.len());
+            for (step, edit) in edits.into_iter().enumerate() {
+                if step == joins {
+                    views.push(fold(prefix(&views[0], Seq(0))));
+                }
+                let told: Vec<_> = live.edit(edit).into_iter().map(at_root).collect();
+                for event in &told {
+                    views.iter_mut().for_each(|view| view.apply(event));
+                    if let SessionEvent::ToolBody { call, .. } = &event.event {
+                        let whole = at_root(SessionEvent::ToolBody {
+                            call: call.clone(),
+                            body: whole(&body(&views[0]).unwrap()),
+                        });
+                        prop_assert!(wire_bytes(event) <= wire_bytes(&whole) + RANGE_BYTES);
+                    }
+                }
+                for view in &views {
+                    prop_assert_eq!(body(view), live.told().cloned());
+                }
+            }
+            Ok(())
+        });
+        outcome.unwrap();
     }
 
     /// A client that attached before a reset and one that attached after it

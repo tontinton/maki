@@ -3,6 +3,7 @@
 //! [`LocalHost`] built from them. WP11 runs the same [`Case`]s against
 //! `RemoteHost`.
 
+mod bodies;
 mod login;
 mod provider;
 mod suite;
@@ -23,6 +24,7 @@ use maki_providers::Timeouts;
 use maki_storage::StateDir;
 use tempfile::TempDir;
 
+pub use bodies::{BodyEdit, LiveBody, body_edit, body_runner};
 pub use login::{
     LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL, SIGNED_IN_PROVIDER, ScriptedLogins,
     WRONG_PASTE,

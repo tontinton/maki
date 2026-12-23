@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use maki_agent::{BufWatch, SharedBuf, SnapshotLine, UiWaker};
 use maki_protocol::{
     BufId, FloatOptions, FloatPatch, SessionId, StyledLine, SubscriptionId, UiEvent, UiRequest,
-    WinId,
+    WinId, splice_lines,
 };
 use maki_storage::id::MakiId;
 use tokio::runtime::Handle;
@@ -566,9 +566,7 @@ impl FloatIntake {
             return;
         };
         let mut all = Vec::clone(&copy.read());
-        let end = (end as usize).min(all.len());
-        let start = (start as usize).min(end);
-        all.splice(start..end, lines.into_iter().map(snapshot_line));
+        splice_lines(&mut all, start, end, lines.into_iter().map(snapshot_line));
         copy.set_lines(all);
     }
 

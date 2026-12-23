@@ -1,6 +1,8 @@
 //! Plugin UI in its wire shape: who a request goes to, and the conversions
 //! between the host's buffers and float configs and `maki_protocol`'s.
 
+use std::ops::Range;
+
 use maki_agent::command::COMMAND_PREFIX;
 use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
 use maki_agent::{LineLayout, SnapshotLine, SnapshotSpan, SpanStyle};
@@ -137,25 +139,41 @@ pub(crate) fn lines_patch(
     old: &[SnapshotLine],
     new: &[SnapshotLine],
 ) -> Option<UiRequest> {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    if prefix == old.len() && prefix == new.len() {
+    let (gone, added) = changed_lines(old, new, 0);
+    if gone.is_empty() && added.is_empty() {
         return None;
     }
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
     Some(UiRequest::BufLines {
         buf,
-        start: wire_count(prefix),
-        end: wire_count(old.len() - suffix),
-        lines: new[prefix..new.len() - suffix]
-            .iter()
-            .map(styled_line)
-            .collect(),
+        start: wire_count(gone.start),
+        end: wire_count(gone.end),
+        lines: new[added].iter().map(styled_line).collect(),
     })
+}
+
+/// The lines of {old} that make way for lines of {new}, and those lines. Both
+/// start at the first line that differs, and are empty when none does. The
+/// caller knows the first {same} lines to be equal, so they are not compared.
+pub fn changed_lines(
+    old: &[SnapshotLine],
+    new: &[SnapshotLine],
+    same: usize,
+) -> (Range<usize>, Range<usize>) {
+    let same = same.min(old.len()).min(new.len());
+    let equal = |(a, b): &(&SnapshotLine, &SnapshotLine)| a == b;
+    let start = same
+        + old[same..]
+            .iter()
+            .zip(&new[same..])
+            .take_while(equal)
+            .count();
+    let kept = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(equal)
+        .count();
+    (start..old.len() - kept, start..new.len() - kept)
 }
 
 pub(crate) fn wire_count(n: usize) -> u32 {

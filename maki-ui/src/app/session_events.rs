@@ -268,7 +268,7 @@ impl App {
                 }
             }
             SessionEvent::ToolBody { call, body } => {
-                self.chats[MAIN_CHAT].tool_body(&call.0, &body);
+                self.draw_body(MAIN_CHAT, None, &call, &body);
                 self.moved_body(None, &call, &body);
             }
             SessionEvent::PartBody { call, part, body } => {
@@ -334,7 +334,7 @@ impl App {
             return;
         };
         if let SessionEvent::ToolBody { call, body } = &event {
-            self.chats[idx].tool_body(&call.0, body);
+            self.draw_body(idx, Some(&origin.child), call, body);
             self.moved_body(Some(&origin.child), call, body);
             return;
         }
@@ -469,8 +469,24 @@ impl App {
             let chat = &self.chats[tab];
             chat.opens_with_tool(&call.0) && chat.mirrors_body
         }) {
-            self.chats[tab].tool_body(&call.0, body);
+            self.draw_body(tab, child, call, body);
         }
+    }
+
+    /// A patch changes the body the host sent before it, so a row that shows
+    /// another one gets what the patches fold to.
+    fn draw_body(
+        &mut self,
+        idx: usize,
+        child: Option<&SessionId>,
+        call: &ToolCallId,
+        patch: &ToolBodyPatch,
+    ) {
+        let folded = self.chats[idx]
+            .needs_whole_body(&call.0)
+            .then(|| self.call_in(child, &call.0)?.body.as_ref().map(whole))
+            .flatten();
+        self.chats[idx].tool_body(&call.0, folded.as_ref().unwrap_or(patch));
     }
 
     /// The result of a call that stayed on the turn is the verdict on the
@@ -1043,9 +1059,14 @@ mod tests {
         SharedBuf, SnapshotLine, SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput,
         ToolPart, TurnCompleteEvent,
     };
+    use maki_lua::snapshot_line;
     use maki_lua::test_support::probed_event_handle;
-    use maki_protocol::{AskId, CommittedMessage, MessageId};
+    use maki_protocol::{AskId, CommittedMessage, MessageId, Seq};
     use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
+    use maki_server::testing::{LiveBody, body_edit, body_runner};
+    use proptest::bool::weighted;
+    use proptest::collection::vec;
+    use proptest::prop_assert_eq;
     use serde_json::json;
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1096,6 +1117,11 @@ mod tests {
         cache_read: 0,
         cost: None,
     };
+    /// Each case builds an app.
+    const CASES: u32 = 64;
+    const MAX_EDITS: usize = 40;
+    /// How often a restore comes before an edit.
+    const RESTORES: f64 = 0.1;
     const CUT_RUN_SHOWN: &str = "a run the tab stopped following still draws";
 
     fn from_run(app: &mut App, run_id: u64, event: AgentEvent) {
@@ -1979,6 +2005,77 @@ mod tests {
         assert_eq!(state_in(tab), Some(json!(FINAL_STATE)));
         assert!(app.chats[tab].mirrors_body);
         assert_eq!(row_of(&app, tab, MOVED_ID).body.as_deref(), Some(BODY));
+    }
+
+    /// The tab starts as a copy of the row, which no patch of the host made.
+    #[test_case(Ahead::Tap ; "the_tap_ahead")]
+    #[test_case(Ahead::Host ; "the_host_ahead")]
+    fn a_line_changed_after_the_move_changes_in_both_rows(ahead: Ahead) {
+        let lines = |texts: [&str; 3]| texts.map(|text| SnapshotLine::plain(text.into())).to_vec();
+        let mut app = streaming_app();
+        let mut projection = projection();
+        let (live, buf) = live_buf(MOVED_ID);
+        buf.set_lines(lines([PROMPT, BODY, REPLY]));
+        let moved = [tool_start(MOVED_ID, SLOW_TOOL), live, moved_done(MOVED_ID)];
+        feed_on(&mut app, &mut projection, &moved.map(of_run), ahead);
+
+        let changed = [PROMPT, FINAL_OUTPUT, REPLY];
+        buf.set_lines(lines(changed));
+        let looked = AgentEvent::ToolMovable {
+            id: MOVED_ID.into(),
+            movable: false,
+        };
+        feed_on(&mut app, &mut projection, &[of_run(looked)], ahead);
+
+        for chat in [MAIN_CHAT, app.tab_of_call(None, MOVED_ID).unwrap()] {
+            let body = row_of(&app, chat, MOVED_ID).body;
+            assert_eq!(body, Some(changed.join("\n")));
+        }
+    }
+
+    /// The row patches its own lines, and a restore can put others there. The
+    /// next patch brings back what the host has.
+    #[test]
+    fn a_row_has_the_body_the_host_has() {
+        let step = (body_edit(), weighted(RESTORES));
+        let outcome = body_runner(CASES).run(&vec(step, 1..MAX_EDITS), |steps| {
+            let mut app = streaming_app();
+            let (mut live, started) = LiveBody::start(CALL);
+            let follow = |app: &mut App, event| {
+                let event = Sequenced {
+                    seq: Seq(0),
+                    origin: None,
+                    by: None,
+                    event,
+                };
+                app.follow(Told { event, run: None }, |_| {});
+            };
+            started
+                .into_iter()
+                .for_each(|event| follow(&mut app, event));
+            let mut is_hosts = true;
+            for (edit, restored) in steps {
+                if restored {
+                    let body = BufferSnapshot::plain_text(FINAL_OUTPUT.into());
+                    app.chats[MAIN_CHAT].tool_snapshot(CALL, body, Some(0));
+                    is_hosts = false;
+                }
+                for event in live.edit(edit) {
+                    follow(&mut app, event);
+                    is_hosts = true;
+                }
+                if is_hosts {
+                    let row = app.chats[MAIN_CHAT].tool_message(CALL).unwrap();
+                    let told = live.told().map(|body| BufferSnapshot {
+                        lines: Arc::new(body.lines.iter().cloned().map(snapshot_line).collect()),
+                        head: body.head as usize,
+                    });
+                    prop_assert_eq!(row.render_snapshot, told);
+                }
+            }
+            Ok(())
+        });
+        outcome.unwrap();
     }
 
     /// No tab shows the call, so nothing would ever come for its result.

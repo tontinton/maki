@@ -575,8 +575,33 @@ pub enum ToolBodyPatch {
     /// like the command above a bash output, and are all a call moved to
     /// the background keeps in its row.
     Replace { head: u32, lines: Vec<StyledLine> },
+    /// Lines `start..end` of the body as it was, 0-based, make way for
+    /// `lines`. `head` is the one of the body this leaves, counted as in
+    /// `Replace`, so an empty range with no lines changes the head alone.
+    /// [`splice_lines`] says what a range that does not fit does.
+    Splice {
+        head: u32,
+        start: u32,
+        end: u32,
+        lines: Vec<StyledLine>,
+    },
     #[serde(skip)]
     Unknown(Value),
+}
+
+/// Puts `lines` in place of `start..end` of `body`. What lies past the end of
+/// `body` is left out of the range, and so is a `start` past `end`. A client
+/// that missed a patch thus shows the new lines in a wrong place, until the next
+/// `Replace` or the prefix of a resume brings the whole body.
+pub fn splice_lines<L>(
+    body: &mut Vec<L>,
+    start: u32,
+    end: u32,
+    lines: impl IntoIterator<Item = L>,
+) {
+    let end = (end as usize).min(body.len());
+    let start = (start as usize).min(end);
+    body.splice(start..end, lines);
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]

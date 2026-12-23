@@ -52,7 +52,7 @@ use maki_lua::{
     ChatItem, ChatItemStatus, Documents, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView,
     snapshot_line,
 };
-use maki_protocol::ToolBodyPatch;
+use maki_protocol::{ToolBodyPatch, splice_lines};
 use maki_storage::id::{MakiId, SessionRef};
 
 use ratatui::Frame;
@@ -119,6 +119,9 @@ pub struct MessagesPanel {
     /// built. A chatty call patches many times a frame, so [`Self::view`]
     /// builds each once.
     patched_bodies: HashSet<String>,
+    /// Rows whose body is the host's, patch by patch since a `Replace`. See
+    /// [`Self::needs_whole_body`].
+    host_bodies: HashSet<String>,
     #[cfg(test)]
     rebuilds: usize,
     tool_output_lines: ToolOutputLines,
@@ -184,6 +187,7 @@ impl MessagesPanel {
             lua_clicks: HashMap::new(),
             watched_bufs: VecDeque::new(),
             patched_bodies: HashSet::new(),
+            host_bodies: HashSet::new(),
             #[cfg(test)]
             rebuilds: 0,
             tool_output_lines: ui_config.tool_output_lines,
@@ -287,6 +291,7 @@ impl MessagesPanel {
         self.lua_clicks.clear();
         self.watched_bufs.clear();
         self.patched_bodies.clear();
+        self.host_bodies.clear();
         self.rebake_requested.clear();
         self.pending_restores.clear();
         self.highlight_segment = None;
@@ -322,6 +327,7 @@ impl MessagesPanel {
     /// its index.
     fn open_row(&mut self, id: String, tool: Arc<str>) -> usize {
         self.flush();
+        self.host_bodies.remove(&id);
         let role = DisplayRole::Tool(Box::new(ToolRole {
             id,
             status: ToolStatus::InProgress,
@@ -436,26 +442,48 @@ impl MessagesPanel {
                     head: *head as usize,
                 });
             }
+            ToolBodyPatch::Splice {
+                head,
+                start,
+                end,
+                lines,
+            } => {
+                let body = msg.render_snapshot.get_or_insert_default();
+                body.head = *head as usize;
+                let lines = lines.iter().cloned().map(snapshot_line);
+                splice_lines(Arc::make_mut(&mut body.lines), *start, *end, lines);
+            }
             ToolBodyPatch::Unknown(_) => return,
         }
         truncate_to_header(&mut msg.text);
         msg.snapshot_theme_gen = theme_generation;
         // A reply can bring a body of its own, which what the buf held before
         // must not overwrite.
-        if matches!(patch, ToolBodyPatch::Replace { .. })
-            && let Some((_, watch)) = self.watched_bufs.iter_mut().find(|(id, _)| id == tool_id)
-        {
-            let _ = watch.changed();
+        if matches!(patch, ToolBodyPatch::Replace { .. }) {
+            if let Some((_, watch)) = self.watched_bufs.iter_mut().find(|(id, _)| id == tool_id) {
+                let _ = watch.changed();
+            }
+            if !self.host_bodies.contains(tool_id) {
+                self.host_bodies.insert(tool_id.to_owned());
+            }
         }
         if !self.patched_bodies.contains(tool_id) {
             self.patched_bodies.insert(tool_id.to_owned());
         }
     }
 
+    /// Whether the row of `tool_id` shows a body the host's next patch does not
+    /// start from, so it needs the whole one: a restore or a click wrote it, or
+    /// the row is new.
+    pub fn needs_whole_body(&self, tool_id: &str) -> bool {
+        !self.host_bodies.contains(tool_id) && self.tool_index(tool_id).is_some()
+    }
+
     /// Takes the body off the row of `tool_id`, and lets go of the buf that
     /// would bring it back.
     pub fn drop_tool_body(&mut self, tool_id: &str) {
         self.stop_watching(tool_id);
+        self.host_bodies.remove(tool_id);
         let body = self
             .find_tool_msg_mut(tool_id)
             .and_then(|msg| msg.render_snapshot.take());
@@ -1582,6 +1610,9 @@ impl MessagesPanel {
         let Some(applied_gen) = self.resolve_snapshot_gen(tool_id, theme_gen) else {
             return;
         };
+        if !is_header {
+            self.host_bodies.remove(tool_id);
+        }
         if let Some(msg) = self.find_tool_msg_mut(tool_id) {
             if is_header {
                 replace_header(&mut msg.text, &snapshot.first_line_text());

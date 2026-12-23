@@ -2143,6 +2143,51 @@ fn a_body_redrawn_for_one_line_lays_out_no_document_again() {
     assert_eq!(documents.drafted(), DOCUMENTS);
 }
 
+/// A splice changes the row's own lines, and only the document it reaches into is
+/// laid out again.
+#[test]
+fn a_splice_lays_out_only_the_document_it_changes() {
+    const DOCUMENTS: usize = 24;
+    let document = markdown_body("# Child\n\n- done\n- done");
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    let mut lines: Vec<_> = (0..DOCUMENTS)
+        .flat_map(|child| {
+            let mut document = document.clone();
+            document[0].spans[0].text.push_str(&child.to_string());
+            document
+        })
+        .collect();
+    lines.push(output_line(0));
+    let last = u32::try_from(lines.len() - 1).unwrap();
+    panel.tool_body("t1", &ToolBodyPatch::Replace { head: 0, lines });
+    rebuild(&mut panel);
+    let body = Arc::as_ptr(drawn_body(&panel));
+    let drafted = |panel: &MessagesPanel| {
+        let segment = panel.cache.find_by_tool_id("t1").unwrap();
+        panel.cache.segments()[segment].documents.drafted()
+    };
+    let splice = |start, line: StyledLine| ToolBodyPatch::Splice {
+        head: 0,
+        start,
+        end: start + 1,
+        lines: vec![line],
+    };
+
+    panel.tool_body("t1", &splice(last, output_line(1)));
+    rebuild(&mut panel);
+    assert_eq!(drafted(&panel), DOCUMENTS);
+    assert!(seg_text(&panel, "t1").contains("output line 1"));
+
+    let within = u32::try_from(document.len() - 1).unwrap();
+    let mut changed = output_line(0);
+    changed.spans[0].text = "- changed".into();
+    panel.tool_body("t1", &splice(within, changed));
+    rebuild(&mut panel);
+    assert_eq!(drafted(&panel), DOCUMENTS + 1);
+    assert!(seg_text(&panel, "t1").contains("changed"));
+    assert_eq!(Arc::as_ptr(drawn_body(&panel)), body, "{BODY_COPIED}");
+}
+
 /// The row is there before its colors, which come from the highlight thread.
 #[test]
 fn the_code_of_a_body_is_colored_later_in_place() {

@@ -4183,6 +4183,7 @@ dependencies = [
  "maki-protocol",
  "maki-providers",
  "maki-storage",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",

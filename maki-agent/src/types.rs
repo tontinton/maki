@@ -1028,13 +1028,31 @@ impl UiWaker {
     }
 }
 
+/// Names one whole write of a buf. Appends keep it, so of two snapshots with the
+/// same one the later only adds lines to the earlier, and nobody has to compare
+/// them to know. It is never reused while somebody holds it.
+#[derive(Debug, Clone, Default)]
+pub struct WriteId(Arc<()>);
+
+impl PartialEq for WriteId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Default)]
+struct Written {
+    snapshot: BufferSnapshot,
+    id: WriteId,
+}
+
 /// Append-only buffer for streaming tool output to the UI. Writers append
 /// to a watch channel, readers get a cheap Arc clone through a [`BufWatch`].
 pub struct SharedBuf {
-    committed: watch::Sender<BufferSnapshot>,
+    committed: watch::Sender<Written>,
     /// Never marks anything seen, so a watch cloned from it sees the buf's
     /// content once a write happened, and nothing on an untouched buf.
-    unseen: watch::Receiver<BufferSnapshot>,
+    unseen: watch::Receiver<Written>,
     /// The loops that read this buffer when it changes: the UI for a plugin
     /// window that shows it, and the session host for a tool body it streams
     /// to its clients.
@@ -1049,7 +1067,7 @@ pub struct SharedBuf {
 
 impl SharedBuf {
     pub fn new() -> Self {
-        let (committed, unseen) = watch::channel(BufferSnapshot::default());
+        let (committed, unseen) = watch::channel(Written::default());
         Self {
             committed,
             unseen,
@@ -1114,7 +1132,7 @@ impl SharedBuf {
 
     pub fn append(&self, line: SnapshotLine) {
         self.committed
-            .send_modify(|snapshot| Arc::make_mut(&mut snapshot.lines).push(line));
+            .send_modify(|written| Arc::make_mut(&mut written.snapshot.lines).push(line));
         self.notify_change();
     }
 
@@ -1124,15 +1142,18 @@ impl SharedBuf {
 
     /// See [`BufferSnapshot::head`].
     pub fn set_lines_with_head(&self, lines: Vec<SnapshotLine>, head: usize) {
-        self.committed.send_replace(BufferSnapshot {
-            lines: Arc::new(lines),
-            head,
+        self.committed.send_replace(Written {
+            snapshot: BufferSnapshot {
+                lines: Arc::new(lines),
+                head,
+            },
+            id: WriteId::default(),
         });
         self.notify_change();
     }
 
     pub fn len(&self) -> usize {
-        self.committed.borrow().lines.len()
+        self.committed.borrow().snapshot.lines.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1144,7 +1165,7 @@ impl SharedBuf {
     }
 
     pub fn take(&self) -> BufferSnapshot {
-        self.committed.borrow().clone()
+        self.committed.borrow().snapshot.clone()
     }
 }
 
@@ -1153,7 +1174,7 @@ impl SharedBuf {
 /// own mark, and one reading never hides a change from the other.
 pub struct BufWatch {
     buf: Arc<SharedBuf>,
-    rx: watch::Receiver<BufferSnapshot>,
+    rx: watch::Receiver<Written>,
 }
 
 impl BufWatch {
@@ -1168,10 +1189,16 @@ impl BufWatch {
 
     /// The buf's lines, if they changed since this watch last looked.
     pub fn changed(&mut self) -> Option<BufferSnapshot> {
-        self.rx
-            .has_changed()
-            .unwrap_or(false)
-            .then(|| self.rx.borrow_and_update().clone())
+        self.written().map(|(snapshot, _)| snapshot)
+    }
+
+    /// The same, with the whole write the lines go back to.
+    pub fn written(&mut self) -> Option<(BufferSnapshot, WriteId)> {
+        if !self.rx.has_changed().unwrap_or(false) {
+            return None;
+        }
+        let written = self.rx.borrow_and_update();
+        Some((written.snapshot.clone(), written.id.clone()))
     }
 }
 
@@ -2167,6 +2194,19 @@ mod tests {
             assert_eq!(watch.changed().unwrap().text(), "a\nb");
             assert!(watch.changed().is_none());
         }
+    }
+
+    #[test]
+    fn only_appends_keep_the_write_id() {
+        let buf = Arc::new(SharedBuf::new());
+        let mut watch = BufWatch::new(Arc::clone(&buf));
+        let mut last = || watch.written().unwrap().1;
+        buf.append(line("a"));
+        let first = last();
+        buf.append(line("b"));
+        assert_eq!(last(), first);
+        buf.set_lines(vec![line("a"), line("b"), line("c")]);
+        assert_ne!(last(), first);
     }
 
     #[test]

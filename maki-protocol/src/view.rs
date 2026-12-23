@@ -10,7 +10,7 @@ use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
     McpServer, ModelInfo, Origin, PlanEntry, QueueItem, RunCause, RunOutcome, Sequenced,
     SessionConfig, SessionEvent, SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo,
-    ToolStatus,
+    ToolStatus, splice_lines,
 };
 use crate::ids::{AskId, MessageId, RunId, SessionId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
@@ -127,6 +127,15 @@ impl CallBody {
             ToolBodyPatch::Replace { head, lines } => {
                 self.head = *head;
                 self.lines.clone_from(lines);
+            }
+            ToolBodyPatch::Splice {
+                head,
+                start,
+                end,
+                lines,
+            } => {
+                self.head = *head;
+                splice_lines(&mut self.lines, *start, *end, lines.iter().cloned());
             }
             ToolBodyPatch::Unknown(_) => {}
         }
@@ -567,6 +576,9 @@ mod tests {
     const OTHER_ITEM: &str = "q-2";
     const COMMAND_LINE: &str = "$ cargo test";
     const OUTPUT_LINE: &str = "running 3 tests";
+    const LAST_LINE: &str = "test result: ok";
+    const NEW_LINE: &str = "test a ... ok";
+    const HEAD: u32 = 2;
     const STEERED_TEXT: &str = "and the docs too";
     const ASK: &str = "a-1";
     const PLUGIN: &str = "review";
@@ -728,6 +740,26 @@ mod tests {
         }
     }
 
+    fn lines_of(texts: &[&str]) -> Vec<StyledLine> {
+        texts.iter().map(|text| line(text)).collect()
+    }
+
+    fn three_lines() -> ToolBodyPatch {
+        ToolBodyPatch::Replace {
+            head: 0,
+            lines: lines_of(&[COMMAND_LINE, OUTPUT_LINE, LAST_LINE]),
+        }
+    }
+
+    fn splice(start: u32, end: u32, texts: &[&str]) -> ToolBodyPatch {
+        ToolBodyPatch::Splice {
+            head: HEAD,
+            start,
+            end,
+            lines: lines_of(texts),
+        }
+    }
+
     fn body(patch: ToolBodyPatch) -> SessionEvent {
         SessionEvent::ToolBody {
             call: ToolCallId(CALL.into()),
@@ -745,6 +777,14 @@ mod tests {
         0, &[OUTPUT_LINE]
         ; "replace_drops_what_came_before"
     )]
+    #[test_case(&[three_lines(), splice(1, 2, &[NEW_LINE, NEW_LINE])], HEAD, &[COMMAND_LINE, NEW_LINE, NEW_LINE, LAST_LINE] ; "splice_replaces_its_range")]
+    #[test_case(&[three_lines(), splice(1, 1, &[NEW_LINE])], HEAD, &[COMMAND_LINE, NEW_LINE, OUTPUT_LINE, LAST_LINE] ; "splice_of_an_empty_range_inserts")]
+    #[test_case(&[three_lines(), splice(0, 2, &[])], HEAD, &[LAST_LINE] ; "splice_without_lines_cuts")]
+    #[test_case(&[three_lines(), splice(0, 0, &[])], HEAD, &[COMMAND_LINE, OUTPUT_LINE, LAST_LINE] ; "splice_of_nothing_sets_the_head")]
+    #[test_case(&[three_lines(), splice(2, u32::MAX, &[NEW_LINE])], HEAD, &[COMMAND_LINE, OUTPUT_LINE, NEW_LINE] ; "splice_ending_past_the_body")]
+    #[test_case(&[three_lines(), splice(7, 9, &[NEW_LINE])], HEAD, &[COMMAND_LINE, OUTPUT_LINE, LAST_LINE, NEW_LINE] ; "splice_starting_past_the_body")]
+    #[test_case(&[three_lines(), splice(u32::MAX, 1, &[NEW_LINE])], HEAD, &[COMMAND_LINE, NEW_LINE, OUTPUT_LINE, LAST_LINE] ; "splice_ending_before_it_starts")]
+    #[test_case(&[splice(4, 5, &[NEW_LINE])], HEAD, &[NEW_LINE] ; "splice_of_a_body_never_sent")]
     fn body_patches_fold_into_the_call(patches: &[ToolBodyPatch], head: u32, lines: &[&str]) {
         let events: Vec<Sequenced> = once(call(ToolStatus::Running))
             .chain(patches.iter().cloned().map(body))
@@ -756,7 +796,7 @@ mod tests {
             folded,
             Some(CallBody {
                 head,
-                lines: lines.iter().map(|text| line(text)).collect(),
+                lines: lines_of(lines),
             })
         );
     }

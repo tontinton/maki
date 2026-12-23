@@ -1539,8 +1539,32 @@ terminal. A body can hold several documents between plain lines, as a `batch` do
   `FloatCursor::row`, `reserved_top` and `reserved_bottom` are lines of the buffer, and the
   client finds the rows they drew.
 - **Size.** A folded body carries its whole source, since the count needs all of it. Every
-  line is a list of styled spans, which makes a source 2 to 3.5 times its size in JSON. A
-  `batch` sends its whole body again on each change, at most once per spinner frame for what
-  its children print. So each redraw costs the output of all its finished markdown children, 2
-  to 3.5 times over, for as long as one child runs. The next commit adds a patch that replaces
-  a range of lines, so that a change costs what changed.
+  line is a list of styled spans, which makes a source 2 to 3.5 times its size in JSON. So a
+  change costs what changed, by `ToolBodyPatch::Splice { head, start, end, lines }`: the lines
+  `start..end` of the body make way for `lines`. A `batch` of 24 finished children of 10 KB
+  sends 176 bytes for a line of the one that still runs, instead of 424 KB.
+- **The range** is 0-based with `end` exclusive, like that of `UiRequest::BufLines`, and names
+  lines of the body as the last patch left it. `head` is the one of the body after the splice,
+  as in `Replace`, so an empty range with no lines moves the head alone. An `Append` leaves the
+  head as it is.
+- **A range that does not fit** is cut to the body: `end` to its length, then `start` to `end`.
+  Every client does it with `splice_lines`, so none panics and all of them end up with the same
+  lines. A client that folds every event never sees one. One that missed an event shows lines
+  in the wrong place until the next `Replace` or the prefix of a resume.
+- **The host picks the patch.** It compares the last body it sent with the new one and trims
+  what is equal at both ends, so every tool gains and no plugin says what it changed. It sends
+  `Append` when lines were only added below, `Replace` when nothing was kept, `Splice`
+  otherwise and nothing when nothing changed. A buffer that was only appended to is not
+  compared at all. Two changes far apart in one look are one splice over what lies between.
+- **Markers stay right.** A line is compared with its layout, so a document that got longer
+  sends its marker again. Each patch leaves exactly the body the host had, so a count can be
+  no more wrong than the plugin made it.
+- **A client that writes to a row itself**, as the TUI does with a restore after a theme change
+  or a copy of the row in a task tab, may not splice into those lines. It takes the folded body
+  at the next patch.
+- **An older client** reads a splice as `Unknown` and keeps the body it had. No released build
+  speaks this protocol without it.
+- **On ACP v2** content can be added to but not changed in part, and an added item would be a
+  fence of its own. So a splice sends the whole text, or the whole output of a terminal, as a
+  `Replace` did. One that moves the head alone sends no text, except to a terminal, which shows
+  what is below the head. A maki client reads the splice in the `_meta`.

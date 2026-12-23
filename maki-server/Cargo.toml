@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 # The `SessionApi` suite and the scripted stack it runs on, for other hosts'
 # tests (WP11 runs it against `RemoteHost`).
-testing = ["maki-protocol/testing", "dep:tempfile"]
+testing = ["maki-protocol/testing", "dep:proptest", "dep:tempfile"]
 
 [dependencies]
 maki-agent = { workspace = true }
@@ -18,6 +18,7 @@ maki-providers = { workspace = true }
 maki-storage = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+proptest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true, optional = true }
@@ -26,6 +27,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 maki-protocol = { workspace = true, features = ["testing"] }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

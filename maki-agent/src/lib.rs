@@ -66,7 +66,7 @@ pub use types::{
     LineLayout, NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker,
     SessionEndReason, SessionEvents, SessionSpend, SharedBuf, SnapshotLine, SnapshotSpan,
     SpanColor, SpanStyle, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput,
-    ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, event_stream,
+    ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, WriteId, event_stream,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

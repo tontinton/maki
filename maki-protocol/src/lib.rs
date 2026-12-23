@@ -31,7 +31,7 @@ pub use event::{
     InstructionFile, McpServer, McpStatus, ModelInfo, Origin, PlanEntry, PlanPriority, PlanStatus,
     QueueItem, QueuedWork, RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, SteerKind,
     StopReason, SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall,
-    ToolContent, ToolInfo, ToolOutput, ToolPart, ToolStatus,
+    ToolContent, ToolInfo, ToolOutput, ToolPart, ToolStatus, splice_lines,
 };
 pub use ids::{
     AskId, BtwId, BufId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId,
@@ -1085,6 +1085,7 @@ mod tests {
             ToolBodyPatch as "tool_body_patch" => [
                 ToolBodyPatch::Append { lines: vec![styled_line()] },
                 ToolBodyPatch::Replace { head: 1, lines: vec![styled_line()] },
+                ToolBodyPatch::Splice { head: 1, start: 2, end: 4, lines: vec![styled_line()] },
             ],
             SteerKind as "steer_kind" => [
                 SteerKind::MessageRewritten,

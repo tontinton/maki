@@ -333,6 +333,11 @@ impl Chat {
         self.messages_panel.tool_body(id, patch);
     }
 
+    /// See [`MessagesPanel::needs_whole_body`].
+    pub fn needs_whole_body(&self, id: &str) -> bool {
+        self.messages_panel.needs_whole_body(id)
+    }
+
     /// The subagent of the call this tab opened with speaks here from now on,
     /// so the card that summed it up goes from the row above its transcript.
     pub fn taken_by_subagent(&mut self, call: &str) {

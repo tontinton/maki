@@ -2211,6 +2211,25 @@ expression: catalog()
         }
       ],
       "type": "replace"
+    },
+    {
+      "end": 4,
+      "head": 1,
+      "lines": [
+        {
+          "spans": [
+            {
+              "style": {
+                "name": "keyword",
+                "type": "named"
+              },
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "start": 2,
+      "type": "splice"
     }
   ],
   "ToolCall": [

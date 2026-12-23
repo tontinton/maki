@@ -21,6 +21,7 @@ use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, CommandKey, DropReason, LogEpoch, Mode,
     Origin, PermissionAsk, QueueItemId, RejectCode, ResumePoint, RunRecord, Seq, Sequenced,
     SessionConfig, SessionEvent, SessionView, Subscription, SubscriptionId, ToolBodyPatch,
+    splice_lines,
 };
 use maki_server::LocalSession;
 use maki_server::persist::HostFacts;
@@ -257,13 +258,16 @@ struct LiveBodies {
 }
 
 impl LiveBodies {
-    /// `true` once the tab may hear of them.
-    fn hold(&mut self, told: Sequenced) -> bool {
-        let mut told = Some(told);
-        for held in &mut self.held {
-            told = told.and_then(|told| merge(held, told));
+    /// `true` once the tab may hear of them. A patch counts the lines of the
+    /// body as the last one left it, so it joins that one or goes behind it.
+    fn hold(&mut self, mut told: Sequenced) -> bool {
+        let last = self
+            .held
+            .iter_mut()
+            .rfind(|held| change_same_body(held, &told));
+        if !last.is_some_and(|held| merge(held, &mut told)) {
+            self.held.push(told);
         }
-        self.held.extend(told);
         self.due.is_none_or(|due| due <= Instant::now())
     }
 
@@ -289,40 +293,96 @@ fn is_live_body(event: &SessionEvent) -> bool {
     )
 }
 
-/// Folds `next` into `held` when both change the same body, and hands it back
-/// otherwise.
-fn merge(held: &mut Sequenced, next: Sequenced) -> Option<Sequenced> {
-    if held.origin != next.origin {
-        return Some(next);
+fn change_same_body(held: &Sequenced, next: &Sequenced) -> bool {
+    held.origin == next.origin
+        && match (&held.event, &next.event) {
+            (
+                SessionEvent::ToolBody { call, .. },
+                SessionEvent::ToolBody {
+                    call: next_call, ..
+                },
+            ) => call == next_call,
+            (
+                SessionEvent::PartBody { call, part, .. },
+                SessionEvent::PartBody {
+                    call: next_call,
+                    part: next_part,
+                    ..
+                },
+            ) => (call, part) == (next_call, next_part),
+            _ => false,
+        }
+}
+
+fn patch_of(told: &mut Sequenced) -> Option<&mut ToolBodyPatch> {
+    match &mut told.event {
+        SessionEvent::ToolBody { body, .. } | SessionEvent::PartBody { body, .. } => Some(body),
+        _ => None,
     }
-    let (body, patch) = match (&mut held.event, next.event) {
-        (
-            SessionEvent::ToolBody { call, body },
-            SessionEvent::ToolBody {
-                call: next_call,
-                body: patch,
-            },
-        ) if *call == next_call => (body, patch),
-        (
-            SessionEvent::PartBody { call, part, body },
-            SessionEvent::PartBody {
-                call: next_call,
-                part: next_part,
-                body: patch,
-            },
-        ) if *call == next_call && *part == next_part => (body, patch),
-        (_, event) => return Some(Sequenced { event, ..next }),
+}
+
+/// Takes `next` into `held`, a patch to the same body. `false`, with both left
+/// as they were, when no one patch says the two.
+fn merge(held: &mut Sequenced, next: &mut Sequenced) -> bool {
+    let (Some(held), Some(next)) = (patch_of(held), patch_of(next)) else {
+        return false;
     };
-    match (body, patch) {
+    match (held, next) {
+        // No fold reads one.
+        (_, ToolBodyPatch::Unknown(_)) => {}
         (
             ToolBodyPatch::Append { lines } | ToolBodyPatch::Replace { lines, .. },
             ToolBodyPatch::Append { lines: more },
-        ) => lines.extend(more),
-        // No fold reads one.
-        (_, ToolBodyPatch::Unknown(_)) => {}
-        (body, patch) => *body = patch,
+        ) => lines.append(more),
+        (
+            ToolBodyPatch::Replace { head, lines },
+            ToolBodyPatch::Splice {
+                head: next_head,
+                start,
+                end,
+                lines: more,
+            },
+        ) => {
+            *head = *next_head;
+            splice_lines(lines, *start, *end, mem::take(more));
+        }
+        (
+            ToolBodyPatch::Splice {
+                head,
+                start,
+                end,
+                lines,
+            },
+            ToolBodyPatch::Splice {
+                head: next_head,
+                start: next_start,
+                end: next_end,
+                lines: more,
+            },
+        ) => {
+            let added = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+            let lines_end = start.saturating_add(added);
+            // The lines between two ranges apart are in neither patch.
+            if *next_start > lines_end || *next_end < *start {
+                return false;
+            }
+            splice_lines(
+                lines,
+                next_start.saturating_sub(*start),
+                *next_end - *start,
+                mem::take(more),
+            );
+            *head = *next_head;
+            *end = end.saturating_add(next_end.saturating_sub(lines_end));
+            *start = (*start).min(*next_start);
+        }
+        (held, next @ ToolBodyPatch::Replace { .. }) | (held @ ToolBodyPatch::Unknown(_), next) => {
+            mem::swap(held, next)
+        }
+        // An append says nothing of how long the body was.
+        _ => return false,
     }
-    None
+    true
 }
 
 /// The session run `run_id` belongs to: the last one whose runs start no
@@ -1034,7 +1094,11 @@ mod tests {
         StyledLine, StyledSpan, ToolCallId,
     };
     use maki_providers::Message;
+    use maki_server::testing::{LiveBody, body_edit, body_runner};
     use maki_storage::id::MakiId;
+    use proptest::bool::weighted;
+    use proptest::collection::vec;
+    use proptest::prop_assert_eq;
     use serde_json::Value;
 
     use test_case::test_case;
@@ -1188,6 +1252,10 @@ mod tests {
     const SLOW_FRAME: Duration = Duration::from_secs(3_600);
     const LINE: &str = "running 3 tests";
     const NEXT_LINE: &str = "test result: ok";
+    const CASES: u32 = 256;
+    const MAX_EDITS: usize = 40;
+    /// How often a frame is over behind an edit.
+    const FRAMES: f64 = 0.15;
 
     fn line(text: &str) -> StyledLine {
         StyledLine {
@@ -1218,6 +1286,8 @@ mod tests {
     /// frame, and each body's changes stay in order.
     #[test_case(append(NEXT_LINE), replace(&[LINE, NEXT_LINE]) ; "more_lines")]
     #[test_case(replace(&[NEXT_LINE]), replace(&[NEXT_LINE]) ; "another_body")]
+    #[test_case(splice(1, 1, &[NEXT_LINE]), replace(&[LINE, NEXT_LINE]) ; "a_line_put_in")]
+    #[test_case(splice(9, 4, &[NEXT_LINE]), replace(&[LINE, NEXT_LINE]) ; "a_range_that_does_not_fit")]
     fn what_a_body_gains_in_a_frame_comes_as_one(next: ToolBodyPatch, merged: ToolBodyPatch) {
         let mut bodies = LiveBodies::default();
         assert!(bodies.hold(body(CALL, append(LINE))));
@@ -1232,6 +1302,72 @@ mod tests {
         let expected = [body(CALL, merged), body(ASKED_CALL, append(LINE))];
         assert_eq!(bodies.take(), expected);
         assert!(bodies.take().is_empty());
+    }
+
+    fn splice(start: u32, end: u32, texts: &[&str]) -> ToolBodyPatch {
+        ToolBodyPatch::Splice {
+            head: 0,
+            start,
+            end,
+            lines: texts.iter().map(|text| line(text)).collect(),
+        }
+    }
+
+    /// Lines 2 and 3 made way for three, then the next patch comes.
+    #[test_case(splice(3, 4, &["x"]), &[splice(2, 4, &["a", "x", "c"])] ; "within")]
+    #[test_case(splice(3, 7, &["x"]), &[splice(2, 6, &["a", "x"])] ; "over_the_end")]
+    #[test_case(splice(1, 3, &["x"]), &[splice(1, 4, &["x", "b", "c"])] ; "over_the_start")]
+    #[test_case(splice(0, 9, &["x"]), &[splice(0, 8, &["x"])] ; "over_all_of_it")]
+    #[test_case(splice(5, 5, &["x"]), &[splice(2, 4, &["a", "b", "c", "x"])] ; "right_behind")]
+    #[test_case(splice(0, 2, &["x"]), &[splice(0, 4, &["x", "a", "b", "c"])] ; "right_ahead")]
+    #[test_case(splice(7, 8, &["x"]), &[splice(2, 4, &["a", "b", "c"]), splice(7, 8, &["x"])] ; "apart_behind")]
+    #[test_case(splice(0, 1, &["x"]), &[splice(2, 4, &["a", "b", "c"]), splice(0, 1, &["x"])] ; "apart_ahead")]
+    #[test_case(append("x"), &[splice(2, 4, &["a", "b", "c"]), append("x")] ; "an_append")]
+    #[test_case(splice(4, u32::MAX, &[]), &[splice(2, u32::MAX - 1, &["a", "b"])] ; "to_no_end")]
+    #[test_case(replace(&["x"]), &[replace(&["x"])] ; "a_whole_body")]
+    fn a_splice_joins_the_one_it_touches(next: ToolBodyPatch, expected: &[ToolBodyPatch]) {
+        let mut bodies = LiveBodies::default();
+        bodies.hold(body(CALL, splice(2, 4, &["a", "b", "c"])));
+        bodies.hold(body(CALL, next));
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|patch| body(CALL, patch.clone()))
+            .collect();
+        assert_eq!(bodies.take(), expected);
+    }
+
+    /// Two calls write at random, and the tab hears of them at random times.
+    /// Each time it has the bodies the host told last.
+    #[test]
+    fn a_paced_body_is_the_one_the_host_has() {
+        const CALLS: [&str; 2] = [CALL, ASKED_CALL];
+        let step = (0..CALLS.len(), body_edit(), weighted(FRAMES));
+        let outcome = body_runner(CASES).run(&vec(step, 1..MAX_EDITS), |steps| {
+            let mut tab = SessionView::default();
+            let mut lives = CALLS.map(|call| {
+                let (live, started) = LiveBody::start(call);
+                for event in started {
+                    tab.apply(&at(RESUMED_AT, event));
+                }
+                live
+            });
+            let mut bodies = LiveBodies::default();
+            for (which, edit, is_due) in steps {
+                for event in lives[which].edit(edit) {
+                    bodies.hold(at(RESUMED_AT, event));
+                }
+                if !is_due {
+                    continue;
+                }
+                bodies.take().iter().for_each(|told| tab.apply(told));
+                for (call, live) in CALLS.iter().zip(&lives) {
+                    let state = &tab.root.calls[&ToolCallId((*call).into())];
+                    prop_assert_eq!(state.body.as_ref(), live.told());
+                }
+            }
+            Ok(())
+        });
+        outcome.unwrap();
     }
 
     const MODEL: &str = "anthropic/claude-opus-4-6";
