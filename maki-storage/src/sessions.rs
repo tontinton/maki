@@ -432,6 +432,12 @@ pub struct SessionMeta {
     pub queued_messages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<StoredThinking>,
+    /// The user chose `thinking` for this session, so a `provider.models` entry
+    /// for a model they switch to must not put its own level over it. A level
+    /// the config seeded carries false, which is what lets a switch follow the
+    /// entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinking_explicit: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

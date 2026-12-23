@@ -1121,20 +1121,31 @@ impl Model {
         }
     }
 
-    /// A `providers.toml` model row replaces the resolved window. Otherwise the
-    /// provider's ceiling, or the global one, caps it. A session cap is applied
-    /// later and only lowers further. A local endpoint ignores its model row:
-    /// the server's number is the window, and a ceiling still applies.
+    /// A `provider.models` entry for this spec replaces the resolved window,
+    /// then a `providers.toml` model row, then the entry for the provider, which
+    /// only lowers, then the provider's ceiling or the global one. A session cap
+    /// is applied later and only lowers further. A local endpoint ignores its
+    /// model row, because the server's number is the window, but a
+    /// `provider.models` entry is a statement you wrote and still applies.
+    ///
+    /// The entry for the provider is a guess about every model it names, so it
+    /// only ever lowers. A window written for one large model must not hand a
+    /// smaller one a limit it cannot serve, which would let compaction start too
+    /// late and fail the request. Name the model instead to raise it.
     pub fn apply_configured_context(&mut self) {
-        if let Some(stated) = stated_model_window(&self.provider, &self.id) {
-            self.context_window = stated;
-            self.sources.context_window = FactSource::Config;
-            return;
-        }
-        if let Some(ceiling) = context_ceiling_for(&self.provider)
-            && ceiling < self.context_window
-        {
-            self.context_window = ceiling;
+        let current = self.context_window;
+        let spec = self.spec();
+        let stated = maki_config::model_entry(&spec)
+            .and_then(|entry| entry.context_window)
+            .or_else(|| stated_model_window(&self.provider, &self.id))
+            .or_else(|| {
+                maki_config::provider_entry(&self.provider)
+                    .and_then(|entry| entry.context_window)
+                    .filter(|window| *window < current)
+            })
+            .or_else(|| context_ceiling_for(&self.provider).filter(|ceiling| *ceiling < current));
+        if let Some(window) = stated {
+            self.context_window = window;
             self.sources.context_window = FactSource::Config;
         }
     }
@@ -1512,6 +1523,7 @@ mod tests {
     use crate::test_support::{isolated_home, register_bundled};
     use maki_config::providers::{ModelDef, ProviderDef, ProvidersConfig};
     use serde_json::json;
+    use std::collections::BTreeMap;
     use test_case::test_case;
 
     const NATIVE_LADDER: [&str; 5] = ["off", "adaptive", "low", "medium", "xhigh"];
@@ -2224,6 +2236,35 @@ mod tests {
     const LOCAL_IGNORES_ROW: &str = "a local endpoint ignores its model row";
     const CONTEXT_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
     const CONTEXT_ID: &str = "claude-sonnet-4-20250514";
+    const ENTRY_BEATS_ROW: &str = "a provider.models entry for the spec beats a row";
+    const ROW_BEATS_PROVIDER_ENTRY: &str = "a row names one model, so it beats the provider entry";
+    const PROVIDER_ENTRY_BEATS_CEILING: &str = "a provider entry beats the ceiling";
+    const PROVIDER_ENTRY_ONLY_LOWERS: &str = "the entry for the provider only lowers the window";
+
+    fn model_window(window: Option<u32>) -> maki_config::ModelDefaults {
+        maki_config::ModelDefaults {
+            thinking: None,
+            context_window: window,
+        }
+    }
+
+    fn install_model_window(key: &str, window: Option<u32>) {
+        maki_config::install_model_settings(
+            None,
+            BTreeMap::from([(key.to_string(), model_window(window))]),
+        );
+    }
+
+    /// Every model resolution reads the installed settings, so a test that
+    /// installs one has to put the empty table back. Leaving it behind makes
+    /// the tests below depend on the order the runner picks them in.
+    struct RestoreEmptyModels;
+
+    impl Drop for RestoreEmptyModels {
+        fn drop(&mut self) {
+            maki_config::install_model_settings(None, BTreeMap::new());
+        }
+    }
 
     fn write_limits(slug: &str, ceiling: Option<u32>, row: Option<(&str, u32)>) {
         let models = row.into_iter().map(|(id, window)| ModelDef {
@@ -2281,25 +2322,92 @@ mod tests {
     }
 
     #[test]
+    fn a_model_entry_beats_a_providers_toml_row() {
+        let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
+        let stated = Model::from_spec(CONTEXT_SPEC).unwrap().context_window + 1;
+        write_limits("anthropic", None, Some((CONTEXT_ID, stated)));
+        install_model_window(CONTEXT_SPEC, Some(stated - 1));
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(model.context_window, stated - 1, "{ENTRY_BEATS_ROW}");
+    }
+
+    #[test]
+    fn a_row_beats_a_provider_entry() {
+        let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        write_limits("anthropic", None, Some((CONTEXT_ID, before + 1)));
+        install_model_window("anthropic", Some(before - 1));
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(
+            model.context_window,
+            before + 1,
+            "{ROW_BEATS_PROVIDER_ENTRY}"
+        );
+    }
+
+    #[test]
+    fn a_provider_entry_beats_the_ceiling() {
+        let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        maki_config::install_model_settings(
+            Some(before / 2),
+            BTreeMap::from([("anthropic".to_string(), model_window(Some(before - 1)))]),
+        );
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(
+            model.context_window,
+            before - 1,
+            "{PROVIDER_ENTRY_BEATS_CEILING}"
+        );
+    }
+
+    /// A window written for one large model must not hand a smaller one a limit
+    /// it cannot serve, so the entry for the provider only lowers.
+    #[test]
+    fn a_provider_entry_only_lowers_the_window() {
+        let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+
+        install_model_window("anthropic", Some(before.saturating_add(1)));
+        let raised = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(
+            raised.context_window, before,
+            "{PROVIDER_ENTRY_ONLY_LOWERS}"
+        );
+
+        install_model_window("anthropic", Some(before - 1));
+        let lowered = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(
+            lowered.context_window,
+            before - 1,
+            "{PROVIDER_ENTRY_ONLY_LOWERS}"
+        );
+    }
+
+    #[test]
     fn a_provider_ceiling_replaces_the_global_one() {
         let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
         let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
-        maki_config::install_context_ceiling(Some(1));
+        maki_config::install_model_settings(Some(1), BTreeMap::new());
         write_limits("anthropic", Some(before), None);
         let model = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(model.context_window, before, "{PROVIDER_REPLACES_GLOBAL}");
-        maki_config::install_context_ceiling(None);
     }
 
     #[test]
     fn the_global_ceiling_caps_a_model_with_no_row() {
         let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
         let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
         let ceiling = before / 2;
-        maki_config::install_context_ceiling(Some(ceiling));
+        maki_config::install_model_settings(Some(ceiling), BTreeMap::new());
         let model = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(model.context_window, ceiling, "{CEILING_CAPS}");
-        maki_config::install_context_ceiling(None);
     }
 
     #[test]

@@ -1071,6 +1071,7 @@ fn handle_prompt(
             session.current_mode.clone(),
             images,
             srv.stack.defaults,
+            &session.current_model,
             InputSource::Acp,
         );
         input.prompt = prompt.map(Box::new);

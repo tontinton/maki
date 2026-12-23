@@ -44,6 +44,7 @@ use maki_agent::{
     TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
     result_notice,
 };
+use maki_config::SessionDefaults;
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
     Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
@@ -244,6 +245,7 @@ fn build_app_with_session(
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
+        SessionDefaults::default(),
         100,
         permissions,
         Arc::from([]),
@@ -10414,7 +10416,12 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
     let session = AppSession::load(id, &dir).unwrap();
     assert_eq!(session.meta.thinking, Some(stored));
     model.thinking_override = Some(ThinkingSupport::Yes);
-    let state = SessionState::from_session(OpenSession::claimed(session, &dir), &model, &dir);
+    let state = SessionState::from_session(
+        OpenSession::claimed(session, &dir),
+        &model,
+        &dir,
+        SessionDefaults::default(),
+    );
     assert_eq!(state.thinking, ThinkingConfig::from(stored));
 }
 

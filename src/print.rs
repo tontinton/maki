@@ -479,6 +479,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         AgentMode::Build,
         images,
         defaults,
+        &model.spec(),
         InputSource::Headless,
     ));
     let mut input_tx = Some(input_tx);
