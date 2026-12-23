@@ -20,6 +20,7 @@ use strum::IntoStaticStr;
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 
+use crate::app::session::tool_ids;
 use crate::app::{App, MAIN_CHAT};
 use crate::chat::{CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, LOST_TEXT};
 use crate::components::tool_display::without_timeout;
@@ -799,11 +800,7 @@ impl App {
         }
 
         self.remove_chat_at(pos);
-        self.state.session_mut().remove_subagent(id, |m| {
-            m.tool_uses()
-                .map(|(tool_id, _, _)| tool_id.to_owned())
-                .collect()
-        });
+        self.state.session_mut().remove_subagent(id, tool_ids);
         self.deleted_tasks.insert(id.to_owned());
         self.tool_parts.remove(id);
         Ok(())
