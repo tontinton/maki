@@ -326,6 +326,18 @@ impl OpenAiCompatProvider {
             .as_array()
             .or_else(|| m["architecture"]["input_modalities"].as_array())
             .map(|mods| mods.iter().any(|v| v.as_str() == Some("image")));
+        // A server that says what it produces can list an image or an audio model
+        // beside its chat ones. Nothing here chats in anything but text, so one
+        // that answers in anything but text is not a model to offer, and dropping
+        // it here saves every caller from having to. A server that says nothing
+        // keeps its rows, which is most of them.
+        if m["output_modalities"]
+            .as_array()
+            .or_else(|| m["architecture"]["output_modalities"].as_array())
+            .is_some_and(|mods| !mods.iter().any(|v| v.as_str() == Some("text")))
+        {
+            return None;
+        }
         let pricing = m["pricing"].as_object().and_then(|p| {
             Some(crate::model::ModelPricing::per_million(
                 p.get("prompt")?.as_str()?.parse().ok()?,
@@ -929,6 +941,19 @@ data: [DONE]\n\n";
     fn default_model_parser_missing_pricing_stays_none() {
         let info = OpenAiCompatProvider::default_model_parser(&json!({"id": "m"})).unwrap();
         assert!(info.pricing.is_none());
+    }
+
+    /// A server may list an image or an audio model beside its chat ones, and
+    /// nothing here chats in anything but text.
+    #[test_case(json!({"id": "m", "architecture": {"output_modalities": ["image"]}}), false ; "nested_image_output")]
+    #[test_case(json!({"id": "m", "output_modalities": ["audio"]}), false ; "top_level_audio_output")]
+    #[test_case(json!({"id": "m", "architecture": {"output_modalities": []}}), false ; "an_empty_output_list")]
+    #[test_case(json!({"id": "m", "architecture": {"output_modalities": ["text"]}}), true ; "text_output_kept")]
+    #[test_case(json!({"id": "m", "architecture": {"output_modalities": ["text", "image"]}}), true ; "text_beside_image_output_kept")]
+    #[test_case(json!({"id": "m"}), true ; "a_server_that_says_nothing_keeps_its_row")]
+    fn default_model_parser_keeps_only_what_answers_in_text(m: Value, kept: bool) {
+        let parsed = OpenAiCompatProvider::default_model_parser(&m);
+        assert_eq!(parsed.is_some(), kept);
     }
 
     #[test_case(json!({"id": "m", "input_modalities": ["text", "image"]}), Some(true) ; "image_modality_enables_vision")]
