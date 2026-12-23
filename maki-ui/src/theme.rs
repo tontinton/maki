@@ -328,7 +328,10 @@ pub fn focus_layer(id: MakiId) {
     *focused_lock() = Some(id);
     let layer = layer_of(id);
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.as_ref().is_some_and(|(_, last_layer)| *last_layer == layer) {
+    if last
+        .as_ref()
+        .is_some_and(|(_, last_layer)| *last_layer == layer)
+    {
         return;
     }
     drop(last);
@@ -1031,187 +1034,183 @@ fn build(toml_str: &str, layer: &BTreeMap<String, (String, SpanStyle)>) -> Resul
         Color::Reset
     };
 
-        let derived_style = |ui_key: &str, scopes: &[&str], mods: Modifier| -> Style {
-            if has(ui_key) {
-                return style(ui_key);
+    let derived_style = |ui_key: &str, scopes: &[&str], mods: Modifier| -> Style {
+        if has(ui_key) {
+            return style(ui_key);
+        }
+        for scope in scopes {
+            if let Some(c) = scope_fg(&full_table, &palette, scope) {
+                return Style::new().fg(c).add_modifier(mods);
             }
-            for scope in scopes {
-                if let Some(c) = scope_fg(&full_table, &palette, scope) {
-                    return Style::new().fg(c).add_modifier(mods);
-                }
-            }
-            Style::default()
-        };
+        }
+        Style::default()
+    };
 
-        let syntax = build_syntax_theme(&full_table, &raw_palette);
+    let syntax = build_syntax_theme(&full_table, &raw_palette);
 
-        let color = |key: &str| -> Color { palette.get(key).copied().unwrap_or(Color::Reset) };
+    let color = |key: &str| -> Color { palette.get(key).copied().unwrap_or(Color::Reset) };
 
-        let unset_or = |key: &str, fallback: Style| if has(key) {
-            style(key)
+    let unset_or = |key: &str, fallback: Style| if has(key) { style(key) } else { fallback };
+    let accented = |base: &str| {
+        style(base)
+            .fg(style("accent").fg.unwrap_or_default())
+            .add_modifier(Modifier::BOLD)
+    };
+
+    let bold_style = derived_style(
+        "bold",
+        &["markup.bold", "variable.parameter"],
+        Modifier::BOLD,
+    );
+
+    // The pickers and plugins paint their own carets with `cursor`, so a
+    // theme that leaves it unset still gets a visible one.
+    let cursor = unset_or("cursor", Style::new().reversed());
+
+    Ok(Theme {
+        name: String::new(),
+        source: Arc::from(toml_str),
+        background: color("background"),
+        foreground: color("foreground"),
+
+        user: style("user"),
+        user_bg: style("user_bg"),
+        user_text: style_or("user_text", "assistant"),
+        assistant: style("assistant"),
+        assistant_prefix: style("assistant_prefix"),
+        thinking: brighten_toward(
+            style("thinking"),
+            color("comment"),
+            color("foreground"),
+            0.3,
+        ),
+        tool_bg: style("tool_bg"),
+        tool: style("tool"),
+        tool_path: style("tool_path"),
+        tool_annotation: style("tool_annotation"),
+        tool_prefix: style("tool_prefix"),
+        tool_success: style("tool_success"),
+        tool_error: style("tool_error"),
+        tool_dim: style("tool_dim"),
+        error: style("error"),
+        status_dim: style("status_dim"),
+        bold: bold_style,
+        italic: if has("italic") {
+            style("italic")
         } else {
-            fallback
-        };
-        let accented = |base: &str| {
-            style(base)
-                .fg(style("accent").fg.unwrap_or_default())
-                .add_modifier(Modifier::BOLD)
-        };
-
-        let bold_style = derived_style(
-            "bold",
-            &["markup.bold", "variable.parameter"],
+            Style::default().add_modifier(Modifier::ITALIC)
+        },
+        bold_italic: if has("bold_italic") {
+            style("bold_italic")
+        } else {
+            bold_style.add_modifier(Modifier::ITALIC)
+        },
+        inline_code: derived_style(
+            "inline_code",
+            &["function.call", "function"],
+            Modifier::empty(),
+        ),
+        code_block: style("code_block"),
+        code_gutter: derived_style(
+            "code_gutter",
+            &["variable.parameter", "string"],
+            Modifier::empty(),
+        ),
+        strikethrough: style("strikethrough"),
+        heading: derived_style(
+            "heading",
+            &["keyword.storage.type", "keyword"],
             Modifier::BOLD,
-        );
-
-        // The pickers and plugins paint their own carets with `cursor`, so a
-        // theme that leaves it unset still gets a visible one.
-        let cursor = unset_or("cursor", Style::new().reversed());
-
-        Ok(Theme {
-            name: String::new(),
-            source: Arc::from(toml_str),
-            background: color("background"),
-            foreground: color("foreground"),
-
-            user: style("user"),
-            user_bg: style("user_bg"),
-            user_text: style_or("user_text", "assistant"),
-            assistant: style("assistant"),
-            assistant_prefix: style("assistant_prefix"),
-            thinking: brighten_toward(
-                style("thinking"),
-                color("comment"),
-                color("foreground"),
-                0.3,
-            ),
-            tool_bg: style("tool_bg"),
-            tool: style("tool"),
-            tool_path: style("tool_path"),
-            tool_annotation: style("tool_annotation"),
-            tool_prefix: style("tool_prefix"),
-            tool_success: style("tool_success"),
-            tool_error: style("tool_error"),
-            tool_dim: style("tool_dim"),
-            error: style("error"),
-            status_dim: style("status_dim"),
-            bold: bold_style,
-            italic: if has("italic") {
-                style("italic")
-            } else {
-                Style::default().add_modifier(Modifier::ITALIC)
-            },
-            bold_italic: if has("bold_italic") {
-                style("bold_italic")
-            } else {
-                bold_style.add_modifier(Modifier::ITALIC)
-            },
-            inline_code: derived_style(
-                "inline_code",
-                &["function.call", "function"],
-                Modifier::empty(),
-            ),
-            code_block: style("code_block"),
-            code_gutter: derived_style(
-                "code_gutter",
-                &["variable.parameter", "string"],
-                Modifier::empty(),
-            ),
-            strikethrough: style("strikethrough"),
-            heading: derived_style(
-                "heading",
+        ),
+        list_marker: derived_style(
+            "list_marker",
+            &["keyword.storage.type", "keyword"],
+            Modifier::empty(),
+        ),
+        horizontal_rule: style("horizontal_rule"),
+        plan_rule: style("plan_rule"),
+        table_border: style("table_border"),
+        diff_old: style("diff_old"),
+        diff_new: style("diff_new"),
+        diff_old_sign: style_or("diff_old_sign", "diff_old"),
+        diff_new_sign: style_or("diff_new_sign", "diff_new"),
+        diff_old_emphasis: style("diff_old_emphasis"),
+        diff_new_emphasis: style("diff_new_emphasis"),
+        diff_line_nr: style("diff_line_nr"),
+        diff_old_line_nr: style_or("diff_old_line_nr", "diff_line_nr"),
+        diff_new_line_nr: style_or("diff_new_line_nr", "diff_line_nr"),
+        todo_completed: style("todo_completed"),
+        todo_in_progress: style("todo_in_progress"),
+        todo_pending: style("todo_pending"),
+        todo_cancelled: style("todo_cancelled"),
+        item_selected: style("item_selected"),
+        item: style("item"),
+        item_desc: style("item_desc"),
+        item_match: unset_or("item_match", accented("item")),
+        item_match_selected: unset_or("item_match_selected", accented("item_selected")),
+        panel_border: style("panel_border"),
+        panel_title: style("panel_title"),
+        cursor,
+        input_border: style("input_border"),
+        separator: has("separator").then(|| style("separator")),
+        accent: style("accent"),
+        active: unset_or("active", style("accent")),
+        keybind_key: style("keybind_key"),
+        keybind_desc: style("keybind_desc"),
+        keybind_section: style("keybind_section"),
+        mode_build: if has("mode_build") {
+            style("mode_build")
+        } else {
+            Style::new().fg(derived_color(
+                "mode_build",
                 &["keyword.storage.type", "keyword"],
-                Modifier::BOLD,
-            ),
-            list_marker: derived_style(
-                "list_marker",
-                &["keyword.storage.type", "keyword"],
-                Modifier::empty(),
-            ),
-            horizontal_rule: style("horizontal_rule"),
-            plan_rule: style("plan_rule"),
-            table_border: style("table_border"),
-            diff_old: style("diff_old"),
-            diff_new: style("diff_new"),
-            diff_old_sign: style_or("diff_old_sign", "diff_old"),
-            diff_new_sign: style_or("diff_new_sign", "diff_new"),
-            diff_old_emphasis: style("diff_old_emphasis"),
-            diff_new_emphasis: style("diff_new_emphasis"),
-            diff_line_nr: style("diff_line_nr"),
-            diff_old_line_nr: style_or("diff_old_line_nr", "diff_line_nr"),
-            diff_new_line_nr: style_or("diff_new_line_nr", "diff_line_nr"),
-            todo_completed: style("todo_completed"),
-            todo_in_progress: style("todo_in_progress"),
-            todo_pending: style("todo_pending"),
-            todo_cancelled: style("todo_cancelled"),
-            item_selected: style("item_selected"),
-            item: style("item"),
-            item_desc: style("item_desc"),
-            item_match: unset_or("item_match", accented("item")),
-            item_match_selected: unset_or("item_match_selected", accented("item_selected")),
-            panel_border: style("panel_border"),
-            panel_title: style("panel_title"),
-            cursor,
-            input_border: style("input_border"),
-            separator: has("separator").then(|| style("separator")),
-            accent: style("accent"),
-            active: unset_or("active", style("accent")),
-            keybind_key: style("keybind_key"),
-            keybind_desc: style("keybind_desc"),
-            keybind_section: style("keybind_section"),
-            mode_build: if has("mode_build") {
-                style("mode_build")
-            } else {
-                Style::new().fg(derived_color(
-                    "mode_build",
-                    &["keyword.storage.type", "keyword"],
-                ))
-            },
-            mode_plan: if has("mode_plan") {
-                style("mode_plan")
-            } else {
-                Style::new().fg(derived_color(
-                    "mode_plan",
-                    &["keyword", "keyword.storage.type"],
-                ))
-            },
-            mode_bash: if has("mode_bash") {
-                style("mode_bash")
-            } else {
-                Style::new().fg(derived_color(
-                    "mode_bash",
-                    &["function.builtin", "function"],
-                ))
-            },
-            queue: style("queue"),
-            plan_path: style("plan_path"),
-            status_notice: style("status_notice"),
-            status_retry_error: style("status_retry_error"),
-            status_retry_info: style("status_retry_info"),
-            input_placeholder: style("input_placeholder"),
-            queue_delete: style("queue_delete"),
-            timestamp: style("timestamp"),
-            spinner: style("spinner"),
-            index_section: derived_style(
-                "index_section",
-                &["keyword.storage.type", "keyword"],
-                Modifier::BOLD,
-            ),
-            index_line_nr: derived_style("index_line_nr", &["comment"], Modifier::empty()),
-            index_keyword: derived_style("index_keyword", &["keyword"], Modifier::empty()),
-            shell_prefix: derived_style("shell_prefix", &["string"], Modifier::BOLD),
-            progress_bar: unset_or("progress_bar", style("accent")),
-            scrollbar_thumb: {
-                // ListPicker paints highlighted rows over the scrollbar track,
-                // so the thumb carries its own bg instead of inheriting row
-                // backgrounds. Defaults to the window's own fg/bg colors.
-                let s = style("scrollbar_thumb");
-                s.fg(s.fg.unwrap_or(color("foreground")))
-                    .bg(s.bg.unwrap_or(color("background")))
-            },
-            palette: raw_palette.clone(),
-            syntax,
-        })
+            ))
+        },
+        mode_plan: if has("mode_plan") {
+            style("mode_plan")
+        } else {
+            Style::new().fg(derived_color(
+                "mode_plan",
+                &["keyword", "keyword.storage.type"],
+            ))
+        },
+        mode_bash: if has("mode_bash") {
+            style("mode_bash")
+        } else {
+            Style::new().fg(derived_color(
+                "mode_bash",
+                &["function.builtin", "function"],
+            ))
+        },
+        queue: style("queue"),
+        plan_path: style("plan_path"),
+        status_notice: style("status_notice"),
+        status_retry_error: style("status_retry_error"),
+        status_retry_info: style("status_retry_info"),
+        input_placeholder: style("input_placeholder"),
+        queue_delete: style("queue_delete"),
+        timestamp: style("timestamp"),
+        spinner: style("spinner"),
+        index_section: derived_style(
+            "index_section",
+            &["keyword.storage.type", "keyword"],
+            Modifier::BOLD,
+        ),
+        index_line_nr: derived_style("index_line_nr", &["comment"], Modifier::empty()),
+        index_keyword: derived_style("index_keyword", &["keyword"], Modifier::empty()),
+        shell_prefix: derived_style("shell_prefix", &["string"], Modifier::BOLD),
+        progress_bar: unset_or("progress_bar", style("accent")),
+        scrollbar_thumb: {
+            // ListPicker paints highlighted rows over the scrollbar track,
+            // so the thumb carries its own bg instead of inheriting row
+            // backgrounds. Defaults to the window's own fg/bg colors.
+            let s = style("scrollbar_thumb");
+            s.fg(s.fg.unwrap_or(color("foreground")))
+                .bg(s.bg.unwrap_or(color("background")))
+        },
+        palette: raw_palette.clone(),
+        syntax,
+    })
 }
 
 impl Theme {
@@ -1612,7 +1611,6 @@ scrollbar_thumb = { fg = "magenta", bg = "default" }
         assert!(painted.mode_build.add_modifier.contains(Modifier::BOLD));
     }
 
-
     const PARITY_BASE: &str = r##"
 [palette]
 background = "#000000"
@@ -1694,11 +1692,7 @@ diff_old = { fg = "#ff0000" }
         let painted = parity_paint("cursor", empty.clone());
         assert_eq!(painted.cursor, Style::default(), "no reversed fallback");
 
-        let file = build(
-            &format!("{PARITY_BASE}\ncursor = {{}}\n"),
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        let file = build(&format!("{PARITY_BASE}\ncursor = {{}}\n"), &BTreeMap::new()).unwrap();
         assert_eq!(file.cursor, Style::default(), "the file entry agrees");
 
         let painted = parity_paint("italic", empty.clone());
@@ -1718,7 +1712,10 @@ diff_old = { fg = "#ff0000" }
             &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(with.separator.map(|s| s.fg), Some(Some(Color::Rgb(1, 2, 3))));
+        assert_eq!(
+            with.separator.map(|s| s.fg),
+            Some(Some(Color::Rgb(1, 2, 3)))
+        );
 
         let without = build(PARITY_BASE, &BTreeMap::new()).unwrap();
         assert_eq!(without.separator, None);
@@ -1883,7 +1880,13 @@ diff_old = { fg = "#ff0000" }
         clear_all_style_overrides_for_test();
         set(dracula());
         set_style_override(test_session(), "plugin", "separator", Some(rgb(1))).unwrap();
-        set_style_override(test_session(), "plugin", "error", Some(SpanStyle::Named("dim".into()))).unwrap();
+        set_style_override(
+            test_session(),
+            "plugin",
+            "error",
+            Some(SpanStyle::Named("dim".into())),
+        )
+        .unwrap();
 
         let zenburn = BUNDLED_THEMES
             .iter()
@@ -1948,11 +1951,22 @@ diff_old = { fg = "#ff0000" }
             "a clear of a name the theme cannot paint is refused too"
         );
         assert!(
-            set_style_override(test_session(), "a", "separator", Some(SpanStyle::Named("nope".into()))).is_err()
+            set_style_override(
+                test_session(),
+                "a",
+                "separator",
+                Some(SpanStyle::Named("nope".into()))
+            )
+            .is_err()
         );
         assert!(
-            set_style_override(test_session(), "a", "separator", Some(SpanStyle::Named("background".into())))
-                .is_err(),
+            set_style_override(
+                test_session(),
+                "a",
+                "separator",
+                Some(SpanStyle::Named("background".into()))
+            )
+            .is_err(),
             "a bare color is not a style a theme can paint with"
         );
     }

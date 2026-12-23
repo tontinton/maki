@@ -988,8 +988,8 @@ mod tests {
     use maki_agent::tools::{BASH_TOOL_NAME, READ_TOOL_NAME, TASK_TOOL_NAME};
     use maki_agent::types::{DefaultColor, InlineStyle};
     use maki_agent::{SnapshotLine, SnapshotSpan, TextOutput, ToolInput, ToolOutput};
-    use std::time::Duration;
     use ratatui::style::Color;
+    use std::time::Duration;
     use test_case::test_case;
 
     fn test_rctx(width: u16) -> RenderCtx<'static> {

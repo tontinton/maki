@@ -332,8 +332,8 @@ mod separator_tests {
     /// stops following the mode colour instead of quietly falling back.
     #[test]
     fn an_empty_paint_still_wins_over_the_fallbacks() {
-        use maki_agent::types::{DefaultColor, InlineStyle};
         use maki_agent::SpanColor;
+        use maki_agent::types::{DefaultColor, InlineStyle};
 
         let (_lock, mut app) = locked_clean_theme();
         theme::set_style_override(

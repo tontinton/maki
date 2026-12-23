@@ -870,7 +870,10 @@ mod tests {
 
         let actions = app.reset_session();
 
-        assert!(matches!(&actions[..], [crate::components::Action::RestartAgent(_)]));
+        assert!(matches!(
+            &actions[..],
+            [crate::components::Action::RestartAgent(_)]
+        ));
         assert_ne!(app.state.session.id, old);
         assert_eq!(
             theme::current().separator,

@@ -974,7 +974,6 @@ pub(crate) fn apply_theme_style_override(
     let _ = reply_tx.send(result);
 }
 
-
 /// The session a plugin paint belongs to: the one it names — which must be
 /// live, the convention every other session-keyed request follows — or, when
 /// it names none, the focused tab.
@@ -1480,7 +1479,9 @@ impl<'t> EventLoop<'t> {
             } => {
                 let live: Vec<MakiId> = self.sessions.iter().map(|rt| rt.id()).collect();
                 match resolve_paint_session(&live, self.sessions[self.focused].id(), session) {
-                    Ok(session) => apply_theme_style_override(session, plugin, name, style, reply_tx),
+                    Ok(session) => {
+                        apply_theme_style_override(session, plugin, name, style, reply_tx)
+                    }
                     Err(error) => {
                         warn!(%error, "set_theme_style named a session that is not live");
                         let _ = reply_tx.send(Err(error));
@@ -3614,8 +3615,8 @@ mod tests {
 /// painting the theme and answering the caller waiting on the reply.
 #[test]
 fn a_set_theme_style_action_paints_the_theme_and_answers() {
-    use maki_agent::types::InlineStyle;
     use maki_agent::SpanColor;
+    use maki_agent::types::InlineStyle;
 
     const PAINT_PLUGIN: &str = "paint";
     const BAD_NAME: &str = "nope";
@@ -3669,5 +3670,8 @@ fn a_paint_session_is_the_named_live_one_or_the_focused_tab() {
     assert_eq!(resolve_paint_session(&live, a, Some(b)), Ok(b));
     assert_eq!(resolve_paint_session(&live, a, None), Ok(a));
     let refusal = resolve_paint_session(&live, a, Some(dead)).unwrap_err();
-    assert!(refusal.contains(NOT_LIVE_ERR) && refusal.contains(&dead.to_string()), "{refusal}");
+    assert!(
+        refusal.contains(NOT_LIVE_ERR) && refusal.contains(&dead.to_string()),
+        "{refusal}"
+    );
 }

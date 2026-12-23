@@ -20,7 +20,7 @@ use crate::api::keymap::{
 use crate::api::util::command::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
     HintEntry, HintWriter, InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit,
-    SegmentEntry, TextEdit, UiAction, WinCommand, WinEvent, NO_UI_ERR, ui_json_roundtrip,
+    NO_UI_ERR, SegmentEntry, TextEdit, UiAction, WinCommand, WinEvent, ui_json_roundtrip,
     ui_roundtrip, ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
@@ -1498,7 +1498,7 @@ fn set_status_hint(
 pub(crate) const set_theme_style__doc: FnDoc = FnDoc {
     name: "set_theme_style",
     args: "{name}, {style}, {opts?}",
-    desc: "Repaints one theme style, such as `\"separator\"` or `\"panel_border\"`, and keeps it painted across a theme switch. The paint belongs to one session: it shows while that session is focused, and the host does not propagate it to other tabs, so a plugin that wants its colours in several sessions re-applies them per session. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name the theme does not have, or a style built only from a bare color such as `\"background\"`, answers `nil, err` and changes nothing. Each call repaints the transcript, so do not call it for every frame.",
+    desc: "Repaints one theme style, such as `\"separator\"` or `\"panel_border\"`, and keeps it painted across a theme switch. The paint belongs to one session: it shows while that session is focused, and the host does not propagate it to other tabs, so a plugin that wants its colours in several sessions re-applies them per session. The last plugin to set a name wins. Unloading the plugin, passing nil or an empty table, or `maki.NIL`, gives the theme its own value back, but a later clear or unload does not bring back an earlier plugin paint. A name the theme cannot paint, a style name maki does not know, or a style built only from a bare color such as `\"background\"`, answers `nil, err` and changes nothing. A changed paint repaints the transcript, so do not call it for every frame.",
     params: &[
         ParamDoc {
             name: "{name}",
@@ -1774,27 +1774,27 @@ pub(crate) fn create_ui_table(
                         None => None,
                     }
                     .or_else(|| Lineage::current(&lua).session);
-                    let reply =
-                        ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::SetThemeStyle {
-                            session,
-                            plugin: Arc::clone(&p),
-                            name,
-                            style,
-                            reply_tx,
-                        })
-                        .await;
-                // A missing UI is the documented headless no-op, so it stays a
-                // success; every other failure, a refused override included,
-                // reaches the caller as `(nil, err)`.
-                let reply = match reply {
-                    Ok(reply) => reply,
-                    Err(NO_UI_ERR) => return Ok((Some(true), None)),
-                    Err(e) => return Ok(err_pair(e)),
-                };
-                try_pair!(reply);
-                Ok((Some(true), None))
-            }
-        })?,
+                    let reply = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::SetThemeStyle {
+                        session,
+                        plugin: Arc::clone(&p),
+                        name,
+                        style,
+                        reply_tx,
+                    })
+                    .await;
+                    // A missing UI is the documented headless no-op, so it stays a
+                    // success; every other failure, a refused override included,
+                    // reaches the caller as `(nil, err)`.
+                    let reply = match reply {
+                        Ok(reply) => reply,
+                        Err(NO_UI_ERR) => return Ok((Some(true), None)),
+                        Err(e) => return Ok(err_pair(e)),
+                    };
+                    try_pair!(reply);
+                    Ok((Some(true), None))
+                }
+            },
+        )?,
     )?;
 
     open_win__register(&t, lua, ui_action_tx, Arc::clone(&plugin))?;
@@ -2044,7 +2044,10 @@ mod tests {
         let (lua, _tx, seen) = ui_answering(Ok(())).await;
         assert_eq!(set_theme_style_pair(&lua).await, (Some(true), None));
         let (session, name, style) = sent_payload(&seen);
-        assert_eq!(session, None, "no lineage and no opts means the focused tab");
+        assert_eq!(
+            session, None,
+            "no lineage and no opts means the focused tab"
+        );
         assert_eq!(name, "separator");
         assert_eq!(
             style,
@@ -2075,10 +2078,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pair, (Some(true), None));
-        assert_eq!(
-            sent_payload(&seen),
-            (None, "separator".to_owned(), None)
-        );
+        assert_eq!(sent_payload(&seen), (None, "separator".to_owned(), None));
     }
 
     #[tokio::test]
@@ -2106,11 +2106,9 @@ mod tests {
     async fn set_theme_style_targets_the_session_it_is_given() {
         let (lua, _tx, seen) = ui_answering(Ok(())).await;
         let id = MakiId::generate();
-        let script = format!(
-            r#"return ui.set_theme_style("separator", "error", {{ session = "{id}" }})"#
-        );
-        let pair: (Option<bool>, Option<String>) =
-            lua.load(&script).eval_async().await.unwrap();
+        let script =
+            format!(r#"return ui.set_theme_style("separator", "error", {{ session = "{id}" }})"#);
+        let pair: (Option<bool>, Option<String>) = lua.load(&script).eval_async().await.unwrap();
         assert_eq!(pair, (Some(true), None));
         assert_eq!(sent_payload(&seen).0, Some(id));
     }
