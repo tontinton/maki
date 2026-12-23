@@ -89,7 +89,7 @@ pub(crate) fn session_has_content(session: &AppSession) -> bool {
     !session.messages().is_empty()
 }
 
-fn tool_ids(message: &Message) -> Vec<String> {
+pub(super) fn tool_ids(message: &Message) -> Vec<String> {
     message
         .tool_uses()
         .map(|(id, _, _)| id.to_owned())

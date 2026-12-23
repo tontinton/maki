@@ -9,6 +9,7 @@ use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
     RESTORE_RUN_ID,
 };
+use crate::app::session::tool_ids;
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
 use crate::components::permission_prompt::ProjectAnswers;
@@ -264,9 +265,7 @@ impl App {
             }
             self.state
                 .session_mut()
-                .set_subagent_messages(tool_use_id, messages, |m| {
-                    m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-                });
+                .set_subagent_messages(tool_use_id, messages, tool_ids);
             return None;
         }
 
