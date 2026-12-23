@@ -19,7 +19,8 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 
 use crossterm::event::{
-    Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent,
+    MouseEventKind,
 };
 use futures::future::{LocalBoxFuture, select_all};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -961,6 +962,18 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
         models_fetched,
         task,
     }
+}
+
+/// Used when [`terminal::ctrl_h_is_backspace`] holds. Alt is kept, so
+/// Alt+Backspace still deletes a word.
+fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    if key.code == KeyCode::Char('h')
+        && key.modifiers.difference(KeyModifiers::ALT) == KeyModifiers::CONTROL
+    {
+        key.code = KeyCode::Backspace;
+        key.modifiers.remove(KeyModifiers::CONTROL);
+    }
+    key
 }
 
 impl<'t> EventLoop<'t> {
@@ -2382,6 +2395,11 @@ impl<'t> EventLoop<'t> {
             // normalize, and `text_buffer` still reads its SUPER bit.
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.focus.note_input();
+                let key = if terminal::ctrl_h_is_backspace() {
+                    normalize_key(key)
+                } else {
+                    key
+                };
                 (
                     Some(Msg::Key(Key::from_event(key).map_or(key, KeyEvent::from))),
                     None,
@@ -3541,5 +3559,20 @@ mod tests {
                 .await
                 .is_ok_and(|next| next.is_none())
         );
+    }
+
+    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_is_backspace")]
+    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::ALT), KeyCode::Backspace, KeyModifiers::ALT ; "ctrl_alt_h_is_alt_backspace")]
+    #[test_case(KeyCode::Char('h'), KeyModifiers::NONE, KeyCode::Char('h'), KeyModifiers::NONE ; "plain_h_untouched")]
+    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT), KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT) ; "ctrl_shift_h_untouched")]
+    #[test_case(KeyCode::Char('g'), KeyModifiers::CONTROL, KeyCode::Char('g'), KeyModifiers::CONTROL ; "other_ctrl_untouched")]
+    fn normalize_key_cases(
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        want_code: KeyCode,
+        want_modifiers: KeyModifiers,
+    ) {
+        let got = normalize_key(KeyEvent::new(code, modifiers));
+        assert_eq!((got.code, got.modifiers), (want_code, want_modifiers));
     }
 }

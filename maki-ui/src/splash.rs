@@ -1,5 +1,6 @@
 use crate::components::keybindings::key;
 use crate::repaint::{Cadence, Dirty};
+use crate::terminal::ctrl_h_is_backspace;
 use crate::theme::{self, lerp_u8};
 use crate::update;
 use maki_lua::LuaCommandInfo;
@@ -12,13 +13,9 @@ use std::time::Instant;
 const LOGO: &str = "maki";
 const TAGLINE: &str = "the efficient coder";
 const UPDATE_HINT: &str = " run maki update to get v";
-const HELP_SEGMENTS: &[(&str, bool)] = &[
-    (key::HELP.label, true),
-    (" help", false),
-    (" · ", false),
-    ("/help", true),
-    (" in chat", false),
-];
+const HELP_KEY_SEGMENTS: &[(&str, bool)] =
+    &[(key::HELP.label, true), (" help", false), (" · ", false)];
+const HELP_COMMAND_SEGMENTS: &[(&str, bool)] = &[("/help", true), (" in chat", false)];
 
 /// Label, description, and the plugin command the tip relies on. When that
 /// plugin is turned off, the tip would point at nothing, so we skip it.
@@ -426,11 +423,16 @@ impl Splash {
         let theme = theme::current();
         let bg = theme.background;
 
-        let total_width: u16 = HELP_SEGMENTS.iter().map(|(s, _)| s.len() as u16).sum();
+        let key_segments: &[(&str, bool)] = if ctrl_h_is_backspace() {
+            &[]
+        } else {
+            HELP_KEY_SEGMENTS
+        };
+        let help = key_segments.iter().chain(HELP_COMMAND_SEGMENTS);
+        let total_width: u16 = help.clone().map(|(s, _)| s.len() as u16).sum();
         let x_start = centred_x(area, total_width);
 
-        let segments: Vec<_> = HELP_SEGMENTS
-            .iter()
+        let segments: Vec<_> = help
             .map(|&(text, highlighted)| {
                 let (target, alpha) = if highlighted {
                     (accent, ACCENT_ALPHA)
