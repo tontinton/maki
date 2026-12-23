@@ -77,6 +77,11 @@ pub mod key {
     pub const DELETE_WORD: Bind = ctrl_bind!("W");
     pub const SEARCH: Bind = ctrl_bind!("F");
     pub const FORK: Bind = ctrl_bind!("F");
+    pub const SANDBOX: Bind = Bind {
+        code: KeyCode::Char('s'),
+        modifiers: KeyModifiers::CONTROL.union(KeyModifiers::ALT),
+        label: mod_key!("Alt+S"),
+    };
     pub const FILE_PICKER: Bind = ctrl_bind!("S");
     pub const OPEN_EDITOR: Bind = ctrl_bind!("O");
     pub const PLAN_TOGGLE: Bind = ctrl_bind!("T");
@@ -113,6 +118,7 @@ pub enum KeybindContext {
     CommandPalette,
     Search,
     FilePicker,
+    Sandbox,
 }
 
 impl KeybindContext {
@@ -130,6 +136,7 @@ impl KeybindContext {
             Self::CommandPalette => "Commands",
             Self::Search => "Search",
             Self::FilePicker => "File Picker",
+            Self::Sandbox => "Sandbox",
         }
     }
 
@@ -141,7 +148,8 @@ impl KeybindContext {
             | Self::QueueFocus
             | Self::CommandPalette
             | Self::Search
-            | Self::FilePicker => Some(Self::Picker),
+            | Self::FilePicker
+            | Self::Sandbox => Some(Self::Picker),
             _ => None,
         }
     }
@@ -273,6 +281,11 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::PLAN_TOGGLE.label, "Toggle plan panel", Ctx::General),
     single(key::MODEL_PICKER.label, "Model picker", Ctx::General),
     single(key::SUSPEND.label, "Suspend process", Ctx::General).on(Platform::UnixOnly),
+    single(
+        key::SANDBOX.label,
+        "Inspect sandbox configuration",
+        Ctx::General,
+    ),
     single("Enter", "Submit prompt", Ctx::Editing),
     kb(
         KeyLabel::MacMulti(
@@ -376,6 +389,21 @@ pub const KEYBINDS: &[Keybind] = &[
     ),
     single("%", "Fold or unfold provider", Ctx::ModelPicker),
     single("*", "Fold or unfold all providers", Ctx::ModelPicker),
+    single("Tab", "Switch mode (Info/Browse/Shell)", Ctx::Sandbox),
+    single("Enter", "Open directory / run command", Ctx::Sandbox),
+    single("Esc", "Close / go back", Ctx::Sandbox),
+    single("Backspace", "Go to parent directory", Ctx::Sandbox),
+    kb(KeyLabel::Alt("↑", "↓"), "Navigate entries", Ctx::Sandbox),
+    kb(
+        KeyLabel::Alt("PageUp", "PageDown"),
+        "Scroll page up / down",
+        Ctx::Sandbox,
+    ),
+    kb(
+        KeyLabel::Alt(key::SCROLL_HALF_UP.label, key::SCROLL_HALF_DOWN.label),
+        "Scroll half page up / down",
+        Ctx::Sandbox,
+    ),
 ];
 
 pub fn all_contexts() -> impl Iterator<Item = KeybindContext> {

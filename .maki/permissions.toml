@@ -1,0 +1,21 @@
+[write]
+allow = [
+    "/tmp/**",
+]
+
+[bash]
+allow = [
+    "env *",
+    "pwd *",
+    "stat *",
+    "grep *",
+    "git *",
+    '''for f in skill todo_write webfetch websearch question; do echo "== $f"; grep -n 'permission\|host_access' plugins/$f/init.lua; done''',
+    "python3 *",
+    "touch *",
+    "just *",
+    "GIT_EDITOR=:/usr/bin/true git -c core.editor=true rebase --continue 2>&1",
+    'GIT_EDITOR="true" git rebase --continue 2>&1',
+    "cd *",
+    "INSTA_UPDATE=always cargo nextest run -p maki -- cli::tests::help 2>&1",
+]

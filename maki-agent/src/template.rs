@@ -11,15 +11,34 @@ const ENVIRONMENT: &str =
 /// `{environment}` goes first, so the placeholders it brings in are filled by
 /// the vars after it.
 pub fn env_vars() -> Vars {
-    let cwd = env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ".".into());
+    env_vars_for_cwd(None)
+}
+
+/// Like [`env_vars`], but reports `display_cwd` as the working directory when
+/// provided. Sandboxed sessions pass the sandbox workspace path so the prompt
+/// does not leak a host path the model cannot use.
+pub fn env_vars_for_cwd(display_cwd: Option<String>) -> Vars {
+    let cwd = display_cwd.unwrap_or_else(|| {
+        env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".into())
+    });
     let date = ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
     Vars::new()
         .set("{environment}", ENVIRONMENT)
         .set("{cwd}", cwd)
         .set("{platform}", env::consts::OS)
         .set("{date}", date)
+}
+
+/// The working directory path visible inside the sandbox.
+#[must_use]
+pub fn sandbox_workspace_cwd(workspace_name: &str) -> String {
+    if workspace_name.is_empty() {
+        "/home/maki/workspace".to_string()
+    } else {
+        format!("/home/maki/workspace/{workspace_name}")
+    }
 }
 
 #[derive(Default, Clone)]
@@ -31,7 +50,12 @@ impl Vars {
     }
 
     pub fn set(mut self, key: &'static str, val: impl Into<String>) -> Self {
-        self.0.push((key, val.into()));
+        let val = val.into();
+        if let Some((_, existing)) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            *existing = val;
+        } else {
+            self.0.push((key, val));
+        }
         self
     }
 
