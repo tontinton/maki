@@ -397,12 +397,22 @@ fn listing_batch(spec: &ProviderSpec, listed: &Result<Vec<ModelInfo>, AgentError
 /// again. It waits at most [`DISCOVERY_WAIT`] and only fills the registry, it is
 /// [`refresh_model`] that reads it back into a model.
 pub async fn discover_provider(model: &Model, provider: &dyn Provider) -> Result<(), AgentError> {
-    let Some(spec) = ProviderRegistry::get(&model.provider)
-        .filter(|spec| !discovery_complete(spec.slug))
-        .filter(|spec| spec.accepts_arbitrary_models || provider.needs_model_discovery())
-    else {
-        return Ok(());
+    let Some(spec) = ProviderRegistry::get(&model.provider) else {
+        if discovery_complete(&model.provider) {
+            return Ok(());
+        }
+        return timeout(
+            DISCOVERY_WAIT,
+            custom::discover_entry(&model.provider, provider),
+        )
+        .await
+        .map_err(io::Error::from)?;
     };
+    if discovery_complete(spec.slug)
+        || !(spec.accepts_arbitrary_models || provider.needs_model_discovery())
+    {
+        return Ok(());
+    }
     remember_models(spec.slug, provider, DISCOVERY_WAIT).await
 }
 
@@ -475,6 +485,7 @@ mod tests {
     const CATALOG_KEY_ENV: &str = "MAKI_TEST_CATALOG_KEY";
     const CUSTOM_KEY_ENV: &str = "MAKI_TEST_CUSTOM_KEY";
     const CUSTOM_BASE_URL: &str = "https://custom.example/v1";
+    const CUSTOM_SLUG: &str = "acme-gateway";
     const API_KEY: &str = "sk-test";
     const GATEWAY_HEADER: &str = "X-Gateway";
     const UNSET_GATEWAY_VAR: &str = "${MAKI_TEST_UNSET_GATEWAY}";
@@ -601,6 +612,39 @@ mod tests {
 
         assert_eq!(model.context_window, LISTED_WINDOW);
         assert_eq!(model.max_output_tokens, Some(ADJUSTED_MAX_OUTPUT));
+    }
+
+    #[test_case(true ; "discovering_entry")]
+    #[test_case(false ; "declared_only_entry")]
+    #[tokio::test]
+    async fn headless_session_lists_a_custom_entry_that_asks(discover_models: bool) {
+        let _home = isolated_home();
+        declare(
+            CUSTOM_SLUG,
+            ProviderDef {
+                protocol: Some(Protocol::Openai),
+                base_url: Some(CUSTOM_BASE_URL.into()),
+                discover_models,
+                ..ProviderDef::default()
+            },
+        );
+        let mut model = Model::from_spec(&format!("{CUSTOM_SLUG}/{LISTED_MODEL}")).unwrap();
+        let fallback_window = model.context_window;
+        let provider = Listing::new(if discover_models {
+            lists_thinking
+        } else {
+            must_not_list
+        });
+
+        discover_provider(&model, &provider).await.unwrap();
+        refresh_model(&mut model, &provider);
+
+        let expected = if discover_models {
+            LISTED_WINDOW
+        } else {
+            fallback_window
+        };
+        assert_eq!(model.context_window, expected);
     }
 
     #[test_case(LANDED_SLUG ; "provider_that_takes_any_model")]
